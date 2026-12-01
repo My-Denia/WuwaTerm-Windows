@@ -371,7 +371,7 @@ class ManuscriptView(QWidget):
         self._term_view_override: str | None = None
         self._term_filter: str = _DEFAULT_TERM_FILTER
         self._term_groups_data: list[dict] = []
-        self._finding_group_status: list[set[str]] = []
+        self._finding_group_status: list[frozenset[str]] = []
         self._syncing_term_selection = False
         self._mismatch_prompt_active = False
         # The save-failure list shows history choices instead of conflicts.
@@ -2528,8 +2528,7 @@ class ManuscriptView(QWidget):
         """Whether business finding ``index`` is currently visible in the findings view."""
         if self._report is None or not 0 <= index < len(self._report["findings"]):
             return False
-        proxy_row = self._proxy_row_for_finding_index(index)
-        return proxy_row >= 0 and not self.findings.isRowHidden(proxy_row)
+        return self._proxy_row_for_finding_index(index) >= 0
 
     def _on_finding_row_changed(self, proxy_row: int) -> None:
         self._select_finding(self._finding_index_for_proxy_row(proxy_row))
@@ -2634,7 +2633,7 @@ class ManuscriptView(QWidget):
             self._finding_index_for_group_row(self.term_groups.row_at_proxy(r)) >= 0
             for r in range(self.term_groups.count())
         )
-        order_has = any(not self.findings.isRowHidden(r) for r in range(self.findings.count()))
+        order_has = self.findings.count() > 0
         self.term_groups.setVisible(mode == "grouped" and group_has)
         self.findings.setVisible(mode == "order" and order_has)
         if mode == "grouped" and group_has:
@@ -2711,6 +2710,104 @@ class ManuscriptView(QWidget):
             return strings.MANUSCRIPT_TERM_GROUP_STATUS_SAVED
         return strings.MANUSCRIPT_TERM_GROUP_STATUS.get(group["status"], group["status"])
 
+    def _build_term_group_rows(
+        self,
+        groups: Sequence[dict],
+        group_identities: Sequence[tuple[Any, ...]],
+        group_filter_keys: Sequence[frozenset[str]],
+    ) -> tuple[list[ReviewRow], dict[Hashable, Hashable]]:
+        """Build all term-group header and occurrence rows with complete ``filter_keys``."""
+        group_rows: list[ReviewRow] = []
+        group_row_id_by_finding: dict[Hashable, Hashable] = {}
+        seen_occ_ids: dict[tuple[Hashable, Hashable], int] = {}
+        for group, group_id, filter_keys in zip(groups, group_identities, group_filter_keys):
+            header_text = strings.MANUSCRIPT_TERM_GROUP_HEADER.format(
+                surface=group["surface"],
+                count=group["count"],
+                status=self._group_status_label(group),
+                distribution=group["distribution_text"],
+            )
+            if group.get("saved_count"):
+                header_text += "\n" + strings.MANUSCRIPT_TERM_SAVED_NOTE
+            if group["unverified_segments"]:
+                header_text += "\n" + strings.MANUSCRIPT_TERM_GROUP_UNVERIFIED.format(
+                    count=len(group["unverified_segments"]),
+                    segments="、".join(f"#{n}" for n in group["unverified_segments"]),
+                )
+            occ_rows: list[ReviewRow] = []
+            for occ in group["occurrences"]:
+                f_idx = occ["finding_index"]
+                f_id = self._finding_row_id_at(f_idx)
+                occ_row_id = self._group_occ_identity(
+                    group_id,
+                    f_id if f_id is not None else ("finding_index", f_idx),
+                    seen_occ_ids,
+                )
+                summary_parts = []
+                if occ["actual_translation"] is not None:
+                    summary_parts.append(occ["actual_translation"])
+                elif occ["verdict"] != "not_evaluated":
+                    summary_parts.append(strings.MANUSCRIPT_TERM_TARGET_MISS)
+                summary_parts.append(
+                    strings.MANUSCRIPT_TERM_SAVED_NOTE if occ["freshness"] == "saved"
+                    else occ["verdict_label"]
+                )
+                if occ["choice"] is not None:
+                    summary_parts.append(
+                        strings.MANUSCRIPT_FINDING_CHOSEN
+                        if occ["choice"]["confirmed"]
+                        else strings.MANUSCRIPT_FINDING_RECONFIRM
+                    )
+                if occ["freshness"] == "stale":
+                    summary_parts.append(strings.MANUSCRIPT_FINDING_RECHECK)
+                summary_str = " · ".join(summary_parts)
+                row_text = strings.MANUSCRIPT_TERM_OCCURRENCE_ROW.format(
+                    segment=occ["segment_number"],
+                    summary=summary_str,
+                    source_context=occ["source_context"],
+                    target_context=occ["target_context"],
+                )
+                tooltip = strings.MANUSCRIPT_TERM_OCCURRENCE_TOOLTIP.format(
+                    segment=occ["segment_number"],
+                    summary=summary_str,
+                    source_context=occ["source_context"],
+                    target_context=occ["target_context"],
+                )
+                if f_id is not None:
+                    group_row_id_by_finding.setdefault(f_id, occ_row_id)
+                occ_rows.append(
+                    ReviewRow(
+                        text=row_text,
+                        state=review_states.for_verdict(
+                            occ["verdict"],
+                            saved=occ["freshness"] == "saved",
+                            recheck=occ["freshness"] == "stale",
+                        ),
+                        tooltip=tooltip,
+                        user_data=f_idx,
+                        filter_keys=filter_keys,
+                        row_id=occ_row_id,
+                        group_id=group_id,
+                    )
+                )
+            first_occ_row_id = occ_rows[0].row_id if occ_rows else None
+            group_rows.append(
+                ReviewRow(
+                    text=header_text,
+                    state=review_states.for_group(
+                        group["status"], saved=bool(group.get("saved_count"))
+                    ),
+                    user_data=None,
+                    aux_data=first_occ_row_id,
+                    selectable=False,
+                    filter_keys=filter_keys,
+                    row_id=("group_header", group_id),
+                    group_id=group_id,
+                )
+            )
+            group_rows.extend(occ_rows)
+        return group_rows, group_row_id_by_finding
+
     def _refresh_term_lists(self, *, quiet: bool = False, preferred_index: int = -1) -> None:
         report = self._report
         total = len(report["findings"]) if report is not None else 0
@@ -2725,139 +2822,28 @@ class ManuscriptView(QWidget):
             self.term_filter_combo.blockSignals(False)
 
             self.term_groups.blockSignals(True)
-            group_rows: list[ReviewRow] = []
-            group_row_id_by_finding: dict[Hashable, Hashable] = {}
-            seen_group_ids: dict[tuple[Any, ...], int] = {}
-            seen_occ_ids: dict[tuple[Hashable, Hashable], int] = {}
-            if report is not None and total > 0:
-                for group in self._term_groups_data:
-                    group_id = self._group_identity(group, seen_group_ids)
-                    if not sr.group_matches_filter(group, self._term_filter):
-                        continue
-                    header_text = strings.MANUSCRIPT_TERM_GROUP_HEADER.format(
-                        surface=group["surface"],
-                        count=group["count"],
-                        status=self._group_status_label(group),
-                        distribution=group["distribution_text"],
-                    )
-                    if group.get("saved_count"):
-                        header_text += "\n" + strings.MANUSCRIPT_TERM_SAVED_NOTE
-                    if group["unverified_segments"]:
-                        header_text += "\n" + strings.MANUSCRIPT_TERM_GROUP_UNVERIFIED.format(
-                            count=len(group["unverified_segments"]),
-                            segments="、".join(f"#{n}" for n in group["unverified_segments"]),
-                        )
-                    occ_rows: list[ReviewRow] = []
-                    for occ in group["occurrences"]:
-                        f_idx = occ["finding_index"]
-                        f_id = self._finding_row_id_at(f_idx)
-                        occ_row_id = self._group_occ_identity(
-                            group_id,
-                            f_id if f_id is not None else ("finding_index", f_idx),
-                            seen_occ_ids,
-                        )
-                        summary_parts = []
-                        if occ["actual_translation"] is not None:
-                            summary_parts.append(occ["actual_translation"])
-                        elif occ["verdict"] != "not_evaluated":
-                            summary_parts.append(strings.MANUSCRIPT_TERM_TARGET_MISS)
-                        summary_parts.append(
-                            strings.MANUSCRIPT_TERM_SAVED_NOTE if occ["freshness"] == "saved"
-                            else occ["verdict_label"]
-                        )
-                        if occ["choice"] is not None:
-                            summary_parts.append(
-                                strings.MANUSCRIPT_FINDING_CHOSEN
-                                if occ["choice"]["confirmed"]
-                                else strings.MANUSCRIPT_FINDING_RECONFIRM
-                            )
-                        if occ["freshness"] == "stale":
-                            summary_parts.append(strings.MANUSCRIPT_FINDING_RECHECK)
-                        summary_str = " · ".join(summary_parts)
-                        row_text = strings.MANUSCRIPT_TERM_OCCURRENCE_ROW.format(
-                            segment=occ["segment_number"],
-                            summary=summary_str,
-                            source_context=occ["source_context"],
-                            target_context=occ["target_context"],
-                        )
-                        tooltip = strings.MANUSCRIPT_TERM_OCCURRENCE_TOOLTIP.format(
-                            segment=occ["segment_number"],
-                            summary=summary_str,
-                            source_context=occ["source_context"],
-                            target_context=occ["target_context"],
-                        )
-                        if f_id is not None:
-                            group_row_id_by_finding.setdefault(f_id, occ_row_id)
-                        occ_rows.append(
-                            ReviewRow(
-                                text=row_text,
-                                state=review_states.for_verdict(
-                                    occ["verdict"],
-                                    saved=occ["freshness"] == "saved",
-                                    recheck=occ["freshness"] == "stale",
-                                ),
-                                tooltip=tooltip,
-                                user_data=f_idx,
-                                row_id=occ_row_id,
-                                group_id=group_id,
-                            )
-                        )
-                    first_occ_row_id = occ_rows[0].row_id if occ_rows else None
-                    group_rows.append(
-                        ReviewRow(
-                            text=header_text,
-                            state=review_states.for_group(
-                                group["status"], saved=bool(group.get("saved_count"))
-                            ),
-                            user_data=None,
-                            aux_data=first_occ_row_id,
-                            selectable=False,
-                            row_id=("group_header", group_id),
-                            group_id=group_id,
-                        )
-                    )
-                    group_rows.extend(occ_rows)
-            self._group_row_id_by_finding = group_row_id_by_finding
-            self.term_groups.set_rows(group_rows)
+            self.term_groups.set_filter_key(self._term_filter)
             self.term_groups.blockSignals(False)
 
-            term_filter = self._term_filter
-            group_status = self._finding_group_status
-            group_status_len = len(group_status)
-            findings_view = self.findings
-            for proxy_row in range(findings_view.count()):
-                f_idx = self._finding_index_for_proxy_row(proxy_row)
-                status = (
-                    group_status[f_idx]
-                    if 0 <= f_idx < group_status_len
-                    else {"all", "pending"}
-                )
-                matches = term_filter == "all" or term_filter in status
-                findings_view.setRowHidden(proxy_row, not matches)
+            self.findings.blockSignals(True)
+            self.findings.set_filter_key(self._term_filter)
+            self.findings.blockSignals(False)
 
             self._update_term_list_visibility()
             if total == 0:
                 self._render_finding(-1)
                 return
 
-            def allowed(idx: int) -> bool:
-                if not 0 <= idx < total:
-                    return False
-                if self._term_filter == "all":
-                    return True
-                st = self._finding_group_status[idx] if idx < len(self._finding_group_status) else {"all", "pending"}
-                return self._term_filter in st
-
-            selected = preferred_index if allowed(preferred_index) else -1
+            selected = preferred_index if self.is_finding_visible(preferred_index) else -1
             if selected < 0:
                 if mode == "grouped":
                     for proxy_row in range(self.term_groups.count()):
                         f_idx = self._finding_index_for_group_row(self.term_groups.row_at_proxy(proxy_row))
-                        if f_idx >= 0 and allowed(f_idx):
+                        if f_idx >= 0 and self.is_finding_visible(f_idx):
                             selected = f_idx
                             break
-                else:
-                    selected = next((i for i in range(total) if allowed(i)), -1)
+                elif self.findings.count() > 0:
+                    selected = self._finding_index_for_proxy_row(0)
 
             self.findings.blockSignals(True)
             self.select_finding_index(selected)
@@ -3756,11 +3742,20 @@ class ManuscriptView(QWidget):
             groups = self._build_document_term_groups(report)
         self._term_groups_data = groups
         seen_group_ids: dict[tuple[Any, ...], int] = {}
+        group_identities: list[tuple[Any, ...]] = []
+        group_filter_keys: list[frozenset[str]] = []
         group_id_by_finding: dict[int, Hashable] = {}
-        matched_by_index: list[set[str]] = [set() for _ in report["findings"]]
+        matched_by_index: list[frozenset[str]] = [frozenset() for _ in report["findings"]]
         for grp in groups:
             group_id = self._group_identity(grp, seen_group_ids)
-            keys = {key for key in _TERM_FILTER_KEYS if sr.group_matches_filter(grp, key)}
+            keys = frozenset(key for key in _TERM_FILTER_KEYS if sr.group_matches_filter(grp, key))
+            if any(
+                0 <= occ["finding_index"] < len(self._finding_saved) and self._finding_saved[occ["finding_index"]]
+                for occ in grp["occurrences"]
+            ):
+                keys = (keys - {"confirmed"}) | frozenset({"all", "unhandled", "pending"})
+            group_identities.append(group_id)
+            group_filter_keys.append(keys)
             for occ in grp["occurrences"]:
                 f_idx = occ["finding_index"]
                 if 0 <= f_idx < len(matched_by_index):
@@ -3768,16 +3763,21 @@ class ManuscriptView(QWidget):
                     group_id_by_finding.setdefault(f_idx, group_id)
         if not groups and report["findings"]:
             for idx, f in enumerate(report["findings"]):
-                if f["verdict"] == "not_evaluated":
+                if self._finding_saved[idx]:
+                    status = "pending"
+                elif f["verdict"] == "not_evaluated":
                     status = "not_evaluated"
                 elif f["verdict"] == "verified_constraint" and state == "current":
                     status = "confirmed"
                 else:
                     status = "pending"
-                matched_by_index[idx] = {"all", status} if status == "confirmed" else {"all", "unhandled", status}
+                matched_by_index[idx] = (
+                    frozenset({"all", status})
+                    if status == "confirmed"
+                    else frozenset({"all", "unhandled", status})
+                )
         self._finding_group_status = matched_by_index
 
-        self.findings.blockSignals(True)
         finding_rows: list[ReviewRow] = []
         for index, finding in enumerate(report["findings"]):
             source_span = finding.get("source_span") or {}
@@ -3805,12 +3805,28 @@ class ManuscriptView(QWidget):
                         recheck=self._finding_recheck[index],
                     ),
                     user_data=index,
+                    filter_keys=matched_by_index[index] or frozenset({"all", "pending"}),
                     row_id=finding_row_ids[index],
                     group_id=group_id_by_finding.get(index),
                 )
             )
-        self.findings.set_rows(finding_rows)
+        if report["findings"]:
+            group_rows, group_row_id_by_finding = self._build_term_group_rows(
+                groups, group_identities, group_filter_keys
+            )
+        else:
+            group_rows, group_row_id_by_finding = [], {}
+        self._group_row_id_by_finding = group_row_id_by_finding
+
+        self.findings.blockSignals(True)
+        self.findings.set_filter_key(self._term_filter)
+        self.findings.apply_rows(finding_rows)
         self.findings.blockSignals(False)
+
+        self.term_groups.blockSignals(True)
+        self.term_groups.set_filter_key(self._term_filter)
+        self.term_groups.apply_rows(group_rows)
+        self.term_groups.blockSignals(False)
 
         row = prev_index
         if quiet:
@@ -4871,6 +4887,8 @@ class ManuscriptView(QWidget):
         self._mismatch_prompt_active = False
         self._term_view_override = None
         self._term_filter = _DEFAULT_TERM_FILTER
+        self.findings.set_filter_key(self._term_filter)
+        self.term_groups.set_filter_key(self._term_filter)
         self._quiet_row_id = None
         self._quiet_fallback_index = -1
         self._quiet_ref = None

@@ -186,19 +186,38 @@ def test_f7_steps_through_conflicts_and_checks_only_and_wraps(qapp) -> None:
     try:
         verdicts = ["verified_constraint", "confirmed_conflict", "not_evaluated", "needs_review", "verified_constraint"]
         view._show_term_report(_term_report(SOURCE, TARGET, verdicts))
+        view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
         view.findings.setCurrentRow(0)
         view.source_edit.setFocus()
         QApplication.processEvents()
         QTest.keyClick(view.source_edit, Qt.Key.Key_F7)
         assert view.findings.currentRow() == 1
+        assert view.current_finding_index() == 1
         QTest.keyClick(view.source_edit, Qt.Key.Key_F7)
         assert view.findings.currentRow() == 3
+        assert view.current_finding_index() == 3
         QTest.keyClick(view.source_edit, Qt.Key.Key_F7)
         assert view.findings.currentRow() == 1, "wraps to the first problem"
+        assert view.current_finding_index() == 1
         QTest.keyClick(view.source_edit, Qt.Key.Key_F7, Qt.KeyboardModifier.ShiftModifier)
         assert view.findings.currentRow() == 3
+        assert view.current_finding_index() == 3
         assert view.track_stack.currentIndex() == TRACK_TERMS
         assert view.status_label.text().startswith(strings.MANUSCRIPT_TERM_PROBLEM_AT.format(current=2, count=2))
+
+        # Under default "unhandled" proxy filter, proxy rows shift (finding 1 -> row 0, finding 3 -> row 2)
+        # while F7 / Shift+F7 still cycle between business finding indices 1 and 3 cleanly.
+        view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("unhandled"))
+        QApplication.processEvents()
+        assert view.findings.count() == 3
+        assert view.current_finding_index() == 3
+        assert view.findings.currentRow() == 2
+        QTest.keyClick(view.source_edit, Qt.Key.Key_F7)
+        assert view.current_finding_index() == 1
+        assert view.findings.currentRow() == 0
+        QTest.keyClick(view.source_edit, Qt.Key.Key_F7)
+        assert view.current_finding_index() == 3
+        assert view.findings.currentRow() == 2
     finally:
         view.close()
 
