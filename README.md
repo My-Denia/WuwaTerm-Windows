@@ -579,16 +579,10 @@ Windows 凭据,找到 WuwaTerm 条目并删除(每个服务器地址一条)。
 
 ## 构建与测试
 
-完整测试和构建由 CI 运行。推送分支并开拉取请求（草稿即可）：`CI` 工作流在 `pull_request` 和推送到 `main` 时启动，只推送其他分支不会启动。只改 `README*.md`、`CHANGELOG.md`、`docs/**`、`provenance/**` 的提交按 `ci.yml` 的 `paths-ignore` 跳过 CI；要对这样的提交做一次完整运行，对它手动 dispatch `ci.yml`。CI 运行的内容：
+完整测试和构建由 CI 运行。推送分支并开拉取请求（草稿即可）：`CI` 工作流在 `pull_request` 和推送到 `main` 时启动，只推送其他分支不会启动。只改 `README*.md`、`CHANGELOG.md`、`docs/**`、`provenance/**` 的拉取请求按 `ci.yml` 的 `paths-ignore` 跳过 CI；GitHub 对拉取请求比较的是整个 PR 相对基线的改动，不是单个提交，PR 里只要有一个文件不在忽略列表里，整个 PR 都会运行。要对这样的分支做一次完整运行，手动 dispatch `ci.yml`：`gh workflow run ci.yml --ref <分支>`。手动 dispatch 只能指定分支或标签，运行的是它的最新提交，不能指定其中某个提交。CI 运行的内容：
 
 - `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：固定的 Core、Web 源码下的纯稿件与契约测试文件。
 - `Windows build and contracts`（`windows-build.yml`，`windows-latest`）：`uv sync --locked`、完整 `pytest`、工作台截图、`uv build` 与制品检查、`build.ps1`（PyInstaller）、ZIP 校验与解压后的自检、构建残留必须被忽略。
-
-复现单个失败的测试，按节点名指定，例如：
-
-```powershell
-python -m pytest tests/test_manuscript.py::test_serializing_runtime_fields_never_exports_trust
-```
 
 下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后运行：
 
@@ -599,6 +593,12 @@ pwsh -NoProfile -File .\build.ps1
 ```
 
 构建脚本用 PyInstaller 生成 `dist\WuwaTerm\WuwaTerm.exe`，核对图标资源并运行离屏自检，通过后创建 `dist\WuwaTerm-<版本>-windows-x64.zip`。这些构建没有代码签名。`uv.lock` 固定依赖，但构建环境并非逐字节可复现。
+
+复现单个失败的测试：`uv sync` 在仓库根目录创建 `.venv`，用其中的 Python 按节点名指定，只运行这一个测试。解释器和上面整套命令、CI 的 `windows-build.yml` 用的是同一个，例如：
+
+```powershell
+.venv\Scripts\python.exe -m pytest tests/test_manuscript.py::test_serializing_runtime_fields_never_exports_trust
+```
 
 测试使用模拟 HTTP 和内存凭据存储，不访问真实服务或 Windows 凭据管理器。独立运行纯稿件文件测试无需 Qt 或 keyring：
 
