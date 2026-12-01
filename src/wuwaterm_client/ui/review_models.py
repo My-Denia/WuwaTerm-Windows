@@ -103,17 +103,24 @@ class ReviewListModel(QAbstractListModel):
             ids.append(rid)
         return ids
 
-    def _emit_changed_ranges(self, indices: Sequence[int]) -> None:
+    @staticmethod
+    def _group_contiguous_runs(indices: Sequence[int]) -> list[tuple[int, int]]:
         if not indices:
-            return
+            return []
+        runs: list[tuple[int, int]] = []
         start = prev = indices[0]
         for idx in indices[1:]:
             if idx == prev + 1:
                 prev = idx
             else:
-                self.dataChanged.emit(self.index(start, 0), self.index(prev, 0))
+                runs.append((start, prev))
                 start = prev = idx
-        self.dataChanged.emit(self.index(start, 0), self.index(prev, 0))
+        runs.append((start, prev))
+        return runs
+
+    def _emit_changed_ranges(self, indices: Sequence[int]) -> None:
+        for start, end in self._group_contiguous_runs(indices):
+            self.dataChanged.emit(self.index(start, 0), self.index(end, 0))
 
     def apply_rows(self, rows: Sequence[ReviewRow]) -> None:
         """Incrementally update rows by stable ``row_id``, falling back to reset when needed."""
@@ -139,59 +146,46 @@ class ReviewListModel(QAbstractListModel):
 
         old_len = len(old_ids)
         new_len = len(new_ids)
-        min_len = min(old_len, new_len)
+        old_pos = self._row_id_to_index
+        if len(old_pos) != old_len:
+            old_pos = {rid: idx for idx, rid in enumerate(old_ids)}
 
-        prefix = 0
-        while prefix < min_len and old_ids[prefix] == new_ids[prefix]:
-            prefix += 1
+        last_old_idx = -1
+        common_count = 0
+        for rid in new_ids:
+            old_idx = old_pos.get(rid)
+            if old_idx is not None:
+                if old_idx < last_old_idx:
+                    self.set_rows(new_rows)
+                    return
+                last_old_idx = old_idx
+                common_count += 1
 
-        suffix = 0
-        max_suffix = min_len - prefix
-        while suffix < max_suffix and old_ids[old_len - 1 - suffix] == new_ids[new_len - 1 - suffix]:
-            suffix += 1
+        if common_count == 0 and old_len > 0 and new_len > 0:
+            self.set_rows(new_rows)
+            return
 
-        old_mid_end = old_len - suffix
-        new_mid_end = new_len - suffix
-        old_mid_len = old_mid_end - prefix
-        new_mid_len = new_mid_end - prefix
-        common_outer = prefix + suffix
-
-        if old_mid_len > 0 and new_mid_len > 0:
-            if common_outer == 0:
-                self.set_rows(new_rows)
-                return
-            reordered = len(set(old_ids[prefix:old_mid_end]) & set(new_ids[prefix:new_mid_end]))
-            if reordered > 0 and (old_mid_len + new_mid_len) > max(old_len, new_len):
-                self.set_rows(new_rows)
-                return
-
-        if prefix:
-            prefix_changed: list[int] = []
-            for idx in range(prefix):
-                if self._rows[idx] != new_rows[idx]:
-                    self._rows[idx] = new_rows[idx]
-                    prefix_changed.append(idx)
-            self._emit_changed_ranges(prefix_changed)
-
-        if old_mid_len > 0:
-            self.beginRemoveRows(QModelIndex(), prefix, old_mid_end - 1)
-            del self._rows[prefix:old_mid_end]
+        new_id_set = set(new_ids)
+        remove_indices = [idx for idx, rid in enumerate(old_ids) if rid not in new_id_set]
+        for start, end in reversed(self._group_contiguous_runs(remove_indices)):
+            self.beginRemoveRows(QModelIndex(), start, end)
+            del self._rows[start : end + 1]
             self._rebuild_id_index()
             self.endRemoveRows()
 
-        if new_mid_len > 0:
-            self.beginInsertRows(QModelIndex(), prefix, new_mid_end - 1)
-            self._rows[prefix:prefix] = new_rows[prefix:new_mid_end]
+        insert_indices = [idx for idx, rid in enumerate(new_ids) if rid not in old_pos]
+        for start, end in self._group_contiguous_runs(insert_indices):
+            self.beginInsertRows(QModelIndex(), start, end)
+            self._rows[start:start] = new_rows[start : end + 1]
             self._rebuild_id_index()
             self.endInsertRows()
 
-        if suffix:
-            suffix_changed: list[int] = []
-            for idx in range(new_mid_end, new_len):
-                if self._rows[idx] != new_rows[idx]:
-                    self._rows[idx] = new_rows[idx]
-                    suffix_changed.append(idx)
-            self._emit_changed_ranges(suffix_changed)
+        changed_indices: list[int] = []
+        for idx, new_row in enumerate(new_rows):
+            if self._rows[idx] != new_row:
+                self._rows[idx] = new_row
+                changed_indices.append(idx)
+        self._emit_changed_ranges(changed_indices)
 
     def clear(self) -> None:
         if not self._rows:
@@ -557,20 +551,29 @@ class ModelListView(QListView):
         if index.isValid():
             self.itemClicked.emit(_ModelRowProxy(self, index.row()))
 
-    def _capture_scroll_anchor(self) -> tuple[Hashable | None, int, int]:
+    def _capture_scroll_anchor(self) -> tuple[Hashable | None, int, int, bool]:
         sb = self.verticalScrollBar()
         scroll_val = sb.value() if sb is not None else 0
-        if scroll_val <= 0 or not self.isVisible():
-            return (None, 0, scroll_val)
+        if not self.isVisible() or self.count() == 0:
+            return (None, 0, scroll_val, False)
+        vp_rect = self.viewport().rect()
+        cur_row = self.currentRow()
+        if 0 <= cur_row < self.count():
+            cur_idx = self.proxy_model.index(cur_row, 0)
+            cur_rect = self.visualRect(cur_idx)
+            if cur_rect.isValid() and cur_rect.intersects(vp_rect):
+                cur_data = self.row_at_proxy(cur_row)
+                if cur_data is not None and cur_data.row_id is not None:
+                    return (cur_data.row_id, cur_rect.top(), scroll_val, True)
         anchor_idx = self.indexAt(QPoint(4, 4))
         if anchor_idx.isValid():
             anchor_row = self.row_at_proxy(anchor_idx.row())
             if anchor_row is not None and anchor_row.row_id is not None:
-                return (anchor_row.row_id, self.visualRect(anchor_idx).top(), scroll_val)
-        return (None, 0, scroll_val)
+                return (anchor_row.row_id, self.visualRect(anchor_idx).top(), scroll_val, False)
+        return (None, 0, scroll_val, False)
 
-    def _restore_scroll_anchor(self, anchor: tuple[Hashable | None, int, int]) -> None:
-        anchor_id, anchor_top, scroll_val = anchor
+    def _restore_scroll_anchor(self, anchor: tuple[Hashable | None, int, int, bool]) -> None:
+        anchor_id, anchor_top, scroll_val, is_selected_anchor = anchor
         sb = self.verticalScrollBar()
         if sb is None:
             return
@@ -578,10 +581,15 @@ class ModelListView(QListView):
             proxy_row = self.proxy_row_for_id(anchor_id)
             if proxy_row >= 0:
                 idx = self.proxy_model.index(proxy_row, 0)
-                new_top = self.visualRect(idx).top()
-                delta = new_top - anchor_top
+                new_rect = self.visualRect(idx)
+                delta = new_rect.top() - anchor_top
                 if delta != 0:
                     sb.setValue(sb.value() + delta)
+                if is_selected_anchor:
+                    vp_rect = self.viewport().rect()
+                    final_rect = self.visualRect(idx)
+                    if final_rect.isValid() and not final_rect.intersects(vp_rect):
+                        self.scrollTo(idx)
                 return
         if scroll_val > 0 or sb.value() != scroll_val:
             sb.setValue(min(scroll_val, sb.maximum()))

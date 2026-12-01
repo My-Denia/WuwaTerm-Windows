@@ -389,6 +389,60 @@ def test_review_list_model_apply_rows_incremental_updates_and_fallbacks(qapp) ->
         assert len(resets) == 1
         assert [model.row_at(i).row_id for i in range(4)] == ["d", "c", "b", "a"]
         assert model.row_for_id("d") == 0 and model.row_for_id("a") == 3
+
+        # Simultaneous head+tail insertion preserves monotonic common IDs without reset or breaking persistent indices.
+        from PySide6.QtCore import QPersistentModelIndex
+
+        model.set_rows(base)
+        persistent_b = QPersistentModelIndex(model.index(1, 0))
+        assert persistent_b.isValid() and persistent_b.row() == 1
+        resets.clear()
+        inserts.clear()
+        removes.clear()
+        data_changes.clear()
+        head_tail = [
+            ReviewRow(text="X", row_id="x", filter_keys=frozenset({"all"})),
+            *base,
+            ReviewRow(text="Y", row_id="y", filter_keys=frozenset({"all"})),
+        ]
+        model.apply_rows(head_tail)
+        assert resets == []
+        assert removes == []
+        assert inserts == [(0, 0), (5, 5)]
+        assert data_changes == []
+        assert persistent_b.isValid() and persistent_b.row() == 2
+        assert model.row_for_id("b") == 2 and model.row_for_id("y") == 5
+
+        # Mixed head/middle/tail inserts + middle deletes + payload updates preserve surviving persistent indices.
+        five = [
+            *base,
+            ReviewRow(text="E", row_id="e", filter_keys=frozenset({"all"})),
+        ]
+        model.set_rows(five)
+        persistent_a = QPersistentModelIndex(model.index(0, 0))
+        persistent_c = QPersistentModelIndex(model.index(2, 0))
+        persistent_e = QPersistentModelIndex(model.index(4, 0))
+        resets.clear()
+        inserts.clear()
+        removes.clear()
+        data_changes.clear()
+        mixed = [
+            ReviewRow(text="X", row_id="x", filter_keys=frozenset({"all"})),
+            replace(five[0], text="A_mod"),
+            ReviewRow(text="M", row_id="m", filter_keys=frozenset({"all"})),
+            five[2],
+            replace(five[4], text="E_mod"),
+            ReviewRow(text="Y", row_id="y", filter_keys=frozenset({"all"})),
+        ]
+        model.apply_rows(mixed)
+        assert resets == []
+        assert removes == [(3, 3), (1, 1)]
+        assert inserts == [(0, 0), (2, 2), (5, 5)]
+        assert data_changes == [(1, 1), (4, 4)]
+        assert persistent_a.isValid() and persistent_a.row() == 1
+        assert persistent_c.isValid() and persistent_c.row() == 3
+        assert persistent_e.isValid() and persistent_e.row() == 4
+        assert [model.row_at(i).row_id for i in range(6)] == ["x", "a", "m", "c", "e", "y"]
     finally:
         listing.close()
 
@@ -510,6 +564,81 @@ def test_model_list_view_apply_rows_preserves_identity_scroll_anchor_and_emits_o
         assert listing.currentRow() == -1
         assert listing.current_row_id() is None
         assert emitted == [-1]
+    finally:
+        listing.close()
+
+
+def test_scroll_anchor_at_top_keeps_selected_row_in_viewport_when_filter_inserts_preceding_rows(qapp) -> None:
+    listing = ModelListView()
+    listing.resize(260, 190)
+    listing.show()
+    qapp.processEvents()
+    resets: list[int] = []
+    listing.source_model.modelReset.connect(lambda: resets.append(1))
+    listing.proxy_model.modelReset.connect(lambda: resets.append(1))
+    try:
+        rows = [
+            ReviewRow(
+                text=f"Confirmed {i}\nVerified line {i}",
+                row_id=f"c{i}",
+                filter_keys=frozenset({"all", "confirmed"}),
+            )
+            for i in range(6)
+        ] + [
+            ReviewRow(
+                text=f"Unhandled {i}\nNeeds review {i}",
+                row_id=f"u{i}",
+                filter_keys=frozenset({"all", "unhandled", "pending"}),
+            )
+            for i in range(3)
+        ]
+        listing.set_rows(rows)
+        listing.set_filter_key("unhandled")
+        listing.setCurrentRow(0)
+        qapp.processEvents()
+        resets.clear()
+
+        # Scrollbar starts at top (value == 0) with u0 selected and visible at top of the 190px viewport.
+        assert listing.verticalScrollBar().value() == 0
+        assert listing.current_row_id() == "u0"
+        before_rect = listing.visualRect(listing.proxy_model.index(0, 0))
+        assert before_rect.intersects(listing.viewport().rect())
+
+        # Switching to "all" re-inserts 6 confirmed rows (~276px) above u0; u0 must stay inside the viewport.
+        listing.set_filter_key("all")
+        qapp.processEvents()
+        assert resets == []
+        assert listing.current_row_id() == "u0"
+        assert listing.currentRow() == 6
+        after_rect = listing.visualRect(listing.proxy_model.index(6, 0))
+        vp_rect = listing.viewport().rect()
+        assert after_rect.isValid()
+        assert after_rect.top() >= 0 and after_rect.bottom() <= vp_rect.bottom()
+        assert listing.verticalScrollBar().value() > 0
+
+        # Same guarantee when apply_rows() prepends preceding rows while scrollbar is at top.
+        listing.set_filter_key("unhandled")
+        listing.verticalScrollBar().setValue(0)
+        listing.setCurrentRow(0)
+        qapp.processEvents()
+        assert listing.verticalScrollBar().value() == 0
+        prepended = [
+            ReviewRow(
+                text=f"Prepended {i}\nPending line {i}",
+                row_id=f"p{i}",
+                filter_keys=frozenset({"all", "unhandled", "pending"}),
+            )
+            for i in range(6)
+        ] + rows
+        listing.apply_rows(prepended)
+        qapp.processEvents()
+        assert resets == []
+        assert listing.current_row_id() == "u0"
+        u0_proxy = listing.proxy_row_for_id("u0")
+        assert u0_proxy == 6
+        u0_rect = listing.visualRect(listing.proxy_model.index(u0_proxy, 0))
+        assert u0_rect.isValid()
+        assert u0_rect.top() >= 0 and u0_rect.bottom() <= listing.viewport().rect().bottom()
     finally:
         listing.close()
 

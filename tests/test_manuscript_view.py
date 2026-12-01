@@ -2903,3 +2903,77 @@ def test_term_group_header_height_expands_on_incremental_multiline_update(qapp) 
     finally:
         view.close()
         asyncio.run(client.aclose())
+
+
+def test_order_mode_filter_switch_from_top_keeps_selected_finding_in_viewport(qapp) -> None:
+    view = ManuscriptView(ApiClient(None))
+    try:
+        view.resize(1280, 520)
+        view.show()
+        parts_s = [f"条目{i}内容" for i in range(9)]
+        parts_t = [f"Entry{i} text" for i in range(9)]
+        source = "，".join(parts_s)
+        target = ", ".join(parts_t)
+        payload = empty_workfile()
+        payload.update(source=source, target=target, direction="en")
+        view._set_payload(payload)
+
+        findings = []
+        for i in range(9):
+            s_tok = f"条目{i}"
+            t_tok = f"Entry{i}"
+            s_pos = source.index(s_tok)
+            t_pos = target.index(t_tok)
+            findings.append({
+                "id": f"{s_pos}:{s_pos + len(s_tok)}:{s_tok}",
+                "rule_id": "review.term_pair",
+                "verdict": "verified_constraint" if i < 6 else "confirmed_conflict",
+                "source_span": {"start": s_pos, "end": s_pos + len(s_tok), "text": s_tok},
+                "target_span": {"start": t_pos, "end": t_pos + len(t_tok), "text": t_tok},
+                "candidates": [{
+                    "candidate_id": f"{i + 1:064x}",
+                    "zh": s_tok,
+                    "en": t_tok,
+                    "category": "item",
+                    "sources": [],
+                }],
+                "candidates_truncated": False,
+            })
+        digest = hashlib.sha256(b"order-top-anchor").hexdigest()
+        view._show_term_report({
+            "request_id": "order-top-anchor",
+            "source_revision": digest,
+            "target_revision": digest,
+            "rule_version": "review-v2",
+            "matcher_revision": "a" * 64,
+            "dictionary": {"schema_version": "1", "source_commit": "b" * 40, "term_count": 9, "revision": "c" * 64},
+            "coverage": {"evaluated": 9, "not_evaluated": 0, "rules": ["review.term_pair"]},
+            "findings": findings,
+            "truncated": False,
+        })
+        view.findings.setFixedHeight(190)
+        qapp.processEvents()
+
+        assert view._effective_term_view() == "order"
+        assert view.term_filter_combo.currentData() == "unhandled"
+        assert view.findings.count() == 3
+        assert view.findings.verticalScrollBar().value() == 0
+        assert view.current_finding_index() == 6
+
+        resets: list[int] = []
+        view.findings.source_model.modelReset.connect(lambda: resets.append(1))
+        view.findings.proxy_model.modelReset.connect(lambda: resets.append(1))
+
+        view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
+        qapp.processEvents()
+
+        assert resets == []
+        assert view.findings.count() == 9
+        assert view.current_finding_index() == 6
+        assert view.findings.currentRow() == 6
+        rect = view.findings.visualRect(view.findings.proxy_model.index(6, 0))
+        vp = view.findings.viewport().rect()
+        assert rect.isValid()
+        assert rect.top() >= 0 and rect.bottom() <= vp.bottom()
+    finally:
+        view.close()
