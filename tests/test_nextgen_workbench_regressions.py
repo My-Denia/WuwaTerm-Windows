@@ -305,3 +305,397 @@ def test_review_list_model_and_view_stable_row_id_and_proxy_mapping(qapp) -> Non
         assert listing.current_row_id() is None
     finally:
         listing.close()
+
+
+def test_review_list_model_apply_rows_incremental_updates_and_fallbacks(qapp) -> None:
+    from dataclasses import replace
+
+    listing = ModelListView()
+    model = listing.source_model
+    resets: list[int] = []
+    data_changes: list[tuple[int, int]] = []
+    inserts: list[tuple[int, int]] = []
+    removes: list[tuple[int, int]] = []
+    model.modelReset.connect(lambda: resets.append(1))
+    model.dataChanged.connect(lambda tl, br, *_a: data_changes.append((tl.row(), br.row())))
+    model.rowsInserted.connect(lambda _p, first, last: inserts.append((first, last)))
+    model.rowsRemoved.connect(lambda _p, first, last: removes.append((first, last)))
+    try:
+        base = [
+            ReviewRow(text="A", row_id="a", filter_keys=frozenset({"all"})),
+            ReviewRow(text="B", row_id="b", filter_keys=frozenset({"all"})),
+            ReviewRow(text="C", row_id="c", filter_keys=frozenset({"all"})),
+            ReviewRow(text="D", row_id="d", filter_keys=frozenset({"all"})),
+        ]
+        model.set_rows(base)
+        resets.clear()
+        data_changes.clear()
+        inserts.clear()
+        removes.clear()
+
+        # No-op apply emits nothing.
+        model.apply_rows(list(base))
+        assert resets == [] and data_changes == [] and inserts == [] and removes == []
+
+        # Same ID order merges contiguous changes into minimal dataChanged ranges with zero reset.
+        updated = [
+            replace(base[0], text="A1"),
+            base[1],
+            replace(base[2], text="C1"),
+            replace(base[3], text="D1"),
+        ]
+        model.apply_rows(updated)
+        assert resets == [] and inserts == [] and removes == []
+        assert data_changes == [(0, 0), (2, 3)]
+        assert [model.row_at(i).text for i in range(4)] == ["A1", "B", "C1", "D1"]
+
+        # Middle remove/insert preserves common prefix and suffix with zero reset.
+        data_changes.clear()
+        spliced = [
+            replace(updated[0], text="A2"),
+            ReviewRow(text="X", row_id="x", filter_keys=frozenset({"all"})),
+            ReviewRow(text="Y", row_id="y", filter_keys=frozenset({"all"})),
+            replace(updated[3], text="D2"),
+        ]
+        model.apply_rows(spliced)
+        assert resets == []
+        assert removes == [(1, 2)]
+        assert inserts == [(1, 2)]
+        assert data_changes == [(0, 0), (3, 3)]
+        assert model.row_for_id("x") == 1 and model.row_for_id("y") == 2 and model.row_for_id("b") == -1
+
+        # Missing row_id falls back to reset.
+        resets.clear()
+        model.apply_rows([ReviewRow(text="NoID", row_id=None), spliced[1]])
+        assert len(resets) == 1
+        assert model.rowCount() == 2
+
+        # Duplicate row_id falls back to reset.
+        model.set_rows(base)
+        resets.clear()
+        model.apply_rows([
+            ReviewRow(text="Dup1", row_id="dup"),
+            ReviewRow(text="Dup2", row_id="dup"),
+        ])
+        assert len(resets) == 1
+        assert model.rowCount() == 2
+
+        # Major reorder falls back to reset.
+        model.set_rows(base)
+        resets.clear()
+        inserts.clear()
+        removes.clear()
+        model.apply_rows(list(reversed(base)))
+        assert len(resets) == 1
+        assert [model.row_at(i).row_id for i in range(4)] == ["d", "c", "b", "a"]
+        assert model.row_for_id("d") == 0 and model.row_for_id("a") == 3
+
+        # Simultaneous head+tail insertion preserves monotonic common IDs without reset or breaking persistent indices.
+        from PySide6.QtCore import QPersistentModelIndex
+
+        model.set_rows(base)
+        persistent_b = QPersistentModelIndex(model.index(1, 0))
+        assert persistent_b.isValid() and persistent_b.row() == 1
+        resets.clear()
+        inserts.clear()
+        removes.clear()
+        data_changes.clear()
+        head_tail = [
+            ReviewRow(text="X", row_id="x", filter_keys=frozenset({"all"})),
+            *base,
+            ReviewRow(text="Y", row_id="y", filter_keys=frozenset({"all"})),
+        ]
+        model.apply_rows(head_tail)
+        assert resets == []
+        assert removes == []
+        assert inserts == [(0, 0), (5, 5)]
+        assert data_changes == []
+        assert persistent_b.isValid() and persistent_b.row() == 2
+        assert model.row_for_id("b") == 2 and model.row_for_id("y") == 5
+
+        # Mixed head/middle/tail inserts + middle deletes + payload updates preserve surviving persistent indices.
+        five = [
+            *base,
+            ReviewRow(text="E", row_id="e", filter_keys=frozenset({"all"})),
+        ]
+        model.set_rows(five)
+        persistent_a = QPersistentModelIndex(model.index(0, 0))
+        persistent_c = QPersistentModelIndex(model.index(2, 0))
+        persistent_e = QPersistentModelIndex(model.index(4, 0))
+        resets.clear()
+        inserts.clear()
+        removes.clear()
+        data_changes.clear()
+        mixed = [
+            ReviewRow(text="X", row_id="x", filter_keys=frozenset({"all"})),
+            replace(five[0], text="A_mod"),
+            ReviewRow(text="M", row_id="m", filter_keys=frozenset({"all"})),
+            five[2],
+            replace(five[4], text="E_mod"),
+            ReviewRow(text="Y", row_id="y", filter_keys=frozenset({"all"})),
+        ]
+        model.apply_rows(mixed)
+        assert resets == []
+        assert removes == [(3, 3), (1, 1)]
+        assert inserts == [(0, 0), (2, 2), (5, 5)]
+        assert data_changes == [(1, 1), (4, 4)]
+        assert persistent_a.isValid() and persistent_a.row() == 1
+        assert persistent_c.isValid() and persistent_c.row() == 3
+        assert persistent_e.isValid() and persistent_e.row() == 4
+        assert [model.row_at(i).row_id for i in range(6)] == ["x", "a", "m", "c", "e", "y"]
+    finally:
+        listing.close()
+
+
+def test_review_list_apply_rows_re_evaluates_filter_keys_and_relayouts_multiline_height(qapp) -> None:
+    from dataclasses import replace
+
+    listing = ModelListView()
+    listing.resize(240, 360)
+    listing.show()
+    qapp.processEvents()
+    src_resets: list[int] = []
+    proxy_resets: list[int] = []
+    listing.source_model.modelReset.connect(lambda: src_resets.append(1))
+    listing.proxy_model.modelReset.connect(lambda: proxy_resets.append(1))
+    try:
+        rows = [
+            ReviewRow(text="Short line", row_id="r0", filter_keys=frozenset({"all", "pending"})),
+            ReviewRow(text="Second line", row_id="r1", filter_keys=frozenset({"all", "confirmed"})),
+        ]
+        listing.set_rows(rows)
+        listing.set_filter_key("pending")
+        qapp.processEvents()
+        src_resets.clear()
+        proxy_resets.clear()
+        assert listing.count() == 1
+        assert listing.row_at_proxy(0).row_id == "r0"
+
+        rect0_before = listing.visualRect(listing.proxy_model.index(0, 0))
+        long_text = (
+            "Line 1 header\n"
+            "Line 2 wraps across multiple lines inside the 240px review list viewport without truncation\n"
+            "Line 3 trailing note"
+        )
+        # Grow r0 to multi-line AND admit r1 into "pending" via apply_rows (zero reset).
+        listing.apply_rows([
+            replace(rows[0], text=long_text),
+            replace(rows[1], filter_keys=frozenset({"all", "pending"})),
+        ])
+        qapp.processEvents()
+        assert src_resets == [] and proxy_resets == []
+        assert listing.count() == 2
+        assert [listing.row_at_proxy(i).row_id for i in range(2)] == ["r0", "r1"]
+
+        rect0_after = listing.visualRect(listing.proxy_model.index(0, 0))
+        rect1_after = listing.visualRect(listing.proxy_model.index(1, 0))
+        hint0 = listing.sizeHintForRow(0)
+        assert rect0_after.height() > rect0_before.height()
+        assert rect0_after.height() >= hint0
+        assert rect1_after.top() >= rect0_after.bottom() + 1
+
+        # Remove r0 from "pending" via filter_keys change: proxy drops it without reset.
+        listing.apply_rows([
+            replace(rows[0], text=long_text, filter_keys=frozenset({"all", "confirmed"})),
+            replace(rows[1], filter_keys=frozenset({"all", "pending"})),
+        ])
+        qapp.processEvents()
+        assert src_resets == [] and proxy_resets == []
+        assert listing.count() == 1
+        assert listing.row_at_proxy(0).row_id == "r1"
+    finally:
+        listing.close()
+
+
+def test_model_list_view_apply_rows_preserves_identity_scroll_anchor_and_emits_once(qapp) -> None:
+    from PySide6.QtCore import QPoint
+
+    listing = ModelListView()
+    listing.resize(260, 180)
+    listing.show()
+    qapp.processEvents()
+    emitted: list[int] = []
+    resets: list[int] = []
+    listing.currentRowChanged.connect(emitted.append)
+    listing.source_model.modelReset.connect(lambda: resets.append(1))
+    try:
+        rows = [
+            ReviewRow(text=f"Row {i}\nDetail {i}", row_id=f"r{i}", filter_keys=frozenset({"all"}))
+            for i in range(40)
+        ]
+        listing.set_rows(rows)
+        listing.setCurrentRow(20)
+        qapp.processEvents()
+        # Scroll so r10 is near the top of the viewport, distinct from the selected r20.
+        r10_rect = listing.visualRect(listing.proxy_model.index(10, 0))
+        sb = listing.verticalScrollBar()
+        sb.setValue(sb.value() + r10_rect.top() + 8)
+        qapp.processEvents()
+
+        anchor_idx = listing.indexAt(QPoint(4, 4))
+        assert anchor_idx.isValid()
+        anchor_id = listing.row_at_proxy(anchor_idx.row()).row_id
+        anchor_top_before = listing.visualRect(anchor_idx).top()
+
+        emitted.clear()
+        resets.clear()
+        prepended = [
+            ReviewRow(text=f"New {k}\nHeader {k}", row_id=f"new{k}", filter_keys=frozenset({"all"}))
+            for k in range(3)
+        ] + rows
+        listing.apply_rows(prepended)
+        qapp.processEvents()
+
+        assert resets == []
+        assert listing.current_row_id() == "r20"
+        assert listing.currentRow() == 23
+        # Exactly one valid notification (no intermediate -1).
+        assert emitted == [23]
+        new_anchor_proxy = listing.proxy_row_for_id(anchor_id)
+        assert new_anchor_proxy >= 0
+        anchor_top_after = listing.visualRect(listing.proxy_model.index(new_anchor_proxy, 0)).top()
+        assert abs(anchor_top_after - anchor_top_before) <= 2
+
+        # Removing the selected row clears selection cleanly with a single -1 notification.
+        emitted.clear()
+        without_r20 = [r for r in prepended if r.row_id != "r20"]
+        listing.apply_rows(without_r20)
+        qapp.processEvents()
+        assert listing.currentRow() == -1
+        assert listing.current_row_id() is None
+        assert emitted == [-1]
+    finally:
+        listing.close()
+
+
+def test_scroll_anchor_at_top_keeps_selected_row_in_viewport_when_filter_inserts_preceding_rows(qapp) -> None:
+    listing = ModelListView()
+    listing.resize(260, 190)
+    listing.show()
+    qapp.processEvents()
+    resets: list[int] = []
+    listing.source_model.modelReset.connect(lambda: resets.append(1))
+    listing.proxy_model.modelReset.connect(lambda: resets.append(1))
+    try:
+        rows = [
+            ReviewRow(
+                text=f"Confirmed {i}\nVerified line {i}",
+                row_id=f"c{i}",
+                filter_keys=frozenset({"all", "confirmed"}),
+            )
+            for i in range(6)
+        ] + [
+            ReviewRow(
+                text=f"Unhandled {i}\nNeeds review {i}",
+                row_id=f"u{i}",
+                filter_keys=frozenset({"all", "unhandled", "pending"}),
+            )
+            for i in range(3)
+        ]
+        listing.set_rows(rows)
+        listing.set_filter_key("unhandled")
+        listing.setCurrentRow(0)
+        qapp.processEvents()
+        resets.clear()
+
+        # Scrollbar starts at top (value == 0) with u0 selected and visible at top of the 190px viewport.
+        assert listing.verticalScrollBar().value() == 0
+        assert listing.current_row_id() == "u0"
+        before_rect = listing.visualRect(listing.proxy_model.index(0, 0))
+        assert before_rect.intersects(listing.viewport().rect())
+
+        # Switching to "all" re-inserts 6 confirmed rows (~276px) above u0; u0 must stay inside the viewport.
+        listing.set_filter_key("all")
+        qapp.processEvents()
+        assert resets == []
+        assert listing.current_row_id() == "u0"
+        assert listing.currentRow() == 6
+        after_rect = listing.visualRect(listing.proxy_model.index(6, 0))
+        vp_rect = listing.viewport().rect()
+        assert after_rect.isValid()
+        assert after_rect.top() >= 0 and after_rect.bottom() <= vp_rect.bottom()
+        assert listing.verticalScrollBar().value() > 0
+
+        # Same guarantee when apply_rows() prepends preceding rows while scrollbar is at top.
+        listing.set_filter_key("unhandled")
+        listing.verticalScrollBar().setValue(0)
+        listing.setCurrentRow(0)
+        qapp.processEvents()
+        assert listing.verticalScrollBar().value() == 0
+        prepended = [
+            ReviewRow(
+                text=f"Prepended {i}\nPending line {i}",
+                row_id=f"p{i}",
+                filter_keys=frozenset({"all", "unhandled", "pending"}),
+            )
+            for i in range(6)
+        ] + rows
+        listing.apply_rows(prepended)
+        qapp.processEvents()
+        assert resets == []
+        assert listing.current_row_id() == "u0"
+        u0_proxy = listing.proxy_row_for_id("u0")
+        assert u0_proxy == 6
+        u0_rect = listing.visualRect(listing.proxy_model.index(u0_proxy, 0))
+        assert u0_rect.isValid()
+        assert u0_rect.top() >= 0 and u0_rect.bottom() <= listing.viewport().rect().bottom()
+    finally:
+        listing.close()
+
+
+def test_model_list_view_emitted_row_stays_synced_during_block_signals(qapp) -> None:
+    listing = ModelListView()
+    emitted: list[int] = []
+    listing.currentRowChanged.connect(emitted.append)
+    try:
+        rows = [
+            ReviewRow(text="A", row_id="a", filter_keys=frozenset({"all", "fa"})),
+            ReviewRow(text="B", row_id="b", filter_keys=frozenset({"all", "fb"})),
+            ReviewRow(text="C", row_id="c", filter_keys=frozenset({"all", "fb"})),
+        ]
+        listing.set_rows(rows)
+        listing.setCurrentRow(0)
+        assert emitted == [0]
+        emitted.clear()
+
+        # 1. setCurrentRow during blockSignals updates _emitted_row without emitting.
+        listing.blockSignals(True)
+        listing.setCurrentRow(2)
+        listing.blockSignals(False)
+        assert emitted == []
+        assert listing.currentRow() == 2
+        assert listing._emitted_row == 2
+        # Selecting row 0 afterwards must emit 0 (not be dropped by stale _emitted_row).
+        listing.setCurrentRow(0)
+        assert emitted == [0]
+        emitted.clear()
+
+        # 2. apply_rows shifting the selected row during blockSignals updates _emitted_row.
+        listing.blockSignals(True)
+        listing.apply_rows([
+            ReviewRow(text="Z", row_id="z", filter_keys=frozenset({"all", "fa"})),
+            *rows,
+        ])
+        listing.blockSignals(False)
+        assert emitted == []
+        assert listing.currentRow() == 1
+        assert listing._emitted_row == 1
+        listing.setCurrentRow(0)
+        assert emitted == [0]
+        emitted.clear()
+
+        # 3. set_filter_key removing the selected row during blockSignals clears current and syncs _emitted_row.
+        listing.set_rows(rows)
+        listing.setCurrentRow(0)
+        emitted.clear()
+        listing.blockSignals(True)
+        listing.set_filter_key("fb")
+        listing.blockSignals(False)
+        assert emitted == []
+        assert listing.currentRow() == -1
+        assert listing._emitted_row == -1
+        # Selecting proxy row 0 or 1 after unblocking must emit cleanly.
+        listing.setCurrentRow(1)
+        assert emitted == [1]
+    finally:
+        listing.close()

@@ -18,7 +18,9 @@ from typing import Any
 from PySide6.QtCore import (
     QAbstractListModel,
     QEvent,
+    QItemSelectionModel,
     QModelIndex,
+    QPoint,
     QRect,
     QSize,
     QSortFilterProxyModel,
@@ -89,6 +91,102 @@ class ReviewListModel(QAbstractListModel):
         self._rebuild_id_index()
         self.endResetModel()
 
+    @staticmethod
+    def _validate_unique_ids(rows: Sequence[ReviewRow]) -> list[Hashable] | None:
+        ids: list[Hashable] = []
+        seen: set[Hashable] = set()
+        for row in rows:
+            rid = row.row_id
+            if rid is None or rid in seen:
+                return None
+            seen.add(rid)
+            ids.append(rid)
+        return ids
+
+    @staticmethod
+    def _group_contiguous_runs(indices: Sequence[int]) -> list[tuple[int, int]]:
+        if not indices:
+            return []
+        runs: list[tuple[int, int]] = []
+        start = prev = indices[0]
+        for idx in indices[1:]:
+            if idx == prev + 1:
+                prev = idx
+            else:
+                runs.append((start, prev))
+                start = prev = idx
+        runs.append((start, prev))
+        return runs
+
+    def _emit_changed_ranges(self, indices: Sequence[int]) -> None:
+        for start, end in self._group_contiguous_runs(indices):
+            self.dataChanged.emit(self.index(start, 0), self.index(end, 0))
+
+    def apply_rows(self, rows: Sequence[ReviewRow]) -> None:
+        """Incrementally update rows by stable ``row_id``, falling back to reset when needed."""
+        new_rows = list(rows)
+        old_rows = self._rows
+        if not old_rows and not new_rows:
+            return
+
+        old_ids = self._validate_unique_ids(old_rows)
+        new_ids = self._validate_unique_ids(new_rows)
+        if old_ids is None or new_ids is None:
+            self.set_rows(new_rows)
+            return
+
+        if old_ids == new_ids:
+            changed: list[int] = []
+            for idx, (old_row, new_row) in enumerate(zip(old_rows, new_rows)):
+                if old_row != new_row:
+                    self._rows[idx] = new_row
+                    changed.append(idx)
+            self._emit_changed_ranges(changed)
+            return
+
+        old_len = len(old_ids)
+        new_len = len(new_ids)
+        old_pos = self._row_id_to_index
+        if len(old_pos) != old_len:
+            old_pos = {rid: idx for idx, rid in enumerate(old_ids)}
+
+        last_old_idx = -1
+        common_count = 0
+        for rid in new_ids:
+            old_idx = old_pos.get(rid)
+            if old_idx is not None:
+                if old_idx < last_old_idx:
+                    self.set_rows(new_rows)
+                    return
+                last_old_idx = old_idx
+                common_count += 1
+
+        if common_count == 0 and old_len > 0 and new_len > 0:
+            self.set_rows(new_rows)
+            return
+
+        new_id_set = set(new_ids)
+        remove_indices = [idx for idx, rid in enumerate(old_ids) if rid not in new_id_set]
+        for start, end in reversed(self._group_contiguous_runs(remove_indices)):
+            self.beginRemoveRows(QModelIndex(), start, end)
+            del self._rows[start : end + 1]
+            self._rebuild_id_index()
+            self.endRemoveRows()
+
+        insert_indices = [idx for idx, rid in enumerate(new_ids) if rid not in old_pos]
+        for start, end in self._group_contiguous_runs(insert_indices):
+            self.beginInsertRows(QModelIndex(), start, end)
+            self._rows[start:start] = new_rows[start : end + 1]
+            self._rebuild_id_index()
+            self.endInsertRows()
+
+        changed_indices: list[int] = []
+        for idx, new_row in enumerate(new_rows):
+            if self._rows[idx] != new_row:
+                self._rows[idx] = new_row
+                changed_indices.append(idx)
+        self._emit_changed_ranges(changed_indices)
+
     def clear(self) -> None:
         if not self._rows:
             return
@@ -153,6 +251,12 @@ class ReviewFilterProxyModel(QSortFilterProxyModel):
         super().__init__(parent)
         self._filter_key: str | None = None
         self._sorted = False
+        self._review_source: ReviewListModel | None = None
+        self.setDynamicSortFilter(True)
+
+    def setSourceModel(self, sourceModel) -> None:  # noqa: N802
+        self._review_source = sourceModel if isinstance(sourceModel, ReviewListModel) else None
+        super().setSourceModel(sourceModel)
 
     def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder) -> None:
         self._sorted = column >= 0
@@ -168,19 +272,26 @@ class ReviewFilterProxyModel(QSortFilterProxyModel):
         normalized = None if key in (None, "all") else key
         if normalized == self._filter_key:
             return
-        self._filter_key = normalized
-        self.invalidateFilter()
+        if hasattr(self, "beginFilterChange") and hasattr(self, "endFilterChange"):
+            self.beginFilterChange()
+            self._filter_key = normalized
+            self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
+        else:
+            self._filter_key = normalized
+            self.invalidateFilter()
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:  # noqa: N802
-        if self._filter_key is None:
+        key = self._filter_key
+        if key is None:
             return True
-        source = self.sourceModel()
-        if not isinstance(source, ReviewListModel):
-            return True
-        row = source.row_at(source_row)
-        if row is None:
-            return False
-        return self._filter_key in row.filter_keys
+        source = self._review_source
+        if source is None:
+            raw = self.sourceModel()
+            if not isinstance(raw, ReviewListModel):
+                return True
+            source = raw
+        rows = source._rows
+        return 0 <= source_row < len(rows) and key in rows[source_row].filter_keys
 
 
 class CachedRowDelegate(QStyledItemDelegate):
@@ -316,6 +427,8 @@ class ModelListView(QListView):
         self.setItemDelegate(self.row_delegate)
         self.fit_rows = fit_rows
         self._emitted_row = -1
+        self._suppress_current_signal = False
+        self._structural_depth = 0
         self.setWordWrap(True)
         self.setTextElideMode(Qt.TextElideMode.ElideNone)
         self.setUniformItemSizes(False)
@@ -324,6 +437,13 @@ class ModelListView(QListView):
         self.setVerticalScrollMode(QListView.ScrollMode.ScrollPerPixel)
         self.selectionModel().currentChanged.connect(self._on_current_changed)
         self.clicked.connect(self._on_clicked)
+        self.proxy_model.rowsAboutToBeRemoved.connect(self._on_proxy_about_to_change)
+        self.proxy_model.rowsAboutToBeInserted.connect(self._on_proxy_about_to_change)
+        self.proxy_model.modelAboutToBeReset.connect(self._on_proxy_about_to_change)
+        self.proxy_model.rowsRemoved.connect(self._on_proxy_changed)
+        self.proxy_model.rowsInserted.connect(self._on_proxy_changed)
+        self.proxy_model.modelReset.connect(self._on_proxy_changed)
+        self.proxy_model.dataChanged.connect(self._on_proxy_data_changed)
 
     def _is_identity_proxy(self) -> bool:
         return self.proxy_model.is_identity_mapping()
@@ -394,8 +514,35 @@ class ModelListView(QListView):
         proxy_row = self.proxy_row_for_id(row_id)
         return proxy_row >= 0 and not self.isRowHidden(proxy_row)
 
+    def _on_proxy_about_to_change(self, *_args) -> None:
+        self._structural_depth += 1
+
+    def _on_proxy_changed(self, *_args) -> None:
+        self._structural_depth = max(0, self._structural_depth - 1)
+        if self._structural_depth == 0 and not self._suppress_current_signal:
+            self._reconcile_current_row()
+        if self.fit_rows:
+            self.fit_height()
+
+    def _on_proxy_data_changed(self, _top_left: QModelIndex, _bottom_right: QModelIndex, _roles=None) -> None:
+        self.scheduleDelayedItemsLayout()
+        if self.fit_rows:
+            self.fit_height()
+
+    def _reconcile_current_row(self) -> None:
+        row = self.currentRow()
+        if row != self._emitted_row:
+            self._emitted_row = row
+            if not self.signalsBlocked():
+                self.currentRowChanged.emit(row)
+
     def _on_current_changed(self, current: QModelIndex, _previous: QModelIndex) -> None:
+        if self._suppress_current_signal or self._structural_depth > 0:
+            return
         row = current.row() if current.isValid() else -1
+        if self.signalsBlocked():
+            self._emitted_row = row
+            return
         if row != self._emitted_row:
             self._emitted_row = row
             self.currentRowChanged.emit(row)
@@ -404,23 +551,128 @@ class ModelListView(QListView):
         if index.isValid():
             self.itemClicked.emit(_ModelRowProxy(self, index.row()))
 
+    def _capture_scroll_anchor(self) -> tuple[Hashable | None, int, int, bool]:
+        sb = self.verticalScrollBar()
+        scroll_val = sb.value() if sb is not None else 0
+        if not self.isVisible() or self.count() == 0:
+            return (None, 0, scroll_val, False)
+        vp_rect = self.viewport().rect()
+        cur_row = self.currentRow()
+        if 0 <= cur_row < self.count():
+            cur_idx = self.proxy_model.index(cur_row, 0)
+            cur_rect = self.visualRect(cur_idx)
+            if cur_rect.isValid() and cur_rect.intersects(vp_rect):
+                cur_data = self.row_at_proxy(cur_row)
+                if cur_data is not None and cur_data.row_id is not None:
+                    return (cur_data.row_id, cur_rect.top(), scroll_val, True)
+        anchor_idx = self.indexAt(QPoint(4, 4))
+        if anchor_idx.isValid():
+            anchor_row = self.row_at_proxy(anchor_idx.row())
+            if anchor_row is not None and anchor_row.row_id is not None:
+                return (anchor_row.row_id, self.visualRect(anchor_idx).top(), scroll_val, False)
+        return (None, 0, scroll_val, False)
+
+    def _restore_scroll_anchor(self, anchor: tuple[Hashable | None, int, int, bool]) -> None:
+        anchor_id, anchor_top, scroll_val, is_selected_anchor = anchor
+        sb = self.verticalScrollBar()
+        if sb is None:
+            return
+        if anchor_id is not None:
+            proxy_row = self.proxy_row_for_id(anchor_id)
+            if proxy_row >= 0:
+                idx = self.proxy_model.index(proxy_row, 0)
+                new_rect = self.visualRect(idx)
+                delta = new_rect.top() - anchor_top
+                if delta != 0:
+                    sb.setValue(sb.value() + delta)
+                if is_selected_anchor:
+                    vp_rect = self.viewport().rect()
+                    final_rect = self.visualRect(idx)
+                    if final_rect.isValid() and not final_rect.intersects(vp_rect):
+                        self.scrollTo(idx)
+                return
+        if scroll_val > 0 or sb.value() != scroll_val:
+            sb.setValue(min(scroll_val, sb.maximum()))
+
+    def _select_proxy_row_without_scroll(self, proxy_row: int) -> None:
+        if 0 <= proxy_row < self.count():
+            idx = self.proxy_model.index(proxy_row, 0)
+            self.selectionModel().setCurrentIndex(
+                idx,
+                QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Current,
+            )
+        else:
+            self.clearSelection()
+            self.setCurrentIndex(QModelIndex())
+
     # -- Model/View bulk API ------------------------------------------------
 
     def set_rows(self, rows: Sequence[ReviewRow]) -> None:
-        self._emitted_row = -1
-        self.source_model.set_rows(rows)
-        self.clearSelection()
-        self.setCurrentIndex(QModelIndex())
+        prev_suppress = self._suppress_current_signal
+        self._suppress_current_signal = True
+        try:
+            self._emitted_row = -1
+            self.source_model.set_rows(rows)
+            self.clearSelection()
+            self.setCurrentIndex(QModelIndex())
+        finally:
+            self._suppress_current_signal = prev_suppress
         if self.fit_rows:
             self.fit_height()
+
+    def apply_rows(self, rows: Sequence[ReviewRow]) -> None:
+        """Apply rows incrementally, preserving selected row identity and scroll anchor."""
+        prev_row_id = self.current_row_id()
+        prev_emitted = self._emitted_row
+        anchor = self._capture_scroll_anchor()
+        prev_suppress = self._suppress_current_signal
+        self._suppress_current_signal = True
+        try:
+            self.source_model.apply_rows(rows)
+            if prev_row_id is not None:
+                self._select_proxy_row_without_scroll(self.proxy_row_for_id(prev_row_id))
+            else:
+                self.clearSelection()
+                self.setCurrentIndex(QModelIndex())
+            self._restore_scroll_anchor(anchor)
+        finally:
+            self._suppress_current_signal = prev_suppress
+        if self.fit_rows:
+            self.fit_height()
+        final_row = self.currentRow()
+        self._emitted_row = final_row
+        if final_row != prev_emitted and not self.signalsBlocked():
+            self.currentRowChanged.emit(final_row)
 
     def update_row(self, row: int, item: ReviewRow) -> None:
         self.source_model.update_row(row, item)
 
     def set_filter_key(self, key: str | None) -> None:
-        self.proxy_model.set_filter_key(key)
+        normalized = None if key in (None, "all") else key
+        if normalized == self.proxy_model.filter_key():
+            return
+        prev_row_id = self.current_row_id()
+        prev_row = self.currentRow()
+        prev_emitted = self._emitted_row
+        anchor = self._capture_scroll_anchor()
+        prev_suppress = self._suppress_current_signal
+        self._suppress_current_signal = True
+        try:
+            self.proxy_model.set_filter_key(key)
+            if prev_row_id is not None:
+                self._select_proxy_row_without_scroll(self.proxy_row_for_id(prev_row_id))
+            elif prev_row < 0:
+                self.clearSelection()
+                self.setCurrentIndex(QModelIndex())
+            self._restore_scroll_anchor(anchor)
+        finally:
+            self._suppress_current_signal = prev_suppress
         if self.fit_rows:
             self.fit_height()
+        final_row = self.currentRow()
+        self._emitted_row = final_row
+        if final_row != prev_emitted and not self.signalsBlocked():
+            self.currentRowChanged.emit(final_row)
 
     # -- Convenience row API (compatible with existing view & test callers) -
 
@@ -434,6 +686,13 @@ class ModelListView(QListView):
     def setCurrentRow(self, row: int) -> None:  # noqa: N802
         if 0 <= row < self.count():
             idx = self.proxy_model.index(row, 0)
+            if self.currentRow() == row and self.selectionModel().isSelected(idx):
+                if self.signalsBlocked():
+                    self._emitted_row = row
+                elif self._emitted_row != row:
+                    self._emitted_row = row
+                    self.currentRowChanged.emit(row)
+                return
             self.setCurrentIndex(idx)
             if self.signalsBlocked():
                 self._emitted_row = row
