@@ -2601,3 +2601,305 @@ def test_group_header_aux_data_stores_first_row_id_and_jumps_to_first_occurrence
     finally:
         view.close()
         asyncio.run(client.aclose())
+
+
+def _make_d2_multi_status_scenario(qapp):
+    """Long manuscript with confirmed, pending/inconsistent, and not_evaluated term groups."""
+    c_cam = {"candidate_id": "1" * 64, "zh": "椿", "en": "Camellya", "category": "resonator", "sources": []}
+    c_red = {"candidate_id": "2" * 64, "zh": "红椿蕊", "en": "Red Camellia", "category": "item", "sources": []}
+    c_jin = {"candidate_id": "3" * 64, "zh": "今汐", "en": "Jinhsi", "category": "resonator", "sources": []}
+    c_echo = {"candidate_id": "4" * 64, "zh": "声骸", "en": "Echo", "category": "core_term", "sources": []}
+
+    p0_s = "序章启幕，今汐立于高台。" + "星辰映照长夜。" * 140
+    p0_t = "Prologue opens, Jinhsi stood on the terrace. " + "Stars lit the long night. " * 45
+    p1_s = "庭院深处，枝头垂着红椿蕊。" + "风声轻拂古道。" * 140
+    p1_t = "Deep in the courtyard, Red Petal hung from the branch. " + "Wind brushed the old road. " * 45
+    p2_s = "雨后清晨，椿静静走过回廊。" + "露水落在青石上。" * 140
+    p2_t = "After the morning rain, Camelia walked through the hall. " + "Dew fell on the stone. " * 45
+    p3_s = "夜色将尽，椿再次望向远山，声骸微鸣。" + "林间晚风吹过。" * 140
+    p3_t = "As night faded, Camellya looked toward the distant hills, unheard sound. " + "Evening breeze blew. " * 45
+
+    def seg_findings(s_core: str, t_core: str) -> list[dict]:
+        items: list[dict] = []
+        if "今汐" in s_core and "Jinhsi" in t_core:
+            s0, t0 = s_core.index("今汐"), t_core.index("Jinhsi")
+            items.append({
+                "id": f"{s0}:{s0 + 2}:今汐",
+                "rule_id": "review.term_pair",
+                "verdict": "verified_constraint",
+                "source_span": {"start": s0, "end": s0 + 2, "text": "今汐"},
+                "target_span": {"start": t0, "end": t0 + 6, "text": "Jinhsi"},
+                "candidates": [c_jin],
+                "candidates_truncated": False,
+            })
+        if "红椿蕊" in s_core and "Red Petal" in t_core:
+            s0, t0 = s_core.index("红椿蕊"), t_core.index("Red Petal")
+            items.append({
+                "id": f"{s0}:{s0 + 3}:红椿蕊",
+                "rule_id": "review.term_pair",
+                "verdict": "needs_review",
+                "source_span": {"start": s0, "end": s0 + 3, "text": "红椿蕊"},
+                "target_span": {"start": t0, "end": t0 + 9, "text": "Red Petal"},
+                "candidates": [c_red],
+                "candidates_truncated": False,
+            })
+        if "椿" in s_core and "红椿蕊" not in s_core:
+            s0 = s_core.index("椿")
+            if "Camelia" in t_core:
+                t0 = t_core.index("Camelia")
+                items.append({
+                    "id": f"{s0}:{s0 + 1}:椿",
+                    "rule_id": "review.term_pair",
+                    "verdict": "confirmed_conflict",
+                    "source_span": {"start": s0, "end": s0 + 1, "text": "椿"},
+                    "target_span": {"start": t0, "end": t0 + 7, "text": "Camelia"},
+                    "candidates": [c_cam],
+                    "candidates_truncated": False,
+                })
+            elif "Camellya" in t_core:
+                t0 = t_core.index("Camellya")
+                items.append({
+                    "id": f"{s0}:{s0 + 1}:椿",
+                    "rule_id": "review.term_pair",
+                    "verdict": "verified_constraint",
+                    "source_span": {"start": s0, "end": s0 + 1, "text": "椿"},
+                    "target_span": {"start": t0, "end": t0 + 8, "text": "Camellya"},
+                    "candidates": [c_cam],
+                    "candidates_truncated": False,
+                })
+        if "声骸" in s_core:
+            s0 = s_core.index("声骸")
+            items.append({
+                "id": f"{s0}:{s0 + 2}:声骸",
+                "rule_id": "review.term_pair",
+                "verdict": "not_evaluated",
+                "reason": "ordinary_word",
+                "source_span": {"start": s0, "end": s0 + 2, "text": "声骸"},
+                "target_span": None,
+                "candidates": [],
+                "candidates_truncated": False,
+            })
+        return items
+
+    async def handler(request):
+        body = json.loads(request.content)
+        return httpx.Response(200, json=_segment_report(body["source"], body["target"], seg_findings(body["source"], body["target"])))
+
+    return _long_term_workbench(
+        qapp,
+        "\n\n".join([p0_s, p1_s, p2_s, p3_s]),
+        "\n\n".join([p0_t, p1_t, p2_t, p3_t]),
+        handler,
+    )
+
+
+def test_term_filter_switching_uses_proxy_without_model_reset_or_set_row_hidden(
+    qapp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, view = _make_d2_multi_status_scenario(qapp)
+    try:
+        # Source models hold ALL rows with complete filter_keys; rows in the same group share identical filter_keys.
+        assert view.findings.source_model.rowCount() == 5
+        by_group: dict[object, list[frozenset[str]]] = {}
+        for r in range(view.term_groups.source_model.rowCount()):
+            row = view.term_groups.source_model.row_at(r)
+            assert row is not None and row.group_id is not None
+            assert "all" in row.filter_keys
+            by_group.setdefault(row.group_id, []).append(row.filter_keys)
+        assert len(by_group) == 4
+        for keys_list in by_group.values():
+            assert len(set(keys_list)) == 1
+        for r in range(view.findings.source_model.rowCount()):
+            frow = view.findings.source_model.row_at(r)
+            assert frow is not None and frow.group_id in by_group
+            assert frow.filter_keys == by_group[frow.group_id][0]
+
+        resets: list[str] = []
+        view.findings.source_model.modelReset.connect(lambda: resets.append("findings.src"))
+        view.findings.proxy_model.modelReset.connect(lambda: resets.append("findings.proxy"))
+        view.term_groups.source_model.modelReset.connect(lambda: resets.append("groups.src"))
+        view.term_groups.proxy_model.modelReset.connect(lambda: resets.append("groups.proxy"))
+
+        def forbid_set_rows(*_a, **_kw):
+            raise AssertionError("filter switch must not call set_rows()")
+
+        def forbid_set_row_hidden(*_a, **_kw):
+            raise AssertionError("filter switch must not call setRowHidden()")
+
+        monkeypatch.setattr(view.findings, "set_rows", forbid_set_rows)
+        monkeypatch.setattr(view.term_groups, "set_rows", forbid_set_rows)
+        monkeypatch.setattr(view.findings, "setRowHidden", forbid_set_row_hidden)
+        monkeypatch.setattr(view.term_groups, "setRowHidden", forbid_set_row_hidden)
+
+        # Cycle across all filter keys in grouped mode and order mode with zero modelReset.
+        for mode in ("grouped", "order"):
+            view.term_view_combo.setCurrentIndex(view.term_view_combo.findData(mode))
+            qapp.processEvents()
+            for key in ("all", "confirmed", "inconsistent", "pending", "not_evaluated", "unhandled"):
+                view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData(key))
+                qapp.processEvents()
+                assert resets == [], f"unexpected reset under mode={mode}, filter={key}: {resets}"
+                assert view.findings.count() > 0
+                assert view.term_groups.count() > 0
+
+        # When current finding is filtered out, existing rule selects the first matching item.
+        view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
+        view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
+        qapp.processEvents()
+        # Finding 0 is 今汐 (confirmed); switching to unhandled hides it and must select first unhandled (finding 1: 红椿蕊).
+        assert view.select_finding_index(0)
+        assert view.finding_title.text() == "今汐"
+        view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("unhandled"))
+        qapp.processEvents()
+        assert view.current_finding_index() == 1
+        assert view.finding_title.text() == "红椿蕊"
+        assert resets == []
+
+        # Under a non-all filter ("inconsistent"), decision targets the selected finding (segment 2's 椿, not segment 0).
+        view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("inconsistent"))
+        qapp.processEvents()
+        assert view.findings.count() == 2  # both occurrences of 椿
+        assert view.current_finding_index() == 2
+        assert view.finding_title.text() == "椿"
+        assert resets == []
+        view.choice_combo.setCurrentIndex(0)
+        view.choice_button.click()
+        qapp.processEvents()
+        assert len(view._payload["segments"][0]["choices"]) == 0
+        assert len(view._payload["segments"][1]["choices"]) == 0
+        assert len(view._payload["segments"][2]["choices"]) == 1
+        assert resets == []
+    finally:
+        view.close()
+        asyncio.run(client.aclose())
+
+
+def test_single_decision_updates_all_affected_rows_in_same_term_group_incrementally(qapp) -> None:
+    from wuwaterm_client import strings
+
+    client, view = _make_d2_multi_status_scenario(qapp)
+    try:
+        view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
+        qapp.processEvents()
+
+        # Find the 椿 group (header + 2 occurrences: finding 2 in seg 2, finding 3 in seg 3).
+        cam_rows_before = [
+            view.term_groups.source_model.row_at(r)
+            for r in range(view.term_groups.source_model.rowCount())
+            if view.term_groups.source_model.row_at(r).group_id is not None
+            and view.term_groups.source_model.row_at(r).group_id[1] == "椿"
+        ]
+        assert len(cam_rows_before) == 3  # 1 header + 2 occurrences
+        assert all("inconsistent" in row.filter_keys for row in cam_rows_before)
+
+        resets: list[str] = []
+        view.findings.source_model.modelReset.connect(lambda: resets.append("findings.src"))
+        view.term_groups.source_model.modelReset.connect(lambda: resets.append("groups.src"))
+
+        # Select segment 2's 椿 (finding 2) and record a decision -> header & occurrences refresh without reset.
+        assert view.select_finding_index(2)
+        view.choice_combo.setCurrentIndex(0)
+        view.choice_button.click()
+        qapp.processEvents()
+        assert resets == []
+
+        cam_rows_after_choice = [
+            view.term_groups.source_model.row_at(r)
+            for r in range(view.term_groups.source_model.rowCount())
+            if view.term_groups.source_model.row_at(r).group_id is not None
+            and view.term_groups.source_model.row_at(r).group_id[1] == "椿"
+        ]
+        assert len(cam_rows_after_choice) == 3
+        # Choice text appears on the decided occurrence, and every row in the group shares updated filter_keys.
+        assert strings.MANUSCRIPT_FINDING_CHOSEN in cam_rows_after_choice[1].text
+        assert len({row.filter_keys for row in cam_rows_after_choice}) == 1
+        assert view.findings.source_model.row_at(2).filter_keys == cam_rows_after_choice[0].filter_keys
+        assert view.findings.source_model.row_at(3).filter_keys == cam_rows_after_choice[0].filter_keys
+
+        # Replacing segment 2's Camelia -> Camellya edits segment 2 (making seg 2 unverified),
+        # so the 椿 group header AND sibling finding 3 both update (header gains unverified note; group leaves inconsistent).
+        view._replace_one()
+        qapp.processEvents()
+        view._refresh_derived()
+        qapp.processEvents()
+        cam_rows_after_replace = [
+            view.term_groups.source_model.row_at(r)
+            for r in range(view.term_groups.source_model.rowCount())
+            if view.term_groups.source_model.row_at(r).group_id is not None
+            and view.term_groups.source_model.row_at(r).group_id[1] == "椿"
+        ]
+        assert len(cam_rows_after_replace) == 2  # header + remaining seg 3 occurrence
+        assert "#3" in cam_rows_after_replace[0].text
+        assert "inconsistent" not in cam_rows_after_replace[0].filter_keys
+        assert "pending" in cam_rows_after_replace[0].filter_keys
+        # Sibling occurrence row and its finding row share the exact updated group filter_keys.
+        assert cam_rows_after_replace[1].filter_keys == cam_rows_after_replace[0].filter_keys
+        sibling_finding_idx = cam_rows_after_replace[1].user_data
+        assert view.findings.source_model.row_at(sibling_finding_idx).filter_keys == cam_rows_after_replace[0].filter_keys
+
+        # Undo restores both occurrences and the inconsistent filter_key across the group.
+        view._undo_replace()
+        qapp.processEvents()
+        view._refresh_derived()
+        qapp.processEvents()
+        cam_rows_after_undo = [
+            view.term_groups.source_model.row_at(r)
+            for r in range(view.term_groups.source_model.rowCount())
+            if view.term_groups.source_model.row_at(r).group_id is not None
+            and view.term_groups.source_model.row_at(r).group_id[1] == "椿"
+        ]
+        assert len(cam_rows_after_undo) == 3
+        assert all("inconsistent" in row.filter_keys for row in cam_rows_after_undo)
+    finally:
+        view.close()
+        asyncio.run(client.aclose())
+
+
+def test_term_group_header_height_expands_on_incremental_multiline_update(qapp) -> None:
+    p1_s = "庭院深处，枝头垂着红椿蕊。" + "风声轻拂古道。" * 140
+    p1_t = "Deep in the courtyard, Red Petal hung from the branch. " + "Wind brushed the old road. " * 45
+    p2_s = "雨后清晨，椿静静走过回廊。" + "露水落在青石上。" * 140
+    p2_t = "After the morning rain, Camelia walked through the hall. " + "Dew fell on the stone. " * 45
+
+    (client, view), _handler = _make_d1_long_manuscript_scenario(qapp, [p1_s, p2_s], [p1_t, p2_t])
+    try:
+        view.resize(1280, 760)
+        view.show()
+        view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
+        qapp.processEvents()
+
+        # Both groups stay in identical order when switching to saved basis, so apply_rows emits dataChanged only.
+        header_proxy_before = next(
+            r for r in range(view.term_groups.count())
+            if view.term_groups.row_at_proxy(r).user_data is None
+            and view.term_groups.row_at_proxy(r).group_id[1] == "红椿蕊"
+        )
+        rect_before = view.term_groups.visualRect(view.term_groups.proxy_model.index(header_proxy_before, 0))
+
+        resets: list[int] = []
+        data_changes: list[tuple[int, int]] = []
+        view.term_groups.source_model.modelReset.connect(lambda: resets.append(1))
+        view.term_groups.proxy_model.modelReset.connect(lambda: resets.append(1))
+        view.term_groups.source_model.dataChanged.connect(
+            lambda tl, br, *_a: data_changes.append((tl.row(), br.row()))
+        )
+        view._term_basis = None
+        view._show_segment_term_report()
+        qapp.processEvents()
+        assert resets == []
+        assert data_changes
+
+        header_proxy_after = next(
+            r for r in range(view.term_groups.count())
+            if view.term_groups.row_at_proxy(r).user_data is None
+            and view.term_groups.row_at_proxy(r).group_id[1] == "红椿蕊"
+        )
+        rect_after = view.term_groups.visualRect(view.term_groups.proxy_model.index(header_proxy_after, 0))
+        occ_rect_after = view.term_groups.visualRect(view.term_groups.proxy_model.index(header_proxy_after + 1, 0))
+        hint_after = view.term_groups.sizeHintForRow(header_proxy_after)
+        assert rect_after.height() > rect_before.height()
+        assert rect_after.height() >= hint_after
+        assert occ_rect_after.top() >= rect_after.bottom() + 1
+    finally:
+        view.close()
+        asyncio.run(client.aclose())
