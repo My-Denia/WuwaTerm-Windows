@@ -230,3 +230,78 @@ def test_structure_check_title_does_not_claim_local_rules() -> None:
     assert "本地规则" not in strings.MANUSCRIPT_L1_TITLE
     assert "提交当前段落" not in strings.MANUSCRIPT_L1_NOTE_DETAIL
     assert "分批核查当前稿件中符合条件的各段" in strings.MANUSCRIPT_L1_NOTE_DETAIL
+
+
+def test_review_list_model_and_view_stable_row_id_and_proxy_mapping(qapp) -> None:
+    listing = ModelListView()
+    try:
+        rows = [
+            ReviewRow(text="Row A", row_id=("doc", 0, 2, 0), group_id=("group", "A"), filter_keys=frozenset({"all"})),
+            ReviewRow(
+                text="Row B",
+                row_id=("doc", 5, 7, 0),
+                group_id=("group", "B"),
+                filter_keys=frozenset({"all", "focus"}),
+            ),
+            ReviewRow(
+                text="Row C",
+                row_id=("doc", 9, 11, 0),
+                group_id=("group", "C"),
+                filter_keys=frozenset({"all", "focus"}),
+            ),
+        ]
+        listing.set_rows(rows)
+        assert listing.source_model.row_for_id(("doc", 0, 2, 0)) == 0
+        assert listing.source_model.row_for_id(("doc", 5, 7, 0)) == 1
+        assert listing.source_model.row_for_id(("doc", 9, 11, 0)) == 2
+        assert listing.source_model.row_for_id(("missing",)) == -1
+        assert listing.source_model.row_for_id(None) == -1
+
+        # Append and update keep row_for_id accurate.
+        extra = ReviewRow(
+            text="Row D",
+            row_id=("doc", 12, 15, 0),
+            group_id=("group", "D"),
+            filter_keys=frozenset({"all", "focus"}),
+        )
+        listing.addItem(extra)
+        assert listing.source_model.row_for_id(("doc", 12, 15, 0)) == 3
+        listing.update_row(
+            2,
+            ReviewRow(
+                text="Row C2",
+                row_id=("doc", 9, 11, 1),
+                group_id=("group", "C"),
+                filter_keys=frozenset({"all", "focus"}),
+            ),
+        )
+        assert listing.source_model.row_for_id(("doc", 9, 11, 0)) == -1
+        assert listing.source_model.row_for_id(("doc", 9, 11, 1)) == 2
+
+        # Proxy filtering shifts proxy rows relative to source rows.
+        listing.set_filter_key("focus")
+        assert listing.count() == 3
+        assert listing.source_row_for_proxy(0) == 1
+        assert listing.source_row_for_proxy(1) == 2
+        assert listing.source_row_for_proxy(2) == 3
+        assert listing.proxy_row_for_source(0) == -1
+        assert listing.proxy_row_for_source(1) == 0
+        assert listing.proxy_row_for_source(2) == 1
+        assert listing.proxy_row_for_id(("doc", 0, 2, 0)) == -1
+        assert listing.proxy_row_for_id(("doc", 5, 7, 0)) == 0
+        assert listing.proxy_row_for_id(("doc", 9, 11, 1)) == 1
+        assert listing.row_for_id(("doc", 5, 7, 0)) == rows[1]
+
+        assert not listing.select_row_id(("doc", 0, 2, 0))
+        assert listing.select_row_id(("doc", 9, 11, 1))
+        assert listing.currentRow() == 1
+        assert listing.current_source_row() == 2
+        assert listing.current_row_id() == ("doc", 9, 11, 1)
+        assert listing.current_row_data() is not None
+        assert listing.current_row_data().text == "Row C2"
+
+        listing.clear()
+        assert listing.source_model.row_for_id(("doc", 5, 7, 0)) == -1
+        assert listing.current_row_id() is None
+    finally:
+        listing.close()
