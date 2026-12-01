@@ -16,7 +16,7 @@ from __future__ import annotations
 import bisect
 import copy
 import re
-from collections.abc import Mapping
+from collections.abc import Hashable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -92,7 +92,7 @@ from .editor_widget import (
 )
 from .find_bar import FindReplaceBar
 from .icons import icon
-from .review_models import ModelListView, ReviewRow
+from .review_models import AUX_ROLE, ModelListView, ReviewRow
 from .review_tracks import (
     LayersCardWidget,
     SemanticTrackWidget,
@@ -167,6 +167,9 @@ class _WorkbenchHostAdapter(WorkbenchHost):
 
     def clear_report(self) -> None:
         self._view._report = None
+        self._view._finding_row_ids = []
+        self._view._finding_index_by_id = {}
+        self._view._group_row_id_by_finding = {}
         self._view.findings.clear()
 
     def report_status(self, text: str) -> None:
@@ -357,7 +360,11 @@ class ManuscriptView(QWidget):
         self._finding_refs: list[tuple[int, int, int]] = []
         self._finding_recheck: list[bool] = []
         self._finding_saved: list[bool] = []
-        self._quiet_row = -1
+        self._finding_row_ids: list[Hashable] = []
+        self._finding_index_by_id: dict[Hashable, int] = {}
+        self._group_row_id_by_finding: dict[Hashable, Hashable] = {}
+        self._quiet_row_id: Hashable | None = None
+        self._quiet_fallback_index = -1
         self._quiet_ref: tuple[int, int, int] | None = None
         # Term inspector view mode ("grouped" default in long mode, "order" in short)
         # and status filter ("unhandled" default hiding confirmed noise).
@@ -450,7 +457,7 @@ class ManuscriptView(QWidget):
         self.term_groups.currentRowChanged.connect(self._on_group_row_changed)
         self.term_groups.itemClicked.connect(self._on_group_item_clicked)
         self.findings = self._terms_track.findings
-        self.findings.currentRowChanged.connect(self._select_finding)
+        self.findings.currentRowChanged.connect(self._on_finding_row_changed)
         self.ambiguous_toggle = self._terms_track.ambiguous_toggle
         self.ambiguous_toggle.toggled.connect(self._ambiguous_toggled)
         self.ambiguous_area = self._terms_track.ambiguous_area
@@ -1376,17 +1383,23 @@ class ManuscriptView(QWidget):
             return
         key = f"{side}_span"
         findings = report["findings"]
-        current = self.findings.currentRow()
+        current = self.current_finding_index()
         if 0 <= current < len(findings) and self._span_holds(findings[current].get(key), offset):
             return  # the caret is still in the finding the owner chose
         index = next((i for i, finding in enumerate(findings)
-                      if self._span_holds(finding.get(key), offset) and not self.findings.isRowHidden(i)), -1)
+                      if self._span_holds(finding.get(key), offset) and self.is_finding_visible(i)), -1)
         if index < 0:
             return
         self.findings.blockSignals(True)
-        self.findings.setCurrentRow(index)
+        self.select_finding_index(index)
         self.findings.blockSignals(False)
-        self.findings.scrollToItem(self.findings.item(index))
+        row_id = self._finding_row_id_at(index)
+        if row_id is not None:
+            self.findings.scroll_to_row_id(row_id)
+        else:
+            proxy_row = self._proxy_row_for_finding_index(index)
+            if proxy_row >= 0:
+                self.findings.scrollToItem(self.findings.item(proxy_row))
         self._sync_group_row_to_finding(index)
         self._render_finding(index)
         # What _select_finding does besides locating: the replacement offered
@@ -1468,18 +1481,18 @@ class ManuscriptView(QWidget):
             self.status_label.setText(strings.MANUSCRIPT_NO_TERM_PROBLEMS)
             return
         self._show_track(TRACK_TERMS)
-        current = self.findings.currentRow()
+        current = self.current_finding_index()
         if step > 0:
             row = next((i for i in problems if i > current), problems[0])
         else:
             row = next((i for i in reversed(problems) if i < current), problems[-1])
-        if self.findings.isRowHidden(row):
+        if not self.is_finding_visible(row):
             # A filter hides it: show every state rather than skip a problem.
             self.term_filter_combo.setCurrentIndex(max(0, self.term_filter_combo.findData("all")))
-        if self.findings.currentRow() == row:
+        if self.current_finding_index() == row:
             self._select_finding(row)
-        else:
-            self.findings.setCurrentRow(row)
+        elif not self.select_finding_index(row):
+            self._select_finding(row)
         located = self.status_label.text()
         self.status_label.setText(strings.MANUSCRIPT_TERM_PROBLEM_AT.format(
             current=problems.index(row) + 1, count=len(problems)) + " · " + located)
@@ -2396,7 +2409,7 @@ class ManuscriptView(QWidget):
         elif track == TRACK_SEGMENTS:
             current, total = self.segment_list.currentRow(), len(self._segment_rows)
         else:
-            current, total = self.findings.currentRow(), term_total
+            current, total = self.current_finding_index(), term_total
         self.finding_count.setText(strings.MANUSCRIPT_FINDING_COUNT.format(
             current=current + 1 if 0 <= current < total else 0, total=total))
 
@@ -2464,6 +2477,146 @@ class ManuscriptView(QWidget):
                 and 0 <= start < end <= len(raw) and raw[start:end] == value
                 and start in self.target_edit._bounds and end in self.target_edit._bounds)
 
+    # -- finding & group identity helpers ---------------------------------------
+
+    def _finding_row_id_at(self, index: int) -> Hashable | None:
+        if 0 <= index < len(self._finding_row_ids):
+            return self._finding_row_ids[index]
+        return None
+
+    def _finding_index_for_row_id(self, row_id: Hashable | None) -> int:
+        if row_id is None:
+            return -1
+        return self._finding_index_by_id.get(row_id, -1)
+
+    def _finding_index_for_proxy_row(self, proxy_row: int) -> int:
+        row = self.findings.row_at_proxy(proxy_row)
+        if row is None:
+            return -1
+        if isinstance(row.user_data, int):
+            return row.user_data
+        if row.row_id is not None and row.row_id in self._finding_index_by_id:
+            return self._finding_index_by_id[row.row_id]
+        src_row = self.findings.source_row_for_proxy(proxy_row)
+        return src_row if self._report is not None and 0 <= src_row < len(self._report["findings"]) else -1
+
+    def _proxy_row_for_finding_index(self, index: int) -> int:
+        row_id = self._finding_row_id_at(index)
+        if row_id is not None:
+            return self.findings.proxy_row_for_id(row_id)
+        if self._report is not None and 0 <= index < len(self._report["findings"]):
+            return self.findings.proxy_row_for_source(index)
+        return -1
+
+    def current_finding_index(self) -> int:
+        """Business finding index of the currently selected findings row, or -1."""
+        return self._finding_index_for_proxy_row(self.findings.currentRow())
+
+    def select_finding_index(self, index: int) -> bool:
+        """Select the findings row for business finding ``index`` (or clear when < 0)."""
+        if index < 0:
+            self.findings.setCurrentRow(-1)
+            return False
+        proxy_row = self._proxy_row_for_finding_index(index)
+        if proxy_row < 0:
+            self.findings.setCurrentRow(-1)
+            return False
+        self.findings.setCurrentRow(proxy_row)
+        return True
+
+    def is_finding_visible(self, index: int) -> bool:
+        """Whether business finding ``index`` is currently visible in the findings view."""
+        if self._report is None or not 0 <= index < len(self._report["findings"]):
+            return False
+        proxy_row = self._proxy_row_for_finding_index(index)
+        return proxy_row >= 0 and not self.findings.isRowHidden(proxy_row)
+
+    def _on_finding_row_changed(self, proxy_row: int) -> None:
+        self._select_finding(self._finding_index_for_proxy_row(proxy_row))
+
+    def _build_finding_row_ids(
+        self,
+        findings: Sequence[Mapping[str, Any]],
+        refs: Sequence[tuple[int, int, int]] | None,
+        records: Sequence[Mapping[str, Any]] | None,
+    ) -> list[tuple[Any, ...]]:
+        """Build stable finding row IDs independent of whole-document offsets or ``finding['id']``."""
+        ids: list[tuple[Any, ...]] = []
+        if refs is not None:
+            source = self._payload["source"]
+            seg_identities: dict[int, tuple[str, int]] = {}
+            hash_ordinals: dict[str, int] = {}
+            for rec_idx, record in enumerate(records or ()):
+                s_hash = record.get("source_hash")
+                if not isinstance(s_hash, str) or not s_hash:
+                    s_start = record.get("source_start", 0)
+                    s_end = record.get("source_end", 0)
+                    s_hash = sr.content_hash(source[s_start:s_end])
+                ordinal = hash_ordinals.get(s_hash, 0)
+                hash_ordinals[s_hash] = ordinal + 1
+                seg_identities[rec_idx] = (s_hash, ordinal)
+            seen_seg_keys: dict[tuple[Any, ...], int] = {}
+            for idx, finding in enumerate(findings):
+                if idx < len(refs):
+                    rec_idx, core_start, core_end = refs[idx]
+                    seg_id = seg_identities.get(rec_idx)
+                    if seg_id is not None:
+                        base: tuple[Any, ...] = ("segment", seg_id[0], seg_id[1], core_start, core_end)
+                    else:
+                        base = ("segment_ref", rec_idx, core_start, core_end)
+                else:
+                    span = finding.get("source_span") or {}
+                    base = ("segment_fallback", span.get("start"), span.get("end"))
+                dup = seen_seg_keys.get(base, 0)
+                seen_seg_keys[base] = dup + 1
+                ids.append((*base, dup))
+            return ids
+
+        seen_doc_spans: dict[tuple[int | None, int | None], int] = {}
+        for finding in findings:
+            span = finding.get("source_span") or {}
+            start = span.get("start") if isinstance(span, Mapping) else None
+            end = span.get("end") if isinstance(span, Mapping) else None
+            key = (start if isinstance(start, int) else None, end if isinstance(end, int) else None)
+            dup = seen_doc_spans.get(key, 0)
+            seen_doc_spans[key] = dup + 1
+            ids.append(("doc", key[0], key[1], dup))
+        return ids
+
+    @staticmethod
+    def _group_identity(group: Mapping[str, Any], seen: dict[tuple[Any, ...], int]) -> tuple[Any, ...]:
+        """Stable group identity independent of filter, status, counts, or sort order."""
+        surface = str(group.get("surface") or "")
+        cand_ids = tuple(sorted({
+            c["candidate_id"]
+            for c in (group.get("candidates") or ())
+            if isinstance(c, Mapping) and isinstance(c.get("candidate_id"), str)
+        }))
+        base: tuple[Any, ...] = ("group", surface, cand_ids)
+        ordinal = seen.get(base, 0)
+        seen[base] = ordinal + 1
+        return base if ordinal == 0 else (*base, ordinal)
+
+    @staticmethod
+    def _group_occ_identity(
+        group_id: Hashable,
+        finding_id: Hashable,
+        seen: dict[tuple[Hashable, Hashable], int],
+    ) -> tuple[Any, ...]:
+        key = (group_id, finding_id)
+        ordinal = seen.get(key, 0)
+        seen[key] = ordinal + 1
+        return ("group_occ", group_id, finding_id) if ordinal == 0 else ("group_occ", group_id, finding_id, ordinal)
+
+    def _finding_index_for_group_row(self, row: ReviewRow | None) -> int:
+        if row is None or row.user_data is None:
+            return -1
+        if isinstance(row.row_id, tuple) and len(row.row_id) >= 3 and row.row_id[0] == "group_occ":
+            resolved = self._finding_index_for_row_id(row.row_id[2])
+            if resolved >= 0:
+                return resolved
+        return row.user_data if isinstance(row.user_data, int) else -1
+
     def _effective_term_view(self) -> str:
         if self._term_view_override is not None:
             return self._term_view_override
@@ -2478,7 +2631,7 @@ class ManuscriptView(QWidget):
             return
         mode = self._effective_term_view()
         group_has = any(
-            self.term_groups.item(r).data(Qt.ItemDataRole.UserRole) is not None
+            self._finding_index_for_group_row(self.term_groups.row_at_proxy(r)) >= 0
             for r in range(self.term_groups.count())
         )
         order_has = any(not self.findings.isRowHidden(r) for r in range(self.findings.count()))
@@ -2495,7 +2648,7 @@ class ManuscriptView(QWidget):
         data = self.term_view_combo.currentData()
         if data in ("grouped", "order"):
             self._term_view_override = data
-        self._refresh_term_lists(quiet=False, preferred_index=self.findings.currentRow())
+        self._refresh_term_lists(quiet=False, preferred_index=self.current_finding_index())
 
     def _on_term_filter_changed(self, _index: int = -1) -> None:
         if self._syncing_term_selection:
@@ -2503,27 +2656,28 @@ class ManuscriptView(QWidget):
         data = self.term_filter_combo.currentData()
         if isinstance(data, str):
             self._term_filter = data
-        self._refresh_term_lists(quiet=False, preferred_index=self.findings.currentRow())
+        self._refresh_term_lists(quiet=False, preferred_index=self.current_finding_index())
 
     def _on_group_item_clicked(self, item) -> None:
         if self._syncing_term_selection or not self._input_ready():
             return
         if item.data(Qt.ItemDataRole.UserRole) is None:
-            first_row = item.data(Qt.ItemDataRole.UserRole + 1)
-            if isinstance(first_row, int) and 0 <= first_row < self.term_groups.count():
-                self.term_groups.setCurrentRow(first_row)
+            first_row_id = item.data(AUX_ROLE)
+            if first_row_id is not None:
+                self.term_groups.select_row_id(first_row_id)
 
     def _on_group_row_changed(self, group_row: int) -> None:
         if self._syncing_term_selection:
             return
-        item = self.term_groups.item(group_row) if 0 <= group_row < self.term_groups.count() else None
-        finding_index = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
-        if finding_index is None:
+        row = self.term_groups.row_at_proxy(group_row)
+        finding_index = self._finding_index_for_group_row(row)
+        if finding_index < 0:
             return
         self._syncing_term_selection = True
         try:
-            if self.findings.currentRow() != finding_index:
-                self.findings.setCurrentRow(finding_index)
+            if self.current_finding_index() != finding_index:
+                if not self.select_finding_index(finding_index):
+                    self._select_finding(finding_index)
             else:
                 self._select_finding(finding_index)
         finally:
@@ -2531,10 +2685,16 @@ class ManuscriptView(QWidget):
 
     def _sync_group_row_to_finding(self, finding_index: int) -> None:
         target_row = -1
-        for r in range(self.term_groups.count()):
-            if self.term_groups.item(r).data(Qt.ItemDataRole.UserRole) == finding_index:
-                target_row = r
-                break
+        finding_id = self._finding_row_id_at(finding_index)
+        if finding_id is not None:
+            occ_row_id = self._group_row_id_by_finding.get(finding_id)
+            if occ_row_id is not None:
+                target_row = self.term_groups.proxy_row_for_id(occ_row_id)
+        if target_row < 0 and finding_index >= 0:
+            for r in range(self.term_groups.count()):
+                if self._finding_index_for_group_row(self.term_groups.row_at_proxy(r)) == finding_index:
+                    target_row = r
+                    break
         self.term_groups.blockSignals(True)
         self.term_groups.setCurrentRow(target_row)
         self.term_groups.blockSignals(False)
@@ -2566,8 +2726,12 @@ class ManuscriptView(QWidget):
 
             self.term_groups.blockSignals(True)
             group_rows: list[ReviewRow] = []
+            group_row_id_by_finding: dict[Hashable, Hashable] = {}
+            seen_group_ids: dict[tuple[Any, ...], int] = {}
+            seen_occ_ids: dict[tuple[Hashable, Hashable], int] = {}
             if report is not None and total > 0:
                 for group in self._term_groups_data:
+                    group_id = self._group_identity(group, seen_group_ids)
                     if not sr.group_matches_filter(group, self._term_filter):
                         continue
                     header_text = strings.MANUSCRIPT_TERM_GROUP_HEADER.format(
@@ -2583,20 +2747,15 @@ class ManuscriptView(QWidget):
                             count=len(group["unverified_segments"]),
                             segments="、".join(f"#{n}" for n in group["unverified_segments"]),
                         )
-                    first_occ_row = len(group_rows) + 1
-                    group_rows.append(
-                        ReviewRow(
-                            text=header_text,
-                            state=review_states.for_group(
-                                group["status"], saved=bool(group.get("saved_count"))
-                            ),
-                            user_data=None,
-                            aux_data=first_occ_row,
-                            selectable=False,
-                        )
-                    )
-
+                    occ_rows: list[ReviewRow] = []
                     for occ in group["occurrences"]:
+                        f_idx = occ["finding_index"]
+                        f_id = self._finding_row_id_at(f_idx)
+                        occ_row_id = self._group_occ_identity(
+                            group_id,
+                            f_id if f_id is not None else ("finding_index", f_idx),
+                            seen_occ_ids,
+                        )
                         summary_parts = []
                         if occ["actual_translation"] is not None:
                             summary_parts.append(occ["actual_translation"])
@@ -2627,7 +2786,9 @@ class ManuscriptView(QWidget):
                             source_context=occ["source_context"],
                             target_context=occ["target_context"],
                         )
-                        group_rows.append(
+                        if f_id is not None:
+                            group_row_id_by_finding.setdefault(f_id, occ_row_id)
+                        occ_rows.append(
                             ReviewRow(
                                 text=row_text,
                                 state=review_states.for_verdict(
@@ -2636,16 +2797,43 @@ class ManuscriptView(QWidget):
                                     recheck=occ["freshness"] == "stale",
                                 ),
                                 tooltip=tooltip,
-                                user_data=occ["finding_index"],
+                                user_data=f_idx,
+                                row_id=occ_row_id,
+                                group_id=group_id,
                             )
                         )
+                    first_occ_row_id = occ_rows[0].row_id if occ_rows else None
+                    group_rows.append(
+                        ReviewRow(
+                            text=header_text,
+                            state=review_states.for_group(
+                                group["status"], saved=bool(group.get("saved_count"))
+                            ),
+                            user_data=None,
+                            aux_data=first_occ_row_id,
+                            selectable=False,
+                            row_id=("group_header", group_id),
+                            group_id=group_id,
+                        )
+                    )
+                    group_rows.extend(occ_rows)
+            self._group_row_id_by_finding = group_row_id_by_finding
             self.term_groups.set_rows(group_rows)
             self.term_groups.blockSignals(False)
 
-            for i in range(self.findings.count()):
-                status = self._finding_group_status[i] if i < len(self._finding_group_status) else {"all", "pending"}
-                matches = self._term_filter == "all" or self._term_filter in status
-                self.findings.setRowHidden(i, not matches)
+            term_filter = self._term_filter
+            group_status = self._finding_group_status
+            group_status_len = len(group_status)
+            findings_view = self.findings
+            for proxy_row in range(findings_view.count()):
+                f_idx = self._finding_index_for_proxy_row(proxy_row)
+                status = (
+                    group_status[f_idx]
+                    if 0 <= f_idx < group_status_len
+                    else {"all", "pending"}
+                )
+                matches = term_filter == "all" or term_filter in status
+                findings_view.setRowHidden(proxy_row, not matches)
 
             self._update_term_list_visibility()
             if total == 0:
@@ -2663,16 +2851,16 @@ class ManuscriptView(QWidget):
             selected = preferred_index if allowed(preferred_index) else -1
             if selected < 0:
                 if mode == "grouped":
-                    for r in range(self.term_groups.count()):
-                        f_idx = self.term_groups.item(r).data(Qt.ItemDataRole.UserRole)
-                        if isinstance(f_idx, int) and allowed(f_idx):
+                    for proxy_row in range(self.term_groups.count()):
+                        f_idx = self._finding_index_for_group_row(self.term_groups.row_at_proxy(proxy_row))
+                        if f_idx >= 0 and allowed(f_idx):
                             selected = f_idx
                             break
                 else:
                     selected = next((i for i in range(total) if allowed(i)), -1)
 
             self.findings.blockSignals(True)
-            self.findings.setCurrentRow(selected)
+            self.select_finding_index(selected)
             self.findings.blockSignals(False)
             self._sync_group_row_to_finding(selected)
         finally:
@@ -2852,7 +3040,7 @@ class ManuscriptView(QWidget):
 
     def _update_choice_actions(self) -> None:
         composing = self.source_edit._ime_active or self.target_edit._ime_active
-        index = self.findings.currentRow()
+        index = self.current_finding_index()
         # Choices are made against a checked result: not before the session's first check.
         free = not composing and not self._translating() and self._term_basis is not None
         ref = self._finding_record(index)
@@ -2883,7 +3071,7 @@ class ManuscriptView(QWidget):
     def _choose_term(self) -> None:
         if not self._input_ready() or self._term_basis is None:
             return
-        ref = self._finding_record(self.findings.currentRow())
+        ref = self._finding_record(self.current_finding_index())
         if ref is None:
             return
         candidate_id = self.choice_combo.currentData()
@@ -3052,15 +3240,16 @@ class ManuscriptView(QWidget):
     def _unchoose_term(self) -> None:
         if not self._input_ready():
             return
-        ref = self._finding_record(self.findings.currentRow())
-        if ref is None or self._choice_at(self.findings.currentRow()) is None:
+        index = self.current_finding_index()
+        ref = self._finding_record(index)
+        if ref is None or self._choice_at(index) is None:
             return
         self._apply_parts_edit(self._controller.unchoose_term(*ref), strings.MANUSCRIPT_TERM_CHOICE_REMOVED)
 
     def _request_lookup(self) -> None:
         if not self._input_ready():
             return
-        index = self.findings.currentRow()
+        index = self.current_finding_index()
         if self._report is not None and 0 <= index < len(self._report["findings"]):
             source = self._report["findings"][index].get("source_span") or {}
             term = source.get("text")
@@ -3117,7 +3306,7 @@ class ManuscriptView(QWidget):
         self.replace_toggle.setEnabled(not composing)
         if hasattr(self, "find_bar") and self.find_bar.isVisible() and not self._suppress_find_refresh:
             self._update_find_controls()
-        index = self.findings.currentRow()
+        index = self.current_finding_index()
         has_target = (self._report is not None and 0 <= index < len(self._report["findings"])
                       and self._target_span_reliable(self._report["findings"][index].get("target_span")))
         self.replace_button.setEnabled(bool(has_target and self.replacement_edit.text() and not composing))
@@ -3288,7 +3477,7 @@ class ManuscriptView(QWidget):
         composing = self.source_edit._ime_active or self.target_edit._ime_active
         if composing and self._review_state == "reviewing":
             self._invalidate_report()
-        index = self.findings.currentRow()
+        index = self.current_finding_index()
         if self._report is not None and 0 <= index < len(self._report["findings"]):
             finding = self._report["findings"][index]
             for editor, key in ((self.source_edit, "source_span"), (self.target_edit, "target_span")):
@@ -3415,11 +3604,15 @@ class ManuscriptView(QWidget):
     def _invalidate_report(self) -> None:
         previous = self._review_state
         self._cancel_pending()
-        self._quiet_row = self.findings.currentRow()
-        self._quiet_ref = self._finding_record(self._quiet_row)
+        current_index = self.current_finding_index()
+        self._quiet_row_id = self._finding_row_id_at(current_index)
+        self._quiet_fallback_index = current_index
+        self._quiet_ref = self._finding_record(current_index)
         self._report = None
         self._finding_refs, self._finding_recheck, self._finding_saved = [], [], []
+        self._finding_row_ids, self._finding_index_by_id = [], {}
         self._term_groups_data, self._finding_group_status = [], []
+        self._group_row_id_by_finding = {}
         self._ambiguous = []
         self._render_ambiguous()
         self.findings.clear()
@@ -3530,16 +3723,14 @@ class ManuscriptView(QWidget):
             self._ambiguous = [(finding, None) for finding in held]
         else:
             self._ambiguous = list(ambiguous or [])
-        row = self.findings.currentRow()
-        prev_ref = self._finding_record(row) if row >= 0 else self._quiet_ref
+        prev_index = self.current_finding_index()
+        prev_row_id = self._finding_row_id_at(prev_index) if prev_index >= 0 else self._quiet_row_id
+        prev_ref = self._finding_record(prev_index) if prev_index >= 0 else self._quiet_ref
+        fallback_index = prev_index if prev_index >= 0 else self._quiet_fallback_index
         # Rebuilt from the records (after an edit, an action or a segment of a
         # run): the list keeps its place without locating anything, so the
         # caret and the status line stay as they are.
         quiet = refs is not None
-        if quiet and prev_ref is not None and refs and prev_ref in refs:
-            row = refs.index(prev_ref)
-        elif quiet and row < 0:
-            row = self._quiet_row
         self._report = report
         # A report is where the dictionary revision comes from: the memory's
         # staleness reading follows it, without waiting for the next caret stop.
@@ -3548,6 +3739,44 @@ class ManuscriptView(QWidget):
         self._finding_recheck = list(recheck or [False] * len(report["findings"]))
         self._finding_saved = list(saved or [False] * len(report["findings"]))
         self._set_review_state(state, request_id=report["request_id"])
+
+        records = (self._records() or []) if refs is not None else None
+        finding_row_ids = self._build_finding_row_ids(report["findings"], refs, records)
+        self._finding_row_ids = finding_row_ids
+        self._finding_index_by_id = {row_id: idx for idx, row_id in enumerate(finding_row_ids)}
+
+        if refs is not None:
+            groups = sr.group_term_occurrences(
+                records or [], self._current_pairs(),
+                self._payload["source"], self._payload["target"], self._payload["direction"],
+                alignments=self._payload["alignments"], basis=self._term_basis,
+                features=self._controller.review_features(), file_features=self._payload.get("review_features"),
+            )
+        else:
+            groups = self._build_document_term_groups(report)
+        self._term_groups_data = groups
+        seen_group_ids: dict[tuple[Any, ...], int] = {}
+        group_id_by_finding: dict[int, Hashable] = {}
+        matched_by_index: list[set[str]] = [set() for _ in report["findings"]]
+        for grp in groups:
+            group_id = self._group_identity(grp, seen_group_ids)
+            keys = {key for key in _TERM_FILTER_KEYS if sr.group_matches_filter(grp, key)}
+            for occ in grp["occurrences"]:
+                f_idx = occ["finding_index"]
+                if 0 <= f_idx < len(matched_by_index):
+                    matched_by_index[f_idx] = keys
+                    group_id_by_finding.setdefault(f_idx, group_id)
+        if not groups and report["findings"]:
+            for idx, f in enumerate(report["findings"]):
+                if f["verdict"] == "not_evaluated":
+                    status = "not_evaluated"
+                elif f["verdict"] == "verified_constraint" and state == "current":
+                    status = "confirmed"
+                else:
+                    status = "pending"
+                matched_by_index[idx] = {"all", status} if status == "confirmed" else {"all", "unhandled", status}
+        self._finding_group_status = matched_by_index
+
         self.findings.blockSignals(True)
         finding_rows: list[ReviewRow] = []
         for index, finding in enumerate(report["findings"]):
@@ -3575,39 +3804,25 @@ class ManuscriptView(QWidget):
                         saved=self._finding_saved[index],
                         recheck=self._finding_recheck[index],
                     ),
+                    user_data=index,
+                    row_id=finding_row_ids[index],
+                    group_id=group_id_by_finding.get(index),
                 )
             )
         self.findings.set_rows(finding_rows)
         self.findings.blockSignals(False)
 
-        if refs is not None:
-            records = self._records() or []
-            groups = sr.group_term_occurrences(
-                records, self._current_pairs(),
-                self._payload["source"], self._payload["target"], self._payload["direction"],
-                alignments=self._payload["alignments"], basis=self._term_basis,
-                features=self._controller.review_features(), file_features=self._payload.get("review_features"),
-            )
-        else:
-            groups = self._build_document_term_groups(report)
-        self._term_groups_data = groups
-        matched_by_index: list[set[str]] = [set() for _ in report["findings"]]
-        for grp in groups:
-            keys = {key for key in _TERM_FILTER_KEYS if sr.group_matches_filter(grp, key)}
-            for occ in grp["occurrences"]:
-                f_idx = occ["finding_index"]
-                if 0 <= f_idx < len(matched_by_index):
-                    matched_by_index[f_idx] = keys
-        if not groups and report["findings"]:
-            for idx, f in enumerate(report["findings"]):
-                if f["verdict"] == "not_evaluated":
-                    status = "not_evaluated"
-                elif f["verdict"] == "verified_constraint" and state == "current":
-                    status = "confirmed"
-                else:
-                    status = "pending"
-                matched_by_index[idx] = {"all", status} if status == "confirmed" else {"all", "unhandled", status}
-        self._finding_group_status = matched_by_index
+        row = prev_index
+        if quiet:
+            if prev_row_id is not None and prev_row_id in self._finding_index_by_id:
+                row = self._finding_index_by_id[prev_row_id]
+            elif prev_ref is not None and refs and prev_ref in refs:
+                row = refs.index(prev_ref)
+            elif row < 0:
+                row = fallback_index
+        elif self._term_mode == "segments":
+            if prev_row_id is not None and prev_row_id in self._finding_index_by_id:
+                row = self._finding_index_by_id[prev_row_id]
 
         preferred = row if 0 <= row < len(report["findings"]) and (quiet or self._term_mode == "segments") else -1
         self._refresh_term_lists(quiet=quiet, preferred_index=preferred)
@@ -3811,7 +4026,7 @@ class ManuscriptView(QWidget):
     def _replace_one(self) -> None:
         if not self._input_ready():
             return
-        index = self.findings.currentRow()
+        index = self.current_finding_index()
         if self._report is None or not 0 <= index < len(self._report["findings"]):
             return
         span = self._report["findings"][index].get("target_span")
@@ -4299,7 +4514,7 @@ class ManuscriptView(QWidget):
     def _promote_from_term_finding(self) -> None:
         if not self._input_ready():
             return
-        index = self.findings.currentRow()
+        index = self.current_finding_index()
         if self._report is None or not 0 <= index < len(self._report["findings"]):
             return
         finding = self._report["findings"][index]
@@ -4365,7 +4580,7 @@ class ManuscriptView(QWidget):
             elif self.track_stack.currentIndex() == TRACK_SEMANTIC and self._current_issue() is not None:
                 self._promote_from_semantic_issue()
                 return
-            elif self.track_stack.currentIndex() == TRACK_TERMS and 0 <= self.findings.currentRow() < (
+            elif self.track_stack.currentIndex() == TRACK_TERMS and 0 <= self.current_finding_index() < (
                 len(self._report["findings"]) if self._report is not None else 0
             ):
                 self._promote_from_term_finding()
@@ -4656,6 +4871,8 @@ class ManuscriptView(QWidget):
         self._mismatch_prompt_active = False
         self._term_view_override = None
         self._term_filter = _DEFAULT_TERM_FILTER
+        self._quiet_row_id = None
+        self._quiet_fallback_index = -1
         self._quiet_ref = None
         self.handled_toggle.blockSignals(True)
         self.handled_toggle.setChecked(False)
