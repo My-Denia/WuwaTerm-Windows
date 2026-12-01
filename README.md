@@ -579,7 +579,18 @@ Windows 凭据,找到 WuwaTerm 条目并删除(每个服务器地址一条)。
 
 ## 构建与测试
 
-在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后运行：
+完整测试和构建由 CI 运行，不在维护者的本机跑。推送分支并开拉取请求（草稿即可）：`CI` 工作流在 `pull_request` 和推送到 `main` 时启动，只推送其他分支不会启动。只改 `README*.md`、`CHANGELOG.md`、`docs/**`、`provenance/**` 的提交按 `ci.yml` 的 `paths-ignore` 跳过 CI；要对这样的提交做一次完整运行，对它手动 dispatch `ci.yml`。CI 运行的内容：
+
+- `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：固定的 Core、Web 源码下的纯稿件与契约测试文件。
+- `Windows build and contracts`（`windows-build.yml`，`windows-latest`）：`uv sync --locked`、完整 `pytest`、工作台截图、`uv build` 与制品检查、`build.ps1`（PyInstaller）、ZIP 校验与解压后的自检、构建残留必须被忽略。
+
+本机最多运行一两个与改动直接相关的测试，按节点名指定，例如：
+
+```powershell
+python -m pytest tests/test_manuscript.py::test_serializing_runtime_fields_never_exports_trust
+```
+
+下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后运行：
 
 ```powershell
 uv sync --locked --python 3.12 --extra dev --extra build
