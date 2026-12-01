@@ -2276,3 +2276,328 @@ def test_find_and_replace_scoped_second_segment_keeps_segment_and_noop_replace_d
         assert [m.segment_index for m in view._search_controller.matches] == [1]
     finally:
         view.close()
+
+
+def _make_d1_long_manuscript_scenario(qapp, paragraphs_s: list[str], paragraphs_t: list[str]):
+    """Build a reviewed long manuscript with distinct terms per paragraph."""
+    c_cam = {"candidate_id": "1" * 64, "zh": "椿", "en": "Camellya", "category": "resonator", "sources": []}
+    c_red = {"candidate_id": "2" * 64, "zh": "红椿蕊", "en": "Red Camellia", "category": "item", "sources": []}
+    c_jin = {"candidate_id": "3" * 64, "zh": "今汐", "en": "Jinhsi", "category": "resonator", "sources": []}
+
+    def seg_findings(s_core: str, t_core: str) -> list[dict]:
+        findings: list[dict] = []
+        if "红椿蕊" in s_core:
+            rs, rts = s_core.index("红椿蕊"), t_core.index("Red Petal")
+            findings.append({
+                "id": f"{rs}:{rs + 3}:红椿蕊",
+                "rule_id": "review.term_pair",
+                "verdict": "confirmed_conflict",
+                "source_span": {"start": rs, "end": rs + 3, "text": "红椿蕊"},
+                "target_span": {"start": rts, "end": rts + 9, "text": "Red Petal"},
+                "candidates": [c_red],
+                "candidates_truncated": False,
+            })
+        elif "今汐" in s_core and "Jinsi" in t_core:
+            js, jts = s_core.index("今汐"), t_core.index("Jinsi")
+            findings.append({
+                "id": f"{js}:{js + 2}:今汐",
+                "rule_id": "review.term_pair",
+                "verdict": "confirmed_conflict",
+                "source_span": {"start": js, "end": js + 2, "text": "今汐"},
+                "target_span": {"start": jts, "end": jts + 5, "text": "Jinsi"},
+                "candidates": [c_jin],
+                "candidates_truncated": False,
+            })
+        elif "椿" in s_core and "Camelia" in t_core:
+            cs, cts = s_core.index("椿"), t_core.index("Camelia")
+            findings.append({
+                "id": f"{cs}:{cs + 1}:椿",
+                "rule_id": "review.term_pair",
+                "verdict": "confirmed_conflict",
+                "source_span": {"start": cs, "end": cs + 1, "text": "椿"},
+                "target_span": {"start": cts, "end": cts + 7, "text": "Camelia"},
+                "candidates": [c_cam],
+                "candidates_truncated": False,
+            })
+        return findings
+
+    async def handler(request):
+        body = json.loads(request.content)
+        return httpx.Response(200, json=_segment_report(body["source"], body["target"], seg_findings(body["source"], body["target"])))
+
+    return _long_term_workbench(qapp, "\n\n".join(paragraphs_s), "\n\n".join(paragraphs_t), handler), handler
+
+
+def test_long_manuscript_finding_row_ids_stable_after_prepending_paragraph(qapp) -> None:
+    p1_s = "庭院深处，枝头垂着红椿蕊。" + "风声轻拂古道。" * 140
+    p1_t = "Deep in the courtyard, Red Petal hung from the branch. " + "Wind brushed the old road. " * 45
+    p2_s = "雨后清晨，椿静静走过回廊。" + "露水落在青石上。" * 140
+    p2_t = "After the morning rain, Camelia walked through the hall. " + "Dew fell on the stone. " * 45
+    p0_s = "序章启幕，今汐立于高台。" + "星辰映照长夜。" * 140
+    p0_t = "Prologue opens, Jinsi stood on the terrace. " + "Stars lit the long night. " * 45
+
+    (client, view), handler = _make_d1_long_manuscript_scenario(qapp, [p1_s, p2_s], [p1_t, p2_t])
+    try:
+        assert view.findings.source_model.rowCount() == 2
+        row0_before = view.findings.source_model.row_at(0)
+        row1_before = view.findings.source_model.row_at(1)
+        assert row0_before is not None and row1_before is not None
+        assert row0_before.row_id is not None and row1_before.row_id is not None
+        assert row0_before.row_id != view._report["findings"][0]["id"]
+        assert row1_before.row_id != view._report["findings"][1]["id"]
+        group_ids_before = {
+            view.term_groups.source_model.row_at(r).row_id
+            for r in range(view.term_groups.source_model.rowCount())
+            if view.term_groups.source_model.row_at(r).user_data is not None
+        }
+
+        # Select second finding (p2's 椿) before prepending a new paragraph.
+        assert view.select_finding_index(1)
+        assert view.current_finding_index() == 1
+
+        # Prepend p0 with real edit ranges so p1/p2 reuse cached records while shifting record index and doc offsets.
+        async def prepend_and_review():
+            value = copy.deepcopy(view._payload)
+            value["source"] = f"{p0_s}\n\n{value['source']}"
+            value["target"] = f"{p0_t}\n\n{value['target']}"
+            view._apply_edit(
+                value,
+                edits=[("source", 0, 0, len(p0_s) + 2), ("target", 0, 0, len(p0_t) + 2)],
+            )
+            view._start_review()
+            for _ in range(400):
+                tasks = [t for t in (view._task, view._semantic_task) if t is not None and not t.done()]
+                if not tasks:
+                    await asyncio.sleep(0)
+                    break
+                await asyncio.wait(tasks)
+            view._refresh_derived()
+            qapp.processEvents()
+
+        asyncio.run(prepend_and_review())
+
+        assert view.findings.source_model.rowCount() == 3
+        row_p0 = view.findings.source_model.row_at(0)
+        row_p1 = view.findings.source_model.row_at(1)
+        row_p2 = view.findings.source_model.row_at(2)
+        assert row_p0 is not None and row_p1 is not None and row_p2 is not None
+        assert row_p1.row_id == row0_before.row_id
+        assert row_p2.row_id == row1_before.row_id
+        assert row_p1.group_id == row0_before.group_id
+        assert row_p2.group_id == row1_before.group_id
+        assert row_p0.row_id not in {row_p1.row_id, row_p2.row_id}
+
+        # Group occurrence row_ids for p1 and p2 remain identical after prepending.
+        group_ids_after = {
+            view.term_groups.source_model.row_at(r).row_id
+            for r in range(view.term_groups.source_model.rowCount())
+            if view.term_groups.source_model.row_at(r).user_data is not None
+        }
+        assert group_ids_before.issubset(group_ids_after)
+
+        # Quiet refresh across _invalidate_report preserves the selected finding by stable row_id (now index 2).
+        assert view.current_finding_index() == 2
+        assert view.finding_title.text() == "椿"
+    finally:
+        view.close()
+        asyncio.run(client.aclose())
+
+
+def test_identical_paragraphs_and_duplicate_document_findings_have_unique_row_ids(qapp) -> None:
+    same_s = "雨后清晨，椿静静走过回廊。" + "露水落在青石上。" * 140
+    same_t = "After the morning rain, Camelia walked through the hall. " + "Dew fell on the stone. " * 45
+
+    (client, view), _handler = _make_d1_long_manuscript_scenario(qapp, [same_s, same_s], [same_t, same_t])
+    try:
+        assert view.findings.source_model.rowCount() == 2
+        r0 = view.findings.source_model.row_at(0)
+        r1 = view.findings.source_model.row_at(1)
+        assert r0 is not None and r1 is not None
+        assert r0.row_id is not None and r1.row_id is not None
+        assert r0.row_id != r1.row_id
+        assert view.findings.source_model.row_for_id(r0.row_id) == 0
+        assert view.findings.source_model.row_for_id(r1.row_id) == 1
+
+        occ_ids = [
+            view.term_groups.source_model.row_at(r).row_id
+            for r in range(view.term_groups.source_model.rowCount())
+            if view.term_groups.source_model.row_at(r).user_data is not None
+        ]
+        assert len(occ_ids) == 2 and len(set(occ_ids)) == 2
+    finally:
+        view.close()
+        asyncio.run(client.aclose())
+
+    # Document mode: duplicate source spans must still get distinct stable row_ids without using finding["id"].
+    doc_view = ManuscriptView(ApiClient(None))
+    try:
+        payload = empty_workfile()
+        payload.update(source="椿在庭院。", target="Camelia in yard.", direction="en")
+        doc_view._set_payload(payload)
+        dup_finding_a = {
+            "id": "same-id",
+            "rule_id": "review.term_pair",
+            "verdict": "confirmed_conflict",
+            "source_span": {"start": 0, "end": 1, "text": "椿"},
+            "target_span": {"start": 0, "end": 7, "text": "Camelia"},
+            "candidates": [],
+            "candidates_truncated": False,
+        }
+        dup_finding_b = copy.deepcopy(dup_finding_a)
+        digest = hashlib.sha256(b"doc").hexdigest()
+        doc_report = {
+            "request_id": "doc-dup",
+            "source_revision": digest,
+            "target_revision": digest,
+            "rule_version": "review-v2",
+            "matcher_revision": "a" * 64,
+            "dictionary": {"schema_version": "1", "source_commit": "b" * 40, "term_count": 1, "revision": "c" * 64},
+            "coverage": {"evaluated": 2, "not_evaluated": 0, "rules": ["review.term_pair"]},
+            "findings": [dup_finding_a, dup_finding_b],
+            "truncated": False,
+        }
+        doc_view._show_term_report(doc_report)
+        dr0 = doc_view.findings.source_model.row_at(0)
+        dr1 = doc_view.findings.source_model.row_at(1)
+        assert dr0 is not None and dr1 is not None
+        assert dr0.row_id is not None and dr1.row_id is not None
+        assert dr0.row_id != dr1.row_id
+        assert dr0.row_id != "same-id" and dr1.row_id != "same-id"
+        assert doc_view.findings.source_model.row_for_id(dr0.row_id) == 0
+        assert doc_view.findings.source_model.row_for_id(dr1.row_id) == 1
+    finally:
+        doc_view.close()
+
+
+def test_proxy_filtered_findings_decisions_and_actions_target_selected_finding(qapp) -> None:
+    from dataclasses import replace
+
+    p1_s = "庭院深处，枝头垂着红椿蕊。" + "风声轻拂古道。" * 140
+    p1_t = "Deep in the courtyard, Red Petal hung from the branch. " + "Wind brushed the old road. " * 45
+    p2_s = "雨后清晨，椿静静走过回廊。" + "露水落在青石上。" * 140
+    p2_t = "After the morning rain, Camelia walked through the hall. " + "Dew fell on the stone. " * 45
+
+    (client, view), _handler = _make_d1_long_manuscript_scenario(qapp, [p1_s, p2_s], [p1_t, p2_t])
+    try:
+        # Switch to order view and temporarily enable proxy filtering so proxy row 0 maps to source row 1 (finding 1).
+        view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
+        qapp.processEvents()
+        row1 = view.findings.source_model.row_at(1)
+        assert row1 is not None
+        view.findings.update_row(1, replace(row1, filter_keys=frozenset({"all", "proxy_only_second"})))
+        view.findings.set_filter_key("proxy_only_second")
+        assert view.findings.count() == 1
+        assert view.findings.source_row_for_proxy(0) == 1
+
+        # Select proxy row 0 -> business finding index must be 1, not 0.
+        view.findings.setCurrentRow(0)
+        qapp.processEvents()
+        assert view.findings.currentRow() == 0
+        assert view.current_finding_index() == 1
+        assert not view.is_finding_visible(0)
+        assert view.is_finding_visible(1)
+        assert view.finding_title.text() == "椿"
+        assert view.replacement_edit.text() == "Camellya"
+
+        # Lookup uses finding 1.
+        looked_up: list[str] = []
+        view.lookup_requested.connect(looked_up.append)
+        view._request_lookup()
+        assert looked_up == ["椿"]
+
+        # Track count and caret following use business finding index, not proxy row 0.
+        view._update_tracks()
+        assert "2 / 2" in view.finding_count.text()
+        finding1_span = view._report["findings"][1]["source_span"]
+        view._highlight_finding_at("source", finding1_span["start"])
+        assert view.findings.currentRow() == 0
+        assert view.current_finding_index() == 1
+
+        # IME composition end restores highlight for finding 1 (not finding 0).
+        view.source_edit._ime_active = False
+        view.target_edit._ime_active = False
+        view._on_composition_changed()
+        sels = view.source_edit.extraSelections()
+        assert sels
+        assert sels[0].cursor.selectedText() == "椿"
+
+        # Choose term writes choice to segment 1 ONLY (not segment 0).
+        view.choice_combo.setCurrentIndex(0)
+        view.choice_button.click()
+        qapp.processEvents()
+        assert len(view._payload["segments"][0]["choices"]) == 0
+        assert len(view._payload["segments"][1]["choices"]) == 1
+
+        # Re-apply proxy filter (filtering out source row 0) to verify unchoose and replace also target finding 1.
+        row1_after = view.findings.source_model.row_at(1)
+        assert row1_after is not None
+        view.findings.update_row(1, replace(row1_after, filter_keys=frozenset({"all", "proxy_only_second"})))
+        view.findings.set_filter_key(None)
+        view.findings.set_filter_key("proxy_only_second")
+        assert view.findings.count() == 1
+        assert view.select_finding_index(1)
+        assert view.findings.currentRow() == 0
+        assert view.current_finding_index() == 1
+
+        view._unchoose_term()
+        qapp.processEvents()
+        assert len(view._payload["segments"][0]["choices"]) == 0
+        assert len(view._payload["segments"][1]["choices"]) == 0
+
+        row1_replace = view.findings.source_model.row_at(1)
+        assert row1_replace is not None
+        view.findings.update_row(1, replace(row1_replace, filter_keys=frozenset({"all", "proxy_only_second"})))
+        view.findings.set_filter_key(None)
+        view.findings.set_filter_key("proxy_only_second")
+        assert view.select_finding_index(1)
+        view._replace_one()
+        assert "Camelia" not in view.target_edit.raw_text()
+        assert "Camellya" in view.target_edit.raw_text()
+        assert "Red Petal" in view.target_edit.raw_text()
+    finally:
+        view.close()
+        asyncio.run(client.aclose())
+
+
+def test_group_header_aux_data_stores_first_row_id_and_jumps_to_first_occurrence(qapp) -> None:
+    from dataclasses import replace
+    from wuwaterm_client.ui.review_models import AUX_ROLE
+
+    p1_s = "庭院深处，枝头垂着红椿蕊。" + "风声轻拂古道。" * 140
+    p1_t = "Deep in the courtyard, Red Petal hung from the branch. " + "Wind brushed the old road. " * 45
+    p2_s = "雨后清晨，椿静静走过回廊。" + "露水落在青石上。" * 140
+    p2_t = "After the morning rain, Camelia walked through the hall. " + "Dew fell on the stone. " * 45
+
+    (client, view), _handler = _make_d1_long_manuscript_scenario(qapp, [p1_s, p2_s], [p1_t, p2_t])
+    try:
+        # Two groups: [header0, occ0, header1, occ1].
+        assert view.term_groups.source_model.rowCount() == 4
+        h0 = view.term_groups.source_model.row_at(0)
+        o0 = view.term_groups.source_model.row_at(1)
+        h1 = view.term_groups.source_model.row_at(2)
+        o1 = view.term_groups.source_model.row_at(3)
+        assert h0 is not None and o0 is not None and h1 is not None and o1 is not None
+        assert h0.aux_data == o0.row_id and not isinstance(h0.aux_data, int)
+        assert h1.aux_data == o1.row_id and not isinstance(h1.aux_data, int)
+        assert h0.group_id == o0.group_id and h1.group_id == o1.group_id
+        assert h0.group_id != h1.group_id
+
+        # Temporarily proxy-filter term_groups to hide group 0 so group 1 shifts from source rows (2, 3) to proxy rows (0, 1).
+        view.term_groups.update_row(2, replace(h1, filter_keys=frozenset({"all", "second_group"})))
+        view.term_groups.update_row(3, replace(o1, filter_keys=frozenset({"all", "second_group"})))
+        view.term_groups.set_filter_key("second_group")
+        assert view.term_groups.count() == 2
+        header_proxy_item = view.term_groups.item(0)
+        assert header_proxy_item is not None
+        assert header_proxy_item.data(AUX_ROLE) == o1.row_id
+
+        # Clicking group 1's header jumps to group 1's first occurrence (proxy row 1, source row 3) and selects its finding.
+        view.term_groups.setCurrentRow(-1)
+        view._on_group_item_clicked(header_proxy_item)
+        qapp.processEvents()
+        assert view.term_groups.currentRow() == 1
+        assert view.term_groups.current_row_id() == o1.row_id
+        assert view.current_finding_index() == o1.user_data
+    finally:
+        view.close()
+        asyncio.run(client.aclose())

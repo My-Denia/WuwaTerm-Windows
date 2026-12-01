@@ -11,7 +11,7 @@ Replaces O(N) QListWidget `.clear() + addItem()` rebuilds and uncached
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Hashable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -47,6 +47,8 @@ class ReviewRow:
     aux_data: Any = None
     selectable: bool = True
     filter_keys: frozenset[str] = frozenset({"all"})
+    row_id: Hashable | None = None
+    group_id: Hashable | None = None
 
     def resolved_tooltip(self) -> str:
         if self.state is None:
@@ -62,6 +64,13 @@ class ReviewListModel(QAbstractListModel):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._rows: list[ReviewRow] = []
+        self._row_id_to_index: dict[Hashable, int] = {}
+
+    def _rebuild_id_index(self) -> None:
+        self._row_id_to_index.clear()
+        for idx, row in enumerate(self._rows):
+            if row.row_id is not None:
+                self._row_id_to_index.setdefault(row.row_id, idx)
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
         return 0 if parent.isValid() else len(self._rows)
@@ -69,9 +78,15 @@ class ReviewListModel(QAbstractListModel):
     def row_at(self, row: int) -> ReviewRow | None:
         return self._rows[row] if 0 <= row < len(self._rows) else None
 
+    def row_for_id(self, row_id: Hashable | None) -> int:
+        if row_id is None:
+            return -1
+        return self._row_id_to_index.get(row_id, -1)
+
     def set_rows(self, rows: Sequence[ReviewRow]) -> None:
         self.beginResetModel()
         self._rows = list(rows)
+        self._rebuild_id_index()
         self.endResetModel()
 
     def clear(self) -> None:
@@ -79,6 +94,7 @@ class ReviewListModel(QAbstractListModel):
             return
         self.beginResetModel()
         self._rows = []
+        self._row_id_to_index.clear()
         self.endResetModel()
 
     def append_rows(self, rows: Sequence[ReviewRow]) -> None:
@@ -87,12 +103,18 @@ class ReviewListModel(QAbstractListModel):
         start = len(self._rows)
         self.beginInsertRows(QModelIndex(), start, start + len(rows) - 1)
         self._rows.extend(rows)
+        for offset, row in enumerate(rows):
+            if row.row_id is not None:
+                self._row_id_to_index.setdefault(row.row_id, start + offset)
         self.endInsertRows()
 
     def update_row(self, row: int, item: ReviewRow) -> None:
         if not 0 <= row < len(self._rows):
             return
+        previous = self._rows[row]
         self._rows[row] = item
+        if previous.row_id != item.row_id:
+            self._rebuild_id_index()
         idx = self.index(row, 0)
         self.dataChanged.emit(idx, idx)
 
@@ -130,6 +152,14 @@ class ReviewFilterProxyModel(QSortFilterProxyModel):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._filter_key: str | None = None
+        self._sorted = False
+
+    def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder) -> None:
+        self._sorted = column >= 0
+        super().sort(column, order)
+
+    def is_identity_mapping(self) -> bool:
+        return type(self) is ReviewFilterProxyModel and self._filter_key is None and not self._sorted
 
     def filter_key(self) -> str | None:
         return self._filter_key
@@ -295,11 +325,74 @@ class ModelListView(QListView):
         self.selectionModel().currentChanged.connect(self._on_current_changed)
         self.clicked.connect(self._on_clicked)
 
-    def _source_row(self, proxy_row: int) -> int:
+    def _is_identity_proxy(self) -> bool:
+        return self.proxy_model.is_identity_mapping()
+
+    def source_row_for_proxy(self, proxy_row: int) -> int:
+        if self._is_identity_proxy():
+            return proxy_row if 0 <= proxy_row < len(self.source_model._rows) else -1
+        if not 0 <= proxy_row < self.proxy_model.rowCount():
+            return -1
         idx = self.proxy_model.index(proxy_row, 0)
         if not idx.isValid():
             return -1
-        return self.proxy_model.mapToSource(idx).row()
+        src = self.proxy_model.mapToSource(idx)
+        return src.row() if src.isValid() else -1
+
+    def _source_row(self, proxy_row: int) -> int:
+        return self.source_row_for_proxy(proxy_row)
+
+    def proxy_row_for_source(self, source_row: int) -> int:
+        if self._is_identity_proxy():
+            return source_row if 0 <= source_row < len(self.source_model._rows) else -1
+        if not 0 <= source_row < self.source_model.rowCount():
+            return -1
+        src_idx = self.source_model.index(source_row, 0)
+        if not src_idx.isValid():
+            return -1
+        proxy_idx = self.proxy_model.mapFromSource(src_idx)
+        return proxy_idx.row() if proxy_idx.isValid() else -1
+
+    def current_source_row(self) -> int:
+        return self.source_row_for_proxy(self.currentRow())
+
+    def row_at_proxy(self, proxy_row: int) -> ReviewRow | None:
+        return self.source_model.row_at(self.source_row_for_proxy(proxy_row))
+
+    def current_row_data(self) -> ReviewRow | None:
+        return self.row_at_proxy(self.currentRow())
+
+    def current_row_id(self) -> Hashable | None:
+        row = self.current_row_data()
+        return None if row is None else row.row_id
+
+    def proxy_row_for_id(self, row_id: Hashable | None) -> int:
+        src_row = self.source_model.row_for_id(row_id)
+        return -1 if src_row < 0 else self.proxy_row_for_source(src_row)
+
+    def row_for_id(self, row_id: Hashable | None) -> ReviewRow | None:
+        return self.source_model.row_at(self.source_model.row_for_id(row_id))
+
+    def select_row_id(self, row_id: Hashable | None) -> bool:
+        proxy_row = self.proxy_row_for_id(row_id)
+        if proxy_row < 0:
+            return False
+        self.setCurrentRow(proxy_row)
+        return True
+
+    def scroll_to_row_id(self, row_id: Hashable | None) -> bool:
+        proxy_row = self.proxy_row_for_id(row_id)
+        if proxy_row < 0:
+            return False
+        idx = self.proxy_model.index(proxy_row, 0)
+        if not idx.isValid():
+            return False
+        self.scrollTo(idx)
+        return True
+
+    def is_row_id_visible(self, row_id: Hashable | None) -> bool:
+        proxy_row = self.proxy_row_for_id(row_id)
+        return proxy_row >= 0 and not self.isRowHidden(proxy_row)
 
     def _on_current_changed(self, current: QModelIndex, _previous: QModelIndex) -> None:
         row = current.row() if current.isValid() else -1
