@@ -608,7 +608,7 @@ def test_merge_prompt_references_and_stale_detection() -> None:
             "source": "角",
             "zh": "角",
             "en": "Jué",
-            "category": "core_term",
+            "category": None,
             "entity_id": None,
             "entity_type": None,
             "trust_tier": None,
