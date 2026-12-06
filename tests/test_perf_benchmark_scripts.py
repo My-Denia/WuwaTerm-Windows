@@ -176,6 +176,17 @@ def test_compare_perf_revisions_quick_json_cli(tmp_path: Path) -> None:
     assert data["large_manuscript_list_refresh"]["sizes"]["150"]["term_group_count"] > 0
     assert data["typing_latency"]["keystroke_dispatch_ms"]["p50"] > 0
     assert data["typing_latency"]["state_sync_ms"]["p95"] > 0
+    assert data["typing_latency"]["combined_cpu_ms"]["p50"] >= 0
+    assert set(data["typing_latency_by_size"].keys()) == {"50", "150"}
+    assert data["typing_latency_by_size"]["150"]["segments"] == 150
+    assert set(data["scroll_perf_by_size"].keys()) == {"50", "150"}
+    assert data["scroll_perf_by_size"]["150"]["item_count"] == 150
+    assert set(data["incremental_update"]["sizes"].keys()) == {"50", "150"}
+    assert data["incremental_update"]["sizes"]["150"]["view_update_1_segment"]["findings_scope"]["source"]["reset_avoided"] is True
+    assert set(data["memory_by_size"]["sizes"].keys()) == {"50", "150"}
+    assert data["memory_by_size"]["sizes"]["150"]["tracemalloc_peak_mib"]["p50"] > 0
+    assert data["cold_start"]["cold_start_cpu_ms"]["p50"] > 0
+    assert data["process_cpu"]["cpu_ms"] > 0
     assert data["draft_recovery"]["segments"] == 500
     assert list(sentinel.iterdir()) == []
 
@@ -288,3 +299,53 @@ def test_main_exports_after_ref_and_passes_custom_sizes(
     assert "manuscript_40_segment_load_ms" in metrics
     assert "manuscript_120_segment_load_ms" in metrics
     assert "manuscript_200_segment_load_ms" not in metrics
+
+
+def test_measure_incremental_updates_verifies_scoped_qt_signals_and_cpu() -> None:
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    src_dir = str(REPO_ROOT / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    app = QApplication.instance() or QApplication([])
+
+    mod = _load_compare_module()
+    res = mod.measure_incremental_updates(app, samples=1, sizes=(40,))
+    tier = res["sizes"]["40"]
+
+    update_1 = tier["view_update_1_segment"]
+    assert update_1["supports_incremental"] is True
+    assert update_1["wall_ms"]["p50"] > 0
+    assert update_1["wall_ms"]["p95"] >= update_1["wall_ms"]["p50"]
+    assert update_1["cpu_ms"]["p50"] >= 0
+    assert update_1["cpu_wall_ratio"]["p50"] >= 0
+    assert update_1["findings_scope"]["source"]["model_reset_count"] == 0
+    assert update_1["findings_scope"]["source"]["data_changed_rows"] == 1
+    assert update_1["findings_scope"]["source"]["total_rows"] == 80
+    assert update_1["term_groups_scope"]["source"]["model_reset_count"] == 0
+
+    update_5 = tier["view_update_5_segments"]
+    assert update_5["findings_scope"]["source"]["model_reset_count"] == 0
+    assert update_5["findings_scope"]["source"]["data_changed_rows"] == 5
+
+    add_rm_5 = tier["view_add_remove_5_segments"]
+    assert add_rm_5["findings_scope"]["source"]["model_reset_count"] == 0
+    assert add_rm_5["findings_scope"]["source"]["rows_inserted_rows"] == 3
+    assert add_rm_5["findings_scope"]["source"]["rows_removed_rows"] == 2
+
+    flt = tier["view_filter_switch"]
+    assert flt["findings_scope"]["source"]["model_reset_count"] == 0
+    assert flt["term_groups_scope"]["source"]["model_reset_count"] == 0
+
+    w_1 = tier["widget_apply_1_row"]
+    assert w_1["scope"]["source"]["model_reset_count"] == 0
+    assert w_1["scope"]["source"]["data_changed_rows"] == 1
+    assert w_1["scope"]["source"]["total_rows"] == 80
+
+    w_5 = tier["widget_apply_5_edits"]
+    assert w_5["scope"]["source"]["model_reset_count"] == 0
+    assert w_5["scope"]["source"]["rows_inserted_rows"] == 2
+    assert w_5["scope"]["source"]["rows_removed_rows"] == 1
+    assert w_5["scope"]["source"]["data_changed_rows"] == 2
+    assert w_5["scope"]["source"]["touched_rows"] == 5

@@ -2,6 +2,8 @@
 
 本报告记录 PR #69（工作台架构模块化、Qt Model/View 列表迁移与 Fluent 视觉升级）改造前后的同口径离线量化对比数据。
 
+> 后续基准：D2（#74 / #75，`row_id` + 代理过滤 + `apply_rows` 增量更新）在 500 / 1000 / 2000 段下的同口径复测与瓶颈归因见 [docs/benchmarks/d2-before-after.md](d2-before-after.md)。
+
 ## 基线与测量环境
 
 | 项目 | 值 |
