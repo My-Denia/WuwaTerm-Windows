@@ -3,7 +3,7 @@
 Implements the ADR 0025 lookup surface:
 * Submits explicit user-triggered queries with fixed ``mode="lexical"``.
 * Never auto-locks terms and never writes hits into manuscript files, local
-  termbases, or translation memory.
+  user glossaries, or translation memory.
 * Renders Core ``v0.17.0`` flat hits, Core ``main`` K1 evidence fields
   (``source_provenance``, ``match_reason``, collapsible ``contexts`` and
   ``relations``), and Wave 1 abstention metadata (``abstained`` +
@@ -342,7 +342,7 @@ class KnowledgeHitCard(QFrame):
             layout.addWidget(self.relations_toggle, 0, Qt.AlignmentFlag.AlignLeft)
             layout.addWidget(self.relations_body)
 
-        # Read-only copy actions (never auto-locks or writes to termbase)
+        # Read-only copy actions (never auto-locks or writes to local glossaries)
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 2, 0, 0)
         actions.setSpacing(6)
@@ -447,14 +447,18 @@ class KnowledgePanel(QFrame):
         self.title_label = QLabel(strings.KNOWLEDGE_PANEL_TITLE, self)
         self.title_label.setObjectName("sectionTitle")
         self.title_label.setWordWrap(True)
-        self.title_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.title_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored if compact else QSizePolicy.Policy.Preferred,
+            QSizePolicy.Policy.Preferred if compact else QSizePolicy.Policy.Fixed,
+        )
         self.lock_badge = QLabel(strings.KNOWLEDGE_LOCK_NOTE, self)
         self.lock_badge.setObjectName("knowledgeNoLockBadge")
         self.lock_badge.setTextFormat(Qt.TextFormat.PlainText)
         self.lock_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         header.addWidget(self.toggle_button, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self.title_label, 1, Qt.AlignmentFlag.AlignVCenter)
-        header.addWidget(self.lock_badge, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if not compact:
+            header.addWidget(self.lock_badge, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         outer.addLayout(header)
 
         # Collapsible body
@@ -463,6 +467,12 @@ class KnowledgePanel(QFrame):
         body = QVBoxLayout(self._body)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(6)
+
+        if compact:
+            self.lock_badge.setParent(self._body)
+            self.lock_badge.setWordWrap(True)
+            self.lock_badge.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            body.addWidget(self.lock_badge)
 
         self.subtitle_label = _wrap_label(QLabel(strings.KNOWLEDGE_PANEL_SUBTITLE, self._body))
         self.subtitle_label.setObjectName("secondaryText")

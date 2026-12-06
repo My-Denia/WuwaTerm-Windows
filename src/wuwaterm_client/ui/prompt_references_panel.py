@@ -98,6 +98,12 @@ class RetrievalControlBar(QFrame):
         self.mode_combo.setToolTip(strings.RETRIEVAL_MODE_LABEL)
         for key in knowledge.TRANSLATION_RETRIEVAL_MODES:
             self.mode_combo.addItem(strings.RETRIEVAL_MODE_OPTIONS[key], key)
+        if compact:
+            self.mode_combo.setSizeAdjustPolicy(
+                ChevronComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            self.mode_combo.setMinimumContentsLength(4)
+            self.mode_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.mode_label.setBuddy(self.mode_combo)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         mode_row.addWidget(self.mode_label)
@@ -232,7 +238,10 @@ class PromptReferencesPanel(QFrame):
         self.title_label = QLabel(strings.PROMPT_REFS_PANEL_TITLE, self)
         self.title_label.setObjectName("sectionTitle")
         self.title_label.setWordWrap(True)
-        self.title_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.title_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored if compact else QSizePolicy.Policy.Preferred,
+            QSizePolicy.Policy.Preferred if compact else QSizePolicy.Policy.Fixed,
+        )
         self.stale_badge = QLabel(strings.PROMPT_REFS_STALE_BADGE, self)
         self.stale_badge.setObjectName("promptRefStaleBadge")
         self.stale_badge.setTextFormat(Qt.TextFormat.PlainText)

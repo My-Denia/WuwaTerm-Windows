@@ -804,7 +804,7 @@ def merge_prompt_references(parts: Sequence[PromptReferences]) -> PromptReferenc
 class PromptReferenceRecord:
     """Ephemeral in-memory record of prompt references for one translation run.
 
-    Never persisted to manuscript files, translation memory, or termbase.
+    Never persisted to manuscript files, translation memory, or local user glossaries.
     """
 
     scope: Literal["document", "segment"]
