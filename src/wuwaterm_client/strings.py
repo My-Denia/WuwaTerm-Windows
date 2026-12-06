@@ -1179,7 +1179,6 @@ MANUSCRIPT_TRANSLATE_TM_PENDING_NOTE = " 另有 {count} 段待处理。"
 # context, strictly separate from what entered the translation prompt and from
 # whether the translation adopted it. Hits are never locked automatically.
 KNOWLEDGE_PANEL_TITLE = "知识查证"
-KNOWLEDGE_PANEL_TITLE_EN = "Knowledge Lookup"
 KNOWLEDGE_PANEL_SUBTITLE = (
     "只读背景参考（主动提交检索，最多 500 字符）；仅作参考、不自动锁词，"
     "也不代表翻译提示词包含这些条目。结果仅存于当前内存，不写入稿件或术语库。"
@@ -1195,7 +1194,6 @@ KNOWLEDGE_CATEGORY_ALL = "全部分类"
 KNOWLEDGE_SUBMIT_BUTTON = "查证知识"
 KNOWLEDGE_SUBMIT_LOADING = "检索中…"
 KNOWLEDGE_CLEAR_BUTTON = "清空"
-KNOWLEDGE_RETRY_BUTTON = "重试"
 KNOWLEDGE_EMPTY_IDLE = "输入术语或短语并点击「查证知识」，结果仅作参考、不自动锁词。"
 KNOWLEDGE_EMPTY_UNCONFIGURED = "尚未配置服务器地址；请在「设置」中填写后再查证知识。"
 KNOWLEDGE_CAPABILITY_UNAVAILABLE = (
@@ -1328,5 +1326,4 @@ PROMPT_REFS_ITEM_CATEGORY = "分类：{category}"
 PROMPT_REFS_ITEM_TYPE = "类型：{entity_type}"
 PROMPT_REFS_ITEM_TRUST = "可信度：{trust_tier}"
 PROMPT_REFS_ITEM_CHANNEL = "通道：{channel}"
-PROMPT_REFS_UNAVAILABLE = "当前服务未声明提示词引用能力（prompt-references-v1）。"
 

@@ -46,7 +46,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import knowledge, strings
+from .. import strings
 from ..api import ApiClient, TermsResult
 from ..errors import ERROR_CANCELLED, ClientError
 from .components import (

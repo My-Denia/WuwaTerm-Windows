@@ -410,3 +410,105 @@ def test_manuscript_view_prompt_references_stale_and_never_persisted_in_workfile
     view._on_edit(edit=("target", 0, 0, 1))
     assert view.prompt_references_panel.is_stale
     view.close()
+
+
+def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp) -> None:
+    translations = {
+        "今汐是今州令尹。": "Jinhsi is the Magistrate of Jinzhou.",
+        "夜归军驻守边庭。": "The Midnight Rangers hold the frontier.",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(
+                200,
+                json={"api_version": "v1", "request_id": "c", "capabilities": sorted(ALL_CAPS)},
+            )
+        if request.url.path == "/v1/translations":
+            body = json.loads(request.content)
+            text = body["text"]
+            return httpx.Response(
+                200,
+                json={
+                    "kind": "llm",
+                    "text": translations.get(text, f"EN:{text}"),
+                    "direction": "en",
+                    "dictionary_miss": False,
+                    "request_id": f"req-{len(text)}",
+                    "prompt_references": _prompt_refs_json(),
+                },
+            )
+        raise AssertionError(request.url.path)
+
+    view = ManuscriptView(_client(handler))
+    view.set_capabilities(ALL_CAPS)
+    view.retrieval_bar.set_include_prompt_references(True)
+    source = "今汐是今州令尹。\n\n角守护今州。\n\n夜归军驻守边庭。"
+    target = "Jué guards Jinzhou."
+    s1_start = source.index("角守护今州。")
+    s1_end = s1_start + len("角守护今州。")
+    payload = empty_workfile()
+    payload.update(
+        source=source,
+        target=target,
+        direction="en",
+        alignments=[
+            {
+                "source": {"start": s1_start, "end": s1_end, "text": "角守护今州。"},
+                "target": {"start": 0, "end": len(target), "text": target},
+            }
+        ],
+    )
+    view._set_payload(payload)
+
+    async def run() -> None:
+        view._translate()
+        assert view._translate_task is not None
+        await view._translate_task
+
+    asyncio.run(run())
+
+    # Batch translation translated segments 0 and 2 sequentially; segment 0 must NOT be falsely stale
+    assert 0 in view._segment_prompt_refs
+    assert 2 in view._segment_prompt_refs
+    assert view._segment_prompt_refs[0].document_revision is None
+    view._segment_cursor = 0
+    view._on_prompt_ref_scope_changed("segment")
+    assert view.prompt_references_panel.record is not None
+    assert view.prompt_references_panel.record.segment_index == 0
+    assert not view.prompt_references_panel.is_stale
+
+    # Editing segment 2 leaves segment 0 fresh
+    edited_other = view._payload["target"].replace(
+        "The Midnight Rangers hold the frontier.",
+        "The Midnight Rangers defend the frontier.",
+    )
+    view.target_edit.set_raw_text(edited_other)
+    view._on_edit(edit=("target", 0, 0, 1))
+    assert not view.prompt_references_panel.is_stale
+
+    # Editing segment 0's target marks segment 0 stale immediately
+    edited_seg0 = view._payload["target"].replace(
+        "Jinhsi is the Magistrate of Jinzhou.",
+        "Jinhsi is the Magistrate of Jinzhou City.",
+    )
+    view.target_edit.set_raw_text(edited_seg0)
+    view._on_edit(edit=("target", 0, 0, 1))
+    assert view.prompt_references_panel.is_stale
+
+    # Cancelling background work on KnowledgePanel stops an in-flight task cleanly
+    async def check_cancel() -> None:
+        async def never_finishes() -> None:
+            await asyncio.sleep(60)
+
+        task = asyncio.create_task(never_finishes())
+        view.knowledge_panel._task = task
+        gen_before = view.knowledge_panel._generation
+        view.cancel_background_work()
+        assert view.knowledge_panel._task is None
+        assert view.knowledge_panel._generation == gen_before + 1
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(check_cancel())
+    view.close()

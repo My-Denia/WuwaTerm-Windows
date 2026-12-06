@@ -73,9 +73,9 @@ def decision_reason_text(reason: str) -> str:
     )
 
 
-def _short_revision(revision: str | None) -> str:
+def _short_revision(revision: str | None, *, fallback: str | None = None) -> str:
     if not revision:
-        return strings.KNOWLEDGE_PROVENANCE_NOT_PROVIDED
+        return strings.KNOWLEDGE_PROVENANCE_NOT_PROVIDED if fallback is None else fallback
     return revision if len(revision) <= 16 else f"{revision[:12]}…"
 
 
@@ -820,10 +820,14 @@ class KnowledgePanel(QFrame):
         self.status_label.setText(strings.STATUS_BAR_LAST_REQUEST_FAILED)
         self.status_label.show()
 
-    def reset_for_endpoint_change(self) -> None:
-        self._cancel_in_flight()
+    def cancel_background_work(self) -> None:
+        """Stop any in-flight knowledge query (window close or reset)."""
         self._generation += 1
+        self._cancel_in_flight()
         self._task = None
+
+    def reset_for_endpoint_change(self) -> None:
+        self.cancel_background_work()
         self._capabilities = None
         self.progress_line.stop()
         self._clear_results()

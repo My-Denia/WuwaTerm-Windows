@@ -713,12 +713,12 @@ class MainWindow(QMainWindow):
             # The address changed while the request was in flight; the reply
             # describes the previous service.
             return
+        if capabilities is not None:
+            self.manuscript_view.set_capabilities(capabilities)
         if failed:
             self.manuscript_view.clear_live_provenance(seq=seq)
             return
         self.manuscript_view.apply_dictionary_identity(identity, seq=seq)
-        if capabilities is not None:
-            self.manuscript_view.set_capabilities(capabilities)
 
     def _on_capabilities_broadcast(self, capabilities: frozenset[str] | None) -> None:
         self.translate_view.set_capabilities(capabilities)
@@ -1050,6 +1050,8 @@ class MainWindow(QMainWindow):
         self.status_view.cancel_refresh()
         self._cancel_dictionary_identity_refresh()
         self.manuscript_view.cancel_background_work(clear_recovery_draft=True)
+        self.translate_view.knowledge_panel.cancel_background_work()
+        self.terms_view.knowledge_panel.cancel_background_work()
         super().closeEvent(event)
 
     # -- settings ----------------------------------------------------------

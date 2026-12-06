@@ -236,13 +236,19 @@ class TranslationRunner:
             )
         return await self._api_client.translate(text, to=to, context=context)
 
-    def _segment_index_for_start(self, source_start: int | None) -> int | None:
+    def _segment_snapshot_for_start(self, source_start: int | None) -> tuple[int, str, str] | None:
         if source_start is None:
             return None
-        pairs = self._alignment.current_pairs(self._edits.payload)
+        payload = self._edits.payload
+        source, target = payload["source"], payload["target"]
+        pairs = self._alignment.current_pairs(payload)
         for index, pair in enumerate(pairs):
             if pair.source.core_start == source_start:
-                return index
+                return (
+                    index,
+                    source[pair.source.core_start:pair.source.core_end],
+                    target[pair.target.core_start:pair.target.core_end],
+                )
         return None
 
     def _build_translation_context(
@@ -987,8 +993,9 @@ class TranslationRunner:
                     self._translation_ui()
                     return
                 if want_prompt_refs:
-                    seg_index = self._segment_index_for_start(pair.source.core_start)
-                    if seg_index is not None:
+                    seg_snap = self._segment_snapshot_for_start(pair.source.core_start)
+                    if seg_snap is not None:
+                        seg_index, seg_source, seg_target = seg_snap
                         self._record_prompt_references(
                             knowledge.PromptReferenceRecord(
                                 scope="segment",
@@ -999,9 +1006,9 @@ class TranslationRunner:
                                 if seg_prompt_refs
                                 else None,
                                 request_id=seg_request_id,
-                                source_text=self._edits.payload["source"],
-                                target_text=self._edits.payload["target"],
-                                document_revision=self._edits.document_revision,
+                                source_text=seg_source,
+                                target_text=seg_target,
+                                document_revision=None,
                             )
                         )
                 run.previous = ctx_previous
@@ -1159,11 +1166,24 @@ class TranslationRunner:
             self._translation_ui()
             return
         if want_prompt_refs:
-            seg_index = self._segment_index_for_start(pair.source.core_start) if pair is not None else None
-            self._record_prompt_references(
-                knowledge.PromptReferenceRecord(
-                    scope="segment" if seg_index is not None else "document",
+            seg_snap = self._segment_snapshot_for_start(pair.source.core_start) if pair is not None else None
+            if seg_snap is not None:
+                seg_index, seg_source, seg_target = seg_snap
+                record = knowledge.PromptReferenceRecord(
+                    scope="segment",
                     segment_index=seg_index,
+                    entry_kind="translation",
+                    translation_kind=last_kind,
+                    references=knowledge.merge_prompt_references(collected_refs) if collected_refs else None,
+                    request_id=last_request_id,
+                    source_text=seg_source,
+                    target_text=seg_target,
+                    document_revision=None,
+                )
+            else:
+                record = knowledge.PromptReferenceRecord(
+                    scope="document",
+                    segment_index=None,
                     entry_kind="translation",
                     translation_kind=last_kind,
                     references=knowledge.merge_prompt_references(collected_refs) if collected_refs else None,
@@ -1172,7 +1192,7 @@ class TranslationRunner:
                     target_text=self._edits.payload["target"],
                     document_revision=self._edits.document_revision,
                 )
-            )
+            self._record_prompt_references(record)
         self.translate_run, self.translate_state = None, TRANSLATION_IDLE
         mismatched = sum(
             1 for p in self._alignment.current_pairs(self._edits.payload) if p.status == STATUS_NEEDS_MANUAL_SPLIT

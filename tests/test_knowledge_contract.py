@@ -190,8 +190,6 @@ def _prompt_references_payload(**overrides: Any) -> dict[str, Any]:
 def test_capability_constants_and_negotiation() -> None:
     assert CAPABILITY_KNOWLEDGE_RETRIEVAL == "knowledge-retrieval-v1"
     assert CAPABILITY_PROMPT_REFERENCES == "prompt-references-v1"
-    assert semantic.CAPABILITY_KNOWLEDGE_RETRIEVAL == "knowledge-retrieval-v1"
-    assert semantic.CAPABILITY_PROMPT_REFERENCES == "prompt-references-v1"
 
     parsed = semantic.parse_capabilities(
         {
@@ -293,6 +291,87 @@ def test_parses_wave1_abstained_and_decision_reason_fields(reason: str) -> None:
     assert resp.abstained is True
     assert resp.decision_reason == reason
     assert resp.hits == ()
+
+
+def test_abstained_and_decision_reason_consistency_and_legacy_zero_hits() -> None:
+    # Legacy v0.17 / K1 response with zero hits maps to abstained=False, decision_reason="no_candidates"
+    legacy_empty = {
+        "request_id": "req-legacy-empty",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "hits": [],
+    }
+    resp = knowledge.KnowledgeQueryResponse.from_json(legacy_empty, query="未知词", top_k=5)
+    assert resp.abstained is False
+    assert resp.decision_reason == "no_candidates"
+    assert resp.hits == ()
+
+    # Half-pair fields are rejected
+    only_abstained = {
+        "request_id": "req-half-1",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "abstained": False,
+        "hits": [_legacy_hit()],
+    }
+    with pytest.raises(ValueError, match="together"):
+        knowledge.KnowledgeQueryResponse.from_json(only_abstained, query="今汐")
+
+    only_reason = {
+        "request_id": "req-half-2",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "decision_reason": "matched",
+        "hits": [_legacy_hit()],
+    }
+    with pytest.raises(ValueError, match="together"):
+        knowledge.KnowledgeQueryResponse.from_json(only_reason, query="今汐")
+
+    # abstained=True cannot carry hits or decision_reason="matched"
+    abstain_with_hits = {
+        "request_id": "req-bad-1",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "abstained": True,
+        "decision_reason": "below_evidence_threshold",
+        "hits": [_legacy_hit()],
+    }
+    with pytest.raises(ValueError, match="empty hits"):
+        knowledge.KnowledgeQueryResponse.from_json(abstain_with_hits, query="今汐")
+
+    abstain_matched = {
+        "request_id": "req-bad-2",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "abstained": True,
+        "decision_reason": "matched",
+        "hits": [],
+    }
+    with pytest.raises(ValueError, match="matched"):
+        knowledge.KnowledgeQueryResponse.from_json(abstain_matched, query="今汐")
+
+    # abstained=False requires decision_reason="matched" and at least one hit
+    non_abstain_empty = {
+        "request_id": "req-bad-3",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "abstained": False,
+        "decision_reason": "matched",
+        "hits": [],
+    }
+    with pytest.raises(ValueError, match="at least one hit"):
+        knowledge.KnowledgeQueryResponse.from_json(non_abstain_empty, query="今汐")
+
+    non_abstain_bad_reason = {
+        "request_id": "req-bad-4",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "abstained": False,
+        "decision_reason": "no_candidates",
+        "hits": [_legacy_hit()],
+    }
+    with pytest.raises(ValueError, match="matched"):
+        knowledge.KnowledgeQueryResponse.from_json(non_abstain_bad_reason, query="今汐")
 
 
 def test_rejects_partial_mixed_k1_shape_and_unknown_decision_reason() -> None:
@@ -506,26 +585,50 @@ def test_api_translate_prompt_references_roundtrip_and_missing_guard() -> None:
 
 
 def test_merge_prompt_references_and_stale_detection() -> None:
-    p1 = knowledge.PromptReferences.from_json(_prompt_references_payload())
-    p2 = knowledge.PromptReferences.from_json(
-        _prompt_references_payload(
-            calls=[
-                {
-                    "index": 0,
-                    "attempt_kind": "paragraph_repair",
-                    "outcome": "response_received",
-                    "knowledge_revision": REV_B,
-                }
-            ],
-            knowledge_revisions=[REV_B],
-            truncated=True,
-        )
+    p1_payload = _prompt_references_payload()
+    # Clear gloss on domain_knowledge item in first call to verify non-empty gloss preservation on merge
+    p1_payload["items"][2]["gloss"] = None
+    p1 = knowledge.PromptReferences.from_json(p1_payload)
+
+    p2_payload = _prompt_references_payload(
+        calls=[
+            {
+                "index": 0,
+                "attempt_kind": "paragraph_repair",
+                "outcome": "response_received",
+                "knowledge_revision": REV_B,
+            }
+        ],
+        knowledge_revisions=[REV_B],
+        truncated=True,
     )
+    p2_payload["items"].append(
+        {
+            "kind": "locked_term",
+            "source": "角",
+            "zh": "角",
+            "en": "Jué",
+            "category": "core_term",
+            "entity_id": None,
+            "entity_type": None,
+            "trust_tier": None,
+            "retrieval_channel": None,
+            "gloss": None,
+            "call_indexes": [0],
+        }
+    )
+    p2 = knowledge.PromptReferences.from_json(p2_payload)
     merged = knowledge.merge_prompt_references([p1, p2])
     assert [c.index for c in merged.calls] == [0, 1]
     assert merged.knowledge_revisions == (REV_A, REV_B)
     assert merged.truncated is True
-    assert merged.items[0].call_indexes == (0,)
+    # Identical items from call 0 and call 1 are deduplicated with ordered unique call_indexes
+    assert len(merged.items) == 4
+    assert merged.items[0].call_indexes == (0, 1)
+    assert merged.items[1].call_indexes == (0, 1)
+    assert merged.items[2].call_indexes == (0, 1)
+    assert merged.items[2].gloss == "今州最高行政长官称号。"
+    assert merged.items[3].zh == "角"
     assert merged.items[3].call_indexes == (1,)
 
     record = knowledge.PromptReferenceRecord(

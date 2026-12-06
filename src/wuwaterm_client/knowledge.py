@@ -568,12 +568,10 @@ class KnowledgeQueryResponse:
             raise ValueError("mode_used must be 'lexical'")
         has_k1 = "source_provenance" in obj
         provenance = KnowledgeSourceProvenance.from_json(obj["source_provenance"]) if has_k1 else None
-        abstained = _require_bool(obj["abstained"], "abstained") if "abstained" in obj else False
-        decision_reason = (
-            _require_enum(obj["decision_reason"], KNOWLEDGE_DECISION_REASONS, "decision_reason")
-            if "decision_reason" in obj
-            else "matched"
-        )
+        has_abstained = "abstained" in obj
+        has_decision_reason = "decision_reason" in obj
+        if has_abstained != has_decision_reason:
+            raise ValueError("abstained and decision_reason must appear together")
         raw_hits = obj["hits"]
         max_hits = top_k if top_k is not None else TOP_K_MAX
         if not isinstance(raw_hits, list) or len(raw_hits) > max_hits:
@@ -582,6 +580,24 @@ class KnowledgeQueryResponse:
         hits = tuple(
             KnowledgeHit.from_json(hit, expect_k1=has_k1, query_scalars=query_scalars) for hit in raw_hits
         )
+        if has_abstained:
+            abstained = _require_bool(obj["abstained"], "abstained")
+            decision_reason = _require_enum(
+                obj["decision_reason"], KNOWLEDGE_DECISION_REASONS, "decision_reason"
+            )
+            if abstained:
+                if hits:
+                    raise ValueError("abstained response must have empty hits")
+                if decision_reason == "matched":
+                    raise ValueError("abstained response cannot use decision_reason 'matched'")
+            else:
+                if decision_reason != "matched":
+                    raise ValueError("non-abstained response must use decision_reason 'matched'")
+                if not hits:
+                    raise ValueError("non-abstained response must contain at least one hit")
+        else:
+            abstained = False
+            decision_reason = "matched" if hits else "no_candidates"
         return cls(
             request_id=request_id,
             knowledge_revision=knowledge_revision,
@@ -744,6 +760,7 @@ def merge_prompt_references(parts: Sequence[PromptReferences]) -> PromptReferenc
     """Combine per-request ``PromptReferences`` from a multi-piece translation run."""
     merged_calls: list[PromptReferenceCall] = []
     merged_items: list[PromptReferenceItem] = []
+    item_index_by_key: dict[tuple[Any, ...], int] = {}
     merged_revisions: list[str] = []
     truncated = False
 
@@ -773,9 +790,41 @@ def merge_prompt_references(parts: Sequence[PromptReferences]) -> PromptReferenc
             if not remapped:
                 truncated = True
                 continue
+            dedup_key = (
+                item.kind,
+                item.source,
+                item.zh,
+                item.en,
+                item.category,
+                item.entity_id,
+            )
+            existing_pos = item_index_by_key.get(dedup_key)
+            if existing_pos is not None:
+                existing = merged_items[existing_pos]
+                merged_call_indexes = tuple(dict.fromkeys((*existing.call_indexes, *remapped)))
+                merged_gloss = existing.gloss if existing.gloss else item.gloss
+                merged_items[existing_pos] = PromptReferenceItem(
+                    kind=existing.kind,
+                    source=existing.source,
+                    zh=existing.zh,
+                    en=existing.en,
+                    category=existing.category,
+                    entity_id=existing.entity_id,
+                    entity_type=existing.entity_type if existing.entity_type is not None else item.entity_type,
+                    trust_tier=existing.trust_tier if existing.trust_tier is not None else item.trust_tier,
+                    retrieval_channel=(
+                        existing.retrieval_channel
+                        if existing.retrieval_channel is not None
+                        else item.retrieval_channel
+                    ),
+                    gloss=merged_gloss,
+                    call_indexes=merged_call_indexes,
+                )
+                continue
             if len(merged_items) >= MAX_PROMPT_REFERENCE_ITEMS:
                 truncated = True
                 break
+            item_index_by_key[dedup_key] = len(merged_items)
             merged_items.append(
                 PromptReferenceItem(
                     kind=item.kind,

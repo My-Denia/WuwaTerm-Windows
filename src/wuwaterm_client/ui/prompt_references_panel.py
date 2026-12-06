@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 from .. import knowledge, semantic, strings
 from .components import ChevronComboBox
 from .icons import icon
-from .knowledge_panel import category_display_label
+from .knowledge_panel import _short_revision, _wrap_label, category_display_label
 
 _TRANSLATION_KIND_LABELS = {
     "exact": strings.KIND_LABEL_EXACT,
@@ -35,19 +35,6 @@ _TRANSLATION_KIND_LABELS = {
     "llm": strings.KIND_LABEL_LLM,
     "noop": strings.KIND_LABEL_NOOP,
 }
-
-
-def _short_rev(rev: str | None) -> str:
-    if not rev:
-        return strings.PROMPT_REFS_CALL_NO_REV
-    return rev if len(rev) <= 16 else f"{rev[:12]}…"
-
-
-def _wrap_label(label: QLabel) -> QLabel:
-    label.setWordWrap(True)
-    label.setTextFormat(Qt.TextFormat.PlainText)
-    label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-    return label
 
 
 def _no_model_reason(record: knowledge.PromptReferenceRecord) -> str:
@@ -61,9 +48,6 @@ def _no_model_reason(record: knowledge.PromptReferenceRecord) -> str:
 
 class RetrievalControlBar(QFrame):
     """Capability-gated retrieval-mode selector and prompt-references toggle."""
-
-    retrievalModeChanged = Signal(str)
-    includePromptReferencesChanged = Signal(bool)
 
     def __init__(
         self,
@@ -105,7 +89,6 @@ class RetrievalControlBar(QFrame):
             self.mode_combo.setMinimumContentsLength(4)
             self.mode_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.mode_label.setBuddy(self.mode_combo)
-        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         mode_row.addWidget(self.mode_label)
         mode_row.addWidget(self.mode_combo, 1 if compact else 0)
         self._controls_row.addWidget(self._mode_host)
@@ -114,7 +97,6 @@ class RetrievalControlBar(QFrame):
         self.include_check.setToolTip(strings.PROMPT_REFS_INCLUDE_TOOLTIP)
         self.include_check.setAccessibleName(strings.PROMPT_REFS_INCLUDE_TOGGLE)
         self.include_check.setChecked(False)
-        self.include_check.toggled.connect(self.includePromptReferencesChanged.emit)
         self._controls_row.addWidget(self.include_check)
         if not compact:
             self._controls_row.addStretch(1)
@@ -170,9 +152,6 @@ class RetrievalControlBar(QFrame):
             self._capabilities is not None
             and knowledge.CAPABILITY_PROMPT_REFERENCES in self._capabilities
         )
-
-    def _on_mode_changed(self) -> None:
-        self.retrievalModeChanged.emit(self.retrieval_mode())
 
     def _sync(self) -> None:
         knowledge_on = self.knowledge_enabled()
@@ -502,7 +481,7 @@ class PromptReferencesPanel(QFrame):
                     index=call.index + 1,
                     attempt_kind=attempt,
                     outcome=outcome,
-                    rev=_short_rev(call.knowledge_revision),
+                    rev=_short_revision(call.knowledge_revision, fallback=strings.PROMPT_REFS_CALL_NO_REV),
                 )
                 lbl = _wrap_label(QLabel(line, self.calls_card))
                 lbl.setObjectName("secondaryText")
@@ -513,7 +492,10 @@ class PromptReferencesPanel(QFrame):
                 revs_line = _wrap_label(
                     QLabel(
                         strings.PROMPT_REFS_REVISIONS_LINE.format(
-                            revs=", ".join(_short_rev(r) for r in refs.knowledge_revisions)
+                            revs=", ".join(
+                                _short_revision(r, fallback=strings.PROMPT_REFS_CALL_NO_REV)
+                                for r in refs.knowledge_revisions
+                            )
                         ),
                         self.calls_card,
                     )

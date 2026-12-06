@@ -3540,6 +3540,8 @@ class ManuscriptView(QWidget):
         self._stop_translation()
         # A Layer 1 check in flight would otherwise answer into a closed view.
         self._controller.cancel_structure_check()
+        if hasattr(self, "knowledge_panel"):
+            self.knowledge_panel.cancel_background_work()
 
     @staticmethod
     def _has_recovery_content(payload: dict) -> bool:
@@ -3666,7 +3668,6 @@ class ManuscriptView(QWidget):
         self._invalidate_report()
         self._stop_translation()
         self._clear_semantic()
-        self._clear_prompt_references()
         self._capabilities = None
         self._clear_prompt_references()
         if hasattr(self, "knowledge_panel"):
@@ -4344,11 +4345,26 @@ class ManuscriptView(QWidget):
         if chosen is None:
             self.prompt_references_panel.clear_record()
             return
-        stale = chosen.is_stale(
-            source_text=self._payload["source"],
-            target_text=self._payload["target"],
-            document_revision=self._document_revision,
-        )
+        if chosen.scope == "segment":
+            pairs = self._current_pairs()
+            idx = chosen.segment_index
+            if idx is not None and 0 <= idx < len(pairs):
+                pair = pairs[idx]
+                seg_src = self._payload["source"][pair.source.core_start:pair.source.core_end]
+                seg_tgt = self._payload["target"][pair.target.core_start:pair.target.core_end]
+                stale = chosen.is_stale(
+                    source_text=seg_src,
+                    target_text=seg_tgt,
+                    document_revision=None,
+                )
+            else:
+                stale = True
+        else:
+            stale = chosen.is_stale(
+                source_text=self._payload["source"],
+                target_text=self._payload["target"],
+                document_revision=self._document_revision,
+            )
         self.prompt_references_panel.set_record(chosen, stale=stale)
 
     def _terms_db_revision(self) -> str | None:

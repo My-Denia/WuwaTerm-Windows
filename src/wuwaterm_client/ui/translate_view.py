@@ -160,6 +160,7 @@ class TranslateView(QWidget):
         self._request_id: str | None = None
         self._capabilities: frozenset[str] | None = None
         self._prompt_ref_record: knowledge.PromptReferenceRecord | None = None
+        self._prompt_refs_sized = False
         # Supplied by whoever owns the settings and token flows. An action
         # with no handler is left off the banner rather than drawn as a
         # button that does nothing when pressed.
@@ -352,6 +353,7 @@ class TranslateView(QWidget):
         drawer_layout.addWidget(drawer_scroll, 1)
         self.knowledge_drawer.hide()
 
+        self.editor_splitter.setMinimumHeight(210)
         self.left_splitter = QSplitter(Qt.Orientation.Vertical, self)
         self.left_splitter.setChildrenCollapsible(False)
         self.left_splitter.addWidget(self.editor_splitter)
@@ -787,6 +789,10 @@ class TranslateView(QWidget):
             )
             self.prompt_references_panel.set_record(record, stale=stale)
             self.prompt_references_scroll.show()
+            if not self._prompt_refs_sized:
+                self._prompt_refs_sized = True
+                total = max(self.left_splitter.height(), 600)
+                self.left_splitter.setSizes([int(total * 0.52), int(total * 0.48)])
 
         self._render_request_id(result.request_id)
         self.status_label.set_text(strings.STATUS_BAR_DONE)
