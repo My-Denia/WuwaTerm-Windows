@@ -1,16 +1,14 @@
-"""Pure-Python review coordinator and view-projection models (no Qt, no HTTP).
+"""Pure-Python review coordinator and view helpers (no Qt, no HTTP).
 
 Owns short-manuscript document review, long-manuscript segmented term & semantic
 review, deterministic structure checks (Layer 1), semantic decisions, and pure
-projection helpers that transform review state into lightweight row models for
-the Qt Model/View layer.
+helpers shared by the Qt Model/View layer.
 """
 from __future__ import annotations
 
 import asyncio
 import copy
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any
 
 from .. import segment_records as sr
@@ -48,7 +46,6 @@ from ..manuscript import (
     MAX_SEMANTIC_DECISIONS,
     MAX_SEMANTIC_HISTORY,
     WorkfileError,
-    is_ambiguous_mention,
     semantic_payload_fits,
     serialize_workfile,
 )
@@ -74,27 +71,6 @@ def features_kw(features: Sequence[str]) -> dict[str, tuple[str, ...]]:
 
 def offset_span(span: dict[str, Any] | None, by: int) -> dict[str, Any] | None:
     return None if span is None else {"start": span["start"] + by, "end": span["end"] + by, "text": span["text"]}
-
-
-@dataclass(frozen=True)
-class SegmentTermReportProjection:
-    """Pure-Python display projection of long-manuscript segment term findings."""
-
-    report: dict[str, Any]
-    state: str
-    refs: list[tuple[int, int, int]]
-    recheck: list[bool]
-    saved_flags: list[bool]
-    ambiguous: list[tuple[dict[str, Any], tuple[int, int, int] | None]]
-
-
-@dataclass(frozen=True)
-class StructureRowProjection:
-    """One projected structure-check finding row."""
-
-    pair_index: int
-    finding: dict[str, Any]
-    text: str
 
 
 def build_document_term_groups(
@@ -164,104 +140,6 @@ def build_document_term_groups(
         alignments=payload.get("alignments"),
         basis=basis if review_state == "current" else None,
     )
-
-
-def project_segment_term_report(
-    payload: Mapping[str, Any],
-    records: Sequence[dict[str, Any]] | None,
-    record_views: sr.RecordViews,
-    term_basis: dict[str, Any] | None,
-    features: tuple[str, ...] | None,
-) -> SegmentTermReportProjection | None:
-    """Build one display report from every current long-manuscript segment record."""
-    if records is None:
-        return None
-    source, target = payload["source"], payload["target"]
-    findings: list[dict[str, Any]] = []
-    refs: list[tuple[int, int, int]] = []
-    recheck: list[bool] = []
-    saved_flags: list[bool] = []
-    ambiguous: list[tuple[dict[str, Any], tuple[int, int, int] | None]] = []
-    evaluated = not_evaluated = shown = 0
-    truncated = False
-    for index, record in enumerate(records):
-        view = record_views.get(record, payload, term_basis, features)
-        state = view.state
-        if not view.content_current:
-            continue
-        report = sr.expand_result(record, source, target)
-        for finding in report["findings"]:
-            placed = {
-                **finding,
-                "source_span": offset_span(finding["source_span"], record["source_start"]),
-                "target_span": offset_span(finding["target_span"], record["target_start"]),
-            }
-            ref = (index, finding["source_span"]["start"], finding["source_span"]["end"])
-            if is_ambiguous_mention(finding):
-                ambiguous.append((placed, ref))
-                not_evaluated -= 1
-                continue
-            findings.append(placed)
-            refs.append(ref)
-            recheck.append(state == "stale")
-            saved_flags.append(state == "saved")
-        evaluated += report["coverage"]["evaluated"]
-        not_evaluated += report["coverage"]["not_evaluated"]
-        truncated = truncated or report["truncated"]
-        shown += 1
-    if not shown:
-        return None
-    return SegmentTermReportProjection(
-        report={
-            "request_id": None,
-            "findings": findings,
-            "coverage": {
-                "evaluated": evaluated,
-                "not_evaluated": max(0, not_evaluated),
-                "rules": list(sr.COVERAGE_RULES),
-            },
-            "truncated": truncated,
-        },
-        state="saved" if term_basis is None else "current",
-        refs=refs,
-        recheck=recheck,
-        saved_flags=saved_flags,
-        ambiguous=ambiguous,
-    )
-
-
-def project_structure_rows(views: Sequence[structure.View]) -> list[StructureRowProjection]:
-    """Project Layer 1 structure-check views into displayable rows."""
-    rows: list[StructureRowProjection] = []
-    for view in views:
-        if not view.flagged:
-            continue
-        number = view.index + 1
-        layout = view.result["layout"]
-        if view.layout_differs:
-            rows.append(
-                StructureRowProjection(
-                    pair_index=view.index,
-                    finding={"rule_id": None, "source_span": None, "target_span": None},
-                    text=strings.MANUSCRIPT_L1_LAYOUT.format(
-                        number=number,
-                        sp=layout["source_paragraphs"],
-                        tp=layout["target_paragraphs"],
-                        sl=layout["source_lines"],
-                        tl=layout["target_lines"],
-                    ),
-                )
-            )
-        for finding in view.result["findings"]:
-            rule = strings.MANUSCRIPT_L1_RULES.get(finding["rule_id"], finding["rule_id"])
-            span = finding["source_span"] or finding["target_span"]
-            if span is None:
-                text = strings.MANUSCRIPT_L1_ITEM_SEGMENT.format(number=number, rule=rule)
-            else:
-                side = strings.MANUSCRIPT_L1_SOURCE if finding["source_span"] else strings.MANUSCRIPT_L1_TARGET
-                text = strings.MANUSCRIPT_L1_ITEM.format(number=number, rule=rule, side=side, text=span["text"])
-            rows.append(StructureRowProjection(pair_index=view.index, finding=finding, text=text))
-    return rows
 
 
 def issue_pair_index(issue: sessions.LiveIssue, pairs: Sequence[Any]) -> int | None:
