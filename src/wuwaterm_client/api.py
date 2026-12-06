@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -27,6 +28,7 @@ from .credentials import (
 from .errors import (
     ERROR_CANCELLED,
     ERROR_INSECURE_ENDPOINT,
+    ERROR_KNOWLEDGE_UNAVAILABLE,
     ERROR_NOT_CONFIGURED,
     ERROR_OFFLINE,
     ERROR_TIMEOUT,
@@ -35,6 +37,15 @@ from .errors import (
     ClientError,
 )
 from . import structure
+from .knowledge import (
+    CAPABILITY_KNOWLEDGE_RETRIEVAL,
+    CAPABILITY_PROMPT_REFERENCES,
+    DEFAULT_TOP_K,
+    KnowledgeQueryRequest,
+    KnowledgeQueryResponse,
+    PromptReferences,
+    validate_translation_context,
+)
 from .manuscript import REVIEW_FEATURE_AMBIGUOUS_MENTION, ReviewReport, valid_report
 # ``CAPABILITY_DICTIONARY_IDENTITY`` is re-exported on purpose: `get_dictionary`
 # below is the endpoint that capability turns on, so a caller holding this client
@@ -158,15 +169,27 @@ class TranslationResult:
     direction: str
     dictionary_miss: bool
     request_id: str
+    prompt_references: PromptReferences | None = None
 
     @classmethod
-    def from_json(cls, data: dict[str, Any]) -> "TranslationResult":
+    def from_json(
+        cls,
+        data: dict[str, Any],
+        *,
+        expect_prompt_references: bool = False,
+    ) -> "TranslationResult":
+        prompt_refs: PromptReferences | None = None
+        if "prompt_references" in data and data["prompt_references"] is not None:
+            prompt_refs = PromptReferences.from_json(data["prompt_references"])
+        elif expect_prompt_references:
+            raise ValueError("missing prompt_references in response")
         return cls(
             kind=_as_str(data["kind"], "kind"),
             text=_as_str(data["text"], "text"),
             direction=_as_str(data["direction"], "direction"),
             dictionary_miss=_as_bool(data["dictionary_miss"], "dictionary_miss"),
             request_id=_as_str(data["request_id"], "request_id"),
+            prompt_references=prompt_refs,
         )
 
 
@@ -647,22 +670,73 @@ class ApiClient:
             raise ClientError(ERROR_UNKNOWN) from exc
 
     async def translate(
-        self, text: str, *, to: str | None = None, context: dict[str, Any] | None = None
+        self,
+        text: str,
+        *,
+        to: str | None = None,
+        context: dict[str, Any] | None = None,
+        include_prompt_references: bool = False,
     ) -> TranslationResult:
         body: dict[str, Any] = {"text": text}
         if to is not None:
             body["to"] = to
         if context is not None:
             # The caller decides, from get_capabilities(), whether the server
-            # lists translation-context-v1.
-            body["context"] = context
+            # lists translation-context-v1 (and knowledge-retrieval-v1 for
+            # retrieval_mode). Validate retrieval_mode locally so `hybrid` can
+            # never leave this client.
+            body["context"] = validate_translation_context(context)
+        if include_prompt_references:
+            body["include_prompt_references"] = True
         response = await self._request(
             "POST",
             "/v1/translations",
             json=body,
             timeout=self._translate_timeout,
         )
-        return self._parsed(TranslationResult.from_json, self._json(response))
+        return self._parsed(
+            lambda payload: TranslationResult.from_json(
+                payload, expect_prompt_references=include_prompt_references
+            ),
+            self._json(response),
+        )
+
+    async def query_knowledge(
+        self,
+        query: str,
+        *,
+        top_k: int = DEFAULT_TOP_K,
+        categories: Sequence[str] | None = None,
+    ) -> KnowledgeQueryResponse:
+        """Read-only companion domain knowledge lookup (``POST /v1/knowledge/query``).
+
+        Always sends ``mode="lexical"`` and refuses any hit claiming
+        ``lock_eligible=True``. Compatible with Core ``v0.17.0``, Core ``main``
+        (K1 evidence fields), and optional Wave 1 abstention metadata.
+        """
+        request_model = KnowledgeQueryRequest.build(
+            query, top_k=top_k, categories=categories
+        )
+        try:
+            response = await self._request(
+                "POST",
+                "/v1/knowledge/query",
+                json=request_model.to_json_dict(),
+            )
+        except ClientError as exc:
+            if exc.status_code == 503 and exc.code == ERROR_UNKNOWN:
+                raise ClientError(
+                    ERROR_KNOWLEDGE_UNAVAILABLE,
+                    request_id=exc.request_id,
+                    status_code=503,
+                ) from None
+            raise
+        return self._parsed(
+            lambda payload: KnowledgeQueryResponse.from_json(
+                payload, query=request_model.query, top_k=request_model.top_k
+            ),
+            self._json(response),
+        )
 
     async def lookup_terms(self, query: str) -> TermsResult:
         response = await self._request("GET", "/v1/terms", params={"q": query})

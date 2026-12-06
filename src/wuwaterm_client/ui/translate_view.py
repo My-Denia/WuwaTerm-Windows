@@ -36,13 +36,14 @@ from PySide6.QtWidgets import (
     QLabel,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
-from .. import strings
+from .. import knowledge, semantic, strings
 from ..api import ApiClient, TranslationResult
 from ..errors import ERROR_CANCELLED, ClientError
 from .components import (
@@ -56,6 +57,8 @@ from .components import (
     mark_field_invalid,
 )
 from .icons import icon
+from .knowledge_panel import KnowledgePanel
+from .prompt_references_panel import PromptReferencesPanel, RetrievalControlBar
 from .error_presentation import (
     ACTION_ENTER_TOKEN,
     ACTION_OPEN_SETTINGS,
@@ -155,6 +158,9 @@ class TranslateView(QWidget):
         self._generation = 0
         self._last_request: tuple[str, str | None] | None = None
         self._request_id: str | None = None
+        self._capabilities: frozenset[str] | None = None
+        self._prompt_ref_record: knowledge.PromptReferenceRecord | None = None
+        self._prompt_refs_sized = False
         # Supplied by whoever owns the settings and token flows. An action
         # with no handler is left off the banner rather than drawn as a
         # button that does nothing when pressed.
@@ -249,6 +255,14 @@ class TranslateView(QWidget):
         result_label.setBuddy(self.result_edit)
         request_id_row_label = QLabel(strings.REQUEST_ID_ROW_LABEL, self)
 
+        self.knowledge_toggle_button = QPushButton(strings.KNOWLEDGE_PANEL_TOGGLE_BUTTON, self)
+        self.knowledge_toggle_button.setObjectName("commandButton")
+        self.knowledge_toggle_button.setCheckable(True)
+        self.knowledge_toggle_button.setIcon(icon("book-open"))
+        self.knowledge_toggle_button.setIconSize(QSize(16, 16))
+        self.knowledge_toggle_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.knowledge_toggle_button.toggled.connect(self._on_knowledge_drawer_toggled)
+
         toolbar = QFrame(self)
         toolbar.setObjectName("workbenchToolbar")
         toolbar_row = QHBoxLayout(toolbar)
@@ -257,10 +271,13 @@ class TranslateView(QWidget):
         heading.setObjectName("contextTitle")
         toolbar_row.addWidget(heading)
         toolbar_row.addStretch(1)
+        toolbar_row.addWidget(self.knowledge_toggle_button)
         toolbar_row.addWidget(direction_label)
         toolbar_row.addWidget(self.direction_combo)
         toolbar_row.addWidget(self.translate_button)
         toolbar_row.addWidget(self.cancel_button)
+
+        self.retrieval_bar = RetrievalControlBar(self, show_local_only_note=False, compact=False)
 
         def editor_surface(label: QLabel, editor: QPlainTextEdit) -> QFrame:
             surface = QFrame(self)
@@ -301,6 +318,56 @@ class TranslateView(QWidget):
         self.diagnostics_button.setCheckable(True)
         self.diagnostics_button.toggled.connect(self._request_id_row.setVisible)
 
+        self.prompt_references_scroll = QScrollArea(self)
+        self.prompt_references_scroll.setWidgetResizable(True)
+        self.prompt_references_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.prompt_references_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.prompt_references_panel = PromptReferencesPanel(
+            self.prompt_references_scroll, compact=False, expanded=True
+        )
+        self.prompt_references_panel.clear_requested.connect(self._on_prompt_references_cleared)
+        self.prompt_references_scroll.setWidget(self.prompt_references_panel)
+        self.prompt_references_scroll.hide()
+
+        self.knowledge_drawer = QFrame(self)
+        self.knowledge_drawer.setObjectName("reviewInspector")
+        self.knowledge_drawer.setMinimumWidth(320)
+        self.knowledge_drawer.setMaximumWidth(460)
+        drawer_layout = QVBoxLayout(self.knowledge_drawer)
+        drawer_layout.setContentsMargins(0, 0, 0, 0)
+        drawer_layout.setSpacing(0)
+        drawer_scroll = QScrollArea(self.knowledge_drawer)
+        drawer_scroll.setWidgetResizable(True)
+        drawer_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        drawer_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.knowledge_panel = KnowledgePanel(
+            api_client,
+            drawer_scroll,
+            compact=False,
+            collapsible=False,
+            expanded=True,
+            on_open_settings=on_open_settings,
+            on_enter_token=on_enter_token,
+        )
+        drawer_scroll.setWidget(self.knowledge_panel)
+        drawer_layout.addWidget(drawer_scroll, 1)
+        self.knowledge_drawer.hide()
+
+        self.editor_splitter.setMinimumHeight(210)
+        self.left_splitter = QSplitter(Qt.Orientation.Vertical, self)
+        self.left_splitter.setChildrenCollapsible(False)
+        self.left_splitter.addWidget(self.editor_splitter)
+        self.left_splitter.addWidget(self.prompt_references_scroll)
+        self.left_splitter.setStretchFactor(0, 3)
+        self.left_splitter.setStretchFactor(1, 2)
+
+        self.content_splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.content_splitter.setChildrenCollapsible(False)
+        self.content_splitter.addWidget(self.left_splitter)
+        self.content_splitter.addWidget(self.knowledge_drawer)
+        self.content_splitter.setStretchFactor(0, 3)
+        self.content_splitter.setStretchFactor(1, 1)
+
         cost_note = QLabel(strings.TRANSLATE_COST_NOTE, self)
         cost_note.setObjectName("secondaryText")
         cost_note.setWordWrap(True)
@@ -308,10 +375,11 @@ class TranslateView(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
         layout.addWidget(toolbar)
+        layout.addWidget(self.retrieval_bar)
         layout.addWidget(self.progress_line)
         layout.addWidget(self.banner)
         layout.addWidget(self.field_error)
-        layout.addWidget(self.editor_splitter, 1)
+        layout.addWidget(self.content_splitter, 1)
         layout.addWidget(cost_note)
         layout.addWidget(self.miss_note)
         layout.addWidget(self.cancel_note)
@@ -349,6 +417,47 @@ class TranslateView(QWidget):
         self.input_edit.moveCursor(QTextCursor.MoveOperation.End)
         self.input_edit.setFocus()
 
+    def set_capabilities(self, capabilities: frozenset[str] | None) -> None:
+        self._capabilities = capabilities
+        self.retrieval_bar.set_capabilities(capabilities)
+        self.knowledge_panel.set_capabilities(capabilities)
+        prompt_refs_on = (
+            capabilities is not None and knowledge.CAPABILITY_PROMPT_REFERENCES in capabilities
+        )
+        self.prompt_references_panel.set_enabled_capability(prompt_refs_on)
+        self.prompt_references_scroll.setVisible(
+            prompt_refs_on and self._prompt_ref_record is not None
+        )
+        knowledge_unavailable = (
+            capabilities is not None and knowledge.CAPABILITY_KNOWLEDGE_RETRIEVAL not in capabilities
+        )
+        self.knowledge_toggle_button.setToolTip(
+            strings.KNOWLEDGE_CAPABILITY_UNAVAILABLE
+            if knowledge_unavailable
+            else strings.KNOWLEDGE_PANEL_TITLE
+        )
+
+    def _on_knowledge_drawer_toggled(self, shown: bool) -> None:
+        self.knowledge_drawer.setVisible(shown)
+        if shown and not self.knowledge_panel.query_edit.text().strip():
+            selected = self.input_edit.textCursor().selectedText().strip()
+            if selected:
+                self.knowledge_panel.prefill(selected, expand=True, submit=False)
+
+    def _on_prompt_references_cleared(self) -> None:
+        self._prompt_ref_record = None
+        self.prompt_references_scroll.hide()
+
+    def _refresh_prompt_references_staleness(self) -> None:
+        record = self._prompt_ref_record
+        if record is None:
+            return
+        stale = record.is_stale(
+            source_text=self.input_edit.toPlainText(),
+            target_text=self.result_edit.toPlainText(),
+        )
+        self.prompt_references_panel.set_stale(stale)
+
     def reset_for_endpoint_change(self) -> None:
         """Drop everything that belonged to the previous server address.
 
@@ -370,6 +479,13 @@ class TranslateView(QWidget):
         self._generation += 1
         self._task = None
         self._last_request = None
+        self._capabilities = None
+        self._prompt_ref_record = None
+        self.retrieval_bar.set_capabilities(None)
+        self.knowledge_panel.reset_for_endpoint_change()
+        self.prompt_references_panel.set_enabled_capability(False)
+        self.prompt_references_panel.clear_record()
+        self.prompt_references_scroll.hide()
         self.result_edit.setPlainText("")
         self.status_label.clear()
         self._clear_outcome_surfaces()
@@ -387,6 +503,7 @@ class TranslateView(QWidget):
         if self.field_error.is_showing():
             self.field_error.clear()
             mark_field_invalid(self.input_edit, False)
+        self._refresh_prompt_references_staleness()
 
     def _on_translate_clicked(self) -> None:
         text = self.input_edit.toPlainText()
@@ -464,8 +581,26 @@ class TranslateView(QWidget):
         # exit below - success, error, cancellation - checks against it.
         generation = self._generation
         self._last_request = (text, to)
+        caps = self._capabilities
+        context_on = caps is not None and semantic.CAPABILITY_TRANSLATION_CONTEXT in caps
+        knowledge_on = caps is not None and knowledge.CAPABILITY_KNOWLEDGE_RETRIEVAL in caps
+        prompt_refs_on = caps is not None and knowledge.CAPABILITY_PROMPT_REFERENCES in caps
+        want_prompt_refs = prompt_refs_on and self.retrieval_bar.include_prompt_references()
+        context = (
+            {"retrieval_mode": self.retrieval_bar.retrieval_mode()}
+            if (context_on and knowledge_on)
+            else None
+        )
         try:
-            result = await self._api_client.translate(text, to=to)
+            if context is not None or want_prompt_refs:
+                result = await self._api_client.translate(
+                    text,
+                    to=to,
+                    context=context,
+                    include_prompt_references=want_prompt_refs,
+                )
+            else:
+                result = await self._api_client.translate(text, to=to)
         except ClientError as exc:
             if self._is_current(generation):
                 self._show_error(exc)
@@ -477,7 +612,7 @@ class TranslateView(QWidget):
                 self._show_error(ClientError(ERROR_CANCELLED))
         else:
             if self._is_current(generation):
-                self._show_result(result)
+                self._show_result(result, source_text=text, want_prompt_refs=want_prompt_refs)
         finally:
             if self._is_current(generation):
                 self._set_idle()
@@ -497,6 +632,7 @@ class TranslateView(QWidget):
     def _enter_running(self) -> None:
         self.translate_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
+        self.retrieval_bar.set_busy(True)
         self.progress_line.start()
         self.status_label.set_text(strings.STATUS_BAR_TRANSLATING)
 
@@ -522,6 +658,7 @@ class TranslateView(QWidget):
         # the button clickable on the setup screen even after the endpoint
         # state had disabled it.
         self._apply_endpoint_state()
+        self.retrieval_bar.set_busy(False)
         self.cancel_button.setEnabled(False)
         self.progress_line.stop()
 
@@ -541,6 +678,8 @@ class TranslateView(QWidget):
         self.translate_button.setToolTip(
             "" if configured else strings.TOOLTIP_NEEDS_ENDPOINT
         )
+        if hasattr(self, "knowledge_panel"):
+            self.knowledge_panel._sync_controls()
 
     # -- rendering ---------------------------------------------------------
 
@@ -560,6 +699,9 @@ class TranslateView(QWidget):
         self.miss_note.setVisible(False)
         self.cancel_note.clear()
         self.cancel_note.setVisible(False)
+        self._prompt_ref_record = None
+        self.prompt_references_panel.clear_record()
+        self.prompt_references_scroll.hide()
         self._render_request_id()
         # The previous translation goes with its badge and its id. Leaving it
         # was worse than leaving nothing: the text stayed while everything
@@ -602,7 +744,13 @@ class TranslateView(QWidget):
             clipboard.setText(self._request_id)
             self.status_label.set_text(strings.STATUS_COPIED)
 
-    def _show_result(self, result: TranslationResult) -> None:
+    def _show_result(
+        self,
+        result: TranslationResult,
+        *,
+        source_text: str | None = None,
+        want_prompt_refs: bool = False,
+    ) -> None:
         self.banner.clear()
         self.field_error.clear()
         mark_field_invalid(self.input_edit, False)
@@ -621,6 +769,30 @@ class TranslateView(QWidget):
         self.miss_badge.setVisible(result.dictionary_miss)
         self.miss_note.setText(strings.DICTIONARY_MISS_NOTE)
         self.miss_note.setVisible(result.dictionary_miss)
+
+        if want_prompt_refs or result.prompt_references is not None:
+            record = knowledge.PromptReferenceRecord(
+                scope="document",
+                segment_index=None,
+                entry_kind="translation",
+                translation_kind=result.kind,
+                references=result.prompt_references,
+                request_id=result.request_id,
+                source_text=source_text if source_text is not None else self.input_edit.toPlainText(),
+                target_text=result.text,
+            )
+            self._prompt_ref_record = record
+            self.prompt_references_panel.set_enabled_capability(True)
+            stale = record.is_stale(
+                source_text=self.input_edit.toPlainText(),
+                target_text=self.result_edit.toPlainText(),
+            )
+            self.prompt_references_panel.set_record(record, stale=stale)
+            self.prompt_references_scroll.show()
+            if not self._prompt_refs_sized:
+                self._prompt_refs_sized = True
+                total = max(self.left_splitter.height(), 600)
+                self.left_splitter.setSizes([int(total * 0.52), int(total * 0.48)])
 
         self._render_request_id(result.request_id)
         self.status_label.set_text(strings.STATUS_BAR_DONE)

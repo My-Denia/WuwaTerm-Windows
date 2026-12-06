@@ -1,0 +1,786 @@
+"""Contract tests for ``knowledge-retrieval-v1`` and ``prompt-references-v1``.
+
+Covers capability negotiation, Core ``v0.17.0`` / Core ``main`` K1 / Wave 1
+abstention response parsing, ``retrieval_mode`` rejecting ``hybrid``,
+``lock_eligible`` never ``True``, ``503 knowledge_unavailable`` handling, and
+``TranslationRunner`` context/prompt-reference wiring.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+
+import httpx
+import pytest
+
+from wuwaterm_client import document_controller as dc
+from wuwaterm_client import errors, knowledge, semantic, strings
+from wuwaterm_client.api import (
+    CAPABILITY_KNOWLEDGE_RETRIEVAL,
+    CAPABILITY_PROMPT_REFERENCES,
+    ApiClient,
+)
+from wuwaterm_client.errors import (
+    ERROR_KNOWLEDGE_UNAVAILABLE,
+    ERROR_NOT_CONFIGURED,
+    ERROR_UNKNOWN,
+    ClientError,
+)
+from wuwaterm_client.manuscript import empty_workfile
+from wuwaterm_client.ui import error_presentation
+
+TOKEN = "wtd1.deadbeef.secret"
+REV_A = "a" * 64
+REV_B = "b" * 64
+TERMS_REV = "c" * 64
+
+
+def _client(handler) -> ApiClient:
+    return ApiClient(
+        "https://test",
+        token_provider=lambda: TOKEN,
+        _test_transport=httpx.MockTransport(handler),
+    )
+
+
+def _run(client: ApiClient, call):
+    async def scenario():
+        try:
+            return await call(client)
+        finally:
+            await client.aclose()
+
+    return asyncio.run(scenario())
+
+
+def _legacy_hit(**overrides: Any) -> dict[str, Any]:
+    hit: dict[str, Any] = {
+        "entity_id": "ent-jinhsi",
+        "source_surface": "今汐",
+        "zh": "今汐",
+        "en": "Jinhsi",
+        "entity_type": "resonator",
+        "trust_tier": "official_authoritative",
+        "retrieval_channel": "lexical_alias",
+        "score": 0.96,
+        "context_gloss": "今州令尹，岁主「角」的共鸣者。",
+        "lock_eligible": False,
+    }
+    hit.update(overrides)
+    return hit
+
+
+def _k1_hit(**overrides: Any) -> dict[str, Any]:
+    hit = _legacy_hit()
+    hit.update(
+        {
+            "source_file": "ConfigDB/RoleInfo.json",
+            "source_id": "Role_1304",
+            "match_reason": {
+                "primary_channel": "lexical_alias",
+                "channels": ["lexical_alias", "graph_neighbor"],
+                "evidence_kind": "surface",
+                "matched_spans": [{"start": 0, "end": 2}],
+                "graph_boosted": True,
+                "anchor_entity_ids": ["ent-jue"],
+            },
+            "contexts": [
+                {
+                    "context_kind": "role_bio",
+                    "source_file": "TextMap/zh/MultiText.json",
+                    "text_key": "RoleInfo_1304_Desc",
+                    "zh_text": "今州令尹今汐，肩负守护今州之责。",
+                    "en_text": "Jinhsi, Magistrate of Jinzhou, bears the duty of protecting the city.",
+                    "truncated": False,
+                }
+            ],
+            "relations": [
+                {
+                    "relation_type": "resonates_with",
+                    "direction": "outgoing",
+                    "related_entity_id": "ent-jue",
+                    "related_zh": "角",
+                    "related_en": "Jué",
+                    "source_file": "ConfigDB/RoleStory.json",
+                    "evidence_key": "Story_1304_01",
+                }
+            ],
+        }
+    )
+    hit.update(overrides)
+    return hit
+
+
+def _provenance(**overrides: Any) -> dict[str, Any]:
+    prov: dict[str, Any] = {
+        "source_profile": "full",
+        "source_commit": "d" * 40,
+        "source_game_version": "2.4.0",
+        "source_resource_version": "2.4.0.12",
+        "source_changelist": "123456",
+        "terms_db_revision": TERMS_REV,
+    }
+    prov.update(overrides)
+    return prov
+
+
+def _prompt_references_payload(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "calls": [
+            {
+                "index": 0,
+                "attempt_kind": "initial",
+                "outcome": "response_received",
+                "knowledge_revision": REV_A,
+            }
+        ],
+        "items": [
+            {
+                "kind": "locked_term",
+                "source": "今汐",
+                "zh": "今汐",
+                "en": "Jinhsi",
+                "category": None,
+                "entity_id": None,
+                "entity_type": None,
+                "trust_tier": None,
+                "retrieval_channel": None,
+                "gloss": None,
+                "call_indexes": [0],
+            },
+            {
+                "kind": "dictionary_reference",
+                "source": "今州",
+                "zh": "今州",
+                "en": "Jinzhou",
+                "category": "location",
+                "entity_id": None,
+                "entity_type": None,
+                "trust_tier": None,
+                "retrieval_channel": None,
+                "gloss": None,
+                "call_indexes": [0],
+            },
+            {
+                "kind": "domain_knowledge",
+                "source": "令尹",
+                "zh": "令尹",
+                "en": "Magistrate",
+                "category": None,
+                "entity_id": "ent-magistrate",
+                "entity_type": "core_term",
+                "trust_tier": "official_derived",
+                "retrieval_channel": "lexical_alias",
+                "gloss": "今州最高行政长官称号。",
+                "call_indexes": [0],
+            },
+        ],
+        "knowledge_revisions": [REV_A],
+        "truncated": False,
+    }
+    payload.update(overrides)
+    return payload
+
+
+# -- Capability negotiation ------------------------------------------------
+
+
+def test_capability_constants_and_negotiation() -> None:
+    assert CAPABILITY_KNOWLEDGE_RETRIEVAL == "knowledge-retrieval-v1"
+    assert CAPABILITY_PROMPT_REFERENCES == "prompt-references-v1"
+
+    parsed = semantic.parse_capabilities(
+        {
+            "api_version": "v1",
+            "capabilities": [
+                "translation-context-v1",
+                "knowledge-retrieval-v1",
+                "prompt-references-v1",
+            ],
+            "request_id": "req-caps",
+        }
+    )
+    assert CAPABILITY_KNOWLEDGE_RETRIEVAL in parsed
+    assert CAPABILITY_PROMPT_REFERENCES in parsed
+
+
+# -- KnowledgeQueryRequest validation --------------------------------------
+
+
+def test_knowledge_request_pins_lexical_and_validates_bounds() -> None:
+    req = knowledge.KnowledgeQueryRequest.build("今汐", top_k=5, categories=["resonator"])
+    assert req.to_json_dict() == {
+        "query": "今汐",
+        "top_k": 5,
+        "mode": "lexical",
+        "categories": ["resonator"],
+    }
+
+    with pytest.raises(ValueError, match="lexical"):
+        knowledge.KnowledgeQueryRequest.build("今汐", mode="hybrid")
+    with pytest.raises(ValueError, match="blank"):
+        knowledge.KnowledgeQueryRequest.build("   ")
+    with pytest.raises(ValueError, match="500"):
+        knowledge.KnowledgeQueryRequest.build("a" * 501)
+    with pytest.raises(ValueError, match="top_k"):
+        knowledge.KnowledgeQueryRequest.build("今汐", top_k=0)
+    with pytest.raises(ValueError, match="top_k"):
+        knowledge.KnowledgeQueryRequest.build("今汐", top_k=11)
+
+
+# -- Multi-version response compatibility (v0.17 / main K1 / Wave 1) -------
+
+
+def test_parses_core_v017_legacy_flat_response() -> None:
+    payload = {
+        "request_id": "req-legacy",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "hits": [_legacy_hit()],
+    }
+    resp = knowledge.KnowledgeQueryResponse.from_json(payload, query="今汐", top_k=5)
+    assert resp.source_provenance is None
+    assert resp.abstained is False
+    assert resp.decision_reason == "matched"
+    assert len(resp.hits) == 1
+    assert resp.hits[0].match_reason is None
+    assert resp.hits[0].contexts == ()
+    assert resp.hits[0].relations == ()
+    assert resp.hits[0].lock_eligible is False
+
+
+def test_parses_core_main_k1_evidence_response() -> None:
+    payload = {
+        "request_id": "req-k1",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "source_provenance": _provenance(),
+        "hits": [_k1_hit()],
+    }
+    resp = knowledge.KnowledgeQueryResponse.from_json(payload, query="今汐", top_k=5)
+    assert resp.source_provenance is not None
+    assert resp.source_provenance.source_game_version == "2.4.0"
+    assert resp.abstained is False
+    assert resp.decision_reason == "matched"
+    hit = resp.hits[0]
+    assert hit.source_file == "ConfigDB/RoleInfo.json"
+    assert hit.match_reason is not None and hit.match_reason.graph_boosted is True
+    assert hit.match_reason.anchor_entity_ids == ("ent-jue",)
+    assert len(hit.contexts) == 1
+    assert len(hit.relations) == 1
+    assert hit.lock_eligible is False
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["no_candidates", "below_evidence_threshold", "homograph_suppressed"],
+)
+def test_parses_wave1_abstained_and_decision_reason_fields(reason: str) -> None:
+    payload = {
+        "request_id": "req-abstain",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "abstained": True,
+        "decision_reason": reason,
+        "source_provenance": _provenance(),
+        "hits": [],
+    }
+    resp = knowledge.KnowledgeQueryResponse.from_json(payload, query="椿", top_k=5)
+    assert resp.abstained is True
+    assert resp.decision_reason == reason
+    assert resp.hits == ()
+
+
+def test_abstained_and_decision_reason_consistency_and_legacy_zero_hits() -> None:
+    # Legacy v0.17 / K1 response with zero hits maps to abstained=False, decision_reason="no_candidates"
+    legacy_empty = {
+        "request_id": "req-legacy-empty",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "hits": [],
+    }
+    resp = knowledge.KnowledgeQueryResponse.from_json(legacy_empty, query="未知词", top_k=5)
+    assert resp.abstained is False
+    assert resp.decision_reason == "no_candidates"
+    assert resp.hits == ()
+
+    # Half-pair fields are rejected
+    only_abstained = {
+        "request_id": "req-half-1",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "abstained": False,
+        "hits": [_legacy_hit()],
+    }
+    with pytest.raises(ValueError, match="together"):
+        knowledge.KnowledgeQueryResponse.from_json(only_abstained, query="今汐")
+
+    only_reason = {
+        "request_id": "req-half-2",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "decision_reason": "matched",
+        "hits": [_legacy_hit()],
+    }
+    with pytest.raises(ValueError, match="together"):
+        knowledge.KnowledgeQueryResponse.from_json(only_reason, query="今汐")
+
+    # abstained=True cannot carry hits or decision_reason="matched"
+    abstain_with_hits = {
+        "request_id": "req-bad-1",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "abstained": True,
+        "decision_reason": "below_evidence_threshold",
+        "hits": [_legacy_hit()],
+    }
+    with pytest.raises(ValueError, match="empty hits"):
+        knowledge.KnowledgeQueryResponse.from_json(abstain_with_hits, query="今汐")
+
+    abstain_matched = {
+        "request_id": "req-bad-2",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "abstained": True,
+        "decision_reason": "matched",
+        "hits": [],
+    }
+    with pytest.raises(ValueError, match="matched"):
+        knowledge.KnowledgeQueryResponse.from_json(abstain_matched, query="今汐")
+
+    # abstained=False requires decision_reason="matched" and at least one hit
+    non_abstain_empty = {
+        "request_id": "req-bad-3",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "abstained": False,
+        "decision_reason": "matched",
+        "hits": [],
+    }
+    with pytest.raises(ValueError, match="at least one hit"):
+        knowledge.KnowledgeQueryResponse.from_json(non_abstain_empty, query="今汐")
+
+    non_abstain_bad_reason = {
+        "request_id": "req-bad-4",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "abstained": False,
+        "decision_reason": "no_candidates",
+        "hits": [_legacy_hit()],
+    }
+    with pytest.raises(ValueError, match="matched"):
+        knowledge.KnowledgeQueryResponse.from_json(non_abstain_bad_reason, query="今汐")
+
+
+def test_rejects_partial_mixed_k1_shape_and_unknown_decision_reason() -> None:
+    mixed_k1 = {
+        "request_id": "req-mixed",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "source_provenance": _provenance(),
+        "hits": [_legacy_hit()],
+    }
+    with pytest.raises(ValueError):
+        knowledge.KnowledgeQueryResponse.from_json(mixed_k1, query="今汐")
+
+    bad_reason = {
+        "request_id": "req-bad-reason",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "abstained": True,
+        "decision_reason": "invented_reason",
+        "hits": [],
+    }
+    with pytest.raises(ValueError, match="decision_reason"):
+        knowledge.KnowledgeQueryResponse.from_json(bad_reason, query="今汐")
+
+    extra_key = {
+        "request_id": "req-extra",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "unexpected": 1,
+        "hits": [],
+    }
+    with pytest.raises(ValueError, match="unexpected"):
+        knowledge.KnowledgeQueryResponse.from_json(extra_key, query="今汐")
+
+
+# -- ADR 0025: lock_eligible must never be True ----------------------------
+
+
+def test_lock_eligible_true_is_rejected_in_wire_and_model() -> None:
+    payload = {
+        "request_id": "req-lock",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "hits": [_legacy_hit(lock_eligible=True)],
+    }
+    with pytest.raises(ValueError, match="lock_eligible"):
+        knowledge.KnowledgeQueryResponse.from_json(payload, query="今汐")
+
+    with pytest.raises(ValueError, match="lock_eligible"):
+        knowledge.KnowledgeHit(
+            entity_id="ent-1",
+            source_surface="今汐",
+            zh="今汐",
+            en="Jinhsi",
+            entity_type="resonator",
+            trust_tier="official_authoritative",
+            retrieval_channel="lexical_alias",
+            score=1.0,
+            context_gloss="",
+            lock_eligible=True,  # type: ignore[arg-type]
+        )
+
+
+# -- retrieval_mode rejects hybrid -----------------------------------------
+
+
+def test_retrieval_mode_allows_auto_lexical_off_and_rejects_hybrid() -> None:
+    for mode in ("auto", "lexical", "off"):
+        assert knowledge.validate_retrieval_mode(mode) == mode
+        assert knowledge.validate_translation_context({"retrieval_mode": mode}) == {"retrieval_mode": mode}
+
+    with pytest.raises(ValueError, match="retrieval_mode"):
+        knowledge.validate_retrieval_mode("hybrid")
+
+    sent: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={"kind": "llm", "text": "Jinhsi", "direction": "en", "dictionary_miss": False, "request_id": "r"},
+        )
+
+    with pytest.raises(ValueError, match="retrieval_mode"):
+        _run(_client(handler), lambda c: c.translate("今汐", to="en", context={"retrieval_mode": "hybrid"}))
+    assert sent == [], "hybrid retrieval_mode must be rejected before any request is sent"
+
+
+# -- ApiClient.query_knowledge & 503 handling ------------------------------
+
+
+def test_api_query_knowledge_sends_lexical_and_handles_503() -> None:
+    captured: list[dict[str, Any]] = []
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST" and request.url.path == "/v1/knowledge/query"
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "request_id": "req-k-ok",
+                "knowledge_revision": REV_A,
+                "mode_used": "lexical",
+                "source_provenance": _provenance(),
+                "hits": [_k1_hit()],
+            },
+        )
+
+    result = _run(_client(ok_handler), lambda c: c.query_knowledge("今汐", top_k=3, categories=["resonator"]))
+    assert captured == [{"query": "今汐", "top_k": 3, "mode": "lexical", "categories": ["resonator"]}]
+    assert result.request_id == "req-k-ok"
+    assert len(result.hits) == 1
+
+    # 503 with structured knowledge_unavailable error body
+    def unavailable_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            503,
+            json={
+                "error": {"code": "knowledge_unavailable", "message": "companion knowledge db inactive"},
+                "request_id": "req-503",
+            },
+        )
+
+    with pytest.raises(ClientError) as raised:
+        _run(_client(unavailable_handler), lambda c: c.query_knowledge("今汐"))
+    assert raised.value.code == ERROR_KNOWLEDGE_UNAVAILABLE
+    assert raised.value.status_code == 503
+    assert raised.value.request_id == "req-503"
+    assert raised.value.message == strings.ERROR_MSG_KNOWLEDGE_UNAVAILABLE
+    presentation = error_presentation.presentation_for(ERROR_KNOWLEDGE_UNAVAILABLE)
+    assert presentation.severity == error_presentation.SEVERITY_WARN
+    assert presentation.surface == error_presentation.SURFACE_BANNER
+    assert presentation.action == error_presentation.ACTION_RETRY
+
+    # Plain 503 fallback also maps cleanly to knowledge_unavailable
+    with pytest.raises(ClientError) as raised_plain:
+        _run(_client(lambda req: httpx.Response(503, text="Service Unavailable")), lambda c: c.query_knowledge("今汐"))
+    assert raised_plain.value.code == ERROR_KNOWLEDGE_UNAVAILABLE
+    assert raised_plain.value.status_code == 503
+
+    # Unconfigured client refuses without sending
+    unconfigured = ApiClient(None, token_provider=lambda: None)
+    with pytest.raises(ClientError) as raised_unconf:
+        _run(unconfigured, lambda c: c.query_knowledge("今汐"))
+    assert raised_unconf.value.code == ERROR_NOT_CONFIGURED
+
+
+# -- ApiClient.translate with include_prompt_references --------------------
+
+
+def test_api_translate_prompt_references_roundtrip_and_missing_guard() -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "kind": "llm",
+                "text": "Jinhsi is the Magistrate of Jinzhou.",
+                "direction": "en",
+                "dictionary_miss": False,
+                "request_id": "req-tr-pr",
+                "prompt_references": _prompt_references_payload(),
+            },
+        )
+
+    res = _run(
+        _client(handler),
+        lambda c: c.translate(
+            "今汐是今州令尹。",
+            to="en",
+            context={"retrieval_mode": "lexical"},
+            include_prompt_references=True,
+        ),
+    )
+    assert captured == [
+        {
+            "text": "今汐是今州令尹。",
+            "to": "en",
+            "context": {"retrieval_mode": "lexical"},
+            "include_prompt_references": True,
+        }
+    ]
+    assert res.prompt_references is not None
+    grouped = res.prompt_references.items_by_kind()
+    assert len(grouped["locked_term"]) == 1
+    assert len(grouped["dictionary_reference"]) == 1
+    assert len(grouped["domain_knowledge"]) == 1
+
+    # Missing prompt_references when explicitly requested is rejected as schema error
+    def missing_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "kind": "llm",
+                "text": "Jinhsi",
+                "direction": "en",
+                "dictionary_miss": False,
+                "request_id": "req-no-pr",
+            },
+        )
+
+    with pytest.raises(ClientError) as raised:
+        _run(_client(missing_handler), lambda c: c.translate("今汐", to="en", include_prompt_references=True))
+    assert raised.value.code == ERROR_UNKNOWN
+
+
+# -- PromptReferences merging & staleness ----------------------------------
+
+
+def test_merge_prompt_references_and_stale_detection() -> None:
+    p1_payload = _prompt_references_payload()
+    # Clear gloss on domain_knowledge item in first call to verify non-empty gloss preservation on merge
+    p1_payload["items"][2]["gloss"] = None
+    p1 = knowledge.PromptReferences.from_json(p1_payload)
+
+    p2_payload = _prompt_references_payload(
+        calls=[
+            {
+                "index": 0,
+                "attempt_kind": "paragraph_repair",
+                "outcome": "response_received",
+                "knowledge_revision": REV_B,
+            }
+        ],
+        knowledge_revisions=[REV_B],
+        truncated=True,
+    )
+    p2_payload["items"].append(
+        {
+            "kind": "locked_term",
+            "source": "角",
+            "zh": "角",
+            "en": "Jué",
+            "category": None,
+            "entity_id": None,
+            "entity_type": None,
+            "trust_tier": None,
+            "retrieval_channel": None,
+            "gloss": None,
+            "call_indexes": [0],
+        }
+    )
+    p2 = knowledge.PromptReferences.from_json(p2_payload)
+    merged = knowledge.merge_prompt_references([p1, p2])
+    assert [c.index for c in merged.calls] == [0, 1]
+    assert merged.knowledge_revisions == (REV_A, REV_B)
+    assert merged.truncated is True
+    # Identical items from call 0 and call 1 are deduplicated with ordered unique call_indexes
+    assert len(merged.items) == 4
+    assert merged.items[0].call_indexes == (0, 1)
+    assert merged.items[1].call_indexes == (0, 1)
+    assert merged.items[2].call_indexes == (0, 1)
+    assert merged.items[2].gloss == "今州最高行政长官称号。"
+    assert merged.items[3].zh == "角"
+    assert merged.items[3].call_indexes == (1,)
+
+    record = knowledge.PromptReferenceRecord(
+        scope="document",
+        segment_index=None,
+        entry_kind="translation",
+        translation_kind="llm",
+        references=merged,
+        request_id="req-1",
+        source_text="今汐",
+        target_text="Jinhsi",
+        document_revision=3,
+    )
+    assert not record.is_stale(source_text="今汐", target_text="Jinhsi", document_revision=3)
+    assert record.is_stale(source_text="今汐。", target_text="Jinhsi", document_revision=3)
+    assert record.is_stale(source_text="今汐", target_text="Jinhsi!", document_revision=3)
+    assert record.is_stale(source_text="今汐", target_text="Jinhsi", document_revision=4)
+
+
+# -- TranslationRunner capability-gated retrieval_mode & prompt_references -
+
+
+def test_translation_runner_gates_retrieval_mode_and_records_prompt_references() -> None:
+    sent_calls: list[dict[str, Any]] = []
+    recorded: list[knowledge.PromptReferenceRecord] = []
+
+    class _FakeClient:
+        is_configured = True
+
+        def __init__(self, caps: frozenset[str]) -> None:
+            self._caps = caps
+
+        async def get_capabilities(self) -> frozenset[str]:
+            return self._caps
+
+        async def translate(
+            self,
+            text: str,
+            *,
+            to: str | None = None,
+            context: dict[str, Any] | None = None,
+            include_prompt_references: bool = False,
+        ):
+            sent_calls.append(
+                {
+                    "text": text,
+                    "to": to,
+                    "context": context,
+                    "include_prompt_references": include_prompt_references,
+                }
+            )
+            return type(
+                "Res",
+                (),
+                {
+                    "kind": "llm",
+                    "text": "Jinhsi",
+                    "direction": "en",
+                    "dictionary_miss": False,
+                    "request_id": "req-run",
+                    "prompt_references": (
+                        knowledge.PromptReferences.from_json(_prompt_references_payload())
+                        if include_prompt_references
+                        else None
+                    ),
+                },
+            )()
+
+    class _Host:
+        def __init__(self, ctrl_box: list[Any], mode: str, want_refs: bool) -> None:
+            self._ctrl_box = ctrl_box
+            self._mode = mode
+            self._want_refs = want_refs
+
+        def editor_state(self) -> dict[str, Any]:
+            return {}
+
+        def precedents_selected(self) -> bool:
+            return False
+
+        def selected_segment(self):
+            return None
+
+        def retrieval_mode(self) -> str:
+            return self._mode
+
+        def include_prompt_references(self) -> bool:
+            return self._want_refs
+
+        def record_prompt_references(self, record: knowledge.PromptReferenceRecord) -> None:
+            recorded.append(record)
+
+        def apply_target_write(self, changed: str, edit: tuple[Any, ...], *, remap=None) -> bool:
+            ctrl = self._ctrl_box[0]
+            val = ctrl.draft_snapshot()
+            val["target"] = changed
+            if remap is not None:
+                val["alignments"] = remap.alignments
+            return ctrl.apply_edit(val, edits=[edit], remap=remap).committed
+
+        def __getattr__(self, name: str):
+            return lambda *args, **kwargs: None
+
+    # Case 1: full capabilities -> sends context.retrieval_mode and include_prompt_references
+    box: list[Any] = []
+    caps = frozenset(
+        {
+            semantic.CAPABILITY_TRANSLATION_CONTEXT,
+            CAPABILITY_KNOWLEDGE_RETRIEVAL,
+            CAPABILITY_PROMPT_REFERENCES,
+        }
+    )
+    ctrl = dc.DocumentRunController(_FakeClient(caps), _Host(box, "lexical", True))
+    box.append(ctrl)
+    payload = empty_workfile()
+    payload.update(source="今汐", target="", direction="en")
+    ctrl.payload = payload
+
+    async def run_one() -> None:
+        ctrl.start_translation()
+        assert ctrl.translate_task is not None
+        await ctrl.translate_task
+
+    asyncio.run(run_one())
+    assert sent_calls[-1]["context"] == {"retrieval_mode": "lexical"}
+    assert sent_calls[-1]["include_prompt_references"] is True
+    assert len(recorded) == 1
+    assert recorded[0].scope == "document"
+    assert recorded[0].references is not None
+    assert not recorded[0].is_stale(
+        source_text=ctrl.payload["source"],
+        target_text=ctrl.payload["target"],
+        document_revision=ctrl.document_revision,
+    )
+
+    # Case 2: knowledge-retrieval-v1 WITHOUT translation-context-v1 -> must NOT send context
+    sent_calls.clear()
+    box2: list[Any] = []
+    ctrl2 = dc.DocumentRunController(
+        _FakeClient(frozenset({CAPABILITY_KNOWLEDGE_RETRIEVAL})),
+        _Host(box2, "lexical", True),
+    )
+    box2.append(ctrl2)
+    payload2 = empty_workfile()
+    payload2.update(source="今汐", target="", direction="en")
+    ctrl2.payload = payload2
+
+    async def run_two() -> None:
+        ctrl2.start_translation()
+        assert ctrl2.translate_task is not None
+        await ctrl2.translate_task
+
+    asyncio.run(run_two())
+    assert sent_calls[-1]["context"] is None
+    assert sent_calls[-1]["include_prompt_references"] is False

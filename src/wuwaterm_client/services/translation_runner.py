@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from .. import semantic, strings
+from .. import knowledge, semantic, strings
 from .. import semantic_session as sessions
 from .. import translation_memory as tm
 from ..document.alignment_state import AlignmentState
@@ -203,6 +203,73 @@ class TranslationRunner:
             self.translation_withdrawn = True
             return previous
         return None
+
+    def _retrieval_mode(self) -> str:
+        getter = getattr(self.host, "retrieval_mode", None)
+        if not callable(getter):
+            return "auto"
+        try:
+            return knowledge.validate_retrieval_mode(getter())
+        except ValueError:
+            return "auto"
+
+    def _include_prompt_references(self) -> bool:
+        getter = getattr(self.host, "include_prompt_references", None)
+        return bool(getter()) if callable(getter) else False
+
+    def _record_prompt_references(self, record: knowledge.PromptReferenceRecord) -> None:
+        recorder = getattr(self.host, "record_prompt_references", None)
+        if callable(recorder):
+            recorder(record)
+
+    async def _call_translate(
+        self,
+        text: str,
+        *,
+        to: str,
+        context: dict[str, Any] | None,
+        include_prompt_references: bool,
+    ) -> Any:
+        if include_prompt_references:
+            return await self._api_client.translate(
+                text, to=to, context=context, include_prompt_references=True
+            )
+        return await self._api_client.translate(text, to=to, context=context)
+
+    def _segment_snapshot_for_start(self, source_start: int | None) -> tuple[int, str, str] | None:
+        if source_start is None:
+            return None
+        payload = self._edits.payload
+        source, target = payload["source"], payload["target"]
+        pairs = self._alignment.current_pairs(payload)
+        for index, pair in enumerate(pairs):
+            if pair.source.core_start == source_start:
+                return (
+                    index,
+                    source[pair.source.core_start:pair.source.core_end],
+                    target[pair.target.core_start:pair.target.core_end],
+                )
+        return None
+
+    def _build_translation_context(
+        self,
+        *,
+        context_on: bool,
+        knowledge_on: bool,
+        retrieval_mode: str,
+        before: dict[str, str] | None,
+        precedents: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        if not context_on:
+            return None
+        ctx: dict[str, Any] = {}
+        if before is not None:
+            ctx["before"] = before
+        if precedents:
+            ctx["precedents"] = precedents
+        if knowledge_on:
+            ctx["retrieval_mode"] = retrieval_mode
+        return ctx or None
 
     def _translation_ui(self) -> None:
         self.host.refresh_segments_if_shown()
@@ -627,6 +694,20 @@ class TranslationRunner:
                 self.host.report_status(summary_text)
                 if l1_started:
                     self._note_structure_progress(summary_text)
+                if self._include_prompt_references():
+                    self._record_prompt_references(
+                        knowledge.PromptReferenceRecord(
+                            scope="document",
+                            segment_index=None,
+                            entry_kind="tm_reuse",
+                            translation_kind="tm",
+                            references=None,
+                            request_id=None,
+                            source_text=self._edits.payload["source"],
+                            target_text=self._edits.payload["target"],
+                            document_revision=self._edits.document_revision,
+                        )
+                    )
                 self._translation_ui()
                 return
             pair = remaining[0]
@@ -821,12 +902,19 @@ class TranslationRunner:
             capabilities = await self._api_client.get_capabilities()
             self._set_capabilities(capabilities)
             context_on = semantic.CAPABILITY_TRANSLATION_CONTEXT in capabilities
+            knowledge_on = knowledge.CAPABILITY_KNOWLEDGE_RETRIEVAL in capabilities
+            prompt_refs_on = knowledge.CAPABILITY_PROMPT_REFERENCES in capabilities
+            want_prompt_refs = prompt_refs_on and self._include_prompt_references()
+            retrieval_mode = self._retrieval_mode()
             payload = self._edits.payload
             candidates = (
                 sessions.precedent_candidates(payload, self._alignment.current_pairs(payload))
                 if context_on and self.host.precedents_selected()
                 else []
             )
+            doc_prompt_refs: list[knowledge.PromptReferences] = []
+            last_request_id: str | None = None
+            last_kind = "llm"
             template = strings.MANUSCRIPT_TRANSLATE_RETRYING if run.retry else strings.MANUSCRIPT_TRANSLATING
             while run.batch_remaining:
                 core_start, _core_end = run.batch_remaining[0]
@@ -844,29 +932,54 @@ class TranslationRunner:
                 pieces = segment_text(pair_source, SEGMENT_LIMIT)
                 self.host.report_status(template.format(index=run.batch_done + 1, total=run.batch_total))
                 translated_parts: list[str] = []
+                seg_prompt_refs: list[knowledge.PromptReferences] = []
+                seg_request_id: str | None = None
+                seg_kind = "llm"
                 for piece in pieces:
                     core = pair_source[piece.core_start:piece.core_end]
                     if not core:
                         translated_parts.append(pair_source[piece.start:piece.end])
                         continue
-                    context = None
-                    if context_on:
-                        before = semantic.context_before(*ctx_previous) if ctx_previous is not None else None
-                        precedents = semantic.select_precedents(
+                    before = (
+                        semantic.context_before(*ctx_previous)
+                        if context_on and ctx_previous is not None
+                        else None
+                    )
+                    precedents = (
+                        semantic.select_precedents(
                             candidates, core, pair.source.core_start + piece.core_start
                         )
-                        context = {
-                            **({"before": before} if before is not None else {}),
-                            **({"precedents": precedents} if precedents else {}),
-                        } or None
+                        if context_on
+                        else []
+                    )
+                    context = self._build_translation_context(
+                        context_on=context_on,
+                        knowledge_on=knowledge_on,
+                        retrieval_mode=retrieval_mode,
+                        before=before,
+                        precedents=precedents,
+                    )
                     run.tm_model_calls += 1
-                    result = await self._api_client.translate(core, to=run.direction, context=context)
+                    result = await self._call_translate(
+                        core,
+                        to=run.direction,
+                        context=context,
+                        include_prompt_references=want_prompt_refs,
+                    )
                     if generation != self.translate_generation:
                         return
                     translated_parts.append(
                         pair_source[piece.start:piece.core_start] + result.text + pair_source[piece.core_end:piece.end]
                     )
                     ctx_previous = (core, result.text)
+                    seg_kind = getattr(result, "kind", seg_kind)
+                    seg_request_id = getattr(result, "request_id", seg_request_id)
+                    last_kind = seg_kind
+                    last_request_id = seg_request_id
+                    refs = getattr(result, "prompt_references", None)
+                    if isinstance(refs, knowledge.PromptReferences):
+                        seg_prompt_refs.append(refs)
+                        doc_prompt_refs.append(refs)
                 if generation != self.translate_generation:
                     return
                 if not self.translation_basis_unchanged(run):
@@ -879,6 +992,25 @@ class TranslationRunner:
                     self.host.report_status(strings.MANUSCRIPT_EDIT_REJECTED)
                     self._translation_ui()
                     return
+                if want_prompt_refs:
+                    seg_snap = self._segment_snapshot_for_start(pair.source.core_start)
+                    if seg_snap is not None:
+                        seg_index, seg_source, seg_target = seg_snap
+                        self._record_prompt_references(
+                            knowledge.PromptReferenceRecord(
+                                scope="segment",
+                                segment_index=seg_index,
+                                entry_kind="translation",
+                                translation_kind=seg_kind,
+                                references=knowledge.merge_prompt_references(seg_prompt_refs)
+                                if seg_prompt_refs
+                                else None,
+                                request_id=seg_request_id,
+                                source_text=seg_source,
+                                target_text=seg_target,
+                                document_revision=None,
+                            )
+                        )
                 run.previous = ctx_previous
                 run.target = self._edits.payload["target"]
                 run.source = self._edits.payload["source"]
@@ -910,6 +1042,20 @@ class TranslationRunner:
         pairs = self._alignment.current_pairs(self._edits.payload)
         mismatched = sum(1 for p in pairs if p.status == STATUS_NEEDS_MANUAL_SPLIT)
         self.host.report_translation_complete(mismatched)
+        if want_prompt_refs:
+            self._record_prompt_references(
+                knowledge.PromptReferenceRecord(
+                    scope="document",
+                    segment_index=None,
+                    entry_kind="translation",
+                    translation_kind=last_kind,
+                    references=knowledge.merge_prompt_references(doc_prompt_refs) if doc_prompt_refs else None,
+                    request_id=last_request_id,
+                    source_text=self._edits.payload["source"],
+                    target_text=self._edits.payload["target"],
+                    document_revision=self._edits.document_revision,
+                )
+            )
         if run.tm_reused > 0:
             l1_started = self._start_structure_check(restart=True) if self.client_configured() else False
             summary_text = self._record_tm_summary(
@@ -939,12 +1085,19 @@ class TranslationRunner:
             capabilities = await self._api_client.get_capabilities()
             self._set_capabilities(capabilities)
             context_on = semantic.CAPABILITY_TRANSLATION_CONTEXT in capabilities
+            knowledge_on = knowledge.CAPABILITY_KNOWLEDGE_RETRIEVAL in capabilities
+            prompt_refs_on = knowledge.CAPABILITY_PROMPT_REFERENCES in capabilities
+            want_prompt_refs = prompt_refs_on and self._include_prompt_references()
+            retrieval_mode = self._retrieval_mode()
             payload = self._edits.payload
             candidates = (
                 sessions.precedent_candidates(payload, self._alignment.current_pairs(payload))
                 if context_on and self.host.precedents_selected()
                 else []
             )
+            collected_refs: list[knowledge.PromptReferences] = []
+            last_request_id: str | None = None
+            last_kind = "llm"
             template = strings.MANUSCRIPT_TRANSLATE_RETRYING if run.retry else strings.MANUSCRIPT_TRANSLATING
             for position in range(run.next_piece, len(pieces)):
                 piece = pieces[position]
@@ -954,20 +1107,39 @@ class TranslationRunner:
                     run.next_piece = position + 1
                     continue
                 self.host.report_status(template.format(index=run.done + 1, total=run.count))
-                context = None
-                if context_on:
-                    before = semantic.context_before(*run.previous) if run.previous is not None else None
-                    precedents = semantic.select_precedents(candidates, core, base + piece.core_start)
-                    context = {
-                        **({"before": before} if before is not None else {}),
-                        **({"precedents": precedents} if precedents else {}),
-                    } or None
-                result = await self._api_client.translate(core, to=run.direction, context=context)
+                before = (
+                    semantic.context_before(*run.previous)
+                    if context_on and run.previous is not None
+                    else None
+                )
+                precedents = (
+                    semantic.select_precedents(candidates, core, base + piece.core_start)
+                    if context_on
+                    else []
+                )
+                context = self._build_translation_context(
+                    context_on=context_on,
+                    knowledge_on=knowledge_on,
+                    retrieval_mode=retrieval_mode,
+                    before=before,
+                    precedents=precedents,
+                )
+                result = await self._call_translate(
+                    core,
+                    to=run.direction,
+                    context=context,
+                    include_prompt_references=want_prompt_refs,
+                )
                 if generation != self.translate_generation:
                     return
                 run.out.append(text[piece.start:piece.core_start] + result.text + text[piece.core_end:piece.end])
                 run.next_piece, run.previous = position + 1, (core, result.text)
                 run.done += 1
+                last_kind = getattr(result, "kind", last_kind)
+                last_request_id = getattr(result, "request_id", last_request_id)
+                refs = getattr(result, "prompt_references", None)
+                if isinstance(refs, knowledge.PromptReferences):
+                    collected_refs.append(refs)
         except ClientError as exc:
             if generation == self.translate_generation:
                 if exc.code == ERROR_CANCELLED:
@@ -993,6 +1165,34 @@ class TranslationRunner:
             self.host.report_status(strings.MANUSCRIPT_EDIT_REJECTED)
             self._translation_ui()
             return
+        if want_prompt_refs:
+            seg_snap = self._segment_snapshot_for_start(pair.source.core_start) if pair is not None else None
+            if seg_snap is not None:
+                seg_index, seg_source, seg_target = seg_snap
+                record = knowledge.PromptReferenceRecord(
+                    scope="segment",
+                    segment_index=seg_index,
+                    entry_kind="translation",
+                    translation_kind=last_kind,
+                    references=knowledge.merge_prompt_references(collected_refs) if collected_refs else None,
+                    request_id=last_request_id,
+                    source_text=seg_source,
+                    target_text=seg_target,
+                    document_revision=None,
+                )
+            else:
+                record = knowledge.PromptReferenceRecord(
+                    scope="document",
+                    segment_index=None,
+                    entry_kind="translation",
+                    translation_kind=last_kind,
+                    references=knowledge.merge_prompt_references(collected_refs) if collected_refs else None,
+                    request_id=last_request_id,
+                    source_text=self._edits.payload["source"],
+                    target_text=self._edits.payload["target"],
+                    document_revision=self._edits.document_revision,
+                )
+            self._record_prompt_references(record)
         self.translate_run, self.translate_state = None, TRANSLATION_IDLE
         mismatched = sum(
             1 for p in self._alignment.current_pairs(self._edits.payload) if p.status == STATUS_NEEDS_MANUAL_SPLIT

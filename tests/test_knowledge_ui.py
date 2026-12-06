@@ -1,0 +1,514 @@
+"""Qt UI tests for knowledge lookup, retrieval mode, and prompt references."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+
+import httpx
+import pytest
+
+pytest.importorskip("PySide6")
+
+from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
+
+from wuwaterm_client import knowledge, semantic, strings  # noqa: E402
+from wuwaterm_client.api import ApiClient  # noqa: E402
+from wuwaterm_client.manuscript import empty_workfile  # noqa: E402
+from wuwaterm_client.ui.knowledge_panel import KnowledgePanel  # noqa: E402
+from wuwaterm_client.ui.manuscript_view import ManuscriptView  # noqa: E402
+from wuwaterm_client.ui.prompt_references_panel import (  # noqa: E402
+    PromptReferencesPanel,
+    RetrievalControlBar,
+)
+from wuwaterm_client.ui.translate_view import TranslateView  # noqa: E402
+
+REV_A = "a" * 64
+TERMS_REV = "c" * 64
+ALL_CAPS = frozenset(
+    {
+        semantic.CAPABILITY_TRANSLATION_CONTEXT,
+        knowledge.CAPABILITY_KNOWLEDGE_RETRIEVAL,
+        knowledge.CAPABILITY_PROMPT_REFERENCES,
+    }
+)
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QApplication.instance() or QApplication([])
+    yield app
+
+
+def _client(handler) -> ApiClient:
+    return ApiClient(
+        "https://test",
+        token_provider=lambda: "wtd1.device.secret",
+        _test_transport=httpx.MockTransport(handler),
+    )
+
+
+def _k1_response_json(*, abstained: bool = False, decision_reason: str = "matched") -> dict[str, Any]:
+    long_gloss = (
+        "今州令尹今汐，岁主「角」的共鸣者，自幼在今州城中承担政务与防务，"
+        "并在危机时刻以共鸣之力稳定今州周边残象频率，维系整座城池的安宁与秩序。"
+        "在长时间的城防调度、礼仪主持与跨区域协同联络之中，她始终保持克制沉稳的处事风格，"
+        "同时与边庭、天工以及夜归军各方密切配合以确保信息准确传达。"
+        "此释义超过一百二十个字符以验证界面可折叠展开全文而不会在窄栏内撑破布局或截断。"
+    )
+    hits = (
+        []
+        if abstained
+        else [
+            {
+                "entity_id": "ent-jinhsi",
+                "source_surface": "今汐",
+                "zh": "今汐",
+                "en": "Jinhsi",
+                "entity_type": "resonator",
+                "trust_tier": "official_authoritative",
+                "retrieval_channel": "lexical_alias",
+                "score": 0.98,
+                "context_gloss": long_gloss,
+                "lock_eligible": False,
+                "source_file": "ConfigDB/RoleInfo.json",
+                "source_id": "Role_1304",
+                "match_reason": {
+                    "primary_channel": "lexical_alias",
+                    "channels": ["lexical_alias", "graph_neighbor"],
+                    "evidence_kind": "surface",
+                    "matched_spans": [{"start": 0, "end": 2}],
+                    "graph_boosted": True,
+                    "anchor_entity_ids": ["ent-jue"],
+                },
+                "contexts": [
+                    {
+                        "context_kind": "role_bio",
+                        "source_file": "TextMap/zh/MultiText.json",
+                        "text_key": "RoleInfo_1304_Desc",
+                        "zh_text": "今州令尹今汐，肩负守护今州之责。",
+                        "en_text": "Jinhsi, Magistrate of Jinzhou, bears the duty of protecting the city.",
+                        "truncated": False,
+                    }
+                ],
+                "relations": [
+                    {
+                        "relation_type": "resonates_with",
+                        "direction": "outgoing",
+                        "related_entity_id": "ent-jue",
+                        "related_zh": "角",
+                        "related_en": "Jué",
+                        "source_file": "ConfigDB/RoleStory.json",
+                        "evidence_key": "Story_1304_01",
+                    }
+                ],
+            }
+        ]
+    )
+    return {
+        "request_id": "req-k1-ui",
+        "knowledge_revision": REV_A,
+        "mode_used": "lexical",
+        "abstained": abstained,
+        "decision_reason": decision_reason,
+        "source_provenance": {
+            "source_profile": "full",
+            "source_commit": "d" * 40,
+            "source_game_version": "2.4.0",
+            "source_resource_version": "2.4.0.12",
+            "source_changelist": "123456",
+            "terms_db_revision": TERMS_REV,
+        },
+        "hits": hits,
+    }
+
+
+def _prompt_refs_json(*, truncated: bool = False) -> dict[str, Any]:
+    return {
+        "calls": [
+            {
+                "index": 0,
+                "attempt_kind": "initial",
+                "outcome": "response_received",
+                "knowledge_revision": REV_A,
+            }
+        ],
+        "items": [
+            {
+                "kind": "locked_term",
+                "source": "今汐",
+                "zh": "今汐",
+                "en": "Jinhsi",
+                "category": None,
+                "entity_id": None,
+                "entity_type": None,
+                "trust_tier": None,
+                "retrieval_channel": None,
+                "gloss": None,
+                "call_indexes": [0],
+            },
+            {
+                "kind": "dictionary_reference",
+                "source": "今州",
+                "zh": "今州",
+                "en": "Jinzhou",
+                "category": "location",
+                "entity_id": None,
+                "entity_type": None,
+                "trust_tier": None,
+                "retrieval_channel": None,
+                "gloss": None,
+                "call_indexes": [0],
+            },
+            {
+                "kind": "domain_knowledge",
+                "source": "令尹",
+                "zh": "令尹",
+                "en": "Magistrate",
+                "category": None,
+                "entity_id": "ent-magistrate",
+                "entity_type": "core_term",
+                "trust_tier": "official_derived",
+                "retrieval_channel": "lexical_alias",
+                "gloss": "今州最高行政长官称号。",
+                "call_indexes": [0],
+            },
+        ],
+        "knowledge_revisions": [REV_A],
+        "truncated": truncated,
+    }
+
+
+def test_knowledge_panel_displays_k1_hit_and_expands_evidence(qapp) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/knowledge/query"
+        body = json.loads(request.content)
+        assert body["mode"] == "lexical"
+        return httpx.Response(200, json=_k1_response_json())
+
+    panel = KnowledgePanel(_client(handler), collapsible=False, expanded=True)
+    panel.set_capabilities(ALL_CAPS)
+    panel.query_edit.setText("今汐")
+
+    async def run() -> None:
+        panel.submit_query()
+        assert panel._task is not None
+        await panel._task
+
+    asyncio.run(run())
+
+    assert len(panel.hit_cards) == 1
+    card = panel.hit_cards[0]
+    assert "今汐" in card.pair_label.text() and "Jinhsi" in card.pair_label.text()
+    assert card.no_lock_badge.text() == strings.KNOWLEDGE_LOCK_NOTE
+    assert card.trust_badge.property("trustTier") == "official_authoritative"
+    assert card.source_label is not None and "RoleInfo.json" in card.source_label.text()
+    assert card.match_reason_frame is not None
+
+    # Collapsible gloss, contexts and relations start collapsed and expand on toggle
+    assert card.gloss_toggle is not None
+    assert card.contexts_toggle is not None and card.contexts_body is not None
+    assert card.relations_toggle is not None and card.relations_body is not None
+    assert card.contexts_body.isHidden()
+    assert card.relations_body.isHidden()
+
+    card.contexts_toggle.setChecked(True)
+    card.relations_toggle.setChecked(True)
+    card.gloss_toggle.setChecked(True)
+    assert not card.contexts_body.isHidden()
+    assert not card.relations_body.isHidden()
+    assert card.gloss_label is not None and "截断" in card.gloss_label.text()
+
+    # Clear resets input and results
+    panel.clear_query()
+    assert panel.query_edit.text() == ""
+    assert panel.hit_cards == []
+    assert panel.last_response is None
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected_snippet"),
+    [
+        ("below_evidence_threshold", "证据不足"),
+        ("homograph_suppressed", "同形词"),
+        ("no_candidates", "未检索到候选"),
+    ],
+)
+def test_knowledge_panel_displays_wave1_abstained_states(qapp, reason: str, expected_snippet: str) -> None:
+    panel = KnowledgePanel(_client(lambda req: httpx.Response(200, json={})), collapsible=False, expanded=True)
+    resp = knowledge.KnowledgeQueryResponse.from_json(
+        _k1_response_json(abstained=True, decision_reason=reason), query="椿"
+    )
+    panel.render_response(resp)
+    assert not panel.abstain_card.isHidden()
+    assert panel.abstain_card.property("tone") == "warn"
+    assert panel.abstain_title.text() == strings.KNOWLEDGE_ABSTAINED_TITLE
+    assert expected_snippet in panel.abstain_reason.text()
+    assert panel.hit_cards == []
+
+
+def test_knowledge_panel_handles_capability_unavailable_and_503(qapp) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            503,
+            json={"error": {"code": "knowledge_unavailable", "message": "down"}, "request_id": "req-503"},
+        )
+
+    panel = KnowledgePanel(_client(handler), collapsible=False, expanded=True)
+    panel.set_capabilities(frozenset({semantic.CAPABILITY_TRANSLATION_CONTEXT}))
+    assert panel.is_capability_unavailable()
+    assert not panel.submit_button.isEnabled()
+    assert not panel.capability_notice.isHidden()
+
+    panel.set_capabilities(ALL_CAPS)
+    assert panel.submit_button.isEnabled()
+    panel.query_edit.setText("今汐")
+
+    async def run() -> None:
+        panel.submit_query()
+        assert panel._task is not None
+        await panel._task
+
+    asyncio.run(run())
+    assert panel.banner.is_showing()
+    assert panel.banner.message_text == strings.ERROR_MSG_KNOWLEDGE_UNAVAILABLE
+
+
+def test_retrieval_control_bar_and_prompt_references_panel(qapp) -> None:
+    bar = RetrievalControlBar()
+    assert bar.isHidden()
+    values = [bar.mode_combo.itemData(i) for i in range(bar.mode_combo.count())]
+    assert values == ["auto", "lexical", "off"]
+    assert "hybrid" not in values
+
+    # knowledge-retrieval-v1 without translation-context-v1 disables retrieval mode with explanation
+    bar.set_capabilities(frozenset({knowledge.CAPABILITY_KNOWLEDGE_RETRIEVAL}))
+    assert not bar.isHidden()
+    assert not bar.mode_combo.isEnabled()
+    assert strings.RETRIEVAL_MODE_NO_CONTEXT == bar.note_label.text()
+
+    bar.set_capabilities(ALL_CAPS)
+    assert bar.mode_combo.isEnabled()
+    assert bar.include_check.isEnabled()
+    bar.set_retrieval_mode("lexical")
+    assert bar.retrieval_mode() == "lexical"
+
+    panel = PromptReferencesPanel(expanded=True)
+    panel.set_enabled_capability(True)
+    refs = knowledge.PromptReferences.from_json(_prompt_refs_json(truncated=True))
+    record = knowledge.PromptReferenceRecord(
+        scope="document",
+        segment_index=None,
+        entry_kind="translation",
+        translation_kind="llm",
+        references=refs,
+        request_id="req-pr-1",
+        source_text="今汐",
+        target_text="Jinhsi",
+        document_revision=1,
+    )
+    panel.set_record(record, stale=False)
+    assert not panel.isHidden()
+    assert set(panel.group_frames.keys()) == {"locked_term", "dictionary_reference", "domain_knowledge"}
+    assert not panel.truncated_banner.isHidden()
+    assert panel.stale_badge.isHidden()
+    assert panel.stale_banner.isHidden()
+
+    panel.set_stale(True)
+    assert not panel.stale_badge.isHidden()
+    assert not panel.stale_banner.isHidden()
+    assert any("已锁定术语" in lbl.text() for lbl in panel.findChildren(QLabel))
+
+
+def test_translate_view_sends_retrieval_mode_and_marks_prompt_refs_stale_on_edit(qapp) -> None:
+    seen_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "kind": "llm",
+                "text": "Jinhsi is the Magistrate of Jinzhou.",
+                "direction": "en",
+                "dictionary_miss": False,
+                "request_id": "req-tv-1",
+                "prompt_references": _prompt_refs_json(),
+            },
+        )
+
+    view = TranslateView(_client(handler))
+    view.set_capabilities(ALL_CAPS)
+    view.retrieval_bar.set_retrieval_mode("lexical")
+    view.retrieval_bar.set_include_prompt_references(True)
+    view.input_edit.setPlainText("今汐是今州令尹。")
+
+    asyncio.run(view._run_translate("今汐是今州令尹。", "en"))
+
+    assert seen_bodies == [
+        {
+            "text": "今汐是今州令尹。",
+            "to": "en",
+            "context": {"retrieval_mode": "lexical"},
+            "include_prompt_references": True,
+        }
+    ]
+    assert view.prompt_references_panel.record is not None
+    assert not view.prompt_references_panel.is_stale
+
+    # Editing source immediately marks prompt references stale
+    view.input_edit.setPlainText("今汐是今州令尹（修订）。")
+    assert view.prompt_references_panel.is_stale
+    assert not view.prompt_references_panel.stale_banner.isHidden()
+
+
+def test_manuscript_view_prompt_references_stale_and_never_persisted_in_workfile(qapp) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(
+                200,
+                json={"api_version": "v1", "request_id": "c", "capabilities": sorted(ALL_CAPS)},
+            )
+        if request.url.path == "/v1/translations":
+            return httpx.Response(
+                200,
+                json={
+                    "kind": "llm",
+                    "text": "Jinhsi is the Magistrate of Jinzhou.",
+                    "direction": "en",
+                    "dictionary_miss": False,
+                    "request_id": "req-mv-1",
+                    "prompt_references": _prompt_refs_json(),
+                },
+            )
+        raise AssertionError(request.url.path)
+
+    view = ManuscriptView(_client(handler))
+    view.set_capabilities(ALL_CAPS)
+    view.retrieval_bar.set_retrieval_mode("off")
+    view.retrieval_bar.set_include_prompt_references(True)
+    payload = empty_workfile()
+    payload.update(source="今汐是今州令尹。", target="", direction="en")
+    view._set_payload(payload)
+
+    async def run() -> None:
+        view._translate()
+        assert view._translate_task is not None
+        await view._translate_task
+
+    asyncio.run(run())
+
+    assert view.prompt_references_panel.record is not None
+    assert not view.prompt_references_panel.is_stale
+    # Prompt references and knowledge hits must never enter the manuscript workfile payload
+    assert "prompt_references" not in view._payload
+    assert "knowledge" not in json.dumps(view._payload, ensure_ascii=False)
+
+    # Editing target flips prompt references to stale immediately
+    view.target_edit.set_raw_text("Jinhsi is the Magistrate of Jinzhou (edited).")
+    view._on_edit(edit=("target", 0, 0, 1))
+    assert view.prompt_references_panel.is_stale
+    view.close()
+
+
+def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp) -> None:
+    translations = {
+        "今汐是今州令尹。": "Jinhsi is the Magistrate of Jinzhou.",
+        "夜归军驻守边庭。": "The Midnight Rangers hold the frontier.",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(
+                200,
+                json={"api_version": "v1", "request_id": "c", "capabilities": sorted(ALL_CAPS)},
+            )
+        if request.url.path == "/v1/translations":
+            body = json.loads(request.content)
+            text = body["text"]
+            return httpx.Response(
+                200,
+                json={
+                    "kind": "llm",
+                    "text": translations.get(text, f"EN:{text}"),
+                    "direction": "en",
+                    "dictionary_miss": False,
+                    "request_id": f"req-{len(text)}",
+                    "prompt_references": _prompt_refs_json(),
+                },
+            )
+        raise AssertionError(request.url.path)
+
+    view = ManuscriptView(_client(handler))
+    view.set_capabilities(ALL_CAPS)
+    view.retrieval_bar.set_include_prompt_references(True)
+    source = "今汐是今州令尹。\n\n角守护今州。\n\n夜归军驻守边庭。"
+    target = "Jué guards Jinzhou."
+    s1_start = source.index("角守护今州。")
+    s1_end = s1_start + len("角守护今州。")
+    payload = empty_workfile()
+    payload.update(
+        source=source,
+        target=target,
+        direction="en",
+        alignments=[
+            {
+                "source": {"start": s1_start, "end": s1_end, "text": "角守护今州。"},
+                "target": {"start": 0, "end": len(target), "text": target},
+            }
+        ],
+    )
+    view._set_payload(payload)
+
+    async def run() -> None:
+        view._translate()
+        assert view._translate_task is not None
+        await view._translate_task
+
+    asyncio.run(run())
+
+    # Batch translation translated segments 0 and 2 sequentially; segment 0 must NOT be falsely stale
+    assert 0 in view._segment_prompt_refs
+    assert 2 in view._segment_prompt_refs
+    assert view._segment_prompt_refs[0].document_revision is None
+    view._segment_cursor = 0
+    view._on_prompt_ref_scope_changed("segment")
+    assert view.prompt_references_panel.record is not None
+    assert view.prompt_references_panel.record.segment_index == 0
+    assert not view.prompt_references_panel.is_stale
+
+    # Editing segment 2 leaves segment 0 fresh
+    edited_other = view._payload["target"].replace(
+        "The Midnight Rangers hold the frontier.",
+        "The Midnight Rangers defend the frontier.",
+    )
+    view.target_edit.set_raw_text(edited_other)
+    view._on_edit(edit=("target", 0, 0, 1))
+    assert not view.prompt_references_panel.is_stale
+
+    # Editing segment 0's target marks segment 0 stale immediately
+    edited_seg0 = view._payload["target"].replace(
+        "Jinhsi is the Magistrate of Jinzhou.",
+        "Jinhsi is the Magistrate of Jinzhou City.",
+    )
+    view.target_edit.set_raw_text(edited_seg0)
+    view._on_edit(edit=("target", 0, 0, 1))
+    assert view.prompt_references_panel.is_stale
+
+    # Cancelling background work on KnowledgePanel stops an in-flight task cleanly
+    async def check_cancel() -> None:
+        async def never_finishes() -> None:
+            await asyncio.sleep(60)
+
+        task = asyncio.create_task(never_finishes())
+        view.knowledge_panel._task = task
+        gen_before = view.knowledge_panel._generation
+        view.cancel_background_work()
+        assert view.knowledge_panel._task is None
+        assert view.knowledge_panel._generation == gen_before + 1
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(check_cancel())
+    view.close()
