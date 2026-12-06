@@ -32,16 +32,15 @@
 
 1. **移除 `ReviewRow.user_data` 的位置耦合**（`ui/manuscript_view.py`）。发现行与分组出现行的 `user_data` 原先存的是业务下标 `index` / `finding_index`；在它前面插入或删除一条发现，后面每一行的 `user_data` 都变了，`apply_rows` 据此判定「整表都变了」。现在存稳定标识（发现行存 `finding_row_ids[index]`，分组出现行存对应的 `f_id`），下标一律由 `row_id` 经 `_finding_index_by_id` 反查，`ReviewRow` 本身不再携带任何位置。
 2. **段状态记忆化**（`manuscript_view._segment_status`）。行文本在每次刷新、每次按键后都会重述一遍，而每段都重新走一遍 `RecordViews`、`rules` 与会话语义结果。现在按两半输入缓存每段状态：对象身份 `(records, report, term basis, source, target, alignments)` 用 `is` 比较，值元组 `(评审状态, 能力集, direction, review_features, document_revision, Session.version, segment_failures_version)` 用相等比较。两半都必要——语义结果与会话里的 span 是**原地**修改的，而 `segment_failures` 也是原地写入/删除的，两者都不改对象身份；因此 `Session` 与 `ReviewCoordinator` 各自维护一个只增不减的 `version` 计数，任一变化都让整表失效。缓存值存 `(pair, status)` 并校验 `cached[0] == pair`，`_invalidate_report` 时整体清空，避免清稿后滞留大对象引用。
-3. **切筛选不再重排整页**（`_update_term_list_visibility`）。该函数在每次 `_render_finding` 后都执行，且无条件对刚设为可见的列表调 `scheduleDelayedItemsLayout()`，即整表按 `sizeHint` 重测一遍。现在只在两个列表的可见性真正发生变化时才重排。
+3. **切筛选不再重排整页**（`manuscript_view._update_term_list_visibility`）。该函数在每次 `_render_finding` 后都执行，且无条件对刚设为可见的列表调 `scheduleDelayedItemsLayout()`，即整表按 `sizeHint` 重测一遍。现在直接读取 `term_groups.isHidden()` / `findings.isHidden()` 的真实状态，只在列表由隐藏变为可见时重排（不另存镜像字段，避免报告清空重载后失步）。
 
 ### 热点 2：切筛选 + `CachedRowDelegate` 缓存上限
 
 4. **段落切分从逐字符循环改成只扫换行**（`segmentation._paragraph_ranges`）。段落边界是「一个空白串内出现两个 `\n`」，英文侧有 32.8 万个空白串但只有 4 千个换行。改为只枚举换行、只检查含换行的空白串，结果与逐字符实现**在 20 个定向用例 + 20,000 个随机串上逐项一致**；2000 段（200 万字符）一次切分从 **约 150 ms 降到约 0.8 ms**，并加有界 `lru_cache`（4 条）避免同一文本重复扫。
 5. **`_has_non_ws` 不再切片**（`segmentation`）。原先 `any(ch not in WHITESPACE for ch in text[start:end])` 每次调用都复制整段；改为按规范空白集编译的 `_NON_WS` 正则做边界内搜索（20,000 个随机区间验证与原实现等价）。
-6. **`has_resumable_remainder` 的同刷新重复配对**（`services/translation_runner.py`）。同一轮刷新里按钮标签和提示语义各问一次，每次都把全稿配对一遍；现在按 `(source, target, alignments, direction, review_features)` 的对象身份缓存答案。
+6. **`has_resumable_remainder` 的同刷新重复配对**（`services/translation_runner.py`）。同一轮刷新里按钮标签和提示语义各问一次，每次都把全稿配对一遍；现在先判 `alignments` 与空文本，再按 `(source, target)` 两个文本对象的身份缓存答案。
 7. **`_MAX_SIZE_CACHE` 覆盖 2000 段并改为增量淘汰**（`ui/review_models.py`）。上限 4096 恰好卡在 4002 行（2000 段）下方一步，溢出即整表清空、下一次布局全部重测。上限提到 8192，淘汰改为每次只丢最旧的 512 条（宽度 / 字体变化仍整表失效，因为高度由宽度决定）。
 8. **状态图标配色探测记忆化**（`theme._system_scheme`）。每行 `sizeHint` 取一次状态徽章，每次都重新向 `QStyleHints` 询问系统配色；现在缓存到下次 `apply_theme` 下发样式表为止（系统配色变化本来也只经 `follow_system_scheme` 走到那里）。
-9. **列表可见性直接问控件**（`manuscript_view._update_term_list_visibility`）。是否重排由 `term_groups.isHidden()` / `findings.isHidden()` 的真实状态决定，不另存一份镜像字段：报告被清空又重载时，镜像会声称列表仍然可见，而行的实际高度从未重新测量。
 
 ### 热点 3：打字路径 `keystroke_dispatch_ms` + `state_sync_ms`
 

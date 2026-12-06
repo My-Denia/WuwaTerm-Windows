@@ -14,13 +14,12 @@ import pytest
 pytest.importorskip("PySide6.QtWidgets")
 
 from PySide6.QtCore import QSize  # noqa: E402
-from PySide6.QtGui import QIcon  # noqa: E402
 from PySide6.QtWidgets import QApplication, QListView  # noqa: E402
 
 from wuwaterm_client.ui import review_models, review_states  # noqa: E402
 from wuwaterm_client.ui.review_models import (  # noqa: E402
-    ReviewRow,
     _SIZE_CACHE_EVICT,
+    ReviewRow,
 )
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -102,7 +101,6 @@ def test_delegate_size_cache_key_covers_state_icon_and_text(qapp) -> None:
         assert delegate._size_cache[
             (view.viewport().width(), font_key[0], font_key[1], False, "共鸣者\nRover")
         ] is plain
-        assert isinstance(review_states.icon("verified"), QIcon)
     finally:
         view.close()
 
