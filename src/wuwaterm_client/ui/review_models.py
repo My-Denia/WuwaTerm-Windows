@@ -34,7 +34,13 @@ from .. import theme
 from . import review_states
 
 AUX_ROLE = int(Qt.ItemDataRole.UserRole) + 1
-_MAX_SIZE_CACHE = 4096
+# Entries in one delegate's size-hint cache. A 2000-segment manuscript has 4002
+# term-group rows, each measured once per row width and font: the old limit of 4096
+# sat just under that and an eviction wiped the whole table, so the next layout
+# re-measured everything. Sized to hold a 4000-row list twice over, and evicted
+# incrementally (oldest first) instead of all at once when it is finally exceeded.
+_MAX_SIZE_CACHE = 8192
+_SIZE_CACHE_EVICT = 512
 
 
 @dataclass(frozen=True)
@@ -327,7 +333,10 @@ class CachedRowDelegate(QStyledItemDelegate):
         )
         result = QSize(width, rect.height() + 14)
         if len(self._size_cache) >= _MAX_SIZE_CACHE:
-            self._size_cache.clear()
+            # Oldest first, not the whole table: a full clear re-measures every row
+            # on the next layout, which is what made crossing the limit visible.
+            for stale in list(self._size_cache)[:_SIZE_CACHE_EVICT]:
+                del self._size_cache[stale]
         self._size_cache[cache_key] = result
         return result
 
@@ -525,6 +534,9 @@ class ModelListView(QListView):
             self.fit_height()
 
     def _on_proxy_data_changed(self, _top_left: QModelIndex, _bottom_right: QModelIndex, _roles=None) -> None:
+        # The base view already repaints the changed rows; heights can change with
+        # the text, so the layout is re-scheduled and coalesced rather than forced
+        # for every single changed row.
         self.scheduleDelayedItemsLayout()
         if self.fit_rows:
             self.fit_height()

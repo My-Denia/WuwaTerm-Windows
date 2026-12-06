@@ -156,10 +156,15 @@ class Session:
         self.results: list[SegmentResult] = []
         # The pair whose request is in flight; edits move it like a result.
         self.pending: SegmentResult | None = None
+        # Bumped by every change to what this session holds. A reader that caches
+        # something derived from these results cannot see an in-place edit or a
+        # re-used object address otherwise: only a counter always moves.
+        self.version: int = 0
 
     def clear(self) -> None:
         self.results.clear()
         self.pending = None
+        self.version += 1
 
     # -- edits -----------------------------------------------------------
     def apply_edit(self, side: str, start: int, old_end: int, new_len: int,
@@ -185,6 +190,7 @@ class Session:
                     setattr(issue, key, span)
                     if hit and issue is not exempt:
                         issue.invalid = True
+        self.version += 1
 
     def snapshot(self) -> dict:
         """Positions and validity, so undo can restore them with the text."""
@@ -211,11 +217,13 @@ class Session:
                     issue.invalid = True
                 else:
                     _, issue.source_span, issue.target_span, issue.suggestion_span, issue.invalid = kept
+        self.version += 1
 
     # -- results ---------------------------------------------------------
     def add(self, result: SegmentResult) -> None:
         self.results.append(result)
         self.results.sort(key=lambda r: r.source_core)
+        self.version += 1
 
     def rebuild(self, pairs, source: str, target: str, basis: "Basis") -> None:
         """Apply the segment reuse rule (see ``Basis``) to every cached result."""
@@ -233,6 +241,7 @@ class Session:
             if result.report is not None or result.issues:
                 kept.append(result)
         self.results = kept
+        self.version += 1
 
     def result_for(self, pair, source: str, target: str) -> SegmentResult | None:
         if pair.status != "ready":

@@ -128,6 +128,9 @@ _preference = SCHEME_SYSTEM
 # 留一份强引用,免得它在下一次垃圾回收时消失、信号变成空转。
 _CONNECTED_HANDLERS: list[object] = []
 
+# 上次问到的系统配色。`apply_theme` 每次下发样式表时清空(见 `_system_scheme`)。
+_system_scheme_cache: str | None = None
+
 
 def _resource_roots() -> list[Path]:
     """样式表可能所在的目录,按优先级排列。
@@ -187,7 +190,19 @@ def _system_scheme() -> str:
     PySide6 6.7——够用,但仍然用 getattr 探测:这条路径在没有 QApplication
     实例、甚至没装 Qt 的进程里也会被调用(资源测试),探测比 try/import 更能
     说清"这里允许没有"。
+
+    结果按 `apply_theme` 每次下发样式表时清空:状态图标每行取一次当前配色
+    (2000 段 4000 行),而系统配色的变化只会经 `follow_system_scheme` 连到的
+    那个信号走到 `apply_theme`。
     """
+    global _system_scheme_cache
+    if _system_scheme_cache is not None:
+        return _system_scheme_cache
+    _system_scheme_cache = _probe_system_scheme()
+    return _system_scheme_cache
+
+
+def _probe_system_scheme() -> str:
     try:
         from PySide6.QtGui import QGuiApplication
     except Exception:  # pragma: no cover - 没有 Qt 的环境
@@ -242,8 +257,9 @@ def apply_theme(app: object, config_value: object) -> None:
     哪一套取决于用户选的是跟随系统还是固定亮/暗。设置里改了主题的调用点只要
     再调一次本函数即可,不需要另外通知谁。
     """
-    global _preference
+    global _preference, _system_scheme_cache
     _preference = _normalized_preference(config_value)
+    _system_scheme_cache = None
     stylesheet = load_stylesheet(resolve_scheme(_preference))
     setter = getattr(app, "setStyleSheet", None)
     if setter is None:

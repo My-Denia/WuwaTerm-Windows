@@ -2597,7 +2597,9 @@ def test_group_header_aux_data_stores_first_row_id_and_jumps_to_first_occurrence
         qapp.processEvents()
         assert view.term_groups.currentRow() == 1
         assert view.term_groups.current_row_id() == o1.row_id
-        assert view.current_finding_index() == o1.user_data
+        # The row's payload is its position by identity (its finding row id), not an
+        # index: an added or removed finding ahead of it must not rewrite it.
+        assert view.current_finding_index() == view._finding_index_for_row_id(o1.row_id[2])
     finally:
         view.close()
         asyncio.run(client.aclose())
@@ -2834,7 +2836,7 @@ def test_single_decision_updates_all_affected_rows_in_same_term_group_incrementa
         assert "pending" in cam_rows_after_replace[0].filter_keys
         # Sibling occurrence row and its finding row share the exact updated group filter_keys.
         assert cam_rows_after_replace[1].filter_keys == cam_rows_after_replace[0].filter_keys
-        sibling_finding_idx = cam_rows_after_replace[1].user_data
+        sibling_finding_idx = view._finding_index_for_group_row(cam_rows_after_replace[1])
         assert view.findings.source_model.row_at(sibling_finding_idx).filter_keys == cam_rows_after_replace[0].filter_keys
 
         # Undo restores both occurrences and the inconsistent filter_key across the group.

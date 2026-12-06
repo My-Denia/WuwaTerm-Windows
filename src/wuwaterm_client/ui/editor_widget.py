@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import bisect
 import re
+from collections.abc import Sequence
 
 from PySide6.QtCore import QEvent, QMimeData, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QKeySequence, QPalette, QTextCursor, QTextDocument
@@ -26,10 +27,15 @@ _NEEDS_DISPLAY_MAP = re.compile("[\r\xa0\u2028\u2029]")
 _FAST_SAFE_CHARS = re.compile(r"^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\xa0\u2028\u2029\ud800-\udfff\ufffc-\uffff]*$")
 
 
-def _display_map(raw: str) -> tuple[str, list[int]]:
-    """Qt plain text and the corresponding raw offset at each boundary."""
+def _display_map(raw: str) -> tuple[str, Sequence[int]]:
+    """Qt plain text and the corresponding raw offset at each boundary.
+
+    A text Qt shows unchanged maps to itself, and that map is the identity: a
+    ``range`` answers indexing, ``bisect``, ``in`` and ``.index()`` like the list
+    this used to build, without holding an integer per character of a document.
+    """
     if not raw or _NEEDS_DISPLAY_MAP.search(raw) is None:
-        return raw, list(range(len(raw) + 1))
+        return raw, range(len(raw) + 1)
     out: list[str] = []
     bounds = [0]
     i = 0
@@ -104,7 +110,7 @@ class LosslessEditor(QPlainTextEdit):
         self._promote_label = promote_label
         self._raw = ""
         self._shown = ""
-        self._bounds = [0]
+        self._bounds: Sequence[int] = range(1)
         self._setting = False
         self._pending: str | None = None
         self._pending_range: tuple[int, int] | None = None
