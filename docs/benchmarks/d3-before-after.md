@@ -7,7 +7,7 @@
 | 项目 | 值 |
 | --- | --- |
 | 对照前基线（D3 之前） | `628b021adfebe35231873e9b99d64ff7e6ffb014`（`628b021`，PR #78 合并后 `main`，含 D1 `684bd8b`、D2 `118fd9f`、#76、#77、#78） |
-| 对照后版本（D3 / `HEAD`） | 本 PR 分支 `perf/d3-incremental-hotspots` 头提交 |
+| 对照后版本（D3） | `7ee7f066127f4f69c1ccb2f114739481ac9e0f4d`（`7ee7f06`，本报告表格的实测来源）。该提交之后的修复只是缓存失效安全与零分配简化（见文末「审查后续修复」），不改变任何被测路径的时间复杂度，故未重跑三档全套基准 |
 | 运行环境 | WSL2 Linux `x86_64`（32 逻辑核），Python 3.12.3，PySide6 6.12.0，`QT_QPA_PLATFORM=offscreen` |
 | 隔离与采样口径 | 独立临时配置目录（`APPDATA`/`LOCALAPPDATA`/`XDG_*`）、内存 `KeyringBackend`、零网络请求（`ApiClient(None)`）；冷启动与各档位 OS RSS / `VmHWM` 在未启动 `tracemalloc` 的独立子进程测得，`tracemalloc` 峰值在另一独立子进程测得；冷启动 `cold-samples=5`，列表/滚动/增量/恢复/档位内存 `samples=3`，打字延迟 `keystrokes=30`，滚动 `scroll-steps=25` |
 | 固定测试数据 | `_build_large_manuscript(N)` 与 `_build_populated_long_payload(N, check_limits=False)`：500 段（242,408 源字 / 534,408 译字，1,000 条发现）、1000 段（484,918 / 1,068,918，2,000 条发现）、2000 段（970,918 / 2,138,918，4,000 条发现），每段固定 2 条术语发现，形成 2 个术语分组（`term_groups` 共 `2*N + 2` 行） |
@@ -30,8 +30,8 @@
 
 ### 热点 1：单段更新与增删 findings
 
-1. **移除 `ReviewRow.user_data` 的位置耦合**（`ui/manuscript_view.py`）。发现行与分组出现行的 `user_data` 原先存的是业务下标 `index` / `finding_index`；在它前面插入或删除一条发现，后面每一行的 `user_data` 都变了，`apply_rows` 据此判定「整表都变了」。现在存稳定标识（`_identity_row_position` / `_occurrence_position`），下标一律由 `row_id` 经 `_finding_index_by_id` 反查，`ReviewRow` 本身不再携带任何位置。
-2. **段状态记忆化**（`manuscript_view._segment_status`）。行文本在每次刷新、每次按键后都会重述一遍，而每段都重新走一遍 `RecordViews`、`rules` 与会话语义结果。现在按 `(records 身份, report 身份, 评审状态, 失败表身份与长度, 会话结果数, 能力集, term basis 身份)` 缓存每段状态，键变即整体失效。
+1. **移除 `ReviewRow.user_data` 的位置耦合**（`ui/manuscript_view.py`）。发现行与分组出现行的 `user_data` 原先存的是业务下标 `index` / `finding_index`；在它前面插入或删除一条发现，后面每一行的 `user_data` 都变了，`apply_rows` 据此判定「整表都变了」。现在存稳定标识（发现行存 `finding_row_ids[index]`，分组出现行存对应的 `f_id`），下标一律由 `row_id` 经 `_finding_index_by_id` 反查，`ReviewRow` 本身不再携带任何位置。
+2. **段状态记忆化**（`manuscript_view._segment_status`）。行文本在每次刷新、每次按键后都会重述一遍，而每段都重新走一遍 `RecordViews`、`rules` 与会话语义结果。现在按两半输入缓存每段状态：对象身份 `(records, report, term basis, source, target, alignments)` 用 `is` 比较，值元组 `(评审状态, 能力集, direction, review_features, document_revision, Session.version, segment_failures_version)` 用相等比较。两半都必要——语义结果与会话里的 span 是**原地**修改的，而 `segment_failures` 也是原地写入/删除的，两者都不改对象身份；因此 `Session` 与 `ReviewCoordinator` 各自维护一个只增不减的 `version` 计数，任一变化都让整表失效。缓存值存 `(pair, status)` 并校验 `cached[0] == pair`，`_invalidate_report` 时整体清空，避免清稿后滞留大对象引用。
 3. **切筛选不再重排整页**（`_update_term_list_visibility`）。该函数在每次 `_render_finding` 后都执行，且无条件对刚设为可见的列表调 `scheduleDelayedItemsLayout()`，即整表按 `sizeHint` 重测一遍。现在只在两个列表的可见性真正发生变化时才重排。
 
 ### 热点 2：切筛选 + `CachedRowDelegate` 缓存上限
@@ -41,12 +41,13 @@
 6. **`has_resumable_remainder` 的同刷新重复配对**（`services/translation_runner.py`）。同一轮刷新里按钮标签和提示语义各问一次，每次都把全稿配对一遍；现在按 `(source, target, alignments, direction, review_features)` 的对象身份缓存答案。
 7. **`_MAX_SIZE_CACHE` 覆盖 2000 段并改为增量淘汰**（`ui/review_models.py`）。上限 4096 恰好卡在 4002 行（2000 段）下方一步，溢出即整表清空、下一次布局全部重测。上限提到 8192，淘汰改为每次只丢最旧的 512 条（宽度 / 字体变化仍整表失效，因为高度由宽度决定）。
 8. **状态图标配色探测记忆化**（`theme._system_scheme`）。每行 `sizeHint` 取一次状态徽章，每次都重新向 `QStyleHints` 询问系统配色；现在缓存到下次 `apply_theme` 下发样式表为止（系统配色变化本来也只经 `follow_system_scheme` 走到那里）。
+9. **列表可见性直接问控件**（`manuscript_view._update_term_list_visibility`）。是否重排由 `term_groups.isHidden()` / `findings.isHidden()` 的真实状态决定，不另存一份镜像字段：报告被清空又重载时，镜像会声称列表仍然可见，而行的实际高度从未重新测量。
 
 ### 热点 3：打字路径 `keystroke_dispatch_ms` + `state_sync_ms`
 
 9. **状态栏字数统计不复制全文**（`manuscript_view._char_counts`）。`len(\s+.sub("", text))` 在每次刷新被状态栏和它的词典标签各调一次，每次都生成一份去掉空白的全稿副本；改用 `str.split()`（与 `\s+` 同一套 Unicode 空白集，逐码位比对确认无差异）并按两则文本的对象身份缓存。
-10. **编辑器偏移表复用**（`ui/editor_widget._identity_bounds`）。文本经 Qt 原样显示时偏移表就是恒等表，原先每次按键都为百万字重新生成一份整数列表；现在按长度共享同一张只读表（保留 4 个长度）。
-11. **Layer 1 请求体积与核心哈希记忆化**（`structure`）。`batches` 每轮刷新为每个段把 `{segment_id, source, target}` 编码一次 JSON，`views` 又把每段两个核心各哈希一次；两者都是纯函数，分别加有界 `lru_cache`（8192 / 2048）。
+10. **编辑器偏移表零分配**（`ui/editor_widget._display_map`）。文本经 Qt 原样显示时偏移表就是恒等表，原先每次按键都为百万字重新生成一份整数列表；改用 `range(len(raw) + 1)`——下标、`bisect`、`in` 与 `.index()` 都原生支持，且不占常驻内存。
+11. **Layer 1 请求体积与核心哈希记忆化**（`structure`）。`batches` 每轮刷新为每个段把 `{segment_id, source, target}` 编码一次 JSON，`views` 又把每段两个核心各哈希一次；两者都是纯函数，分别加有界 `lru_cache`。空批次体积是与参数无关的模块常量；超长侧先按长度判掉再测量，不会把超长字符串放进缓存。`_hash` 的容量取 8192——2000 段有 4000 个核心，容量小于工作集会每轮淘汰、命中率为 0。
 
 ## 三、500 / 1000 / 2000 段同口径核心对比
 
@@ -130,7 +131,7 @@
 
 **关于 `samples=3` 的噪声**：`view_update_1_segment` 与 `view_update_5_segments` 的部分 P95（如 500 段修改 5 段的 207.75 ms）是三次采样里的一次离群值；同一档位的 P50 与另一条用例的 P95 都在几十毫秒量级。
 
-**整套进程内套件**（打字 + 列表刷新 + 滚动 + 增量更新 + 草稿恢复）的总量：`628b021` 为 `116,379.61 ms / 121,157.19 ms`（CPU/墙钟 `1.0411`），D3 为 `49,763.34 ms / 51,477.16 ms`（`1.0344`）——**CPU 时间下降 57.5%，墙钟下降 57.2%**。
+**整套进程内套件**（打字 + 列表刷新 + 滚动 + 增量更新 + 草稿恢复）的总量：`628b021` 墙钟 `116,379.61 ms` / CPU `121,157.19 ms`（比值 `1.0411`），D3 墙钟 `49,763.34 ms` / CPU `51,477.16 ms`（`1.0344`）——**墙钟下降 57.2%，CPU 时间下降 57.5%**。
 
 ## 四、结论
 
@@ -139,6 +140,18 @@
 3. **视图切筛选不再是秒级操作**：2000 段 4 态切筛选从 **1,339 ms 降到 210 ms（-84.35%）**，500 / 1000 段分别为 -83.19% / -82.99%；包含首次冷态的过滤周期也降到原来的 44%–71%。
 4. **`CachedRowDelegate._MAX_SIZE_CACHE` 不再在 2000 段规模上抖动**：上限 8192 覆盖 4,002 行两次有余，超出时按 512 条增量淘汰；宽度与字体变化仍整表失效。
 5. **内存顺带下降**：2000 段稳态 RSS 降 3.31%、峰值降 7.71%，`tracemalloc` 峰值三档降 7%–10%，来自段落切分与状态栏不再为每次刷新复制百万字副本。
+
+## 审查后续修复
+
+`7ee7f06` 之后的提交是对上述修复的**安全性与减法**收尾，不改变任何被测路径的算法：
+
+- 段状态缓存改用「对象身份 + 值元组」双键，并引入 `Session.version` 与 `ReviewCoordinator.segment_failures_version` 两个只增计数，覆盖会话结果与失败表的原地修改（这两个变化对对象身份不可见，此前会返回陈旧状态）。
+- 列表重排改由 `isHidden()` 的真实状态触发，撤掉镜像字段。
+- 编辑器的恒等偏移表由 `range` 承担，撤掉常驻缓存。
+- `structure` 的空批次体积改为常量、超长侧先判后测，`_hash` 容量对齐工作集。
+- `translation_runner` 的可恢复前缀缓存只按两个文本对象身份比较；两处单调用方包装函数撤掉。
+
+这些改动不新增分配、也不改变每段的工作量，所以上面的数字仍是 `7ee7f06` 的实测；功能正确性由 `tests/test_review_list_updates.py` 覆盖。
 
 ## 复现命令
 

@@ -334,6 +334,10 @@ class ReviewCoordinator:
         self.semantic_state = "none"
         self.semantic_detail = ""
         self.segment_failures: dict[tuple[Any, ...], str] = {}
+        # Bumped by every change to ``segment_failures``, replacements included.
+        # A reader cannot tell an in-place edit or a re-used object address from
+        # no change at all; a counter moves on every one.
+        self.segment_failures_version: int = 0
         self.segment_notes: dict[tuple[Any, ...], list[str]] = {}
         self.known_texts: dict[str, str] = {}
         self.history_run = 0
@@ -550,6 +554,7 @@ class ReviewCoordinator:
         alignments = copy.deepcopy(payload["alignments"])
         self.host.clear_report()
         self.segment_failures.clear()
+        self.segment_failures_version += 1
         self.semantic_state = "none"
         self.set_review_state("reviewing")
         self.task = asyncio.ensure_future(self.run_review(generation, source, target, direction, alignments))
@@ -826,6 +831,7 @@ class ReviewCoordinator:
         self.stop_semantic("none")
         self.session.clear()
         self.segment_failures.clear()
+        self.segment_failures_version += 1
         self.segment_notes.clear()
         self.host.refresh_semantic()
         self.host.refresh_segments()
@@ -874,6 +880,7 @@ class ReviewCoordinator:
         self.session.rebuild(pairs, source, target, self.basis())
         keys = {self._alignment.segment_key(p, payload) for p in pairs if p.status == STATUS_READY}
         self.segment_failures = {k: v for k, v in self.segment_failures.items() if k in keys}
+        self.segment_failures_version += 1
         self.segment_notes = {k: v for k, v in self.segment_notes.items() if k in keys}
 
     async def check_term(self, index: int, generation: int) -> ClientError | str | None:
@@ -954,6 +961,7 @@ class ReviewCoordinator:
             attempted.add(key)
             if not pair_is_sendable(pair, source, target):
                 self.segment_failures[key] = "needs_manual_split"
+                self.segment_failures_version += 1
                 continue
             need_term, need_semantic = next_review.term, next_review.semantic
             self.session.pending = sessions.SegmentResult(
@@ -984,6 +992,7 @@ class ReviewCoordinator:
                     error = None
                 if error is None:
                     self.segment_failures.pop(key, None)
+                    self.segment_failures_version += 1
                     self.host.show_segment_term_report()
             try:
                 if error is None and need_semantic and generation == self.semantic_generation:
@@ -1010,6 +1019,7 @@ class ReviewCoordinator:
                 failure_streak = (code, failure_streak[1] + 1 if failure_streak[0] == code else 1)
                 if target_pair is not None:
                     self.segment_failures[key] = "failed"
+                    self.segment_failures_version += 1
                 if code in FATAL_CODES or failure_streak[1] >= REPEATED_FAILURES:
                     self.semantic_state = "error"
                     self.semantic_detail = (
@@ -1022,6 +1032,7 @@ class ReviewCoordinator:
             if report is not None and report["status"] != "complete":
                 if target_pair is not None:
                     self.segment_failures[key] = "not_reviewed"
+                    self.segment_failures_version += 1
                 continue
             self.host.refresh_segments_if_shown()
             failure_streak = (None, 0)
@@ -1078,6 +1089,7 @@ class ReviewCoordinator:
         self.remember_semantic_report(direction)
         if not self.basis().needs(result):
             self.segment_failures.pop(key, None)
+            self.segment_failures_version += 1
         self.host.refresh_semantic()
         self.host.refresh_segments_if_shown()
         self.host.update_controls()

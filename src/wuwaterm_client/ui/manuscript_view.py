@@ -124,18 +124,6 @@ _RECHECK_STATES = ("stale", "pending", "failed", "not_reviewed", "needs_manual_s
 _TRANSLATION_PENDING_STATES = (STATUS_NEEDS_MANUAL_SPLIT,)
 
 
-def _identity_row_position(row_id: Hashable | None) -> Hashable:
-    """A finding row's position payload: its stable id, never its index.
-
-    ``ReviewRow.user_data`` of a findings row is what the inspector reads the
-    business finding index from; keeping the index there made every row after an
-    inserted or removed finding a different row, and the list rewrote 99.98% of
-    itself on a single add or remove.
-    """
-    return row_id if row_id is not None else ("finding_row_id", None)
-
-
-
 class _WorkbenchHostAdapter(WorkbenchHost):
     """``document_controller.WorkbenchHost``, implemented over one view.
 
@@ -371,14 +359,12 @@ class ManuscriptView(QWidget):
         # The pairing the rows were listed from (identity only).
         self._segment_rows_from: list | None = None
         self._refreshing_lists = False
-        # One segment status per pair, valid while the pairing, the records and the
-        # basis behind it are the same objects (see _segment_status).
-        self._segment_status_cache: dict = {}
-        self._segment_status_key: tuple | None = None
+        # One segment status per pair, valid while the inputs listed in
+        # _segment_status are the same objects and values.
+        self._segment_status_cache: dict[int, tuple[Any, str]] = {}
+        self._segment_status_refs: tuple | None = None
+        self._segment_status_vals: tuple | None = None
         self._char_counts_cache: tuple[str, str, int, int] | None = None
-        # Which of the two term lists was last laid out visible (see
-        # _update_term_list_visibility).
-        self._term_visibility: tuple[bool, bool] | None = None
         # Pairing a long manuscript is not free; typing never waits for it.
         self._derived_timer = QTimer(self)
         self._derived_timer.setSingleShot(True)
@@ -1679,27 +1665,37 @@ class ManuscriptView(QWidget):
                 return "translating"
             return pair.status
         records = self._records()
-        # One status per pair, kept while the pairing, the records and the basis
-        # behind it are unchanged. The rows are restated on every refresh (a
-        # header, a list, a keystroke), and each restatement used to re-walk every
-        # segment through the record view and the semantic session.
-        key = (
-            id(records),
-            id(self._report),
+        payload = self._payload
+        # One status per pair, kept while everything the status was made from is
+        # unchanged. The rows are restated on every refresh (a header, a list, a
+        # keystroke), and each restatement used to re-walk every segment through
+        # the record view and the semantic session.
+        #
+        # The inputs are held in two halves. Object identity covers what is
+        # replaced on a change; value covers what is changed in place. Neither is
+        # enough alone: edited results and issue spans mutate inside the same
+        # ``Session``, and a freed object's address can come back on a new one, so
+        # both sessions carry a version counter that only ever moves.
+        refs = (records, self._report, self._term_basis,
+                payload["source"], payload["target"], payload.get("alignments"))
+        vals = (
             self._review_state,
-            id(self._segment_failures),
-            len(self._segment_failures),
-            len(self._session.results),
             self._capabilities,
-            id(self._term_basis),
+            payload["direction"],
+            tuple(payload.get("review_features") or ()),
+            self._document_revision,
+            self._session.version,
+            self._controller.reviews.segment_failures_version,
         )
-        if key != self._segment_status_key:
+        stored_refs, stored_vals = self._segment_status_refs, self._segment_status_vals
+        if (stored_refs is None or stored_vals != vals
+                or any(a is not b for a, b in zip(stored_refs, refs))):
             self._segment_status_cache = {}
-            self._segment_status_key = key
-        status_by_index: dict[int, str] = self._segment_status_cache
-        cached = status_by_index.get(pair.index)
-        if cached is not None:
-            return cached
+            self._segment_status_refs = refs
+            self._segment_status_vals = vals
+        cached = self._segment_status_cache.get(pair.index)
+        if cached is not None and cached[0] == pair:
+            return cached[1]
         if records is None:
             if self._review_state == "current" and self._report is not None:
                 term = "current"
@@ -1713,7 +1709,7 @@ class ManuscriptView(QWidget):
             term = self._term_state(records[pair.index])
         failure = self._segment_failures.get(self._segment_key(pair))
         status = sr.review_status(pair, term, self._payload, self._session, self._basis(), failure)
-        status_by_index[pair.index] = status
+        self._segment_status_cache[pair.index] = (pair, status)
         return status
 
     def _progress(self) -> tuple[int, int] | None:
@@ -2722,18 +2718,6 @@ class ManuscriptView(QWidget):
                 return resolved
         return row.user_data if isinstance(row.user_data, int) else -1
 
-    def _occurrence_position(self, finding_index: int) -> Hashable | None:
-        """What an occurrence row holds as ``user_data``: where its finding is,
-        by identity rather than by index.
-
-        The group lists are rebuilt on every segment update, and a plain index
-        in the row made every occurrence behind an inserted or removed finding
-        differ from the row it replaced: the whole list was rewritten as changed.
-        """
-        return self._finding_row_id_at(finding_index) or (
-            "finding_index", finding_index if finding_index >= 0 else None
-        )
-
     def _effective_term_view(self) -> str:
         if self._term_view_override is not None:
             return self._term_view_override
@@ -2754,17 +2738,19 @@ class ManuscriptView(QWidget):
         order_has = self.findings.count() > 0
         show_groups = mode == "grouped" and group_has
         show_order = mode == "order" and order_has
+        # Asked of the widgets, not of a field that mirrors them: a report cleared
+        # and reloaded between two calls would leave a mirror saying the list was
+        # already visible, and its rows would never be measured.
+        was_groups = not self.term_groups.isHidden()
+        was_order = not self.findings.isHidden()
         self.term_groups.setVisible(show_groups)
         self.findings.setVisible(show_order)
-        # Re-laying out a list re-measures its rows through the delegate. The switch
-        # above is a no-op when the lists already look like this, and this runs on
-        # every finding render, so only a list that just appeared is laid out.
-        if self._term_visibility != (show_groups, show_order):
-            self._term_visibility = (show_groups, show_order)
-            if show_groups:
-                self.term_groups.scheduleDelayedItemsLayout()
-            elif show_order:
-                self.findings.scheduleDelayedItemsLayout()
+        # Re-laying out a list re-measures its rows through the delegate. This runs
+        # on every finding render, so only a list that just appeared is laid out.
+        if show_groups and not was_groups:
+            self.term_groups.scheduleDelayedItemsLayout()
+        elif show_order and not was_order:
+            self.findings.scheduleDelayedItemsLayout()
 
     def _on_term_view_changed(self, _index: int = -1) -> None:
         if self._syncing_term_selection:
@@ -2909,7 +2895,11 @@ class ManuscriptView(QWidget):
                             recheck=occ["freshness"] == "stale",
                         ),
                         tooltip=tooltip,
-                        user_data=self._occurrence_position(f_idx),
+                        # The occurrence's place by identity, never its index: the
+                        # group lists are rebuilt on every segment update, and an
+                        # index would make every occurrence behind an inserted or
+                        # removed finding differ from the row it replaced.
+                        user_data=f_id if f_id is not None else ("finding_index", f_idx),
                         filter_keys=filter_keys,
                         row_id=occ_row_id,
                         group_id=group_id,
@@ -3733,6 +3723,10 @@ class ManuscriptView(QWidget):
         self._group_row_id_by_finding = {}
         self._ambiguous = []
         self._render_ambiguous()
+        # Hold on to nothing of the report that just went away.
+        self._segment_status_cache = {}
+        self._segment_status_refs = None
+        self._segment_status_vals = None
         self.findings.clear()
         self.term_groups.clear()
         self.term_toolbar.hide()
@@ -3939,7 +3933,11 @@ class ManuscriptView(QWidget):
                         saved=self._finding_saved[index],
                         recheck=self._finding_recheck[index],
                     ),
-                    user_data=_identity_row_position(finding_row_ids[index]),
+                    # The stable id, never the index: the inspector resolves this
+                    # row's business finding from it, and an index here would make
+                    # every row behind an inserted or removed finding a different
+                    # row (one add/remove rewrote 99.98% of the list).
+                    user_data=finding_row_ids[index],
                     filter_keys=matched_by_index[index] or frozenset({"all", "pending"}),
                     row_id=finding_row_ids[index],
                     group_id=group_id_by_finding.get(index),

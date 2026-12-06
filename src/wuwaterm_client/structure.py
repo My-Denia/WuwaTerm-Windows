@@ -168,9 +168,8 @@ def _segment_bytes(segment_id: str, source: str, target: str) -> int:
     return len(encode({"segment_id": segment_id, "source": source, "target": target}))
 
 
-@lru_cache(maxsize=4)
-def _empty_batch_bytes(max_bytes: int) -> int:
-    return len(encode({"check_version": STRUCTURE_CHECK_VERSION, "segments": []}))
+# The empty body's own bytes: no arguments, so no cache and no parameter.
+_EMPTY_BATCH_BYTES = len(encode({"check_version": STRUCTURE_CHECK_VERSION, "segments": []}))
 
 
 def batches(items: Iterable[tuple[str, str, str]], max_bytes: int = BATCH_BYTES) -> tuple[list[dict], list[str]]:
@@ -185,14 +184,19 @@ def batches(items: Iterable[tuple[str, str, str]], max_bytes: int = BATCH_BYTES)
     scalars = 0
     # The compact encoding of a batch is the empty body plus each segment's own
     # bytes and one comma between two segments, so sizes add up exactly.
-    empty = _empty_batch_bytes(max_bytes)
+    empty = _EMPTY_BATCH_BYTES
     used = empty
 
     for segment_id, source, target in items:
+        # The side limit first: a core over it is skipped, so it never needs the
+        # cached measurement (and never puts an oversized string in the cache).
+        if len(source) > MAX_SIDE_SCALARS or len(target) > MAX_SIDE_SCALARS:
+            skipped.append(segment_id)
+            continue
         segment = {"segment_id": segment_id, "source": source, "target": target}
         length = len(source) + len(target)
         own = _segment_bytes(segment_id, source, target)
-        if len(source) > MAX_SIDE_SCALARS or len(target) > MAX_SIDE_SCALARS or empty + own > max_bytes:
+        if empty + own > max_bytes:
             skipped.append(segment_id)
             continue
         if (len(current) >= MAX_SEGMENTS or scalars + length > MAX_TOTAL_SCALARS
@@ -253,8 +257,10 @@ CHECKED_STATUSES = (STATUS_READY, STATUS_UNTRANSLATED)
 # restatement hashes every segment's two cores to look up a stored result. A core's
 # hash is a pure function of that core text, so a bounded memo keeps an unchanged
 # document from hashing the same cores again on every keystroke; cores are at most
-# ``SEGMENT_LIMIT`` scalars, so the retention is small.
-@lru_cache(maxsize=2048)
+# ``SEGMENT_LIMIT`` scalars, so the retention is small. The bound holds both cores of
+# a 2000-segment document (4000 hashes) twice over: a cache smaller than the working
+# set would evict on every pass and never hit.
+@lru_cache(maxsize=8192)
 def _hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
