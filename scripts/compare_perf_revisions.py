@@ -122,16 +122,6 @@ def _memory_counters_mib() -> tuple[float | None, float | None]:
     return rss_mib, peak_mib
 
 
-def _rss_mib() -> float | None:
-    """Return current process resident set size in MiB, or None if unavailable."""
-    return _memory_counters_mib()[0]
-
-
-def _peak_rss_mib() -> float | None:
-    """Return peak process resident set size (VmHWM / PeakWorkingSetSize) in MiB."""
-    return _memory_counters_mib()[1]
-
-
 @contextlib.contextmanager
 def isolated_profile_env() -> Iterator[Path]:
     """Isolate APPDATA/XDG profile directories and keyring in a temporary directory."""
@@ -1788,7 +1778,7 @@ def _delta_pct(before: float | None, after: float | None) -> float | None:
 
 
 def build_comparison(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
-    """Compute side-by-side summary rows for all 6 benchmark metrics."""
+    """Compute side-by-side summary rows across all measured benchmark dimensions."""
     b_rss = (before["idle_rss"]["rss_mib"] or {}).get("p50")
     a_rss = (after["idle_rss"]["rss_mib"] or {}).get("p50")
 

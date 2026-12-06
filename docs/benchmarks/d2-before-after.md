@@ -1,6 +1,6 @@
 # WuwaTerm-Windows D2（`row_id` + 代理过滤 + 增量更新）同口径 500 / 1000 / 2000 段性能对比报告
 
-本报告记录 D2（PR #74 `684bd8b` + PR #75 `118fd9f`：稳定 `row_id`、`ReviewFilterProxyModel` 代理过滤、`ReviewListModel.apply_rows` 增量更新与滚动锚点保持）合入前后，在 **500 / 1000 / 2000 段** 三个档位下的同口径离线性能复测与瓶颈归因，并给出是否启动 D3 的数据依据。
+本报告记录 D1 + D2（PR #74 `684bd8b` + PR #75 `118fd9f`：稳定 `row_id`、`ReviewFilterProxyModel` 代理过滤、`ReviewListModel.apply_rows` 增量更新与滚动锚点保持）合入前后，在 **500 / 1000 / 2000 段** 三个档位下的同口径离线性能复测与瓶颈归因，并给出是否启动 D3 的数据依据。
 
 ## 测试环境与测量口径
 
@@ -111,7 +111,7 @@
 | | 纯控件 `apply_rows` 5 处增删改 (`widget_apply_5_edits`) | 38.88 / 39.10 ms | 41.08 / 41.60 ms | +5.67% | `modelReset=1` (`4001/4001`, 100%) | `modelReset=0`; `ins=2, rm=1, chg=2` → `5/4001` (0.12%) |
 | | 纯控件 3 态切筛选 (`widget_filter_switch`) | 60.85 / 61.56 ms | 63.18 / 64.18 ms | +3.82% | `modelReset=0` | `modelReset=0` (`0/4000`, 0.00%) |
 
-> 注：`view_update_*` 与 `view_add_remove_*` 的完整进程内套件总 CPU 时间为：`bd239c7` `123,513.79 ms / 118,842.83 ms`（比值 `1.0393`），`4fa0e7f` `126,878.59 ms / 122,360.63 ms`（比值 `1.0369`）。
+> 注：完整进程内套件（打字 + 列表刷新 + 滚动 + 增量更新 + 草稿恢复）总 CPU / 墙钟时间为：`bd239c7` `123,513.79 ms / 118,842.83 ms`（比值 `1.0393`），`4fa0e7f` `126,878.59 ms / 122,360.63 ms`（比值 `1.0369`）。`time.process_time()` 统计进程内全部线程的用户态与内核态 CPU 时间，在 Linux/WSL2 下多线程 Qt 进程跑满主线程时 CPU/墙钟比略高于 `1.0` 属正常现象。
 
 ## 瓶颈归因与「是否启动 D3」的数据结论
 
@@ -120,20 +120,20 @@
 2. **列表滚动画布与内存基线保持健康**：2000 行下 25 步视口滚动仅 **45.88 ms**（P95 **46.19 ms**），5 次跳转 **2.62 ms**；500 / 1000 / 2000 段稳态 RSS 为 **168.12 / 209.04 / 299.89 MiB**（相对 `bd239c7` 波动 < 0.9%）。
 
 ### 二、尚未满足流畅门槛的三大量化瓶颈（均位于 Python / 视图协调层而非 Qt 底层绘制）
-1. **单段更新仍有 ~89% 耗时滞留在 Python 侧全量重算**：
-   - 在 2000 段仅修改 1 段 findings 时，端到端 `ManuscriptView._show_segment_term_report()` 耗时 **390.11 ms**（P95 **648.85 ms**），其中纯 `ModelListView.apply_rows` 仅占 **41.38 ms（10.61%）**，其余 **~348.73 ms（89.39%）** 全耗在 Python 侧遍历全量 `records`、`sr.group_term_occurrences(...)`、重建 `4,000` 个 `finding_rows` 与 `4,002` 个 `group_rows` `ReviewRow` 以及全量比对；CPU/墙钟比 `1.008–1.039` 证明主线程完全受 Python CPU 阻塞。
+1. **单段更新大部分耗时仍滞留在全量重算与双列表重建**：
+   - 在 2000 段仅修改 1 段 findings 时，端到端 `ManuscriptView._show_segment_term_report()` 耗时 **390.11 ms**（P95 **648.85 ms**）；作为参照，单列表 4,000 行纯控件 `widget_apply_1_row`（含 `ReviewRow` 构造与 `apply_rows`）仅 **41.38 ms**（即使按 `findings` + `term_groups` 两个列表粗估约 ~83 ms，仍只占约两成），其余主要耗时落在全量遍历 `records`、`sr.group_term_occurrences(...)`、重建 `4,000` 个 `finding_rows` 与 `4,002` 个 `group_rows` 及双列表 `apply_rows` 全量比对；CPU/墙钟比 `1.008–1.039` 说明主线程全程受 CPU 阻塞（非 I/O 等待）。
    - 此外，增删 findings（`view_add_remove_5_segments`）虽避免了 `modelReset`，但由于 `ReviewRow.user_data` 仍携带位置相关的 `index` / `finding_index`，前置插入或删除会引发后续所有行 `user_data` 偏移，导致 `dataChanged` 退化为 **99.98%–100.00%**（`3996 / 4001` 行）。
-2. **`ManuscriptView` 切筛选耗时远高于底层 Proxy（95%–99% 为视图层开销）**：
-   - 在 2000 段下，纯 `ModelListView.set_filter_key` 3 次切换仅 **63.18 ms**（平均 ~21 ms/次）；而 `ManuscriptView` 4 次切换在冷缓存下高达 **6,475.16 ms**（`view_filter_cycle_ms`）、在热缓存下仍需 **1,414.71 ms**（`view_filter_switch`），且 `CachedRowDelegate` 缓存上限 `_MAX_SIZE_CACHE = 4096` 在 2000 段（4002 行）接近临界点，加上 `_update_term_list_visibility()` 与 `_refresh_term_lists()` 仍按 `range(self.term_groups.count())` 全表扫描代理行，放大了主线程阻塞。
+2. **`ManuscriptView` 切筛选耗时远高于底层 Proxy（视图协调与编辑器联动开销占主导）**：
+   - 在 2000 段下，纯 `ModelListView.set_filter_key` 3 次切换仅 **63.18 ms**（平均 ~21 ms/次）；而 `ManuscriptView` 4 次切换在新建视图首次冷态下高达 **6,475.16 ms**（`view_filter_cycle_ms`）、在已预热视图下仍需 **1,414.71 ms**（`view_filter_switch`）。两者差距表明耗时主要落在 `ManuscriptView` 视图协调与联动路径（含双列表代理切换、`_select_finding` 对百万字编辑器的 `select_raw_span` 定位以及大分组行高/布局重算），需在 D3 前对切筛选路径做函数级采样定位；另外 `CachedRowDelegate._MAX_SIZE_CACHE = 4096` 在 2000 段（4002 行）尚未溢出，但已逼近上限（超过 2048 段将触发整缓存清空）。
 3. **打字延迟随段数呈线性 O(N) 恶化，1000–2000 段已超出流畅交互上限**：
-   - 500 → 1000 → 2000 段按键派发 P50 从 **136.93 ms → 278.48 ms → 579.85 ms**（P95 **703.70 ms**），合成延迟 P50 从 **242.67 ms → 481.12 ms → 1008.99 ms**（P95 **1139.23 ms**），CPU/墙钟比全程 `1.032–1.048`。每次按键后的 `_refresh_derived()` 仍触发全量 `pair_segments` 与 `segment_list.set_rows` 重建，已显著突破 `< 50 ms`（可感知卡顿）与 `< 100 ms`（打字掉帧）门槛。
+   - 500 → 1000 → 2000 段按键派发 P50 从 **136.93 ms → 278.48 ms → 579.85 ms**（P95 **703.70 ms**），合成延迟 P50 从 **242.67 ms → 481.12 ms → 1008.99 ms**（P95 **1139.23 ms**），CPU/墙钟比全程 `1.032–1.048`。其中 `keystroke_dispatch_ms`（2000 段达 **579.85 ms**，占合成延迟约 **57.5%**）发生在 `_refresh_derived()` 之前，与每次按键后的全量 `pair_segments` 及 `segment_list.set_rows` 重建叠加后均已显著突破 `< 50 ms`（可感知卡顿）与 `< 100 ms`（打字掉帧）门槛，需在 D3 一并纳入排查。
 
 ### 三、结论：**建议按数据结论启动 D3**
 
-- **判断依据**：D2 已成功把 Qt Model/View 层的瓶颈压低到纯控件 `11–68 ms`、滚动 `42–46 ms`，但端到端业务路径（单段更新 `95–390 ms`、切筛选 `1.41–6.48 s`、打字 `243–1009 ms`）仍远未达到 1000–2000 段流畅门槛，且 **89%–99%** 的耗时明确落在 Python 侧全量重算与位置耦合索引上，继续微调 Qt delegate 无法消除这些主因。
+- **判断依据**：D2 已成功把 Qt Model/View 层的瓶颈压低到纯控件 `11–68 ms`、滚动 `42–46 ms`，但端到端业务路径（单段更新 `95–390 ms`、切筛选 `1.41–6.48 s`、打字 `243–1009 ms`）仍远未达到 1000–2000 段流畅门槛，主要耗时明确落在视图与 Python 侧全量重算、位置耦合索引与大文档编辑器联动上，继续微调 Qt delegate 无法消除这些主因。
 - **D3 聚焦方向建议**（按实测占比排序）：
   1. 打破 `ManuscriptView._show_segment_term_report()` 与 `group_term_occurrences` 的全量重算，改为按变更段增量聚合，并移除 `ReviewRow.user_data` 对绝对下标的强耦合（避免增删导致下游 99.9% `dataChanged`）；
-  2. 消除 `_refresh_term_lists()` / `_update_term_list_visibility()` 对 `term_groups.count()` 的全行扫描，并将 `CachedRowDelegate._MAX_SIZE_CACHE` 适配到 ≥ 2000 段规模（避免 4002 行缓存抖动）；
+  2. 对 `ManuscriptView` 切筛选路径（`_refresh_term_lists` / `_select_finding` / `term_groups` 与 `findings` 代理布局及大文本 `select_raw_span`）做细粒度剖析并消除主耗时，同时按需放宽或改为 LRU 淘汰 `CachedRowDelegate._MAX_SIZE_CACHE` 以覆盖 > 2000 段规模；
   3. 针对打字路径（`_refresh_derived` / `segment_list.set_rows` / `pair_segments` 局部增量刷新）做分块或增量更新，将 1000–2000 段单键延迟压低到可流畅输入的量级。
 
 ## 复现命令
