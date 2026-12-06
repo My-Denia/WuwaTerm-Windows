@@ -20,16 +20,34 @@ from PySide6.QtWidgets import QPlainTextEdit, QTextEdit, QWidget
 
 _ASTRAL = re.compile("[\U00010000-\U0010FFFF]")
 _NEEDS_DISPLAY_MAP = re.compile("[\r\xa0\u2028\u2029]")
+# Distinct text lengths whose identity offset map is kept (see _identity_bounds).
+_IDENTITY_BOUNDS_KEEP = 4
 # Characters that Qt's QTextDocument never strips, alters or splits beyond
 # what _display_map accounts for: everything except C0/C1 controls (other than
 # \t, \n, \r), NBSP, Unicode line/paragraph separators, surrogates, and specials.
 _FAST_SAFE_CHARS = re.compile(r"^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\xa0\u2028\u2029\ud800-\udfff\ufffc-\uffff]*$")
 
 
+# The map of a text Qt shows unchanged is the identity. It is the same table for
+# every document of that length, and a keystroke laid out a fresh list of a million
+# ints for it: one shared table per length is enough. Never written to, only read.
+_IDENTITY_BOUNDS: dict[int, list[int]] = {}
+
+
+def _identity_bounds(length: int) -> list[int]:
+    shared = _IDENTITY_BOUNDS.get(length)
+    if shared is None:
+        if len(_IDENTITY_BOUNDS) >= _IDENTITY_BOUNDS_KEEP:
+            _IDENTITY_BOUNDS.clear()
+        shared = list(range(length + 1))
+        _IDENTITY_BOUNDS[length] = shared
+    return shared
+
+
 def _display_map(raw: str) -> tuple[str, list[int]]:
     """Qt plain text and the corresponding raw offset at each boundary."""
     if not raw or _NEEDS_DISPLAY_MAP.search(raw) is None:
-        return raw, list(range(len(raw) + 1))
+        return raw, _identity_bounds(len(raw))
     out: list[str] = []
     bounds = [0]
     i = 0

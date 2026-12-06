@@ -26,6 +26,7 @@ import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 from .segmentation import STATUS_READY, STATUS_UNTRANSLATED
@@ -158,6 +159,20 @@ def valid_response(body: Any, request: Mapping[str, Any]) -> bool:
     return True
 
 
+# ``batches`` runs on every refresh to restate the Layer 1 card, and it measures a
+# segment by encoding it to JSON. A segment's bytes depend on its own three fields
+# only, so a bounded memo keeps an unchanged document from re-encoding 2000 cores
+# per keystroke; segments are at most ``SEGMENT_LIMIT`` scalars a side.
+@lru_cache(maxsize=8192)
+def _segment_bytes(segment_id: str, source: str, target: str) -> int:
+    return len(encode({"segment_id": segment_id, "source": source, "target": target}))
+
+
+@lru_cache(maxsize=4)
+def _empty_batch_bytes(max_bytes: int) -> int:
+    return len(encode({"check_version": STRUCTURE_CHECK_VERSION, "segments": []}))
+
+
 def batches(items: Iterable[tuple[str, str, str]], max_bytes: int = BATCH_BYTES) -> tuple[list[dict], list[str]]:
     """Request bodies for ``(segment_id, source, target)`` items, in order.
 
@@ -170,13 +185,13 @@ def batches(items: Iterable[tuple[str, str, str]], max_bytes: int = BATCH_BYTES)
     scalars = 0
     # The compact encoding of a batch is the empty body plus each segment's own
     # bytes and one comma between two segments, so sizes add up exactly.
-    empty = len(encode({"check_version": STRUCTURE_CHECK_VERSION, "segments": []}))
+    empty = _empty_batch_bytes(max_bytes)
     used = empty
 
     for segment_id, source, target in items:
         segment = {"segment_id": segment_id, "source": source, "target": target}
         length = len(source) + len(target)
-        own = len(encode(segment))
+        own = _segment_bytes(segment_id, source, target)
         if len(source) > MAX_SIDE_SCALARS or len(target) > MAX_SIDE_SCALARS or empty + own > max_bytes:
             skipped.append(segment_id)
             continue
@@ -234,6 +249,12 @@ def covers(category: str, source_span: Mapping | None, target_span: Mapping | No
 CHECKED_STATUSES = (STATUS_READY, STATUS_UNTRANSLATED)
 
 
+# The Layer 1 card and the segment list are restated on every refresh, and each
+# restatement hashes every segment's two cores to look up a stored result. A core's
+# hash is a pure function of that core text, so a bounded memo keeps an unchanged
+# document from hashing the same cores again on every keystroke; cores are at most
+# ``SEGMENT_LIMIT`` scalars, so the retention is small.
+@lru_cache(maxsize=2048)
 def _hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 

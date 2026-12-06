@@ -114,6 +114,9 @@ class TranslationRunner:
         self.translate_status = ""
         self.translation_withdrawn = False
         self.last_tm_translation_summary: dict[str, Any] | None = None
+        # The last partial-prefix answer and the inputs it was computed from (see
+        # resumable_partial_prefix): identity-compared, never mutated.
+        self._partial_prefix_cache: tuple[tuple[Any, ...], Any] | None = None
 
     @property
     def _api_client(self) -> Any:
@@ -163,7 +166,40 @@ class TranslationRunner:
     def resumable_partial_prefix(self) -> tuple[int, str, int, str, tuple[str, str]] | None:
         payload = self._edits.payload
         source, target = payload["source"], payload["target"]
-        if payload["alignments"] is not None or blank(source) or blank(target):
+        prefix = self._partial_prefix_view(
+            source, target, payload["alignments"], payload["direction"],
+            payload.get("review_features"),
+        )
+        return prefix
+
+    def _partial_prefix_view(
+        self,
+        source: str,
+        target: str,
+        alignments: Any,
+        direction: str,
+        file_features: Any,
+    ) -> tuple[int, str, int, str, tuple[str, str]] | None:
+        """The resumable remainder of one text pair, from the texts alone.
+
+        Both callers ask this about the same payload in the same refresh (the
+        translate button's label, then the offer's text), and it pairs the whole
+        document: two paragraph scans per side, per call. The answer depends only
+        on these inputs, so it is kept until one of them is a different object.
+        """
+        stored = self._partial_prefix_cache
+        key = (source, target, alignments, direction, file_features)
+        if stored is not None and all(a is b for a, b in zip(stored[0], key)):
+            return stored[1]
+        result = self._compute_partial_prefix(source, target, alignments)
+        self._partial_prefix_cache = (key, result)
+        return result
+
+    def _compute_partial_prefix(
+        self, source: str, target: str, alignments: Any,
+    ) -> tuple[int, str, int, str, tuple[str, str]] | None:
+        payload = self._edits.payload
+        if alignments is not None or blank(source) or blank(target):
             return None
         if len(segment_text(source)) < 2:
             return None
