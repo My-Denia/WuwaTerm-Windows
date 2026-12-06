@@ -1323,3 +1323,76 @@ QSplitter::handle:hover {
     padding: 1px 8px;
     font-size: @font-size-caption@;
 }
+
+/* -------------------------------------------------- 知识查证与提示词引用 */
+
+#retrievalControlBar {
+    background-color: @bg-layer@;
+    border: 1px solid @border-card@;
+    border-radius: 8px;
+}
+
+#knowledgePanel,
+#promptReferencesPanel {
+    background-color: transparent;
+    border-top: 1px solid @border-subtle@;
+}
+
+#knowledgeHitCard {
+    background-color: @bg-surface@;
+    border: 1px solid @border-card@;
+    border-radius: 8px;
+}
+
+#knowledgeSubCard,
+#promptRefGroup {
+    background-color: @bg-sunken@;
+    border: 1px solid @border-subtle@;
+    border-radius: 6px;
+}
+
+#knowledgeTrustBadge {
+    background-color: @bg-sunken@;
+    color: @text-secondary@;
+    border: 1px solid @border-subtle@;
+    border-radius: 9px;
+    padding: 1px 8px;
+    font-size: @font-size-caption@;
+}
+
+#knowledgeTrustBadge[trustTier="official_authoritative"] {
+    background-color: @success-soft@;
+    color: @success@;
+    border: 1px solid @success@;
+}
+
+#knowledgeTrustBadge[trustTier="official_derived"] {
+    background-color: @info-soft@;
+    color: @info@;
+    border: 1px solid @info@;
+}
+
+#knowledgeTrustBadge[trustTier="community_curated"] {
+    background-color: @warn-soft@;
+    color: @warn@;
+    border: 1px solid @warn@;
+}
+
+#knowledgeNoLockBadge {
+    background-color: @bg-sunken@;
+    color: @text-secondary@;
+    border: 1px solid @border-subtle@;
+    border-radius: 9px;
+    padding: 1px 8px;
+    font-size: @font-size-caption@;
+}
+
+#promptRefStaleBadge {
+    background-color: @warn-soft@;
+    color: @warn@;
+    border: 1px solid @warn@;
+    border-radius: 9px;
+    padding: 1px 8px;
+    font-size: @font-size-caption@;
+    font-weight: 600;
+}

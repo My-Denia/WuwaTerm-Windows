@@ -46,7 +46,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import strings
+from .. import knowledge, strings
 from ..api import ApiClient, TermsResult
 from ..errors import ERROR_CANCELLED, ClientError
 from .components import (
@@ -65,6 +65,7 @@ from .error_presentation import (
     SURFACE_FIELD,
     presentation_for,
 )
+from .knowledge_panel import KnowledgePanel
 
 _COLUMNS = (
     strings.TERMS_COLUMN_ZH,
@@ -280,10 +281,24 @@ class TermsView(QWidget):
             button.setObjectName("linkButton")
         self.copy_zh_button.clicked.connect(lambda: self._copy_detail(self.detail_zh.text()))
         self.copy_en_button.clicked.connect(lambda: self._copy_detail(self.detail_en.text()))
+        self.lookup_knowledge_button = QPushButton(strings.KNOWLEDGE_LOOKUP_FROM_TERM, self.detail_panel)
+        self.lookup_knowledge_button.setObjectName("linkButton")
+        self.lookup_knowledge_button.setToolTip(strings.KNOWLEDGE_LOOKUP_FROM_TERM_TOOLTIP)
+        self.lookup_knowledge_button.setEnabled(False)
+        self.lookup_knowledge_button.clicked.connect(self._on_lookup_knowledge_for_selection)
         copy_row = QHBoxLayout()
         copy_row.addWidget(self.copy_zh_button)
         copy_row.addWidget(self.copy_en_button)
+        copy_row.addWidget(self.lookup_knowledge_button)
         copy_row.addStretch(1)
+        self.knowledge_panel = KnowledgePanel(
+            api_client,
+            self.detail_panel,
+            compact=True,
+            collapsible=True,
+            expanded=False,
+            on_enter_token=on_enter_token,
+        )
         detail_layout.addWidget(detail_title)
         detail_layout.addWidget(self.detail_prompt)
         detail_layout.addWidget(self.detail_en)
@@ -291,6 +306,7 @@ class TermsView(QWidget):
         detail_layout.addSpacing(10)
         detail_layout.addWidget(self.detail_metadata)
         detail_layout.addLayout(copy_row)
+        detail_layout.addWidget(self.knowledge_panel)
         detail_layout.addStretch(1)
         self._on_selection_changed()
 
@@ -529,6 +545,21 @@ class TermsView(QWidget):
         ) if match else "")
         self.copy_zh_button.setEnabled(match is not None)
         self.copy_en_button.setEnabled(match is not None)
+        self.lookup_knowledge_button.setEnabled(
+            match is not None
+            and self._api_client.is_configured
+            and not self.knowledge_panel.is_capability_unavailable()
+        )
+
+    def _on_lookup_knowledge_for_selection(self) -> None:
+        query = self.detail_zh.text().strip() or self.detail_en.text().strip()
+        if not query:
+            return
+        self.knowledge_panel.prefill(query, expand=True, submit=True)
+
+    def set_capabilities(self, capabilities: frozenset[str] | None) -> None:
+        self.knowledge_panel.set_capabilities(capabilities)
+        self._on_selection_changed()
 
     def _copy_detail(self, value: str) -> None:
         clipboard = QGuiApplication.clipboard()
@@ -682,6 +713,9 @@ class TermsView(QWidget):
         self.search_button.setToolTip(
             "" if configured else strings.TOOLTIP_NEEDS_ENDPOINT
         )
+        if hasattr(self, "knowledge_panel"):
+            self.knowledge_panel._sync_controls()
+            self._on_selection_changed()
 
     def _apply_request_id(self, request_id: str | None = NO_REQUEST) -> None:
         """The id row, for every request outcome and for nothing else.
@@ -757,5 +791,6 @@ class TermsView(QWidget):
         self.banner.clear()
         self.field_error.clear()
         mark_field_invalid(self.query_edit, False)
+        self.knowledge_panel.reset_for_endpoint_change()
         self._apply_endpoint_state()
         self._show_idle_state(after_endpoint_change=True)

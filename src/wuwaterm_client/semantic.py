@@ -16,6 +16,11 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any, TypedDict
 
+from .knowledge import (
+    CAPABILITY_KNOWLEDGE_RETRIEVAL,
+    CAPABILITY_PROMPT_REFERENCES,
+)
+
 REVIEW_VERSION = "semantic-review-v1"
 CAPABILITY_SEMANTIC_REVIEW = "semantic-review-v1"
 CAPABILITY_TRANSLATION_CONTEXT = "translation-context-v1"

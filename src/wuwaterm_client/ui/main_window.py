@@ -307,6 +307,7 @@ class MainWindow(QMainWindow):
         # Only the debounced signal: documentChanged fires on every keystroke.
         self.manuscript_view.workbenchStatusChanged.connect(self._refresh_status_bar)
         self.manuscript_view.serviceMetaRefreshRequested.connect(self._on_service_meta_refresh_requested)
+        self.manuscript_view.capabilitiesChanged.connect(self._on_capabilities_broadcast)
         self.status_view.metaChanged.connect(self._on_meta_changed)
         sync = self.manuscript_view.scroll_sync
         self.scroll_sync_button.setChecked(sync.is_enabled())
@@ -694,6 +695,7 @@ class MainWindow(QMainWindow):
         # older request arriving late.
         seq = self.manuscript_view.begin_dictionary_identity_request()
         identity: "DictionaryIdentityResult | None" = None
+        capabilities: frozenset[str] | None = None
         failed = False
         try:
             capabilities = await client.get_capabilities()
@@ -715,6 +717,12 @@ class MainWindow(QMainWindow):
             self.manuscript_view.clear_live_provenance(seq=seq)
             return
         self.manuscript_view.apply_dictionary_identity(identity, seq=seq)
+        if capabilities is not None:
+            self.manuscript_view.set_capabilities(capabilities)
+
+    def _on_capabilities_broadcast(self, capabilities: frozenset[str] | None) -> None:
+        self.translate_view.set_capabilities(capabilities)
+        self.terms_view.set_capabilities(capabilities)
 
     def _on_service_meta_refresh_requested(self) -> None:
         # Non-destructive: retain known _meta / _service_meta until a fresh

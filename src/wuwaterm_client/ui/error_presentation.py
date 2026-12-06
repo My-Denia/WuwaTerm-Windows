@@ -56,6 +56,7 @@ SEVERITY_BY_CODE: dict[str, str] = {
     errors.ERROR_UNKNOWN: SEVERITY_DANGER,
     errors.ERROR_LLM_UNAVAILABLE: SEVERITY_DANGER,
     errors.ERROR_LLM_BUDGET_EXHAUSTED: SEVERITY_DANGER,
+    errors.ERROR_KNOWLEDGE_UNAVAILABLE: SEVERITY_WARN,
     # Not a failure of the client or the service - a pace the caller has to
     # keep to. Red would say something broke.
     errors.ERROR_RATE_LIMITED: SEVERITY_WARN,
@@ -77,6 +78,7 @@ SURFACE_BY_CODE: dict[str, str] = {
     errors.ERROR_UNKNOWN: SURFACE_BANNER,
     errors.ERROR_LLM_UNAVAILABLE: SURFACE_BANNER,
     errors.ERROR_LLM_BUDGET_EXHAUSTED: SURFACE_BANNER,
+    errors.ERROR_KNOWLEDGE_UNAVAILABLE: SURFACE_BANNER,
     errors.ERROR_RATE_LIMITED: SURFACE_BANNER,
     errors.ERROR_UNAUTHORIZED: SURFACE_BANNER,
     errors.ERROR_FORBIDDEN: SURFACE_BANNER,
@@ -99,6 +101,7 @@ ACTION_BY_CODE: dict[str, str | None] = {
     errors.ERROR_UNKNOWN: ACTION_RETRY,
     errors.ERROR_LLM_UNAVAILABLE: ACTION_RETRY,
     errors.ERROR_LLM_BUDGET_EXHAUSTED: ACTION_RETRY,
+    errors.ERROR_KNOWLEDGE_UNAVAILABLE: ACTION_RETRY,
     errors.ERROR_RATE_LIMITED: ACTION_RETRY,
     # Straight to the token field: "open settings" would be one more hop to
     # the same place, and the credential is the only thing to change here.

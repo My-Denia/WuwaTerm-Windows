@@ -199,6 +199,9 @@ class DocumentRunController:
 
     def _set_capabilities(self, capabilities: frozenset[str] | None) -> None:
         self.reviews.capabilities = capabilities
+        notifier = getattr(self.host, "on_capabilities_updated", None)
+        if callable(notifier):
+            notifier(capabilities)
 
     # -- composed state properties (single source of truth in sub-services) -
 

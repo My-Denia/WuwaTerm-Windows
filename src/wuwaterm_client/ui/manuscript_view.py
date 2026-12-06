@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
 )
 
+from .. import knowledge
 from .. import segment_records as sr
 from .. import semantic, strings
 from .. import structure as l1
@@ -92,6 +93,8 @@ from .editor_widget import (
 )
 from .find_bar import FindReplaceBar
 from .icons import icon
+from .knowledge_panel import KnowledgePanel
+from .prompt_references_panel import PromptReferencesPanel, RetrievalControlBar
 from .review_models import AUX_ROLE, ModelListView, ReviewRow
 from .review_tracks import (
     LayersCardWidget,
@@ -198,6 +201,18 @@ class _WorkbenchHostAdapter(WorkbenchHost):
     def precedents_selected(self) -> bool:
         return self._view.precedents_check.isChecked()
 
+    def retrieval_mode(self) -> str:
+        return self._view.retrieval_bar.retrieval_mode()
+
+    def include_prompt_references(self) -> bool:
+        return self._view.retrieval_bar.include_prompt_references()
+
+    def record_prompt_references(self, record: knowledge.PromptReferenceRecord) -> None:
+        self._view._record_prompt_references(record)
+
+    def on_capabilities_updated(self, capabilities: frozenset[str] | None) -> None:
+        self._view._on_capabilities_updated(capabilities)
+
     def selected_segment(self):
         view = self._view
         return view._current_segment() if view.track_stack.currentIndex() == TRACK_SEGMENTS else None
@@ -268,6 +283,9 @@ class ManuscriptView(QWidget):
     # A live /v1/reviews response disagreed with the cached /v1/meta snapshot;
     # MainWindow triggers a non-destructive silent refresh while keeping known meta.
     serviceMetaRefreshRequested = Signal()
+    # Emitted whenever server capabilities are learned or cleared so sibling
+    # views (TranslateView / TermsView) stay in sync without duplicate probes.
+    capabilitiesChanged = Signal(object)
 
     def __init__(
         self,
@@ -394,6 +412,10 @@ class ManuscriptView(QWidget):
         self._layer2_listed: list[sessions.LiveIssue] = []
         self._search_controller = SearchReplaceController()
         self._suppress_find_refresh = False
+        # Ephemeral in-memory prompt references (never written to manuscript files).
+        self._document_prompt_ref: knowledge.PromptReferenceRecord | None = None
+        self._segment_prompt_refs: dict[int, knowledge.PromptReferenceRecord] = {}
+        self._prompt_ref_scope: str = "document"
 
         self.source_edit = LosslessEditor(self, promote_label=strings.TERMBASE_PROMOTE_BUTTON)
         self.target_edit = LosslessEditor(self, promote_label=strings.TERMBASE_PROMOTE_BUTTON)
@@ -734,6 +756,21 @@ class ManuscriptView(QWidget):
         self.tm_panel.fill_requested.connect(self._fill_from_memory)
         details.addWidget(self.tm_panel)
         self._refresh_tm_panel()
+        self.retrieval_bar = RetrievalControlBar(inspector_body, show_local_only_note=True, compact=True)
+        details.addWidget(self.retrieval_bar)
+        self.prompt_references_panel = PromptReferencesPanel(inspector_body, compact=True, expanded=True)
+        self.prompt_references_panel.clear_requested.connect(self._clear_prompt_references)
+        self.prompt_references_panel.scope_changed.connect(self._on_prompt_ref_scope_changed)
+        details.addWidget(self.prompt_references_panel)
+        self.knowledge_panel = KnowledgePanel(
+            self._api_client,
+            inspector_body,
+            compact=True,
+            collapsible=True,
+            expanded=False,
+        )
+        self.knowledge_panel.toggle_button.toggled.connect(self._on_knowledge_panel_toggled)
+        details.addWidget(self.knowledge_panel)
         details.addWidget(self.layers_card)
         tracks = QHBoxLayout()
         tracks.setSpacing(4)
@@ -842,6 +879,9 @@ class ManuscriptView(QWidget):
     @_api_client.setter
     def _api_client(self, value) -> None:
         self._controller.api_client = value
+        if hasattr(self, "knowledge_panel"):
+            self.knowledge_panel._api_client = value
+            self.knowledge_panel._sync_controls()
 
     @property
     def _payload(self) -> dict:
@@ -886,6 +926,7 @@ class ManuscriptView(QWidget):
     @_capabilities.setter
     def _capabilities(self, value: frozenset[str] | None) -> None:
         self._controller.capabilities = value
+        self._on_capabilities_updated(value)
 
     @property
     def _term_mode(self) -> str:
@@ -3278,6 +3319,10 @@ class ManuscriptView(QWidget):
                                    else strings.CANCEL_BUTTON)
         self.translate_button.setEnabled(self._translate_ready())
         self.translate_segment_button.setEnabled(self._translate_ready())
+        if hasattr(self, "retrieval_bar"):
+            self.retrieval_bar.set_busy(busy)
+        if hasattr(self, "knowledge_panel") and self.knowledge_panel._task is None:
+            self.knowledge_panel._sync_controls()
         self._render_translate_offer()
         self.auto_align_button.setEnabled(self._payload["alignments"] is not None)
         self.findings.setEnabled(not composing)
@@ -3419,6 +3464,7 @@ class ManuscriptView(QWidget):
         self._tm_timer.start()
         # An earlier reuse count described text this edit just replaced.
         self._tm_fill_plan = []
+        self._render_prompt_references()
 
     def _alignment_notice_text(self, outcome: EditOutcome) -> str:
         """What an edit did to the explicit alignments, in the workbench's words.
@@ -3620,7 +3666,11 @@ class ManuscriptView(QWidget):
         self._invalidate_report()
         self._stop_translation()
         self._clear_semantic()
+        self._clear_prompt_references()
         self._capabilities = None
+        self._clear_prompt_references()
+        if hasattr(self, "knowledge_panel"):
+            self.knowledge_panel.reset_for_endpoint_change()
         self._controller.provenance.reset_for_endpoint_change()
         # Another service: its basis is unknown until its first check.
         self._reset_term_session(self._segment_cursor)
@@ -4190,9 +4240,116 @@ class ManuscriptView(QWidget):
         in-flight requests issued under the previous credential cannot commit."""
         self._controller.provenance.reset_for_credential_change()
         self._controller.invalidate_provenance_for_credential_change()
+        self._capabilities = None
+        self._clear_prompt_references()
+        if hasattr(self, "knowledge_panel"):
+            self.knowledge_panel.reset_for_endpoint_change()
         if self._review_state == "reviewing":
             self._set_review_state("stopped")
         self._update_controls()
+
+    def set_capabilities(self, capabilities: frozenset[str] | None) -> None:
+        """Apply externally fetched server capabilities to the workbench."""
+        self._capabilities = capabilities
+        self._update_controls()
+
+    def _on_capabilities_updated(self, capabilities: frozenset[str] | None) -> None:
+        if hasattr(self, "retrieval_bar"):
+            self.retrieval_bar.set_capabilities(capabilities)
+        if hasattr(self, "knowledge_panel"):
+            self.knowledge_panel.set_capabilities(capabilities)
+        if hasattr(self, "prompt_references_panel"):
+            prompt_refs_on = (
+                capabilities is not None and knowledge.CAPABILITY_PROMPT_REFERENCES in capabilities
+            )
+            self.prompt_references_panel.set_enabled_capability(prompt_refs_on)
+            self._render_prompt_references()
+        self.capabilitiesChanged.emit(capabilities)
+
+    def _on_knowledge_panel_toggled(self, expanded: bool) -> None:
+        if not expanded or self.knowledge_panel.query_edit.text().strip():
+            return
+        editor = self.source_edit if self._last_side == "source" else self.target_edit
+        selected = editor.textCursor().selectedText().strip()
+        if selected:
+            self.knowledge_panel.prefill(selected, expand=True, submit=False)
+
+    def _active_segment_index(self) -> int | None:
+        pairs = self._current_pairs()
+        if not pairs:
+            return None
+        pair = self._current_segment()
+        if pair is not None:
+            for idx, candidate in enumerate(pairs):
+                if candidate is pair or candidate.source.core_start == pair.source.core_start:
+                    return idx
+        side = self._caret_side
+        return self._pair_index_at(pairs, side, self._caret_offset(side))
+
+    def _record_prompt_references(self, record: knowledge.PromptReferenceRecord) -> None:
+        if record.scope == "segment" and record.segment_index is not None:
+            self._segment_prompt_refs[record.segment_index] = record
+            self._prompt_ref_scope = "segment"
+        else:
+            self._document_prompt_ref = record
+            self._prompt_ref_scope = "document"
+        self._render_prompt_references()
+
+    def _clear_prompt_references(self) -> None:
+        self._document_prompt_ref = None
+        self._segment_prompt_refs.clear()
+        self._prompt_ref_scope = "document"
+        if hasattr(self, "prompt_references_panel"):
+            self.prompt_references_panel.set_scope_options(
+                has_document=False, segment_index=None, active_scope="document"
+            )
+            self.prompt_references_panel.clear_record()
+
+    def _on_prompt_ref_scope_changed(self, scope: str) -> None:
+        if scope in ("document", "segment"):
+            self._prompt_ref_scope = scope
+            self._render_prompt_references()
+
+    def _render_prompt_references(self) -> None:
+        if not hasattr(self, "prompt_references_panel"):
+            return
+        active_seg_idx = self._active_segment_index()
+        seg_record = (
+            self._segment_prompt_refs.get(active_seg_idx)
+            if active_seg_idx is not None
+            else None
+        )
+        if seg_record is None and self._segment_prompt_refs:
+            active_seg_idx, seg_record = next(reversed(self._segment_prompt_refs.items()))
+        doc_record = self._document_prompt_ref
+
+        if self._prompt_ref_scope == "segment" and seg_record is not None:
+            chosen = seg_record
+            active_scope = "segment"
+        elif doc_record is not None:
+            chosen = doc_record
+            active_scope = "document"
+        elif seg_record is not None:
+            chosen = seg_record
+            active_scope = "segment"
+        else:
+            chosen = None
+            active_scope = "document"
+
+        self.prompt_references_panel.set_scope_options(
+            has_document=doc_record is not None,
+            segment_index=active_seg_idx if seg_record is not None else None,
+            active_scope=active_scope,
+        )
+        if chosen is None:
+            self.prompt_references_panel.clear_record()
+            return
+        stale = chosen.is_stale(
+            source_text=self._payload["source"],
+            target_text=self._payload["target"],
+            document_revision=self._document_revision,
+        )
+        self.prompt_references_panel.set_record(chosen, stale=stale)
 
     def _terms_db_revision(self) -> str | None:
         return self._controller.provenance.terms_db_revision()
@@ -4264,6 +4421,7 @@ class ManuscriptView(QWidget):
         # A fill plan belongs to the text it counted; a refresh is a new reading.
         self._tm_fill_plan = []
         self.tm_panel.set_context(self._active_segment_context())
+        self._render_prompt_references()
 
     def _memory_problem(self) -> str | None:
         """Why the memory cannot be written to, in the workbench's words."""
@@ -4882,6 +5040,7 @@ class ManuscriptView(QWidget):
         self._invalidate_report()
         self._stop_translation()
         self._clear_semantic()
+        self._clear_prompt_references()
         self._controller.clear_history()
         self._conflict_mode = self._history_removal = False
         self._mismatch_prompt_active = False
