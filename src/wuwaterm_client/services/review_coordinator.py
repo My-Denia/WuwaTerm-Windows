@@ -1,16 +1,14 @@
-"""Pure-Python review coordinator and view-projection models (no Qt, no HTTP).
+"""Pure-Python review coordinator and view helpers (no Qt, no HTTP).
 
 Owns short-manuscript document review, long-manuscript segmented term & semantic
 review, deterministic structure checks (Layer 1), semantic decisions, and pure
-projection helpers that transform review state into lightweight row models for
-the Qt Model/View layer.
+helpers shared by the Qt Model/View layer.
 """
 from __future__ import annotations
 
 import asyncio
 import copy
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any
 
 from .. import segment_records as sr
