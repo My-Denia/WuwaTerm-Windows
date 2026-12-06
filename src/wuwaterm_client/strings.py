@@ -464,6 +464,7 @@ ERROR_MSG_INVALID_REQUEST = "这个请求不合法。"
 ERROR_MSG_INPUT_TOO_LONG = "文本长度超过服务允许的上限。"
 ERROR_MSG_LLM_UNAVAILABLE = "翻译模型当前不可用。"
 ERROR_MSG_LLM_BUDGET_EXHAUSTED = "翻译模型的调用额度暂时已经用尽。"
+ERROR_MSG_KNOWLEDGE_UNAVAILABLE = "知识库当前不可用（Knowledge base unavailable）。术语查词与翻译功能不受影响。"
 ERROR_MSG_INTERNAL = "服务报告了一个内部错误。"
 ERROR_MSG_OFFLINE = "无法连接到服务器。请检查服务器地址与网络连接。"
 ERROR_MSG_TIMEOUT = "请求超时。"
@@ -1172,3 +1173,157 @@ MANUSCRIPT_TRANSLATE_TM_L1_OFFLINE = "当前未连接服务，请连线后运行
 MANUSCRIPT_TRANSLATE_TM_L1_UNAVAILABLE = "当前服务不支持格式与数字核查。"
 MANUSCRIPT_TRANSLATE_TM_MISMATCH_NOTE = " 另有 {count} 段因两侧段落或句数不一致需手动切分。"
 MANUSCRIPT_TRANSLATE_TM_PENDING_NOTE = " 另有 {count} 段待处理。"
+
+# -- Knowledge lookup (knowledge-retrieval-v1) -----------------------------
+# ADR 0025 three-way separation: lookup results are read-only background
+# context, strictly separate from what entered the translation prompt and from
+# whether the translation adopted it. Hits are never locked automatically.
+KNOWLEDGE_PANEL_TITLE = "知识查证"
+KNOWLEDGE_PANEL_SUBTITLE = (
+    "只读背景参考（主动提交检索，最多 500 字符）；仅作参考、不自动锁词，"
+    "也不代表翻译提示词包含这些条目。结果仅存于当前内存，不写入稿件或术语库。"
+)
+KNOWLEDGE_PANEL_COLLAPSE = "收起知识查证"
+KNOWLEDGE_PANEL_EXPAND = "展开知识查证"
+KNOWLEDGE_PANEL_TOGGLE_BUTTON = "知识查证"
+KNOWLEDGE_QUERY_LABEL = "知识查询"
+KNOWLEDGE_QUERY_PLACEHOLDER = "输入术语、角色或短语（最多 500 字符）…"
+KNOWLEDGE_TOPK_LABEL = "条数"
+KNOWLEDGE_CATEGORY_LABEL = "分类"
+KNOWLEDGE_CATEGORY_ALL = "全部分类"
+KNOWLEDGE_SUBMIT_BUTTON = "查证知识"
+KNOWLEDGE_SUBMIT_LOADING = "检索中…"
+KNOWLEDGE_CLEAR_BUTTON = "清空"
+KNOWLEDGE_EMPTY_IDLE = "输入术语或短语并点击「查证知识」，结果仅作参考、不自动锁词。"
+KNOWLEDGE_EMPTY_UNCONFIGURED = "尚未配置服务器地址；请在「设置」中填写后再查证知识。"
+KNOWLEDGE_CAPABILITY_UNAVAILABLE = (
+    "当前服务未声明知识查询能力（knowledge-retrieval-v1），术语查词与翻译不受影响。"
+)
+KNOWLEDGE_LOADING = "正在检索知识库…"
+KNOWLEDGE_SUMMARY_HITS = "找到 {n} 条相关知识（仅作参考、不自动锁词）"
+KNOWLEDGE_ABSTAINED_TITLE = "无可靠知识依据（已自动拒答）"
+KNOWLEDGE_NO_HITS_TITLE = "未找到相关知识条目"
+KNOWLEDGE_DECISION_REASON = {
+    "matched": "当前检索未返回可展示的知识条目（matched）。",
+    "no_candidates": "知识库中未检索到候选条目（no_candidates）。",
+    "below_evidence_threshold": "证据不足，已自动拒答以避免误导译文（below_evidence_threshold）。",
+    "homograph_suppressed": "命中普通词/同形词且缺少游戏语境，已抑制（homograph_suppressed）。",
+}
+KNOWLEDGE_DECISION_REASON_UNKNOWN = "未返回可靠知识依据（{reason}）。"
+KNOWLEDGE_LOCK_NOTE = "仅作参考 · 不自动锁词"
+KNOWLEDGE_TRUST_TIER = {
+    "official_authoritative": "官方权威",
+    "official_derived": "官方衍生",
+    "community_curated": "社区整理",
+}
+KNOWLEDGE_CHANNEL = {
+    "lexical_alias": "词典别名",
+    "short_ngram": "短片段匹配",
+    "fts5_trigram": "三元组全文",
+    "dense_semantic": "语义向量",
+    "graph_neighbor": "图谱关联",
+}
+KNOWLEDGE_EVIDENCE_KIND = {
+    "surface": "名称或表面词命中",
+    "gloss": "释义或描述命中",
+}
+KNOWLEDGE_RELATION_DIRECTION = {
+    "outgoing": "指向",
+    "incoming": "来自",
+}
+KNOWLEDGE_META_LINE = "{entity_type} · {channel} · 相关度 {score}"
+KNOWLEDGE_SURFACE_LINE = "匹配表面词：{surface}"
+KNOWLEDGE_SOURCE_LINE = "来源：{location}"
+KNOWLEDGE_GLOSS_HEADING = "上下文释义"
+KNOWLEDGE_GLOSS_SHOW = "展开全文释义"
+KNOWLEDGE_GLOSS_HIDE = "收起全文释义"
+KNOWLEDGE_MATCH_REASON_HEADING = "命中原因"
+KNOWLEDGE_MATCH_REASON_SUMMARY = "{evidence_kind} · 通道：{channels}"
+KNOWLEDGE_MATCH_SPANS = "命中位置：{spans}"
+KNOWLEDGE_MATCH_SPAN_ITEM = "{start}–{end}"
+KNOWLEDGE_MATCH_GRAPH_YES = "图谱增强：是（锚点：{anchors}）"
+KNOWLEDGE_MATCH_GRAPH_NO = "图谱增强：否"
+KNOWLEDGE_CONTEXTS_SHOW = "查看双语证据（{n}）"
+KNOWLEDGE_CONTEXTS_HIDE = "收起双语证据（{n}）"
+KNOWLEDGE_CONTEXTS_TRUNCATED = "已截断"
+KNOWLEDGE_CONTEXT_HEADER = "{kind} · {file} · {key}"
+KNOWLEDGE_RELATIONS_SHOW = "查看实体关系（{n}）"
+KNOWLEDGE_RELATIONS_HIDE = "收起实体关系（{n}）"
+KNOWLEDGE_RELATION_HEADER = "{direction} · {rel_type}：{zh}{en_part} [{entity_id}]"
+KNOWLEDGE_RELATION_EVIDENCE = "依据：{file} · {key}"
+KNOWLEDGE_COPY_ZH = "复制中文"
+KNOWLEDGE_COPY_EN = "复制英文"
+KNOWLEDGE_COPY_PAIR = "复制词对"
+KNOWLEDGE_PROVENANCE_HEADING = "来源版本"
+KNOWLEDGE_PROVENANCE_LEGACY_NOTE = "旧版服务响应未返回来源版本明细，仅列出知识库修订号。"
+KNOWLEDGE_PROVENANCE_KNOWLEDGE_REV = "知识库修订：{rev}"
+KNOWLEDGE_PROVENANCE_DETAILS = "游戏版本：{game} · 提交：{commit} · 词库修订：{terms_rev}"
+KNOWLEDGE_PROVENANCE_NOT_PROVIDED = "未提供"
+KNOWLEDGE_QUERY_TOO_LONG = "知识查询内容不能超过 {max} 个字符。"
+KNOWLEDGE_LOOKUP_FROM_TERM = "查证知识"
+KNOWLEDGE_LOOKUP_FROM_TERM_TOOLTIP = "在知识查证面板中检索该术语（只读参考，不自动锁词）"
+
+# -- Retrieval mode & prompt references (prompt-references-v1) -------------
+RETRIEVAL_MODE_LABEL = "知识检索模式"
+RETRIEVAL_MODE_OPTIONS = {
+    "auto": "自动 (auto)",
+    "lexical": "词法 (lexical)",
+    "off": "关闭 (off)",
+}
+RETRIEVAL_MODE_NO_CONTEXT = (
+    "当前服务未启用语境传输（translation-context-v1），无法设置知识检索模式。"
+)
+RETRIEVAL_MODE_LOCAL_ONLY_NOTE = (
+    "本地翻译记忆直接复用时不触发服务端检索，检索模式仅在调用翻译模型时生效。"
+)
+PROMPT_REFS_INCLUDE_TOGGLE = "显示实际提示词引用"
+PROMPT_REFS_INCLUDE_TOOLTIP = (
+    "请求服务端返回本次翻译实际写入模型提示词的参考条目（仅保存在内存，不写入稿件）"
+)
+PROMPT_REFS_PANEL_TITLE = "实际提示词引用"
+PROMPT_REFS_COLLAPSE = "收起提示词引用"
+PROMPT_REFS_EXPAND = "展开提示词引用"
+PROMPT_REFS_CLEAR_BUTTON = "清除"
+PROMPT_REFS_SCOPE_DOCUMENT = "全文"
+PROMPT_REFS_SCOPE_SEGMENT = "第 {n} 段"
+PROMPT_REFS_SUMMARY_COUNTS = "{calls} 次调用 · {items} 条参考"
+PROMPT_REFS_SUMMARY_NO_MODEL = "0 次调用 · 未调用模型"
+PROMPT_REFS_STALE_BADGE = "已过期 (stale)"
+PROMPT_REFS_STALE_BANNER = (
+    "已过期 (stale)：原文、译文或稿件修订号自上次翻译后已发生变化，"
+    "以下内容对应旧一次翻译调用，不会自动重新生成。"
+)
+PROMPT_REFS_TRUNCATED_BANNER = "提示词引用记录已截断（truncated），当前仅展示部分条目。"
+PROMPT_REFS_BOUNDARY_NOTE = (
+    "此处列出的是本次翻译实际进入模型提示词的条目，与「知识查证」主动查询结果相互独立；"
+    "系统未判断译文是否实际采用了这些内容，记录仅保存在当前内存。"
+)
+PROMPT_REFS_NO_MODEL_TITLE = "本次未调用翻译模型"
+PROMPT_REFS_NO_MODEL_DICT = "本次译文直接来自词典命中（{kind}），未向模型发送提示词，因此没有提示词引用条目。"
+PROMPT_REFS_NO_MODEL_TM = "本次译文直接复用已确认的本地翻译记忆，未调用服务端模型，因此没有提示词引用条目。"
+PROMPT_REFS_NO_MODEL_DEFAULT = "本次未调用翻译模型，因此没有提示词引用条目。"
+PROMPT_REFS_CALLS_HEADING = "模型调用记录（{n}）"
+PROMPT_REFS_CALL_ITEM = "调用 #{index} · {attempt_kind} · {outcome} · 知识库修订：{rev}"
+PROMPT_REFS_CALL_NO_REV = "无"
+PROMPT_REFS_REVISIONS_LINE = "涉及的知识库修订：{revs}"
+PROMPT_REFS_ATTEMPT_KIND = {
+    "initial": "首次调用",
+    "timeout_fallback": "超时回退",
+    "paragraph_repair": "段落修补",
+}
+PROMPT_REFS_OUTCOME = {
+    "response_received": "已收到响应",
+    "failed": "调用失败",
+}
+PROMPT_REFS_GROUP_TITLE = {
+    "locked_term": "已锁定术语 (locked_term)",
+    "dictionary_reference": "词典参考 (dictionary_reference)",
+    "domain_knowledge": "领域知识 (domain_knowledge)",
+}
+PROMPT_REFS_GROUP_EMPTY = "无此组条目。"
+PROMPT_REFS_ITEM_META_CALLS = "调用 {calls}"
+PROMPT_REFS_ITEM_CATEGORY = "分类：{category}"
+PROMPT_REFS_ITEM_TYPE = "类型：{entity_type}"
+PROMPT_REFS_ITEM_TRUST = "可信度：{trust_tier}"
+PROMPT_REFS_ITEM_CHANNEL = "通道：{channel}"
+

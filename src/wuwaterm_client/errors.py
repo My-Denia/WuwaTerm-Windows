@@ -26,6 +26,7 @@ ERROR_INVALID_REQUEST = "invalid_request"
 ERROR_INPUT_TOO_LONG = "input_too_long"
 ERROR_LLM_UNAVAILABLE = "llm_unavailable"
 ERROR_LLM_BUDGET_EXHAUSTED = "llm_budget_exhausted"
+ERROR_KNOWLEDGE_UNAVAILABLE = "knowledge_unavailable"
 ERROR_INTERNAL = "internal"
 
 # -- Codes produced only by this client -----------------------------------
@@ -66,6 +67,7 @@ MESSAGE_BY_CODE: dict[str, str] = {
     ERROR_INPUT_TOO_LONG: strings.ERROR_MSG_INPUT_TOO_LONG,
     ERROR_LLM_UNAVAILABLE: strings.ERROR_MSG_LLM_UNAVAILABLE,
     ERROR_LLM_BUDGET_EXHAUSTED: strings.ERROR_MSG_LLM_BUDGET_EXHAUSTED,
+    ERROR_KNOWLEDGE_UNAVAILABLE: strings.ERROR_MSG_KNOWLEDGE_UNAVAILABLE,
     ERROR_INTERNAL: strings.ERROR_MSG_INTERNAL,
     ERROR_OFFLINE: strings.ERROR_MSG_OFFLINE,
     ERROR_TIMEOUT: strings.ERROR_MSG_TIMEOUT,
