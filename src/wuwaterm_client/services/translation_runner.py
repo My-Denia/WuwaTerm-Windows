@@ -114,6 +114,9 @@ class TranslationRunner:
         self.translate_status = ""
         self.translation_withdrawn = False
         self.last_tm_translation_summary: dict[str, Any] | None = None
+        # The two texts the last partial-prefix answer was computed from, and that
+        # answer (see resumable_partial_prefix): identity-compared, never mutated.
+        self._partial_prefix_cache: tuple[str, str, Any] | None = None
 
     @property
     def _api_client(self) -> Any:
@@ -165,6 +168,21 @@ class TranslationRunner:
         source, target = payload["source"], payload["target"]
         if payload["alignments"] is not None or blank(source) or blank(target):
             return None
+        # Both the button's label and the offer's text ask this about the same
+        # payload in one refresh, and it pairs the whole document: two paragraph
+        # scans per side. The answer follows from the two texts, so it is kept
+        # while they are the texts that produced it.
+        stored = self._partial_prefix_cache
+        if stored is not None and stored[0] is source and stored[1] is target:
+            return stored[2]
+        result = self._compute_partial_prefix(source, target)
+        self._partial_prefix_cache = (source, target, result)
+        return result
+
+    def _compute_partial_prefix(
+        self, source: str, target: str,
+    ) -> tuple[int, str, int, str, tuple[str, str]] | None:
+        payload = self._edits.payload
         if len(segment_text(source)) < 2:
             return None
         if any(p.status == STATUS_UNTRANSLATED for p in self._alignment.current_pairs(payload)):

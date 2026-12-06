@@ -136,6 +136,10 @@
   2. 对 `ManuscriptView` 切筛选路径（`_refresh_term_lists` / `_select_finding` / `term_groups` 与 `findings` 代理布局及大文本 `select_raw_span`）做细粒度剖析并消除主耗时，同时按需放宽或改为 LRU 淘汰 `CachedRowDelegate._MAX_SIZE_CACHE` 以覆盖 > 2000 段规模；
   3. 针对打字路径（`_refresh_derived` / `segment_list.set_rows` / `pair_segments` 局部增量刷新）做分块或增量更新，将 1000–2000 段单键延迟压低到可流畅输入的量级。
 
+## 后续基准
+
+D3（`_paragraph_ranges` / `user_data` 位置耦合 / 切筛选与打字路径的定向修复）在 500 / 1000 / 2000 段下的同口径复测见 [docs/benchmarks/d3-before-after.md](d3-before-after.md)。
+
 ## 复现命令
 
 ```bash

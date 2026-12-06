@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 
 import re
 
@@ -104,6 +105,10 @@ class SegmentPair:
 
 _SENTENCE_END = re.compile(r"[。．.！？!?\n]")
 
+# Any scalar outside the spec's whitespace set: the negation is spelled out so the
+# engine tests the same set ``WHITESPACE`` holds, not a nearby Unicode class.
+_NON_WS = re.compile("[^%s]" % re.escape("".join(sorted(WHITESPACE))))
+
 
 def _separator_only(text: str, start: int, end: int) -> bool:
     # str.isspace() on purpose (wider than WHITESPACE), as in the reference.
@@ -176,28 +181,42 @@ def _core_len(text: str, start: int, end: int) -> int:
 
 def _paragraph_ranges(text: str) -> list[tuple[int, int]]:
     """Paragraph regions; empty when the text has no non-WS scalar."""
+    return list(_paragraph_ranges_cached(text))
+
+
+# A manuscript's text is re-paired on every edit and on every status refresh, and
+# one pairing splits both sides into paragraphs: 6.1M scalars per 2000-segment
+# document, twice per pairing, several times per keystroke. A paragraph break is
+# two newlines inside one whitespace run, so only the runs that hold a newline are
+# examined: an English side has 328k whitespace runs but only 4k newlines.
+@lru_cache(maxsize=4)
+def _paragraph_ranges_cached(text: str) -> tuple[tuple[int, int], ...]:
     length = len(text)
     cuts: list[int] = []
-    i = 0
-    while i < length:
-        if text[i] not in WHITESPACE:
-            i += 1
+    newlines: list[int] = []
+    pos = text.find("\n")
+    while pos >= 0:
+        newlines.append(pos)
+        pos = text.find("\n", pos + 1)
+    seen = 0
+    for index in newlines:
+        if index < seen:
             continue
-        j = i
-        newlines = 0
-        while j < length and text[j] in WHITESPACE:
-            if text[j] == "\n":
-                newlines += 1
-            j += 1
+        start = index
+        while start > 0 and text[start - 1] in WHITESPACE:
+            start -= 1
+        end = index + 1
+        while end < length and text[end] in WHITESPACE:
+            end += 1
+        seen = end
         # A leading run belongs to the first region and a trailing run to the
         # last one, so neither produces a cut.
-        if newlines >= 2 and i > 0 and j < length:
-            cuts.append(j)
-        i = j
+        if start > 0 and end < length and text.count("\n", start, end) >= 2:
+            cuts.append(end)
     if _core(text, 0, length)[0] == _core(text, 0, length)[1]:
-        return []
+        return ()
     bounds = [0, *cuts, length]
-    return list(zip(bounds, bounds[1:], strict=False))
+    return tuple(zip(bounds, bounds[1:], strict=False))
 
 
 def _sentence_pieces(text: str, start: int, end: int) -> list[tuple[int, int]]:
@@ -334,7 +353,10 @@ def _coerce_span(name: str, item: object, text: str) -> tuple[int, int]:
 
 
 def _has_non_ws(text: str, start: int, end: int) -> bool:
-    return any(ch not in WHITESPACE for ch in text[start:end])
+    # A scan bounded to the region: the membership test is the spec's whitespace set,
+    # not the regex engine's, and searching for "any scalar that is not whitespace"
+    # stays in C instead of walking a megabyte one character per Python step.
+    return _NON_WS.search(text, start, end) is not None
 
 
 def _alignment_spans(

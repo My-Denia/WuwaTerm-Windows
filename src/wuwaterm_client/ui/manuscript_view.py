@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import bisect
 import copy
-import re
 from collections.abc import Hashable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -123,7 +122,6 @@ _RECHECK_STATES = ("stale", "pending", "failed", "not_reviewed", "needs_manual_s
                    "unpaired_target")
 # Pairing verdicts a translation in flight has not settled yet.
 _TRANSLATION_PENDING_STATES = (STATUS_NEEDS_MANUAL_SPLIT,)
-_WHITESPACE_RUN = re.compile(r"\s+")
 
 
 class _WorkbenchHostAdapter(WorkbenchHost):
@@ -361,6 +359,12 @@ class ManuscriptView(QWidget):
         # The pairing the rows were listed from (identity only).
         self._segment_rows_from: list | None = None
         self._refreshing_lists = False
+        # One segment status per pair, valid while the inputs listed in
+        # _segment_status are the same objects and values.
+        self._segment_status_cache: dict[int, tuple[Any, str]] = {}
+        self._segment_status_refs: tuple | None = None
+        self._segment_status_vals: tuple | None = None
+        self._char_counts_cache: tuple[str, str, int, int] | None = None
         # Pairing a long manuscript is not free; typing never waits for it.
         self._derived_timer = QTimer(self)
         self._derived_timer.setSingleShot(True)
@@ -1570,12 +1574,31 @@ class ManuscriptView(QWidget):
             else None
         )
         return {
-            "source_chars": len(_WHITESPACE_RUN.sub("", payload["source"])),
-            "target_chars": len(_WHITESPACE_RUN.sub("", payload["target"])),
+            "source_chars": self._char_counts()[0],
+            "target_chars": self._char_counts()[1],
             "segments": None if pairs is None else len(pairs),
             "current_segment": current,
             "dictionary": dictionary,
         }
+
+    def _char_counts(self) -> tuple[int, int]:
+        """Non-whitespace scalar counts of both sides.
+
+        Both the status bar and its dictionary label ask for the summary, so this
+        ran several times per keystroke, and each time it copied the whole
+        document to delete the whitespace and measure what was left. ``str.split``
+        runs the same Unicode whitespace split as the ``\\s+`` pattern and is an
+        order of magnitude cheaper on a megabyte. The counts are kept while the
+        two side texts are the same objects, which is what the payload holds
+        between edits.
+        """
+        source, target = self._payload["source"], self._payload["target"]
+        cached = self._char_counts_cache
+        if cached is not None and cached[0] is source and cached[1] is target:
+            return cached[2], cached[3]
+        counts = (sum(len(word) for word in source.split()), sum(len(word) for word in target.split()))
+        self._char_counts_cache = (source, target, counts[0], counts[1])
+        return counts
 
     # -- semantic review: derived state --------------------------------------
     def _decisions(self) -> list[dict]:
@@ -1642,6 +1665,37 @@ class ManuscriptView(QWidget):
                 return "translating"
             return pair.status
         records = self._records()
+        payload = self._payload
+        # One status per pair, kept while everything the status was made from is
+        # unchanged. The rows are restated on every refresh (a header, a list, a
+        # keystroke), and each restatement used to re-walk every segment through
+        # the record view and the semantic session.
+        #
+        # The inputs are held in two halves. Object identity covers what is
+        # replaced on a change; value covers what is changed in place. Neither is
+        # enough alone: edited results and issue spans mutate inside the same
+        # ``Session``, and a freed object's address can come back on a new one, so
+        # both sessions carry a version counter that only ever moves.
+        refs = (records, self._report, self._term_basis,
+                payload["source"], payload["target"], payload.get("alignments"))
+        vals = (
+            self._review_state,
+            self._capabilities,
+            payload["direction"],
+            tuple(payload.get("review_features") or ()),
+            self._document_revision,
+            self._session.version,
+            self._controller.reviews.segment_failures_version,
+        )
+        stored_refs, stored_vals = self._segment_status_refs, self._segment_status_vals
+        if (stored_refs is None or stored_vals != vals
+                or any(a is not b for a, b in zip(stored_refs, refs))):
+            self._segment_status_cache = {}
+            self._segment_status_refs = refs
+            self._segment_status_vals = vals
+        cached = self._segment_status_cache.get(pair.index)
+        if cached is not None and cached[0] == pair:
+            return cached[1]
         if records is None:
             if self._review_state == "current" and self._report is not None:
                 term = "current"
@@ -1654,7 +1708,9 @@ class ManuscriptView(QWidget):
         else:
             term = self._term_state(records[pair.index])
         failure = self._segment_failures.get(self._segment_key(pair))
-        return sr.review_status(pair, term, self._payload, self._session, self._basis(), failure)
+        status = sr.review_status(pair, term, self._payload, self._session, self._basis(), failure)
+        self._segment_status_cache[pair.index] = (pair, status)
+        return status
 
     def _progress(self) -> tuple[int, int] | None:
         pairs = self._cached_pairs()
@@ -2534,10 +2590,15 @@ class ManuscriptView(QWidget):
         row = self.findings.row_at_proxy(proxy_row)
         if row is None:
             return -1
+        # By stable row id first: the row payload carries no position, so a
+        # finding inserted or removed ahead of this one does not rewrite every
+        # row after it (which made one add/remove touch ~100% of the list).
+        if row.row_id is not None:
+            resolved = self._finding_index_by_id.get(row.row_id, -1)
+            if resolved >= 0:
+                return resolved
         if isinstance(row.user_data, int):
             return row.user_data
-        if row.row_id is not None and row.row_id in self._finding_index_by_id:
-            return self._finding_index_by_id[row.row_id]
         src_row = self.findings.source_row_for_proxy(proxy_row)
         return src_row if self._report is not None and 0 <= src_row < len(self._report["findings"]) else -1
 
@@ -2675,11 +2736,20 @@ class ManuscriptView(QWidget):
             for r in range(self.term_groups.count())
         )
         order_has = self.findings.count() > 0
-        self.term_groups.setVisible(mode == "grouped" and group_has)
-        self.findings.setVisible(mode == "order" and order_has)
-        if mode == "grouped" and group_has:
+        show_groups = mode == "grouped" and group_has
+        show_order = mode == "order" and order_has
+        # Asked of the widgets, not of a field that mirrors them: a report cleared
+        # and reloaded between two calls would leave a mirror saying the list was
+        # already visible, and its rows would never be measured.
+        was_groups = not self.term_groups.isHidden()
+        was_order = not self.findings.isHidden()
+        self.term_groups.setVisible(show_groups)
+        self.findings.setVisible(show_order)
+        # Re-laying out a list re-measures its rows through the delegate. This runs
+        # on every finding render, so only a list that just appeared is laid out.
+        if show_groups and not was_groups:
             self.term_groups.scheduleDelayedItemsLayout()
-        elif mode == "order" and order_has:
+        elif show_order and not was_order:
             self.findings.scheduleDelayedItemsLayout()
 
     def _on_term_view_changed(self, _index: int = -1) -> None:
@@ -2825,7 +2895,11 @@ class ManuscriptView(QWidget):
                             recheck=occ["freshness"] == "stale",
                         ),
                         tooltip=tooltip,
-                        user_data=f_idx,
+                        # The occurrence's place by identity, never its index: the
+                        # group lists are rebuilt on every segment update, and an
+                        # index would make every occurrence behind an inserted or
+                        # removed finding differ from the row it replaced.
+                        user_data=f_id if f_id is not None else ("finding_index", f_idx),
                         filter_keys=filter_keys,
                         row_id=occ_row_id,
                         group_id=group_id,
@@ -3649,6 +3723,10 @@ class ManuscriptView(QWidget):
         self._group_row_id_by_finding = {}
         self._ambiguous = []
         self._render_ambiguous()
+        # Hold on to nothing of the report that just went away.
+        self._segment_status_cache = {}
+        self._segment_status_refs = None
+        self._segment_status_vals = None
         self.findings.clear()
         self.term_groups.clear()
         self.term_toolbar.hide()
@@ -3855,7 +3933,11 @@ class ManuscriptView(QWidget):
                         saved=self._finding_saved[index],
                         recheck=self._finding_recheck[index],
                     ),
-                    user_data=index,
+                    # The stable id, never the index: the inspector resolves this
+                    # row's business finding from it, and an index here would make
+                    # every row behind an inserted or removed finding a different
+                    # row (one add/remove rewrote 99.98% of the list).
+                    user_data=finding_row_ids[index],
                     filter_keys=matched_by_index[index] or frozenset({"all", "pending"}),
                     row_id=finding_row_ids[index],
                     group_id=group_id_by_finding.get(index),
