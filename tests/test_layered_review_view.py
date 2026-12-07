@@ -248,6 +248,51 @@ def test_layer_two_folds_low_confidence_and_leaves_out_what_layer_one_shows(qapp
     asyncio.run(scenario())
 
 
+def test_one_edit_renders_the_layer_two_rows_once(qapp) -> None:
+    """A keystroke rebuilt Layer 2 twice when both layers held results.
+
+    Rendering the Layer 1 card refreshes the Layer 2 rows when it may have
+    changed what Layer 1 covers, and the edit that rendered the card refreshed
+    them again over the same unchanged session: the same rows, sorted and
+    rebuilt a second time for nothing.
+    """
+    source = f"{NUMBER_SOURCE}\n\n第二段没有数字。"
+    target = f"{NUMBER_TARGET}\n\nSecond paragraph."
+
+    async def scenario():
+        server = Server(capabilities=("semantic-review-v1", STRUCTURE), issues=layered_issues)
+        view = make_view(server, source, target)
+        view._start_review()
+        await settle(view)
+        view.l1_run_button.click()
+        await settle(view)
+        view._show_track(TRACK_SEMANTIC)
+        # Layer 1 holds a result and Layer 2 a list: the state where the card
+        # refreshes the issue rows itself.
+        assert view._controller.structure.results and view._session.issues()
+        assert [i.issue["confidence"] for i in view._issue_rows] == ["medium"]
+        refreshed: list[int] = []
+        rebuild = view._refresh_semantic
+
+        def counting() -> None:
+            refreshed.append(1)
+            rebuild()
+
+        view._refresh_semantic = counting
+        cursor = view.target_edit.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        view.target_edit.setTextCursor(cursor)
+        view.target_edit.insertPlainText("!")
+        assert len(refreshed) == 1, "one committed edit renders the Layer 2 rows once"
+        # The one pass is the one that shows what the edit left: rebuilding
+        # again changes nothing and no rows are left waiting for a redraw.
+        rows = list(view._issue_rows)
+        assert view._rows_dirty is False
+        view._refresh_semantic()
+        assert list(view._issue_rows) == rows
+    asyncio.run(scenario())
+
+
 def test_layer_one_leaves_out_a_low_confidence_issue_while_every_issue_is_folded(qapp) -> None:
     """Every semantic issue low confidence, so none is listed until the fold is
     opened: Layer 1 still decides which of them the fold holds and counts."""
