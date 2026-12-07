@@ -88,6 +88,7 @@ Get-FileHash .\WuwaTerm-0.11.0-windows-x64.zip -Algorithm SHA256
 - 通过共享的「词典优先」流水线翻译文本(`POST /v1/translations`),方向可自动判定,
   也可强制指定。
 - 查询官方词典术语(`GET /v1/terms`),按「搜索」或回车发起。
+- 「知识查证」:向服务端知识库提交一段检索(最多 500 字符),结果只作只读背景参考,不自动锁词,也不写入稿件或术语库(`POST /v1/knowledge/query`,`knowledge-retrieval-v1`);翻译时可切换知识检索模式,并可查看本次翻译实际写入模型提示词的参考条目(`prompt-references-v1`,仅存内存)。
 - 本地保存和重开双语稿件,按需调用术语审校(`POST /v1/reviews`),定位并修订一处结果,并支持编辑器内查找与段内范围替换(`Ctrl+F` / `Ctrl+H`)。
 - 展示服务状态:版本、数据剖面、数据提交号、术语条数,以及是否配置了翻译模型
   (`GET /v1/meta`);同一份回复里的 `api_version` 会与本客户端支持的接口版本核对一次,
