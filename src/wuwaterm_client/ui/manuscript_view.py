@@ -38,7 +38,7 @@ from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
 from ..document_controller import (
     DOCUMENT_REVIEW_LIMIT as _DOCUMENT_REVIEW_LIMIT, Translation as _Translation,
-    DocumentRunController, WorkbenchHost, blank as _blank,
+    DocumentRunController, blank as _blank,
 )
 from ..document_edits import (
     NOTICE_ALL, NOTICE_PARTIAL, REASON_FAILED, REASON_FULL, REASON_NOT_APPLICABLE, REASON_RECONFIRM,
@@ -61,7 +61,6 @@ from ..services.provenance_service import (
     normalized_game_version as _normalized_game_version,
 )
 from ..services.review_coordinator import (
-    build_document_term_groups as _build_doc_term_groups,
     offset_span as _offset,
     project_layer2_rows as _project_layer2_rows,
 )
@@ -104,9 +103,13 @@ from .review_tracks import (
     _ElidingButton,
 )
 from .scroll_sync import ScrollSync
+from .term_report_view import TermReportMixin
 from .termbase_dialog import MyTermsPanel, TermbaseDialog
 from .tm_dialog import TranslationMemoryDialog, refusal_text as tm_refusal_text
 from .tm_panel import ActiveSegment, ReuseSummary, TranslationMemoryPanel, stale_labels
+# Re-exported: the adapter is the view's ``document_controller.WorkbenchHost``,
+# and it stays importable from here for anything that names it by this module.
+from .workbench_host_adapter import _WorkbenchHostAdapter
 
 # Precedents (the owner's earlier choices in this manuscript) go with both
 # translation and semantic review by default, as on the Web, because the
@@ -114,8 +117,8 @@ from .tm_panel import ActiveSegment, ReuseSummary, TranslationMemoryPanel, stale
 # them (C2 receipt, round 1). Re-read the receipt when the Core pin moves.
 PRECEDENTS_DEFAULT_ON = True
 TRACK_TERMS, TRACK_SEMANTIC, TRACK_SEGMENTS = 0, 1, 2
-# The term-view status filters, in the order the combo lists them.
-_TERM_FILTER_KEYS = ("unhandled", "all", "inconsistent", "pending", "not_evaluated", "confirmed")
+# The status filter a new document starts on; the keys it lists against are
+# ``term_report_view.TERM_FILTER_KEYS``, beside the code that reads them.
 _DEFAULT_TERM_FILTER = "unhandled"
 # What a finding of a long manuscript still needs, by its record's state.
 _RECHECK_STATES = ("stale", "pending", "failed", "not_reviewed", "needs_manual_split", "untranslated",
@@ -124,148 +127,14 @@ _RECHECK_STATES = ("stale", "pending", "failed", "not_reviewed", "needs_manual_s
 _TRANSLATION_PENDING_STATES = (STATUS_NEEDS_MANUAL_SPLIT,)
 
 
-class _WorkbenchHostAdapter(WorkbenchHost):
-    """``document_controller.WorkbenchHost``, implemented over one view.
+class ManuscriptView(TermReportMixin, QWidget):
+    """The manuscript workbench.
 
-    This is the whole Qt boundary of a run: the controller says what happened,
-    this says how the workbench shows it. Nothing here decides anything about a
-    request, and nothing outside it is called by the controller, so the runs
-    stay testable without a widget.
+    ``TermReportMixin`` (``term_report_view``) owns the terms tab: a report's
+    findings, group headers and status filters. ``_WorkbenchHostAdapter``
+    (``workbench_host_adapter``) is the Qt boundary a run sees.
     """
 
-    def __init__(self, view: "ManuscriptView") -> None:
-        self._view = view
-
-    def refresh_semantic(self) -> None:
-        self._view._refresh_semantic()
-
-    def refresh_segments(self) -> None:
-        self._view._refresh_segments()
-
-    def refresh_segments_if_shown(self) -> None:
-        if self._view.track_stack.currentIndex() == TRACK_SEGMENTS:
-            self._view._refresh_segments()
-
-    def update_controls(self) -> None:
-        self._view._update_controls()
-
-    def render_semantic_progress(self) -> None:
-        self._view._render_semantic_progress()
-
-    def show_segment_term_report(self) -> None:
-        self._view._show_segment_term_report()
-
-    def show_term_report(self, report: dict) -> None:
-        self._view._show_term_report(report)
-
-    def editor_state(self) -> dict:
-        return self._view._editor_state()
-
-    def render_review_state(self) -> None:
-        self._view._render_review_state()
-        if self._view._report is None:
-            self._view._render_finding(-1)
-
-    def clear_report(self) -> None:
-        self._view._report = None
-        self._view._finding_row_ids = []
-        self._view._finding_index_by_id = {}
-        self._view._group_row_id_by_finding = {}
-        self._view.findings.clear()
-
-    def report_status(self, text: str) -> None:
-        self._view.status_label.setText(text)
-
-    def current_status(self) -> str:
-        return self._view.status_label.text()
-
-    def report_unstorable_report(self, code: str) -> None:
-        self._view._conflict_mode = True
-        self._view._refresh_conflicts()
-
-    def report_translation_complete(self, mismatched: int) -> None:
-        view = self._view
-        view._mismatch_prompt_active = bool(mismatched)
-        view.status_label.setText(strings.MANUSCRIPT_TRANSLATED_MISMATCH.format(count=mismatched) if mismatched
-                                  else strings.MANUSCRIPT_TRANSLATED)
-        view._update_controls()
-
-    def render_structure(self) -> None:
-        self._view._render_structure()
-
-    def trust_review_snapshot(self, snapshot: dict) -> None:
-        self._view._session_snapshots.append(snapshot)
-
-    def precedents_selected(self) -> bool:
-        return self._view.precedents_check.isChecked()
-
-    def retrieval_mode(self) -> str:
-        return self._view.retrieval_bar.retrieval_mode()
-
-    def include_prompt_references(self) -> bool:
-        return self._view.retrieval_bar.include_prompt_references()
-
-    def record_prompt_references(self, record: knowledge.PromptReferenceRecord) -> None:
-        self._view._record_prompt_references(record)
-
-    def on_capabilities_updated(self, capabilities: frozenset[str] | None) -> None:
-        self._view._on_capabilities_updated(capabilities)
-
-    def selected_segment(self):
-        view = self._view
-        return view._current_segment() if view.track_stack.currentIndex() == TRACK_SEGMENTS else None
-
-    def apply_target_write(
-        self,
-        changed: str,
-        edit: tuple,
-        *,
-        remap: AlignmentRemap | None = None,
-    ) -> bool:
-        return self.apply_target_edits(changed, [edit], remap=remap)
-
-    def apply_target_edits(
-        self,
-        changed: str,
-        edits: list[tuple],
-        *,
-        remap: AlignmentRemap | None = None,
-    ) -> bool:
-        view = self._view
-        if not view.target_edit.can_display(changed):
-            return False
-        value = view._draft_snapshot()
-        value["target"] = changed
-        if remap is not None:
-            value["alignments"] = remap.alignments
-        elif value["alignments"] is not None:
-            value["alignments"] = []
-        view._apply_edit(value, edits=edits, remap=remap)
-        view._save_recovery_snapshot()
-        return True
-
-    def tm_provenance(self) -> tuple[str | None, str | None]:
-        return self._view._terms_db_revision(), self._view._game_version()
-
-    def record_live_review_dictionary(self, dictionary: Mapping[str, Any] | None) -> None:
-        self._view._record_live_review_dictionary(dictionary)
-
-    def begin_dictionary_identity_request(self) -> int:
-        return self._view.begin_dictionary_identity_request()
-
-    def apply_dictionary_identity(
-        self, identity: "DictionaryIdentityResult | None", *, seq: int | None = None
-    ) -> bool:
-        return self._view.apply_dictionary_identity(identity, seq=seq)
-
-    def set_service_dictionary(self, identity: "DictionaryIdentityResult | None") -> None:
-        self._view.set_service_dictionary(identity)
-
-    def clear_live_provenance(self, *, seq: int | None = None) -> bool:
-        return self._view.clear_live_provenance(seq=seq)
-
-
-class ManuscriptView(QWidget):
     documentChanged = Signal()
     lookup_requested = Signal(str)
     # File continuity: the owner of the config (MainWindow) keeps the recent
@@ -295,6 +164,30 @@ class ManuscriptView(QWidget):
         translation_memory: tm.TranslationMemory | None = None,
     ) -> None:
         super().__init__(parent)
+        self._init_state(api_client, recovery_path=recovery_path, termbase_store=termbase_store,
+                         translation_memory=translation_memory)
+        self._build_editors()
+        self._wire_signals()
+        self._build_review_commands()
+        self._build_term_track()
+        self._build_document_commands()
+        self._build_workspace_widgets()
+        self._finish_init()
+
+    def _init_state(
+        self,
+        api_client,
+        *,
+        recovery_path: Path | None,
+        termbase_store: TermbaseStore | None,
+        translation_memory: tm.TranslationMemory | None,
+    ) -> None:
+        """Every field the workbench reads, set before a widget exists.
+
+        The controller comes first: the properties after __init__ read the runs
+        and the document state from it, and a run's host renders into widgets
+        that are built afterwards.
+        """
         self._recovery_path = recovery_path
         # The person's own terms: a local reference list. It is read for the
         # source text on screen and never reaches a request, a review or a
@@ -321,8 +214,8 @@ class ManuscriptView(QWidget):
         self._recovery_timer.setSingleShot(True)
         self._recovery_timer.setInterval(1500)
         self._recovery_timer.timeout.connect(self._save_recovery_snapshot)
-        # The runs and the document state they commit to. Its host is
-        # _WorkbenchHostAdapter below: it renders state and performs the one
+        # The runs and the document state they commit to. Its host is the
+        # imported _WorkbenchHostAdapter: it renders state and performs the one
         # edit a run cannot do itself.
         self._controller = DocumentRunController(
             api_client,
@@ -420,25 +313,23 @@ class ManuscriptView(QWidget):
         self._document_prompt_ref: knowledge.PromptReferenceRecord | None = None
         self._segment_prompt_refs: dict[int, knowledge.PromptReferenceRecord] = {}
         self._prompt_ref_scope: str = "document"
+        # Document reports checked in this session (the Web's "trusted"): only
+        # these can be current; any other history came from a file.
+        self._session_snapshots: list[dict] = []
+        # Bumped by every completed Layer 2 rebuild; _after_edit compares it so
+        # one keystroke rebuilds the same rows once, not twice.
+        self._semantic_refresh_seq = 0
 
+    def _build_editors(self) -> None:
+        """The two texts, their scroll pairing and the caret-follow timer."""
         self.source_edit = LosslessEditor(self, promote_label=strings.TERMBASE_PROMOTE_BUTTON)
         self.target_edit = LosslessEditor(self, promote_label=strings.TERMBASE_PROMOTE_BUTTON)
         self.source_edit.setPlaceholderText(strings.MANUSCRIPT_SOURCE_PLACEHOLDER)
         self.target_edit.setPlaceholderText(strings.MANUSCRIPT_TARGET_PLACEHOLDER)
         self.target_edit.side = "target"
         for editor in (self.source_edit, self.target_edit):
-            editor.filesDropped.connect(self._files_dropped)
-            editor.focused.connect(lambda e=editor: setattr(self, "_last_side", e.side))
-            editor.promoteRequested.connect(lambda e=editor: self._promote_from_editor(e.side))
             editor.setMinimumHeight(36)
             editor.setMinimumWidth(80)
-            editor.rawChanged.connect(lambda side="source" if editor is self.source_edit else "target",
-                                      e=editor: self._on_edit(edit=(side, *e.last_edit)))
-            editor.undoRequested.connect(self._undo_replace)
-            editor.redoRequested.connect(self._redo_edit)
-            editor.compositionChanged.connect(self._on_composition_changed)
-            editor.editRejected.connect(lambda: self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED))
-            editor.cursorPositionChanged.connect(lambda e=editor: self._caret_moved(e))
         # The two editors scroll together, by segment anchors (on by default).
         self.scroll_sync = ScrollSync(
             self.source_edit, self.target_edit, self._scroll_anchors, self,
@@ -450,6 +341,27 @@ class ManuscriptView(QWidget):
         self._caret_timer.setSingleShot(True)
         self._caret_timer.setInterval(300)
         self._caret_timer.timeout.connect(self._follow_caret)
+
+    def _wire_signals(self) -> None:
+        """The editors' signals, connected once both editors exist.
+
+        Nothing connected here fires while the workbench is being built: the
+        editors are empty and unfocused until a document is installed.
+        """
+        for editor in (self.source_edit, self.target_edit):
+            editor.filesDropped.connect(self._files_dropped)
+            editor.focused.connect(lambda e=editor: setattr(self, "_last_side", e.side))
+            editor.promoteRequested.connect(lambda e=editor: self._promote_from_editor(e.side))
+            editor.rawChanged.connect(lambda side="source" if editor is self.source_edit else "target",
+                                      e=editor: self._on_edit(edit=(side, *e.last_edit)))
+            editor.undoRequested.connect(self._undo_replace)
+            editor.redoRequested.connect(self._redo_edit)
+            editor.compositionChanged.connect(self._on_composition_changed)
+            editor.editRejected.connect(lambda: self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED))
+            editor.cursorPositionChanged.connect(lambda e=editor: self._caret_moved(e))
+
+    def _build_review_commands(self) -> None:
+        """The direction, review, cancel, alignment and report controls."""
         self.direction_combo = ChevronComboBox(self)
         self.direction_combo.addItem(strings.DIRECTION_TO_EN, "en")
         self.direction_combo.addItem(strings.DIRECTION_TO_ZH, "zh")
@@ -464,10 +376,10 @@ class ManuscriptView(QWidget):
         # manuscript: it is written as Markdown and cannot be opened to resume.
         self.export_report_button = QPushButton(strings.MANUSCRIPT_EXPORT_REPORT, self)
         self.export_report_button.clicked.connect(self.export_report)
-        # Document reports checked in this session (the Web's "trusted"): only
-        # these can be current; any other history came from a file.
-        self._session_snapshots: list[dict] = []
         self.auto_align_button.clicked.connect(self._use_auto_alignment)
+
+    def _build_term_track(self) -> None:
+        """The terms tab and the widget aliases its rows are read from."""
         self._terms_track = TermsTrackWidget(
             self,
             promote_label=strings.TERMBASE_PROMOTE_BUTTON,
@@ -523,6 +435,9 @@ class ManuscriptView(QWidget):
         self.replacement_edit.textChanged.connect(self._update_controls)
         self.replace_button = self._terms_track.replace_button
         self.replace_button.clicked.connect(self._replace_one)
+
+    def _build_document_commands(self) -> None:
+        """The document's commands, the status labels and the conflict list."""
         self.undo_button = QPushButton(strings.MANUSCRIPT_UNDO, self)
         self.undo_button.clicked.connect(self._undo_replace)
         self.redo_button = QPushButton(strings.MANUSCRIPT_REDO, self)
@@ -579,13 +494,17 @@ class ManuscriptView(QWidget):
         self.promote_editor_button.setToolTip(strings.TERMBASE_PROMOTE_BUTTON)
         self.promote_editor_button.setAccessibleName(strings.TERMBASE_PROMOTE_BUTTON)
         self.promote_editor_button.clicked.connect(lambda: self._promote_from_editor())
+
+    def _build_workspace_widgets(self) -> None:
+        """The page itself: the find bar and review cards, the toolbar and the
+        two texts. The inspector and the panes that hold them follow."""
         self._build_find_bar()
         self._build_semantic_widgets()
         self._build_layer_widgets()
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
+        self._page_layout = QVBoxLayout(self)
+        self._page_layout.setContentsMargins(0, 0, 0, 0)
+        self._page_layout.setSpacing(0)
 
         # These compact, named buttons are actual controls (rather than an
         # icon-only decoration), and keep the save buttons in the tab order.
@@ -640,9 +559,9 @@ class ManuscriptView(QWidget):
         self.inspector_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.inspector_button.clicked.connect(self._toggle_inspector)
         toolbar.addWidget(self.inspector_button)
-        outer.addWidget(self.toolbar)
+        self._page_layout.addWidget(self.toolbar)
         self.recovery_banner = Banner(self)
-        outer.addWidget(self.recovery_banner)
+        self._page_layout.addWidget(self.recovery_banner)
 
         self.editor_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.editor_splitter.setChildrenCollapsible(False)
@@ -686,6 +605,11 @@ class ManuscriptView(QWidget):
         self.editor_splitter.setStretchFactor(0, 1)
         self.editor_splitter.setStretchFactor(1, 1)
 
+        self._build_inspector()
+        self._build_workspace_panes()
+
+    def _build_inspector(self) -> None:
+        """The review inspector: its header and every panel under it."""
         self.inspector = QFrame(self)
         self.inspector.setObjectName("reviewInspector")
         self.inspector.setMinimumWidth(260)
@@ -823,6 +747,9 @@ class ManuscriptView(QWidget):
         inspector_scroll.setWidget(inspector_body)
         inspector_layout.addWidget(inspector_scroll, 1)
 
+    def _build_workspace_panes(self) -> None:
+        """The editor pane, the splitter that pairs it with the inspector, and
+        the footer that reports the document."""
         self.editor_pane = QWidget(self)
         editor_pane_layout = QVBoxLayout(self.editor_pane)
         editor_pane_layout.setContentsMargins(0, 0, 0, 0)
@@ -842,7 +769,7 @@ class ManuscriptView(QWidget):
         workspace_layout = QHBoxLayout(workspace)
         workspace_layout.setContentsMargins(12, 10, 12, 10)
         workspace_layout.addWidget(self.work_splitter)
-        outer.addWidget(workspace, 1)
+        self._page_layout.addWidget(workspace, 1)
 
         footer = QFrame(self)
         footer.setObjectName("workbenchToolbar")
@@ -858,7 +785,10 @@ class ManuscriptView(QWidget):
         footer_layout.addWidget(self.limit_label, 3)
         self.report_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         footer_layout.addWidget(self.report_label, 2)
-        outer.addWidget(footer)
+        self._page_layout.addWidget(footer)
+
+    def _finish_init(self) -> None:
+        """The first render: empty panels, shortcuts, hints and the recovery draft."""
         self._render_finding(-1)
         self._build_shortcuts()
         self._render_issue(None)
@@ -1348,6 +1278,10 @@ class ManuscriptView(QWidget):
             self._refresh_semantic()
         self._update_tracks()
 
+    def _showing_segments(self) -> bool:
+        """Whether the segments tab is the one on screen."""
+        return self.track_stack.currentIndex() == TRACK_SEGMENTS
+
     # -- keyboard navigation, scroll sync and caret following ----------------
     def _scroll_anchors(self) -> list[tuple[int, int]] | None:
         """Where the two texts correspond: the start of every paired segment
@@ -1835,6 +1769,7 @@ class ManuscriptView(QWidget):
         self._render_issue(self._current_issue())
         self._render_semantic_progress()
         self._render_layer_overview()
+        self._semantic_refresh_seq += 1
 
     def _layer2_rows(self) -> tuple[list[sessions.LiveIssue], int]:
         """The semantic issues Layer 2 lists, and how many it leaves out because
@@ -2809,170 +2744,6 @@ class ManuscriptView(QWidget):
         self.term_groups.setCurrentRow(target_row)
         self.term_groups.blockSignals(False)
 
-    def _build_document_term_groups(self, report: dict) -> list[dict]:
-        """Group findings of a short/document-mode report with the same rules."""
-        return _build_doc_term_groups(self._payload, report, review_state=self._review_state)
-
-    def _group_status_label(self, group: dict) -> str:
-        """The group header's status word. A saved result's basis is not the live
-        one yet, so a group that waits only for that check names the check
-        rather than a state this session cannot vouch for."""
-        if group.get("saved_count") and group["status"] == "pending":
-            return strings.MANUSCRIPT_TERM_GROUP_STATUS_SAVED
-        return strings.MANUSCRIPT_TERM_GROUP_STATUS.get(group["status"], group["status"])
-
-    def _build_term_group_rows(
-        self,
-        groups: Sequence[dict],
-        group_identities: Sequence[tuple[Any, ...]],
-        group_filter_keys: Sequence[frozenset[str]],
-    ) -> tuple[list[ReviewRow], dict[Hashable, Hashable]]:
-        """Build all term-group header and occurrence rows with complete ``filter_keys``."""
-        group_rows: list[ReviewRow] = []
-        group_row_id_by_finding: dict[Hashable, Hashable] = {}
-        seen_occ_ids: dict[tuple[Hashable, Hashable], int] = {}
-        for group, group_id, filter_keys in zip(groups, group_identities, group_filter_keys):
-            header_text = strings.MANUSCRIPT_TERM_GROUP_HEADER.format(
-                surface=group["surface"],
-                count=group["count"],
-                status=self._group_status_label(group),
-                distribution=group["distribution_text"],
-            )
-            if group.get("saved_count"):
-                header_text += "\n" + strings.MANUSCRIPT_TERM_SAVED_NOTE
-            if group["unverified_segments"]:
-                header_text += "\n" + strings.MANUSCRIPT_TERM_GROUP_UNVERIFIED.format(
-                    count=len(group["unverified_segments"]),
-                    segments="、".join(f"#{n}" for n in group["unverified_segments"]),
-                )
-            occ_rows: list[ReviewRow] = []
-            for occ in group["occurrences"]:
-                f_idx = occ["finding_index"]
-                f_id = self._finding_row_id_at(f_idx)
-                occ_row_id = self._group_occ_identity(
-                    group_id,
-                    f_id if f_id is not None else ("finding_index", f_idx),
-                    seen_occ_ids,
-                )
-                summary_parts = []
-                if occ["actual_translation"] is not None:
-                    summary_parts.append(occ["actual_translation"])
-                elif occ["verdict"] != "not_evaluated":
-                    summary_parts.append(strings.MANUSCRIPT_TERM_TARGET_MISS)
-                summary_parts.append(
-                    strings.MANUSCRIPT_TERM_SAVED_NOTE if occ["freshness"] == "saved"
-                    else occ["verdict_label"]
-                )
-                if occ["choice"] is not None:
-                    summary_parts.append(
-                        strings.MANUSCRIPT_FINDING_CHOSEN
-                        if occ["choice"]["confirmed"]
-                        else strings.MANUSCRIPT_FINDING_RECONFIRM
-                    )
-                if occ["freshness"] == "stale":
-                    summary_parts.append(strings.MANUSCRIPT_FINDING_RECHECK)
-                summary_str = " · ".join(summary_parts)
-                row_text = strings.MANUSCRIPT_TERM_OCCURRENCE_ROW.format(
-                    segment=occ["segment_number"],
-                    summary=summary_str,
-                    source_context=occ["source_context"],
-                    target_context=occ["target_context"],
-                )
-                tooltip = strings.MANUSCRIPT_TERM_OCCURRENCE_TOOLTIP.format(
-                    segment=occ["segment_number"],
-                    summary=summary_str,
-                    source_context=occ["source_context"],
-                    target_context=occ["target_context"],
-                )
-                if f_id is not None:
-                    group_row_id_by_finding.setdefault(f_id, occ_row_id)
-                occ_rows.append(
-                    ReviewRow(
-                        text=row_text,
-                        state=review_states.for_verdict(
-                            occ["verdict"],
-                            saved=occ["freshness"] == "saved",
-                            recheck=occ["freshness"] == "stale",
-                        ),
-                        tooltip=tooltip,
-                        # The occurrence's place by identity, never its index: the
-                        # group lists are rebuilt on every segment update, and an
-                        # index would make every occurrence behind an inserted or
-                        # removed finding differ from the row it replaced.
-                        user_data=f_id if f_id is not None else ("finding_index", f_idx),
-                        filter_keys=filter_keys,
-                        row_id=occ_row_id,
-                        group_id=group_id,
-                    )
-                )
-            first_occ_row_id = occ_rows[0].row_id if occ_rows else None
-            group_rows.append(
-                ReviewRow(
-                    text=header_text,
-                    state=review_states.for_group(
-                        group["status"], saved=bool(group.get("saved_count"))
-                    ),
-                    user_data=None,
-                    aux_data=first_occ_row_id,
-                    selectable=False,
-                    filter_keys=filter_keys,
-                    row_id=("group_header", group_id),
-                    group_id=group_id,
-                )
-            )
-            group_rows.extend(occ_rows)
-        return group_rows, group_row_id_by_finding
-
-    def _refresh_term_lists(self, *, quiet: bool = False, preferred_index: int = -1) -> None:
-        report = self._report
-        total = len(report["findings"]) if report is not None else 0
-        mode = self._effective_term_view()
-        self._syncing_term_selection = True
-        try:
-            self.term_view_combo.blockSignals(True)
-            self.term_view_combo.setCurrentIndex(max(0, self.term_view_combo.findData(mode)))
-            self.term_view_combo.blockSignals(False)
-            self.term_filter_combo.blockSignals(True)
-            self.term_filter_combo.setCurrentIndex(max(0, self.term_filter_combo.findData(self._term_filter)))
-            self.term_filter_combo.blockSignals(False)
-
-            self.term_groups.blockSignals(True)
-            self.term_groups.set_filter_key(self._term_filter)
-            self.term_groups.blockSignals(False)
-
-            self.findings.blockSignals(True)
-            self.findings.set_filter_key(self._term_filter)
-            self.findings.blockSignals(False)
-
-            self._update_term_list_visibility()
-            if total == 0:
-                self._render_finding(-1)
-                return
-
-            selected = preferred_index if self.is_finding_visible(preferred_index) else -1
-            if selected < 0:
-                if mode == "grouped":
-                    for proxy_row in range(self.term_groups.count()):
-                        f_idx = self._finding_index_for_group_row(self.term_groups.row_at_proxy(proxy_row))
-                        if f_idx >= 0 and self.is_finding_visible(f_idx):
-                            selected = f_idx
-                            break
-                elif self.findings.count() > 0:
-                    selected = self._finding_index_for_proxy_row(0)
-
-            self.findings.blockSignals(True)
-            self.select_finding_index(selected)
-            self.findings.blockSignals(False)
-            self._sync_group_row_to_finding(selected)
-        finally:
-            self._syncing_term_selection = False
-
-        if quiet or selected < 0:
-            self._render_finding(selected)
-            self._update_controls()
-        else:
-            self._select_finding(selected)
-
     def _render_finding(self, index: int) -> None:
         report = self._report
         finding = report["findings"][index] if report is not None and 0 <= index < len(report["findings"]) else None
@@ -3525,8 +3296,14 @@ class ManuscriptView(QWidget):
         if self._conflict_mode:
             self._refresh_conflicts()
         # Layer 1 results follow the text: an edited segment's result goes at once.
+        # Rendering that card refreshes Layer 2 itself when it may have changed
+        # what Layer 1 covers, so the rows are built once per edit, not twice:
+        # a second rebuild of the same rows costs a sort and a full row compare
+        # and changes nothing.
+        refreshes = self._semantic_refresh_seq
         self._render_structure()
-        self._refresh_semantic()
+        if self._semantic_refresh_seq == refreshes:
+            self._refresh_semantic()
         if self.track_stack.currentIndex() == TRACK_SEGMENTS:
             self._derived_timer.start()
         self._update_controls()
@@ -3817,165 +3594,6 @@ class ManuscriptView(QWidget):
                    and sr.alignment_input(alignments, payload["source"], payload["target"],
                                           (record["source_start"], record["source_end"]),
                                           (record["target_start"], record["target_end"])) != record["alignment_input"])
-
-    def _show_term_report(self, report: dict, *, state: str = "current", refs: list | None = None,
-                          recheck: list | None = None, saved: list | None = None,
-                          ambiguous: list | None = None) -> None:
-        """List a report's findings. ``refs``, ``recheck`` and ``saved`` belong to a
-        long manuscript's findings: their records, whether each awaits a re-check,
-        and whether each comes from a saved result whose basis this session has
-        not checked against the live server yet; ``ambiguous`` holds its
-        ambiguous one-character names. A document report's ambiguous names are
-        taken out here: they are listed apart, folded, and never counted with
-        the judged findings (manuscript-v5 SPEC "Reason ambiguous_mention")."""
-        if refs is None:
-            held = [f for f in report["findings"] if is_ambiguous_mention(f)]
-            if held:
-                coverage = report.get("coverage") or {}
-                report = {**report, "findings": [f for f in report["findings"] if not is_ambiguous_mention(f)]}
-                if isinstance(coverage.get("not_evaluated"), int):
-                    report["coverage"] = {**coverage, "not_evaluated": max(0, coverage["not_evaluated"] - len(held))}
-            self._ambiguous = [(finding, None) for finding in held]
-        else:
-            self._ambiguous = list(ambiguous or [])
-        prev_index = self.current_finding_index()
-        prev_row_id = self._finding_row_id_at(prev_index) if prev_index >= 0 else self._quiet_row_id
-        prev_ref = self._finding_record(prev_index) if prev_index >= 0 else self._quiet_ref
-        fallback_index = prev_index if prev_index >= 0 else self._quiet_fallback_index
-        # Rebuilt from the records (after an edit, an action or a segment of a
-        # run): the list keeps its place without locating anything, so the
-        # caret and the status line stay as they are.
-        quiet = refs is not None
-        self._report = report
-        # A report is where the dictionary revision comes from: the memory's
-        # staleness reading follows it, without waiting for the next caret stop.
-        self._refresh_tm_panel()
-        self._finding_refs = list(refs or [])
-        self._finding_recheck = list(recheck or [False] * len(report["findings"]))
-        self._finding_saved = list(saved or [False] * len(report["findings"]))
-        self._set_review_state(state, request_id=report["request_id"])
-
-        records = (self._records() or []) if refs is not None else None
-        finding_row_ids = self._build_finding_row_ids(report["findings"], refs, records)
-        self._finding_row_ids = finding_row_ids
-        self._finding_index_by_id = {row_id: idx for idx, row_id in enumerate(finding_row_ids)}
-
-        if refs is not None:
-            groups = sr.group_term_occurrences(
-                records or [], self._current_pairs(),
-                self._payload["source"], self._payload["target"], self._payload["direction"],
-                alignments=self._payload["alignments"], basis=self._term_basis,
-                features=self._controller.review_features(), file_features=self._payload.get("review_features"),
-            )
-        else:
-            groups = self._build_document_term_groups(report)
-        self._term_groups_data = groups
-        seen_group_ids: dict[tuple[Any, ...], int] = {}
-        group_identities: list[tuple[Any, ...]] = []
-        group_filter_keys: list[frozenset[str]] = []
-        group_id_by_finding: dict[int, Hashable] = {}
-        matched_by_index: list[frozenset[str]] = [frozenset() for _ in report["findings"]]
-        for grp in groups:
-            group_id = self._group_identity(grp, seen_group_ids)
-            keys = frozenset(key for key in _TERM_FILTER_KEYS if sr.group_matches_filter(grp, key))
-            if any(
-                0 <= occ["finding_index"] < len(self._finding_saved) and self._finding_saved[occ["finding_index"]]
-                for occ in grp["occurrences"]
-            ):
-                keys = (keys - {"confirmed"}) | frozenset({"all", "unhandled", "pending"})
-            group_identities.append(group_id)
-            group_filter_keys.append(keys)
-            for occ in grp["occurrences"]:
-                f_idx = occ["finding_index"]
-                if 0 <= f_idx < len(matched_by_index):
-                    matched_by_index[f_idx] = keys
-                    group_id_by_finding.setdefault(f_idx, group_id)
-        if not groups and report["findings"]:
-            for idx, f in enumerate(report["findings"]):
-                if self._finding_saved[idx]:
-                    status = "pending"
-                elif f["verdict"] == "not_evaluated":
-                    status = "not_evaluated"
-                elif f["verdict"] == "verified_constraint" and state == "current":
-                    status = "confirmed"
-                else:
-                    status = "pending"
-                matched_by_index[idx] = (
-                    frozenset({"all", status})
-                    if status == "confirmed"
-                    else frozenset({"all", "unhandled", status})
-                )
-        self._finding_group_status = matched_by_index
-
-        finding_rows: list[ReviewRow] = []
-        for index, finding in enumerate(report["findings"]):
-            source_span = finding.get("source_span") or {}
-            target_span = finding.get("target_span") or {}
-            target_text = target_span.get("text")
-            verdict = sr.localized_verdict_label(
-                finding["verdict"],
-                finding.get("reason") if finding["verdict"] == "not_evaluated" else None,
-            )
-            if self._finding_saved[index]:
-                verdict = strings.MANUSCRIPT_TERM_SAVED_NOTE
-            second_line = f"{target_text} · {verdict}" if target_text else verdict
-            choice = self._choice_at(index)
-            if choice is not None:
-                second_line += " · " + (strings.MANUSCRIPT_FINDING_CHOSEN if choice["confirmed"]
-                                        else strings.MANUSCRIPT_FINDING_RECONFIRM)
-            if self._finding_recheck[index]:
-                second_line += " · " + strings.MANUSCRIPT_FINDING_RECHECK
-            finding_rows.append(
-                ReviewRow(
-                    text=f'{source_span.get("text", "")}\n{second_line}',
-                    state=review_states.for_verdict(
-                        finding["verdict"],
-                        saved=self._finding_saved[index],
-                        recheck=self._finding_recheck[index],
-                    ),
-                    # The stable id, never the index: the inspector resolves this
-                    # row's business finding from it, and an index here would make
-                    # every row behind an inserted or removed finding a different
-                    # row (one add/remove rewrote 99.98% of the list).
-                    user_data=finding_row_ids[index],
-                    filter_keys=matched_by_index[index] or frozenset({"all", "pending"}),
-                    row_id=finding_row_ids[index],
-                    group_id=group_id_by_finding.get(index),
-                )
-            )
-        if report["findings"]:
-            group_rows, group_row_id_by_finding = self._build_term_group_rows(
-                groups, group_identities, group_filter_keys
-            )
-        else:
-            group_rows, group_row_id_by_finding = [], {}
-        self._group_row_id_by_finding = group_row_id_by_finding
-
-        self.findings.blockSignals(True)
-        self.findings.set_filter_key(self._term_filter)
-        self.findings.apply_rows(finding_rows)
-        self.findings.blockSignals(False)
-
-        self.term_groups.blockSignals(True)
-        self.term_groups.set_filter_key(self._term_filter)
-        self.term_groups.apply_rows(group_rows)
-        self.term_groups.blockSignals(False)
-
-        row = prev_index
-        if quiet:
-            if prev_row_id is not None and prev_row_id in self._finding_index_by_id:
-                row = self._finding_index_by_id[prev_row_id]
-            elif prev_ref is not None and refs and prev_ref in refs:
-                row = refs.index(prev_ref)
-            elif row < 0:
-                row = fallback_index
-        elif self._term_mode == "segments":
-            if prev_row_id is not None and prev_row_id in self._finding_index_by_id:
-                row = self._finding_index_by_id[prev_row_id]
-
-        preferred = row if 0 <= row < len(report["findings"]) and (quiet or self._term_mode == "segments") else -1
-        self._refresh_term_lists(quiet=quiet, preferred_index=preferred)
-        self._render_ambiguous()
 
     def _show_segment_term_report(self) -> None:
         """Long manuscripts: one display report from every segment record whose
