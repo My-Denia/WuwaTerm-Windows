@@ -18,7 +18,7 @@
 - **0.7.1**（#58、#59）：修复打开稿件后无改动保存丢失 `progress.current` 的问题。
 - **0.7.0**（#51–#55）：编辑正文时只让被改动波及的段落对应失效，撤销保留最近 50 步；两侧编辑器同步滚动、键盘导航、光标跟随、五种审校状态图标与底部状态栏；本机术语表「我的术语(参考)」（`wuwaterm-termbase-v1`）；稿件格式 `wuwaterm-manuscript-v5`、缺口配对 `segmentation-v1-gaps`、按需运行的格式与数字核查（`structure-check-v1`）以及单独列出的「可能是角色名的单字」（`ambiguous-mention-v1`）。
 
-`contracts/sources.json` 固定的契约源码为 Core `0.15.0` 后 `#351` 提交（`b7abb953`，新增 `GET /v1/dictionary` 到 `docs/api/openapi.json`）与 Web `0.5.0` 的发布提交（`6cd0a7c5`）。`/v1/*` 这组路径和下述 `api_version` 不变；稿件格式在 `v1` 至 `v4` 之外新增 `v5`，0.6.6 打不开 v5 稿件。
+`contracts/sources.json` 固定的契约源码为 Core `0.18.0` 发布准备提交（`83a7e1df`，#397）与 Web `0.9.1` 的发布提交（`0f220b3f`）。`/v1/*` 这组路径和下述 `api_version` 不变；稿件格式在 `v1` 至 `v4` 之外新增 `v5`，0.6.6 打不开 v5 稿件。
 
 这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
 `GET /v1/meta` 回复里的 `api_version` 字段。稿件审校还需要服务端支持 `review-v2`;语义审校和翻译
@@ -88,6 +88,7 @@ Get-FileHash .\WuwaTerm-0.11.0-windows-x64.zip -Algorithm SHA256
 - 通过共享的「词典优先」流水线翻译文本(`POST /v1/translations`),方向可自动判定,
   也可强制指定。
 - 查询官方词典术语(`GET /v1/terms`),按「搜索」或回车发起。
+- 「知识查证」:向服务端知识库提交一段检索(最多 500 字符),结果只作只读背景参考,不自动锁词,也不写入稿件或术语库(`POST /v1/knowledge/query`,`knowledge-retrieval-v1`);翻译时可切换知识检索模式,并可查看本次翻译实际写入模型提示词的参考条目(`prompt-references-v1`,仅存内存)。
 - 本地保存和重开双语稿件,按需调用术语审校(`POST /v1/reviews`),定位并修订一处结果,并支持编辑器内查找与段内范围替换(`Ctrl+F` / `Ctrl+H`)。
 - 展示服务状态:版本、数据剖面、数据提交号、术语条数,以及是否配置了翻译模型
   (`GET /v1/meta`);同一份回复里的 `api_version` 会与本客户端支持的接口版本核对一次,
