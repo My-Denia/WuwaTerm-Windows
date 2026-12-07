@@ -18,7 +18,7 @@
 - **0.7.1**（#58、#59）：修复打开稿件后无改动保存丢失 `progress.current` 的问题。
 - **0.7.0**（#51–#55）：编辑正文时只让被改动波及的段落对应失效，撤销保留最近 50 步；两侧编辑器同步滚动、键盘导航、光标跟随、五种审校状态图标与底部状态栏；本机术语表「我的术语(参考)」（`wuwaterm-termbase-v1`）；稿件格式 `wuwaterm-manuscript-v5`、缺口配对 `segmentation-v1-gaps`、按需运行的格式与数字核查（`structure-check-v1`）以及单独列出的「可能是角色名的单字」（`ambiguous-mention-v1`）。
 
-`contracts/sources.json` 固定的契约源码为 Core `0.15.0` 后 `#351` 提交（`b7abb953`，新增 `GET /v1/dictionary` 到 `docs/api/openapi.json`）与 Web `0.5.0` 的发布提交（`6cd0a7c5`）。`/v1/*` 这组路径和下述 `api_version` 不变；稿件格式在 `v1` 至 `v4` 之外新增 `v5`，0.6.6 打不开 v5 稿件。
+`contracts/sources.json` 固定的契约源码为 Core `0.18.0` 发布准备提交（`83a7e1df`，#397）与 Web `0.9.1` 的发布提交（`0f220b3f`）。`/v1/*` 这组路径和下述 `api_version` 不变；稿件格式在 `v1` 至 `v4` 之外新增 `v5`，0.6.6 打不开 v5 稿件。
 
 这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
 `GET /v1/meta` 回复里的 `api_version` 字段。稿件审校还需要服务端支持 `review-v2`;语义审校和翻译
