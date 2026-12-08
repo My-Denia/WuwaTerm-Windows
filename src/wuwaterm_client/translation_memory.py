@@ -49,7 +49,7 @@ import os
 import re
 import sqlite3
 import tempfile
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -97,6 +97,8 @@ MAX_LOOKUP_LIMIT: Final = 50
 # entry in the table a rank-3 candidate, and the useful answer is the most used
 # and most recent handful, not ten thousand references.
 MAX_LOOKUP_CANDIDATES: Final = 200
+# Keys per batched read: SQLite's default limit of bound parameters is 999.
+_LOOKUP_CHUNK: Final = 250
 _MAX_USE_COUNT: Final = 2_147_483_647
 
 TM_ERROR_CODES: Final[tuple[str, ...]] = (
@@ -558,6 +560,40 @@ class TmSegmentClassification:
     status: str
     match: TmMatch | None
 
+@dataclass(frozen=True)
+class TmQuery:
+    """One validated lookup: its keys, its context and how many matches it wants.
+
+    ``lookup_segment`` makes one; a manuscript pass makes one per segment and
+    answers them together, with the same four indexed reads per segment on one
+    connection instead of one connection per segment.
+    """
+
+    direction: TmDirection
+    source_hash: str
+    source_norm: str
+    source_masked: str
+    prev_hash: str | None
+    next_hash: str | None
+    prev_unhashable: bool
+    next_unhashable: bool
+    terms: str | None
+    game: str | None
+    limit: int
+
+    @property
+    def needs_context(self) -> bool:
+        """Whether rank 1 can be asked for: a neighbour to compare, on a side
+        that could be hashed."""
+        return (self.prev_hash is not None or self.next_hash is not None) \
+            and not (self.prev_unhashable or self.next_unhashable)
+
+    @property
+    def row_limit(self) -> int:
+        """Rows one read may return for this query: more than the answer needs,
+        so the most-used, most-recent candidates survive a source with many."""
+        return min(MAX_LOOKUP_CANDIDATES, self.limit * 8 + 8)
+
 
 _RANK = {
     TM_MATCH_CONTEXT_EXACT: 0,
@@ -796,19 +832,34 @@ class TranslationMemory:
 
     # -- reading -----------------------------------------------------------
 
-    def _rows(self, sql: str, parameters: Sequence[object] = ()) -> list[sqlite3.Row]:
+    @contextlib.contextmanager
+    def _read_connection(self) -> Iterator[sqlite3.Connection | None]:
+        """One read connection for a whole pass; ``None`` when there is nothing
+        to read (a refused file, or no file yet)."""
         if self.error is not None or not self.path.exists():
-            return []
+            yield None
+            return
         try:
             connection = self._connect()
         except sqlite3.Error as exc:
             raise TmError("tm_unreadable", type(exc).__name__) from None
         try:
-            return connection.execute(sql, parameters).fetchall()
+            yield connection
         except sqlite3.Error as exc:
-            raise TmError("tm_store_error", type(exc).__name__) from None
+            raise TmError("tm_store_error", f"{type(exc).__name__}: {exc}") from None
         finally:
             connection.close()
+
+    def _rows(
+        self,
+        sql: str,
+        parameters: Sequence[object] = (),
+        connection: sqlite3.Connection | None = None,
+    ) -> list[sqlite3.Row]:
+        if connection is not None:
+            return connection.execute(sql, parameters).fetchall()
+        with self._read_connection() as opened:
+            return [] if opened is None else opened.execute(sql, parameters).fetchall()
 
     def __len__(self) -> int:
         rows = self._rows("SELECT COUNT(*) FROM tm_entries")
@@ -1050,74 +1101,21 @@ class TranslationMemory:
         side cannot be verified as a manuscript boundary so ``context_exact`` is
         never returned.
         """
-        text = _bounded_string(source, "source", SOURCE_SCALARS)
-        if not normalize_source(text):
-            raise _invalid("source", "expected non-blank source text")
-        direction = _direction(direction, "direction")
-        prev_hash = None if prev_unhashable else _context_hash(prev_source, "prev_source")
-        next_hash = None if next_unhashable else _context_hash(next_source, "next_source")
-        terms = _optional_string(current_terms_db_revision, "current_terms_db_revision", REVISION_SCALARS)
-        game = _optional_string(current_game_version, "current_game_version", REVISION_SCALARS)
-        limit = _bounded_limit(limit)
-        exact_hash = source_hash(text)
-        norm = normalize_source(text)
-        masked = numeric_mask(text)
-        # Separate indexed reads rather than one OR: SQLite's planner otherwise
-        # takes only ``direction`` from an index and scans every row of it.
-        # Each read is ordered so a cap keeps the most-used, most-recent rows;
-        # the context read comes first because rank 1 must survive a source with
-        # more candidates than the cap.
-        rows_by_id: dict[int, sqlite3.Row] = {}
-
-        def collect(sql: str, parameters: Sequence[object]) -> None:
-            for row in self._rows(sql, parameters):
-                rows_by_id.setdefault(int(row["id"]), row)
-
-        row_limit = min(MAX_LOOKUP_CANDIDATES, limit * 8 + 8)
-        order = " ORDER BY use_count DESC, updated_at DESC, id DESC LIMIT ?"
-        if (prev_hash is not None or next_hash is not None) and not (prev_unhashable or next_unhashable):
-            collect(
-                "SELECT * FROM tm_entries WHERE direction = ? AND source_hash = ?"
-                " AND prev_source_hash IS ? AND next_source_hash IS ?" + order,
-                (direction, exact_hash, prev_hash, next_hash, row_limit),
-            )
-        collect(
-            "SELECT * FROM tm_entries WHERE direction = ? AND source_hash = ?" + order,
-            (direction, exact_hash, row_limit),
+        text = _checked_source(source, "source")
+        query = _query(
+            text,
+            direction,
+            prev_hash=None if prev_unhashable else _context_hash(prev_source, "prev_source"),
+            next_hash=None if next_unhashable else _context_hash(next_source, "next_source"),
+            prev_unhashable=prev_unhashable,
+            next_unhashable=next_unhashable,
+            terms=current_terms_db_revision,
+            game=current_game_version,
+            limit=limit,
         )
-        collect(
-            "SELECT * FROM tm_entries WHERE direction = ? AND source_norm = ? AND source_hash <> ?" + order,
-            (direction, norm, exact_hash, row_limit),
-        )
-        collect(
-            "SELECT * FROM tm_entries WHERE direction = ? AND source_masked = ?"
-            " AND source_hash <> ? AND source_norm <> ?" + order,
-            (direction, masked, exact_hash, norm, row_limit),
-        )
-        best: list[TmMatch] = []
-        for row in rows_by_id.values():
-            entry = _entry_from_row(row)
-            if entry.source_hash == exact_hash:
-                kind = _exact_kind(
-                    entry,
-                    prev_hash,
-                    next_hash,
-                    prev_unhashable=prev_unhashable,
-                    next_unhashable=next_unhashable,
-                )
-            elif entry.source_norm == norm:
-                kind = TM_MATCH_NORMALIZED_EXACT
-            elif entry.source_masked == masked:
-                kind = TM_MATCH_NUMERIC_VARIANT
-            else:  # pragma: no cover - every candidate came from one of the three keys
-                continue
-            best.append(self._match(entry, kind, terms, game))
-        ordered = best
-        ordered.sort(key=lambda match: match.entry.id)
-        ordered.sort(key=lambda match: _instant_key(match.entry.updated_at), reverse=True)
-        ordered.sort(key=lambda match: match.entry.use_count, reverse=True)
-        ordered.sort(key=lambda match: _RANK[match.match_kind])
-        return ordered[:limit]
+        # One connection for every read this lookup needs.
+        with self._read_connection() as connection:
+            return self._ranked([query], connection)[0]
 
     def classify_segments_for_tm(
         self,
@@ -1171,29 +1169,35 @@ class TranslationMemory:
                     _bounded_string(value, path, (0, SOURCE_SCALARS[1]))
             else:
                 raise _invalid(f"segments[{index}]", "expected a string or an object")
-            source = _bounded_string(raw_source, f"segments[{index}].source", SOURCE_SCALARS)
-            if not normalize_source(source):
-                raise _invalid(f"segments[{index}].source", "expected non-blank text")
-            sources.append(source)
+            sources.append(_checked_source(raw_source, f"segments[{index}].source"))
             explicit.append((previous, following, prev_unhashable, next_unhashable))
-        results: list[TmSegmentClassification] = []
+        # A neighbour is usually another segment of this pass, so its hash is
+        # computed once; every segment then becomes one query of the batch.
+        neighbour_hashes: dict[str, str | None] = {}
+        wanted: list[TmQuery] = []
         for index, source in enumerate(sources):
             previous, following, prev_unhashable, next_unhashable = explicit[index]
             if previous is _UNSPECIFIED:
                 previous = sources[index - 1] if index > 0 else None
             if following is _UNSPECIFIED:
                 following = sources[index + 1] if index + 1 < len(sources) else None
-            matches = self.lookup_segment(
+            wanted.append(_query(
                 source,
                 direction,
-                prev_source=previous if isinstance(previous, str) else None,
-                next_source=following if isinstance(following, str) else None,
+                prev_hash=None if prev_unhashable else _neighbour_hash(neighbour_hashes, previous),
+                next_hash=None if next_unhashable else _neighbour_hash(neighbour_hashes, following),
                 prev_unhashable=prev_unhashable,
                 next_unhashable=next_unhashable,
-                current_terms_db_revision=terms,
-                current_game_version=game,
+                terms=terms,
+                game=game,
                 limit=1,
-            )
+            ))
+        # One connection for the whole pass: the connection, not the four reads
+        # a segment makes, is what a large manuscript was paying for.
+        with self._read_connection() as connection:
+            found = self._ranked(wanted, connection)
+        results: list[TmSegmentClassification] = []
+        for index, matches in enumerate(found):
             best = matches[0] if matches else None
             if best is None:
                 status = TM_STATUS_UNMATCHED
@@ -1203,8 +1207,43 @@ class TranslationMemory:
                 status = TM_STATUS_EXACT_FRESH
             else:
                 status = TM_STATUS_STALE_OR_NUMERIC_REFERENCE
-            results.append(TmSegmentClassification(index=index, source=source, status=status, match=best))
+            results.append(TmSegmentClassification(index=index, source=sources[index], status=status, match=best))
         return results
+
+    def _ranked(
+        self,
+        queries: Sequence[TmQuery],
+        connection: sqlite3.Connection | None,
+    ) -> list[list[TmMatch]]:
+        """Every query's candidates, ranked and capped at its own ``limit``.
+
+        The order is the one ``lookup_segment`` documents: best kind first, then
+        most used, most recent, then the lowest id. Rows are ordered before they
+        are read into records, so only the matches an answer keeps are built.
+        """
+        found: list[list[tuple[int, str, sqlite3.Row]]] = [[] for _ in queries]
+        for position, kind, row in _lookup_rows(connection, queries):
+            found[position].append((_RANK[kind], kind, row))
+        instants: dict[str, datetime.datetime] = {}
+        best: list[list[TmMatch]] = []
+        for candidates, query in zip(found, queries):
+            # ``sorted`` is stable, so equal kinds keep the order the reads
+            # returned: most used, most recent, then the lowest id.
+            ranked = sorted(
+                candidates,
+                key=lambda candidate: (
+                    candidate[0],
+                    -int(candidate[2]["use_count"]),
+                    -_timestamp(instants, candidate[2]["updated_at"]),
+                    int(candidate[2]["id"]),
+                ),
+            )
+            terms, game = query.terms, query.game
+            best.append([
+                self._match(_entry_from_row(row), kind, terms, game)
+                for _, kind, row in ranked[:query.limit]
+            ])
+        return best
 
     def _match(self, entry: TmEntry, kind: str, terms: str | None, game: str | None) -> TmMatch:
         """Build a ``TmMatch`` with three-state freshness and full evidence.
@@ -1377,6 +1416,141 @@ def _bounded_limit(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_LOOKUP_LIMIT:
         raise _invalid("limit", f"expected an integer in 1..{MAX_LOOKUP_LIMIT}")
     return value
+
+
+def _query(
+    text: str,
+    direction: str,
+    *,
+    prev_hash: str | None,
+    next_hash: str | None,
+    prev_unhashable: bool,
+    next_unhashable: bool,
+    terms: str | None,
+    game: str | None,
+    limit: object,
+) -> TmQuery:
+    """Everything a lookup takes from its caller, checked once, then its keys."""
+    return TmQuery(
+        direction=_direction(direction, "direction"),
+        source_hash=source_hash(text),
+        source_norm=normalize_source(text),
+        source_masked=numeric_mask(text),
+        prev_hash=prev_hash,
+        next_hash=next_hash,
+        prev_unhashable=prev_unhashable,
+        next_unhashable=next_unhashable,
+        terms=_optional_string(terms, "current_terms_db_revision", REVISION_SCALARS),
+        game=_optional_string(game, "current_game_version", REVISION_SCALARS),
+        limit=_bounded_limit(limit),
+    )
+
+
+def _checked_source(value: object, path: str) -> str:
+    text = _bounded_string(value, path, SOURCE_SCALARS)
+    if not normalize_source(text):
+        raise _invalid(path, "expected non-blank source text")
+    return text
+
+
+def _timestamp(known: dict[str, datetime.datetime], value: str) -> float:
+    """The instant a stored timestamp names, as a number, memoised per call."""
+    if value not in known:
+        known[value] = _instant_key(value)
+    return known[value].timestamp()
+
+
+def _neighbour_hash(hashes: dict[str, str | None], value: object) -> str | None:
+    """A neighbour's hash, memoised: in a manuscript a neighbour is usually
+    another segment of the same pass."""
+    if not isinstance(value, str):
+        return None
+    if value not in hashes:
+        hashes[value] = _context_hash(value, "neighbour")
+    return hashes[value]
+
+
+# A read keeps the most-used, most-recent rows of its key, in this order. A
+# match that two reads hold keeps the kind of the earlier read, so the order is
+# also the order a candidate's kind is decided in.
+_LOOKUP_ORDER: Final = "use_count DESC, updated_at DESC, id DESC"
+
+# The reads one lookup makes, each an indexed selection on ``tm_entries``: the
+# same text in the same context, the same text anywhere, the same text once
+# normalised, and the same text with only its numbers changed. The columns name
+# the key each read selects by; a row an earlier read already returned keeps its
+# kind.
+_LOOKUP_READS: Final[tuple[tuple[str, tuple[str, ...], Callable[[TmQuery], tuple[object, ...]]], ...]] = (
+    (TM_MATCH_CONTEXT_EXACT,
+     ("source_hash", "prev_source_hash", "next_source_hash"),
+     lambda query: (query.source_hash, query.prev_hash, query.next_hash)),
+    (TM_MATCH_EXACT, ("source_hash",), lambda query: (query.source_hash,)),
+    (TM_MATCH_NORMALIZED_EXACT, ("source_norm",), lambda query: (query.source_norm,)),
+    (TM_MATCH_NUMERIC_VARIANT, ("source_masked",), lambda query: (query.source_masked,)),
+)
+
+
+def _lookup_rows(
+    connection: sqlite3.Connection | None,
+    queries: Sequence[TmQuery],
+) -> Iterator[tuple[int, str, sqlite3.Row]]:
+    """``(query position, kind, row)`` for every candidate the queries match.
+
+    This is what a ``lookup_segment`` per query does, batched. The four reads a
+    lookup makes are made for every query that wants them, in the order that
+    decides a candidate's kind, with the cap and the order each read had - but
+    on the connection the pass already holds, and a key is read once however
+    many queries ask about it: a manuscript's segments share their text far more
+    often than not.
+
+    A row two reads both return is one candidate, and it keeps the kind of the
+    read that comes first, which is the branch a single lookup's kind test took.
+    A query whose answer is already full stops being read: every later kind
+    ranks lower, so it cannot take one of its places.
+    """
+    if connection is None or not queries:
+        return
+    seen: list[set[int]] = [set() for _ in queries]
+    taken = [0] * len(queries)
+    for kind, columns, key in _LOOKUP_READS:
+        rows_by_key: dict[tuple[object, ...], list[sqlite3.Row]] = {}
+        for position, query in enumerate(queries):
+            # A query whose answer is already full keeps nothing from this kind
+            # or the kinds below it: they all rank lower.
+            if taken[position] >= query.limit or (kind == TM_MATCH_CONTEXT_EXACT and not query.needs_context):
+                continue
+            # The cap is part of the read: how many candidates it may keep is
+            # what ``row_limit`` asks for, and a query that wants fifty must not
+            # be served another query's sixteen.
+            read_key = (query.direction, *key(query), query.row_limit)
+            if read_key not in rows_by_key:
+                rows_by_key[read_key] = _lookup_read(connection, columns, query, key(query))
+            for row in rows_by_key[read_key]:
+                row_id = int(row["id"])
+                if row_id in seen[position]:
+                    continue
+                seen[position].add(row_id)
+                taken[position] += 1
+                yield position, kind, row
+
+
+def _lookup_read(
+    connection: sqlite3.Connection,
+    columns: tuple[str, ...],
+    query: TmQuery,
+    values: tuple[object, ...],
+) -> list[sqlite3.Row]:
+    """The rows one kind of one key has, capped and ordered as one read did.
+
+    ``IS`` rather than ``=``: a context hash may be NULL, which ``=`` never
+    matches.
+    """
+    on = " AND ".join(f"{column} IS ?" for column in columns)
+    return connection.execute(
+        f"SELECT * FROM tm_entries WHERE direction = ? AND {on}"
+        f" ORDER BY {_LOOKUP_ORDER} LIMIT ?",
+        (query.direction, *values, query.row_limit),
+    ).fetchall()
 
 
 @contextlib.contextmanager
