@@ -292,6 +292,20 @@ def test_numeric_variants_are_references_never_certified(store):
     assert store.lookup_segment("攻击力提高 ２５％，持续 １０ 秒", "en") == []
 
 
+def test_a_numeric_reference_outranks_a_normalized_match(store):
+    # Same source, one candidate differing only in whitespace (rank 4) and one
+    # differing only in its numbers (rank 3). Rank 3 is the better reference, so
+    # a one-match answer must be it - and the reads behind a pass must be made
+    # in that order, or a pass would report rank 4 where a lookup reports rank 3.
+    store.add("a  1", "whitespace variant", "en")
+    store.add("a 2", "numbers variant", "en")
+    assert [m.match_kind for m in store.lookup_segment("a 1", "en", limit=1)] == ["numeric_variant"]
+    assert [m.match_kind for m in store.lookup_segment("a 1", "en")] == [
+        "numeric_variant", "normalized_exact"]
+    assert [c.match.match_kind for c in store.classify_segments_for_tm([{"source": "a 1"}], "en")] == [
+        "numeric_variant"]
+
+
 def test_a_context_candidate_is_not_lost_beyond_the_candidate_row_cap(tmp_path):
     store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
     entries = [
@@ -839,3 +853,76 @@ def test_an_empty_file_is_initialised_rather_than_failing_every_query(tmp_path):
     assert store.usable and len(store) == 0 and store.entries() == []
     store.add("a", "b", "en")
     assert len(store) == 1
+
+
+# -- one pass, one connection -------------------------------------------------
+
+
+def test_a_manuscript_pass_opens_one_connection_and_classifies_every_segment(tmp_path):
+    store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
+    entries = [
+        _entry(index, source_text=f"词条 {index}", target_text=f"term {index}")
+        for index in range(300)
+    ]
+    store.import_tm_json_bytes(_bytes(_file(entries)))
+    # Nine hundred segments over three hundred keys: repeats far outnumber new
+    # text, so a pass reads each key once instead of once per segment.
+    segments: list[str] = []
+    for index in range(900):
+        segments.append(f"词条 {index % 300}" if index % 3 else f"新词条 {index}")
+    opened = 0
+    connect = store._connect
+
+    def counting_connect():
+        nonlocal opened
+        opened += 1
+        return connect()
+
+    store._connect = counting_connect
+    classified = store.classify_segments_for_tm(segments, "en")
+    store._connect = connect
+    # One connection answers the whole pass, not one per segment.
+    assert opened == 1, opened
+    assert [c.index for c in classified] == list(range(len(segments)))
+    assert [c.source for c in classified] == segments
+    assert [bool(c.match) for c in classified] == [bool(index % 3) for index in range(900)]
+    # Each segment still names its own source, not the one a read cached for a
+    # different segment of the same pass.
+    assert all(c.match.entry.source_text == "词条 " + c.source[3:] for c in classified if c.match)
+
+
+def test_a_pass_answers_a_repeated_segment_the_same_way_every_time(tmp_path):
+    store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
+    entries = [
+        _entry(index, source_text="同一句", target_text=f"target {index}",
+               prev_source_hash=tm.source_hash(f"around {index % 4}"),
+               terms_db_revision="r14" if index % 2 else "r13",
+               use_count=index % 5 + 1,
+               updated_at=THIRD if index % 7 == 0 else STAMP)
+        for index in range(24)
+    ]
+    entries.append(_entry(99, source_text="另一句", target_text="another"))
+    store.import_tm_json_bytes(_bytes(_file(entries)))
+    # Mappings state their whole context, so a segment cannot borrow one from
+    # where it happens to sit in the list: the same segment must get the same
+    # answer wherever it repeats.
+    pattern: list[dict] = [
+        {"source": "同一句", "prev_source": "around 1"},
+        {"source": "同一句", "prev_source": "around 2", "next_source": "另一句"},
+        {"source": "同一句", "prev_unhashable": True, "next_source": "另一句"},
+        {"source": "同一句", "prev_source": None, "next_source": None},
+        {"source": "没有的句子"},
+        {"source": "另一句"},
+    ]
+    repeats = 90  # 540 segments, enough that every key is asked for many times
+    classified = store.classify_segments_for_tm(
+        pattern * repeats, "en", current_terms_db_revision="r14")
+    assert len(classified) == len(pattern) * repeats
+    first = classified[:len(pattern)]
+    for repeat in range(repeats):
+        window = classified[repeat * len(pattern):(repeat + 1) * len(pattern)]
+        assert window == [
+            tm.TmSegmentClassification(index=repeat * len(pattern) + offset, source=item.source,
+                                       status=item.status, match=item.match)
+            for offset, item in enumerate(first)
+        ]
