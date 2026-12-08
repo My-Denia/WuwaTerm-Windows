@@ -87,3 +87,46 @@ def test_docs_only_commits_skip_the_windows_build_and_stay_dispatchable():
     # Without this trigger a skipped documentation commit has no full run to
     # hand release.yml, and verify_ci_source.py could never accept one.
     assert "workflow_dispatch" in triggers
+
+
+def test_windows_build_preserves_required_gate_and_release_artifacts():
+    ci = yaml.load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    windows = yaml.load((ROOT / ".github" / "workflows" / "windows-build.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    release = yaml.load((ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    setup_action = yaml.load(
+        (ROOT / ".github" / "actions" / "setup-windows-env" / "action.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+
+    jobs = windows["jobs"]
+    assert "build" in jobs
+    gate = jobs["build"]
+    other_jobs = set(jobs.keys()) - {"build"}
+    assert set(gate["needs"]) == other_jobs
+    assert len({job["name"] for job in jobs.values()}) == len(jobs)
+
+    expected_required = {
+        ci["jobs"]["pure"]["name"],
+        f"{ci['jobs']['windows']['name']} / {gate['name']}",
+    }
+    assert expected_required == verify.REQUIRED_JOBS
+
+    uploaded = {
+        step["with"]["name"]
+        for job in jobs.values()
+        for step in job.get("steps", [])
+        if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+    }
+    assert {"workbench-screenshots", "windows-release-zip"} <= uploaded
+    release_download = next(
+        step["with"]["name"]
+        for step in release["jobs"]["draft"]["steps"]
+        if str(step.get("uses", "")).startswith("actions/download-artifact@")
+    )
+    assert release_download in uploaded
+
+    package_setup = next(
+        step for step in jobs["package"]["steps"] if step.get("uses") == "./.github/actions/setup-windows-env"
+    )
+    assert package_setup["with"]["use-cache"] == "false"
+    assert setup_action["runs"]["using"] == "composite"
