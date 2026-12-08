@@ -398,15 +398,16 @@ class LosslessEditor(QPlainTextEdit):
         finally:
             self._finalize_pending()
 
-    def inputMethodQuery(self, query):
-        value = super().inputMethodQuery(query)
+    def inputMethodQuery(self, query):  # noqa: N802
         if query in (Qt.InputMethodQuery.ImCursorRectangle, Qt.InputMethodQuery.ImAnchorRectangle):
-            offset = self.viewport().pos()
-            if isinstance(value, QRectF):
-                return value.translated(offset.x(), offset.y())
-            if isinstance(value, QRect):
-                return value.translated(offset)
-        return value
+            # cursorRect() stays in viewport coordinates across Qt versions; map
+            # directly to self instead of adding viewport().pos() to super().
+            cursor = self.textCursor()
+            if query == Qt.InputMethodQuery.ImAnchorRectangle and cursor.hasSelection():
+                cursor.setPosition(cursor.anchor())
+            rect = self.cursorRect(cursor)
+            return QRectF(QRect(self.viewport().mapTo(self, rect.topLeft()), rect.size()))
+        return super().inputMethodQuery(query)
 
     def inputMethodEvent(self, event) -> None:  # noqa: N802
         committed = bool(event.commitString()) or bool(event.replacementLength())
