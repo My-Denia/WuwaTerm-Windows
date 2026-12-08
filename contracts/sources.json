@@ -1,10 +1,10 @@
 {
   "core": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "83a7e1df8e8ce79c8986df366dbfaf8a8de8b378",
+    "commit": "696efffd5fcf7e6a68bb92246e38311e02faf867",
     "files": {
-      "src/wuwaterm_api/__init__.py": "cf02ace4b8e3038b3e297bf6c7057541f6e67c60ad595fdcf2487240ed0c10c0",
-      "docs/api/openapi.json": "2491866c94caf8bf124afd6d227176fa799899d0ecccde6c26b66cbd1fbbc3df",
+      "src/wuwaterm_api/__init__.py": "899c04b074cc81c315c5d97c951bc26046d23abd10d0fb0f7ebb3dfed0dc47c6",
+      "docs/api/openapi.json": "7e8fe8058c0c17811b357f372e8193b5c4328b3f0169623dc93073daea0deff4",
       "contracts/segmentation-v1.json": "23886d22236e69ac44c2d824ac95d0c0d24a137596015fa3715b9567a425ab8a",
       "contracts/semantic-review-v1/byte-limit-request.json": "48c0c1b87c0bbac52a0a533b711b633beca40e06e6a8d89c85116565994a6f15",
       "contracts/semantic-review-v1/byte-limit-response.json": "5578dc7d85162e8c44d61f9a9003b89de047cceb3a929ac9f9e83f0a56db5a0b",
