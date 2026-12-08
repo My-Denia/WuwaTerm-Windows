@@ -23,14 +23,6 @@ if TYPE_CHECKING:  # the view imports this module, so only the annotation needs 
 
 
 class _WorkbenchHostAdapter(WorkbenchHost):
-    """``document_controller.WorkbenchHost``, implemented over one view.
-
-    This is the whole Qt boundary of a run: the controller says what happened,
-    this says how the workbench shows it. Nothing here decides anything about a
-    request, and nothing outside it is called by the controller, so the runs
-    stay testable without a widget.
-    """
-
     def __init__(self, view: "ManuscriptView") -> None:
         self._view = view
 

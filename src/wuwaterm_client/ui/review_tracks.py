@@ -30,6 +30,7 @@ from . import review_states
 from .components import ChevronComboBox
 from .icons import icon
 from .review_models import ModelListView
+from .term_report_view import TERM_FILTER_LABELS
 
 
 class _ElidingButton(QPushButton):
@@ -200,14 +201,7 @@ class TermsTrackWidget(QWidget):
         self.term_view_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
 
         self.term_filter_combo = ChevronComboBox(self.term_toolbar)
-        for label_text, key in (
-            (strings.MANUSCRIPT_TERM_FILTER_UNHANDLED, "unhandled"),
-            (strings.MANUSCRIPT_TERM_FILTER_ALL, "all"),
-            (strings.MANUSCRIPT_TERM_FILTER_INCONSISTENT, "inconsistent"),
-            (strings.MANUSCRIPT_TERM_FILTER_PENDING, "pending"),
-            (strings.MANUSCRIPT_TERM_FILTER_NOT_EVALUATED, "not_evaluated"),
-            (strings.MANUSCRIPT_TERM_FILTER_CONFIRMED, "confirmed"),
-        ):
+        for key, label_text in TERM_FILTER_LABELS.items():
             self.term_filter_combo.addItem(label_text, key)
         self.term_filter_combo.setAccessibleName(strings.MANUSCRIPT_TERM_FILTER_LABEL)
         self.term_filter_combo.setToolTip(strings.MANUSCRIPT_TERM_FILTER_LABEL)
