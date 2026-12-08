@@ -9,8 +9,9 @@
 
 ## 版本与接口兼容
 
-当前版本 **0.12.0**（下载步骤以它为例；历次已发布版本的发布日期与资产见下文「发布」一节的发布记录）。客户端有自己的版本号，与服务端的版本号分开走。自 `0.7.0` 以来新增：
+当前版本 **0.13.0**（下载步骤以它为例；历次已发布版本的发布日期与资产见下文「发布」一节的发布记录）。客户端有自己的版本号，与服务端的版本号分开走。自 `0.7.0` 以来新增：
 
+- **0.13.0**（#90、#91）：原生 Qt 工作台接入 Core `v0.20.0` 的 `POST /v1/reviews/targets`（`targeted-review-v1`）与 `POST /v1/reviews/repair-preview`（`targeted-repair-v1`）定向复核与单段修复预览 UI，按风险优先级标记重点复核段落并在应用语义候选修复前预检结构与数值归属风险（#90，MY-490）；新增 `.github/actions/setup-windows-env` 并将 `windows-build.yml` 关键路径并行拆分为 2 路测试分片、并行 `1x`/`1.5x` 离屏截图与独立打包作业及 `build and test` 汇总门禁（#91，Windows CI 耗时从 5m44s 降至 2m25s，降耗 58%）。
 - **0.12.0**（#83–#88）：修复 PySide6 6.12.1 下 `ImCursorRectangle` / `ImAnchorRectangle` 视口坐标双重偏移回归（改为直接从 `cursorRect()` 经 `viewport().mapTo(self, ...)` 映射，在 PySide6 6.12.0 与 6.12.1 均保持 0 px 偏移），并将锁定依赖升至 `PySide6 6.12.1`、`httpx 0.29.0` 与 `PyYAML 6.0.4`（#87）；`contracts/sources.json` 固定契约源码经 Core 0.18.0 与 Web 0.9.1（#83）后将 Core pin 与全部 23 项追踪文件哈希对齐到 Core `v0.20.0`（`696efffd5fcf7e6a68bb92246e38311e02faf867`，#88）；每次提交编辑后第二层语义审校列表只重绘一次并拆分工作台宿主适配器与术语报告模块（#84、#86）；翻译记忆单次稿件匹配共用一条 SQLite 只读连接且每个键只查一次，并按 `_RANK` 优先级顺序读取候选（#85）。
 - **0.11.0**（#74–#80）：审校列表改用稳定 `row_id`、增量更新与代理模型过滤（#74、#75）；补上 500 / 1000 / 2000 段的 D2 性能基准与报告（#77），并据此完成 D3 热点优化（#79）——2000 段的按键合成延迟 P50 从 889 ms 降到 162 ms，视图 4 态切筛选从 1,339 ms 降到 210 ms，解除 `ReviewRow.user_data` 位置耦合后一次增删 5 段 findings 的 `dataChanged` 触及行从 `3,996/4,001`（100%）降到 `0/4,001`；新增知识库检索与「提示参考」面板（#78，MY-560）；清掉工作台里已无调用方的审校投影辅助函数（#80）。
 - **0.10.0**（#69、#70）：工作台拆分文档、审校与服务模块，列表改为 Qt Model/View 并更新深/浅色 Fluent 主题样式；新增离线性能基准与重构前后对比脚本及报告。
@@ -19,7 +20,7 @@
 - **0.7.1**（#58、#59）：修复打开稿件后无改动保存丢失 `progress.current` 的问题。
 - **0.7.0**（#51–#55）：编辑正文时只让被改动波及的段落对应失效，撤销保留最近 50 步；两侧编辑器同步滚动、键盘导航、光标跟随、五种审校状态图标与底部状态栏；本机术语表「我的术语(参考)」（`wuwaterm-termbase-v1`）；稿件格式 `wuwaterm-manuscript-v5`、缺口配对 `segmentation-v1-gaps`、按需运行的格式与数字核查（`structure-check-v1`）以及单独列出的「可能是角色名的单字」（`ambiguous-mention-v1`）。
 
-`contracts/sources.json` 固定的契约源码为 Core `0.20.0` 发布准备提交（`696efffd`，#455）与 Web `0.9.1` 的发布提交（`0f220b3f`）。Core 这一跳新增 `POST /v1/reviews/targets`、`POST /v1/reviews/repair-preview` 与 `CapabilitiesResponseBody` 里的 `targeted-review-v1`、`targeted-repair-v1` 两个能力名，并将 `GET /readyz` 的 200 响应模型改为 `ReadyResponseBody`（本客户端均不使用），没有删除或改动在用的响应结构；`/v1/*` 这组路径和下述 `api_version` 不变。稿件格式在 `v1` 至 `v4` 之外新增 `v5`，0.6.6 打不开 v5 稿件。
+`contracts/sources.json` 固定的契约源码为 Core `0.20.0` 发布准备提交（`696efffd`，#455）与 Web `0.9.1` 的发布提交（`0f220b3f`）。Core 这一跳新增 `POST /v1/reviews/targets`、`POST /v1/reviews/repair-preview` 与 `CapabilitiesResponseBody` 里的 `targeted-review-v1`、`targeted-repair-v1` 两个能力名，并将 `GET /readyz` 的 200 响应模型改为 `ReadyResponseBody`（前两项能力自 0.13.0 起已接入工作台，`GET /readyz` 本客户端不使用），没有删除或改动在用的响应结构；`/v1/*` 这组路径和下述 `api_version` 不变。稿件格式在 `v1` 至 `v4` 之外新增 `v5`，0.6.6 打不开 v5 稿件。
 
 这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
 `GET /v1/meta` 回复里的 `api_version` 字段。稿件审校还需要服务端支持 `review-v2`;语义审校和翻译
@@ -49,11 +50,11 @@
 
 可从 [WuwaTerm Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载便携压缩包及同次发布的 `SHA256SUMS`；也可按下文自行构建。
 
-1. 下载对应版本的便携压缩包（例如 `WuwaTerm-0.12.0-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
+1. 下载对应版本的便携压缩包（例如 `WuwaTerm-0.13.0-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
 2. 核对校验和，再解压：
 
 ```powershell
-Get-FileHash .\WuwaTerm-0.12.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\WuwaTerm-0.13.0-windows-x64.zip -Algorithm SHA256
 ```
 
    将输出与 `SHA256SUMS` 中该文件的哈希比对，不一致时不要解压。
@@ -84,7 +85,7 @@ Get-FileHash .\WuwaTerm-0.12.0-windows-x64.zip -Algorithm SHA256
 
 ## 它能做什么
 
-以下为 0.12.0 的能力;0.3.0 及更早的客户端包不含稿件内语义审校、翻译上下文与分段审校,请以对应发布说明为准。
+以下为 0.13.0 的能力;0.3.0 及更早的客户端包不含稿件内语义审校、翻译上下文与分段审校,请以对应发布说明为准。
 
 - 通过共享的「词典优先」流水线翻译文本(`POST /v1/translations`),方向可自动判定,
   也可强制指定。
