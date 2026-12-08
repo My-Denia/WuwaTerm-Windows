@@ -1,0 +1,78 @@
+name: Setup Windows environment
+description: Confirm source commit, install Python and uv, and sync locked dependencies.
+inputs:
+  source-commit:
+    description: Full 40-character source commit SHA to verify against HEAD
+    required: true
+  extras:
+    description: Optional uv sync extra flags (for example, --extra dev)
+    required: false
+    default: ''
+  with-contracts:
+    description: Whether to install Node and check out pinned Core/Web contract sources
+    required: false
+    default: 'false'
+  use-cache:
+    description: Whether to share a lock-exact uv cache across test and screenshot jobs
+    required: false
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - name: Confirm source
+      shell: bash
+      env:
+        SOURCE: ${{ inputs.source-commit }}
+      run: |
+        [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
+        test "$(git rev-parse HEAD)" = "$SOURCE"
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+    - uses: actions/setup-node@v7
+      if: inputs.with-contracts == 'true'
+      with:
+        node-version: '22'
+    - name: Resolve pinned Core and Web sources
+      id: pins
+      if: inputs.with-contracts == 'true'
+      shell: pwsh
+      run: |
+        $pins = Get-Content contracts/sources.json -Raw | ConvertFrom-Json
+        "core=$($pins.core.commit)" >> $env:GITHUB_OUTPUT
+        "web=$($pins.web.commit)" >> $env:GITHUB_OUTPUT
+    - uses: actions/checkout@v7
+      if: inputs.with-contracts == 'true'
+      with:
+        repository: My-Denia/WuwaTerm
+        ref: ${{ steps.pins.outputs.core }}
+        path: .contract-sources/core
+    - uses: actions/checkout@v7
+      if: inputs.with-contracts == 'true'
+      with:
+        repository: My-Denia/WuwaTerm-Web
+        ref: ${{ steps.pins.outputs.web }}
+        path: .contract-sources/web
+    - name: Install uv
+      shell: bash
+      run: python -m pip install uv==0.11.3
+    - uses: actions/cache@v6
+      if: inputs.use-cache == 'true'
+      with:
+        path: ${{ runner.temp }}/uv-cache
+        key: ${{ runner.os }}-uv-0.11.3-${{ hashFiles('uv.lock') }}
+    - name: Sync dependencies
+      shell: bash
+      env:
+        EXTRAS: ${{ inputs.extras }}
+        USE_CACHE: ${{ inputs.use-cache }}
+        UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+      run: |
+        set -euo pipefail
+        if [ "$USE_CACHE" = "true" ]; then
+          # shellcheck disable=SC2086
+          uv sync --locked --python 3.12 $EXTRAS
+        else
+          # shellcheck disable=SC2086
+          uv sync --locked --no-cache --python 3.12 $EXTRAS
+        fi
