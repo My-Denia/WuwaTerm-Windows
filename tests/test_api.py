@@ -887,3 +887,204 @@ def test_default_token_provider_isolates_credentials_by_origin(monkeypatch) -> N
         ("https://a.example/wuwaterm-api/v1/translations", "Bearer wtd1.serverA.token"),
         ("https://b.example:8443/v1root/v1/translations", "Bearer wtd1.serverB.token"),
     ]
+
+
+def test_review_targets_encodes_decodes_and_downgrades_without_capability() -> None:
+    """``POST /v1/reviews/targets`` encodes compact UTF-8, parses immutable targets,
+    and returns ``None`` without sending when ``targeted-review-v1`` is absent."""
+    from wuwaterm_client.api import (
+        CAPABILITY_TARGETED_REVIEW,
+        TargetedReviewResult,
+        TargetedReviewSegment,
+        TargetedReviewTarget,
+    )
+
+    seen: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "request_id": "req-targets-1",
+                "targets_version": "targeted-review-v1",
+                "reasons": [
+                    "structure",
+                    "numeric_attribution",
+                    "negation_polarity",
+                    "term_ambiguity",
+                    "extreme_length_ratio",
+                ],
+                "segments_checked": 2,
+                "targets": [
+                    {
+                        "index": 1,
+                        "segment_id": "s1",
+                        "priority": 1,
+                        "reasons": ["structure", "numeric_attribution"],
+                    }
+                ],
+            },
+        )
+
+    client = _client(handler)
+    segments = [
+        TargetedReviewSegment(source="普通文本。", target="Plain text.", segment_id="s0"),
+        TargetedReviewSegment(source="攻击提升 20%，生命提升 10%。", target="ATK +10%, HP +20%.", segment_id="s1"),
+    ]
+
+    async def scenario():
+        try:
+            downgraded = await client.review_targets("en", segments, capabilities=frozenset())
+            assert downgraded is None
+            assert seen == []
+            return await client.review_targets(
+                "en", segments, capabilities=frozenset({CAPABILITY_TARGETED_REVIEW})
+            )
+        finally:
+            await client.aclose()
+
+    result = asyncio.run(scenario())
+    assert isinstance(result, TargetedReviewResult)
+    assert result.request_id == "req-targets-1"
+    assert result.segments_checked == 2
+    assert result.targets == (
+        TargetedReviewTarget(
+            index=1,
+            segment_id="s1",
+            priority=1,
+            reasons=("structure", "numeric_attribution"),
+        ),
+    )
+    assert len(seen) == 1
+    assert (seen[0].method, str(seen[0].url)) == ("POST", "https://test/v1/reviews/targets")
+    assert seen[0].headers["authorization"] == "Bearer wtd1.deadbeef.secret"
+    assert json.loads(seen[0].content) == {
+        "targets_version": "targeted-review-v1",
+        "direction": "en",
+        "segments": [
+            {"source": "普通文本。", "target": "Plain text.", "segment_id": "s0"},
+            {"source": "攻击提升 20%，生命提升 10%。", "target": "ATK +10%, HP +20%.", "segment_id": "s1"},
+        ],
+    }
+
+
+def test_review_repair_preview_decodes_safety_fields_and_rejects_mismatched_revisions() -> None:
+    """``POST /v1/reviews/repair-preview`` parses immutable preview results and
+    refuses responses whose ``repaired_target`` or revisions do not match the edit."""
+    import hashlib
+    from wuwaterm_client.api import (
+        CAPABILITY_TARGETED_REPAIR,
+        TargetedRepairEdit,
+        TargetedRepairPreviewResult,
+        TargetedRepairSpan,
+    )
+
+    source = "价格是 100 元。"
+    target = "The price is 10 yuan."
+    span_start = target.index("10")
+    edit = TargetedRepairEdit(
+        target_span=TargetedRepairSpan(start=span_start, end=span_start + 2, text="10"),
+        replacement="100",
+    )
+    repaired = "The price is 100 yuan."
+    good_payload = {
+        "request_id": "req-repair-1",
+        "repair_version": "targeted-repair-v1",
+        "segment_id": "s0",
+        "repaired_target": repaired,
+        "target_revision_before": hashlib.sha256(target.encode("utf-8")).hexdigest(),
+        "target_revision_after": hashlib.sha256(repaired.encode("utf-8")).hexdigest(),
+        "term_effect": "none",
+        "structure_delta": {
+            "resolved_rules": ["number_missing", "number_unexpected"],
+            "introduced_rules": [],
+        },
+        "attribution_cleared": False,
+        "safe_to_apply": True,
+    }
+    responses = [
+        httpx.Response(200, json=good_payload),
+        httpx.Response(200, json={**good_payload, "target_revision_after": "0" * 64}),
+    ]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert (request.method, str(request.url)) == ("POST", "https://test/v1/reviews/repair-preview")
+        assert request.headers["authorization"] == "Bearer wtd1.deadbeef.secret"
+        return responses.pop(0)
+
+    client = _client(handler)
+
+    async def scenario():
+        try:
+            ok = await client.review_repair_preview(
+                source,
+                target,
+                "en",
+                edit,
+                segment_id="s0",
+                capabilities=frozenset({CAPABILITY_TARGETED_REPAIR}),
+            )
+            bad_error = None
+            try:
+                await client.review_repair_preview(
+                    source,
+                    target,
+                    "en",
+                    edit,
+                    segment_id="s0",
+                    capabilities=frozenset({CAPABILITY_TARGETED_REPAIR}),
+                )
+            except ClientError as exc:
+                bad_error = exc
+            return ok, bad_error
+        finally:
+            await client.aclose()
+
+    preview, bad_error = asyncio.run(scenario())
+    assert isinstance(preview, TargetedRepairPreviewResult)
+    assert preview.safe_to_apply is True
+    assert preview.verdict == "safe"
+    assert preview.term_effect == "none"
+    assert preview.new_layer1_issues == ()
+    assert preview.resolved_layer1_issues == ("number_missing", "number_unexpected")
+    assert preview.repaired_target == repaired
+    assert bad_error is not None and bad_error.code == ERROR_UNKNOWN
+
+
+def test_targeted_endpoints_preserve_error_envelopes_and_downgrade_on_legacy_404() -> None:
+    """Legacy 404 downgrades to ``None``; real 422/429 envelopes keep code and request_id."""
+    from wuwaterm_client.api import TargetedRepairEdit, TargetedRepairSpan, TargetedReviewSegment
+
+    responses = [
+        httpx.Response(404, json={"error": {"code": "not_found", "message": "x"}, "request_id": "r-404"}),
+        httpx.Response(404, json={"error": {"code": "not_found", "message": "x"}, "request_id": "r-404b"}),
+        httpx.Response(429, json={"error": {"code": "rate_limited", "message": "slow down"}, "request_id": "r-429"}),
+        httpx.Response(422, json={"error": {"code": "input_too_long", "message": "too long"}, "request_id": "r-422"}),
+    ]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return responses.pop(0)
+
+    client = _client(handler)
+    seg = [TargetedReviewSegment(source="原文", target="Target", segment_id="s0")]
+    edit = TargetedRepairEdit(
+        target_span=TargetedRepairSpan(start=0, end=6, text="Target"),
+        replacement="Fixed",
+    )
+
+    async def scenario():
+        try:
+            assert await client.review_targets("en", seg) is None
+            assert await client.review_repair_preview("原文", "Target", "en", edit) is None
+            with pytest.raises(ClientError) as err_targets:
+                await client.review_targets("en", seg)
+            with pytest.raises(ClientError) as err_preview:
+                await client.review_repair_preview("原文", "Target", "en", edit)
+            return err_targets.value, err_preview.value
+        finally:
+            await client.aclose()
+
+    err_t, err_p = asyncio.run(scenario())
+    assert (err_t.code, err_t.request_id, err_t.status_code) == ("rate_limited", "r-429", 429)
+    assert (err_p.code, err_p.request_id, err_p.status_code) == ("input_too_long", "r-422", 422)

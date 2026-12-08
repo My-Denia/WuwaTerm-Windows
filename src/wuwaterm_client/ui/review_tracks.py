@@ -455,6 +455,9 @@ class SemanticTrackWidget(QWidget):
         self.issue_suggestion.setObjectName("suggestionText")
         self.issue_term_effect = QLabel(self)
         self.issue_term_effect.setObjectName("secondaryText")
+        self.issue_repair_preview = QLabel(self)
+        self.issue_repair_preview.setObjectName("noticeText")
+        self.issue_repair_preview.hide()
         self.issue_notice = QLabel(self)
         self.issue_notice.setObjectName("noticeText")
         for label in (
@@ -463,6 +466,7 @@ class SemanticTrackWidget(QWidget):
             self.issue_rationale,
             self.issue_suggestion,
             self.issue_term_effect,
+            self.issue_repair_preview,
             self.issue_notice,
         ):
             label.setTextFormat(Qt.TextFormat.PlainText)
@@ -480,11 +484,13 @@ class SemanticTrackWidget(QWidget):
         self.accept_button = _ElidingButton(strings.MANUSCRIPT_ACCEPT, self)
         self.accept_button.setObjectName("primaryButton")
         self.accept_button.setToolTip(f"{strings.MANUSCRIPT_ACCEPT}（Ctrl+Enter）")
+        self.repair_preview_button = _ElidingButton(strings.MANUSCRIPT_REPAIR_PREVIEW, self)
+        self.repair_preview_button.hide()
         self.adjust_button = _ElidingButton(strings.MANUSCRIPT_ADJUST, self)
         self.adjust_button.setToolTip(f"{strings.MANUSCRIPT_ADJUST}（Ctrl+Shift+E）")
         self.ignore_button = _ElidingButton(strings.MANUSCRIPT_IGNORE, self)
         self.ignore_button.setToolTip(f"{strings.MANUSCRIPT_IGNORE}（Ctrl+Shift+I）")
-        for button in (self.accept_button, self.adjust_button, self.ignore_button):
+        for button in (self.accept_button, self.repair_preview_button, self.adjust_button, self.ignore_button):
             button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             actions.addWidget(button)
         actions.addStretch(1)

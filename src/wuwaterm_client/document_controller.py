@@ -15,13 +15,14 @@ headless contract tests and the Qt host adapter.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
 from . import segment_records as sr
 from . import semantic
 from . import semantic_session as sessions
 from . import structure
+from . import targeted_review as tr
 from . import translation_memory as tm
 from .document.alignment_state import AlignmentState
 from .document.edit_store import DocumentEditStore
@@ -108,6 +109,23 @@ class WorkbenchApiClient(Protocol):
         before: dict[str, str] | None = None,
         precedents: Sequence[Mapping[str, Any]] = (),
     ) -> semantic.SemanticReviewReport: ...
+    async def review_targets(
+        self,
+        direction: str,
+        segments: Sequence[tr.TargetedReviewSegment | Mapping[str, Any]],
+        *,
+        capabilities: Collection[str] | None = None,
+    ) -> tr.TargetedReviewResult | None: ...
+    async def review_repair_preview(
+        self,
+        source: str,
+        target: str,
+        direction: str,
+        edit: tr.TargetedRepairEdit | Mapping[str, Any],
+        *,
+        segment_id: str | None = None,
+        capabilities: Collection[str] | None = None,
+    ) -> tr.TargetedRepairPreviewResult | None: ...
     async def translate(
         self,
         text: str,
@@ -801,8 +819,62 @@ class DocumentRunController:
     def basis_holds(self, issue: sessions.LiveIssue) -> bool:
         return self.reviews.basis_holds(issue)
 
-    def can_accept(self, issue: sessions.LiveIssue | None) -> bool:
-        return self.reviews.can_accept(issue)
+    def targeted_review_available(self) -> bool:
+        return self.reviews.targeted_review_available()
+
+    def targeted_repair_available(self) -> bool:
+        return self.reviews.targeted_repair_available()
+
+    def target_info_for(self, pair: Any) -> tr.TargetedReviewTarget | None:
+        return self.reviews.target_info_for(pair)
+
+    def segment_target_skipped(self, pair: Any) -> bool:
+        return self.reviews.segment_target_skipped(pair)
+
+    def repair_preview_for(
+        self,
+        issue: sessions.LiveIssue | None,
+        *,
+        alternative: bool = False,
+        replacement: str | None = None,
+    ) -> tr.TargetedRepairPreviewResult | None:
+        return self.reviews.repair_preview_for(issue, alternative=alternative, replacement=replacement)
+
+    def repair_preview_error_for(
+        self,
+        issue: sessions.LiveIssue | None,
+        *,
+        alternative: bool = False,
+        replacement: str | None = None,
+    ) -> str | None:
+        return self.reviews.repair_preview_error_for(issue, alternative=alternative, replacement=replacement)
+
+    def repair_preview_running(self) -> bool:
+        return self.reviews.repair_preview_running()
+
+    def cancel_repair_preview(self) -> None:
+        self.reviews.cancel_repair_preview()
+
+    async def preview_issue_repair(
+        self,
+        issue: sessions.LiveIssue | None,
+        *,
+        alternative: bool = False,
+        replacement: str | None = None,
+    ) -> tr.TargetedRepairPreviewResult | None:
+        return await self.reviews.preview_issue_repair(issue, alternative=alternative, replacement=replacement)
+
+    def start_repair_preview(
+        self,
+        issue: sessions.LiveIssue | None,
+        *,
+        alternative: bool = False,
+        replacement: str | None = None,
+    ) -> bool:
+        return self.reviews.start_repair_preview(issue, alternative=alternative, replacement=replacement)
+
+    def can_accept(self, issue: sessions.LiveIssue | None, *, alternative: bool = False) -> bool:
+        return self.reviews.can_accept(issue, alternative=alternative)
 
     def can_adjust(self, issue: sessions.LiveIssue | None) -> bool:
         return self.reviews.can_adjust(issue)
@@ -828,14 +900,26 @@ class DocumentRunController:
         )
 
     def accept_issue(
-        self, issue: sessions.LiveIssue | None, *, can_display: Callable[[str], bool], alternative: bool = False
+        self,
+        issue: sessions.LiveIssue | None,
+        *,
+        can_display: Callable[[str], bool],
+        alternative: bool = False,
+        allow_unsafe: bool = False,
     ) -> CommandOutcome:
-        return self.reviews.accept_issue(issue, can_display=can_display, alternative=alternative)
+        return self.reviews.accept_issue(
+            issue, can_display=can_display, alternative=alternative, allow_unsafe=allow_unsafe
+        )
 
     def adjust_issue(
-        self, issue: sessions.LiveIssue | None, text: str, *, can_display: Callable[[str], bool]
+        self,
+        issue: sessions.LiveIssue | None,
+        text: str,
+        *,
+        can_display: Callable[[str], bool],
+        allow_unsafe: bool = False,
     ) -> CommandOutcome:
-        return self.reviews.adjust_issue(issue, text, can_display=can_display)
+        return self.reviews.adjust_issue(issue, text, can_display=can_display, allow_unsafe=allow_unsafe)
 
     def ignore_issue(self, issue: sessions.LiveIssue | None) -> CommandOutcome:
         return self.reviews.ignore_issue(issue)

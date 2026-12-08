@@ -42,7 +42,7 @@ from ..document_controller import (
 )
 from ..document_edits import (
     NOTICE_ALL, NOTICE_PARTIAL, REASON_FAILED, REASON_FULL, REASON_NOT_APPLICABLE, REASON_RECONFIRM,
-    REASON_REJECTED, REASON_STALE, AlignmentRemap, CommandOutcome, EditOutcome,
+    REASON_REJECTED, REASON_STALE, REASON_UNSAFE_REPAIR, AlignmentRemap, CommandOutcome, EditOutcome,
     build_target_fill_transaction, copy_payload as _copy_payload, normalize_semantic as _normalize_semantic,
     remap_for_free_edit, remap_for_target_fill, remap_splice,
 )
@@ -78,6 +78,7 @@ from ..services.workspace_io import (
     render_report_markdown,
     save_manuscript_file,
 )
+from .. import targeted_review as tr
 from ..termbase import TermbaseStore
 from . import review_states
 from .components import Banner, ChevronComboBox
@@ -1026,11 +1027,14 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.issue_rationale = sem.issue_rationale
         self.issue_suggestion = sem.issue_suggestion
         self.issue_term_effect = sem.issue_term_effect
+        self.issue_repair_preview = sem.issue_repair_preview
         self.issue_notice = sem.issue_notice
         self.issue_alternative_button = sem.issue_alternative_button
         self.issue_alternative_button.toggled.connect(self._alternative_toggled)
         self.accept_button = sem.accept_button
         self.accept_button.clicked.connect(self._accept_current)
+        self.repair_preview_button = sem.repair_preview_button
+        self.repair_preview_button.clicked.connect(self._preview_current_repair)
         self.adjust_button = sem.adjust_button
         self.adjust_button.clicked.connect(self._adjust_current)
         self.ignore_button = sem.ignore_button
@@ -1906,7 +1910,7 @@ class ManuscriptView(TermReportMixin, QWidget):
 
     def _render_issue(self, issue: sessions.LiveIssue | None) -> None:
         widgets = (self.issue_confidence, self.issue_excerpts, self.issue_rationale, self.issue_suggestion,
-                   self.issue_term_effect, self.issue_notice)
+                   self.issue_term_effect, self.issue_repair_preview, self.issue_notice)
         if issue is None:
             if self._issue_rows:
                 self.issue_title.setText(strings.MANUSCRIPT_SEMANTIC_PROMPT)
@@ -1918,8 +1922,8 @@ class ManuscriptView(TermReportMixin, QWidget):
             for widget in widgets:
                 widget.clear()
                 widget.hide()
-            for widget in (self.issue_alternative_button, self.accept_button, self.adjust_button,
-                           self.ignore_button, self.semantic_promote_button, self.adjust_area):
+            for widget in (self.issue_alternative_button, self.accept_button, self.repair_preview_button,
+                           self.adjust_button, self.ignore_button, self.semantic_promote_button, self.adjust_area):
                 widget.hide()
             return
         record = issue.issue
@@ -1969,6 +1973,15 @@ class ManuscriptView(TermReportMixin, QWidget):
         if issue.previously_applied and state in sessions.UNHANDLED:
             notices.append(strings.MANUSCRIPT_ISSUE_PREVIOUSLY_APPLIED)
         self.issue_notice.setText("\n".join(notices))
+        alt_checked = self.issue_alternative_button.isChecked()
+        preview = self._controller.repair_preview_for(issue, alternative=alt_checked)
+        preview_error = self._controller.repair_preview_error_for(issue, alternative=alt_checked)
+        if preview is not None:
+            self.issue_repair_preview.setText(tr.format_repair_preview(preview))
+        elif preview_error is not None:
+            self.issue_repair_preview.setText(strings.MANUSCRIPT_REPAIR_PREVIEW_FAILED.format(reason=preview_error))
+        else:
+            self.issue_repair_preview.clear()
         for widget in widgets:
             widget.setVisible(bool(widget.text()))
         self.issue_alternative_button.setVisible(bool(alternatives) and suggestion is not None)
@@ -1976,11 +1989,14 @@ class ManuscriptView(TermReportMixin, QWidget):
             button.show()
         # suggestion_withheld leaves only adjust and ignore (plan §2.3).
         self.accept_button.setVisible(suggestion is not None)
+        self.repair_preview_button.setVisible(
+            suggestion is not None and self._controller.targeted_repair_available()
+        )
         self.adjust_area.setVisible(self.adjust_area.isVisible() and self._can_adjust(issue))
         self._update_semantic_actions()
 
     def _can_accept(self, issue: sessions.LiveIssue | None) -> bool:
-        return self._controller.can_accept(issue)
+        return self._controller.can_accept(issue, alternative=self.issue_alternative_button.isChecked())
 
     def _can_adjust(self, issue: sessions.LiveIssue | None) -> bool:
         return self._controller.can_adjust(issue)
@@ -1990,12 +2006,30 @@ class ManuscriptView(TermReportMixin, QWidget):
         composing = self.source_edit._ime_active or self.target_edit._ime_active
         free = not composing and not self._translating()
         self.accept_button.setEnabled(free and self._can_accept(issue))
+        self.repair_preview_button.setEnabled(
+            free
+            and self._controller.targeted_repair_available()
+            and issue is not None
+            and issue.issue["suggestion"] is not None
+            and self._controller.basis_holds(issue)
+            and not self._controller.repair_preview_running()
+        )
         self.adjust_button.setEnabled(free and self._can_adjust(issue))
         # A decision already made here stays as history; it is not decided again.
         self.ignore_button.setEnabled(free and self._controller.can_ignore(issue))
         self.adjust_apply_button.setEnabled(free and self._can_adjust(issue))
         self.semantic_promote_button.setEnabled(not composing and issue is not None)
         self.semantic_list.setEnabled(not composing)
+
+    def _preview_current_repair(self) -> None:
+        if not self._input_ready():
+            return
+        issue = self._current_issue()
+        if issue is None:
+            return
+        if self._controller.start_repair_preview(issue, alternative=self.issue_alternative_button.isChecked()):
+            self.status_label.setText(strings.MANUSCRIPT_REPAIR_PREVIEW_RUNNING)
+            self._update_semantic_actions()
 
     def _alternative_toggled(self, _checked: bool) -> None:
         self._render_issue(self._current_issue())
@@ -2085,6 +2119,8 @@ class ManuscriptView(TermReportMixin, QWidget):
             self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
         elif outcome.reason == REASON_FULL:
             self.status_label.setText(strings.MANUSCRIPT_DECISIONS_FULL)
+        elif outcome.reason == REASON_UNSAFE_REPAIR:
+            self.status_label.setText(strings.MANUSCRIPT_REPAIR_UNSAFE_REFUSED)
 
     def _accept_current(self) -> None:
         if self.adjust_area.isVisible() and self.adjust_edit.hasFocus():
@@ -2161,18 +2197,22 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._refreshing_lists = True
         try:
             self._segment_rows, self._segment_rows_from = list(pairs), pairs
-            seg_rows = [
-                ReviewRow(
-                    text=strings.MANUSCRIPT_SEGMENT_ITEM.format(
-                        number=pair.index + 1,
-                        status=self._segment_row_status(pair, records),
-                        source=pair.source.core_end - pair.source.core_start,
-                        target=pair.target.core_end - pair.target.core_start,
-                    ),
-                    state=review_states.for_segment(self._segment_status(pair)),
+            seg_rows = []
+            for pair in pairs:
+                target_info = self._controller.target_info_for(pair)
+                seg_rows.append(
+                    ReviewRow(
+                        text=strings.MANUSCRIPT_SEGMENT_ITEM.format(
+                            number=pair.index + 1,
+                            status=self._segment_row_status(pair, records),
+                            source=pair.source.core_end - pair.source.core_start,
+                            target=pair.target.core_end - pair.target.core_start,
+                        ),
+                        state=review_states.for_segment(self._segment_status(pair)),
+                        tooltip=tr.format_target_reasons(target_info) if target_info is not None else "",
+                        priority=target_info.priority if target_info is not None else None,
+                    )
                 )
-                for pair in pairs
-            ]
             self.segment_list.set_rows(seg_rows)
             self.segment_list.setCurrentRow(row if row < len(pairs) else -1)
         finally:
@@ -2190,6 +2230,11 @@ class ManuscriptView(TermReportMixin, QWidget):
         status = strings.MANUSCRIPT_SEGMENT_STATUS[self._segment_status(pair)]
         if pair.hard_cut:
             status += strings.MANUSCRIPT_SEGMENT_HARD_CUT
+        target_info = self._controller.target_info_for(pair)
+        if target_info is not None:
+            status += strings.MANUSCRIPT_SEGMENT_TARGET_MARK.format(priority=target_info.priority)
+        elif self._controller.segment_target_skipped(pair):
+            status += strings.MANUSCRIPT_SEGMENT_TARGET_CLEAN
         if records is not None:
             record = records[pair.index]
             if pair.index in sr.parts_of(self._payload).progress["completed"]:

@@ -57,6 +57,7 @@ class ReviewRow:
     filter_keys: frozenset[str] = frozenset({"all"})
     row_id: Hashable | None = None
     group_id: Hashable | None = None
+    priority: int | None = None
 
     def resolved_tooltip(self) -> str:
         if self.state is None:

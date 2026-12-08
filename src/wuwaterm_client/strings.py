@@ -820,6 +820,27 @@ MANUSCRIPT_L3_TOGGLE = "显示风格建议"
 MANUSCRIPT_L3_OFF = "暂未启用。"
 MANUSCRIPT_L3_ON = "当前版本暂不提供风格建议，开启也不会发出额外模型请求。"
 
+# -- Targeted review & repair preview (ADR 0024) ---------------------------
+MANUSCRIPT_TARGET_REASONS = {
+    "structure": "结构异常",
+    "numeric_attribution": "数值归属疑似错配",
+    "negation_polarity": "否定极性差异",
+    "term_ambiguity": "术语待复核",
+    "extreme_length_ratio": "长度比例异常",
+}
+MANUSCRIPT_TARGET_TOOLTIP = "优先关注 P{priority}：{reasons}"
+MANUSCRIPT_SEGMENT_TARGET_MARK = " · 优先 P{priority}"
+MANUSCRIPT_SEGMENT_TARGET_CLEAN = " · 无风险触发"
+MANUSCRIPT_REPAIR_PREVIEW = "预检修复"
+MANUSCRIPT_REPAIR_PREVIEW_RUNNING = "正在预检候选修复…"
+MANUSCRIPT_REPAIR_PREVIEW_SAFE = "预检通过（可安全应用，需人工确认）"
+MANUSCRIPT_REPAIR_PREVIEW_UNSAFE = "预检未通过（存在风险，已阻止应用）"
+MANUSCRIPT_REPAIR_PREVIEW_NEW_L1 = "新增结构问题：{rules}"
+MANUSCRIPT_REPAIR_PREVIEW_RESOLVED_L1 = "修复结构问题：{rules}"
+MANUSCRIPT_REPAIR_PREVIEW_ATTRIBUTION = "数值归属疑似错配已消除"
+MANUSCRIPT_REPAIR_PREVIEW_FAILED = "修复预检失败：{reason}"
+MANUSCRIPT_REPAIR_UNSAFE_REFUSED = "预检未通过，已阻止应用该候选修复。"
+
 # -- Ambiguous single characters (review-v2 ambiguous-mention-v1) ---------
 MANUSCRIPT_AMBIGUOUS_SHOW = "歧义单字 · {count}（展开）"
 MANUSCRIPT_AMBIGUOUS_HIDE = "歧义单字 · {count}（收起）"

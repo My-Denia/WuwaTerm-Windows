@@ -348,3 +348,162 @@ def test_the_pairing_label_reaches_the_records() -> None:
 def test_the_host_protocol_names_the_layer_one_render() -> None:
     assert isinstance(StubHost(), dc.WorkbenchHost)
     assert callable(dc.WorkbenchHost.render_structure)
+
+
+# -- ADR 0024 targeted review & repair preview --------------------------------
+
+
+def test_targeted_review_prioritizes_flagged_segments_and_skips_clean_ones() -> None:
+    """With ``targeted-review-v1``, clean segments never trigger LLM semantic review
+    and flagged segments run in server priority order; without it, legacy order holds."""
+    from wuwaterm_client import targeted_review as tr
+
+    async def scenario() -> None:
+        payload = {**empty_workfile(), **manuscript()}
+        client = FakeClient(capabilities=("semantic-review-v1", tr.CAPABILITY_TARGETED_REVIEW))
+        # Segment 2 has priority 1 (structure), segment 0 has priority 3 (negation); segment 1 is clean.
+        client.targets = lambda call: tr.TargetedReviewResult(
+            request_id="req-t",
+            targets_version=tr.TARGETS_VERSION,
+            reasons=tr.TARGET_REASONS,
+            segments_checked=len(call["segments"]),
+            targets=(
+                tr.TargetedReviewTarget(index=2, segment_id="s2", priority=1, reasons=("structure",)),
+                tr.TargetedReviewTarget(index=0, segment_id="s0", priority=3, reasons=("negation_polarity",)),
+            ),
+        )
+        controller, client, _host = make(client, payload)
+        controller.start_review()
+        await settle(controller)
+        assert len(client.target_calls) == 1
+        # Only flagged segments hit semantic_review, in priority order (s2 before s0); clean s1 skipped.
+        semantic_order = [call["source"][:4] for call in client.semantic_calls]
+        assert semantic_order == ["段002", "段000"]
+        pairs = controller.current_pairs()
+        assert controller.target_info_for(pairs[2]).priority == 1
+        assert controller.target_info_for(pairs[0]).priority == 3
+        assert controller.segment_target_skipped(pairs[1]) is True
+
+        # Without targeted-review-v1: /v1/reviews/targets is never called and all 3 segments run in order.
+        legacy_client = FakeClient(capabilities=("semantic-review-v1",))
+        legacy_controller, legacy_client, _ = make(legacy_client, {**empty_workfile(), **manuscript()})
+        legacy_controller.start_review()
+        await settle(legacy_controller)
+        assert legacy_client.target_calls == []
+        assert [call["source"][:4] for call in legacy_client.semantic_calls] == ["段000", "段001", "段002"]
+    asyncio.run(scenario())
+
+
+def test_repair_preview_gates_unsafe_apply_and_requires_explicit_human_confirmation() -> None:
+    """``targeted-repair-v1`` previews never mutate target text on their own;
+    ``safe_to_apply=False`` blocks apply until a safe edit is confirmed, and legacy
+    servers without the capability downgrade cleanly with zero preview requests."""
+    import hashlib
+    from wuwaterm_client import semantic, targeted_review as tr
+    from wuwaterm_client.document_edits import REASON_UNSAFE_REPAIR
+
+    source = "价格是 100 元。"
+    target = "The price is 10 yuan."
+    span_start = target.index("10")
+    span = {"start": span_start, "end": span_start + 2, "text": "10"}
+
+    def issue_report(call: dict) -> dict:
+        return {
+            "request_id": "sem-1",
+            "review_version": semantic.REVIEW_VERSION,
+            "source_revision": semantic.text_revision(call["source"]),
+            "target_revision": semantic.text_revision(call["target"]),
+            "term_basis": {"dictionary_revision": "1" * 64, "matcher_revision": "2" * 64},
+            "status": "complete",
+            "status_reason": None,
+            "dropped_unanchored": 0,
+            "checked": list(semantic.CATEGORIES),
+            "issues": [
+                {
+                    "id": "a" * 32,
+                    "fingerprint": "b" * 32,
+                    "category": "quantity_change",
+                    "origin": "model",
+                    "confidence": "high",
+                    "source_span": {"start": 4, "end": 7, "text": "100"},
+                    "target_span": dict(span),
+                    "source_excerpt": "100",
+                    "target_excerpt": "10",
+                    "rationale": "数字不一致。",
+                    "suggestion": {
+                        "target_span": dict(span),
+                        "replacement": "ten",
+                        "term_effect": "none",
+                    },
+                    "suggestion_withheld": None,
+                    "alternatives": [{"replacement": "100", "term_effect": "none"}],
+                }
+            ],
+            "truncated": False,
+            "truncated_reason": None,
+            "omitted_issues": 0,
+        }
+
+    def preview_answer(call: dict) -> tr.TargetedRepairPreviewResult:
+        edit = call["edit"]
+        repaired = call["target"][: edit.target_span.start] + edit.replacement + call["target"][edit.target_span.end :]
+        safe = edit.replacement == "100"
+        return tr.TargetedRepairPreviewResult(
+            request_id="prev-1",
+            repair_version=tr.REPAIR_VERSION,
+            segment_id=call["segment_id"],
+            repaired_target=repaired,
+            target_revision_before=hashlib.sha256(call["target"].encode("utf-8")).hexdigest(),
+            target_revision_after=hashlib.sha256(repaired.encode("utf-8")).hexdigest(),
+            term_effect="none" if safe else "alters_official_match",
+            structure_delta=tr.TargetedRepairStructureDelta(
+                resolved_rules=("number_missing", "number_unexpected") if safe else (),
+                introduced_rules=() if safe else ("number_missing",),
+            ),
+            attribution_cleared=False,
+            safe_to_apply=safe,
+        )
+
+    async def scenario() -> None:
+        payload = empty_workfile()
+        payload.update(source=source, target=target)
+        client = FakeClient(capabilities=("semantic-review-v1", tr.CAPABILITY_TARGETED_REPAIR))
+        client.semantic = issue_report
+        client.repair_preview = preview_answer
+        controller, client, _host = make(client, payload)
+        controller.start_review()
+        await settle(controller)
+        live_issue = controller._session.issues()[0]
+
+        # Unsafe primary suggestion: preview returns safe_to_apply=False, text untouched, accept blocked.
+        unsafe = await controller.preview_issue_repair(live_issue, alternative=False)
+        assert unsafe is not None and unsafe.safe_to_apply is False
+        assert unsafe.verdict == "unsafe" and unsafe.new_layer1_issues == ("number_missing",)
+        assert controller.payload["target"] == target
+        assert controller.can_accept(live_issue, alternative=False) is False
+        blocked = controller.accept_issue(live_issue, can_display=lambda _t: True, alternative=False)
+        assert not blocked.committed and blocked.reason == REASON_UNSAFE_REPAIR
+        assert controller.payload["target"] == target
+
+        # Safe alternative: preview returns safe_to_apply=True, still does NOT auto-apply until user confirms.
+        safe = await controller.preview_issue_repair(live_issue, alternative=True)
+        assert safe is not None and safe.safe_to_apply is True and safe.verdict == "safe"
+        assert controller.payload["target"] == target
+        assert controller.can_accept(live_issue, alternative=True) is True
+        applied = controller.accept_issue(live_issue, can_display=lambda _t: True, alternative=True)
+        assert applied.committed
+        assert controller.payload["target"] == "The price is 100 yuan."
+
+        # Legacy server without targeted-repair-v1: zero preview calls and accept still works.
+        legacy_payload = empty_workfile()
+        legacy_payload.update(source=source, target=target)
+        legacy_client = FakeClient(capabilities=("semantic-review-v1",))
+        legacy_client.semantic = issue_report
+        legacy_controller, legacy_client, _ = make(legacy_client, legacy_payload)
+        legacy_controller.start_review()
+        await settle(legacy_controller)
+        legacy_issue = legacy_controller._session.issues()[0]
+        assert await legacy_controller.preview_issue_repair(legacy_issue) is None
+        assert legacy_client.repair_preview_calls == []
+        assert legacy_controller.accept_issue(legacy_issue, can_display=lambda _t: True, alternative=True).committed
+    asyncio.run(scenario())
