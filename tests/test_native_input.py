@@ -21,7 +21,8 @@ _PROBE = textwrap.dedent(
     """
     import keyring
     from keyring.backend import KeyringBackend
-    from PySide6.QtGui import QGuiApplication, QInputMethodEvent
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QGuiApplication, QInputMethodEvent, QTextCursor
     from PySide6.QtWidgets import QApplication
 
 
@@ -69,6 +70,21 @@ _PROBE = textwrap.dedent(
             app.processEvents()
         assert QApplication.focusWidget() is editor
         assert editor.viewport().pos() != editor.rect().topLeft()
+        cursor.setPosition(1)
+        cursor.setPosition(6, QTextCursor.MoveMode.KeepAnchor)
+        editor.setTextCursor(cursor)
+        app.processEvents()
+        anchor_cursor = editor.textCursor()
+        anchor_cursor.setPosition(anchor_cursor.anchor())
+        expected_anchor = editor.viewport().mapTo(editor, editor.cursorRect(anchor_cursor).topLeft())
+        reported_anchor = editor.inputMethodQuery(Qt.InputMethodQuery.ImAnchorRectangle).topLeft()
+        anchor_offset = (
+            round(reported_anchor.x() - expected_anchor.x()),
+            round(reported_anchor.y() - expected_anchor.y()),
+        )
+        cursor.setPosition(6)
+        editor.setTextCursor(cursor)
+        app.processEvents()
         idle = offset(editor)
         # During composition the caret sits inside the preedit text.
         app.sendEvent(editor, QInputMethodEvent("zhong", []))
@@ -76,7 +92,7 @@ _PROBE = textwrap.dedent(
         assert editor._ime_active
         composing = offset(editor)
         app.sendEvent(editor, QInputMethodEvent("", []))
-        print("OFFSET", name, *idle, *composing)
+        print("OFFSET", name, *idle, *composing, *anchor_offset)
     """
 )
 
