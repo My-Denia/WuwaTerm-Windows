@@ -97,8 +97,6 @@ MAX_LOOKUP_LIMIT: Final = 50
 # entry in the table a rank-3 candidate, and the useful answer is the most used
 # and most recent handful, not ten thousand references.
 MAX_LOOKUP_CANDIDATES: Final = 200
-# Keys per batched read: SQLite's default limit of bound parameters is 999.
-_LOOKUP_CHUNK: Final = 250
 _MAX_USE_COUNT: Final = 2_147_483_647
 
 TM_ERROR_CODES: Final[tuple[str, ...]] = (
@@ -846,18 +844,11 @@ class TranslationMemory:
         try:
             yield connection
         except sqlite3.Error as exc:
-            raise TmError("tm_store_error", f"{type(exc).__name__}: {exc}") from None
+            raise TmError("tm_store_error", type(exc).__name__) from None
         finally:
             connection.close()
 
-    def _rows(
-        self,
-        sql: str,
-        parameters: Sequence[object] = (),
-        connection: sqlite3.Connection | None = None,
-    ) -> list[sqlite3.Row]:
-        if connection is not None:
-            return connection.execute(sql, parameters).fetchall()
+    def _rows(self, sql: str, parameters: Sequence[object] = ()) -> list[sqlite3.Row]:
         with self._read_connection() as opened:
             return [] if opened is None else opened.execute(sql, parameters).fetchall()
 
@@ -1193,7 +1184,10 @@ class TranslationMemory:
                 limit=1,
             ))
         # One connection for the whole pass: the connection, not the four reads
-        # a segment makes, is what a large manuscript was paying for.
+        # a segment makes, is what a large manuscript was paying for. An empty
+        # manuscript opens none.
+        if not wanted:
+            return []
         with self._read_connection() as connection:
             found = self._ranked(wanted, connection)
         results: list[TmSegmentClassification] = []
@@ -1396,22 +1390,6 @@ def _later(first: str, second: str) -> str:
     return first if _instant_key(first) >= _instant_key(second) else second
 
 
-def _exact_kind(
-    entry: TmEntry,
-    prev_hash: str | None,
-    next_hash: str | None,
-    *,
-    prev_unhashable: bool = False,
-    next_unhashable: bool = False,
-) -> str:
-    if prev_unhashable or next_unhashable:
-        return TM_MATCH_EXACT
-    if (prev_hash is not None or next_hash is not None) \
-            and entry.prev_source_hash == prev_hash and entry.next_source_hash == next_hash:
-        return TM_MATCH_CONTEXT_EXACT
-    return TM_MATCH_EXACT
-
-
 def _bounded_limit(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_LOOKUP_LIMIT:
         raise _invalid("limit", f"expected an integer in 1..{MAX_LOOKUP_LIMIT}")
@@ -1476,17 +1454,21 @@ def _neighbour_hash(hashes: dict[str, str | None], value: object) -> str | None:
 _LOOKUP_ORDER: Final = "use_count DESC, updated_at DESC, id DESC"
 
 # The reads one lookup makes, each an indexed selection on ``tm_entries``: the
-# same text in the same context, the same text anywhere, the same text once
-# normalised, and the same text with only its numbers changed. The columns name
-# the key each read selects by; a row an earlier read already returned keeps its
+# same text in the same context, the same text anywhere, the same text with only
+# its numbers changed, and the same text once normalised. The columns name the
+# key each read selects by; a row an earlier read already returned keeps its
 # kind.
+#
+# The order is ``_RANK``'s and must stay so: a read stops being made once a
+# query's answer is full, which is only sound when every kind it has not been
+# read for ranks below the ones it has.
 _LOOKUP_READS: Final[tuple[tuple[str, tuple[str, ...], Callable[[TmQuery], tuple[object, ...]]], ...]] = (
     (TM_MATCH_CONTEXT_EXACT,
      ("source_hash", "prev_source_hash", "next_source_hash"),
      lambda query: (query.source_hash, query.prev_hash, query.next_hash)),
     (TM_MATCH_EXACT, ("source_hash",), lambda query: (query.source_hash,)),
-    (TM_MATCH_NORMALIZED_EXACT, ("source_norm",), lambda query: (query.source_norm,)),
     (TM_MATCH_NUMERIC_VARIANT, ("source_masked",), lambda query: (query.source_masked,)),
+    (TM_MATCH_NORMALIZED_EXACT, ("source_norm",), lambda query: (query.source_norm,)),
 )
 
 
