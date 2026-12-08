@@ -14,6 +14,7 @@ from typing import Any
 from .. import segment_records as sr
 from .. import semantic, strings, structure
 from .. import semantic_session as sessions
+from .. import targeted_review as tr
 from ..document.alignment_state import AlignmentState
 from ..document.edit_store import DocumentEditStore
 from ..document_edits import (
@@ -22,6 +23,7 @@ from ..document_edits import (
     REASON_RECONFIRM,
     REASON_REJECTED,
     REASON_STALE,
+    REASON_UNSAFE_REPAIR,
     CommandOutcome,
     copy_payload,
     normalize_semantic,
@@ -229,6 +231,15 @@ class ReviewCoordinator:
         self.structure_task: asyncio.Task | None = None
         self._structure_progress_status: str | None = None
 
+        # ADR 0024 targeted segment selection & candidate repair preview (runtime only)
+        self.target_selection: dict[tuple[Any, ...], tr.TargetedReviewTarget] = {}
+        self.targeted_checked_keys: set[tuple[Any, ...]] = set()
+        self.targeted_state_version: int = 0
+        self.repair_previews: dict[tuple[Any, ...], tr.TargetedRepairPreviewResult] = {}
+        self.repair_preview_errors: dict[tuple[Any, ...], str] = {}
+        self.repair_preview_generation = 0
+        self.repair_preview_task: asyncio.Task | None = None
+
     @property
     def _api_client(self) -> Any:
         return self._get_api_client()
@@ -240,6 +251,25 @@ class ReviewCoordinator:
 
     def semantic_available(self) -> bool:
         return self.capabilities is not None and semantic.CAPABILITY_SEMANTIC_REVIEW in self.capabilities
+
+    def targeted_review_available(self) -> bool:
+        return self.capabilities is not None and tr.CAPABILITY_TARGETED_REVIEW in self.capabilities
+
+    def targeted_repair_available(self) -> bool:
+        return self.capabilities is not None and tr.CAPABILITY_TARGETED_REPAIR in self.capabilities
+
+    def target_info_for(self, pair: Any) -> tr.TargetedReviewTarget | None:
+        return self.target_selection.get(self._alignment.segment_key(pair, self._edits.payload))
+
+    def segment_target_skipped(self, pair: Any) -> bool:
+        key = self._alignment.segment_key(pair, self._edits.payload)
+        return key in self.targeted_checked_keys and key not in self.target_selection
+
+    def segment_review_status(self, pair: Any, term: str, failure: str | None) -> str:
+        """Combine term, semantic, targeted-skip and failure state for one segment."""
+        if pair.status == STATUS_READY and term == "current" and self.segment_target_skipped(pair):
+            return "reviewed"
+        return sr.review_status(pair, term, self._edits.payload, self.session, self.basis(), failure)
 
     def review_features(self) -> tuple[str, ...] | None:
         return sr.session_review_features(self.capabilities)
@@ -272,6 +302,12 @@ class ReviewCoordinator:
         self._alignment.invalidate()
         self.cancel_structure_check()
         self.structure = structure.State()
+        self.cancel_repair_preview()
+        self.target_selection.clear()
+        self.targeted_checked_keys.clear()
+        self.targeted_state_version += 1
+        self.repair_previews.clear()
+        self.repair_preview_errors.clear()
 
     def issue_state(self, issue: sessions.LiveIssue) -> str:
         payload = self._edits.payload
@@ -284,14 +320,204 @@ class ReviewCoordinator:
             return False
         return any(issue in r.issues and sessions.semantic_part_valid(r) for r in self.session.results)
 
-    def can_accept(self, issue: sessions.LiveIssue | None) -> bool:
-        return (
+    def _repair_preview_context(
+        self,
+        issue: sessions.LiveIssue | None,
+        *,
+        alternative: bool = False,
+        replacement: str | None = None,
+    ) -> tuple[tuple[Any, ...], str, str, str, tr.TargetedRepairEdit, str | None] | None:
+        if issue is None:
+            return None
+        if replacement is not None:
+            span = issue.edit_span()
+            rep = replacement
+        else:
+            option = self.selected_option(issue, alternative)
+            if option is None:
+                return None
+            span = issue.suggestion_span
+            rep = option[0]
+        if span is None:
+            return None
+        payload = self._edits.payload
+        source, target, direction = payload["source"], payload["target"], payload["direction"]
+        if direction not in tr.DIRECTIONS or not sessions.span_live(span, target):
+            return None
+        pairs = self._alignment.current_pairs(payload)
+        chosen_pair = None
+        if 0 <= issue.segment_index < len(pairs):
+            cand = pairs[issue.segment_index]
+            if cand.target.core_start <= span["start"] <= span["end"] <= cand.target.core_end:
+                chosen_pair = cand
+        if chosen_pair is None:
+            for cand in pairs:
+                if cand.target.core_start <= span["start"] <= span["end"] <= cand.target.core_end:
+                    chosen_pair = cand
+                    break
+        if chosen_pair is not None:
+            seg_source = source[chosen_pair.source.core_start : chosen_pair.source.core_end]
+            seg_target = target[chosen_pair.target.core_start : chosen_pair.target.core_end]
+            rel_start = span["start"] - chosen_pair.target.core_start
+            rel_end = span["end"] - chosen_pair.target.core_start
+            segment_id: str | None = f"s{chosen_pair.index}"
+        elif len(source) <= tr.MAX_SIDE_SCALARS and len(target) <= tr.MAX_SIDE_SCALARS:
+            seg_source, seg_target = source, target
+            rel_start, rel_end = span["start"], span["end"]
+            segment_id = "s0"
+        else:
+            return None
+        edit = tr.TargetedRepairEdit(
+            target_span=tr.TargetedRepairSpan(start=rel_start, end=rel_end, text=span["text"]),
+            replacement=rep,
+        )
+        try:
+            tr.build_repair_preview_request(seg_source, seg_target, direction, edit, segment_id=segment_id)
+        except ValueError:
+            return None
+        cache_key = (
+            issue.occurrence,
+            span["start"],
+            span["end"],
+            span["text"],
+            rep,
+            seg_source,
+            seg_target,
+            direction,
+        )
+        return cache_key, seg_source, seg_target, direction, edit, segment_id
+
+    def repair_preview_for(
+        self,
+        issue: sessions.LiveIssue | None,
+        *,
+        alternative: bool = False,
+        replacement: str | None = None,
+    ) -> tr.TargetedRepairPreviewResult | None:
+        context = self._repair_preview_context(issue, alternative=alternative, replacement=replacement)
+        if context is None:
+            return None
+        return self.repair_previews.get(context[0])
+
+    def repair_preview_error_for(
+        self,
+        issue: sessions.LiveIssue | None,
+        *,
+        alternative: bool = False,
+        replacement: str | None = None,
+    ) -> str | None:
+        context = self._repair_preview_context(issue, alternative=alternative, replacement=replacement)
+        if context is None:
+            return None
+        return self.repair_preview_errors.get(context[0])
+
+    def repair_preview_running(self) -> bool:
+        return self.repair_preview_task is not None and not self.repair_preview_task.done()
+
+    def cancel_repair_preview(self) -> None:
+        self.repair_preview_generation += 1
+        task, self.repair_preview_task = self.repair_preview_task, None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def preview_issue_repair(
+        self,
+        issue: sessions.LiveIssue | None,
+        *,
+        alternative: bool = False,
+        replacement: str | None = None,
+        generation: int | None = None,
+    ) -> tr.TargetedRepairPreviewResult | None:
+        """Preview one candidate repair without modifying target text or local TM."""
+        if not self.targeted_repair_available():
+            return None
+        context = self._repair_preview_context(issue, alternative=alternative, replacement=replacement)
+        if context is None:
+            return None
+        cache_key, seg_source, seg_target, direction, edit, segment_id = context
+        expected_gen = self.repair_preview_generation if generation is None else generation
+        cached = self.repair_previews.get(cache_key)
+        if cached is not None:
+            if expected_gen == self.repair_preview_generation:
+                self.host.report_status(
+                    strings.MANUSCRIPT_REPAIR_PREVIEW_SAFE
+                    if cached.safe_to_apply
+                    else strings.MANUSCRIPT_REPAIR_PREVIEW_UNSAFE
+                )
+            return cached
+        try:
+            preview = await self._api_client.review_repair_preview(
+                seg_source,
+                seg_target,
+                direction,
+                edit,
+                segment_id=segment_id,
+                capabilities=self.capabilities,
+            )
+        except ClientError as exc:
+            if expected_gen != self.repair_preview_generation:
+                return None
+            if exc.code != ERROR_CANCELLED:
+                self.repair_preview_errors[cache_key] = exc.message
+                self.host.report_status(strings.MANUSCRIPT_REPAIR_PREVIEW_FAILED.format(reason=exc.message))
+                self.host.refresh_semantic()
+                self.host.update_controls()
+            return None
+        if expected_gen != self.repair_preview_generation:
+            return None
+        if preview is None:
+            return None
+        self.repair_preview_errors.pop(cache_key, None)
+        self.repair_previews[cache_key] = preview
+        self.host.report_status(
+            strings.MANUSCRIPT_REPAIR_PREVIEW_SAFE
+            if preview.safe_to_apply
+            else strings.MANUSCRIPT_REPAIR_PREVIEW_UNSAFE
+        )
+        self.host.refresh_semantic()
+        self.host.update_controls()
+        return preview
+
+    def start_repair_preview(
+        self,
+        issue: sessions.LiveIssue | None,
+        *,
+        alternative: bool = False,
+        replacement: str | None = None,
+    ) -> bool:
+        """Launch a non-blocking candidate repair preview for the UI."""
+        if not self.targeted_repair_available():
+            return False
+        if self._repair_preview_context(issue, alternative=alternative, replacement=replacement) is None:
+            return False
+        self.cancel_repair_preview()
+        generation = self.repair_preview_generation
+
+        async def _run() -> None:
+            try:
+                await self.preview_issue_repair(
+                    issue, alternative=alternative, replacement=replacement, generation=generation
+                )
+            finally:
+                if generation == self.repair_preview_generation:
+                    self.repair_preview_task = None
+                    self.host.refresh_semantic()
+                    self.host.update_controls()
+
+        self.repair_preview_task = asyncio.ensure_future(_run())
+        return True
+
+    def can_accept(self, issue: sessions.LiveIssue | None, *, alternative: bool = False) -> bool:
+        if not (
             issue is not None
             and issue.issue["suggestion"] is not None
             and self.basis_holds(issue)
             and self.issue_state(issue) in (sessions.STATE_PENDING, sessions.STATE_NEEDS_RECONFIRM)
             and sessions.span_live(issue.suggestion_span, self._edits.payload["target"])
-        )
+        ):
+            return False
+        preview = self.repair_preview_for(issue, alternative=alternative)
+        return preview is None or preview.safe_to_apply
 
     def can_adjust(self, issue: sessions.LiveIssue | None) -> bool:
         return (
@@ -372,6 +598,9 @@ class ReviewCoordinator:
         option = self.selected_option(issue, alternative)
         if option is None:
             return CommandOutcome(reason=REASON_NOT_APPLICABLE)
+        preview = self.repair_preview_for(issue, alternative=alternative)
+        if preview is not None and not preview.safe_to_apply:
+            return CommandOutcome(reason=REASON_UNSAFE_REPAIR)
         replacement = option[0]
         try:
             changed = semantic.apply_span(self._edits.payload["target"], issue.suggestion_span, replacement)
@@ -396,6 +625,9 @@ class ReviewCoordinator:
             return CommandOutcome(reason=REASON_RECONFIRM)
         if len(text) > semantic.MAX_SIDE_SCALARS:
             return CommandOutcome(reason=REASON_NOT_APPLICABLE)
+        preview = self.repair_preview_for(issue, replacement=text)
+        if preview is not None and not preview.safe_to_apply:
+            return CommandOutcome(reason=REASON_UNSAFE_REPAIR)
         try:
             changed = semantic.apply_span(self._edits.payload["target"], issue.edit_span(), text)
         except semantic.StaleSpan:
@@ -707,10 +939,16 @@ class ReviewCoordinator:
 
     def clear_semantic(self) -> None:
         self.stop_semantic("none")
+        self.cancel_repair_preview()
         self.session.clear()
         self.segment_failures.clear()
         self.segment_failures_version += 1
         self.segment_notes.clear()
+        self.target_selection.clear()
+        self.targeted_checked_keys.clear()
+        self.targeted_state_version += 1
+        self.repair_previews.clear()
+        self.repair_preview_errors.clear()
         self.host.refresh_semantic()
         self.host.refresh_segments()
 
@@ -731,17 +969,54 @@ class ReviewCoordinator:
         payload = self._edits.payload
         pairs = self._alignment.current_pairs(payload)
         terms = self.term_mode == "segments" and self._edits.records(self.term_basis) is not None
-        return sr.next_review(
-            payload,
-            pairs,
-            self.term_basis,
-            self.session,
-            self.basis(),
-            terms=terms,
-            attempted=attempted,
-            views=self.record_views,
-            features=self.review_features(),
+        if not self.targeted_checked_keys:
+            return sr.next_review(
+                payload,
+                pairs,
+                self.term_basis,
+                self.session,
+                self.basis(),
+                terms=terms,
+                attempted=attempted,
+                views=self.record_views,
+                features=self.review_features(),
+            )
+        source, target = payload["source"], payload["target"]
+        features = self.review_features()
+        semantic_basis = self.basis()
+        skip = {i for i, pair in enumerate(pairs) if self._alignment.segment_key(pair, payload) in attempted}
+        plan = (
+            sr.term_plan(payload, pairs, self.term_basis, skip, self.record_views, features)
+            if terms
+            else None
         )
+        records = sr.parts_of(payload).segments if terms else ()
+
+        def _needs_semantic(pair: Any) -> bool:
+            if pair.status != STATUS_READY or not semantic_basis.needs(self.session.result_for(pair, source, target)):
+                return False
+            key = self._alignment.segment_key(pair, payload)
+            return key not in self.targeted_checked_keys or key in self.target_selection
+
+        semantic_candidates: list[tuple[int, int]] = []
+        for idx, pair in enumerate(pairs):
+            if idx in skip or not _needs_semantic(pair):
+                continue
+            key = self._alignment.segment_key(pair, payload)
+            target_info = self.target_selection.get(key)
+            semantic_candidates.append((target_info.priority if target_info is not None else 999, idx))
+        if semantic_candidates:
+            _, index = min(semantic_candidates)
+            need_term = terms and (
+                self.term_basis is None
+                or self.record_views.get(records[index], payload, self.term_basis, features).needs_check
+            )
+            return sr.NextReview(index, need_term, True)
+        if plan is not None and plan.probe is not None:
+            return sr.NextReview(plan.probe, True, False)
+        if plan is not None and plan.order:
+            return sr.NextReview(plan.order[0], True, False)
+        return None
 
     def ready_pair_for(self, result: sessions.SegmentResult) -> Any:
         payload = self._edits.payload
@@ -760,6 +1035,9 @@ class ReviewCoordinator:
         self.segment_failures = {k: v for k, v in self.segment_failures.items() if k in keys}
         self.segment_failures_version += 1
         self.segment_notes = {k: v for k, v in self.segment_notes.items() if k in keys}
+        self.target_selection = {k: v for k, v in self.target_selection.items() if k in keys}
+        self.targeted_checked_keys = {k for k in self.targeted_checked_keys if k in keys}
+        self.targeted_state_version += 1
 
     async def check_term(self, index: int, generation: int) -> ClientError | str | None:
         features = self.review_features()
@@ -819,6 +1097,59 @@ class ReviewCoordinator:
             request = sr.plan_request(self._edits.payload, index, self.term_basis, features=features)
         return None
 
+    async def _select_review_targets(self, generation: int) -> ClientError | None:
+        """Query ``POST /v1/reviews/targets`` when ``targeted-review-v1`` is active."""
+        from ..segmentation import pair_is_sendable
+
+        if not (self.semantic_available() and self.targeted_review_available()):
+            return None
+        payload = self._edits.payload
+        source, target, direction = payload["source"], payload["target"], payload["direction"]
+        if direction not in tr.DIRECTIONS:
+            return None
+        pairs = self._alignment.current_pairs(payload)
+        semantic_basis = self.basis()
+        candidates: list[tuple[str, tuple[Any, ...], str, str]] = []
+        for pair in pairs:
+            if pair.status != STATUS_READY or not pair_is_sendable(pair, source, target):
+                continue
+            if not semantic_basis.needs(self.session.result_for(pair, source, target)):
+                continue
+            key = self._alignment.segment_key(pair, payload)
+            if key in self.targeted_checked_keys:
+                continue
+            candidates.append((f"s{pair.index}", key, key[4], key[5]))
+        if not candidates:
+            return None
+        id_to_key = {seg_id: key for seg_id, key, _, _ in candidates}
+        batches, _skipped = tr.plan_target_batches(
+            direction, ((seg_id, seg_source, seg_target) for seg_id, _, seg_source, seg_target in candidates)
+        )
+        for body in batches:
+            try:
+                result = await self._api_client.review_targets(
+                    direction, body["segments"], capabilities=self.capabilities
+                )
+            except ClientError as exc:
+                if exc.code == ERROR_CANCELLED or exc.code in QUOTA_CODES or exc.code in FATAL_CODES:
+                    return exc
+                # Non-fatal error: degrade gracefully to legacy un-targeted scheduling.
+                return None
+            if generation != self.semantic_generation:
+                return None
+            if result is None:
+                return None
+            batch_keys = [id_to_key[seg["segment_id"]] for seg in body["segments"] if seg["segment_id"] in id_to_key]
+            for key in batch_keys:
+                self.targeted_checked_keys.add(key)
+                self.target_selection.pop(key, None)
+            for item in result.targets:
+                if item.segment_id in id_to_key:
+                    self.target_selection[id_to_key[item.segment_id]] = item
+            self.targeted_state_version += 1
+        self.host.refresh_segments_if_shown()
+        return None
+
     async def run_segments(self, generation: int) -> None:
         from ..segmentation import pair_is_sendable
 
@@ -827,6 +1158,18 @@ class ReviewCoordinator:
         self.rebuild_plan()
         if self.term_mode == "segments":
             self.host.show_segment_term_report()
+        target_error = await self._select_review_targets(generation)
+        if generation != self.semantic_generation:
+            return
+        if target_error is not None:
+            if target_error.code == ERROR_CANCELLED:
+                return
+            if target_error.code in QUOTA_CODES:
+                self.semantic_state = "quota"
+                return
+            self.semantic_state = "error"
+            self.semantic_detail = target_error.message
+            return
         while generation == self.semantic_generation:
             next_review = self.next_review(attempted)
             if next_review is None:

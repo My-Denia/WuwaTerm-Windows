@@ -12,7 +12,7 @@ import asyncio
 import hashlib
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -56,6 +56,20 @@ from .semantic import (
     encode_request,
     parse_capabilities,
     valid_semantic_report,
+)
+from .targeted_review import (
+    CAPABILITY_TARGETED_REPAIR,
+    CAPABILITY_TARGETED_REVIEW,
+    TargetedRepairEdit,
+    TargetedRepairPreviewResult,
+    TargetedRepairSpan,
+    TargetedRepairStructureDelta,
+    TargetedReviewResult,
+    TargetedReviewSegment,
+    TargetedReviewTarget,
+    build_repair_preview_request,
+    build_targets_request,
+    encode as encode_targeted,
 )
 from .translation_memory import normalize_provenance_value
 
@@ -860,3 +874,74 @@ class ApiClient:
             return data
 
         return self._parsed(accept, self._json(response))
+
+    async def review_targets(
+        self,
+        direction: str,
+        segments: Sequence[TargetedReviewSegment | Mapping[str, Any]],
+        *,
+        capabilities: Collection[str] | None = None,
+    ) -> TargetedReviewResult | None:
+        """Deterministic targeted segment selection (``POST /v1/reviews/targets``).
+
+        Gated by ``targeted-review-v1`` in ``GET /v1/capabilities``: when
+        ``capabilities`` is supplied without that name, or when an older server
+        answers 404, returns ``None`` so callers fall back cleanly without error.
+        """
+        if capabilities is not None and CAPABILITY_TARGETED_REVIEW not in capabilities:
+            return None
+        body = build_targets_request(direction, segments)
+        try:
+            response = await self._request(
+                "POST",
+                "/v1/reviews/targets",
+                content=encode_targeted(body),
+                headers={"Content-Type": "application/json"},
+            )
+        except ClientError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        return self._parsed(
+            lambda data: TargetedReviewResult.from_json(data, request=body),
+            self._json(response),
+        )
+
+    async def review_repair_preview(
+        self,
+        source: str,
+        target: str,
+        direction: str,
+        edit: TargetedRepairEdit | Mapping[str, Any],
+        *,
+        segment_id: str | None = None,
+        capabilities: Collection[str] | None = None,
+    ) -> TargetedRepairPreviewResult | None:
+        """Deterministic candidate repair preview (``POST /v1/reviews/repair-preview``).
+
+        Gated by ``targeted-repair-v1`` in ``GET /v1/capabilities``: when
+        ``capabilities`` is supplied without that name, or when an older server
+        answers 404, returns ``None`` so callers fall back cleanly without error.
+        """
+        if capabilities is not None and CAPABILITY_TARGETED_REPAIR not in capabilities:
+            return None
+        body, normalized_edit = build_repair_preview_request(
+            source, target, direction, edit, segment_id=segment_id
+        )
+        try:
+            response = await self._request(
+                "POST",
+                "/v1/reviews/repair-preview",
+                content=encode_targeted(body),
+                headers={"Content-Type": "application/json"},
+            )
+        except ClientError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        return self._parsed(
+            lambda data: TargetedRepairPreviewResult.from_json(
+                data, target=target, edit=normalized_edit, segment_id=segment_id
+            ),
+            self._json(response),
+        )

@@ -59,6 +59,7 @@ REASON_STALE = "stale"  # the span moved while the command was being applied
 REASON_REJECTED = "rejected"  # the editor cannot display the result
 REASON_FULL = "full"  # the manuscript's decision or size cap would be exceeded
 REASON_FAILED = "failed"  # the segment records refused the change
+REASON_UNSAFE_REPAIR = "unsafe_repair"  # targeted repair preview reported safe_to_apply=False
 
 
 def copy_payload(value: Mapping[str, Any]) -> dict[str, Any]:
