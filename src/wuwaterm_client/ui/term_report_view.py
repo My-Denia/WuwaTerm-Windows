@@ -23,8 +23,18 @@ from ..services.review_coordinator import build_document_term_groups as _build_d
 from . import review_states
 from .review_models import ReviewRow
 
-# The term-view status filters, in the order the combo lists them.
-TERM_FILTER_KEYS = ("unhandled", "all", "inconsistent", "pending", "not_evaluated", "confirmed")
+# The term-view status filters: the key a filter stores, in the order the combo
+# lists them, and the label it shows for it. ``TERM_FILTER_KEYS`` is derived, so
+# a filter is added or renamed in one place and the combo follows.
+TERM_FILTER_LABELS: dict[str, str] = {
+    "unhandled": strings.MANUSCRIPT_TERM_FILTER_UNHANDLED,
+    "all": strings.MANUSCRIPT_TERM_FILTER_ALL,
+    "inconsistent": strings.MANUSCRIPT_TERM_FILTER_INCONSISTENT,
+    "pending": strings.MANUSCRIPT_TERM_FILTER_PENDING,
+    "not_evaluated": strings.MANUSCRIPT_TERM_FILTER_NOT_EVALUATED,
+    "confirmed": strings.MANUSCRIPT_TERM_FILTER_CONFIRMED,
+}
+TERM_FILTER_KEYS = tuple(TERM_FILTER_LABELS)
 
 
 class TermReportMixin:
