@@ -29,6 +29,7 @@ from wuwaterm_client import document_edits as de
 from wuwaterm_client import segment_records as sr
 from wuwaterm_client import semantic, strings
 from wuwaterm_client import semantic_session as sessions
+from wuwaterm_client import targeted_review as tr
 from wuwaterm_client import translation_memory as tm
 from wuwaterm_client.manuscript import ReviewReport, empty_workfile
 from wuwaterm_client.segmentation import SEGMENT_LIMIT, segment_text
@@ -139,6 +140,8 @@ class FakeClient:
         self.semantic_calls: list[dict] = []
         self.translation_calls: list[dict] = []
         self.structure_calls: list[dict] = []
+        self.target_calls: list[dict] = []
+        self.repair_preview_calls: list[dict] = []
         self.structure = lambda body: {"request_id": "l1", "check_version": "structure-check-v1",
                                        "checks": ["empty_target", "numbers", "placeholders", "paragraphs"],
                                        "segments": [{"index": i, "segment_id": seg.get("segment_id"), "findings": [],
@@ -146,6 +149,14 @@ class FakeClient:
                                                      "layout": {"source_paragraphs": 1, "target_paragraphs": 1,
                                                                 "source_lines": 1, "target_lines": 1}}
                                                     for i, seg in enumerate(body["segments"])]}
+        self.targets = lambda call: tr.TargetedReviewResult(
+            request_id="targets-1",
+            targets_version=tr.TARGETS_VERSION,
+            reasons=tr.TARGET_REASONS,
+            segments_checked=len(call["segments"]),
+            targets=(),
+        )
+        self.repair_preview = lambda call: None
         self.capability_calls = 0
         self.dictionary_calls = 0
 
@@ -188,6 +199,25 @@ class FakeClient:
         self.semantic_calls.append(call)
         await self._before("semantic_review")
         return self.semantic(call)
+
+    async def review_targets(self, direction, segments, *, capabilities=None):
+        if capabilities is not None and tr.CAPABILITY_TARGETED_REVIEW not in capabilities:
+            return None
+        call = {"direction": direction, "segments": list(segments), "capabilities": capabilities}
+        self.target_calls.append(call)
+        await self._before("review_targets")
+        return self.targets(call)
+
+    async def review_repair_preview(self, source, target, direction, edit, *, segment_id=None, capabilities=None):
+        if capabilities is not None and tr.CAPABILITY_TARGETED_REPAIR not in capabilities:
+            return None
+        call = {
+            "source": source, "target": target, "direction": direction,
+            "edit": edit, "segment_id": segment_id, "capabilities": capabilities,
+        }
+        self.repair_preview_calls.append(call)
+        await self._before("review_repair_preview")
+        return self.repair_preview(call)
 
     async def translate(self, text, *, to, context=None) -> TranslationResult:
         call = {"text": text, "to": to, "context": context}
@@ -716,7 +746,14 @@ def test_the_client_protocol_names_exactly_the_calls_the_runs_make() -> None:
     """
     declared = {name for name in dir(dc.WorkbenchApiClient) if not name.startswith("_")}
     assert declared == {
-        "get_capabilities", "get_dictionary", "review_pair", "semantic_review", "structure_check", "translate",
+        "get_capabilities",
+        "get_dictionary",
+        "review_pair",
+        "review_repair_preview",
+        "review_targets",
+        "semantic_review",
+        "structure_check",
+        "translate",
     }
 
 
@@ -738,6 +775,8 @@ def test_the_client_calls_name_the_wire_shapes_they_answer_with() -> None:
     hints = typing.get_type_hints(dc.WorkbenchApiClient.review_pair)
     assert hints["return"] is ReviewReport
     assert typing.get_type_hints(dc.WorkbenchApiClient.semantic_review)["return"] is semantic.SemanticReviewReport
+    assert typing.get_type_hints(dc.WorkbenchApiClient.review_targets)["return"] == tr.TargetedReviewResult | None
+    assert typing.get_type_hints(dc.WorkbenchApiClient.review_repair_preview)["return"] == tr.TargetedRepairPreviewResult | None
     assert typing.get_type_hints(dc.WorkbenchApiClient.translate)["return"] is dc.TranslationResponse
     assert typing.get_type_hints(dc.WorkbenchApiClient.get_dictionary)["return"] == dc.DictionaryIdentity | None
     # The same shapes annotate the commits, so the boundary is typed end to end.

@@ -455,6 +455,9 @@ class SemanticTrackWidget(QWidget):
         self.issue_suggestion.setObjectName("suggestionText")
         self.issue_term_effect = QLabel(self)
         self.issue_term_effect.setObjectName("secondaryText")
+        self.issue_repair_preview = QLabel(self)
+        self.issue_repair_preview.setObjectName("noticeText")
+        self.issue_repair_preview.hide()
         self.issue_notice = QLabel(self)
         self.issue_notice.setObjectName("noticeText")
         for label in (
@@ -463,6 +466,7 @@ class SemanticTrackWidget(QWidget):
             self.issue_rationale,
             self.issue_suggestion,
             self.issue_term_effect,
+            self.issue_repair_preview,
             self.issue_notice,
         ):
             label.setTextFormat(Qt.TextFormat.PlainText)
@@ -474,6 +478,12 @@ class SemanticTrackWidget(QWidget):
         self.issue_alternative_button.setCheckable(True)
         self.issue_alternative_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.issue_alternative_button, 0, Qt.AlignmentFlag.AlignLeft)
+
+        self.repair_preview_button = _ElidingButton(strings.MANUSCRIPT_REPAIR_PREVIEW, self)
+        self.repair_preview_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.repair_preview_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.repair_preview_button.hide()
+        layout.addWidget(self.repair_preview_button, 0, Qt.AlignmentFlag.AlignLeft)
 
         actions = QHBoxLayout()
         actions.setSpacing(6)
