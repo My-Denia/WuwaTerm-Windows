@@ -7,70 +7,113 @@ on:
         type: string
 permissions:
   contents: read
+# Apply before every checkout, including the pinned external repositories.
+# Windows Git defaults to CRLF, but the contract and icon checks compare
+# committed bytes. Keep this scoped to this workflow, not the runner's config.
+env:
+  GIT_CONFIG_COUNT: '1'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
 jobs:
-  build:
-    name: build and test
+  test:
+    name: test (${{ matrix.shard }}/2)
     runs-on: windows-latest
-    # Apply before every checkout, including the pinned external repositories.
-    # Windows Git defaults to CRLF, but the contract and icon checks compare
-    # committed bytes. Keep this scoped to this job, not the runner's config.
-    env:
-      GIT_CONFIG_COUNT: '1'
-      GIT_CONFIG_KEY_0: core.autocrlf
-      GIT_CONFIG_VALUE_0: 'false'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.source_commit }}
-      - name: Confirm source
+      - uses: ./.github/actions/setup-windows-env
+        with:
+          source-commit: ${{ inputs.source_commit }}
+          extras: '--extra dev'
+          with-contracts: 'true'
+          use-cache: 'true'
+      - name: Complete desktop and cross-product suite (shard ${{ matrix.shard }}/2)
         shell: bash
-        env:
-          SOURCE: ${{ inputs.source_commit }}
-        run: |
-          [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
-          test "$(git rev-parse HEAD)" = "$SOURCE"
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '22'
-      - name: Resolve pinned Core and Web sources
-        id: pins
-        shell: pwsh
-        run: |
-          $pins = Get-Content contracts/sources.json -Raw | ConvertFrom-Json
-          "core=$($pins.core.commit)" >> $env:GITHUB_OUTPUT
-          "web=$($pins.web.commit)" >> $env:GITHUB_OUTPUT
-      - uses: actions/checkout@v7
-        with:
-          repository: My-Denia/WuwaTerm
-          ref: ${{ steps.pins.outputs.core }}
-          path: .contract-sources/core
-      - uses: actions/checkout@v7
-        with:
-          repository: My-Denia/WuwaTerm-Web
-          ref: ${{ steps.pins.outputs.web }}
-          path: .contract-sources/web
-      - run: python -m pip install uv==0.11.3
-      - run: uv sync --locked --no-cache --python 3.12 --extra dev --extra build
-      - name: Complete desktop and cross-product suite
         env:
           WUWATERM_CORE_ROOT: ${{ github.workspace }}/.contract-sources/core
           WUWATERM_WEB_ROOT: ${{ github.workspace }}/.contract-sources/web
           WUWATERM_CONTRACTS_REQUIRED: '1'
-        run: .venv/Scripts/python.exe -m pytest
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_TOTAL: '2'
+        run: |
+          set -euo pipefail
+          .venv/Scripts/python.exe - <<'PY'
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          shard = int(os.environ["SHARD_INDEX"]) - 1
+          total = int(os.environ["SHARD_TOTAL"])
+          files = sorted(
+              (p.as_posix() for p in Path("tests").rglob("test_*.py")),
+              key=lambda p: (-Path(p).stat().st_size, p),
+          )
+          totals = [0] * total
+          buckets = [[] for _ in range(total)]
+          for path in files:
+              idx = min(range(total), key=totals.__getitem__)
+              buckets[idx].append(path)
+              totals[idx] += Path(path).stat().st_size
+          selected = buckets[shard]
+          assert selected, f"empty test shard {shard + 1}/{total}"
+          print(f"Shard {shard + 1}/{total}: {len(selected)}/{len(files)} test files ({totals[shard]} bytes)")
+          raise SystemExit(subprocess.call([sys.executable, "-m", "pytest", *selected]))
+          PY
+
+  screenshots:
+    name: screenshots
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_commit }}
+      - uses: ./.github/actions/setup-windows-env
+        with:
+          source-commit: ${{ inputs.source_commit }}
+          extras: ''
+          with-contracts: 'false'
+          use-cache: 'true'
       - name: Capture workbench screenshots (simulated, offscreen)
         shell: bash
         run: |
-          for scale in 1 1.5; do
-            .venv/Scripts/python.exe scripts/capture_workbench.py "$RUNNER_TEMP/workbench-screenshots" --scale "$scale"
-          done
+          set -euo pipefail
+          out="$RUNNER_TEMP/workbench-screenshots"
+          mkdir -p "$out"
+          .venv/Scripts/python.exe scripts/capture_workbench.py "$out" --scale 1 > "$RUNNER_TEMP/capture-1x.log" 2>&1 &
+          pid1=$!
+          .venv/Scripts/python.exe scripts/capture_workbench.py "$out" --scale 1.5 > "$RUNNER_TEMP/capture-15x.log" 2>&1 &
+          pid15=$!
+          status=0
+          wait "$pid1" || status=$?
+          wait "$pid15" || status=$?
+          cat "$RUNNER_TEMP/capture-1x.log"
+          cat "$RUNNER_TEMP/capture-15x.log"
+          exit "$status"
       - uses: actions/upload-artifact@v7
         with:
           name: workbench-screenshots
           path: ${{ runner.temp }}/workbench-screenshots/*.png
           if-no-files-found: error
+
+  package:
+    name: package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_commit }}
+      - uses: ./.github/actions/setup-windows-env
+        with:
+          source-commit: ${{ inputs.source_commit }}
+          extras: '--extra build'
+          with-contracts: 'false'
+          use-cache: 'false'
       - name: Build and inspect Python distribution artifacts
         run: |
           uv build --no-cache --out-dir dist
@@ -107,3 +150,23 @@ jobs:
           name: windows-release-zip
           path: dist/WuwaTerm-*-windows-x64.zip
           if-no-files-found: error
+
+  build:
+    # Keep the summary job name `build and test` so release.yml's
+    # scripts/verify_ci_source.py continues to match both historical and new runs
+    # while still requiring every split job to succeed.
+    name: build and test
+    needs: [test, screenshots, package]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all Windows jobs succeeded
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+          SCREENSHOTS_RESULT: ${{ needs.screenshots.result }}
+          PACKAGE_RESULT: ${{ needs.package.result }}
+        run: |
+          echo "test=$TEST_RESULT screenshots=$SCREENSHOTS_RESULT package=$PACKAGE_RESULT"
+          test "$TEST_RESULT" = "success"
+          test "$SCREENSHOTS_RESULT" = "success"
+          test "$PACKAGE_RESULT" = "success"
