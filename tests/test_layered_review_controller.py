@@ -383,6 +383,7 @@ def test_targeted_review_prioritizes_flagged_segments_and_skips_clean_ones() -> 
         assert controller.target_info_for(pairs[2]).priority == 1
         assert controller.target_info_for(pairs[0]).priority == 3
         assert controller.segment_target_skipped(pairs[1]) is True
+        assert controller.segment_review_status(pairs[1], "current", None) == "reviewed"
 
         # Without targeted-review-v1: /v1/reviews/targets is never called and all 3 segments run in order.
         legacy_client = FakeClient(capabilities=("semantic-review-v1",))
@@ -478,7 +479,7 @@ def test_repair_preview_gates_unsafe_apply_and_requires_explicit_human_confirmat
         # Unsafe primary suggestion: preview returns safe_to_apply=False, text untouched, accept blocked.
         unsafe = await controller.preview_issue_repair(live_issue, alternative=False)
         assert unsafe is not None and unsafe.safe_to_apply is False
-        assert unsafe.verdict == "unsafe" and unsafe.new_layer1_issues == ("number_missing",)
+        assert unsafe.new_layer1_issues == ("number_missing",)
         assert controller.payload["target"] == target
         assert controller.can_accept(live_issue, alternative=False) is False
         blocked = controller.accept_issue(live_issue, can_display=lambda _t: True, alternative=False)
@@ -487,7 +488,7 @@ def test_repair_preview_gates_unsafe_apply_and_requires_explicit_human_confirmat
 
         # Safe alternative: preview returns safe_to_apply=True, still does NOT auto-apply until user confirms.
         safe = await controller.preview_issue_repair(live_issue, alternative=True)
-        assert safe is not None and safe.safe_to_apply is True and safe.verdict == "safe"
+        assert safe is not None and safe.safe_to_apply is True
         assert controller.payload["target"] == target
         assert controller.can_accept(live_issue, alternative=True) is True
         applied = controller.accept_issue(live_issue, can_display=lambda _t: True, alternative=True)
@@ -506,4 +507,95 @@ def test_repair_preview_gates_unsafe_apply_and_requires_explicit_human_confirmat
         assert await legacy_controller.preview_issue_repair(legacy_issue) is None
         assert legacy_client.repair_preview_calls == []
         assert legacy_controller.accept_issue(legacy_issue, can_display=lambda _t: True, alternative=True).committed
+    asyncio.run(scenario())
+
+
+def test_direction_change_clears_clean_targeted_cache_and_stale_preview_is_discarded() -> None:
+    """Switching direction clears clean-skipped targeted state even when semantic results
+    are empty, and a cancelled repair preview's late reply never writes back."""
+    import hashlib
+    from wuwaterm_client import semantic, targeted_review as tr
+
+    async def scenario() -> None:
+        # 1. All segments clean-skipped -> _session.results is empty -> switch direction must clear cache.
+        client = FakeClient(capabilities=("semantic-review-v1", tr.CAPABILITY_TARGETED_REVIEW))
+        controller, client, _host = make(client, {**empty_workfile(), **manuscript()})
+        controller.start_review()
+        await settle(controller)
+        assert controller._session.results == []
+        assert len(client.target_calls) == 1 and client.target_calls[0]["direction"] == "en"
+        assert controller.reviews.targeted_checked_keys
+        pairs = controller.current_pairs()
+        assert all(controller.segment_review_status(p, "current", None) == "reviewed" for p in pairs)
+
+        controller.set_direction("zh")
+        assert controller.reviews.targeted_checked_keys == set()
+        assert controller.reviews.target_selection == {}
+        controller.start_review()
+        await settle(controller)
+        assert len(client.target_calls) == 2 and client.target_calls[1]["direction"] == "zh"
+
+        # 2. Stale in-flight repair preview discarded after cancel_repair_preview().
+        source, target = "价格是 100 元。", "The price is 10 yuan."
+        span_start = target.index("10")
+        span = {"start": span_start, "end": span_start + 2, "text": "10"}
+        gate = asyncio.Event()
+        p_client = FakeClient(capabilities=("semantic-review-v1", tr.CAPABILITY_TARGETED_REPAIR))
+        p_client.semantic = lambda call: {
+            "request_id": "sem-stale",
+            "review_version": semantic.REVIEW_VERSION,
+            "source_revision": semantic.text_revision(call["source"]),
+            "target_revision": semantic.text_revision(call["target"]),
+            "term_basis": {"dictionary_revision": "1" * 64, "matcher_revision": "2" * 64},
+            "status": "complete",
+            "status_reason": None,
+            "dropped_unanchored": 0,
+            "checked": list(semantic.CATEGORIES),
+            "issues": [{
+                "id": "a" * 32,
+                "fingerprint": "b" * 32,
+                "category": "quantity_change",
+                "origin": "model",
+                "confidence": "high",
+                "source_span": {"start": 4, "end": 7, "text": "100"},
+                "target_span": dict(span),
+                "source_excerpt": "100",
+                "target_excerpt": "10",
+                "rationale": "数字不一致。",
+                "suggestion": {"target_span": dict(span), "replacement": "100", "term_effect": "none"},
+                "suggestion_withheld": None,
+                "alternatives": [],
+            }],
+            "truncated": False,
+            "truncated_reason": None,
+            "omitted_issues": 0,
+        }
+        p_client.repair_preview = lambda call: tr.TargetedRepairPreviewResult(
+            request_id="prev-late",
+            repair_version=tr.REPAIR_VERSION,
+            segment_id=call["segment_id"],
+            repaired_target="The price is 100 yuan.",
+            target_revision_before=hashlib.sha256(call["target"].encode("utf-8")).hexdigest(),
+            target_revision_after=hashlib.sha256(b"The price is 100 yuan.").hexdigest(),
+            term_effect="none",
+            structure_delta=tr.TargetedRepairStructureDelta(resolved_rules=(), introduced_rules=()),
+            attribution_cleared=False,
+            safe_to_apply=True,
+        )
+        p_client.hold["review_repair_preview"] = (1, gate)
+        payload = empty_workfile()
+        payload.update(source=source, target=target)
+        p_ctrl, p_client, p_host = make(p_client, payload)
+        p_ctrl.start_review()
+        await settle(p_ctrl)
+        live_issue = p_ctrl._session.issues()[0]
+        status_before = len(p_host.statuses)
+        pending_task = asyncio.create_task(p_ctrl.preview_issue_repair(live_issue))
+        await asyncio.sleep(0)
+        p_ctrl.cancel_repair_preview()
+        gate.set()
+        late = await pending_task
+        assert late is None
+        assert p_ctrl.repair_preview_for(live_issue) is None
+        assert len(p_host.statuses) == status_before
     asyncio.run(scenario())

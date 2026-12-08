@@ -210,7 +210,15 @@ class DocumentRunController:
         )
 
     def _clear_semantic_if_active(self) -> bool:
-        if self._session.results or self.reviews.semantic_running():
+        if (
+            self._session.results
+            or self.reviews.semantic_running()
+            or self.reviews.targeted_checked_keys
+            or self.reviews.target_selection
+            or self.reviews.repair_previews
+            or self.reviews.repair_preview_errors
+            or self.reviews.repair_preview_running()
+        ):
             self.reviews.clear_semantic()
             return True
         return False
@@ -690,6 +698,7 @@ class DocumentRunController:
         self.provenance.reset_for_credential_change()
         self.translator.cancel_provenance_probe_for_credential_change()
         self.cancel_pending()
+        self.cancel_repair_preview()
         self.stop_semantic("paused" if self.semantic_running() else None)
 
     def _tm_provenance(self) -> tuple[str | None, str | None]:
@@ -831,6 +840,9 @@ class DocumentRunController:
     def segment_target_skipped(self, pair: Any) -> bool:
         return self.reviews.segment_target_skipped(pair)
 
+    def segment_review_status(self, pair: Any, term: str, failure: str | None) -> str:
+        return self.reviews.segment_review_status(pair, term, failure)
+
     def repair_preview_for(
         self,
         issue: sessions.LiveIssue | None,
@@ -905,11 +917,8 @@ class DocumentRunController:
         *,
         can_display: Callable[[str], bool],
         alternative: bool = False,
-        allow_unsafe: bool = False,
     ) -> CommandOutcome:
-        return self.reviews.accept_issue(
-            issue, can_display=can_display, alternative=alternative, allow_unsafe=allow_unsafe
-        )
+        return self.reviews.accept_issue(issue, can_display=can_display, alternative=alternative)
 
     def adjust_issue(
         self,
@@ -917,9 +926,8 @@ class DocumentRunController:
         text: str,
         *,
         can_display: Callable[[str], bool],
-        allow_unsafe: bool = False,
     ) -> CommandOutcome:
-        return self.reviews.adjust_issue(issue, text, can_display=can_display, allow_unsafe=allow_unsafe)
+        return self.reviews.adjust_issue(issue, text, can_display=can_display)
 
     def ignore_issue(self, issue: sessions.LiveIssue | None) -> CommandOutcome:
         return self.reviews.ignore_issue(issue)

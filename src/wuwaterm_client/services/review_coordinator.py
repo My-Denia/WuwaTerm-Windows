@@ -234,6 +234,7 @@ class ReviewCoordinator:
         # ADR 0024 targeted segment selection & candidate repair preview (runtime only)
         self.target_selection: dict[tuple[Any, ...], tr.TargetedReviewTarget] = {}
         self.targeted_checked_keys: set[tuple[Any, ...]] = set()
+        self.targeted_state_version: int = 0
         self.repair_previews: dict[tuple[Any, ...], tr.TargetedRepairPreviewResult] = {}
         self.repair_preview_errors: dict[tuple[Any, ...], str] = {}
         self.repair_preview_generation = 0
@@ -263,6 +264,12 @@ class ReviewCoordinator:
     def segment_target_skipped(self, pair: Any) -> bool:
         key = self._alignment.segment_key(pair, self._edits.payload)
         return key in self.targeted_checked_keys and key not in self.target_selection
+
+    def segment_review_status(self, pair: Any, term: str, failure: str | None) -> str:
+        """Combine term, semantic, targeted-skip and failure state for one segment."""
+        if pair.status == STATUS_READY and term == "current" and self.segment_target_skipped(pair):
+            return "reviewed"
+        return sr.review_status(pair, term, self._edits.payload, self.session, self.basis(), failure)
 
     def review_features(self) -> tuple[str, ...] | None:
         return sr.session_review_features(self.capabilities)
@@ -298,6 +305,7 @@ class ReviewCoordinator:
         self.cancel_repair_preview()
         self.target_selection.clear()
         self.targeted_checked_keys.clear()
+        self.targeted_state_version += 1
         self.repair_previews.clear()
         self.repair_preview_errors.clear()
 
@@ -418,6 +426,7 @@ class ReviewCoordinator:
         *,
         alternative: bool = False,
         replacement: str | None = None,
+        generation: int | None = None,
     ) -> tr.TargetedRepairPreviewResult | None:
         """Preview one candidate repair without modifying target text or local TM."""
         if not self.targeted_repair_available():
@@ -426,8 +435,15 @@ class ReviewCoordinator:
         if context is None:
             return None
         cache_key, seg_source, seg_target, direction, edit, segment_id = context
+        expected_gen = self.repair_preview_generation if generation is None else generation
         cached = self.repair_previews.get(cache_key)
         if cached is not None:
+            if expected_gen == self.repair_preview_generation:
+                self.host.report_status(
+                    strings.MANUSCRIPT_REPAIR_PREVIEW_SAFE
+                    if cached.safe_to_apply
+                    else strings.MANUSCRIPT_REPAIR_PREVIEW_UNSAFE
+                )
             return cached
         try:
             preview = await self._api_client.review_repair_preview(
@@ -439,15 +455,25 @@ class ReviewCoordinator:
                 capabilities=self.capabilities,
             )
         except ClientError as exc:
+            if expected_gen != self.repair_preview_generation:
+                return None
             if exc.code != ERROR_CANCELLED:
                 self.repair_preview_errors[cache_key] = exc.message
+                self.host.report_status(strings.MANUSCRIPT_REPAIR_PREVIEW_FAILED.format(reason=exc.message))
                 self.host.refresh_semantic()
                 self.host.update_controls()
+            return None
+        if expected_gen != self.repair_preview_generation:
             return None
         if preview is None:
             return None
         self.repair_preview_errors.pop(cache_key, None)
         self.repair_previews[cache_key] = preview
+        self.host.report_status(
+            strings.MANUSCRIPT_REPAIR_PREVIEW_SAFE
+            if preview.safe_to_apply
+            else strings.MANUSCRIPT_REPAIR_PREVIEW_UNSAFE
+        )
         self.host.refresh_semantic()
         self.host.update_controls()
         return preview
@@ -469,7 +495,9 @@ class ReviewCoordinator:
 
         async def _run() -> None:
             try:
-                await self.preview_issue_repair(issue, alternative=alternative, replacement=replacement)
+                await self.preview_issue_repair(
+                    issue, alternative=alternative, replacement=replacement, generation=generation
+                )
             finally:
                 if generation == self.repair_preview_generation:
                     self.repair_preview_task = None
@@ -562,7 +590,6 @@ class ReviewCoordinator:
         *,
         can_display: Callable[[str], bool],
         alternative: bool = False,
-        allow_unsafe: bool = False,
     ) -> CommandOutcome:
         if issue is None:
             return CommandOutcome(reason=REASON_NOT_APPLICABLE)
@@ -571,10 +598,9 @@ class ReviewCoordinator:
         option = self.selected_option(issue, alternative)
         if option is None:
             return CommandOutcome(reason=REASON_NOT_APPLICABLE)
-        if not allow_unsafe:
-            preview = self.repair_preview_for(issue, alternative=alternative)
-            if preview is not None and not preview.safe_to_apply:
-                return CommandOutcome(reason=REASON_UNSAFE_REPAIR)
+        preview = self.repair_preview_for(issue, alternative=alternative)
+        if preview is not None and not preview.safe_to_apply:
+            return CommandOutcome(reason=REASON_UNSAFE_REPAIR)
         replacement = option[0]
         try:
             changed = semantic.apply_span(self._edits.payload["target"], issue.suggestion_span, replacement)
@@ -592,7 +618,6 @@ class ReviewCoordinator:
         text: str,
         *,
         can_display: Callable[[str], bool],
-        allow_unsafe: bool = False,
     ) -> CommandOutcome:
         if issue is None:
             return CommandOutcome(reason=REASON_NOT_APPLICABLE)
@@ -600,10 +625,9 @@ class ReviewCoordinator:
             return CommandOutcome(reason=REASON_RECONFIRM)
         if len(text) > semantic.MAX_SIDE_SCALARS:
             return CommandOutcome(reason=REASON_NOT_APPLICABLE)
-        if not allow_unsafe:
-            preview = self.repair_preview_for(issue, replacement=text)
-            if preview is not None and not preview.safe_to_apply:
-                return CommandOutcome(reason=REASON_UNSAFE_REPAIR)
+        preview = self.repair_preview_for(issue, replacement=text)
+        if preview is not None and not preview.safe_to_apply:
+            return CommandOutcome(reason=REASON_UNSAFE_REPAIR)
         try:
             changed = semantic.apply_span(self._edits.payload["target"], issue.edit_span(), text)
         except semantic.StaleSpan:
@@ -922,6 +946,7 @@ class ReviewCoordinator:
         self.segment_notes.clear()
         self.target_selection.clear()
         self.targeted_checked_keys.clear()
+        self.targeted_state_version += 1
         self.repair_previews.clear()
         self.repair_preview_errors.clear()
         self.host.refresh_semantic()
@@ -1012,6 +1037,7 @@ class ReviewCoordinator:
         self.segment_notes = {k: v for k, v in self.segment_notes.items() if k in keys}
         self.target_selection = {k: v for k, v in self.target_selection.items() if k in keys}
         self.targeted_checked_keys = {k for k in self.targeted_checked_keys if k in keys}
+        self.targeted_state_version += 1
 
     async def check_term(self, index: int, generation: int) -> ClientError | str | None:
         features = self.review_features()
@@ -1120,6 +1146,7 @@ class ReviewCoordinator:
             for item in result.targets:
                 if item.segment_id in id_to_key:
                     self.target_selection[id_to_key[item.segment_id]] = item
+            self.targeted_state_version += 1
         self.host.refresh_segments_if_shown()
         return None
 

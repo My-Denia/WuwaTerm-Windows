@@ -33,12 +33,12 @@ DIRECTIONS = semantic.DIRECTIONS
 TERM_EFFECTS = semantic.TERM_EFFECTS
 STRUCTURE_RULES = structure.STRUCTURE_RULES
 
-MAX_SEGMENTS = 64
-MAX_SIDE_SCALARS = 2000
-MAX_TOTAL_SCALARS = 20_000
-BATCH_BYTES = 61_440
-MAX_SPAN_SCALARS = 200
-MAX_REPLACEMENT_SCALARS = 240
+MAX_SEGMENTS = structure.MAX_SEGMENTS
+MAX_SIDE_SCALARS = structure.MAX_SIDE_SCALARS
+MAX_TOTAL_SCALARS = structure.MAX_TOTAL_SCALARS
+BATCH_BYTES = structure.BATCH_BYTES
+MAX_SPAN_SCALARS = semantic.MAX_SUGGESTION_SPAN_SCALARS
+MAX_REPLACEMENT_SCALARS = semantic.MAX_REPLACEMENT_SCALARS
 
 WIRE_KEYS: dict[str, frozenset[str]] = {
     "TargetedReviewRequestBody": frozenset({"targets_version", "direction", "segments"}),
@@ -250,11 +250,6 @@ class TargetedRepairPreviewResult:
         """Layer 1 rules resolved by applying this candidate repair."""
         return self.structure_delta.resolved_rules
 
-    @property
-    def verdict(self) -> str:
-        """Compact preview verdict derived directly from ``safe_to_apply``."""
-        return "safe" if self.safe_to_apply else "unsafe"
-
     @classmethod
     def from_json(
         cls,
@@ -392,6 +387,7 @@ def plan_target_batches(
     empty_bytes = len(encode({"targets_version": TARGETS_VERSION, "direction": direction, "segments": []}))
     batches_out: list[dict[str, Any]] = []
     skipped: list[str] = []
+    seen_ids: set[str] = set()
     current: list[dict[str, Any]] = []
     scalars = 0
     used = empty_bytes
@@ -400,6 +396,7 @@ def plan_target_batches(
         if (
             not isinstance(segment_id, str)
             or _SEGMENT_ID.fullmatch(segment_id) is None
+            or segment_id in seen_ids
             or not _valid_str(source, MAX_SIDE_SCALARS)
             or not _valid_str(target, MAX_SIDE_SCALARS)
         ):
@@ -411,6 +408,7 @@ def plan_target_batches(
         if empty_bytes + seg_bytes > max_bytes:
             skipped.append(segment_id)
             continue
+        seen_ids.add(segment_id)
         if (
             len(current) >= MAX_SEGMENTS
             or scalars + seg_scalars > MAX_TOTAL_SCALARS

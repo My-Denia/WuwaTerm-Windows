@@ -479,18 +479,22 @@ class SemanticTrackWidget(QWidget):
         self.issue_alternative_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.issue_alternative_button, 0, Qt.AlignmentFlag.AlignLeft)
 
+        self.repair_preview_button = _ElidingButton(strings.MANUSCRIPT_REPAIR_PREVIEW, self)
+        self.repair_preview_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.repair_preview_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.repair_preview_button.hide()
+        layout.addWidget(self.repair_preview_button, 0, Qt.AlignmentFlag.AlignLeft)
+
         actions = QHBoxLayout()
         actions.setSpacing(6)
         self.accept_button = _ElidingButton(strings.MANUSCRIPT_ACCEPT, self)
         self.accept_button.setObjectName("primaryButton")
         self.accept_button.setToolTip(f"{strings.MANUSCRIPT_ACCEPT}（Ctrl+Enter）")
-        self.repair_preview_button = _ElidingButton(strings.MANUSCRIPT_REPAIR_PREVIEW, self)
-        self.repair_preview_button.hide()
         self.adjust_button = _ElidingButton(strings.MANUSCRIPT_ADJUST, self)
         self.adjust_button.setToolTip(f"{strings.MANUSCRIPT_ADJUST}（Ctrl+Shift+E）")
         self.ignore_button = _ElidingButton(strings.MANUSCRIPT_IGNORE, self)
         self.ignore_button.setToolTip(f"{strings.MANUSCRIPT_IGNORE}（Ctrl+Shift+I）")
-        for button in (self.accept_button, self.repair_preview_button, self.adjust_button, self.ignore_button):
+        for button in (self.accept_button, self.adjust_button, self.ignore_button):
             button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             actions.addWidget(button)
         actions.addStretch(1)

@@ -1624,6 +1624,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             self._document_revision,
             self._session.version,
             self._controller.reviews.segment_failures_version,
+            self._controller.reviews.targeted_state_version,
         )
         stored_refs, stored_vals = self._segment_status_refs, self._segment_status_vals
         if (stored_refs is None or stored_vals != vals
@@ -1646,7 +1647,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         else:
             term = self._term_state(records[pair.index])
         failure = self._segment_failures.get(self._segment_key(pair))
-        status = sr.review_status(pair, term, self._payload, self._session, self._basis(), failure)
+        status = self._controller.segment_review_status(pair, term, failure)
         self._segment_status_cache[pair.index] = (pair, status)
         return status
 
@@ -2032,11 +2033,13 @@ class ManuscriptView(TermReportMixin, QWidget):
             self._update_semantic_actions()
 
     def _alternative_toggled(self, _checked: bool) -> None:
+        self._controller.cancel_repair_preview()
         self._render_issue(self._current_issue())
 
     def _select_issue(self, _row: int) -> None:
         if self._refreshing_lists:
             return
+        self._controller.cancel_repair_preview()
         issue = self._current_issue()
         if issue is not None:
             self._pending_issue_id = None  # the owner chose; do not override
@@ -2210,7 +2213,6 @@ class ManuscriptView(TermReportMixin, QWidget):
                         ),
                         state=review_states.for_segment(self._segment_status(pair)),
                         tooltip=tr.format_target_reasons(target_info) if target_info is not None else "",
-                        priority=target_info.priority if target_info is not None else None,
                     )
                 )
             self.segment_list.set_rows(seg_rows)
@@ -3434,8 +3436,9 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._cancel_pending()
         self._stop_semantic()
         self._stop_translation()
-        # A Layer 1 check in flight would otherwise answer into a closed view.
+        # A Layer 1 check or repair preview in flight would otherwise answer into a closed view.
         self._controller.cancel_structure_check()
+        self._controller.cancel_repair_preview()
         if hasattr(self, "knowledge_panel"):
             self.knowledge_panel.cancel_background_work()
 

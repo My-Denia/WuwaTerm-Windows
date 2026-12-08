@@ -1044,7 +1044,6 @@ def test_review_repair_preview_decodes_safety_fields_and_rejects_mismatched_revi
     preview, bad_error = asyncio.run(scenario())
     assert isinstance(preview, TargetedRepairPreviewResult)
     assert preview.safe_to_apply is True
-    assert preview.verdict == "safe"
     assert preview.term_effect == "none"
     assert preview.new_layer1_issues == ()
     assert preview.resolved_layer1_issues == ("number_missing", "number_unexpected")
