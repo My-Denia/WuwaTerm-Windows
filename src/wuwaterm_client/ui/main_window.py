@@ -247,10 +247,16 @@ class MainWindow(QMainWindow):
             on_enter_token=self.enter_token,
         )
         self.terms_view = TermsView(
-            self.api_client, self, on_enter_token=self.enter_token
+            self.api_client,
+            self,
+            on_enter_token=self.enter_token,
+            on_open_dictionary_settings=self._open_dictionary_settings,
         )
         self.status_view = StatusView(
-            self.api_client, self, on_enter_token=self.enter_token
+            self.api_client,
+            self,
+            on_enter_token=self.enter_token,
+            on_open_dictionary_settings=self._open_dictionary_settings,
         )
         self.manuscript_view = ManuscriptView(
             self.api_client, self, recovery_path=default_recovery_path(),
@@ -1447,8 +1453,9 @@ class MainWindow(QMainWindow):
         )
         self._last_dictionary_revision = snap.revision
         self._last_dictionary_knowledge_ready = snap.knowledge_ready
-        for view in (self.translate_view, self.terms_view, self.status_view):
-            view._apply_endpoint_state()
+        self.translate_view._apply_endpoint_state()
+        self.terms_view.refresh_for_dictionary_state()
+        self.status_view.refresh_for_dictionary_state()
         self.manuscript_view._update_controls()
         self._refresh_endpoint_state()
         if snap.terms_ready and (revision_changed or force_meta_refresh or self._meta is None):
@@ -1472,13 +1479,21 @@ class MainWindow(QMainWindow):
 
     # -- settings ----------------------------------------------------------
 
-    def _on_settings_clicked(self) -> None:
+    def _open_dictionary_settings(self) -> None:
+        """Open Settings directly on the Local Dictionary management page."""
+        self._on_settings_clicked(initial_category=3)
+
+    def _on_settings_clicked(self, *, initial_category: int | None = None) -> None:
         had_credential = self._has_service_credential()
         token_before = self._current_service_token()
         self._credential_changed_for_active_origin = False
         self._llm_credential_changed = False
         self._open_pairing_after_settings = False
         dialog = self._new_settings_dialog()
+        if initial_category is not None:
+            selector = getattr(dialog, "_select_category", None)
+            if callable(selector):
+                selector(initial_category)
         has_credential_signal = getattr(dialog, "credentialChanged", None) is not None
         applied_address_or_mode_change = False
         if dialog.exec() == QDialog.DialogCode.Accepted:

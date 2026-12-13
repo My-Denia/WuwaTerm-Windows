@@ -119,8 +119,29 @@ async def _default_test_connection(base_url: str, token: str) -> MetaResult:
         await client.aclose()
 
 
+def _extract_model_ids(payload: object) -> list[str] | None:
+    """Extract non-empty model IDs from a standard OpenAI ``/models`` response."""
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data")
+    if not isinstance(data, list) or not data:
+        return None
+    ids = [
+        item["id"].strip()
+        for item in data
+        if isinstance(item, dict)
+        and isinstance(item.get("id"), str)
+        and item["id"].strip()
+    ]
+    return ids if ids else None
+
+
 async def _default_test_llm_connection(
-    base_url: str, model: str, api_key: str
+    base_url: str,
+    model: str,
+    api_key: str,
+    *,
+    _test_transport: httpx.AsyncBaseTransport | None = None,
 ) -> LlmTestOutcome:
     """Verify an OpenAI-compatible endpoint with the lowest-cost authenticated call."""
     if not usable_base_url(base_url):
@@ -139,13 +160,33 @@ async def _default_test_llm_connection(
             timeout=15.0,
             follow_redirects=False,
             verify=True,
+            transport=_test_transport,
         ) as client:
             response = await client.get(f"{root}/models", headers=headers)
             if response.status_code == 200:
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = None
+                model_ids = _extract_model_ids(payload)
+                if model_ids is None:
+                    return LlmTestOutcome(
+                        ok=True,
+                        message=strings.FIRST_RUN_DIRECT_TEST_ENDPOINT_REACHABLE,
+                        severity=SEVERITY_INFO,
+                    )
+                if model in model_ids:
+                    return LlmTestOutcome(
+                        ok=True,
+                        message=strings.FIRST_RUN_DIRECT_TEST_SUCCESS.format(model=model),
+                        severity=SEVERITY_INFO,
+                    )
                 return LlmTestOutcome(
-                    ok=True,
-                    message=strings.FIRST_RUN_DIRECT_TEST_SUCCESS.format(model=model),
-                    severity=SEVERITY_INFO,
+                    ok=False,
+                    message=strings.FIRST_RUN_DIRECT_TEST_MODEL_NOT_FOUND.format(
+                        model=model
+                    ),
+                    severity=SEVERITY_WARN,
                 )
             if response.status_code in (401, 403):
                 return LlmTestOutcome(
@@ -256,6 +297,7 @@ class FirstRunDialog(QDialog):
         self._bootstrap_task: asyncio.Task | None = None
         self._bootstrap_started_by_dialog = False
         self._stored_custom_profile = initial_llm_provider_preset
+        self._llm_key_origin: str | None = None
         self._bridge = _BootstrapBridge(self)
         self._bridge.progressReceived.connect(self._on_bootstrap_progress)
         self._listener_attached = False
@@ -615,11 +657,26 @@ class FirstRunDialog(QDialog):
 
     # -- direct preset & field handlers ------------------------------------
 
+    def _clear_llm_key_for_origin_change(self, *, force: bool = False) -> None:
+        """Drop a pending typed API key when switching provider or endpoint origin."""
+        if not self.llm_api_key_edit.text():
+            self._llm_key_origin = None
+            return
+        current_origin = credential_origin(self.llm_base_url_edit.text())
+        if force or (
+            self._llm_key_origin is not None and current_origin != self._llm_key_origin
+        ):
+            self.llm_api_key_edit.blockSignals(True)
+            self.llm_api_key_edit.clear()
+            self.llm_api_key_edit.blockSignals(False)
+            self._llm_key_origin = None
+
     def _on_provider_changed(self) -> None:
         key = str(self.llm_provider_combo.currentData() or "deepseek")
         spec = provider_preset_spec(key)
         known_urls = {p.default_base_url for p in LLM_PROVIDER_PRESETS}
         known_models = {p.default_model for p in LLM_PROVIDER_PRESETS}
+        previous_origin = credential_origin(self.llm_base_url_edit.text())
         if key != "custom":
             self.llm_base_url_edit.setText(spec.default_base_url)
             self.llm_model_edit.setText(spec.default_model)
@@ -628,12 +685,16 @@ class FirstRunDialog(QDialog):
                 self.llm_base_url_edit.clear()
             if self.llm_model_edit.text().strip() in known_models:
                 self.llm_model_edit.clear()
+        new_origin = credential_origin(self.llm_base_url_edit.text())
+        if new_origin != previous_origin or key == "custom":
+            self._clear_llm_key_for_origin_change(force=True)
         self._cancel_test_connection(clear_banner=True)
         self._sync_action_state()
 
     def _on_llm_base_url_changed(self) -> None:
         self.llm_base_url_error.clear()
         mark_field_invalid(self.llm_base_url_edit, False)
+        self._clear_llm_key_for_origin_change()
         self._cancel_test_connection(clear_banner=True)
         self._sync_action_state()
 
@@ -644,6 +705,11 @@ class FirstRunDialog(QDialog):
         self._sync_action_state()
 
     def _on_llm_key_changed(self) -> None:
+        if self.llm_api_key_edit.text().strip():
+            if self._llm_key_origin is None:
+                self._llm_key_origin = credential_origin(self.llm_base_url_edit.text())
+        else:
+            self._llm_key_origin = None
         self._cancel_test_connection(clear_banner=True)
         self._sync_action_state()
 
@@ -977,9 +1043,7 @@ class FirstRunDialog(QDialog):
         self._cancel_owned_bootstrap()
 
     def _cancel_owned_bootstrap(self) -> None:
-        bootstrap = self._dictionary_bootstrap
-        if self._bootstrap_started_by_dialog and bootstrap is not None:
-            bootstrap.cancel_update()
+        """Cancel only this dialog's wait task, never a shared update with other waiters."""
         task, self._bootstrap_task = self._bootstrap_task, None
         if task is not None and not task.done():
             task.cancel()

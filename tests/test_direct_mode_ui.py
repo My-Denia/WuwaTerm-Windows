@@ -152,7 +152,10 @@ def test_first_run_dialog_defaults_to_direct_validates_and_bootstraps(
     assert tested == []
 
     # Valid HTTPS endpoint passes probe and triggers DictionaryBootstrapService.
+    # Changing to a different origin cleared the pending key first (anti-leakage).
     dialog.llm_base_url_edit.setText("https://api.openai.com/v1")
+    assert dialog.llm_api_key() == ""
+    dialog.llm_api_key_edit.setText("sk-test-secret")
     dialog.test_connection_button.click()
     assert tested == [("https://api.openai.com/v1", "gpt-4o-mini", "sk-test-secret")]
     assert bootstrap.snapshot().state == STATE_READY
@@ -165,12 +168,15 @@ def test_first_run_dialog_cancel_propagates_real_cancel_to_bootstrap(
     qapp, tmp_path: Path, memory_vault
 ) -> None:
     fetch_entered = threading.Event()
+    observed_cancel = threading.Event()
     release_fetch = threading.Event()
     terms_built: list[Path] = []
     seen_states: list[str] = []
 
     def blocking_fetcher(dest: Path, *, cancel_event: threading.Event):
         fetch_entered.set()
+        if cancel_event.wait(timeout=5.0):
+            observed_cancel.set()
         release_fetch.wait(timeout=5.0)
         dest.mkdir(parents=True, exist_ok=True)
         (dest / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
@@ -199,8 +205,10 @@ def test_first_run_dialog_cancel_propagates_real_cancel_to_bootstrap(
         dialog.llm_api_key_edit.setText("sk-cancel-test")
         dialog.test_connection_button.click()
         await asyncio.to_thread(fetch_entered.wait, 5.0)
-        # Rejecting the dialog must signal DictionaryBootstrapService to stop.
+        # Rejecting the dialog cancels its own waiter task; as sole waiter,
+        # DictionaryBootstrapService signals the worker to abort.
         dialog.reject()
+        assert await asyncio.to_thread(observed_cancel.wait, 5.0)
         release_fetch.set()
         if bootstrap._task is not None:
             await asyncio.gather(bootstrap._task, return_exceptions=True)
@@ -210,6 +218,48 @@ def test_first_run_dialog_cancel_propagates_real_cancel_to_bootstrap(
     assert terms_built == []
     assert bootstrap.snapshot().terms_ready is False
     assert STATE_CANCELLED in seen_states
+
+
+def test_first_run_dialog_cancel_does_not_kill_shared_update_with_other_waiter(
+    qapp, tmp_path: Path, memory_vault
+) -> None:
+    fetch_entered = threading.Event()
+    release_fetch = threading.Event()
+
+    def blocking_fetcher(dest: Path, *, cancel_event: threading.Event):
+        fetch_entered.set()
+        release_fetch.wait(timeout=5.0)
+        assert cancel_event.is_set() is False
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+        return SimpleNamespace(game_version="3.9.0")
+
+    bootstrap = _make_bootstrap(tmp_path, fetcher=blocking_fetcher)
+
+    async def fake_llm_tester(_url: str, model: str, _key: str) -> LlmTestOutcome:
+        return LlmTestOutcome(ok=True, message=model)
+
+    async def scenario() -> None:
+        # Another caller (e.g. SettingsDialog) starts an update first.
+        other_waiter = asyncio.create_task(bootstrap.update())
+        await asyncio.to_thread(fetch_entered.wait, 5.0)
+
+        dialog = FirstRunDialog(
+            llm_connection_tester=fake_llm_tester,
+            dictionary_bootstrap=bootstrap,
+        )
+        dialog.llm_api_key_edit.setText("sk-shared-test")
+        dialog.test_connection_button.click()
+        await asyncio.sleep(0.02)
+        dialog.reject()
+        await asyncio.sleep(0.02)
+
+        release_fetch.set()
+        result = await other_waiter
+        assert result.state == STATE_READY
+        assert result.terms_ready is True
+
+    asyncio.run(scenario())
 
 
 def test_direct_onboarding_stores_key_in_isolated_slot_not_config_json(
@@ -461,5 +511,165 @@ def test_knowledge_build_failure_keeps_direct_terms_usable(
         assert window.api_client.is_configured is True
         assert window.terms_view.search_button.isEnabled() is True
         assert window.endpoint_button.text() == strings.WORKBENCH_DIRECT_TERMS_ONLY
+    finally:
+        window.close()
+
+
+def test_cross_origin_url_or_provider_change_clears_pending_api_key_in_both_dialogs(
+    qapp, memory_vault
+) -> None:
+    """Same-origin path edits preserve a typed key; cross-origin or provider switches clear it."""
+    # FirstRunDialog
+    first = FirstRunDialog()
+    try:
+        assert first.llm_base_url() == "https://api.deepseek.com/v1"
+        first.llm_api_key_edit.setText("sk-deepseek-secret")
+
+        # Same origin (path-only edit) keeps the typed key.
+        first.llm_base_url_edit.setText("https://api.deepseek.com/beta/v1")
+        assert first.llm_api_key() == "sk-deepseek-secret"
+
+        # Different port on same host is a different origin -> clears key.
+        first.llm_base_url_edit.setText("https://api.deepseek.com:8443/v1")
+        assert first.llm_api_key() == ""
+
+        # Switching provider preset clears key.
+        first.llm_base_url_edit.setText("https://api.deepseek.com/v1")
+        first.llm_api_key_edit.setText("sk-deepseek-secret")
+        first.llm_provider_combo.setCurrentIndex(first.llm_provider_combo.findData("openai"))
+        assert first.llm_api_key() == ""
+
+        # Switching to custom clears key too.
+        first.llm_api_key_edit.setText("sk-openai-secret")
+        first.llm_provider_combo.setCurrentIndex(first.llm_provider_combo.findData("custom"))
+        assert first.llm_api_key() == ""
+    finally:
+        first.close()
+
+    # SettingsDialog
+    settings = SettingsDialog(
+        ClientConfig(
+            mode=MODE_DIRECT,
+            llm_base_url="https://api.deepseek.com/v1",
+            llm_model="deepseek-chat",
+        )
+    )
+    try:
+        settings.llm_api_key_edit.setText("sk-settings-secret")
+        # Same origin path edit keeps the key.
+        settings.llm_base_url_edit.setText("https://api.deepseek.com/openai/v1")
+        assert settings.llm_api_key_edit.text() == "sk-settings-secret"
+
+        # Different host clears the key immediately.
+        settings.llm_base_url_edit.setText("https://other.example.invalid/v1")
+        assert settings.llm_api_key_edit.text() == ""
+
+        # Switching provider preset clears the key immediately.
+        settings.llm_api_key_edit.setText("sk-other-secret")
+        settings.llm_provider_combo.setCurrentIndex(settings.llm_provider_combo.findData("openai"))
+        assert settings.llm_api_key_edit.text() == ""
+    finally:
+        settings.close()
+
+
+def test_default_llm_connection_tester_validates_models_list_honestly() -> None:
+    """GET /models must distinguish confirmed model, missing model, and non-standard schema."""
+    import httpx
+    from wuwaterm_client.ui.error_presentation import SEVERITY_INFO, SEVERITY_WARN
+    from wuwaterm_client.ui.first_run_dialog import _default_test_llm_connection
+
+    # 1. Model present in data[].id -> confirmed.
+    t_match = httpx.MockTransport(
+        lambda _req: httpx.Response(
+            200, json={"data": [{"id": "deepseek-chat"}, {"id": "deepseek-reasoner"}]}
+        )
+    )
+    ok_match = asyncio.run(
+        _default_test_llm_connection(
+            "https://api.deepseek.com/v1",
+            "deepseek-chat",
+            "sk-test",
+            _test_transport=t_match,
+        )
+    )
+    assert ok_match.ok is True
+    assert ok_match.severity == SEVERITY_INFO
+    assert ok_match.message == strings.FIRST_RUN_DIRECT_TEST_SUCCESS.format(model="deepseek-chat")
+
+    # 2. Non-empty data[].id does NOT contain entered model -> warn, ok=False.
+    missing = asyncio.run(
+        _default_test_llm_connection(
+            "https://api.deepseek.com/v1",
+            "nonexistent-model",
+            "sk-test",
+            _test_transport=t_match,
+        )
+    )
+    assert missing.ok is False
+    assert missing.severity == SEVERITY_WARN
+    assert missing.message == strings.FIRST_RUN_DIRECT_TEST_MODEL_NOT_FOUND.format(
+        model="nonexistent-model"
+    )
+
+    # 3. Non-standard /models response without model list -> endpoint reachable only.
+    t_nonstandard = httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ok"}))
+    reachable = asyncio.run(
+        _default_test_llm_connection(
+            "https://gateway.example.invalid/v1",
+            "custom-model",
+            "sk-test",
+            _test_transport=t_nonstandard,
+        )
+    )
+    assert reachable.ok is True
+    assert reachable.severity == SEVERITY_INFO
+    assert reachable.message == strings.FIRST_RUN_DIRECT_TEST_ENDPOINT_REACHABLE
+    assert "custom-model" not in reachable.message
+
+
+def test_direct_mode_missing_dictionary_guides_to_local_dictionary_and_refreshes_on_ready(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
+) -> None:
+    """Missing local dictionary in direct mode must guide to local dictionary, not server URL."""
+    from PySide6.QtWidgets import QPushButton
+
+    bootstrap = _make_bootstrap(tmp_path)
+    window = MainWindow(ClientConfig(mode=MODE_DIRECT), dictionary_bootstrap=bootstrap)
+    try:
+        # Both TermsView and StatusView point to local dictionary setup, not remote server URL.
+        assert window.terms_view.empty_card._subtitle.text() == strings.EMPTY_DIRECT_DICTIONARY_SUBTITLE
+        assert "服务器地址" not in window.terms_view.empty_card._subtitle.text()
+        assert window.status_view._empty_card._subtitle.text() == strings.EMPTY_DIRECT_DICTIONARY_SUBTITLE
+        assert "服务器地址" not in window.status_view._empty_card._subtitle.text()
+        assert window.terms_view.search_button.toolTip() == strings.TOOLTIP_NEEDS_LOCAL_DICTIONARY
+        assert window.status_view.refresh_button.toolTip() == strings.TOOLTIP_NEEDS_LOCAL_DICTIONARY
+
+        # Action button opens Settings directly on the Local Dictionary category (index 3).
+        opened_categories: list[int] = []
+
+        class _SpySettingsDialog:
+            def __init__(self, *args, **kwargs) -> None:
+                self.selected = 0
+
+            def _select_category(self, idx: int) -> None:
+                self.selected = idx
+                opened_categories.append(idx)
+
+            def exec(self) -> int:
+                return int(QDialog.DialogCode.Rejected)
+
+        monkeypatch.setattr(main_window_module, "SettingsDialog", _SpySettingsDialog)
+        action_buttons = window.terms_view.empty_card._action_host.findChildren(QPushButton)
+        assert [b.text() for b in action_buttons] == [strings.ACTION_OPEN_DICTIONARY_SETTINGS]
+        action_buttons[0].click()
+        assert opened_categories == [3]
+
+        # Once the local dictionary becomes ready, both views refresh out of the unconfigured state.
+        asyncio.run(bootstrap.update())
+        window._sync_after_dictionary_change()
+        assert window.terms_view.search_button.isEnabled() is True
+        assert window.terms_view.empty_card.title_text == strings.EMPTY_TERMS_TITLE
+        assert window.status_view.refresh_button.isEnabled() is True
+        assert window.status_view._empty_card.title_text == strings.EMPTY_STATUS_TITLE
     finally:
         window.close()

@@ -144,6 +144,7 @@ class SettingsDialog(QDialog):
         self._validator = validator
         self._dictionary_bootstrap = dictionary_bootstrap
         self._stored_custom_profile = config.llm_provider_preset
+        self._llm_key_origin: str | None = None
         self.credential_modified = False
         self.llm_credential_modified = False
         self._dict_task: asyncio.Task | None = None
@@ -560,6 +561,7 @@ class SettingsDialog(QDialog):
         self.llm_provider_combo.currentIndexChanged.connect(self._on_llm_provider_changed)
         self.llm_base_url_edit.textChanged.connect(self._on_llm_base_url_changed)
         self.llm_model_edit.textChanged.connect(self._on_llm_model_changed)
+        self.llm_api_key_edit.textChanged.connect(self._on_llm_api_key_changed)
 
         is_remote = config.is_remote_mode
         self.mode_remote_radio.setChecked(is_remote)
@@ -720,11 +722,26 @@ class SettingsDialog(QDialog):
         # when it is currently reporting a validation error.
         self.connection_card.setVisible((not is_direct) or self.base_url_error.is_showing())
 
+    def _clear_llm_key_for_origin_change(self, *, force: bool = False) -> None:
+        """Drop a pending typed API key when switching provider or endpoint origin."""
+        if not self.llm_api_key_edit.text():
+            self._llm_key_origin = None
+            return
+        current_origin = credential_origin(self.llm_base_url_edit.text())
+        if force or (
+            self._llm_key_origin is not None and current_origin != self._llm_key_origin
+        ):
+            self.llm_api_key_edit.blockSignals(True)
+            self.llm_api_key_edit.clear()
+            self.llm_api_key_edit.blockSignals(False)
+            self._llm_key_origin = None
+
     def _on_llm_provider_changed(self) -> None:
         key = str(self.llm_provider_combo.currentData() or "deepseek")
         spec = provider_preset_spec(key)
         known_urls = {p.default_base_url for p in LLM_PROVIDER_PRESETS}
         known_models = {p.default_model for p in LLM_PROVIDER_PRESETS}
+        previous_origin = credential_origin(self.llm_base_url_edit.text())
         if key != "custom":
             self.llm_base_url_edit.setText(spec.default_base_url)
             self.llm_model_edit.setText(spec.default_model)
@@ -733,17 +750,28 @@ class SettingsDialog(QDialog):
                 self.llm_base_url_edit.clear()
             if self.llm_model_edit.text().strip() in known_models:
                 self.llm_model_edit.clear()
+        new_origin = credential_origin(self.llm_base_url_edit.text())
+        if new_origin != previous_origin or key == "custom":
+            self._clear_llm_key_for_origin_change(force=True)
         self._refresh_llm_key_status()
 
     def _on_llm_base_url_changed(self) -> None:
         self.llm_base_url_error.clear()
         mark_field_invalid(self.llm_base_url_edit, False)
+        self._clear_llm_key_for_origin_change()
         self.llm_key_banner.clear()
         self._refresh_llm_key_status()
 
     def _on_llm_model_changed(self) -> None:
         self.llm_model_error.clear()
         mark_field_invalid(self.llm_model_edit, False)
+
+    def _on_llm_api_key_changed(self) -> None:
+        if self.llm_api_key_edit.text().strip():
+            if self._llm_key_origin is None:
+                self._llm_key_origin = credential_origin(self.llm_base_url_edit.text())
+        else:
+            self._llm_key_origin = None
 
     def _llm_credential_origin(self) -> str | None:
         candidate = self.llm_base_url_edit.text().strip()

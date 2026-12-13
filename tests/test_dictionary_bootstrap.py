@@ -284,12 +284,15 @@ def test_cancel_signal_stops_bootstrap_before_building_terms(tmp_path: Path) -> 
     import threading
 
     fetch_entered = threading.Event()
+    observed_cancel = threading.Event()
     release_fetch = threading.Event()
     terms_built: list[Path] = []
     progress_states: list[str] = []
 
     def blocking_fetcher(destination: Path, *, cancel_event: threading.Event):
         fetch_entered.set()
+        if cancel_event.wait(timeout=5.0):
+            observed_cancel.set()
         release_fetch.wait(timeout=5.0)
         destination.mkdir(parents=True, exist_ok=True)
         (destination / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
@@ -312,10 +315,11 @@ def test_cancel_signal_stops_bootstrap_before_building_terms(tmp_path: Path) -> 
         task = asyncio.create_task(svc.update())
         await asyncio.to_thread(fetch_entered.wait, 5.0)
         task.cancel()
-        release_fetch.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        # Wait for the underlying thread task to unwind completely.
+        # Wait until the worker thread actually observed cancel_event before releasing.
+        assert await asyncio.to_thread(observed_cancel.wait, 5.0)
+        release_fetch.set()
         if svc._task is not None:
             await asyncio.gather(svc._task, return_exceptions=True)
 
@@ -324,4 +328,206 @@ def test_cancel_signal_stops_bootstrap_before_building_terms(tmp_path: Path) -> 
     assert terms_built == []
     assert svc.snapshot().state == STATE_UNREADY
     assert svc.snapshot().terms_ready is False
+    assert STATE_CANCELLED in progress_states
+
+
+def test_successful_update_resets_waiters_and_allows_subsequent_cancel(tmp_path: Path) -> None:
+    """Waiters must return to 0 after normal completion so a later cancel still signals."""
+    import threading
+
+    fetch_entered = threading.Event()
+    observed_cancel = threading.Event()
+    call_index = 0
+
+    def fetcher(destination: Path, *, cancel_event: threading.Event):
+        nonlocal call_index
+        call_index += 1
+        if call_index == 2:
+            fetch_entered.set()
+            if cancel_event.wait(timeout=5.0):
+                observed_cancel.set()
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+        return SimpleNamespace(game_version="9.9.9")
+
+    svc = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        source_fetcher=fetcher,
+        terms_builder=_terms_builder,
+        knowledge_builder=_knowledge_builder,
+    )
+
+    async def scenario() -> None:
+        first = await svc.update()
+        assert first.state == STATE_READY
+        assert svc._active_update is None
+
+        second_task = asyncio.create_task(svc.update(force=True))
+        await asyncio.to_thread(fetch_entered.wait, 5.0)
+        second_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second_task
+        assert await asyncio.to_thread(observed_cancel.wait, 5.0)
+        if svc._task is not None:
+            await asyncio.gather(svc._task, return_exceptions=True)
+
+    asyncio.run(scenario())
+    assert observed_cancel.is_set() is True
+
+
+def test_shared_update_cancels_only_when_last_waiter_cancels(tmp_path: Path) -> None:
+    """Cancelling one caller of a shared update must not abort other active waiters."""
+    import threading
+
+    fetch_entered = threading.Event()
+    release_fetch = threading.Event()
+    seen_cancel_states: list[bool] = []
+
+    def blocking_fetcher(destination: Path, *, cancel_event: threading.Event):
+        fetch_entered.set()
+        release_fetch.wait(timeout=5.0)
+        seen_cancel_states.append(cancel_event.is_set())
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+        return SimpleNamespace(game_version="9.9.9")
+
+    svc = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        source_fetcher=blocking_fetcher,
+        terms_builder=_terms_builder,
+        knowledge_builder=_knowledge_builder,
+    )
+
+    async def scenario() -> None:
+        caller1 = asyncio.create_task(svc.update())
+        await asyncio.to_thread(fetch_entered.wait, 5.0)
+        caller2 = asyncio.create_task(svc.update())
+        await asyncio.sleep(0)
+        assert svc._active_update is not None and svc._active_update.waiters == 2
+
+        caller1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller1
+        # Caller 2 is still waiting, so the generation must stay uncancelled.
+        assert svc._active_update is not None
+        assert svc._active_update.waiters == 1
+        assert svc._active_update.cancelled is False
+        assert svc._active_update.cancel_event.is_set() is False
+
+        release_fetch.set()
+        result = await caller2
+        assert result.state == STATE_READY
+        assert svc._active_update is None
+
+    asyncio.run(scenario())
+    assert seen_cancel_states == [False]
+
+
+def test_retry_after_cancel_starts_fresh_generation_with_uncancelled_event(
+    tmp_path: Path,
+) -> None:
+    """A retry must never join an already-cancelled generation's event."""
+    import threading
+
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    observed_events: list[bool] = []
+    call_count = 0
+
+    def fetcher(destination: Path, *, cancel_event: threading.Event):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            first_entered.set()
+            assert cancel_event.wait(timeout=5.0)
+            release_first.wait(timeout=5.0)
+            observed_events.append(cancel_event.is_set())
+            # Mirror real fetch_pinned_source_http: aborted fetch does not promote source.
+            return SimpleNamespace(game_version="9.9.9")
+        observed_events.append(cancel_event.is_set())
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+        return SimpleNamespace(game_version="9.9.9")
+
+    svc = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        source_fetcher=fetcher,
+        terms_builder=_terms_builder,
+        knowledge_builder=_knowledge_builder,
+    )
+
+    async def scenario() -> None:
+        first_task = asyncio.create_task(svc.update())
+        await asyncio.to_thread(first_entered.wait, 5.0)
+        first_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_task
+        # Start a retry WHILE the cancelled generation is still winding down.
+        retry_task = asyncio.create_task(svc.update())
+        await asyncio.sleep(0)
+        release_first.set()
+        result = await retry_task
+        assert result.state == STATE_READY
+        assert result.terms_ready is True
+
+    asyncio.run(scenario())
+    # Generation 1 saw cancelled=True; generation 2 got a brand-new uncancelled event.
+    assert observed_events == [True, False]
+
+
+def test_http_download_aborts_mid_stream_on_cancel(tmp_path: Path) -> None:
+    """Real fetch_pinned_source_http download aborts chunk-by-chunk when cancelled."""
+    import threading
+    import httpx
+
+    chunk1_delivered = threading.Event()
+    release_chunk2 = threading.Event()
+    chunks_yielded: list[int] = []
+    terms_built: list[Path] = []
+    progress_states: list[str] = []
+
+    class _SlowChunkStream(httpx.SyncByteStream):
+        def __iter__(self):
+            chunks_yielded.append(1)
+            chunk1_delivered.set()
+            yield b'{"k":"v"'
+            release_chunk2.wait(timeout=5.0)
+            chunks_yielded.append(2)
+            yield b"}"
+
+        def close(self) -> None:
+            pass
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, stream=_SlowChunkStream(), request=request)
+    )
+
+    def recording_terms(source: Path, terms_db: Path, **_kwargs) -> int:
+        terms_built.append(terms_db)
+        return 1
+
+    svc = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        http_transport=transport,
+        terms_builder=recording_terms,
+        knowledge_builder=_knowledge_builder,
+        on_progress=lambda p: progress_states.append(p.state),
+    )
+
+    async def scenario() -> None:
+        task = asyncio.create_task(svc.update())
+        assert await asyncio.to_thread(chunk1_delivered.wait, 5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release_chunk2.set()
+        if svc._task is not None:
+            await asyncio.gather(svc._task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+    assert terms_built == []
+    assert svc.snapshot().state == STATE_UNREADY
+    assert svc.snapshot().terms_ready is False
+    assert not svc.active_path.exists()
     assert STATE_CANCELLED in progress_states

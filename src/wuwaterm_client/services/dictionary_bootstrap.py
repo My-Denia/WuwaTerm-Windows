@@ -42,10 +42,12 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from ..config import app_data_dir
 
@@ -83,6 +85,60 @@ class DictionaryImportError(DictionaryBootstrapError):
 
 class _UpdateCancelled(Exception):
     """Internal signal raised at cancellation checkpoints inside a worker thread."""
+
+
+class _CancellableStream(httpx.SyncByteStream):
+    """Wrap an HTTP response stream so each chunk checks ``cancel_event``."""
+
+    def __init__(self, inner: httpx.SyncByteStream, cancel_event: threading.Event) -> None:
+        self._inner = inner
+        self._cancel_event = cancel_event
+
+    def __iter__(self) -> Iterator[bytes]:
+        if self._cancel_event.is_set():
+            raise _UpdateCancelled
+        for chunk in self._inner:
+            if self._cancel_event.is_set():
+                raise _UpdateCancelled
+            yield chunk
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+class _CancellableTransport(httpx.BaseTransport):
+    """Wrap an httpx transport so each request and response chunk can abort immediately."""
+
+    def __init__(self, inner: httpx.BaseTransport, cancel_event: threading.Event) -> None:
+        self._inner = inner
+        self._cancel_event = cancel_event
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if self._cancel_event.is_set():
+            raise _UpdateCancelled
+        response = self._inner.handle_request(request)
+        if self._cancel_event.is_set():
+            response.close()
+            raise _UpdateCancelled
+        return httpx.Response(
+            status_code=response.status_code,
+            headers=response.headers,
+            stream=_CancellableStream(response.stream, self._cancel_event),
+            extensions=response.extensions,
+        )
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+@dataclass
+class _ActiveUpdate:
+    """State for one generation of a background dictionary update."""
+
+    task: asyncio.Task[DictionarySnapshot]
+    cancel_event: threading.Event
+    waiters: int = 0
+    cancelled: bool = False
 
 
 @dataclass(frozen=True)
@@ -145,6 +201,7 @@ class DictionaryBootstrapService:
         source_fetcher: Callable[[Path], Any] | None = None,
         terms_builder: Callable[..., int] | None = None,
         knowledge_builder: Callable[..., Any] | None = None,
+        http_transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._data_dir = Path(data_dir) if data_dir is not None else _default_data_dir()
         self._profile_name = profile_name
@@ -153,14 +210,13 @@ class DictionaryBootstrapService:
         self._source_fetcher = source_fetcher
         self._terms_builder = terms_builder
         self._knowledge_builder = knowledge_builder
+        self._http_transport = http_transport
         self._lock = threading.Lock()
         # One writer at a time: an update and an import both create revision
         # directories and republish the pointer, and they may run in two
         # different worker threads.
         self._write_lock = threading.Lock()
-        self._task: asyncio.Task | None = None
-        self._cancel_event: threading.Event | None = None
-        self._update_waiters = 0
+        self._active_update: _ActiveUpdate | None = None
         self._snapshot = self._read_active()
 
     # -- Paths -------------------------------------------------------------
@@ -188,13 +244,22 @@ class DictionaryBootstrapService:
 
     # -- Reading state -----------------------------------------------------
 
+    @property
+    def _task(self) -> asyncio.Task[DictionarySnapshot] | None:
+        active = self._active_update
+        return active.task if active is not None else None
+
     def snapshot(self) -> DictionarySnapshot:
         with self._lock:
             return self._snapshot
 
     def is_updating(self) -> bool:
-        task = self._task
-        return task is not None and not task.done()
+        active = self._active_update
+        return (
+            active is not None
+            and not active.task.done()
+            and not active.cancelled
+        )
 
     def add_progress_listener(self, callback: ProgressCallback) -> None:
         with self._lock:
@@ -356,8 +421,20 @@ class DictionaryBootstrapService:
             return self._source_fetcher(destination)
         from wuwaterm.data_source import fetch_pinned_source_http
 
+        base_transport = (
+            self._http_transport
+            if self._http_transport is not None
+            else httpx.HTTPTransport()
+        )
+        transport = (
+            _CancellableTransport(base_transport, cancel_event)
+            if cancel_event is not None
+            else base_transport
+        )
         return fetch_pinned_source_http(
-            destination, profile_name=self._profile_name
+            destination,
+            profile_name=self._profile_name,
+            transport=transport,
         )
 
     def _build_terms(
@@ -407,48 +484,71 @@ class DictionaryBootstrapService:
     def cancel_update(self) -> bool:
         """Signal the active background dictionary update to stop cleanly.
 
-        Returns ``True`` if an update was in flight and received the signal.
+        Returns ``True`` if a live update was in flight and received the signal.
         """
-        with self._lock:
-            event = self._cancel_event
-        if event is None:
+        active = self._active_update
+        if active is None or active.task.done():
             return False
-        event.set()
+        active.cancelled = True
+        active.cancel_event.set()
         return True
 
     async def update(self, *, force: bool = False) -> DictionarySnapshot:
         """Fetch, build and publish the pinned revision.
 
-        One update runs at a time; a second caller joins the running one
-        instead of starting a parallel build over the same files. Cancelling
-        the last active caller propagates the cancellation signal to the
-        worker thread instead of stranding an uncontrolled background build.
+        One non-cancelled update runs at a time; concurrent callers join the
+        same generation and share its waiter count. If the last active caller
+        cancels, that generation's cancellation event is signalled without
+        affecting other generations; a retry never joins an already-cancelled
+        generation and waits for the cancelled worker to unwind before starting
+        a fresh generation.
+
+        Cancellation boundary:
+        - Network download (``fetch_pinned_source_http``): aborted in real time
+          at every HTTP request and streamed response chunk.
+        - Local SQLite builds (``build_database_atomic`` /
+          ``build_knowledge_database_atomic``): checked immediately before and
+          after each build stage and before publishing ``active.json``, so a
+          cancelled update never publishes or overwrites ``active.json``.
         """
-        task = self._task
-        if task is None or task.done():
-            cancel_event = threading.Event()
-            with self._lock:
-                self._cancel_event = cancel_event
-            task = asyncio.ensure_future(
-                asyncio.to_thread(self._update_blocking, force, cancel_event)
-            )
-            self._task = task
-        self._update_waiters += 1
+        while True:
+            current = self._active_update
+            if current is not None and not current.task.done() and current.cancelled:
+                # A previous generation was cancelled and is still unwinding its
+                # worker thread / write lock. Never join a cancelled generation;
+                # wait for it to finish cleanly, then start a fresh generation.
+                try:
+                    await asyncio.shield(current.task)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+                continue
+            if current is None or current.task.done():
+                cancel_event = threading.Event()
+                task = asyncio.ensure_future(
+                    asyncio.to_thread(self._update_blocking, force, cancel_event)
+                )
+                active = _ActiveUpdate(task=task, cancel_event=cancel_event)
+                self._active_update = active
+            else:
+                active = current
+            break
+
+        active.waiters += 1
+        caller_cancelled = False
         try:
-            return await asyncio.shield(task)
+            return await asyncio.shield(active.task)
         except asyncio.CancelledError:
-            self._update_waiters = max(0, self._update_waiters - 1)
-            if self._update_waiters == 0:
-                self.cancel_update()
+            caller_cancelled = True
             raise
-        else:
-            self._update_waiters = max(0, self._update_waiters - 1)
         finally:
-            if self._task is task and task.done():
-                self._task = None
-                with self._lock:
-                    if self._cancel_event is not None and self._task is None:
-                        self._cancel_event = None
+            active.waiters = max(0, active.waiters - 1)
+            if caller_cancelled and active.waiters == 0 and not active.task.done():
+                active.cancelled = True
+                active.cancel_event.set()
+            if self._active_update is active and active.task.done():
+                self._active_update = None
 
     @staticmethod
     def _check_cancelled(cancel_event: threading.Event) -> None:
@@ -648,7 +748,17 @@ class DictionaryBootstrapService:
             source_game_version=game_version,
             pinned_commit=pinned_commit,
         )
-        provenance = self._fetch_source(source_dir, cancel_event=cancel_event)
+        try:
+            provenance = self._fetch_source(source_dir, cancel_event=cancel_event)
+        except _UpdateCancelled:
+            raise
+        except Exception:
+            # Core's ``fetch_pinned_source_http`` wraps non-DataSourceError
+            # transport exceptions in ``DataSourceError``; recognize an abort
+            # caused by our cancel_event as cancellation rather than an error.
+            if cancel_event is not None and cancel_event.is_set():
+                raise _UpdateCancelled from None
+            raise
         if cancel_event is not None:
             self._check_cancelled(cancel_event)
         raw_game = getattr(provenance, "game_version", None)

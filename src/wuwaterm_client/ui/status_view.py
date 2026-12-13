@@ -77,12 +77,14 @@ class StatusView(QWidget):
         parent: QWidget | None = None,
         *,
         on_enter_token: "object | None" = None,
+        on_open_dictionary_settings: "object | None" = None,
     ) -> None:
         super().__init__(parent)
         # See TermsView: the credential dialog belongs to the window, so the
         # "enter a new token" action the dispatch table assigns to a rejected
         # credential can only be offered if the window hands down a way in.
         self._on_enter_token = on_enter_token
+        self._on_open_dictionary_settings = on_open_dictionary_settings
         self._api_client = api_client
         self._task: asyncio.Task | None = None
         # Every refresh carries the generation it began in, and writes nothing
@@ -334,14 +336,13 @@ class StatusView(QWidget):
             )
         self.credential_status_value.setText(credential_status)
 
-    def _apply_endpoint_state(self) -> None:
-        """Refuse to offer a request this client would refuse to send.
+    def refresh_for_dictionary_state(self) -> None:
+        """Refresh empty card and controls when local dictionary readiness changes."""
+        self._apply_empty_state()
+        self._apply_endpoint_state()
 
-        The transport still answers `not_configured` underneath - that is the
-        guarantee. Disabling the button is noise reduction on top of it, so
-        the owner is not invited to press something whose only outcome is an
-        error they have already been told about above.
-        """
+    def _apply_endpoint_state(self) -> None:
+        """Refuse to offer a request this client would refuse to send."""
         configured = self._api_client.is_configured
         busy_manual = (
             self._task is not None
@@ -349,9 +350,12 @@ class StatusView(QWidget):
             and (not self._active_silent or self._pending_manual_feedback)
         )
         self.refresh_button.setEnabled(configured and not busy_manual)
-        self.refresh_button.setToolTip(
-            "" if configured else strings.TOOLTIP_NEEDS_ENDPOINT
+        unconfigured_tip = (
+            strings.TOOLTIP_NEEDS_LOCAL_DICTIONARY
+            if isinstance(self._api_client, LocalCoreClient)
+            else strings.TOOLTIP_NEEDS_ENDPOINT
         )
+        self.refresh_button.setToolTip("" if configured else unconfigured_tip)
 
     def _apply_empty_state(self) -> None:
         """Whichever of the three empty states is true, and never the card and
@@ -361,11 +365,23 @@ class StatusView(QWidget):
             self._service_card.setVisible(True)
             return
         if not self._api_client.is_configured:
-            # This state is local and must not trigger a service request.
-            self._empty_card.set_content(
-                strings.EMPTY_STATUS_UNCONFIGURED_TITLE,
-                strings.EMPTY_UNCONFIGURED_SUBTITLE,
-            )
+            if isinstance(self._api_client, LocalCoreClient):
+                action = (
+                    (strings.ACTION_OPEN_DICTIONARY_SETTINGS, self._on_open_dictionary_settings)
+                    if callable(self._on_open_dictionary_settings)
+                    else None
+                )
+                self._empty_card.set_content(
+                    strings.EMPTY_STATUS_UNCONFIGURED_TITLE,
+                    strings.EMPTY_DIRECT_DICTIONARY_SUBTITLE,
+                    action,
+                )
+            else:
+                # This state is local and must not trigger a service request.
+                self._empty_card.set_content(
+                    strings.EMPTY_STATUS_UNCONFIGURED_TITLE,
+                    strings.EMPTY_UNCONFIGURED_SUBTITLE,
+                )
         elif self._endpoint_changed:
             self._empty_card.set_content(
                 strings.ENDPOINT_CHANGED_TITLE,

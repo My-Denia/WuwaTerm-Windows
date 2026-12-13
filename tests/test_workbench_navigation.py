@@ -411,6 +411,12 @@ def test_the_status_bar_counts_the_manuscript_switches_scroll_sync_and_opens_the
         window._refresh_status_bar()
         text = window.document_stats_label.full_text()
         assert strings.STATUS_BAR_CHARS.format(source="3", target="11") in text
+        # Default mode is direct: uninitialized local dictionary reports its direct status.
+        assert window.mode_switch_button.text() == strings.WORKBENCH_MODE_DIRECT
+        assert window.dictionary_label.full_text() == strings.STATUS_BAR_LOCAL_DICT_UNREADY
+        # Remote mode keeps the remote unqueried dictionary wording.
+        assert window.switch_mode("remote") is True
+        assert window.mode_switch_button.text() == strings.WORKBENCH_MODE_REMOTE
         assert window.dictionary_label.full_text() == strings.STATUS_BAR_DICTIONARY_UNKNOWN
         assert window.scroll_sync_button.text() == strings.STATUS_BAR_SCROLL_SYNC_ON
         window.scroll_sync_button.click()

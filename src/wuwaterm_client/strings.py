@@ -1425,7 +1425,13 @@ FIRST_RUN_DIRECT_API_KEY_PLACEHOLDER = "在此粘贴模型 API Key"
 FIRST_RUN_DIRECT_EXISTING_KEY_NOTE = "该模型端点已保存 API Key；留空将沿用已保存密钥，或输入新密钥覆盖。"
 FIRST_RUN_DIRECT_TEST_BUTTON = "测试连通并准备词库"
 FIRST_RUN_DIRECT_TESTING_MESSAGE = "正在验证模型 API 连通性…"
-FIRST_RUN_DIRECT_TEST_SUCCESS = "模型连通正常（{model}）。"
+FIRST_RUN_DIRECT_TEST_SUCCESS = "模型端点与指定模型均确认可用（{model}）。"
+FIRST_RUN_DIRECT_TEST_MODEL_NOT_FOUND = (
+    "模型端点可连通，但在返回的模型列表中未找到「{model}」，请检查模型名称。"
+)
+FIRST_RUN_DIRECT_TEST_ENDPOINT_REACHABLE = (
+    "模型端点可连通（端点未返回标准模型列表，未单独确认该模型名称）。"
+)
 FIRST_RUN_DIRECT_TEST_AUTH_ERROR = "模型 API Key 被拒绝（HTTP {status}），请检查密钥与权限。"
 FIRST_RUN_DIRECT_TEST_HTTP_ERROR = "模型端点返回异常状态（HTTP {status}），请检查接口地址与模型名称。"
 FIRST_RUN_DIRECT_TEST_OFFLINE = "无法连接到模型端点，请检查网络或接口地址。"
@@ -1498,5 +1504,11 @@ SETTINGS_DICTIONARY_IMPORT_FILTER = "SQLite 词库文件 (*.db);;所有文件 (*
 SETTINGS_DICTIONARY_IMPORT_SUCCESS = "已导入本地词库（修订 {revision}），源文件未被修改。"
 SETTINGS_DICTIONARY_IMPORT_FAILED = "无法导入词库：{error}"
 SETTINGS_DICTIONARY_MANAGE_LINK = "前往「本地词库」管理与导入…"
+
+EMPTY_DIRECT_DICTIONARY_SUBTITLE = (
+    "本机直连模式尚未准备本地官方词库。请初始化或更新本地词库，或在设置中导入已有 terms.db。"
+)
+TOOLTIP_NEEDS_LOCAL_DICTIONARY = "本机直连模式尚未准备本地词库；请先初始化词库或导入 terms.db。"
+ACTION_OPEN_DICTIONARY_SETTINGS = "准备或导入本地词库"
 
 
