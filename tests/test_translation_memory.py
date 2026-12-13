@@ -933,14 +933,18 @@ def test_a_pass_answers_a_repeated_segment_the_same_way_every_time(tmp_path):
 
 def test_few_shot_references_prefer_exact_then_masked_then_similar(store):
     store.add("打开宝箱获得奖励", "Open the chest to claim the reward", "en")
-    store.add("打开宝箱并领取奖励", "Open the chest and claim the reward", "en")
+    store.add("请打开宝箱获得奖励", "Please open the chest to claim the reward", "en")
+    store.add("打开宝箱获得奖励吧", "Open the chest and claim the reward!", "en")
     store.add("击败敌人获得经验值", "Defeat enemies to gain EXP", "en")
     refs = store.select_tm_few_shot_references("打开宝箱获得奖励", "en")
-    assert refs[0] == {
-        "source": "打开宝箱获得奖励",
-        "target": "Open the chest to claim the reward",
-        "match_kind": "normalized",
-    }
+    # Exact first, then genuinely-similar candidates (Jaccard >= 0.35) ordered
+    # by descending similarity; the unrelated confirmed pair never appears.
+    assert [ref["source"] for ref in refs] == [
+        "打开宝箱获得奖励",
+        "请打开宝箱获得奖励",
+        "打开宝箱获得奖励吧",
+    ]
+    assert [ref["match_kind"] for ref in refs] == ["normalized", "similar", "similar"]
     assert len(refs) <= 3
 
 
@@ -965,3 +969,35 @@ def test_few_shot_references_respect_direction_and_wire_caps(store):
         {"source": "同一句", "target": "Same sentence", "match_kind": "normalized"}
     ]
     assert store.select_tm_few_shot_references("完全无关的内容啊", "en") == ()
+
+
+def test_few_shot_cache_invalidates_on_own_and_other_connection_writes(tmp_path):
+    """WAL writes must not leave a stale few-shot index behind.
+
+    The cache is keyed by the instance write version plus main/-wal stats:
+    a write through this instance, through a second instance keeping a read
+    connection open, and a clear must all take effect on the next selection.
+    """
+    path = tmp_path / "tm.sqlite3"
+    store = tm.TranslationMemory(path, clock=lambda: STAMP)
+    store.add("打开宝箱获得奖励", "Open the chest to claim the reward", "en")
+    assert store.select_tm_few_shot_references("打开宝箱获得奖励", "en")
+
+    other = tm.TranslationMemory(path, clock=lambda: STAMP)
+    with store._read_connection() as held:
+        assert held is not None  # second reader stays open across the writes
+        other.add("新的已确认句", "A brand-new confirmed line", "en")
+        refs = store.select_tm_few_shot_references("新的已确认句", "en")
+        assert refs == (
+            {
+                "source": "新的已确认句",
+                "target": "A brand-new confirmed line",
+                "match_kind": "normalized",
+            },
+        )
+        other.clear()
+        assert store.select_tm_few_shot_references("打开宝箱获得奖励", "en") == ()
+
+    store.add("又一句确认译文", "Another confirmed line", "en")
+    refs = store.select_tm_few_shot_references("又一句确认译文", "en")
+    assert refs and refs[0]["target"] == "Another confirmed line"

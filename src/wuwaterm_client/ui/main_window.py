@@ -268,6 +268,9 @@ class MainWindow(QMainWindow):
             translation_memory=open_translation_memory(),
             on_open_settings=self._open_llm_settings,
         )
+        self.manuscript_view.set_send_user_memory_references(
+            self.config.send_user_memory_references
+        )
 
         self.stack = QStackedWidget(self)
         # The pages adapt or scroll internally on a small workspace. Do not
@@ -1708,6 +1711,9 @@ class MainWindow(QMainWindow):
                     error_presentation.SEVERITY_INFO,
                 )
 
+        self.manuscript_view.set_send_user_memory_references(
+            new_config.send_user_memory_references
+        )
         try:
             self.config.save()
         except OSError:

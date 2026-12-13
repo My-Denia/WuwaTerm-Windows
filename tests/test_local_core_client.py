@@ -149,6 +149,81 @@ def test_knowledge_result_is_projected_into_the_wire_shape() -> None:
     assert hit.contexts[0].truncated is True
 
 
+def test_query_knowledge_clears_anchors_on_non_graph_boosted_hits(tmp_path: Path, monkeypatch) -> None:
+    """Through the public path: Core may carry anchors on a non-boosted hit,
+    the client's wire validator must still accept the response."""
+    client = _dictionary_client(tmp_path)
+    result = SimpleNamespace(
+        knowledge_revision="b" * 64,
+        mode_used="lexical",
+        source_provenance=SimpleNamespace(
+            source_profile="profile",
+            source_commit="c" * 40,
+            source_game_version="3.8.0",
+            source_resource_version="3.8.9",
+            source_changelist="1",
+            terms_db_revision="a" * 64,
+        ),
+        hits=(
+            SimpleNamespace(
+                entity_id="character:jiyan",
+                source_surface="忌炎",
+                zh="忌炎",
+                en="Jiyan",
+                entity_type="character",
+                trust_tier="official_authoritative",
+                retrieval_channel="lexical_alias",
+                score=2.5,
+                context_gloss="General",
+                source_file="zh/characters.json",
+                source_id="1001",
+                match_reason=SimpleNamespace(
+                    primary_channel="lexical_alias",
+                    channels=("lexical_alias",),
+                    evidence_kind="surface",
+                    matched_spans=((0, 2),),
+                    graph_boosted=False,
+                    anchor_entity_ids=("faction:midnight-rangers",),
+                ),
+                contexts=(
+                    SimpleNamespace(
+                        context_kind="dialogue",
+                        source_file="zh/story.json",
+                        text_key="k1",
+                        zh_text="中" * 200,
+                        en_text="EN",
+                        truncated=False,
+                    ),
+                ),
+                relations=(),
+            ),
+        ),
+        abstained=False,
+        decision_reason="matched",
+    )
+
+    async def _ready(_runtime) -> bool:
+        return True
+
+    monkeypatch.setattr(client, "_knowledge_ready", _ready)
+    monkeypatch.setattr(
+        "wuwaterm.application.query_domain_knowledge",
+        lambda *_args, **_kwargs: result,
+    )
+
+    async def exercise():
+        parsed = await client.query_knowledge("忌炎")
+        await client.aclose()
+        return parsed
+
+    parsed = asyncio.run(exercise())
+    hit = parsed.hits[0]
+    assert hit.match_reason is not None
+    assert hit.match_reason.graph_boosted is False
+    assert hit.match_reason.anchor_entity_ids == ()
+    assert len(hit.contexts[0].zh_text) == 160
+
+
 def test_every_core_failure_becomes_one_client_error_shape() -> None:
     from wuwaterm.knowledge_runtime import KnowledgeUnavailableError
 

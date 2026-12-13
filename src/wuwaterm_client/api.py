@@ -500,6 +500,10 @@ class ApiClient:
         _require_confidential_endpoint(base_url)
         self._client.base_url = httpx.URL(base_url)
         self._configured = True
+        # Capabilities are per-server: forget the old server's list so a
+        # switch back to an older server cannot inherit user-memory fields
+        # it would reject until its own list is fetched again.
+        self._capabilities = None
 
     def update_timeouts(self, timeout: float, translate_timeout: float) -> None:
         """Apply edited timeouts to the live client.

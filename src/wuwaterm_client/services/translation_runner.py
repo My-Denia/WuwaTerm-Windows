@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -39,49 +38,8 @@ from ..segmentation import (
 )
 from .review_coordinator import QUOTA_CODES
 
-# Lightweight established-rendering fallback patterns, used only when Core's
-# ``wuwaterm.document_anchor`` helpers cannot be imported (HTTP-only installs
-# without the embedded engine). They mirror Core's evidence classes — a
-# speaker label, a book-title span, a quoted Title Case name — at a smaller
-# scale; Core's own harvest always wins when it is importable.
-_SPEAKER_LINE_RE = re.compile(
-    r"^[ \t]*(?:[-*+>]|[0-9]+[.)])?[ \t]*([^:\n：]{1,30}?)[ \t]*[:：][ \t]*(\S.*)$"
-)
-_BOOK_TITLE_RE = re.compile(r"《([^《》\n]{1,40})》")
-_QUOTED_SPAN_RE = re.compile(r"[“\"]([^“”\"\n]{1,40})[”\"]")
-_LATIN_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9'’\-]*")
-_TITLE_CONNECTORS = frozenset({"of", "the", "in", "on", "to", "for", "and"})
-_TITLE_NAME_FUNCTION_WORDS = frozenset(
-    {
-        "a", "an", "and", "are", "as", "at", "be", "but", "by", "do", "does",
-        "for", "from", "he", "her", "his", "i", "if", "in", "is", "it", "my",
-        "not", "of", "on", "or", "our", "she", "that", "the", "their", "they",
-        "this", "to", "was", "we", "were", "when", "while", "with", "you", "your",
-    }
-)
 _ESTABLISHED_MAX_PAIRS = 6
 _ESTABLISHED_SIDE_SCALARS = 60
-
-
-def _is_title_case_name(span: str) -> bool:
-    """A >=2-word English Title Case proper-name shape (fallback evidence)."""
-    if any("\u4e00" <= char <= "\u9fff" for char in span):
-        return False
-    tokens = _LATIN_TOKEN_RE.findall(span)
-    if not 2 <= len(tokens) <= 6:
-        return False
-    for index, token in enumerate(tokens):
-        if "'" in token or "’" in token:
-            return False
-        folded = token.casefold()
-        if index in (0, len(tokens) - 1):
-            if not token[0].isupper() or folded in _TITLE_NAME_FUNCTION_WORDS:
-                return False
-        elif folded in _TITLE_CONNECTORS:
-            continue
-        elif not token[0].isupper() or folded in _TITLE_NAME_FUNCTION_WORDS:
-            return False
-    return True
 
 
 TRANSLATION_RESUMABLE = ("paused", "failed")
@@ -121,6 +79,11 @@ class Translation:
     tm_game_version: str | None = None
     tm_model_calls: int = 0
     tm_baseline_requests: int = 0
+    # Established renderings accumulated by this run. Carried on the cursor
+    # so a paused/failed run resumed later keeps what earlier pieces
+    # established; a fresh Translation (new task, or the basis changed so
+    # the cursor is discarded) starts empty.
+    established: tuple[tuple[str, str], ...] = ()
 
 
 class TranslationRunner:
@@ -164,6 +127,8 @@ class TranslationRunner:
         # The two texts the last partial-prefix answer was computed from, and that
         # answer (see resumable_partial_prefix): identity-compared, never mutated.
         self._partial_prefix_cache: tuple[str, str, Any] | None = None
+        # Extracted anchor bases keyed by (segments, index); see _anchor_base.
+        self._anchor_base_cache: dict[tuple[tuple[str, ...], int], dict[str, Any]] = {}
 
     @property
     def _api_client(self) -> Any:
@@ -278,6 +243,19 @@ class TranslationRunner:
         except ValueError:
             return "auto"
 
+    def _memory_authorized(self) -> bool:
+        """Whether the user opted in to sending local memory content.
+
+        Default-off and fail-closed: a host without the switch (older hosts,
+        test doubles) counts as not authorized, so personal termbase entries
+        and confirmed memory pairs are never attached unless the user
+        explicitly turned the switch on.
+        """
+        getter = getattr(self.host, "send_user_memory_references", None)
+        if not callable(getter):
+            return False
+        return bool(getter())
+
     def _include_prompt_references(self) -> bool:
         getter = getattr(self.host, "include_prompt_references", None)
         return bool(getter()) if callable(getter) else False
@@ -318,10 +296,11 @@ class TranslationRunner:
 
     # -- user-memory-context-v1 assembly -----------------------------------
     #
-    # Everything below is read-only prompt background gated on the
-    # ``user-memory-context-v1`` capability: it never locks a term, never
-    # skips the model and never changes a payload that predates the
-    # capability (no fields are added at all then).
+    # Everything below is read-only prompt background. The document anchor
+    # needs the ``user-memory-context-v1`` capability (plus context); local
+    # termbase/memory content additionally needs the user's explicit,
+    # default-off authorization. Nothing here locks a term, skips the
+    # model, or changes a payload that predates the capability.
 
     def _termbase_entries(self) -> list[Mapping[str, Any]]:
         getter = getattr(self.host, "termbase_entries", None)
@@ -432,44 +411,36 @@ class TranslationRunner:
             "established_renderings": renderings,
         }
 
-    def _fallback_document_anchor(
-        self, segments: Sequence[str], index: int, established: Sequence[tuple[str, str]]
-    ) -> dict[str, Any]:
-        """Topic/heading-only anchor when Core's extractor is unavailable."""
-        heading_re = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$")
-        topic = ""
-        for segment in segments[:8]:
-            for line in segment.splitlines():
-                match = heading_re.match(line)
-                if match is not None and match.group(1) == "#":
-                    topic = match.group(2).strip()
-                    break
-            if topic:
-                break
-        if not topic:
-            for segment in segments[: min(index, 8)]:
-                for line in segment.splitlines():
-                    candidate = line.strip().lstrip("#").strip()
-                    if candidate:
-                        topic = candidate
-                        break
-                if topic:
-                    break
-        heading = ""
-        for segment in reversed(list(segments[:index])):
-            for line in reversed(segment.splitlines()):
-                match = heading_re.match(line)
-                if match is not None:
-                    heading = match.group(2).strip()
-                    break
-            if heading:
-                break
-        return {
-            "topic": topic,
-            "section_heading": heading,
-            "active_entities": (),
-            "established_renderings": tuple(established),
+    def _anchor_base(
+        self, segments: Sequence[str], index: int
+    ) -> dict[str, Any] | None:
+        """Core's extracted base anchor (topic/heading/entities), cached.
+
+        The pinned Core is the only implementation of this extraction: when
+        ``wuwaterm.document_anchor`` cannot be imported there is no anchor at
+        all, never a local re-implementation that can drift from how the
+        server reads the same fields.
+        """
+        key = (tuple(segments), index)
+        cache = self._anchor_base_cache
+        if key in cache:
+            return cache[key]
+        try:
+            from wuwaterm.document_anchor import extract_document_anchor
+        except ImportError:
+            return None
+        anchor = extract_document_anchor(list(segments), index)
+        data = anchor.as_prompt_dict()
+        base: dict[str, Any] = {
+            "topic": data.get("topic", ""),
+            "section_heading": data.get("section_heading", ""),
+            "active_entities": tuple(data.get("active_entities") or ()),
+            "established_renderings": (),
         }
+        if len(cache) > 16:
+            cache.clear()
+        cache[key] = base
+        return base
 
     def _document_anchor(
         self,
@@ -480,17 +451,12 @@ class TranslationRunner:
     ) -> dict[str, Any] | None:
         if not segments or not 0 <= index < len(segments):
             return None
-        data: Any = None
-        try:
-            from wuwaterm.document_anchor import extract_document_anchor
-
-            anchor = extract_document_anchor(
-                list(segments), index, established_renderings=tuple(established)
-            )
-            data = anchor.as_prompt_dict()
-        except Exception:
-            data = self._fallback_document_anchor(segments, index, established)
-        return self._trim_document_anchor(data)
+        base = self._anchor_base(segments, index)
+        if base is None:
+            return None
+        merged = dict(base)
+        merged["established_renderings"] = tuple(established)
+        return self._trim_document_anchor(merged)
 
     def _harvest_established(
         self,
@@ -505,8 +471,8 @@ class TranslationRunner:
 
         Prompt-reference pairs verified present on both sides (locked,
         dictionary and personal terms) come first, then Core's deterministic
-        harvest (speaker labels, book-title spans, Title Case names); the
-        fallback below mirrors those evidence classes at a smaller scale.
+        harvest (speaker labels, book-title spans, Title Case names) from the
+        pinned ``wuwaterm.document_anchor`` — the only harvest implementation.
         First rendering per source wins; at most six pairs are kept.
         """
         accumulated: list[tuple[str, str]] = list(already)[:_ESTABLISHED_MAX_PAIRS]
@@ -539,40 +505,16 @@ class TranslationRunner:
                     add(item.source, target_side)
         try:
             from wuwaterm.document_anchor import extract_established_renderings
-
-            harvested = extract_established_renderings(
-                source_text,
-                target_text,
-                official_pairs=tuple(official_pairs),
-                already_established=tuple(accumulated),
-            )
-            for pair in harvested:
-                add(pair[0], pair[1])
+        except ImportError:
             return tuple(accumulated)
-        except Exception:
-            pass
-        source_lines = source_text.splitlines()
-        target_lines = target_text.splitlines()
-        if len(source_lines) != len(target_lines):
-            return tuple(accumulated)
-        for src_line, tgt_line in zip(source_lines, target_lines, strict=True):
-            src_speaker = _SPEAKER_LINE_RE.match(src_line)
-            tgt_speaker = _SPEAKER_LINE_RE.match(tgt_line)
-            if src_speaker is not None and tgt_speaker is not None:
-                label = src_speaker.group(1).strip().strip("“”「」『』《》\"'").strip()
-                if label and not any(ch in label for ch in "，。；！？,.!?;"):
-                    add(label, tgt_speaker.group(1).strip().strip("“”「」『』《》\"'").strip())
-            src_books = [m.group(1).strip() for m in _BOOK_TITLE_RE.finditer(src_line)]
-            tgt_books = [m.group(1).strip() for m in _BOOK_TITLE_RE.finditer(tgt_line)]
-            if len(src_books) == 1 and len(tgt_books) == 1:
-                add(src_books[0], tgt_books[0])
-                continue
-            src_quoted = [m.group(1).strip() for m in _QUOTED_SPAN_RE.finditer(src_line)]
-            tgt_quoted = [m.group(1).strip() for m in _QUOTED_SPAN_RE.finditer(tgt_line)]
-            if len(src_quoted) == 1 and len(tgt_quoted) == 1 and (
-                _is_title_case_name(src_quoted[0]) or _is_title_case_name(tgt_quoted[0])
-            ):
-                add(src_quoted[0], tgt_quoted[0])
+        harvested = extract_established_renderings(
+            source_text,
+            target_text,
+            official_pairs=tuple(official_pairs),
+            already_established=tuple(accumulated),
+        )
+        for pair in harvested:
+            add(pair[0], pair[1])
         return tuple(accumulated)
 
     def _build_translation_context(
@@ -584,6 +526,7 @@ class TranslationRunner:
         before: dict[str, str] | None,
         precedents: list[dict[str, Any]],
         memory_on: bool = False,
+        authorized: bool = False,
         source_text: str = "",
         direction: str = "",
         segments: Sequence[str] = (),
@@ -600,10 +543,11 @@ class TranslationRunner:
                 ctx["precedents"] = precedents
             if knowledge_on:
                 ctx["retrieval_mode"] = retrieval_mode
-        if memory_on:
-            # Personal termbase and confirmed memory are assembled per piece:
-            # matches are against this piece's source text only. The anchor
-            # carries whatever earlier pieces of this run established.
+        # Local-store content (personal termbase, confirmed memory) requires
+        # BOTH the capability and the user's explicit, default-off opt-in.
+        # The document anchor is built from the manuscript being translated
+        # itself, so it follows context_on + capability alone.
+        if memory_on and authorized:
             glossary = self._user_glossary_references(source_text, direction) if source_text else []
             if glossary:
                 ctx["user_glossary_references"] = glossary
@@ -612,14 +556,14 @@ class TranslationRunner:
             )
             if memory_references:
                 ctx["memory_references"] = memory_references
-            if segment_index is not None:
-                anchor = self._document_anchor(
-                    segments=segments,
-                    index=segment_index,
-                    established=tuple(established_renderings),
-                )
-                if anchor is not None:
-                    ctx["document_anchor"] = anchor
+        if context_on and memory_on and segment_index is not None:
+            anchor = self._document_anchor(
+                segments=segments,
+                index=segment_index,
+                established=tuple(established_renderings),
+            )
+            if anchor is not None:
+                ctx["document_anchor"] = anchor
         return ctx or None
 
     def _translation_ui(self) -> None:
@@ -1242,6 +1186,7 @@ class TranslationRunner:
             tm_game_version=base_run.tm_game_version,
             tm_model_calls=base_run.tm_model_calls,
             tm_baseline_requests=base_run.tm_baseline_requests,
+            established=base_run.established,
         )
         self.translate_run, self.translate_state = run, "retrying" if retry else "waiting"
         self.translate_task = asyncio.ensure_future(self.run_batch_untranslated(run))
@@ -1258,6 +1203,8 @@ class TranslationRunner:
             prompt_refs_on = knowledge.CAPABILITY_PROMPT_REFERENCES in capabilities
             want_prompt_refs = prompt_refs_on and self._include_prompt_references()
             memory_on = knowledge.CAPABILITY_USER_MEMORY_CONTEXT in capabilities
+            authorized = self._memory_authorized()
+            anchor_on = context_on and memory_on
             retrieval_mode = self._retrieval_mode()
             payload = self._edits.payload
             candidates = (
@@ -1266,7 +1213,21 @@ class TranslationRunner:
                 else []
             )
             doc_prompt_refs: list[knowledge.PromptReferences] = []
-            established: tuple[tuple[str, str], ...] = ()
+            established = run.established
+            # Anchor segments and their position map are built once per run:
+            # the source side does not change as translations are written, so
+            # per-pair rescans only repeated the same segmentation work.
+            anchor_segments: list[str] = []
+            anchor_index_by_start: dict[int, int] = {}
+            if anchor_on:
+                initial_pairs = self._alignment.current_pairs(payload)
+                anchor_segments = [
+                    payload["source"][p.source.core_start:p.source.core_end]
+                    for p in initial_pairs
+                ]
+                anchor_index_by_start = {
+                    p.source.core_start: index for index, p in enumerate(initial_pairs)
+                }
             last_request_id: str | None = None
             last_kind = "llm"
             template = strings.MANUSCRIPT_TRANSLATE_RETRYING if run.retry else strings.MANUSCRIPT_TRANSLATING
@@ -1283,17 +1244,7 @@ class TranslationRunner:
                     continue
                 ctx_previous = self._alignment.adjacent_before_context(payload, pairs, pair)
                 pair_source = run.source[pair.source.core_start:pair.source.core_end]
-                anchor_segments = [
-                    payload["source"][p.source.core_start:p.source.core_end] for p in pairs
-                ]
-                anchor_index = next(
-                    (
-                        index
-                        for index, candidate in enumerate(pairs)
-                        if candidate.source.core_start == pair.source.core_start
-                    ),
-                    None,
-                )
+                anchor_index = anchor_index_by_start.get(pair.source.core_start)
                 pieces = segment_text(pair_source, SEGMENT_LIMIT)
                 self.host.report_status(template.format(index=run.batch_done + 1, total=run.batch_total))
                 translated_parts: list[str] = []
@@ -1324,10 +1275,11 @@ class TranslationRunner:
                         before=before,
                         precedents=precedents,
                         memory_on=memory_on,
+                        authorized=authorized,
                         source_text=core,
                         direction=run.direction,
                         segments=anchor_segments,
-                        segment_index=anchor_index,
+                        segment_index=anchor_index if anchor_on else None,
                         established_renderings=established,
                     )
                     run.tm_model_calls += 1
@@ -1351,7 +1303,7 @@ class TranslationRunner:
                     if isinstance(refs, knowledge.PromptReferences):
                         seg_prompt_refs.append(refs)
                         doc_prompt_refs.append(refs)
-                    if memory_on:
+                    if anchor_on:
                         established = self._harvest_established(
                             core,
                             result.text,
@@ -1359,6 +1311,7 @@ class TranslationRunner:
                             references=refs if isinstance(refs, knowledge.PromptReferences) else None,
                             already=established,
                         )
+                        run.established = established
                 if generation != self.translate_generation:
                     return
                 if not self.translation_basis_unchanged(run):
@@ -1487,6 +1440,8 @@ class TranslationRunner:
             prompt_refs_on = knowledge.CAPABILITY_PROMPT_REFERENCES in capabilities
             want_prompt_refs = prompt_refs_on and self._include_prompt_references()
             memory_on = knowledge.CAPABILITY_USER_MEMORY_CONTEXT in capabilities
+            authorized = self._memory_authorized()
+            anchor_on = context_on and memory_on
             retrieval_mode = self._retrieval_mode()
             payload = self._edits.payload
             candidates = (
@@ -1496,7 +1451,12 @@ class TranslationRunner:
             )
             # Anchor segments: the manuscript's pairs when this run has one,
             # otherwise this run's own piece cores (whole-text / tail runs).
-            if pair is not None:
+            # Built once per run (and only when the anchor will be sent).
+            if not anchor_on:
+                anchor_segments = []
+                anchor_index = None
+                piece_anchor_indexes = {}
+            elif pair is not None:
                 anchor_pairs = self._alignment.current_pairs(payload)
                 anchor_segments = [
                     payload["source"][p.source.core_start:p.source.core_end]
@@ -1524,7 +1484,7 @@ class TranslationRunner:
                     if piece.core_end > piece.core_start:
                         piece_anchor_indexes[piece_position] = ordinal
                         ordinal += 1
-            established: tuple[tuple[str, str], ...] = ()
+            established = run.established
             collected_refs: list[knowledge.PromptReferences] = []
             last_request_id: str | None = None
             last_kind = "llm"
@@ -1554,13 +1514,14 @@ class TranslationRunner:
                     before=before,
                     precedents=precedents,
                     memory_on=memory_on,
+                    authorized=authorized,
                     source_text=core,
                     direction=run.direction,
                     segments=anchor_segments,
                     segment_index=(
-                        anchor_index
-                        if pair is not None
-                        else piece_anchor_indexes.get(position)
+                        (anchor_index if pair is not None else piece_anchor_indexes.get(position))
+                        if anchor_on
+                        else None
                     ),
                     established_renderings=established,
                 )
@@ -1580,7 +1541,7 @@ class TranslationRunner:
                 refs = getattr(result, "prompt_references", None)
                 if isinstance(refs, knowledge.PromptReferences):
                     collected_refs.append(refs)
-                if memory_on:
+                if anchor_on:
                     established = self._harvest_established(
                         core,
                         result.text,
@@ -1588,6 +1549,7 @@ class TranslationRunner:
                         references=refs if isinstance(refs, knowledge.PromptReferences) else None,
                         already=established,
                     )
+                    run.established = established
         except ClientError as exc:
             if generation == self.translate_generation:
                 if exc.code == ERROR_CANCELLED:

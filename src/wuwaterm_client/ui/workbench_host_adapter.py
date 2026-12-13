@@ -98,6 +98,10 @@ class _WorkbenchHostAdapter(WorkbenchHost):
     def include_prompt_references(self) -> bool:
         return self._view.retrieval_bar.include_prompt_references()
 
+    def send_user_memory_references(self) -> bool:
+        """The explicit, default-off authorization to send local memory content."""
+        return bool(self._view.retrieval_bar.send_user_memory_references())
+
     def termbase_entries(self) -> list:
         """The person's own termbase entries, for user-memory-context-v1.
 

@@ -749,7 +749,11 @@ class TranslationMemory:
         self.path = Path(path) if path is not None else default_tm_path()
         self._clock = clock
         # (cache key, (eligible, grams, gram index)) for select_tm_few_shot_references.
+        # Keyed by this instance's write version plus the main/-wal file stats,
+        # so a write through this instance or through another connection
+        # (WAL sidecar included) invalidates instead of serving stale pairs.
         self._few_shot_cache: Any = None
+        self._few_shot_version = 0
         # A refused or unreadable file is kept as it is: ``error`` says why and
         # every read is empty until the person replaces the file or clears it.
         self.error: TmError | OSError | None = None
@@ -811,6 +815,11 @@ class TranslationMemory:
             connection.close()
 
     def _write_connection(self) -> sqlite3.Connection:
+        # Every write path goes through here: retire the few-shot index now,
+        # before the write lands, so no later read can serve pre-write pairs
+        # (the WAL sidecar stat in the key covers other connections).
+        self._few_shot_cache = None
+        self._few_shot_version = getattr(self, "_few_shot_version", 0) + 1
         self.path.parent.mkdir(parents=True, exist_ok=True)
         connection = self._connect()
         try:
@@ -1239,11 +1248,22 @@ class TranslationMemory:
         self, direction: str, terms: str | None, game: str | None
     ) -> tuple[list[TmEntry], dict[int, set[str]], dict[str, list[int]]]:
         """Eligible entries plus their gram inverted index, cached per file stat."""
-        try:
-            stat = self.path.stat()
-            signature: tuple[int, int] | None = (stat.st_mtime_ns, stat.st_size)
-        except OSError:
-            signature = None
+        def _sig(path: Path) -> tuple[int, int] | None:
+            try:
+                stat = path.stat()
+            except OSError:
+                return None
+            return (stat.st_mtime_ns, stat.st_size)
+
+        # WAL commits land in the -wal sidecar and may leave the main file
+        # untouched, so both stats (plus this instance's write version)
+        # belong to the key; a checkpoint moves bytes between the two and
+        # changes at least one signature either way.
+        signature = (
+            getattr(self, "_few_shot_version", 0),
+            _sig(self.path),
+            _sig(self.path.with_name(self.path.name + "-wal")),
+        )
         cache_key = (direction, terms, game, signature)
         cached = getattr(self, "_few_shot_cache", None)
         if cached is not None and cached[0] == cache_key:

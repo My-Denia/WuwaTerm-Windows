@@ -253,6 +253,29 @@ def _require_non_blank(value: Any, field: str, maximum: int) -> str:
     return text
 
 
+def _require_core_text(value: Any, field: str, maximum: int) -> str:
+    """Text held to Core's own rule: no isolated surrogate, no NUL, bounded.
+
+    Newlines, carriage returns and tabs are legal content here (a confirmed
+    memory pair or a glossary note is ordinary multi-line text), exactly as
+    Core's schemas accept them; only ``\x00`` and surrogates are refused.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"{field} is not a string")
+    if _has_surrogate(value) or "\x00" in value:
+        raise ValueError(f"{field} contains a surrogate or NUL")
+    if len(value) > maximum:
+        raise ValueError(f"{field} exceeds {maximum} scalars")
+    return value
+
+
+def _require_core_non_blank(value: Any, field: str, maximum: int) -> str:
+    text = _require_core_text(value, field, maximum)
+    if not text.strip():
+        raise ValueError(f"{field} must not be blank")
+    return text
+
+
 def _require_nullable_non_blank(value: Any, field: str, maximum: int = 256) -> str | None:
     if value is None:
         return None
@@ -301,18 +324,18 @@ def _validated_user_glossary_references(value: Any) -> list[dict[str, Any]]:
             raise ValueError(f"{name} has unexpected or missing keys")
         out.append(
             {
-                "id": _require_non_blank(obj["id"], f"{name}.id", MAX_GLOSSARY_ID_SCALARS),
-                "source": _require_non_blank(
+                "id": _require_core_non_blank(obj["id"], f"{name}.id", MAX_GLOSSARY_ID_SCALARS),
+                "source": _require_core_non_blank(
                     obj["source"], f"{name}.source", MAX_GLOSSARY_SOURCE_SCALARS
                 ),
-                "target": _require_non_blank(
+                "target": _require_core_non_blank(
                     obj["target"], f"{name}.target", MAX_GLOSSARY_TARGET_SCALARS
                 ),
                 "direction": _require_enum(
                     obj["direction"], USER_GLOSSARY_DIRECTIONS, f"{name}.direction"
                 ),
                 "kind": _require_enum(obj["kind"], USER_GLOSSARY_KINDS, f"{name}.kind"),
-                "note": _require_no_control(
+                "note": _require_core_text(
                     obj.get("note", ""), f"{name}.note", MAX_GLOSSARY_NOTE_SCALARS
                 ),
             }
@@ -324,10 +347,10 @@ def _validated_document_anchor(value: Any) -> dict[str, Any]:
     obj = _require_mapping(value, "document_anchor")
     if not set(obj.keys()).issubset(_DOCUMENT_ANCHOR_KEYS):
         raise ValueError("document_anchor has unexpected keys")
-    topic = _require_no_control(
+    topic = _require_core_text(
         obj.get("topic", ""), "document_anchor.topic", MAX_DOCUMENT_ANCHOR_TOPIC_SCALARS
     )
-    heading = _require_no_control(
+    heading = _require_core_text(
         obj.get("section_heading", ""),
         "document_anchor.section_heading",
         MAX_DOCUMENT_ANCHOR_HEADING_SCALARS,
@@ -336,7 +359,7 @@ def _validated_document_anchor(value: Any) -> dict[str, Any]:
     if not isinstance(raw_entities, list) or len(raw_entities) > MAX_DOCUMENT_ANCHOR_ENTITIES:
         raise ValueError("document_anchor.active_entities must be a list of at most 8 entries")
     entities = [
-        _require_no_control(
+        _require_core_text(
             entity, "document_anchor.active_entities[]", MAX_DOCUMENT_ANCHOR_ENTITY_SCALARS
         )
         for entity in raw_entities
@@ -353,10 +376,10 @@ def _validated_document_anchor(value: Any) -> dict[str, Any]:
         pair_obj = _require_exact_keys(pair, _RENDERING_KEYS, name)
         renderings.append(
             {
-                "source": _require_non_blank(
+                "source": _require_core_non_blank(
                     pair_obj["source"], f"{name}.source", MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS
                 ),
-                "target": _require_non_blank(
+                "target": _require_core_non_blank(
                     pair_obj["target"], f"{name}.target", MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS
                 ),
             }
@@ -386,10 +409,10 @@ def _validated_memory_references(value: Any) -> list[dict[str, Any]]:
         name = f"memory_references[{index}]"
         obj = _require_exact_keys(item, _MEMORY_REFERENCE_KEYS, name)
         entry = {
-            "source": _require_non_blank(
+            "source": _require_core_non_blank(
                 obj["source"], f"{name}.source", MAX_MEMORY_REFERENCE_SIDE_SCALARS
             ),
-            "target": _require_non_blank(
+            "target": _require_core_non_blank(
                 obj["target"], f"{name}.target", MAX_MEMORY_REFERENCE_SIDE_SCALARS
             ),
             "match_kind": _require_enum(

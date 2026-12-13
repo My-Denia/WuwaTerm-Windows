@@ -310,7 +310,7 @@ def test_retrieval_control_bar_and_prompt_references_panel(qapp) -> None:
     )
     panel.set_record(record, stale=False)
     assert not panel.isHidden()
-    assert set(panel.group_frames.keys()) == {"locked_term", "dictionary_reference", "domain_knowledge"}
+    assert set(panel.group_frames.keys()) == set(knowledge.PROMPT_REFERENCE_KINDS)
     assert not panel.truncated_banner.isHidden()
     assert panel.stale_badge.isHidden()
     assert panel.stale_banner.isHidden()

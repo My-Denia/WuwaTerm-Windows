@@ -1249,7 +1249,7 @@ class FirstRunDialog(QDialog):
         # snapshot render while downloading shows the live counts.
         if progress.state == STATE_DOWNLOADING and progress.fraction is not None:
             self._download_detail = progress.message or ""
-        elif progress.state != STATE_CANCELLED:
+        else:
             self._download_detail = ""
         if progress.state == STATE_CANCELLED:
             self.dictionary_progress.stop()

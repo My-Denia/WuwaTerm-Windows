@@ -250,6 +250,10 @@ class DictionaryBootstrapService:
         self._profile_name = profile_name
         self._on_progress = on_progress
         self._progress_listeners: list[ProgressCallback] = []
+        # Download-progress throttling state (see _download_progress).
+        self._last_download_key: tuple[int, int] | None = None
+        self._last_download_message = ""
+        self._last_download_at = 0.0
         self._source_fetcher = source_fetcher
         self._terms_builder = terms_builder
         self._knowledge_builder = knowledge_builder
@@ -505,6 +509,20 @@ class DictionaryBootstrapService:
             if total > 0
             else f"{megabytes:.1f} MB"
         )
+        # Core fires this per downloaded chunk (thousands of calls); emit only
+        # when the file counts change, at completion, or at most about ten
+        # times a second when the rendered readout actually changed. Progress
+        # listeners are Qt-bridged label updates — unthrottled, they would
+        # flood the event loop for the whole download.
+        now = time.monotonic()
+        files_changed = (done, total) != self._last_download_key
+        completed = total > 0 and done >= total
+        if not files_changed and not completed:
+            if now - self._last_download_at < 0.1 or message == self._last_download_message:
+                return
+        self._last_download_key = (done, total)
+        self._last_download_message = message
+        self._last_download_at = now
         self._emit_progress(
             BootstrapProgress(
                 state=STATE_DOWNLOADING, message=message, fraction=fraction

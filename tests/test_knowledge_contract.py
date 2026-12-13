@@ -536,6 +536,33 @@ def test_translation_context_validates_user_memory_fields() -> None:
             }
         )
 
+    # Multi-line confirmed text is ordinary content (Core's rule): newlines,
+    # carriage returns and tabs pass; only NUL/surrogates are refused.
+    multiline = knowledge.validate_translation_context(
+        {
+            "user_glossary_references": [
+                {**glossary_entry, "note": "第一行备注\n第二行"}
+            ],
+            "memory_references": [
+                {
+                    "source": "第一行\n第二行\r\n第三行",
+                    "target": "Line one\nLine two\t(tab)",
+                    "match_kind": "normalized",
+                }
+            ],
+            "document_anchor": {"topic": "标题\n副题"},
+        }
+    )
+    assert multiline["memory_references"][0]["source"].startswith("第一行\n")
+    with pytest.raises(ValueError, match="surrogate or NUL"):
+        knowledge.validate_translation_context(
+            {
+                "memory_references": [
+                    {"source": "坏\x00文本", "target": "Bad", "match_kind": "similar"}
+                ]
+            }
+        )
+
 
 def test_prompt_references_accept_user_glossary_and_memory_kinds() -> None:
     payload = _prompt_references_payload()
@@ -641,6 +668,48 @@ def test_api_translate_strips_user_memory_fields_without_the_capability() -> Non
     _run(_client(new_handler), new_scenario)
     assert sent_new[-1]["context"]["user_glossary_references"][0]["source"] == "今汐"
     assert sent_new[-1]["context"]["memory_references"][0]["match_kind"] == "masked"
+
+
+def test_api_client_forgets_capabilities_when_the_address_changes() -> None:
+    sent: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(
+                200,
+                json={
+                    "api_version": "v1",
+                    "capabilities": ["translation-context-v1", "user-memory-context-v1"],
+                    "request_id": "req-caps",
+                },
+            )
+        sent.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "kind": "llm",
+                "text": "Jinhsi",
+                "direction": "en",
+                "dictionary_miss": False,
+                "request_id": "req-tr",
+            },
+        )
+
+    context = {
+        "retrieval_mode": "auto",
+        "memory_references": [{"source": "开门", "target": "Open", "match_kind": "masked"}],
+    }
+
+    async def scenario(client: ApiClient) -> None:
+        await client.get_capabilities()
+        await client.translate("今汐", to="en", context=dict(context))
+        client.update_base_url("https://other.example.invalid")
+        await client.translate("今汐", to="en", context=dict(context))
+
+    _run(_client(handler), scenario)
+    assert sent[0]["context"].get("memory_references")
+    # After the switch the old server's capability list no longer applies.
+    assert sent[1]["context"] == {"retrieval_mode": "auto"}
 
 
 # -- ApiClient.query_knowledge & 503 handling ------------------------------
@@ -872,6 +941,7 @@ def test_translation_runner_assembles_user_memory_context_and_harvests() -> None
         before=None,
         precedents=[],
         memory_on=True,
+        authorized=True,
         source_text="今汐走进酒馆。",
         direction="en",
         segments=segments,
@@ -885,6 +955,46 @@ def test_translation_runner_assembles_user_memory_context_and_harvests() -> None
         {"source": "岁主", "target": "Sentinel"}
     ]
     assert "memory_references" not in ctx  # no memory attached to this runner
+
+    # The three authorization/capability behaviors: local-store content needs
+    # BOTH the capability and the explicit opt-in; the manuscript-derived
+    # anchor follows context + capability alone; without the capability
+    # nothing new is attached at all.
+    unauthorized = runner._build_translation_context(
+        context_on=True,
+        knowledge_on=False,
+        retrieval_mode="auto",
+        before=None,
+        precedents=[],
+        memory_on=True,
+        authorized=False,
+        source_text="今汐走进酒馆。",
+        direction="en",
+        segments=segments,
+        segment_index=1,
+        established_renderings=(("岁主", "Sentinel"),),
+    )
+    assert unauthorized is not None
+    assert "user_glossary_references" not in unauthorized
+    assert unauthorized["document_anchor"]["established_renderings"] == [
+        {"source": "岁主", "target": "Sentinel"}
+    ]
+
+    no_capability = runner._build_translation_context(
+        context_on=True,
+        knowledge_on=False,
+        retrieval_mode="auto",
+        before=None,
+        precedents=[],
+        memory_on=False,
+        authorized=True,
+        source_text="今汐走进酒馆。",
+        direction="en",
+        segments=segments,
+        segment_index=1,
+        established_renderings=(("岁主", "Sentinel"),),
+    )
+    assert no_capability is None
 
     legacy = runner._build_translation_context(
         context_on=True,
@@ -910,6 +1020,8 @@ def test_translation_runner_assembles_user_memory_context_and_harvests() -> None
         already=(),
     )
     assert ("今汐", "Jinhsi") in harvested
+    # A host without the authorization switch is unauthorized by default.
+    assert runner._memory_authorized() is False
 
 
 # -- TranslationRunner capability-gated retrieval_mode & prompt_references -

@@ -879,6 +879,27 @@ def test_download_progress_reports_files_bytes_and_fraction(
     assert downloads[2].fraction == 1.0
 
 
+def test_download_progress_is_throttled_between_file_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Per-chunk callbacks collapse; file changes and completion still emit."""
+    import wuwaterm.data_source as data_source_module
+
+    def fake_fetch(destination, *, profile_name=None, transport=None, on_progress=None):
+        assert on_progress is not None
+        for chunk in range(20):
+            on_progress(12, 33, chunk * 1024 * 1024)
+        on_progress(33, 33, 48 * 1024 * 1024)
+        return SimpleNamespace(game_version="3.9.0")
+
+    monkeypatch.setattr(data_source_module, "fetch_pinned_source_http", fake_fetch)
+    seen: list = []
+    svc = DictionaryBootstrapService(data_dir=tmp_path / "data", on_progress=seen.append)
+    svc._fetch_source(tmp_path / "source")
+    messages = [p.message for p in seen if p.state == STATE_DOWNLOADING]
+    assert messages == ["12/33 · 0.0 MB", "33/33 · 48.0 MB"]
+
+
 def test_per_update_mirror_prefix_override_does_not_mutate_confirmed_default(
     tmp_path: Path,
 ) -> None:
