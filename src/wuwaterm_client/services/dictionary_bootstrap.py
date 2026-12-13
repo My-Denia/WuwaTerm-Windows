@@ -1081,7 +1081,7 @@ class DictionaryBootstrapService:
             except BaseException:
                 os.close(descriptor)
                 raise
-            with source.open("rb") as reader, writer:
+            with writer, source.open("rb") as reader:
                 shutil.copyfileobj(reader, writer)
                 writer.flush()
                 os.fsync(writer.fileno())

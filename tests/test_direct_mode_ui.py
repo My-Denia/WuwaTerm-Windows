@@ -1024,7 +1024,15 @@ def test_first_run_dialog_disables_both_continue_actions_during_async_offline_im
     source_terms = tmp_path / "offline" / "terms.db"
     source_terms.parent.mkdir(parents=True)
     source_terms.write_bytes(b"async-offline-terms")
-    bootstrap = _make_bootstrap(tmp_path)
+    fetch_calls: list[Path] = []
+
+    def tracking_fetcher(dest: Path):
+        fetch_calls.append(dest)
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+        return SimpleNamespace(game_version="3.9.0")
+
+    bootstrap = _make_bootstrap(tmp_path, fetcher=tracking_fetcher)
 
     async def scenario() -> None:
         nonlocal should_fail
@@ -1034,17 +1042,23 @@ def test_first_run_dialog_disables_both_continue_actions_during_async_offline_im
             assert dialog.continue_button.isEnabled() is True
             assert dialog.local_only_button.isEnabled() is True
 
-            # 1. Success path: both buttons stay disabled while async import runs.
+            # 1. Success path: both buttons stay disabled while async import runs,
+            #    and online bootstrap triggers are ignored while importing.
             dialog.import_dictionary_file(source_terms)
             assert await asyncio.to_thread(import_entered.wait, 5.0)
             assert dialog.continue_button.isEnabled() is False
             assert dialog.local_only_button.isEnabled() is False
             assert dialog.dictionary_import_button.isEnabled() is False
 
-            # Direct handler calls are also ignored while import is in flight.
+            # Direct handler calls and online bootstrap triggers are ignored while importing.
             dialog._on_local_only_clicked()
             dialog._on_continue_clicked()
+            dialog._on_retry_bootstrap_clicked()
+            dialog._maybe_start_dictionary_bootstrap()
             assert dialog.result() != QDialog.DialogCode.Accepted
+            assert dialog._bootstrap_task is None
+            assert dialog.bootstrap_started() is False
+            assert fetch_calls == []
 
             release_import.set()
             assert dialog._import_task is not None

@@ -1109,6 +1109,8 @@ class FirstRunDialog(QDialog):
         return self._dictionary_bootstrap
 
     def _maybe_start_dictionary_bootstrap(self) -> None:
+        if self._importing_dictionary:
+            return
         bootstrap = self._dictionary_bootstrap
         if bootstrap is None:
             return
