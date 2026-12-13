@@ -199,3 +199,36 @@ def test_migrate_legacy_token_once_per_origin(fake_keyring) -> None:
     assert credentials.read_token() is None
     assert credentials.read_token(origin="https://server-b.example") is None
     assert credentials.migrate_legacy_token("https://server-a.example") is False
+
+
+# -- the direct-mode model key has its own slot ----------------------------
+
+
+def test_llm_api_key_is_isolated_from_the_device_token(fake_keyring) -> None:
+    origin = "https://models.example.invalid"
+    credentials.store_token("wtd1.device.secret", origin="https://server.example.invalid")
+    credentials.store_llm_api_key("sk-model", origin=origin)
+
+    assert credentials.read_llm_api_key(origin=origin) == "sk-model"
+    assert credentials.has_llm_api_key(origin=origin) is True
+    # Neither credential is visible through the other's slot.
+    assert credentials.read_token(origin="https://server.example.invalid") == "wtd1.device.secret"
+    assert credentials.read_token(origin=origin) is None
+    assert credentials.read_llm_api_key(origin="https://server.example.invalid") is None
+
+
+def test_llm_api_key_refuses_an_originless_slot(fake_keyring) -> None:
+    assert credentials.read_llm_api_key(origin=None) is None
+    assert credentials.has_llm_api_key(origin=None) is False
+    credentials.delete_llm_api_key(origin=None)  # nothing to forget is success
+    with pytest.raises(ValueError):
+        credentials.store_llm_api_key("sk-model", origin=None)
+
+
+def test_llm_api_key_can_be_deleted_once(fake_keyring) -> None:
+    origin = "https://models.example.invalid"
+    credentials.store_llm_api_key("sk-model", origin=origin)
+    credentials.delete_llm_api_key(origin=origin)
+    assert credentials.read_llm_api_key(origin=origin) is None
+    # Deleting again is not an error.
+    credentials.delete_llm_api_key(origin=origin)

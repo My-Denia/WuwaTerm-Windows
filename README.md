@@ -11,7 +11,7 @@
 
 当前版本 **0.14.0**（下载步骤以它为例；历次已发布版本的发布日期与资产见下文「发布」一节的发布记录）。客户端有自己的版本号，与服务端的版本号分开走。自 `0.7.0` 以来新增：
 
-- **0.14.0**（#93–#95）：未配置或缺少设备令牌时在工作台展示内联连接引导卡，并提供含连接测试的一步式 Core 服务器地址与设备令牌配对向导，保留「暂不连接」离线编辑（#93）；接入共享 Core Rust 原生文本内核 `_wuwaterm_text_kernel` 负责 `segmentation-v1` / `segmentation-v1-gaps` 与 UTF-16 坐标转换（#94），并将 Layer 1 确定性结构核查（`structure-check-v1`）下沉至本机执行（0 HTTP 请求、离线可用、不消耗审校额度），同步修复 `build.ps1` 与构建文档的 PowerShell 通配符传参（#95）；将 `KERNEL_SOURCE_COMMIT` 与 `cp311-abi3-win_amd64` wheel 安装指引对齐至 Core `v0.22.0`（`ce6c97d2a0bfc1a0ab38373970025e939c6c6778`）。
+- **0.14.0**（#93–#95）：未配置或缺少设备令牌时在工作台展示内联连接引导卡，并提供含连接测试的一步式 Core 服务器地址与设备令牌配对向导，保留「暂不连接」离线编辑（#93）；接入共享 Core Rust 原生文本内核 `_wuwaterm_text_kernel` 负责 `segmentation-v1` / `segmentation-v1-gaps` 与 UTF-16 坐标转换（#94），并将 Layer 1 确定性结构核查（`structure-check-v1`）下沉至本机执行（0 HTTP 请求、离线可用、不消耗审校额度），同步修复 `build.ps1` 与构建文档的 PowerShell 通配符传参（#95）；将 `KERNEL_SOURCE_COMMIT` 与 `cp311-abi3-win_amd64` wheel 安装指引对齐至 Core `v0.23.0`（`42c113a4a90bc3582a7a8d428fd315bf776b25e5`）。
 
 - **0.13.0**（#90、#91）：原生 Qt 工作台接入 Core `v0.20.0` 的 `POST /v1/reviews/targets`（`targeted-review-v1`）与 `POST /v1/reviews/repair-preview`（`targeted-repair-v1`）定向复核与单段修复预览 UI，按风险优先级标记重点复核段落并在应用语义候选修复前预检结构与数值归属风险（#90，MY-490）；新增 `.github/actions/setup-windows-env` 并将 `windows-build.yml` 关键路径并行拆分为 2 路测试分片、并行 `1x`/`1.5x` 离屏截图与独立打包作业及 `build and test` 汇总门禁（#91，Windows CI 耗时从 5m44s 降至 2m25s，降耗 58%）。
 - **0.12.0**（#83–#88）：修复 PySide6 6.12.1 下 `ImCursorRectangle` / `ImAnchorRectangle` 视口坐标双重偏移回归（改为直接从 `cursorRect()` 经 `viewport().mapTo(self, ...)` 映射，在 PySide6 6.12.0 与 6.12.1 均保持 0 px 偏移），并将锁定依赖升至 `PySide6 6.12.1`、`httpx 0.29.0` 与 `PyYAML 6.0.4`（#87）；`contracts/sources.json` 固定契约源码经 Core 0.18.0 与 Web 0.9.1（#83）后将 Core pin 与全部 23 项追踪文件哈希对齐到 Core `v0.20.0`（`696efffd5fcf7e6a68bb92246e38311e02faf867`，#88）；每次提交编辑后第二层语义审校列表只重绘一次并拆分工作台宿主适配器与术语报告模块（#84、#86）；翻译记忆单次稿件匹配共用一条 SQLite 只读连接且每个键只查一次，并按 `_RANK` 优先级顺序读取候选（#85）。
@@ -22,7 +22,7 @@
 - **0.7.1**（#58、#59）：修复打开稿件后无改动保存丢失 `progress.current` 的问题。
 - **0.7.0**（#51–#55）：编辑正文时只让被改动波及的段落对应失效，撤销保留最近 50 步；两侧编辑器同步滚动、键盘导航、光标跟随、五种审校状态图标与底部状态栏；本机术语表「我的术语(参考)」（`wuwaterm-termbase-v1`）；稿件格式 `wuwaterm-manuscript-v5`、缺口配对 `segmentation-v1-gaps`、按需运行的格式与数字核查（`structure-check-v1`）以及单独列出的「可能是角色名的单字」（`ambiguous-mention-v1`）。
 
-`contracts/sources.json` 固定的契约源码为 Core `0.20.0` 发布准备提交（`696efffd`，#455）与 Web `0.9.1` 的发布提交（`0f220b3f`）。Core 这一跳新增 `POST /v1/reviews/targets`、`POST /v1/reviews/repair-preview` 与 `CapabilitiesResponseBody` 里的 `targeted-review-v1`、`targeted-repair-v1` 两个能力名，并将 `GET /readyz` 的 200 响应模型改为 `ReadyResponseBody`（前两项能力自 0.13.0 起已接入工作台，`GET /readyz` 本客户端不使用），没有删除或改动在用的响应结构；`/v1/*` 这组路径和下述 `api_version` 不变。稿件格式在 `v1` 至 `v4` 之外新增 `v5`，0.6.6 打不开 v5 稿件。
+`contracts/sources.json` 固定的契约源码现为 Core `0.23.0` 发布准备提交（`42c113a4`）与 Web `0.9.1` 的发布提交（`0f220b3f`）。Core 这一跳只改动了 `docs/api/openapi.json` 的字节，`/v1/*` 这组路径和下述 `api_version` 不变，也没有删除或改动在用的响应结构。稿件格式在 `v1` 至 `v4` 之外新增 `v5`，0.6.6 打不开 v5 稿件。
 
 这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
 `GET /v1/meta` 回复里的 `api_version` 字段。稿件审校还需要服务端支持 `review-v2`;语义审校和翻译
@@ -591,7 +591,7 @@ Windows 凭据,找到 WuwaTerm 条目并删除(每个服务器地址一条)。
 - `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：先从固定 Core 提交编译并安装 `_wuwaterm_text_kernel`，再运行固定的 Core、Web 源码下的纯稿件与契约测试文件。
 - `Windows build and contracts`（`windows-build.yml`）：由 `native-wheel` 从固定 Core 提交构建并校验 `_wuwaterm_text_kernel` wheel，随后并行运行 `test (1/2)` 与 `test (2/2)`（`windows-latest`、`uv sync --locked`、安装原生内核 wheel 与完整 `pytest` 套件）、`screenshots`（离屏工作台截图）、`package`（`uv build --no-cache` 与制品检查、`build.ps1` PyInstaller 打包、ZIP 校验与解压自检、构建残留检查），并由汇总门禁 `build and test` 确认全部通过。
 
-下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再安装匹配的共享原生文本内核 `_wuwaterm_text_kernel`（`uv sync --locked` 不会从 PyPI 安装该原生扩展，固定 Core 提交见 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `ce6c97d2a0bfc1a0ab38373970025e939c6c6778`）：
+下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再安装匹配的共享原生文本内核 `_wuwaterm_text_kernel`（`uv sync --locked` 不会从 PyPI 安装该原生扩展，固定 Core 提交见 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `42c113a4a90bc3582a7a8d428fd315bf776b25e5`）：
 
 ```powershell
 uv sync --locked --python 3.12 --extra dev --extra build
@@ -599,7 +599,7 @@ uv sync --locked --python 3.12 --extra dev --extra build
 
 接着二选一安装匹配的 `cp311-abi3-win_amd64` wheel 并校验 `SOURCE_COMMIT`：
 
-1. 从对应 Core Release（`My-Denia/WuwaTerm` `v0.22.0`）直接下载预编译的 `wuwaterm_text_kernel-0.1.0-cp311-abi3-win_amd64.whl`（SHA-256 `bb105a4ee46cbc26747a7b4554ae12f069d34cf6a27a9ad125a9692d28c73fea`）并安装：
+1. 从对应 Core Release（`My-Denia/WuwaTerm` `v0.23.0`）直接下载预编译的 `wuwaterm_text_kernel-0.1.0-cp311-abi3-win_amd64.whl`（SHA-256 `e156a4a913c3b35f769a91c0b2a79a04b14d73ae8b611adcb4496c67c2999083`）并安装：
 
 ```powershell
 uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .\wuwaterm_text_kernel-*-cp311-abi3-win_amd64.whl).FullName
@@ -609,13 +609,19 @@ uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Ge
 
 ```powershell
 git clone --no-checkout https://github.com/My-Denia/WuwaTerm .kernel-source\core
-git -C .kernel-source\core checkout ce6c97d2a0bfc1a0ab38373970025e939c6c6778
-$env:WUWATERM_KERNEL_SOURCE_COMMIT = "ce6c97d2a0bfc1a0ab38373970025e939c6c6778"
+git -C .kernel-source\core checkout 42c113a4a90bc3582a7a8d428fd315bf776b25e5
+$env:WUWATERM_KERNEL_SOURCE_COMMIT = "42c113a4a90bc3582a7a8d428fd315bf776b25e5"
 uv run --no-project --python 3.12 --with maturin==1.16.0 maturin build --locked --release --manifest-path .kernel-source\core\crates\wuwaterm-text-kernel-py\Cargo.toml --interpreter .venv\Scripts\python.exe --out .kernel-source\wheels
 uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .kernel-source\wheels\wuwaterm_text_kernel-*-cp311-abi3-win_amd64.whl).FullName
 ```
 
 安装完成后校验版本一致性，再运行测试与打包：
+
+单机模式还内嵌同一版本的共享 Core 引擎 `wuwaterm`。CI 的 `native-wheel` 作业从同一个固定 Core 提交构建纯 Python wheel 并注入环境；手工复现时从 Core `v0.23.0` Release 下载 `wuwaterm-0.23.0-py3-none-any.whl`（SHA-256 `1d09f63e0236153c5d55b1675e83f2ad2f3ad8b4178aa3cda66a7b66461fa2ca`）后安装：
+
+```powershell
+uv pip install --python .venv\Scripts\python.exe --no-deps (Get-Item .\wuwaterm-0.23.0-py3-none-any.whl).FullName
+```
 
 ```powershell
 .venv\Scripts\python.exe -c "import _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT, (k.SOURCE_COMMIT, s.KERNEL_SOURCE_COMMIT)"

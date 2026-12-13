@@ -12,6 +12,7 @@ they are not imports.
 
 from __future__ import annotations
 
+import pkgutil
 import sys
 from pathlib import Path
 
@@ -166,14 +167,49 @@ def _qt_translation_datas():
 
 QT_TRANSLATION_DATAS = _qt_translation_datas()
 
+# The embedded shared Core engine (direct mode). Its Python modules are
+# collected by name because several are reached only through registry tables
+# and lazy imports, which PyInstaller's static analysis cannot follow; the two
+# data files are read through importlib.resources at run time and a build
+# without them starts fine and fails on the first lookup.
+#
+# No database file may be packaged under any circumstance: terms.db and
+# knowledge.db are built on the owner's machine from the licensed game data,
+# and neither the TextMaps nor the databases are redistributed here.
+import wuwaterm  # noqa: E402  (resolved from the build environment)
+
+CORE_ROOT = Path(wuwaterm.__file__).resolve().parent
+CORE_DATA_FILES = ("cjk_words.txt", "curated_aliases.json")
+CORE_DATAS = [(str(CORE_ROOT / name), "wuwaterm") for name in CORE_DATA_FILES]
+for _source, _target in CORE_DATAS:
+    assert not _source.lower().endswith((".db", ".sqlite", ".sqlite3")), _source
+CORE_HIDDENIMPORTS = [
+    module.name
+    for module in pkgutil.walk_packages(wuwaterm.__path__, prefix="wuwaterm.")
+]
+# ``importlib.metadata.version("wuwaterm")`` backs the version the direct
+# client reports in /meta; without the wheel's metadata in the bundle it
+# would only ever answer "unknown". This spec is also executed outside a
+# PyInstaller environment (a test reads its datas), so the hook import is
+# optional and only a real build carries the metadata.
+try:
+    from PyInstaller.utils.hooks import copy_metadata
+except ImportError:  # pragma: no cover - exercised by the non-build environment
+    CORE_METADATA_DATAS = []
+else:
+    CORE_METADATA_DATAS = copy_metadata("wuwaterm")
+
+
 a = Analysis(
     [str(ENTRY_POINT)],
     pathex=[str(SRC_ROOT)],
     binaries=OPENSSL_BINARIES,
-    datas=RESOURCE_DATAS + ICON_DATAS + QT_TRANSLATION_DATAS,
+    datas=RESOURCE_DATAS + ICON_DATAS + QT_TRANSLATION_DATAS + CORE_DATAS + CORE_METADATA_DATAS,
     hiddenimports=[
         "keyring.backends.Windows",
         "_wuwaterm_text_kernel",
+        "pypinyin",
+        *CORE_HIDDENIMPORTS,
     ],
     hookspath=[],
     hooksconfig={},

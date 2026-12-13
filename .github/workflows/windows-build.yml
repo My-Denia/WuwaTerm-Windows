@@ -91,11 +91,29 @@ jobs:
           test "${#wheels[@]}" -eq 1 && test -f "${wheels[0]}"
           python -m pip install --force-reinstall "${wheels[0]}"
           PYTHONPATH=src python -c 'import os, _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT == os.environ["WUWATERM_KERNEL_SOURCE_COMMIT"], k.SOURCE_COMMIT'
+      # The shared Core engine is embedded, not fetched from an index: build
+      # the pure-Python wheel from the SAME pinned checkout the kernel comes
+      # from, so the two can never disagree about what Core is.
+      - name: Build embedded Core wheel
+        if: steps.pin.outputs.has_native_kernel == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade "build>=1.2,<2"
+          python -m build --wheel --outdir dist-core .kernel-source/core
+          core_wheels=(dist-core/*.whl)
+          test "${#core_wheels[@]}" -eq 1 && test -f "${core_wheels[0]}"
       - uses: actions/upload-artifact@v7
         if: steps.pin.outputs.has_native_kernel == 'true'
         with:
           name: windows-native-kernel-wheel
           path: dist-native/*.whl
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: steps.pin.outputs.has_native_kernel == 'true'
+        with:
+          name: windows-core-wheel
+          path: dist-core/*.whl
           if-no-files-found: error
 
   test:
@@ -116,6 +134,11 @@ jobs:
         with:
           name: windows-native-kernel-wheel
           path: ${{ runner.temp }}/native-wheel
+      - uses: actions/download-artifact@v8
+        if: needs.native-wheel.outputs.has_native_kernel == 'true'
+        with:
+          name: windows-core-wheel
+          path: ${{ runner.temp }}/core-wheel
       - uses: ./.github/actions/setup-windows-env
         with:
           source-commit: ${{ inputs.source_commit }}
@@ -123,6 +146,7 @@ jobs:
           with-contracts: 'true'
           use-cache: 'true'
           native-wheel-dir: ${{ needs.native-wheel.outputs.has_native_kernel == 'true' && format('{0}/native-wheel', runner.temp) || '' }}
+          core-wheel-dir: ${{ needs.native-wheel.outputs.has_native_kernel == 'true' && format('{0}/core-wheel', runner.temp) || '' }}
       - name: Print contract pins (windows, core, web, kernel)
         shell: bash
         env:
@@ -170,6 +194,11 @@ jobs:
         with:
           name: windows-native-kernel-wheel
           path: ${{ runner.temp }}/native-wheel
+      - uses: actions/download-artifact@v8
+        if: needs.native-wheel.outputs.has_native_kernel == 'true'
+        with:
+          name: windows-core-wheel
+          path: ${{ runner.temp }}/core-wheel
       - uses: ./.github/actions/setup-windows-env
         with:
           source-commit: ${{ inputs.source_commit }}
@@ -177,6 +206,7 @@ jobs:
           with-contracts: 'false'
           use-cache: 'true'
           native-wheel-dir: ${{ needs.native-wheel.outputs.has_native_kernel == 'true' && format('{0}/native-wheel', runner.temp) || '' }}
+          core-wheel-dir: ${{ needs.native-wheel.outputs.has_native_kernel == 'true' && format('{0}/core-wheel', runner.temp) || '' }}
       - name: Capture workbench screenshots (simulated, offscreen)
         shell: bash
         run: |
@@ -213,6 +243,11 @@ jobs:
         with:
           name: windows-native-kernel-wheel
           path: ${{ runner.temp }}/native-wheel
+      - uses: actions/download-artifact@v8
+        if: needs.native-wheel.outputs.has_native_kernel == 'true'
+        with:
+          name: windows-core-wheel
+          path: ${{ runner.temp }}/core-wheel
       - uses: ./.github/actions/setup-windows-env
         with:
           source-commit: ${{ inputs.source_commit }}
@@ -220,6 +255,7 @@ jobs:
           with-contracts: 'false'
           use-cache: 'false'
           native-wheel-dir: ${{ needs.native-wheel.outputs.has_native_kernel == 'true' && format('{0}/native-wheel', runner.temp) || '' }}
+          core-wheel-dir: ${{ needs.native-wheel.outputs.has_native_kernel == 'true' && format('{0}/core-wheel', runner.temp) || '' }}
       - name: Build and inspect Python distribution artifacts
         run: |
           uv build --no-cache --out-dir dist

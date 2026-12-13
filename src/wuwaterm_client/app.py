@@ -13,13 +13,47 @@ from . import i18n, strings, theme
 from .config import ClientConfig
 from .ui.main_window import MainWindow
 
-
 SELF_CHECK_FLAG = "--self-check"
 
 # Qt 6.7 起 Windows 11 上的默认样式是 windows11,而样式表只覆盖它被写到的那
 # 些部件——没被覆盖的部件会保留平台原生外观,于是同一个窗口里出现两种设计语
 # 言。统一到一个基底样式,这个变量就消失了。
 BASE_STYLE_NAME = "Fusion"
+
+
+def _self_check_direct_mode() -> None:
+    """Import and construct direct mode without a request or a credential.
+
+    A packaged build that is missing the embedded Core, one of its data
+    files, or a module the local client imports at start-up would otherwise
+    only fail on the owner's first translation. This touches no network and
+    no OS credential store: the dictionary service is pointed at a path that
+    does not exist, so it is simply unready, and no keyring call is made
+    until a request needs a model key.
+    """
+    import tempfile
+    from pathlib import Path
+
+    import wuwaterm
+    from wuwaterm import cjk_span, knowledge_builder  # noqa: F401 - import check
+
+    package_root = Path(wuwaterm.__file__).resolve().parent
+    for name in ("cjk_words.txt", "curated_aliases.json"):
+        if not (package_root / name).is_file():
+            raise RuntimeError(f"embedded Core data file is missing: {name}")
+
+    from .config import ClientConfig
+    from .local_core_client import LocalCoreClient
+    from .services.dictionary_bootstrap import DictionaryBootstrapService
+
+    bootstrap = DictionaryBootstrapService(
+        data_dir=Path(tempfile.gettempdir()) / "wuwaterm-self-check"
+    )
+    client = LocalCoreClient(ClientConfig(), bootstrap=bootstrap)
+    if client.is_configured:
+        raise RuntimeError("direct-mode self-check found an unexpected dictionary")
+    if client.current_origin is not None:
+        raise RuntimeError("direct mode must not expose a server origin")
 
 
 def run(argv: list[str] | None = None) -> int:
@@ -62,6 +96,7 @@ def run(argv: list[str] | None = None) -> int:
 
         segmentation.verify_native_kernel()
         structure.verify_native_structure_check()
+        _self_check_direct_mode()
         window.close()
         loop.close()
         return 0

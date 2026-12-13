@@ -23,6 +23,23 @@ import httpx
 APP_DIR_NAME = "WuwaTerm"
 CONFIG_FILE_NAME = "config.json"
 
+# How this client reaches the translation core. ``remote`` talks to a WuwaTerm
+# HTTP API over the network with a device token; ``direct`` runs the shared
+# Core engine inside this process against local dictionary files and an
+# OpenAI-compatible model endpoint. The two are one setting, not two programs:
+# the workbench above them is the same.
+MODE_DIRECT = "direct"
+MODE_REMOTE = "remote"
+MODE_VALUES = (MODE_DIRECT, MODE_REMOTE)
+DEFAULT_MODE = MODE_DIRECT
+
+# Direct mode's model settings. The endpoint is an ordinary OpenAI-compatible
+# base URL and is held to the same predicate as the remote server address; the
+# preset names one of Core's built-in provider profiles.
+DEFAULT_LLM_PROVIDER_PRESET = "deepseek"
+MAX_LLM_MODEL_CHARS = 200
+MAX_PROVIDER_PRESET_CHARS = 64
+
 # There is deliberately NO default server address. See ClientConfig.base_url.
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 10.0
 DEFAULT_TRANSLATE_TIMEOUT_SECONDS = 100.0
@@ -313,6 +330,59 @@ def _stored_base_url(value: object) -> str | None:
     return value.strip()
 
 
+def _stored_mode(value: object) -> str | None:
+    """A stored mode, or None if it is not one this client knows.
+
+    None is not a mode: the caller falls back to the compatibility rule in
+    ``ClientConfig.load`` (an address means remote, no address means direct).
+    """
+    if isinstance(value, str) and value in MODE_VALUES:
+        return value
+    return None
+
+
+def _stored_optional_address(value: object) -> str | None:
+    """An optional stored address, held to the same predicate as ``base_url``.
+
+    The direct-mode model endpoint carries an API key on every request, so it
+    gets exactly the transport rule the remote server address gets: https, or
+    plain http only to this machine's loopback.
+    """
+    if value is None:
+        return None
+    if not usable_base_url(value):
+        return None
+    return value.strip()
+
+
+def _stored_llm_model(value: object) -> str | None:
+    """A model id: non-blank, bounded, and free of control characters."""
+    if not isinstance(value, str):
+        return None
+    model = value.strip()
+    if not model or len(model) > MAX_LLM_MODEL_CHARS:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in model):
+        return None
+    return model
+
+
+def _stored_provider_preset(value: object) -> str:
+    """A provider preset name, or the default.
+
+    The name is checked here only for shape (ASCII word characters); whether
+    it names a profile Core knows is resolved where the profile is used, by
+    Core's own registry, so this file never carries a second copy of it.
+    """
+    if isinstance(value, str):
+        preset = value.strip()
+        if 0 < len(preset) <= MAX_PROVIDER_PRESET_CHARS and all(
+            ch.isascii() and (ch.isalnum() or ch in "_-") for ch in preset
+        ):
+            return preset
+    return DEFAULT_LLM_PROVIDER_PRESET
+
+
 def stored_file_is_replaceable(base_dir: Path | None = None) -> bool:
     """Whether a background write may replace the file on disk.
 
@@ -349,6 +419,16 @@ class ClientConfig:
     translate_timeout_seconds: float = DEFAULT_TRANSLATE_TIMEOUT_SECONDS
     appearance: str = DEFAULT_APPEARANCE
     recent: tuple[RecentEntry, ...] = ()
+    # ``direct`` (the shared Core runs here) or ``remote`` (a WuwaTerm HTTP
+    # API). Appended after the pre-existing fields on purpose: a positional
+    # constructor call written before this release keeps its meaning.
+    mode: str = DEFAULT_MODE
+    # Direct mode's OpenAI-compatible model endpoint, model id and Core
+    # provider preset. The API key is not here - it lives in the OS
+    # credential store under its own origin-scoped slot (credentials.py).
+    llm_base_url: str | None = None
+    llm_model: str | None = None
+    llm_provider_preset: str = DEFAULT_LLM_PROVIDER_PRESET
 
     @property
     def is_configured(self) -> bool:
@@ -356,7 +436,7 @@ class ClientConfig:
         return self.base_url is not None
 
     @classmethod
-    def load(cls, base_dir: Path | None = None) -> "ClientConfig":
+    def load(cls, base_dir: Path | None = None) -> ClientConfig:
         """Load from disk. Never raises.
 
         Timeouts and the appearance preference fall back to their defaults,
@@ -393,6 +473,23 @@ class ClientConfig:
                 filtered[name] = _sane_timeout(filtered[name], fallback)
         if "base_url" in filtered:
             filtered["base_url"] = _stored_base_url(filtered["base_url"])
+        # Compatibility migration, applied only when the file has no explicit
+        # mode: an address written by an older release means remote; no
+        # address means this is a fresh install and direct is the default.
+        # A file that names a mode keeps it, even an unusable one is repaired
+        # by the same rule rather than silently flipping the client's mode.
+        stored_mode = _stored_mode(filtered.get("mode"))
+        if stored_mode is not None:
+            filtered["mode"] = stored_mode
+        else:
+            filtered["mode"] = (
+                MODE_REMOTE if filtered.get("base_url") is not None else MODE_DIRECT
+            )
+        filtered["llm_base_url"] = _stored_optional_address(filtered.get("llm_base_url"))
+        filtered["llm_model"] = _stored_llm_model(filtered.get("llm_model"))
+        filtered["llm_provider_preset"] = _stored_provider_preset(
+            filtered.get("llm_provider_preset")
+        )
         if "appearance" in filtered:
             filtered["appearance"] = _stored_appearance(filtered["appearance"])
         # Sanitised before construction: a hostile `recent` must not cost the
