@@ -41,6 +41,10 @@ def test_config_file_never_contains_the_credential(tmp_path: Path) -> None:
         "translate_timeout_seconds",
         "appearance",
         "recent",
+        "mode",
+        "llm_base_url",
+        "llm_model",
+        "llm_provider_preset",
     }
 
 
@@ -218,3 +222,91 @@ def test_an_address_the_client_itself_cannot_parse_is_refused() -> None:
 def test_default_translate_timeout_exceeds_core_request_budget() -> None:
     """Client translate timeout leaves headroom above Core's 90 s request budget."""
     assert DEFAULT_TRANSLATE_TIMEOUT_SECONDS == 100.0
+
+
+# -- mode and direct-mode model settings (embedded Core) -------------------
+
+
+def test_an_old_file_with_an_address_is_migrated_to_remote(tmp_path) -> None:
+    """A release before this one only knew a server address."""
+    config_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    config_path(tmp_path).write_text(
+        json.dumps({"base_url": "https://api.example.invalid"}), encoding="utf-8"
+    )
+
+    loaded = ClientConfig.load(tmp_path)
+
+    assert loaded.base_url == "https://api.example.invalid"
+    assert loaded.mode == "remote"
+
+
+def test_an_old_file_without_an_address_is_direct(tmp_path) -> None:
+    config_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    config_path(tmp_path).write_text(
+        json.dumps({"appearance": "dark"}), encoding="utf-8"
+    )
+
+    loaded = ClientConfig.load(tmp_path)
+
+    assert loaded.base_url is None
+    assert loaded.mode == "direct"
+
+
+def test_an_explicit_mode_wins_over_the_migration(tmp_path) -> None:
+    config_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    config_path(tmp_path).write_text(
+        json.dumps({"mode": "direct", "base_url": "https://api.example.invalid"}),
+        encoding="utf-8",
+    )
+
+    assert ClientConfig.load(tmp_path).mode == "direct"
+
+
+def test_an_unknown_mode_falls_back_to_the_address_rule(tmp_path) -> None:
+    config_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    config_path(tmp_path).write_text(
+        json.dumps({"mode": "sideways", "base_url": "https://api.example.invalid"}),
+        encoding="utf-8",
+    )
+
+    assert ClientConfig.load(tmp_path).mode == "remote"
+
+
+def test_the_model_endpoint_is_held_to_the_transport_rule(tmp_path) -> None:
+    config_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    config_path(tmp_path).write_text(
+        json.dumps(
+            {
+                "mode": "direct",
+                "llm_base_url": "http://192.0.2.10:8080/v1",
+                "llm_model": "  some-model  ",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = ClientConfig.load(tmp_path)
+
+    # Plain HTTP to another machine would put the model key on the wire.
+    assert loaded.llm_base_url is None
+    assert loaded.llm_model == "some-model"
+
+
+def test_a_secure_model_endpoint_survives_and_a_control_character_does_not(tmp_path) -> None:
+    config_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    config_path(tmp_path).write_text(
+        json.dumps(
+            {
+                "llm_base_url": "https://models.example.invalid/v1",
+                "llm_model": "bad\u0000model",
+                "llm_provider_preset": "not a preset!",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = ClientConfig.load(tmp_path)
+
+    assert loaded.llm_base_url == "https://models.example.invalid/v1"
+    assert loaded.llm_model is None
+    assert loaded.llm_provider_preset == "deepseek"

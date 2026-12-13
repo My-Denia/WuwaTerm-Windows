@@ -18,6 +18,11 @@ import keyring.errors
 
 SERVICE_NAME = "WuwaTerm"
 CREDENTIAL_USERNAME = "device-token"
+# Direct mode's model credential is a SECOND, independent slot: it is scoped
+# to the model endpoint's origin and never shares a keyring entry with the
+# remote device token above. Switching between modes therefore never leaks
+# one credential into the other's requests.
+LLM_CREDENTIAL_USERNAME = "llm-api-key"
 _UNSET = object()
 
 
@@ -149,6 +154,62 @@ def delete_token(*, origin: Any = _UNSET) -> None:
     except Exception as exc:
         # The vault itself is unavailable, which is a different thing: the
         # credential may still be there and the caller has to be told.
+        raise CredentialStoreUnavailable(str(exc)) from exc
+
+
+def llm_credential_username(origin: Any) -> str | None:
+    """Keyring account name for the direct-mode model key, or ``None``.
+
+    There is no legacy unscoped slot for this credential: it has only ever
+    been origin-scoped, so an origin that cannot be normalized has no slot at
+    all rather than falling back to a shared one.
+    """
+    normalized = credential_origin(origin)
+    if normalized is None:
+        return None
+    return f"{LLM_CREDENTIAL_USERNAME}@{normalized}"
+
+
+def store_llm_api_key(api_key: str, *, origin: Any) -> None:
+    """Store the model API key under its endpoint origin's own slot."""
+    username = llm_credential_username(origin)
+    if username is None:
+        raise ValueError("A valid model endpoint origin is required to store an API key.")
+    try:
+        keyring.set_password(SERVICE_NAME, username, api_key)
+    except Exception as exc:
+        raise CredentialStoreUnavailable(str(exc)) from exc
+
+
+def read_llm_api_key(*, origin: Any) -> str | None:
+    """The stored model API key for ``origin``, or ``None``."""
+    username = llm_credential_username(origin)
+    if username is None:
+        return None
+    try:
+        return keyring.get_password(SERVICE_NAME, username)
+    except Exception as exc:
+        raise CredentialStoreUnavailable(str(exc)) from exc
+
+
+def has_llm_api_key(*, origin: Any) -> bool:
+    """Whether a model API key is stored. An unreadable store answers no."""
+    try:
+        return read_llm_api_key(origin=origin) is not None
+    except CredentialStoreUnavailable:
+        return False
+
+
+def delete_llm_api_key(*, origin: Any) -> None:
+    """Forget the model API key for ``origin``; nothing to forget is success."""
+    username = llm_credential_username(origin)
+    if username is None:
+        return
+    try:
+        keyring.delete_password(SERVICE_NAME, username)
+    except keyring.errors.PasswordDeleteError:
+        pass
+    except Exception as exc:
         raise CredentialStoreUnavailable(str(exc)) from exc
 
 

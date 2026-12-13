@@ -1,0 +1,224 @@
+"""Tests for the versioned local dictionary storage.
+
+The Core build steps are injected: these tests exercise the revision layout,
+the atomic pointer, the ordering that keeps terms usable when the knowledge
+build fails, and the cleanup rules - not WutheringData extraction, which has
+its own suite in Core and needs the pinned game data.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from wuwaterm_client.services import dictionary_bootstrap as bootstrap
+from wuwaterm_client.services.dictionary_bootstrap import (
+    ACTIVE_FILE_NAME,
+    STATE_BUILDING_KNOWLEDGE,
+    STATE_BUILDING_TERMS,
+    STATE_DOWNLOADING,
+    STATE_ERROR,
+    STATE_READY,
+    STATE_READY_TERMS_ONLY,
+    STATE_UNREADY,
+    DictionaryBootstrapService,
+    DictionaryImportError,
+)
+
+
+def _pinned_commit() -> str:
+    from wuwaterm.constants import get_source_profile
+
+    return str(get_source_profile(None).pinned_commit)
+
+
+class _Fetcher:
+    def __init__(self) -> None:
+        self.calls: list[Path] = []
+
+    def __call__(self, destination: Path):
+        self.calls.append(destination)
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+        return SimpleNamespace(game_version="9.9.9")
+
+
+def _terms_builder(source: Path, terms_db: Path, *, profile_name=None, source_commit=None) -> int:
+    Path(terms_db).write_bytes(b"terms")
+    return 7
+
+
+def _knowledge_builder(source: Path, knowledge_db: Path, *, terms_db_path=None, profile_name=None):
+    Path(knowledge_db).write_bytes(b"knowledge")
+    return SimpleNamespace(entities=1)
+
+
+@pytest.fixture()
+def service(tmp_path: Path) -> DictionaryBootstrapService:
+    return DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        source_fetcher=_Fetcher(),
+        terms_builder=_terms_builder,
+        knowledge_builder=_knowledge_builder,
+    )
+
+
+def test_missing_or_corrupt_pointer_is_unready(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    assert DictionaryBootstrapService(data_dir=data).snapshot().state == STATE_UNREADY
+    data.mkdir(parents=True)
+    (data / ACTIVE_FILE_NAME).write_text("not json", encoding="utf-8")
+    assert DictionaryBootstrapService(data_dir=data).snapshot().state == STATE_UNREADY
+
+
+def test_a_pointer_to_a_deleted_revision_is_unready(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir(parents=True)
+    (data / ACTIVE_FILE_NAME).write_text(
+        json.dumps({"format": 1, "revision": "gone", "terms": True, "knowledge": False}),
+        encoding="utf-8",
+    )
+    assert DictionaryBootstrapService(data_dir=data).snapshot().state == STATE_UNREADY
+
+
+def test_update_publishes_terms_before_knowledge(service: DictionaryBootstrapService) -> None:
+    states: list[str] = []
+    service._on_progress = lambda progress: states.append(progress.state)
+
+    snapshot = asyncio.run(service.update())
+
+    revision = _pinned_commit()
+    assert snapshot.state == STATE_READY
+    assert snapshot.revision == revision
+    assert snapshot.terms_db == service.terms_db_path(revision)
+    assert snapshot.knowledge_db == service.knowledge_db_path(revision)
+    assert snapshot.source_game_version == "9.9.9"
+    assert states == [STATE_DOWNLOADING, STATE_BUILDING_TERMS, STATE_BUILDING_KNOWLEDGE]
+    pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
+    assert pointer["revision"] == revision
+    assert pointer["terms"] is True and pointer["knowledge"] is True
+    # No temporary pointer file survives the atomic replace.
+    assert sorted(item.name for item in service.data_dir.iterdir()) == [
+        ACTIVE_FILE_NAME, "revisions",
+    ]
+
+
+def test_a_failed_knowledge_build_keeps_terms_published(tmp_path: Path) -> None:
+    def failing_knowledge(source, knowledge_db, *, terms_db_path=None, profile_name=None):
+        raise RuntimeError("knowledge extraction failed")
+
+    service = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        source_fetcher=_Fetcher(),
+        terms_builder=_terms_builder,
+        knowledge_builder=failing_knowledge,
+    )
+
+    snapshot = asyncio.run(service.update())
+
+    assert snapshot.state == STATE_ERROR
+    assert "knowledge extraction failed" in (snapshot.error or "")
+    # The point: the failure did not take the working dictionary with it.
+    assert snapshot.terms_ready and not snapshot.knowledge_ready
+    assert snapshot.state != STATE_READY_TERMS_ONLY  # the attempt failed...
+    pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
+    assert pointer["terms"] is True and pointer["knowledge"] is False
+    # ...and a fresh read of the pointer still sees the usable revision.
+    assert DictionaryBootstrapService(data_dir=service.data_dir).snapshot().terms_ready
+
+
+def test_a_second_update_does_not_refetch_or_rebuild_terms(tmp_path: Path) -> None:
+    fetcher = _Fetcher()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("terms must not be rebuilt when they already exist")
+
+    service = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        source_fetcher=fetcher,
+        terms_builder=forbidden,
+        knowledge_builder=_knowledge_builder,
+    )
+    revision = _pinned_commit()
+    terms = service.terms_db_path(revision)
+    terms.parent.mkdir(parents=True)
+    terms.write_bytes(b"terms")
+    # The TextMaps are already on disk: a resume must not fetch them again.
+    source = service.source_dir(revision)
+    source.mkdir(parents=True)
+    (source / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+
+    snapshot = asyncio.run(service.update())
+
+    assert snapshot.state == STATE_READY
+    assert fetcher.calls == []
+
+
+def test_import_copies_the_chosen_database_and_leaves_it_untouched(
+    service: DictionaryBootstrapService, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    revision = "a" * 64
+    monkeypatch.setattr(
+        DictionaryBootstrapService,
+        "_validate_terms_db",
+        staticmethod(
+            lambda source: SimpleNamespace(revision=revision, source_game_version="3.8.0")
+        ),
+    )
+    source = tmp_path / "elsewhere" / "terms.db"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"user-dictionary")
+
+    snapshot = asyncio.run(service.import_terms_db(source))
+
+    assert snapshot.revision == revision and snapshot.terms_ready
+    assert source.read_bytes() == b"user-dictionary"
+    assert service.terms_db_path(revision).read_bytes() == b"user-dictionary"
+    pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
+    assert pointer["revision"] == revision and pointer["terms"] is True
+
+
+def test_a_file_that_is_not_a_dictionary_is_refused(tmp_path: Path) -> None:
+    not_a_database = tmp_path / "terms.db"
+    not_a_database.write_text("this is not sqlite", encoding="utf-8")
+
+    with pytest.raises(DictionaryImportError):
+        DictionaryBootstrapService._validate_terms_db(not_a_database)
+
+
+def test_cleanup_keeps_the_active_revision_and_one_predecessor(
+    service: DictionaryBootstrapService,
+) -> None:
+    for index, name in enumerate(("oldest", "older", "active")):
+        directory = service.revisions_dir / name
+        directory.mkdir(parents=True)
+        os.utime(directory, (1000 + index, 1000 + index))
+
+    service._cleanup("active")
+
+    assert sorted(item.name for item in service.revisions_dir.iterdir()) == ["active", "older"]
+
+
+def test_a_locked_old_revision_is_left_for_next_time(
+    service: DictionaryBootstrapService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for index, name in enumerate(("keep", "locked", "newest")):
+        directory = service.revisions_dir / name
+        directory.mkdir(parents=True)
+        os.utime(directory, (1000 + index, 1000 + index))
+
+    def refuse(path):
+        raise PermissionError(13, "in use", str(path))
+
+    monkeypatch.setattr(bootstrap.shutil, "rmtree", refuse)
+
+    # Must not raise: a locked revision is expected on Windows while a reader
+    # is still open, and it must never interrupt the switch.
+    service._cleanup("keep")
+
+    assert (service.revisions_dir / "locked").is_dir()
