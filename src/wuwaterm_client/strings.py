@@ -957,16 +957,17 @@ SHORTCUT_SHEET_NOTE_EN = "Shortcuts never touch an input-method composition; fin
 # -- My terms (reference): the local user termbase ---------------------------
 # The wording follows Web's "My terms (reference)" panel. The one thing every
 # line here keeps saying: a match is the person's own reference, never the
-# official dictionary, and it takes no part in machine translation, term
-# locking or term review.
+# official dictionary; by default nothing is sent anywhere, and only the
+# person's explicit opt-in lets a match ride along as translation reference.
+# It never takes part in term locking or review.
 TERMBASE_TITLE = "我的术语（参考）"
 TERMBASE_MENU = "我的术语…"
 TERMBASE_DIALOG_TITLE = "我的术语（参考）"
 TERMBASE_ENTRY_COUNT = "{n} 条"
 TERMBASE_HIT_COUNT = "命中 {n}"
-TERMBASE_FILE_NOTE = "保存在本机用户配置目录，与设备凭据分开；不写入稿件，不上传，不发给翻译或审校请求。"
-TERMBASE_REFERENCE_NOTE = "命中只是你自己的参考，不是官方词典，不参与机器翻译、术语锁定或术语审校。"
-TERMBASE_HIT_BADGE = "用户参考（非官方词典、不参与机器翻译或术语锁定）"
+TERMBASE_FILE_NOTE = "保存在本机用户配置目录，与设备凭据分开；不写入稿件。默认不发送给翻译或审校请求；仅当你显式开启个人记忆发送后，命中的条目（含备注）才可能随翻译请求发送到你配置的模型端点或 API 服务端。"
+TERMBASE_REFERENCE_NOTE = "命中只是你自己的参考，不是官方词典，不参与术语锁定或审校；默认不参与机器翻译，仅在显式开启个人记忆发送后才作为只读参考随请求发送。"
+TERMBASE_HIT_BADGE = "用户参考（非官方词典；默认不发送，授权后仅作翻译参考，不参与术语锁定）"
 TERMBASE_MATCH_BASIS = "按当前方向匹配：{direction}。"
 TERMBASE_DIRECTION_EN = "中文 → 英文"
 TERMBASE_DIRECTION_ZH = "英文 → 中文"
@@ -1071,8 +1072,8 @@ FIND_BAR_NO_MATCH = "当前没有可替换的匹配项。"
 # reference with its provenance; a changed number, another terms revision or
 # another game version is a reason to look again, not a certificate.
 TM_DIALOG_TITLE = "翻译记忆（已确认）"
-TM_BADGE = "只收已确认的译文（人工确认或导入确认）。匹配只是参考，不参与机器翻译、审校或词典结果。"
-TM_FILE_NOTE = "保存在本机用户配置目录的 SQLite 文件（tm.sqlite3），与设备凭据分开；不上传，不写入稿件。"
+TM_BADGE = "只收已确认的译文（人工确认或导入确认）。匹配只是参考；默认不发送，授权后仅作翻译参考，不参与审校或词典结果。"
+TM_FILE_NOTE = "保存在本机用户配置目录的 SQLite 文件（tm.sqlite3），与设备凭据分开；不写入稿件。默认不发送；仅当你显式开启个人记忆发送后，已确认的句对才可能随翻译请求发送到你配置的模型端点或 API 服务端，作为只读参考。"
 TM_ENTRY_COUNT = "{n} 条"
 TM_FILTERED_COUNT = "{n} / {total} 条"
 TM_SEARCH_LABEL = "搜索原文或译文"
@@ -1322,6 +1323,16 @@ PROMPT_REFS_INCLUDE_TOGGLE = "显示实际提示词引用"
 PROMPT_REFS_INCLUDE_TOOLTIP = (
     "请求服务端返回本次翻译实际写入模型提示词的参考条目（仅保存在内存，不写入稿件）"
 )
+USER_MEMORY_SEND_TOGGLE = "发送个人词库与已确认记忆作为翻译参考"
+USER_MEMORY_SEND_TOOLTIP = (
+    "仅在你显式开启后，命中的个人术语条目（含备注）与已确认的翻译记忆句对才会随翻译请求发送到你配置的模型端点（直连）或 API 服务端（远程），"
+    "作为只读翻译风格参考；服务端未声明 user-memory-context-v1 时不会发送。文档锚点只取自当前稿件本身，另随语境传输开关。"
+)
+SETTINGS_USER_MEMORY_SEND_LABEL = "发送个人词库与已确认记忆作为翻译参考（默认关闭）"
+SETTINGS_USER_MEMORY_SEND_NOTE = (
+    "开启后，翻译时命中的个人术语条目（含备注）与已确认翻译记忆句对会发送到你配置的模型端点或 API 服务端，作为只读参考；"
+    "关闭时这类内容不离开本机。仅当服务端声明 user-memory-context-v1 时才会发送。"
+)
 PROMPT_REFS_PANEL_TITLE = "实际提示词引用"
 PROMPT_REFS_COLLAPSE = "收起提示词引用"
 PROMPT_REFS_EXPAND = "展开提示词引用"
@@ -1361,6 +1372,8 @@ PROMPT_REFS_GROUP_TITLE = {
     "locked_term": "已锁定术语 (locked_term)",
     "dictionary_reference": "词典参考 (dictionary_reference)",
     "domain_knowledge": "领域知识 (domain_knowledge)",
+    "user_glossary": "个人术语表 (user_glossary)",
+    "memory_reference": "翻译记忆参考 (memory_reference)",
 }
 PROMPT_REFS_GROUP_EMPTY = "无此组条目。"
 PROMPT_REFS_ITEM_META_CALLS = "调用 {calls}"

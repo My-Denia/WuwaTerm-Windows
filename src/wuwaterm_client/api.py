@@ -40,6 +40,7 @@ from . import structure
 from .knowledge import (
     CAPABILITY_KNOWLEDGE_RETRIEVAL,
     CAPABILITY_PROMPT_REFERENCES,
+    CAPABILITY_USER_MEMORY_CONTEXT,
     DEFAULT_TOP_K,
     KnowledgeQueryRequest,
     KnowledgeQueryResponse,
@@ -423,6 +424,10 @@ class ApiClient:
         if base_url is not None:
             _require_confidential_endpoint(base_url)
         self._configured = base_url is not None
+        # The last capability list ``get_capabilities`` actually returned.
+        # ``translate`` reads it to keep user-memory-context-v1 fields off an
+        # older server; `None` means nothing has been asked yet.
+        self._capabilities: frozenset[str] | None = None
         self._token_provider = token_provider
         self._timeout = timeout
         self._translate_timeout = translate_timeout if translate_timeout is not None else timeout
@@ -495,6 +500,10 @@ class ApiClient:
         _require_confidential_endpoint(base_url)
         self._client.base_url = httpx.URL(base_url)
         self._configured = True
+        # Capabilities are per-server: forget the old server's list so a
+        # switch back to an older server cannot inherit user-memory fields
+        # it would reject until its own list is fetched again.
+        self._capabilities = None
 
     def update_timeouts(self, timeout: float, translate_timeout: float) -> None:
         """Apply edited timeouts to the live client.
@@ -698,8 +707,24 @@ class ApiClient:
             # The caller decides, from get_capabilities(), whether the server
             # lists translation-context-v1 (and knowledge-retrieval-v1 for
             # retrieval_mode). Validate retrieval_mode locally so `hybrid` can
-            # never leave this client.
-            body["context"] = validate_translation_context(context)
+            # never leave this client. The user-memory-context-v1 fields are
+            # stripped unless the last capability list this client fetched
+            # names the capability, so an older server never 422s on keys it
+            # predates; a context left empty by stripping is omitted entirely
+            # rather than sent as an empty object.
+            validated_context = validate_translation_context(context)
+            if (
+                self._capabilities is None
+                or CAPABILITY_USER_MEMORY_CONTEXT not in self._capabilities
+            ):
+                for key in (
+                    "user_glossary_references",
+                    "document_anchor",
+                    "memory_references",
+                ):
+                    validated_context.pop(key, None)
+            if validated_context:
+                body["context"] = validated_context
         if include_prompt_references:
             body["include_prompt_references"] = True
         response = await self._request(
@@ -847,9 +872,12 @@ class ApiClient:
             response = await self._request("GET", "/v1/capabilities")
         except ClientError as exc:
             if exc.status_code == 404:
-                return frozenset()
+                self._capabilities = frozenset()
+                return self._capabilities
             raise
-        return self._parsed(parse_capabilities, self._json(response))
+        capabilities = self._parsed(parse_capabilities, self._json(response))
+        self._capabilities = capabilities
+        return capabilities
 
     async def semantic_review(
         self, source: str, target: str, direction: str, *,

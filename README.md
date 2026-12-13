@@ -30,7 +30,7 @@ Core 提交构建并打进发布包；客户端自身不安装服务端翻译规
 - **0.7.1**（#58、#59）：修复打开稿件后无改动保存丢失 `progress.current` 的问题。
 - **0.7.0**（#51–#55）：编辑正文时只让被改动波及的段落对应失效，撤销保留最近 50 步；两侧编辑器同步滚动、键盘导航、光标跟随、五种审校状态图标与底部状态栏；本机术语表「我的术语(参考)」（`wuwaterm-termbase-v1`）；稿件格式 `wuwaterm-manuscript-v5`、缺口配对 `segmentation-v1-gaps`、按需运行的格式与数字核查（`structure-check-v1`）以及单独列出的「可能是角色名的单字」（`ambiguous-mention-v1`）。
 
-`contracts/sources.json` 固定的契约源码现为 Core `0.23.1` 发布准备提交（`8f320d5a`）与 Web `0.9.1` 的发布提交（`0f220b3f`）。Core 这一跳在固定契约文件里只改动了 `docs/api/openapi.json` 的字节（版本号与接口说明文字），`/v1/*` 这组路径和下述 `api_version` 不变，也没有删除或改动在用的响应结构；内嵌 Core 引擎同时带入 Core `v0.23.1` 的 #508 protected 文本修复与 #510 清理。稿件格式在 `v1` 至 `v4` 之外新增 `v5`，0.6.6 打不开 v5 稿件。
+`contracts/sources.json` 固定的契约源码现为 Core `0.24.0` 发布准备提交（`f48597a0`）与 Web `0.9.1` 的发布提交（`0f220b3f`）。Core 这一跳在固定契约文件里只改动了 `docs/api/openapi.json` 的字节（同步新增 `user-memory-context-v1` 的请求结构——个人术语表引用、文档锚点与已确认记忆参考——以及版本号与接口说明文字），`/v1/*` 这组路径和下述 `api_version` 不变，也没有删除或改动在用的响应结构；内嵌 Core 引擎同时带入 Core `v0.24.0` 的知识查询结果共享投影（#513）、跨段已确立译法（#518）与下载进度回调。客户端仅在用户显式开启个人记忆发送（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考（这是客户端的发送预算：记忆参考至多 3 条、各侧至多 400 标量、合计至多 1200 标量）；文档锚点由当前稿件自身构成，随语境传输与能力开关发送；服务端未列出能力时自动剥离这三个字段。
 
 单机直连模式不经过这组 HTTP 接口：查词、翻译与审校由内嵌的共享 Core 引擎在本机完成，只有需要模型的步骤会请求你在引导或设置里填写的 LLM 端点。远程模式下，这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
 `GET /v1/meta` 回复里的 `api_version` 字段。稿件审校还需要服务端支持 `review-v2`;语义审校和翻译
@@ -408,11 +408,9 @@ v4 相同,记下的能力写在文件最后的 `review_features` 里;能力不�
 不译)和备注。每次修改都立即保存到本机,导入会先询问是否替换当前条目。
 
 稿件右侧面板的「我的术语(参考)」列出当前原文里命中的条目:只看与当前翻译方向相同的条目,字面匹配
-并忽略大小写,拉丁词按整词、中文和符号按子串。命中标注为「用户参考(非官方词典、不参与机器翻译或术语
-锁定)」。
+并忽略大小写,拉丁词按整词、中文和符号按子串。命中标注为「用户参考(非官方词典;默认不发送,授权后仅作翻译参考,不参与术语锁定)」。
 
-- 术语表只在本机:不写进 `.wuwaterm` 稿件文件,不放进翻译、审校或任何网络请求,不改变官方词典的
-  判定,也不触发术语锁定。
+- 术语表保存在本机:不写进 `.wuwaterm` 稿件文件,不改变官方词典的判定,也不触发术语锁定或审校结论。默认不发送给翻译请求或任何网络端点;仅当你在设置或上下文控制中显式开启「发送个人词库与已确认记忆作为翻译参考」、且服务端/直连引擎声明 `user-memory-context-v1` 时,命中的条目(含类型与备注)才作为只读参考随翻译请求发送到你配置的模型端点或 API 服务端。
 - 文件是 `%APPDATA%\WuwaTerm\termbase.json`,和 `config.json` 并列;先写同目录临时文件,刷盘,再一步
   替换。设备令牌在 Windows 凭据管理器里,与它没有任何交集。
 - 文件超过 1 MiB、超过 2,000 条、有重复键、重复 id、未知键或不合格式的内容时整份拒收,不修补、不截断,
@@ -426,7 +424,7 @@ v4 相同,记下的能力写在文件最后的 `review_features` 里;能力不�
 - **可信复用与仅供参考严格分离**：光标停在某一段上时，右侧「翻译记忆（已确认）」面板列出当前段的匹配，并标注匹配方式（上下文匹配、精确匹配、数值变化参考、规范化匹配）与复核提示（词库版本变化、游戏版本变化、数值已变更、版本未知）。只有**上下文（前后段）一致、译向一致、且词库版本经实时服务核验一致**的匹配才标记为「可信复用」；同形词在不同上下文、数值变化或版本未知时均标为参考，不会自动批量填入，仍可由译者人工点击「采用此译文」单段填入。
 - **词库来源核验（`GET /v1/dictionary`）**：0.9.0 在具备 `dictionary-identity-v1` 能力的服务上通过 `GET /v1/dictionary` 获取当前服务词库身份，与 `GET /v1/meta` 和实时审校返回的词库版本相互核对，绝不拿本地历史 `.json` 稿件里的旧记录当成线上最新词库版本；版本冲突或无法确认时自动降级为「版本未知」（不做自动批量复用）。
 - **一键复用检查与增量翻译**：点击「检查记忆复用」只读统计整篇稿件中可信复用、仅供参考与无匹配的段数，并提供「按可信复用填入 N 段空译文（可撤销）」；在译文存在空白段时点击「翻译」，系统会自动复用可信匹配段落并跳过模型调用，只把剩余未命中段落发给模型，复用填入或增量翻译完成后自动运行格式与数字核查（离线或服务不支持时给出提示）。所有填入均可 `Ctrl+Z` 一步撤销。
-- **存储隔离与数据流向**：翻译记忆库文件（`tm.sqlite3`，启用 SQLite WAL 模式）保存在本机 `%APPDATA%\WuwaTerm\` 目录，与 `config.json`、`termbase.json` 并列，与 Windows 凭据管理器中的设备令牌隔离；记忆库文件本身不会上传，也不会直接写进稿件 `.json` 文件。复用填入的译文会成为当前稿件正文的一部分，随稿件保存，并在你显式发起翻译、审校或格式与结构核查时作为稿件正文按需发给服务。点击「按可信复用填入」后，若服务支持格式与结构核查，客户端会自动将本稿可核查段落的原文和译文发给服务。
+- **存储隔离与数据流向**：翻译记忆库文件（`tm.sqlite3`，启用 SQLite WAL 模式）保存在本机 `%APPDATA%\WuwaTerm\` 目录，与 `config.json`、`termbase.json` 并列，与 Windows 凭据管理器中的设备令牌隔离；记忆库文件本身不会上传，也不会直接写进稿件 `.json` 文件；默认不发送库内容，仅当你显式开启个人记忆发送且服务端声明 `user-memory-context-v1` 时，按当前段选取的至多 3 条已确认句对才作为只读风格参考随翻译请求发送。复用填入的译文会成为当前稿件正文的一部分，随稿件保存，并在你显式发起翻译、审校或格式与结构核查时作为稿件正文按需发给服务。点击「按可信复用填入」后，若服务支持格式与结构核查，客户端会自动将本稿可核查段落的原文和译文发给服务。
 
 ### 翻译结果:这条答案是哪来的
 
@@ -605,7 +603,7 @@ Windows 凭据,找到 WuwaTerm 条目并删除(每个服务器地址一条)。
 - `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：先从固定 Core 提交编译并安装 `_wuwaterm_text_kernel`，再运行固定的 Core、Web 源码下的纯稿件与契约测试文件。
 - `Windows build and contracts`（`windows-build.yml`）：由 `native-wheel` 从固定 Core 提交构建并校验 `_wuwaterm_text_kernel` wheel，随后并行运行 `test (1/2)` 与 `test (2/2)`（`windows-latest`、`uv sync --locked`、安装原生内核 wheel 与完整 `pytest` 套件）、`screenshots`（离屏工作台截图）、`package`（`uv build --no-cache` 与制品检查、`build.ps1` PyInstaller 打包、ZIP 校验与解压自检、构建残留检查），并由汇总门禁 `build and test` 确认全部通过。
 
-下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再安装匹配的共享原生文本内核 `_wuwaterm_text_kernel`（`uv sync --locked` 不会从 PyPI 安装该原生扩展，固定 Core 提交见 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `8f320d5a9dc5102175bb268a2b454a4431e54d02`）：
+下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再安装匹配的共享原生文本内核 `_wuwaterm_text_kernel`（`uv sync --locked` 不会从 PyPI 安装该原生扩展，固定 Core 提交见 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `f48597a0a96a96c578f169b853d1f7806d42bc6a`）：
 
 ```powershell
 uv sync --locked --python 3.12 --extra dev --extra build
@@ -613,7 +611,7 @@ uv sync --locked --python 3.12 --extra dev --extra build
 
 接着二选一安装匹配的 `cp311-abi3-win_amd64` wheel 并校验 `SOURCE_COMMIT`：
 
-1. 从对应 Core Release（`My-Denia/WuwaTerm` `v0.23.1`）直接下载预编译的 `wuwaterm_text_kernel-0.1.0-cp311-abi3-win_amd64.whl`（SHA-256 `6838b2f706ff933f643ab6e67e005bb1d436ad7bc88008728a9ead2055fa2fe3`）并安装：
+1. 从对应 Core Release（`My-Denia/WuwaTerm` `v0.24.0`）直接下载预编译的 `wuwaterm_text_kernel-0.1.0-cp311-abi3-win_amd64.whl`（SHA-256 `1960c5b49e5fea293111ec8007eba5999eacf629c74c5d019d8a11e729414f71`）并安装：
 
 ```powershell
 uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .\wuwaterm_text_kernel-*-cp311-abi3-win_amd64.whl).FullName
@@ -623,18 +621,18 @@ uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Ge
 
 ```powershell
 git clone --no-checkout https://github.com/My-Denia/WuwaTerm .kernel-source\core
-git -C .kernel-source\core checkout 8f320d5a9dc5102175bb268a2b454a4431e54d02
-$env:WUWATERM_KERNEL_SOURCE_COMMIT = "8f320d5a9dc5102175bb268a2b454a4431e54d02"
+git -C .kernel-source\core checkout f48597a0a96a96c578f169b853d1f7806d42bc6a
+$env:WUWATERM_KERNEL_SOURCE_COMMIT = "f48597a0a96a96c578f169b853d1f7806d42bc6a"
 uv run --no-project --python 3.12 --with maturin==1.16.0 maturin build --locked --release --manifest-path .kernel-source\core\crates\wuwaterm-text-kernel-py\Cargo.toml --interpreter .venv\Scripts\python.exe --out .kernel-source\wheels
 uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .kernel-source\wheels\wuwaterm_text_kernel-*-cp311-abi3-win_amd64.whl).FullName
 ```
 
 安装完成后校验版本一致性，再运行测试与打包：
 
-单机模式还内嵌同一版本的共享 Core 引擎 `wuwaterm`。CI 的 `native-wheel` 作业从同一个固定 Core 提交构建纯 Python wheel 并注入环境；手工复现时从 Core `v0.23.1` Release 下载 `wuwaterm-0.23.1-py3-none-any.whl`（SHA-256 `19d8665d6c512ee51191f3600e3fed47a9c5c20ea292d5f8a3f1979cfafd63fa`）后安装：
+单机模式还内嵌同一版本的共享 Core 引擎 `wuwaterm`。CI 的 `native-wheel` 作业从同一个固定 Core 提交构建纯 Python wheel 并注入环境；手工复现时从 Core `v0.24.0` Release 下载 `wuwaterm-0.24.0-py3-none-any.whl`（SHA-256 `5184586363b6ebf0906020284b5150fbc172726d5e6c925955f1f84e4744a6d8`）后安装：
 
 ```powershell
-uv pip install --python .venv\Scripts\python.exe --no-deps (Get-Item .\wuwaterm-0.23.1-py3-none-any.whl).FullName
+uv pip install --python .venv\Scripts\python.exe --no-deps (Get-Item .\wuwaterm-0.24.0-py3-none-any.whl).FullName
 ```
 
 ```powershell

@@ -600,6 +600,18 @@ _RANK = {
     TM_MATCH_NORMALIZED_EXACT: 3,
 }
 
+# Bounded read-only few-shot references for user-memory-context-v1: at most
+# three confirmed pairs, each side inside Core's 400-scalar wire cap and the
+# whole list inside 1200 scalars. These bounds belong to the wire shape, not
+# to the memory itself, whose entries may be longer.
+TM_FEW_SHOT_MAX_REFERENCES: Final = 3
+TM_FEW_SHOT_MAX_SIDE_SCALARS: Final = 400
+TM_FEW_SHOT_MAX_SCALARS: Final = 1200
+TM_FEW_SHOT_MIN_JACCARD: Final = 0.35
+TM_FEW_SHOT_NORMALIZED: Final = "normalized"
+TM_FEW_SHOT_MASKED: Final = "masked"
+TM_FEW_SHOT_SIMILAR: Final = "similar"
+
 _SCHEMA_TABLE = """
 CREATE TABLE IF NOT EXISTS tm_schema (
   key TEXT PRIMARY KEY NOT NULL,
@@ -698,6 +710,16 @@ def _draft(
     }
 
 
+def _char_grams(text: str) -> set[str]:
+    """Character 2-/3-grams of the normalized, case-folded text."""
+    folded = normalize_source(text).casefold()
+    if len(folded) < 2:
+        return {folded} if folded else set()
+    grams = {folded[index : index + 2] for index in range(len(folded) - 1)}
+    grams.update(folded[index : index + 3] for index in range(len(folded) - 2))
+    return grams
+
+
 def _context_hash(value: str | None, path: str) -> str | None:
     if value is None:
         return None
@@ -726,6 +748,12 @@ class TranslationMemory:
     def __init__(self, path: Path | None = None, *, clock: Callable[[], str] = tm_now) -> None:
         self.path = Path(path) if path is not None else default_tm_path()
         self._clock = clock
+        # (cache key, (eligible, grams, gram index)) for select_tm_few_shot_references.
+        # Keyed by this instance's write version plus the main/-wal file stats,
+        # so a write through this instance or through another connection
+        # (WAL sidecar included) invalidates instead of serving stale pairs.
+        self._few_shot_cache: Any = None
+        self._few_shot_version = 0
         # A refused or unreadable file is kept as it is: ``error`` says why and
         # every read is empty until the person replaces the file or clears it.
         self.error: TmError | OSError | None = None
@@ -787,6 +815,11 @@ class TranslationMemory:
             connection.close()
 
     def _write_connection(self) -> sqlite3.Connection:
+        # Every write path goes through here: retire the few-shot index now,
+        # before the write lands, so no later read can serve pre-write pairs
+        # (the WAL sidecar stat in the key covers other connections).
+        self._few_shot_cache = None
+        self._few_shot_version = getattr(self, "_few_shot_version", 0) + 1
         self.path.parent.mkdir(parents=True, exist_ok=True)
         connection = self._connect()
         try:
@@ -1107,6 +1140,174 @@ class TranslationMemory:
         # One connection for every read this lookup needs.
         with self._read_connection() as connection:
             return self._ranked([query], connection)[0]
+
+    def select_tm_few_shot_references(
+        self,
+        source: str,
+        direction: str,
+        *,
+        current_terms_db_revision: str | None = None,
+        current_game_version: str | None = None,
+        limit: int = TM_FEW_SHOT_MAX_REFERENCES,
+    ) -> tuple[dict[str, str], ...]:
+        """Bounded confirmed pairs to show a model as style references.
+
+        This is the user-memory-context-v1 read side of the memory: it never
+        certifies a translation and never feeds the ``context_exact`` +
+        ``verified_fresh`` reuse boundary above (ADR 0023) — it only picks
+        read-only examples for one prompt. Eligible entries are confirmed
+        (``human_confirmed`` / ``imported_confirmed`` — the only origins the
+        store accepts) in the requested direction and not known-stale under
+        the current terms revision / game version; an entry whose provenance
+        is simply unknown stays eligible, exactly as a stale *reason* would
+        say so without forbidding the read. Selection is exact-normalized
+        first, then the numeric template, then — through a per-call inverted
+        index over character 2-/3-grams — the most similar remaining sources
+        at Jaccard >= 0.35. The result is wire-ready ``{source, target,
+        match_kind}`` dicts capped at three pairs / 1200 scalars total.
+
+        The eligible list and its gram index are cached on the instance
+        under the store file's stat signature, so a manuscript-sized run
+        builds them once per revision instead of once per segment; a write
+        changes the signature and the next call rebuilds.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            return ()
+        effective_limit = min(limit, TM_FEW_SHOT_MAX_REFERENCES)
+        checked_direction = _direction(direction, "direction")
+        terms = _optional_string(
+            current_terms_db_revision, "current_terms_db_revision", REVISION_SCALARS
+        )
+        game = _optional_string(
+            current_game_version, "current_game_version", REVISION_SCALARS
+        )
+        text = _checked_source(source, "source")
+        eligible, entry_grams, gram_index = self._few_shot_index(
+            checked_direction, terms, game
+        )
+        normalized = normalize_source(text)
+        masked = numeric_mask(text)
+        ordered: list[tuple[TmEntry, str]] = [
+            (entry, TM_FEW_SHOT_NORMALIZED)
+            for entry in eligible
+            if entry.source_norm == normalized
+        ]
+        ordered.extend(
+            (entry, TM_FEW_SHOT_MASKED)
+            for entry in eligible
+            if entry.source_masked == masked and entry.source_norm != normalized
+        )
+        if len(ordered) < effective_limit:
+            chosen_ids = {entry.id for entry, _kind in ordered}
+            current_grams = _char_grams(text)
+            candidate_positions = {
+                position
+                for gram in current_grams
+                for position in gram_index.get(gram, ())
+                if eligible[position].id not in chosen_ids
+            }
+            scored: list[tuple[float, int]] = []
+            for position in candidate_positions:
+                grams = entry_grams[position]
+                union = len(current_grams | grams)
+                if not union:
+                    continue
+                score = len(current_grams & grams) / union
+                if score >= TM_FEW_SHOT_MIN_JACCARD:
+                    scored.append((score, position))
+            # Stable sort: equal scores keep the eligible order (most used,
+            # then most recent), which is the ranking the rows arrived in.
+            scored.sort(key=lambda scored_item: -scored_item[0])
+            ordered.extend(
+                (eligible[position], TM_FEW_SHOT_SIMILAR) for _score, position in scored
+            )
+        selected: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        total_scalars = 0
+        for entry, match_kind in ordered:
+            if len(selected) >= effective_limit:
+                break
+            key = (entry.source_text.strip().casefold(), entry.target_text.strip().casefold())
+            if key in seen:
+                continue
+            cost = len(entry.source_text) + len(entry.target_text)
+            if total_scalars + cost > TM_FEW_SHOT_MAX_SCALARS:
+                continue
+            seen.add(key)
+            total_scalars += cost
+            selected.append(
+                {
+                    "source": entry.source_text,
+                    "target": entry.target_text,
+                    "match_kind": match_kind,
+                }
+            )
+        return tuple(selected)
+
+    def _few_shot_index(
+        self, direction: str, terms: str | None, game: str | None
+    ) -> tuple[list[TmEntry], dict[int, set[str]], dict[str, list[int]]]:
+        """Eligible entries plus their gram inverted index, cached per file stat."""
+        def _sig(path: Path) -> tuple[int, int] | None:
+            try:
+                stat = path.stat()
+            except OSError:
+                return None
+            return (stat.st_mtime_ns, stat.st_size)
+
+        # WAL commits land in the -wal sidecar and may leave the main file
+        # untouched, so both stats (plus this instance's write version)
+        # belong to the key; a checkpoint moves bytes between the two and
+        # changes at least one signature either way.
+        signature = (
+            getattr(self, "_few_shot_version", 0),
+            _sig(self.path),
+            _sig(self.path.with_name(self.path.name + "-wal")),
+        )
+        cache_key = (direction, terms, game, signature)
+        cached = getattr(self, "_few_shot_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+        rows = self._rows(
+            "SELECT * FROM tm_entries WHERE direction = ?"
+            " ORDER BY use_count DESC, updated_at DESC, id ASC",
+            (direction,),
+        )
+        eligible: list[TmEntry] = []
+        for row in rows:
+            entry = _entry_from_row(row)
+            if entry.origin not in TM_ORIGIN_VALUES:
+                continue
+            if (
+                terms is not None
+                and entry.terms_db_revision is not None
+                and entry.terms_db_revision != terms
+            ):
+                continue
+            if (
+                game is not None
+                and entry.game_version is not None
+                and entry.game_version != game
+            ):
+                continue
+            if not (
+                1 <= len(entry.source_text) <= TM_FEW_SHOT_MAX_SIDE_SCALARS
+                and 1 <= len(entry.target_text) <= TM_FEW_SHOT_MAX_SIDE_SCALARS
+            ):
+                continue
+            if not entry.source_text.strip() or not entry.target_text.strip():
+                continue
+            eligible.append(entry)
+        entry_grams: dict[int, set[str]] = {}
+        gram_index: dict[str, list[int]] = {}
+        for position, entry in enumerate(eligible):
+            grams = _char_grams(entry.source_text)
+            entry_grams[position] = grams
+            for gram in grams:
+                gram_index.setdefault(gram, []).append(position)
+        built = (eligible, entry_grams, gram_index)
+        self._few_shot_cache = (cache_key, built)  # one cached index at a time
+        return built
 
     def classify_segments_for_tm(
         self,

@@ -250,6 +250,10 @@ class DictionaryBootstrapService:
         self._profile_name = profile_name
         self._on_progress = on_progress
         self._progress_listeners: list[ProgressCallback] = []
+        # Download-progress throttling state (see _download_progress).
+        self._last_download_key: tuple[int, int] | None = None
+        self._last_download_message = ""
+        self._last_download_at = 0.0
         self._source_fetcher = source_fetcher
         self._terms_builder = terms_builder
         self._knowledge_builder = knowledge_builder
@@ -480,6 +484,51 @@ class DictionaryBootstrapService:
 
         return str(get_source_profile(self._profile_name).pinned_commit)
 
+    def _download_progress(
+        self, completed_files: int, total_files: int, downloaded_bytes: int
+    ) -> None:
+        """Core's ``on_progress`` sink: one downloading progress event per call.
+
+        The message is the language-neutral ``done/total · MiB`` readout the
+        dialogs append to their localized downloading line; the fraction is
+        the completed-file share. Emitted as progress only — the stored
+        snapshot still describes the active revision, not this attempt.
+        """
+        try:
+            done = int(completed_files)
+            total = int(total_files)
+            downloaded = int(downloaded_bytes)
+        except (TypeError, ValueError):
+            return
+        fraction = None
+        if total > 0:
+            fraction = min(1.0, max(0.0, done / total))
+        megabytes = downloaded / (1024 * 1024)
+        message = (
+            f"{done}/{total} · {megabytes:.1f} MB"
+            if total > 0
+            else f"{megabytes:.1f} MB"
+        )
+        # Core fires this per downloaded chunk (thousands of calls); emit only
+        # when the file counts change, at completion, or at most about ten
+        # times a second when the rendered readout actually changed. Progress
+        # listeners are Qt-bridged label updates — unthrottled, they would
+        # flood the event loop for the whole download.
+        now = time.monotonic()
+        files_changed = (done, total) != self._last_download_key
+        completed = total > 0 and done >= total
+        if not files_changed and not completed:
+            if now - self._last_download_at < 0.1 or message == self._last_download_message:
+                return
+        self._last_download_key = (done, total)
+        self._last_download_message = message
+        self._last_download_at = now
+        self._emit_progress(
+            BootstrapProgress(
+                state=STATE_DOWNLOADING, message=message, fraction=fraction
+            )
+        )
+
     def _fetch_source(
         self,
         destination: Path,
@@ -498,6 +547,8 @@ class DictionaryBootstrapService:
                 fetcher_kwargs["cancel_event"] = cancel_event
             if _accepts_kwarg(self._source_fetcher, "base_url_prefix"):
                 fetcher_kwargs["base_url_prefix"] = prefix
+            if _accepts_kwarg(self._source_fetcher, "on_progress"):
+                fetcher_kwargs["on_progress"] = self._download_progress
             return self._source_fetcher(destination, **fetcher_kwargs)
         from wuwaterm.data_source import fetch_pinned_source_http
 
@@ -520,6 +571,8 @@ class DictionaryBootstrapService:
             }
             if prefix is not None:
                 fetch_kwargs["base_url_prefix"] = prefix
+            if _accepts_kwarg(fetch_pinned_source_http, "on_progress"):
+                fetch_kwargs["on_progress"] = self._download_progress
             return fetch_pinned_source_http(destination, **fetch_kwargs)
         finally:
             if owned_transport is not None:

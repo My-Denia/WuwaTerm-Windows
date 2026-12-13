@@ -254,9 +254,18 @@ async def _default_test_llm_connection(
         )
 
 
-def describe_dictionary_snapshot(snapshot: DictionarySnapshot) -> str:
-    """User-facing one-line summary of the local dictionary state."""
+def describe_dictionary_snapshot(
+    snapshot: DictionarySnapshot, download_detail: str = ""
+) -> str:
+    """User-facing one-line summary of the local dictionary state.
+
+    ``download_detail`` is the live ``done/total · downloaded`` readout Core
+    reports through the bootstrap progress callback; it only ever appends to
+    the localized downloading line, never replaces another state's text.
+    """
     if snapshot.state == STATE_DOWNLOADING:
+        if download_detail:
+            return f"{strings.DICTIONARY_STATE_DOWNLOADING} {download_detail}"
         return strings.DICTIONARY_STATE_DOWNLOADING
     if snapshot.state == STATE_BUILDING_TERMS:
         return strings.DICTIONARY_STATE_BUILDING_TERMS
@@ -301,6 +310,7 @@ class FirstRunDialog(QDialog):
         self._test_task: asyncio.Task | None = None
         self._test_generation = 0
         self._bootstrap_task: asyncio.Task | None = None
+        self._download_detail = ""
         self._import_task: asyncio.Task | None = None
         self._importing_dictionary = False
         self._bootstrap_started_by_dialog = False
@@ -1234,6 +1244,13 @@ class FirstRunDialog(QDialog):
             self._bootstrap_task = None
 
     def _on_bootstrap_progress(self, progress: BootstrapProgress) -> None:
+        # The download readout rides on the progress event, not the snapshot:
+        # keep the latest one (and drop it outside a download) so every
+        # snapshot render while downloading shows the live counts.
+        if progress.state == STATE_DOWNLOADING and progress.fraction is not None:
+            self._download_detail = progress.message or ""
+        else:
+            self._download_detail = ""
         if progress.state == STATE_CANCELLED:
             self.dictionary_progress.stop()
             self.dictionary_cancel_button.setVisible(False)
@@ -1246,7 +1263,12 @@ class FirstRunDialog(QDialog):
             self._render_dictionary_snapshot(bootstrap.snapshot())
 
     def _render_dictionary_snapshot(self, snapshot: DictionarySnapshot) -> None:
-        self.dictionary_status_label.setText(describe_dictionary_snapshot(snapshot))
+        self.dictionary_status_label.setText(
+            describe_dictionary_snapshot(
+                snapshot,
+                self._download_detail if snapshot.state == STATE_DOWNLOADING else "",
+            )
+        )
         running = snapshot.state in (
             STATE_DOWNLOADING,
             STATE_BUILDING_TERMS,

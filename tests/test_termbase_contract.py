@@ -431,7 +431,18 @@ def test_the_termbase_module_imports_no_network_credential_or_manuscript_code() 
 
 
 def test_only_the_termbase_screens_import_the_termbase() -> None:
-    allowed = {"termbase.py", "ui/termbase_dialog.py", "ui/manuscript_view.py", "ui/main_window.py"}
+    # The two read-only consumers of user-memory-context-v1: the host adapter
+    # hands the runner the entries, the runner matches them only behind the
+    # user's explicit opt-in. api.py/manuscript.py/review stay excluded — the
+    # termbase must never ride a request on its own.
+    allowed = {
+        "termbase.py",
+        "ui/termbase_dialog.py",
+        "ui/manuscript_view.py",
+        "ui/main_window.py",
+        "ui/workbench_host_adapter.py",
+        "services/translation_runner.py",
+    }
     for path in SRC.rglob("*.py"):
         relative = path.relative_to(SRC).as_posix()
         text = path.read_text(encoding="utf-8")

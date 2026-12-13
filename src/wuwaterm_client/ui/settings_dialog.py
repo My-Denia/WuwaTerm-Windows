@@ -17,6 +17,7 @@ from PySide6.QtCore import QObject, QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -150,7 +151,9 @@ class SettingsDialog(QDialog):
         self.credential_modified = False
         self.llm_credential_modified = False
         self._dict_task: asyncio.Task | None = None
+        self._download_detail = ""
         self._term_count_task: asyncio.Task | None = None
+        self._term_count_key: tuple[str, str | None] | None = None
         self._bridge = _SettingsBootstrapBridge(self)
         self._bridge.progressReceived.connect(self._on_bootstrap_progress)
         self._listener_attached = False
@@ -168,6 +171,21 @@ class SettingsDialog(QDialog):
         self._mode_group.addButton(self.mode_remote_radio)
         mode_layout.addWidget(self.mode_direct_radio)
         mode_layout.addWidget(self.mode_remote_radio)
+
+        # Privacy authorization (default off, see ClientConfig): only an
+        # explicit tick lets matched personal-glossary entries and confirmed
+        # memory pairs leave this machine, and only when the serving side
+        # lists user-memory-context-v1.
+        self.memory_send_check = QCheckBox(
+            strings.SETTINGS_USER_MEMORY_SEND_LABEL, mode_card
+        )
+        self.memory_send_check.setChecked(config.send_user_memory_references)
+        self.memory_send_check.setToolTip(strings.USER_MEMORY_SEND_TOOLTIP)
+        mode_layout.addWidget(self.memory_send_check)
+        memory_send_note = QLabel(strings.SETTINGS_USER_MEMORY_SEND_NOTE, mode_card)
+        memory_send_note.setObjectName("captionText")
+        memory_send_note.setWordWrap(True)
+        mode_layout.addWidget(memory_send_note)
 
         # Direct-mode LLM settings card
         self.direct_settings_card, direct_layout = _card(
@@ -727,6 +745,7 @@ class SettingsDialog(QDialog):
             dictionary_mirror_prefix=mirror_prefix,
             request_timeout_seconds=self.timeout_spin.value(),
             appearance=self.selected_appearance(),
+            send_user_memory_references=self.memory_send_check.isChecked(),
         )
 
     def selected_appearance(self) -> str:
@@ -886,7 +905,12 @@ class SettingsDialog(QDialog):
         self._render_dictionary_snapshot(bootstrap.snapshot())
 
     def _render_dictionary_snapshot(self, snapshot: DictionarySnapshot) -> None:
-        self.dictionary_status_value.setText(describe_dictionary_snapshot(snapshot))
+        self.dictionary_status_value.setText(
+            describe_dictionary_snapshot(
+                snapshot,
+                self._download_detail if snapshot.state == STATE_DOWNLOADING else "",
+            )
+        )
         if snapshot.revision:
             self.dictionary_revision_value.setText(snapshot.revision[:16])
             self.dictionary_revision_value.setToolTip(snapshot.revision)
@@ -902,8 +926,16 @@ class SettingsDialog(QDialog):
             else strings.STATUS_BAR_LOCAL_DICT_UNREADY_WORD
         )
         if snapshot.terms_ready and snapshot.terms_db is not None:
-            self._refresh_term_count(snapshot.terms_db)
+            # _render_dictionary_snapshot runs on every download-progress
+            # event; the count only changes with the database itself, so key
+            # the SQLite read by (path, revision) instead of re-querying per
+            # progress tick.
+            count_key = (str(snapshot.terms_db), snapshot.revision)
+            if count_key != self._term_count_key:
+                self._term_count_key = count_key
+                self._refresh_term_count(snapshot.terms_db)
         else:
+            self._term_count_key = None
             self.dictionary_term_count_value.setText(strings.STATUS_UNKNOWN_VALUE)
 
         running = snapshot.state in (
@@ -943,6 +975,12 @@ class SettingsDialog(QDialog):
         self._term_count_task = asyncio.ensure_future(_load())
 
     def _on_bootstrap_progress(self, progress: BootstrapProgress) -> None:
+        # Same live download readout as the first-run dialog: the latest
+        # Core-reported counts ride here, cleared once downloading ends.
+        if progress.state == STATE_DOWNLOADING and progress.fraction is not None:
+            self._download_detail = progress.message or ""
+        else:
+            self._download_detail = ""
         if progress.state == STATE_CANCELLED:
             self.dictionary_progress.stop()
             self.cancel_dictionary_button.setVisible(False)
