@@ -430,7 +430,7 @@ class TranslationRunner:
         except ImportError:
             return None
         anchor = extract_document_anchor(
-            list(segments), index, established_renderings=tuple(established)
+            segments, index, established_renderings=tuple(established)
         )
         return self._trim_document_anchor(anchor.as_prompt_dict())
 
