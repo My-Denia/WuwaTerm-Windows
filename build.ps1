@@ -69,7 +69,7 @@ uv sync --locked does not install this native wheel. Install the matching cp312-
 Or build from Core commit ${ExpectedKernelCommit} with maturin==1.16.0:
   `$env:WUWATERM_KERNEL_SOURCE_COMMIT = "$ExpectedKernelCommit"
   uv run --no-project --python 3.12 --with maturin==1.16.0 maturin build --locked --release --manifest-path <core>\crates\wuwaterm-text-kernel-py\Cargo.toml --interpreter $VenvPython --out dist-native
-  uv pip install --python $VenvPython --no-deps --force-reinstall dist-native\wuwaterm_text_kernel-*.whl
+  uv pip install --python $VenvPython --no-deps --force-reinstall (Get-Item dist-native\wuwaterm_text_kernel-*.whl).FullName
 Then verify:
   $VenvPython -c "import _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT"
 "@

@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from .. import knowledge, semantic, strings
+from .. import knowledge, semantic, strings, structure
 from .. import semantic_session as sessions
 from .. import translation_memory as tm
 from ..document.alignment_state import AlignmentState
@@ -302,7 +302,7 @@ class TranslationRunner:
     def _tm_l1_status_note(self, l1_started: bool) -> str:
         if l1_started:
             return strings.MANUSCRIPT_TRANSLATE_TM_L1_RUNNING
-        if not self.client_configured():
+        if not self.client_configured() and not structure.native_check_available():
             return strings.MANUSCRIPT_TRANSLATE_TM_L1_OFFLINE
         if self._structure_known_unavailable():
             return strings.MANUSCRIPT_TRANSLATE_TM_L1_UNAVAILABLE
@@ -698,7 +698,8 @@ class TranslationRunner:
             if not remaining:
                 mismatched = sum(1 for p in pairs if p.status == STATUS_NEEDS_MANUAL_SPLIT)
                 self.host.report_translation_complete(mismatched)
-                l1_started = self._start_structure_check(restart=True) if self.client_configured() else False
+                can_l1 = self.client_configured() or structure.native_check_available()
+                l1_started = self._start_structure_check(restart=True) if can_l1 else False
                 summary_text = self._record_tm_summary(
                     reused=tm_reused,
                     translated=0,
@@ -1075,7 +1076,8 @@ class TranslationRunner:
                 )
             )
         if run.tm_reused > 0:
-            l1_started = self._start_structure_check(restart=True) if self.client_configured() else False
+            can_l1 = self.client_configured() or structure.native_check_available()
+            l1_started = self._start_structure_check(restart=True) if can_l1 else False
             summary_text = self._record_tm_summary(
                 reused=run.tm_reused,
                 translated=run.batch_done,

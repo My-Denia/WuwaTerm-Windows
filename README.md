@@ -188,9 +188,10 @@ Get-FileHash .\WuwaTerm-0.13.0-windows-x64.zip -Algorithm SHA256
 
 **分层审校。** 三组上方的「分层审校」卡片把审校分成三层:
 
-- 第一层 · 确定性结构核查(不调用模型、不写入稿件):按「运行结构核查」后才向服务发
-  `POST /v1/structure-checks`(服务没有列出 `structure-check-v1` 时会说明不支持),逐段检查空译文、
-  数字、占位符与标签、段落和换行。每批最多 64 段,计 1 次审校额度。点一条结果可定位原文或译文;
+- 第一层 · 确定性结构核查(不调用模型、不写入稿件):按「运行结构核查」后优先在本机通过
+  `_wuwaterm_text_kernel` 核查(离线可用,不消耗审校额度);仅当本机内核缺少批量核查功能时,才向服务发
+  `POST /v1/structure-checks`(每批最多 64 段,计 1 次审校额度;服务没有列出 `structure-check-v1`
+  时会说明不支持)。逐段检查空译文、数字、占位符与标签、段落和换行。点一条结果可定位原文或译文;
   改动某段正文后,这一段的结果随即消失,撤销回原文时又会显示。结果只在本次打开时有效,不写进稿件、
   导出、撤销历史或恢复草稿,有没有结构结果,保存出来的字节都一样。
 - 第二层 · 高风险语义:即「语义疑点」一组。默认列出高、中置信度的疑点,低置信度的折叠在列表末尾,
@@ -599,7 +600,7 @@ uv sync --locked --python 3.12 --extra dev --extra build
 1. 若对应 Core Release（`My-Denia/WuwaTerm`）已发布匹配该固定提交的 `wuwaterm_text_kernel-*-cp312-cp312-win_amd64.whl` 资产，直接安装：
 
 ```powershell
-uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall .\wuwaterm_text_kernel-*-cp312-cp312-win_amd64.whl
+uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .\wuwaterm_text_kernel-*-cp312-cp312-win_amd64.whl).FullName
 ```
 
 2. 若需从 Core 源码编译（需已安装 Rust 工具链与 MSVC Build Tools）：
