@@ -66,6 +66,7 @@ STATE_CANCELLED = "cancelled"
 DATA_DIR_NAME = "data"
 REVISIONS_DIR_NAME = "revisions"
 SOURCE_DIR_NAME = "source"
+SOURCE_MARKER_NAME = ".wuwaterm-source.json"
 ACTIVE_FILE_NAME = "active.json"
 TERMS_DB_NAME = "terms.db"
 KNOWLEDGE_DB_NAME = "knowledge.db"
@@ -787,6 +788,7 @@ class DictionaryBootstrapService:
                         )
                     return self.snapshot()
                 return self._rebuild_drifted_knowledge(
+                    active=active,
                     revision=revision,
                     pinned=pinned,
                     terms_db=terms_db,
@@ -923,9 +925,34 @@ class DictionaryBootstrapService:
         self._cleanup(published.revision)
         return published
 
+    def _existing_pinned_source_dir(self, pinned: str, preferred: Path) -> Path:
+        """A retained source directory for ``pinned``, if one is on disk.
+
+        Drift candidates are published without a source copy, so a second
+        drift would otherwise download the same pinned TextMaps again.
+        Prefers ``preferred``, then the exact pinned revision, then any
+        ``<pinned>-r*`` rebuild revision still retained.
+        """
+        if (preferred / SOURCE_MARKER_NAME).is_file():
+            return preferred
+        exact = self.source_dir(pinned)
+        if (exact / SOURCE_MARKER_NAME).is_file():
+            return exact
+        try:
+            entries = sorted(self.revisions_dir.iterdir())
+        except OSError:
+            return preferred
+        for entry in entries:
+            if entry.is_dir() and entry.name.startswith(f"{pinned}-r"):
+                candidate = entry / SOURCE_DIR_NAME
+                if (candidate / SOURCE_MARKER_NAME).is_file():
+                    return candidate
+        return preferred
+
     def _rebuild_drifted_knowledge(
         self,
         *,
+        active: DictionarySnapshot,
         revision: str,
         pinned: str,
         terms_db: Path,
@@ -945,6 +972,12 @@ class DictionaryBootstrapService:
         removes the candidate and leaves the active pointer and the old
         revision's files untouched, so the previous dictionary stays
         usable; the caller reports the failure via ``_fail``.
+
+        Progress snapshots keep describing the *active* revision (or stay
+        empty when there is none) for the whole rebuild: the candidate
+        paths are unverified until ``_publish`` succeeds, and exposing
+        them early would make runtime consumers switch to a revision
+        that a failure then has to roll back.
         """
         if expected_terms_revision is None:
             raise DictionaryBootstrapError(
@@ -953,17 +986,19 @@ class DictionaryBootstrapService:
         candidate_revision = _unique_revision(pinned)
         candidate_terms = self.terms_db_path(candidate_revision)
         candidate_knowledge = self.knowledge_db_path(candidate_revision)
+        candidate_game_version = game_version or self._terms_game_version(terms_db)
+        build_source_dir = self._existing_pinned_source_dir(pinned, source_dir)
         try:
             candidate_terms.parent.mkdir(parents=True, exist_ok=True)
             _copy_readonly_atomic(terms_db, candidate_terms, prefix=f".{TERMS_DB_NAME}.")
             self._check_cancelled(cancel_event)
-            resolved_game_version = self._ensure_source(
-                source_dir,
-                revision=revision,
-                terms_db=terms_db,
-                knowledge_db=self.knowledge_db_path(revision),
-                game_version=game_version,
-                pinned_commit=pinned,
+            fetched_game_version = self._ensure_source(
+                build_source_dir,
+                revision=active.revision,
+                terms_db=active.terms_db,
+                knowledge_db=active.knowledge_db,
+                game_version=active.source_game_version,
+                pinned_commit=active.pinned_commit,
                 cancel_event=cancel_event,
                 base_url_prefix=base_url_prefix,
             )
@@ -971,14 +1006,14 @@ class DictionaryBootstrapService:
             self._report(
                 STATE_BUILDING_KNOWLEDGE,
                 message="building knowledge database",
-                revision=revision,
-                terms_db=terms_db,
-                knowledge_db=self.knowledge_db_path(revision),
-                source_game_version=resolved_game_version,
-                pinned_commit=pinned,
+                revision=active.revision,
+                terms_db=active.terms_db,
+                knowledge_db=active.knowledge_db,
+                source_game_version=active.source_game_version,
+                pinned_commit=active.pinned_commit,
             )
             self._build_knowledge(
-                source_dir, candidate_knowledge, candidate_terms, cancel_event=cancel_event
+                build_source_dir, candidate_knowledge, candidate_terms, cancel_event=cancel_event
             )
             self._check_cancelled(cancel_event)
             if not self._validate_knowledge_db(
@@ -991,7 +1026,8 @@ class DictionaryBootstrapService:
                 candidate_revision,
                 terms=True,
                 knowledge=True,
-                source_game_version=resolved_game_version
+                source_game_version=candidate_game_version
+                or fetched_game_version
                 or self._terms_game_version(candidate_terms),
                 pinned_commit=pinned,
                 cancel_event=cancel_event,
@@ -1021,7 +1057,7 @@ class DictionaryBootstrapService:
         """Fetch the pinned TextMaps when they are not on disk yet."""
         if cancel_event is not None:
             self._check_cancelled(cancel_event)
-        if (source_dir / ".wuwaterm-source.json").is_file():
+        if (source_dir / SOURCE_MARKER_NAME).is_file():
             return game_version
         self._report(
             STATE_DOWNLOADING,
@@ -1152,18 +1188,30 @@ class DictionaryBootstrapService:
         """Whether ``source`` is a ``knowledge.db`` built by this embedded Core.
 
         The one identity check for both the update cache and companion
-        imports: a single read-only SQLite pass over ``kb_metadata`` where
+        imports. ``source`` is treated as a standalone read-only artifact:
+        a symlink or any unmerged transaction sidecar (``-wal``/``-shm``/
+        ``-journal``) beside it is a mismatch, and the file is opened with
+        ``immutable=1`` so SQLite never replays or creates sidecars here.
+        Identity is a read-only pass over ``kb_metadata`` where
         ``kb_schema_version``, ``kb_builder_version`` and
         ``kb_feature_fingerprint`` must equal the embedded Core's current
         values (read from ``wuwaterm.knowledge_db`` -- never copied here)
         and ``terms_db_revision`` must match the corresponding ``terms.db``.
-        The required logical tables must also be present. Missing keys
-        (a database written by an older Core), mismatched values, missing
+        The required logical tables must be present and
+        ``PRAGMA quick_check`` must return exactly ``ok`` -- metadata
+        alone cannot see internal page corruption. Missing keys (a
+        database written by an older Core), mismatched values, missing
         tables, corruption, or any I/O error are all a mismatch.
 
         Never raises and never writes to ``source``.
         """
-        if not expected_terms_revision or not source.is_file():
+        if not expected_terms_revision or not source.is_file() or source.is_symlink():
+            return False
+        if any(
+            source.with_name(source.name + suffix).exists()
+            or source.with_name(source.name + suffix).is_symlink()
+            for suffix in ("-wal", "-shm", "-journal")
+        ):
             return False
         try:
             from wuwaterm.knowledge_db import (
@@ -1184,8 +1232,9 @@ class DictionaryBootstrapService:
         conn: sqlite3.Connection | None = None
         metadata: dict[str, str] = {}
         tables: set[str] = set()
+        quick_check: list[str] = []
         try:
-            conn = sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True)
+            conn = sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
             metadata = {
                 str(key): str(value)
                 for key, value in conn.execute("SELECT key, value FROM kb_metadata")
@@ -1196,13 +1245,16 @@ class DictionaryBootstrapService:
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 )
             }
+            quick_check = [
+                str(row[0]).strip().lower() for row in conn.execute("PRAGMA quick_check")
+            ]
         except Exception:  # noqa: BLE001 - corrupt or unreadable is a mismatch
             return False
         finally:
             if conn is not None:
                 with contextlib.suppress(Exception):
                     conn.close()
-        if not EXPECTED_KB_LOGICAL_TABLES.issubset(tables):
+        if not EXPECTED_KB_LOGICAL_TABLES.issubset(tables) or quick_check != ["ok"]:
             return False
         return all(metadata.get(key) == value for key, value in expected.items())
 

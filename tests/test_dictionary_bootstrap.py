@@ -1124,11 +1124,14 @@ def test_stale_knowledge_fingerprint_rebuilds_in_candidate_and_switches(
     assert pointer["revision"] == second.revision and pointer["knowledge"] is True
 
     # A stale builder version is drift too: tamper again and update once more.
+    # The second candidate carries no source copy, so this drift must reuse
+    # the pinned source retained on disk instead of downloading it again.
     _tamper_kb_metadata(second.knowledge_db, "kb_builder_version", "0")
     third = asyncio.run(service.update())
     assert third.state == STATE_READY
     assert third.revision is not None and third.revision != second.revision
     assert builds == {"terms": 1, "knowledge": 3}
+    assert len(fetcher.calls) == 1
 
 
 def test_stale_knowledge_fingerprint_rebuild_failure_preserves_active_revision(
@@ -1180,3 +1183,140 @@ def test_stale_knowledge_fingerprint_rebuild_failure_preserves_active_revision(
     fresh = DictionaryBootstrapService(data_dir=service.data_dir)
     assert fresh.snapshot().state == STATE_READY
     assert fresh.snapshot().revision == first.revision
+
+
+def test_validate_knowledge_db_rejects_internally_corrupt_kb_with_intact_metadata(
+    tmp_path: Path,
+) -> None:
+    """Metadata and table names intact but a damaged internal page: not valid."""
+    import sqlite3
+
+    kb = tmp_path / "knowledge.db"
+    revision = "a" * 64
+    _write_real_knowledge_db(kb, terms_db_revision=revision)
+    assert DictionaryBootstrapService._validate_knowledge_db(
+        kb, expected_terms_revision=revision
+    )
+
+    conn = sqlite3.connect(kb)
+    try:
+        rootpage = conn.execute(
+            "SELECT rootpage FROM sqlite_master WHERE name = 'kb_entities'"
+        ).fetchone()[0]
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        metadata_before = dict(
+            conn.execute("SELECT key, value FROM kb_metadata").fetchall()
+        )
+    finally:
+        conn.close()
+    offset = (int(rootpage) - 1) * int(page_size)
+    damaged = bytearray(kb.read_bytes())
+    assert len(damaged) > offset + 64
+    damaged[offset : offset + 64] = b"\xff" * 64
+    kb.write_bytes(bytes(damaged))
+
+    # The identity rows themselves are untouched: only quick_check can see this.
+    conn = sqlite3.connect(f"{kb.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        metadata_after = dict(conn.execute("SELECT key, value FROM kb_metadata").fetchall())
+    finally:
+        conn.close()
+    assert metadata_after == metadata_before
+    assert not DictionaryBootstrapService._validate_knowledge_db(
+        kb, expected_terms_revision=revision
+    )
+
+
+def test_validate_knowledge_db_rejects_unmerged_transaction_sidecars(tmp_path: Path) -> None:
+    """A standalone artifact with -wal/-journal state beside it is not validated as-is."""
+    kb = tmp_path / "knowledge.db"
+    revision = "b" * 64
+    _write_real_knowledge_db(kb, terms_db_revision=revision)
+    assert DictionaryBootstrapService._validate_knowledge_db(
+        kb, expected_terms_revision=revision
+    )
+
+    for suffix in ("-wal", "-journal"):
+        sidecar = kb.with_name(kb.name + suffix)
+        sidecar.write_bytes(b"unmerged")
+        assert not DictionaryBootstrapService._validate_knowledge_db(
+            kb, expected_terms_revision=revision
+        )
+        sidecar.unlink()
+    assert DictionaryBootstrapService._validate_knowledge_db(
+        kb, expected_terms_revision=revision
+    )
+
+
+def test_drift_rebuild_progress_keeps_original_active_until_failure(tmp_path: Path) -> None:
+    """Active is an imported revision; a drifted pinned cache must not leak into progress."""
+    from wuwaterm.knowledge_db import compute_terms_db_revision
+
+    pinned = _pinned_commit()
+    data_dir = tmp_path / "data"
+    pinned_dir = data_dir / "revisions" / pinned
+    pinned_dir.mkdir(parents=True)
+    _write_minimal_terms_db(pinned_dir / "terms.db")
+    _write_real_knowledge_db(
+        pinned_dir / "knowledge.db",
+        terms_db_revision=compute_terms_db_revision(pinned_dir / "terms.db"),
+    )
+    _tamper_kb_metadata(pinned_dir / "knowledge.db", "kb_feature_fingerprint", "0" * 64)
+    pinned_source = pinned_dir / "source"
+    pinned_source.mkdir()
+    (pinned_source / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+
+    imported_dir = data_dir / "revisions" / "importedrev"
+    imported_dir.mkdir(parents=True)
+    _write_minimal_terms_db(imported_dir / "terms.db")
+    imported_terms_bytes = (imported_dir / "terms.db").read_bytes()
+    (data_dir / ACTIVE_FILE_NAME).write_text(
+        json.dumps(
+            {
+                "format": 1,
+                "revision": "importedrev",
+                "terms": True,
+                "knowledge": False,
+                "source_game_version": "3.9.0",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def failing_knowledge(source, knowledge_db, *, terms_db_path=None, profile_name=None):
+        raise RuntimeError("rebuild failed offline")
+
+    service = DictionaryBootstrapService(
+        data_dir=data_dir,
+        source_fetcher=_Fetcher(),
+        terms_builder=_terms_builder,
+        knowledge_builder=failing_knowledge,
+    )
+    recorded: list[tuple[str, str | None, Path | None, Path | None]] = []
+
+    def record(progress) -> None:
+        snapshot = service.snapshot()
+        recorded.append(
+            (progress.state, snapshot.revision, snapshot.terms_db, snapshot.knowledge_db)
+        )
+
+    service.add_progress_listener(record)
+
+    result = asyncio.run(service.update())
+
+    assert result.state == STATE_ERROR
+    assert "rebuild failed offline" in (result.error or "")
+    # Every progress snapshot described the imported active revision only:
+    # the unverified candidate/pinned paths never became the runtime snapshot.
+    assert recorded
+    imported_terms = imported_dir / "terms.db"
+    for _state, revision, terms_db, knowledge_db in recorded:
+        assert revision == "importedrev"
+        assert terms_db == imported_terms
+        assert knowledge_db is None
+    pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
+    assert pointer["revision"] == "importedrev" and pointer["knowledge"] is False
+    assert imported_terms.read_bytes() == imported_terms_bytes
+    assert sorted(entry.name for entry in service.revisions_dir.iterdir()) == sorted(
+        ["importedrev", pinned]
+    )
