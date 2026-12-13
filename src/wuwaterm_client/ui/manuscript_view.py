@@ -154,6 +154,7 @@ class ManuscriptView(TermReportMixin, QWidget):
     # Emitted whenever server capabilities are learned or cleared so sibling
     # views (TranslateView / TermsView) stay in sync without duplicate probes.
     capabilitiesChanged = Signal(object)
+    connect_requested = Signal()
 
     def __init__(
         self,
@@ -412,6 +413,8 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.ambiguous_state = self._terms_track.ambiguous_state
         self.finding_title = self._terms_track.finding_title
         self.inspector_hint = self._terms_track.inspector_hint
+        self.inspector_connect_button = self._terms_track.inspector_connect_button
+        self.inspector_connect_button.clicked.connect(self.connect_requested.emit)
         self.finding_pair = self._terms_track.finding_pair
         self.finding_verdict = self._terms_track.finding_verdict
         self.finding_reason = self._terms_track.finding_reason
@@ -1896,10 +1899,17 @@ class ManuscriptView(TermReportMixin, QWidget):
     def _render_inspector_hint(self) -> None:
         if self._report is not None or self._review_state == "reviewing":
             self.inspector_hint.hide()
+            self.inspector_connect_button.hide()
             return
         configured = self._api_client.is_configured
+        ready = getattr(self, "_connection_ready", configured)
         self.inspector_hint.setText(strings.MANUSCRIPT_HINT_START if configured else strings.MANUSCRIPT_HINT_UNCONFIGURED)
         self.inspector_hint.show()
+        self.inspector_connect_button.setVisible(not ready)
+
+    def set_connection_ready(self, ready: bool) -> None:
+        self._connection_ready = bool(ready)
+        self._render_inspector_hint()
 
     def _current_issue(self) -> sessions.LiveIssue | None:
         row = self.semantic_list.currentRow()

@@ -458,6 +458,8 @@ class EmptyStateCard(QFrame):
         title: str,
         subtitle: str = "",
         action: tuple[str, Callable[[], None]] | None = None,
+        *,
+        secondary_action: tuple[str, Callable[[], None]] | None = None,
     ) -> None:
         self._title.setText(title)
         self._title.setVisible(bool(title))
@@ -465,12 +467,14 @@ class EmptyStateCard(QFrame):
         self._subtitle.setVisible(bool(subtitle))
         self._clear_steps()
         self._steps_host.setVisible(False)
-        self._set_action(action)
+        self._set_action(action, secondary_action=secondary_action)
 
     def set_steps(
         self,
         steps: Sequence[tuple[str, bool]],
         action: tuple[str, Callable[[], None]] | None = None,
+        *,
+        secondary_action: tuple[str, Callable[[], None]] | None = None,
     ) -> None:
         """Draw the checklist form: each step, and whether it is already done.
 
@@ -501,12 +505,17 @@ class EmptyStateCard(QFrame):
 
         self._steps_host.setVisible(bool(steps))
         self._subtitle.setVisible(bool(self._subtitle.text()))
-        self._set_action(action)
+        self._set_action(action, secondary_action=secondary_action)
 
     def _clear_steps(self) -> None:
         _clear_layout(self._steps_layout)
 
-    def _set_action(self, action: tuple[str, Callable[[], None]] | None) -> None:
+    def _set_action(
+        self,
+        action: tuple[str, Callable[[], None]] | None,
+        *,
+        secondary_action: tuple[str, Callable[[], None]] | None = None,
+    ) -> None:
         # The stretch that keeps the button centred is rebuilt with the row,
         # so the whole layout is emptied rather than only its widgets.
         while self._action_layout.count():
@@ -515,15 +524,21 @@ class EmptyStateCard(QFrame):
             if widget is not None:
                 widget.setParent(None)
                 widget.deleteLater()
-        if action is None:
+        if action is None and secondary_action is None:
             self._action_host.setVisible(False)
             return
-        label, callback = action
-        button = QPushButton(label, self._action_host)
-        button.setObjectName("primaryButton")
-        button.clicked.connect(lambda _checked=False, cb=callback: cb())
         self._action_layout.addStretch(1)
-        self._action_layout.addWidget(button)
+        for style_name, spec in (
+            ("primaryButton", action),
+            ("secondaryButton", secondary_action),
+        ):
+            if spec is None:
+                continue
+            label, callback = spec
+            button = QPushButton(label, self._action_host)
+            button.setObjectName(style_name)
+            button.clicked.connect(lambda _checked=False, cb=callback: cb())
+            self._action_layout.addWidget(button)
         self._action_layout.addStretch(1)
         self._action_host.setVisible(True)
 
