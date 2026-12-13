@@ -34,29 +34,52 @@ jobs:
     name: Pure manuscript contract
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - name: Resolve pinned Core and Web sources
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - name: Install pure-contract test and kernel build tools
+        run: python -m pip install pytest==8.4.2 "maturin==1.16.0"
+      - uses: actions/checkout@v7
+      - name: Resolve pinned Core, Web, and kernel sources
         id: pins
         run: |
           echo "core=$(python -c 'import json; print(json.load(open("contracts/sources.json"))["core"]["commit"])')" >> "$GITHUB_OUTPUT"
           echo "web=$(python -c 'import json; print(json.load(open("contracts/sources.json"))["web"]["commit"])')" >> "$GITHUB_OUTPUT"
+          echo "kernel=$(python -c 'import pathlib, re; m = re.search(r"^KERNEL_SOURCE_COMMIT\s*=\s*\"([0-9a-f]{40})\"", pathlib.Path("src/wuwaterm_client/segmentation.py").read_text(encoding="utf-8"), re.M); assert m; print(m.group(1))')" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         with:
           repository: My-Denia/WuwaTerm
           ref: ${{ steps.pins.outputs.core }}
           path: .contract-sources/core
+          persist-credentials: false
       - uses: actions/checkout@v7
         with:
           repository: My-Denia/WuwaTerm-Web
           ref: ${{ steps.pins.outputs.web }}
           path: .contract-sources/web
-      - run: python -m pip install pytest==8.4.2
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: My-Denia/WuwaTerm
+          ref: ${{ steps.pins.outputs.kernel }}
+          path: .kernel-source/core
+          persist-credentials: false
+      - name: Build and install native text kernel wheel
+        env:
+          WUWATERM_KERNEL_SOURCE_COMMIT: ${{ steps.pins.outputs.kernel }}
+        run: |
+          set -euo pipefail
+          maturin build --locked --release \
+            --manifest-path .kernel-source/core/crates/wuwaterm-text-kernel-py/Cargo.toml \
+            --interpreter python --out .kernel-source/wheels
+          wheels=(.kernel-source/wheels/*.whl)
+          test "${#wheels[@]}" -eq 1 && test -f "${wheels[0]}"
+          python -m pip install --force-reinstall "${wheels[0]}"
+          PYTHONPATH=src python -c 'import os, _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT == os.environ["WUWATERM_KERNEL_SOURCE_COMMIT"], k.SOURCE_COMMIT'
       - name: Run without desktop dependencies
         env:
           PYTHONPATH: src

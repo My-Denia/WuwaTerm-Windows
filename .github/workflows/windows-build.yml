@@ -15,8 +15,59 @@ env:
   GIT_CONFIG_KEY_0: core.autocrlf
   GIT_CONFIG_VALUE_0: 'false'
 jobs:
+  native-wheel:
+    name: native wheel
+    runs-on: windows-latest
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - name: Install maturin
+        shell: bash
+        run: python -m pip install --upgrade pip "maturin==1.16.0"
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_commit }}
+      - name: Resolve pinned kernel commit
+        id: pin
+        shell: bash
+        env:
+          SOURCE: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          kernel=$(python -c 'import pathlib, re; m = re.search(r"^KERNEL_SOURCE_COMMIT\s*=\s*\"([0-9a-f]{40})\"", pathlib.Path("src/wuwaterm_client/segmentation.py").read_text(encoding="utf-8"), re.M); assert m; print(m.group(1))')
+          echo "kernel=$kernel" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: My-Denia/WuwaTerm
+          ref: ${{ steps.pin.outputs.kernel }}
+          path: .kernel-source/core
+          persist-credentials: false
+      - name: Build and verify native text kernel wheel
+        shell: bash
+        env:
+          WUWATERM_KERNEL_SOURCE_COMMIT: ${{ steps.pin.outputs.kernel }}
+        run: |
+          set -euo pipefail
+          maturin build --locked --release \
+            --manifest-path .kernel-source/core/crates/wuwaterm-text-kernel-py/Cargo.toml \
+            --interpreter python --out dist-native
+          wheels=(dist-native/*.whl)
+          test "${#wheels[@]}" -eq 1 && test -f "${wheels[0]}"
+          python -m pip install --force-reinstall "${wheels[0]}"
+          PYTHONPATH=src python -c 'import os, _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT == os.environ["WUWATERM_KERNEL_SOURCE_COMMIT"], k.SOURCE_COMMIT'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-native-kernel-wheel
+          path: dist-native/*.whl
+          if-no-files-found: error
+
   test:
     name: test (${{ matrix.shard }}/2)
+    needs: native-wheel
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -26,12 +77,17 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.source_commit }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-native-kernel-wheel
+          path: ${{ runner.temp }}/native-wheel
       - uses: ./.github/actions/setup-windows-env
         with:
           source-commit: ${{ inputs.source_commit }}
           extras: '--extra dev'
           with-contracts: 'true'
           use-cache: 'true'
+          native-wheel-dir: ${{ runner.temp }}/native-wheel
       - name: Complete desktop and cross-product suite (shard ${{ matrix.shard }}/2)
         shell: bash
         env:
@@ -68,17 +124,23 @@ jobs:
 
   screenshots:
     name: screenshots
+    needs: native-wheel
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.source_commit }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-native-kernel-wheel
+          path: ${{ runner.temp }}/native-wheel
       - uses: ./.github/actions/setup-windows-env
         with:
           source-commit: ${{ inputs.source_commit }}
           extras: ''
           with-contracts: 'false'
           use-cache: 'true'
+          native-wheel-dir: ${{ runner.temp }}/native-wheel
       - name: Capture workbench screenshots (simulated, offscreen)
         shell: bash
         run: |
@@ -103,17 +165,23 @@ jobs:
 
   package:
     name: package
+    needs: native-wheel
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.source_commit }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-native-kernel-wheel
+          path: ${{ runner.temp }}/native-wheel
       - uses: ./.github/actions/setup-windows-env
         with:
           source-commit: ${{ inputs.source_commit }}
           extras: '--extra build'
           with-contracts: 'false'
           use-cache: 'false'
+          native-wheel-dir: ${{ runner.temp }}/native-wheel
       - name: Build and inspect Python distribution artifacts
         run: |
           uv build --no-cache --out-dir dist
@@ -156,17 +224,19 @@ jobs:
     # scripts/verify_ci_source.py continues to match both historical and new runs
     # while still requiring every split job to succeed.
     name: build and test
-    needs: [test, screenshots, package]
+    needs: [native-wheel, test, screenshots, package]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Verify all Windows jobs succeeded
         env:
+          NATIVE_WHEEL_RESULT: ${{ needs.native-wheel.result }}
           TEST_RESULT: ${{ needs.test.result }}
           SCREENSHOTS_RESULT: ${{ needs.screenshots.result }}
           PACKAGE_RESULT: ${{ needs.package.result }}
         run: |
-          echo "test=$TEST_RESULT screenshots=$SCREENSHOTS_RESULT package=$PACKAGE_RESULT"
+          echo "native_wheel=$NATIVE_WHEEL_RESULT test=$TEST_RESULT screenshots=$SCREENSHOTS_RESULT package=$PACKAGE_RESULT"
+          test "$NATIVE_WHEEL_RESULT" = "success"
           test "$TEST_RESULT" = "success"
           test "$SCREENSHOTS_RESULT" = "success"
           test "$PACKAGE_RESULT" = "success"

@@ -173,6 +173,7 @@ a = Analysis(
     datas=RESOURCE_DATAS + ICON_DATAS + QT_TRANSLATION_DATAS,
     hiddenimports=[
         "keyring.backends.Windows",
+        "_wuwaterm_text_kernel",
     ],
     hookspath=[],
     hooksconfig={},

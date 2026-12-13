@@ -58,6 +58,12 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
+& $VenvPython -c "import _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT, (k.SOURCE_COMMIT, s.KERNEL_SOURCE_COMMIT)" 2>$null
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "_wuwaterm_text_kernel is missing or mismatched in $VenvPython."
+    exit 1
+}
+
 # The version is read BEFORE anything is built, and the stale archive of that
 # same version is removed BEFORE anything is built, because the guarantee being
 # made is "a failed build leaves no archive that looks like its output". Doing
