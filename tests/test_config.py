@@ -15,7 +15,9 @@ from wuwaterm_client.config import (
     MIN_TIMEOUT_SECONDS,
     ClientConfig,
     config_path,
+    normalize_mirror_prefix,
     usable_base_url,
+    usable_mirror_prefix,
 )
 
 
@@ -45,6 +47,7 @@ def test_config_file_never_contains_the_credential(tmp_path: Path) -> None:
         "llm_base_url",
         "llm_model",
         "llm_provider_preset",
+        "dictionary_mirror_prefix",
     }
 
 
@@ -360,3 +363,47 @@ def test_readiness_separates_direct_and_remote_modes() -> None:
     remote_ready = ClientConfig(mode="remote", base_url="https://api.example.invalid")
     assert remote_ready.is_remote_configured is True
     assert remote_ready.is_configured is True
+
+
+def test_dictionary_mirror_prefix_validation_and_persistence(tmp_path: Path) -> None:
+    """Custom data mirror prefix matches Core's HTTPS-only no-traversal rules."""
+    assert usable_mirror_prefix("https://mirror.example.invalid/Arikatsu/WutheringWaves_Data/")
+    assert (
+        normalize_mirror_prefix("  https://mirror.example.invalid/data/  ")
+        == "https://mirror.example.invalid/data"
+    )
+    # Core's fetch_pinned_source_http refuses plain HTTP even for loopback.
+    assert not usable_mirror_prefix("http://127.0.0.1:8080/mirror")
+    assert not usable_mirror_prefix("http://mirror.example.invalid/data")
+    assert not usable_mirror_prefix("https://user:pass@mirror.example.invalid/data")
+    assert not usable_mirror_prefix("https://mirror.example.invalid/data?token=1")
+    assert not usable_mirror_prefix("https://mirror.example.invalid/data#frag")
+    assert not usable_mirror_prefix("https://mirror.example.invalid/a/../b")
+    assert not usable_mirror_prefix("https://mirror.example.invalid/a/./b")
+    assert not usable_mirror_prefix("https://\tmirror.example.invalid/data")
+    assert not usable_mirror_prefix("")
+    assert not usable_mirror_prefix(None)
+
+    # Valid mirror prefix round-trips normalized without trailing slash.
+    saved = ClientConfig(
+        mode="direct",
+        dictionary_mirror_prefix="https://mirror.example.invalid/WutheringData/",
+    )
+    saved.save(base_dir=tmp_path)
+    loaded = ClientConfig.load(tmp_path)
+    assert loaded.dictionary_mirror_prefix == "https://mirror.example.invalid/WutheringData"
+
+    # Unusable hand-edited mirror prefix falls back to None without losing other fields.
+    config_path(tmp_path).write_text(
+        json.dumps(
+            {
+                "mode": "direct",
+                "llm_base_url": "https://api.deepseek.com/v1",
+                "dictionary_mirror_prefix": "http://mirror.example.invalid/bad",
+            }
+        ),
+        encoding="utf-8",
+    )
+    repaired = ClientConfig.load(tmp_path)
+    assert repaired.dictionary_mirror_prefix is None
+    assert repaired.llm_base_url == "https://api.deepseek.com/v1"

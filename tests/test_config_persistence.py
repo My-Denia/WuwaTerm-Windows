@@ -94,6 +94,7 @@ def test_a_saved_configuration_is_really_on_disk(tmp_path: Path) -> None:
         "llm_base_url": None,
         "llm_model": None,
         "llm_provider_preset": "deepseek",
+        "dictionary_mirror_prefix": None,
     }
     # Nothing else: an atomic write leaves no temporary file behind.
     assert sorted(item.name for item in tmp_path.iterdir()) == [CONFIG_FILE_NAME]

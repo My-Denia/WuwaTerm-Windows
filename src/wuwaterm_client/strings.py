@@ -1437,9 +1437,31 @@ FIRST_RUN_DIRECT_TEST_HTTP_ERROR = "模型端点返回异常状态（HTTP {statu
 FIRST_RUN_DIRECT_TEST_OFFLINE = "无法连接到模型端点，请检查网络或接口地址。"
 FIRST_RUN_DIRECT_TEST_TIMEOUT = "连接模型端点超时，请检查网络后重试。"
 FIRST_RUN_DIRECT_CONTINUE_BUTTON = "保存并开始使用"
+FIRST_RUN_DIRECT_LOCAL_ONLY_BUTTON = "先使用本地词库（稍后配置模型）"
 FIRST_RUN_DIRECT_DICT_SECTION = "本地官方词库"
+FIRST_RUN_DIRECT_DICT_IMPORT_BUTTON = "导入本地词库…"
 FIRST_RUN_DIRECT_DICT_RETRY_BUTTON = "重试词库准备"
 FIRST_RUN_DIRECT_DICT_CANCEL_BUTTON = "取消准备"
+FIRST_RUN_DIRECT_MIRROR_TOGGLE_SHOW = "高级选项：自定义数据镜像前缀 ▸"
+FIRST_RUN_DIRECT_MIRROR_TOGGLE_HIDE = "高级选项：自定义数据镜像前缀 ▾"
+DICTIONARY_MIRROR_PREFIX_LABEL = "自定义数据镜像前缀（可选）"
+DICTIONARY_MIRROR_PREFIX_PLACEHOLDER = "例如 https://mirror.example.com/Arikatsu/WutheringWaves_Data"
+DICTIONARY_MIRROR_PREFIX_HINT = (
+    "留空则使用默认官方数据源；仅允许 https:// 前缀，不能包含查询参数、片段、路径穿越（..）或内嵌凭据。"
+)
+DICTIONARY_MIRROR_PREFIX_INVALID = (
+    "数据镜像前缀无效。仅允许 https:// 前缀，且不能包含查询参数、片段、路径穿越（..）或内嵌凭据。"
+)
+DIRECT_LLM_MISSING_KEY_BANNER = (
+    "当前尚未配置翻译模型与 API Key。离线官方查词、知识查证与格式核查均可正常使用；"
+    "如需机器翻译或语义审校，请前往「设置」补充模型 API Key。"
+)
+DIRECT_LLM_MISSING_KEY_STATUS = "尚未配置翻译模型，请在「设置」中补充模型 API Key。"
+DIRECT_LLM_MISSING_KEY_SEMANTIC_HINT = (
+    "当前尚未配置翻译模型与 API Key，无法运行语义审校；离线术语审校与格式核查仍可正常使用，"
+    "请前往「设置」补充模型 API Key。"
+)
+ACTION_OPEN_LLM_SETTINGS = "前往「设置」补充 API Key"
 FIRST_RUN_DIRECT_INVALID_BASE_URL = (
     "该模型 API 地址不可用。纯 http:// 仅允许指向本机，其他地址必须使用 https://，"
     "且不能包含查询参数或内嵌凭据。"
@@ -1502,6 +1524,7 @@ SETTINGS_DICTIONARY_IMPORT_BUTTON = "导入外部 terms.db…"
 SETTINGS_DICTIONARY_IMPORT_TITLE = "选择本地 terms.db 词库文件"
 SETTINGS_DICTIONARY_IMPORT_FILTER = "SQLite 词库文件 (*.db);;所有文件 (*)"
 SETTINGS_DICTIONARY_IMPORT_SUCCESS = "已导入本地词库（修订 {revision}），源文件未被修改。"
+SETTINGS_DICTIONARY_IMPORT_SUCCESS_WITH_KB = "已导入本地词库与配套知识库（修订 {revision}），源文件未被修改。"
 SETTINGS_DICTIONARY_IMPORT_FAILED = "无法导入词库：{error}"
 SETTINGS_DICTIONARY_MANAGE_LINK = "前往「本地词库」管理与导入…"
 

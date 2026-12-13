@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
 
 from .. import knowledge, semantic, strings
 from ..api import ApiClient, TranslationResult
-from ..errors import ERROR_CANCELLED, ClientError
+from ..errors import ERROR_CANCELLED, ERROR_LLM_UNAVAILABLE, ClientError
 from ..local_core_client import LocalCoreClient
 from .components import (
     ChevronComboBox,
@@ -64,6 +64,7 @@ from .error_presentation import (
     ACTION_ENTER_TOKEN,
     ACTION_OPEN_SETTINGS,
     ACTION_RETRY,
+    SEVERITY_WARN,
     SURFACE_FIELD,
     SURFACE_STATUS,
     ErrorPresentation,
@@ -148,6 +149,7 @@ class TranslateView(QWidget):
         parent: QWidget | None = None,
         *,
         on_open_settings: "object | None" = None,
+        on_open_llm_settings: "object | None" = None,
         on_enter_token: "object | None" = None,
     ) -> None:
         super().__init__(parent)
@@ -166,6 +168,9 @@ class TranslateView(QWidget):
         # with no handler is left off the banner rather than drawn as a
         # button that does nothing when pressed.
         self._on_open_settings = on_open_settings
+        self._on_open_llm_settings = (
+            on_open_llm_settings if on_open_llm_settings is not None else on_open_settings
+        )
         self._on_enter_token = on_enter_token
 
         # A hairline at the top of the area, never a modal and never an
@@ -850,6 +855,23 @@ class TranslateView(QWidget):
         # nothing at all is worse than one that repeats a warning.
         self.field_error.clear()
         mark_field_invalid(self.input_edit, False)
+        if (
+            exc.code == ERROR_LLM_UNAVAILABLE
+            and isinstance(self._api_client, LocalCoreClient)
+            and not self._api_client.has_llm_configured()
+        ):
+            actions = (
+                ((strings.ACTION_OPEN_LLM_SETTINGS, self._on_open_llm_settings),)
+                if callable(self._on_open_llm_settings)
+                else ()
+            )
+            self.banner.show_message(
+                strings.DIRECT_LLM_MISSING_KEY_BANNER,
+                SEVERITY_WARN,
+                actions=actions,
+            )
+            self.status_label.set_text(strings.DIRECT_LLM_MISSING_KEY_STATUS)
+            return
         # Deliberately WITHOUT the request id: this view renders it a few
         # lines up, in the row that is the same widget in the same place for
         # a success and a failure. Passing it here as well put the id, and a
