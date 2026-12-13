@@ -58,9 +58,10 @@ def run(argv: list[str] | None = None) -> int:
         # request has been sent. A frozen build that cannot import its own
         # package, or is missing a Qt plugin, fails before this point, which
         # is what makes the artifact testable without a human at the screen.
-        from . import segmentation
+        from . import segmentation, structure
 
         segmentation.verify_native_kernel()
+        structure.verify_native_structure_check()
         window.close()
         loop.close()
         return 0

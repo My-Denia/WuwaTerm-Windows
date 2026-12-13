@@ -1335,9 +1335,8 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
             original_targets[4],
             original_targets[5],
         ]
-        # Layer 1 structure check ran after incremental translation and updated status bar on completion.
-        assert len(client.structure_calls) == 1
-        assert len(client.structure_calls[0]["segments"]) == 6
+        # Layer 1 structure check ran locally (0 HTTP calls) after incremental translation.
+        assert client.structure_calls == []
         assert controller.structure.phase == "done"
 
         summary = controller.last_tm_translation_summary
@@ -1375,7 +1374,7 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
 
         assert client2.translation_calls == []
         assert c2.payload["target"] == "\n\n".join(original_targets)
-        assert len(client2.structure_calls) == 1
+        assert client2.structure_calls == []
         assert c2.structure.phase == "done"
         assert c2.last_tm_translation_summary["reused_segments"] == 6
         assert c2.last_tm_translation_summary["model_calls"] == 0
