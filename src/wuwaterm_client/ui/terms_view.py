@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
 from .. import strings
 from ..api import ApiClient, TermsResult
 from ..errors import ERROR_CANCELLED, ClientError
+from ..local_core_client import LocalCoreClient
 from .components import (
     NO_REQUEST,
     Banner,
@@ -144,6 +145,7 @@ class TermsView(QWidget):
         parent: QWidget | None = None,
         *,
         on_enter_token: "object | None" = None,
+        on_open_dictionary_settings: "Callable[[], None] | None" = None,
     ) -> None:
         super().__init__(parent)
         # The credential dialog belongs to the window, not to an area. Without
@@ -151,6 +153,7 @@ class TermsView(QWidget):
         # action the dispatch table assigns to `unauthorized` and `forbidden`
         # - so the table classified an action that nothing could offer.
         self._on_enter_token = on_enter_token
+        self._on_open_dictionary_settings = on_open_dictionary_settings
         self._api_client = api_client
         self._task: asyncio.Task | None = None
         self._request_id: str | None = None
@@ -645,13 +648,22 @@ class TermsView(QWidget):
         self._on_selection_changed()
         self._apply_request_id()
         if not self._api_client.is_configured:
-            # Not the checklist's heading: the window is already showing that
-            # card directly above this one, and two cards with one title read
-            # as the same card drawn twice.
-            self.empty_card.set_content(
-                strings.EMPTY_TERMS_UNCONFIGURED_TITLE,
-                strings.EMPTY_UNCONFIGURED_SUBTITLE,
-            )
+            if isinstance(self._api_client, LocalCoreClient):
+                action = (
+                    (strings.ACTION_OPEN_DICTIONARY_SETTINGS, self._on_open_dictionary_settings)
+                    if callable(self._on_open_dictionary_settings)
+                    else None
+                )
+                self.empty_card.set_content(
+                    strings.EMPTY_TERMS_UNCONFIGURED_TITLE,
+                    strings.EMPTY_DIRECT_DICTIONARY_SUBTITLE,
+                    action,
+                )
+            else:
+                self.empty_card.set_content(
+                    strings.EMPTY_TERMS_UNCONFIGURED_TITLE,
+                    strings.EMPTY_UNCONFIGURED_SUBTITLE,
+                )
             self.status_label.set_text(strings.STATUS_BAR_NOT_CONFIGURED)
         elif after_endpoint_change:
             self.empty_card.set_content(
@@ -710,12 +722,21 @@ class TermsView(QWidget):
     def _apply_endpoint_state(self) -> None:
         configured = self._api_client.is_configured
         self.search_button.setEnabled(configured)
-        self.search_button.setToolTip(
-            "" if configured else strings.TOOLTIP_NEEDS_ENDPOINT
+        unconfigured_tip = (
+            strings.TOOLTIP_NEEDS_LOCAL_DICTIONARY
+            if isinstance(self._api_client, LocalCoreClient)
+            else strings.TOOLTIP_NEEDS_ENDPOINT
         )
+        self.search_button.setToolTip("" if configured else unconfigured_tip)
         if hasattr(self, "knowledge_panel"):
             self.knowledge_panel._sync_controls()
             self._on_selection_changed()
+
+    def refresh_for_dictionary_state(self) -> None:
+        """Refresh buttons and idle card when local dictionary readiness changes."""
+        self._apply_endpoint_state()
+        if not self._matches and not self.empty_card.isHidden():
+            self._show_idle_state()
 
     def _apply_request_id(self, request_id: str | None = NO_REQUEST) -> None:
         """The id row, for every request outcome and for nothing else.
@@ -766,6 +787,12 @@ class TermsView(QWidget):
         """
         self.query_edit.setFocus()
         self.query_edit.selectAll()
+
+    def set_api_client(self, api_client: ApiClient) -> None:
+        """Replace the active client during a direct/remote hot switch."""
+        self._api_client = api_client
+        self.knowledge_panel.set_api_client(api_client)
+        self._apply_endpoint_state()
 
     def reset_for_endpoint_change(self) -> None:
         """Drop everything that came from the previous server address.

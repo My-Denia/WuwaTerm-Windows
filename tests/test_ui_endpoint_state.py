@@ -129,7 +129,7 @@ def test_the_window_says_so_when_nothing_is_configured(qapp, monkeypatch) -> Non
     address is gone - not one that quietly points at a development port."""
     monkeypatch.setattr(main_window_module, "has_token", lambda: True)
 
-    window = MainWindow(ClientConfig())
+    window = MainWindow(ClientConfig(mode="remote"))
 
     assert window.endpoint_chip.is_configured is False
     assert window.endpoint_chip.address_text == strings.ENDPOINT_CHIP_NO_ADDRESS
@@ -214,7 +214,7 @@ def test_setting_an_address_updates_what_the_window_shows(
     monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(main_window_module, "has_token", lambda: True)
 
-    window = MainWindow(ClientConfig())
+    window = MainWindow(ClientConfig(mode="remote"))
     assert window.endpoint_chip.is_configured is False
     assert window.endpoint_chip.accessibleName() == strings.ENDPOINT_NOT_CONFIGURED
 
@@ -226,7 +226,7 @@ def test_setting_an_address_updates_what_the_window_shows(
             return QDialog.DialogCode.Accepted
 
         def result_config(self):
-            return ClientConfig(base_url=CONFIGURED)
+            return ClientConfig(mode="remote", base_url=CONFIGURED)
 
     monkeypatch.setattr(main_window_module, "SettingsDialog", _AcceptedDialog)
     window._on_settings_clicked()
@@ -495,7 +495,7 @@ def test_setup_card_is_visible_on_online_pages_only_until_paired_or_dismissed(
     monkeypatch.setattr(credentials.keyring, "delete_password", lambda s, u: vault.pop((s, u), None))
     monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
 
-    window = MainWindow(ClientConfig())
+    window = MainWindow(ClientConfig(mode="remote"))
     try:
         # Startup manuscript page stays unobstructed even when unconfigured.
         assert window.stack.currentWidget() is window.manuscript_view
@@ -580,7 +580,7 @@ def test_first_run_dialog_tests_connection_and_validates_url(qapp) -> None:
         finally:
             await client.aclose()
 
-    dialog = FirstRunDialog(connection_tester=fake_test_connection)
+    dialog = FirstRunDialog(initial_mode="remote", connection_tester=fake_test_connection)
     # Non-loopback plain HTTP is rejected on the URL field without sending anything.
     dialog.base_url_edit.setText("http://198.51.100.7:8787")
     dialog.token_edit.setText("wtd1.secret")
@@ -645,7 +645,7 @@ def test_pairing_wizard_saves_endpoint_and_keyring_token_from_all_entry_points(
 
     monkeypatch.setattr(main_window_module, "FirstRunDialog", _PairingStub)
 
-    window = MainWindow(ClientConfig())
+    window = MainWindow(ClientConfig(mode="remote"))
     try:
         window.show_page(main_window_module.PAGE_TRANSLATE)
         assert window.setup_card.isVisibleTo(window) is True

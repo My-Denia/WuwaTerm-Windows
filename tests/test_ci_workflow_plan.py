@@ -8,7 +8,9 @@ here instead of on a release.
 """
 from __future__ import annotations
 
+import ast
 import importlib.util
+import itertools
 import json
 import re
 from pathlib import Path
@@ -229,13 +231,48 @@ def test_each_windows_lane_job_is_routable(job, input_name):
     assert windows["jobs"][job]["if"] == "${{ inputs." + input_name + " }}"
 
 
+def _eval_github_bool_expr(expr: str, inputs: dict[str, bool]) -> bool:
+    """Evaluate a GitHub Actions boolean ``${{ ... }}`` expression over ``inputs.*``."""
+    match = re.fullmatch(r"\$\{\{\s*(.+?)\s*\}\}", expr.strip())
+    assert match is not None, f"expected a GitHub Actions expression, got {expr!r}"
+    py_expr = re.sub(r"\binputs\.([a-zA-Z0-9_]+)\b", r"\1", match.group(1))
+    py_expr = py_expr.replace("||", " or ").replace("&&", " and ").replace("!", " not ")
+    tree = ast.parse(py_expr, mode="eval")
+
+    def _eval(node: ast.AST) -> bool:
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.BoolOp):
+            values = [_eval(child) for child in node.values]
+            if isinstance(node.op, ast.Or):
+                return any(values)
+            if isinstance(node.op, ast.And):
+                return all(values)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return not _eval(node.operand)
+        if isinstance(node, ast.Name) and node.id in inputs:
+            return inputs[node.id]
+        raise AssertionError(f"unsupported expression node in {expr!r}: {ast.dump(node)}")
+
+    return _eval(tree)
+
+
 def test_native_wheel_job_runs_for_any_windows_lane():
     windows = yaml.load(
         (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
     )
     condition = windows["jobs"]["native-wheel"]["if"]
-    assert re.findall(r"inputs\.(run_\w+)", condition) == [
-        "run_test",
-        "run_screenshots",
-        "run_package",
-    ]
+    for run_test, run_screenshots, run_package in itertools.product((False, True), repeat=3):
+        expected = run_test or run_screenshots or run_package
+        actual = _eval_github_bool_expr(
+            condition,
+            {
+                "run_test": run_test,
+                "run_screenshots": run_screenshots,
+                "run_package": run_package,
+            },
+        )
+        assert actual is expected, (
+            f"native-wheel condition {condition!r} evaluated to {actual} for "
+            f"run_test={run_test}, run_screenshots={run_screenshots}, run_package={run_package}"
+        )

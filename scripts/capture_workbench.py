@@ -528,8 +528,12 @@ def _window(server: _Server, configured: bool = True):
     def factory(config):
         return ApiClient(config.base_url, token_provider=lambda: "capture-token",
                          _test_transport=httpx.MockTransport(server))
-    main_window_module.ApiClient.from_config = staticmethod(factory)  # type: ignore[method-assign]
-    config = ClientConfig(base_url="https://wuwaterm.example.invalid" if configured else None)
+    ApiClient.from_config = staticmethod(factory)  # type: ignore[method-assign]
+    config = (
+        ClientConfig(mode="remote", base_url="https://wuwaterm.example.invalid")
+        if configured
+        else ClientConfig(mode="direct")
+    )
     window = main_window_module.MainWindow(config)
     width, height = (int(v) for v in ARGS.size.split("x"))
     window.resize(width, height)

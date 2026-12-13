@@ -826,6 +826,11 @@ class KnowledgePanel(QFrame):
         self._cancel_in_flight()
         self._task = None
 
+    def set_api_client(self, api_client: ApiClient) -> None:
+        """Replace the active client during a direct/remote hot switch."""
+        self._api_client = api_client
+        self._sync_controls()
+
     def reset_for_endpoint_change(self) -> None:
         self.cancel_background_work()
         self._capabilities = None

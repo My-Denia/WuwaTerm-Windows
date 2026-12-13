@@ -8,18 +8,20 @@ not a claim that a service connection has been tested.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import inspect
 import os
 from collections.abc import Callable
 
-from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QKeySequence, QShortcut
+from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
     QHBoxLayout,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -32,20 +34,27 @@ from .. import __version__, recent, strings
 from ..recovery import default_recovery_path
 from ..translation_memory import TmError, TranslationMemory, default_tm_path
 from ..api import CAPABILITY_DICTIONARY_IDENTITY, ApiClient, DictionaryIdentityResult
+from ..client_factory import client_mode, create_api_client
 from ..config import (
+    MODE_DIRECT,
+    MODE_REMOTE,
     ClientConfig,
     RecentEntry,
     sanitize_recent_entry,
     stored_file_is_replaceable,
     usable_base_url,
+    usable_llm_model,
 )
 from ..credentials import (
     CredentialStoreUnavailable,
     call_with_origin,
     credential_origin,
+    has_llm_api_key,
     has_token,
     migrate_legacy_token,
+    read_llm_api_key,
     read_token,
+    store_llm_api_key,
     store_token,
 )
 _REAL_STORE_TOKEN = store_token
@@ -54,6 +63,18 @@ from ..errors import (
     ERROR_NOT_CONFIGURED,
     ClientError,
     message_for,
+)
+from ..local_core_client import LocalCoreClient
+from ..services.dictionary_bootstrap import (
+    STATE_BUILDING_KNOWLEDGE,
+    STATE_BUILDING_TERMS,
+    STATE_DOWNLOADING,
+    STATE_ERROR,
+    STATE_READY,
+    STATE_READY_TERMS_ONLY,
+    BootstrapProgress,
+    DictionaryBootstrapService,
+    DictionarySnapshot,
 )
 from . import error_presentation
 from .components import Banner, ElidedLabel, EmptyStateCard, EndpointChip, fit_to_workspace
@@ -170,18 +191,50 @@ def _accepts_validator(factory: object) -> bool:
     return _accepts_kwarg(factory, "validator")
 
 
+class _WindowBootstrapBridge(QObject):
+    """Marshals dictionary-bootstrap progress events onto the Qt main thread."""
+
+    progressReceived = Signal(object)
+
+
 class MainWindow(QMainWindow):
     def __init__(
-        self, config: ClientConfig | None = None, parent: QWidget | None = None
+        self,
+        config: ClientConfig | None = None,
+        parent: QWidget | None = None,
+        *,
+        dictionary_bootstrap: DictionaryBootstrapService | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(strings.APP_TITLE)
         self.config = config if config is not None else ClientConfig.load()
-        self.api_client = ApiClient.from_config(self.config)
-        try:
-            migrate_legacy_token(self.api_client.current_origin)
-        except CredentialStoreUnavailable:
-            pass
+        self.dictionary_bootstrap = (
+            dictionary_bootstrap
+            if dictionary_bootstrap is not None
+            else DictionaryBootstrapService()
+        )
+        self._closing_clients: set[asyncio.Task] = set()
+        self._bootstrap_task: asyncio.Task | None = None
+        self._bootstrap_bridge = _WindowBootstrapBridge(self)
+        self._bootstrap_bridge.progressReceived.connect(self._on_dictionary_progress)
+        self.dictionary_bootstrap.add_progress_listener(
+            self._bootstrap_bridge.progressReceived.emit
+        )
+        self._bootstrap_listener_attached = True
+        self._last_dictionary_revision: str | None = (
+            self.dictionary_bootstrap.snapshot().revision
+        )
+        self._last_dictionary_knowledge_ready: bool = (
+            self.dictionary_bootstrap.snapshot().knowledge_ready
+        )
+        self.api_client = create_api_client(
+            self.config, bootstrap=self.dictionary_bootstrap
+        )
+        if self.api_client.current_origin is not None:
+            try:
+                migrate_legacy_token(self.api_client.current_origin)
+            except CredentialStoreUnavailable:
+                pass
 
         # The two credential-shaped actions the dispatch table classifies are
         # handed down here. Both dialogs belong to this window, so a view can
@@ -194,10 +247,16 @@ class MainWindow(QMainWindow):
             on_enter_token=self.enter_token,
         )
         self.terms_view = TermsView(
-            self.api_client, self, on_enter_token=self.enter_token
+            self.api_client,
+            self,
+            on_enter_token=self.enter_token,
+            on_open_dictionary_settings=self._open_dictionary_settings,
         )
         self.status_view = StatusView(
-            self.api_client, self, on_enter_token=self.enter_token
+            self.api_client,
+            self,
+            on_enter_token=self.enter_token,
+            on_open_dictionary_settings=self._open_dictionary_settings,
         )
         self.manuscript_view = ManuscriptView(
             self.api_client, self, recovery_path=default_recovery_path(),
@@ -245,6 +304,28 @@ class MainWindow(QMainWindow):
         footer_layout = QHBoxLayout(footer)
         footer_layout.setContentsMargins(12, 2, 12, 2)
         footer_layout.setSpacing(6)
+        self.mode_switch_button = QPushButton(footer)
+        self.mode_switch_button.setObjectName("commandButton")
+        self.mode_switch_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.mode_menu = QMenu(self)
+        self._mode_action_group = QActionGroup(self)
+        self._mode_action_group.setExclusive(True)
+        self.action_switch_direct = QAction(strings.WORKBENCH_MODE_MENU_DIRECT, self)
+        self.action_switch_direct.setCheckable(True)
+        self.action_switch_direct.triggered.connect(lambda: self.switch_mode(MODE_DIRECT))
+        self.action_switch_remote = QAction(strings.WORKBENCH_MODE_MENU_REMOTE, self)
+        self.action_switch_remote.setCheckable(True)
+        self.action_switch_remote.triggered.connect(lambda: self.switch_mode(MODE_REMOTE))
+        self._mode_action_group.addAction(self.action_switch_direct)
+        self._mode_action_group.addAction(self.action_switch_remote)
+        self.mode_menu.addAction(self.action_switch_direct)
+        self.mode_menu.addAction(self.action_switch_remote)
+        self.mode_menu.addSeparator()
+        self.action_open_mode_setup = QAction(strings.WORKBENCH_MODE_MENU_SETUP, self)
+        self.action_open_mode_setup.triggered.connect(self.open_connection_setup)
+        self.mode_menu.addAction(self.action_open_mode_setup)
+        self.mode_switch_button.setMenu(self.mode_menu)
+
         self.endpoint_button = QPushButton(footer)
         self.endpoint_button.setObjectName("commandButton")
         self.endpoint_button.clicked.connect(self._on_endpoint_button_clicked)
@@ -269,6 +350,7 @@ class MainWindow(QMainWindow):
         self.diagnostics_button = QPushButton(strings.WORKBENCH_DIAGNOSTICS, footer)
         self.diagnostics_button.setObjectName("commandButton")
         self.diagnostics_button.clicked.connect(lambda: self.show_page(PAGE_STATUS))
+        footer_layout.addWidget(self.mode_switch_button)
         footer_layout.addWidget(self.endpoint_button)
         footer_layout.addWidget(self.dictionary_label, 1)
         footer_layout.addWidget(self.document_stats_label, 3)
@@ -280,6 +362,7 @@ class MainWindow(QMainWindow):
         self._closed = False
         self._auto_meta_requested = False
         self._credential_changed_for_active_origin = False
+        self._llm_credential_changed = False
         self._setup_dismissed = False
         self._open_pairing_after_settings = False
         # The live dictionary identity (``GET /v1/dictionary``) and the refresh
@@ -577,7 +660,20 @@ class MainWindow(QMainWindow):
         self._shortcut_sheet.raise_()
         self._shortcut_sheet.activateWindow()
 
+    def _has_direct_llm_ready(self) -> bool:
+        if not self.config.is_direct_llm_configured:
+            return False
+        llm_url = self.config.llm_base_url
+        if llm_url is None:
+            return False
+        try:
+            return bool(has_llm_api_key(origin=llm_url))
+        except CredentialStoreUnavailable:
+            return False
+
     def _has_service_credential(self) -> bool:
+        if self.config.is_direct_mode:
+            return self._has_direct_llm_ready()
         if not self.api_client.is_configured:
             return False
         if self.status_view.credential_status_value.text() == strings.SETTINGS_TOKEN_STATUS_UNKNOWN:
@@ -587,17 +683,22 @@ class MainWindow(QMainWindow):
         except CredentialStoreUnavailable:
             return False
 
+    def _can_fetch_meta(self) -> bool:
+        if self.config.is_direct_mode:
+            return bool(self.api_client.is_configured)
+        return self._has_service_credential()
+
     def _schedule_initial_meta_refresh(self) -> None:
         if self._auto_meta_requested or self._meta is not None:
             return
         if self.stack.currentIndex() != PAGE_MANUSCRIPT:
             return
-        if not self._has_service_credential():
+        if not self._can_fetch_meta():
             return
         self._schedule_silent_meta_refresh()
 
     def _schedule_silent_meta_refresh(self) -> None:
-        if self._closed or not self._has_service_credential():
+        if self._closed or not self._can_fetch_meta():
             return
         try:
             loop = asyncio.get_running_loop()
@@ -607,7 +708,7 @@ class MainWindow(QMainWindow):
             loop.call_soon(self._trigger_silent_meta_refresh)
 
     def _trigger_silent_meta_refresh(self) -> None:
-        if self._closed or not self._has_service_credential():
+        if self._closed or not self._can_fetch_meta():
             return
         try:
             asyncio.get_running_loop()
@@ -619,6 +720,14 @@ class MainWindow(QMainWindow):
         self.status_view.refresh_meta(silent=True)
 
     def _current_service_token(self) -> str | None:
+        if self.config.is_direct_mode:
+            llm_url = self.config.llm_base_url
+            if llm_url is None:
+                return None
+            try:
+                return read_llm_api_key(origin=llm_url)
+            except CredentialStoreUnavailable:
+                return None
         if not self.api_client.is_configured:
             return None
         try:
@@ -717,9 +826,9 @@ class MainWindow(QMainWindow):
             failed = True
         if generation != self._dictionary_generation or self._closed:
             return
-        if client.current_origin != origin:
-            # The address changed while the request was in flight; the reply
-            # describes the previous service.
+        if self.api_client is not client or client.current_origin != origin:
+            # The mode or address changed while the request was in flight; the
+            # reply describes the previous service.
             return
         if capabilities is not None:
             self.manuscript_view.set_capabilities(capabilities)
@@ -734,8 +843,8 @@ class MainWindow(QMainWindow):
 
     def _on_service_meta_refresh_requested(self) -> None:
         # Non-destructive: retain known _meta / _service_meta until a fresh
-        # GET /v1/meta succeeds.
-        if self._has_service_credential():
+        # meta call succeeds.
+        if self._can_fetch_meta():
             self._schedule_silent_meta_refresh()
 
     def _on_credential_changed(self, *, has_credential: bool) -> None:
@@ -769,8 +878,40 @@ class MainWindow(QMainWindow):
             strings.STATUS_BAR_SCROLL_SYNC_ON if enabled else strings.STATUS_BAR_SCROLL_SYNC_OFF)
 
     def _dictionary_facts(self) -> tuple[str, str]:
-        """The dictionary this window last heard of: the service's own metadata
-        (diagnostics) first, else the basis of the last term review."""
+        """The dictionary this window last heard of, per active mode."""
+        if self.config.is_direct_mode:
+            snap = self.dictionary_bootstrap.snapshot()
+            short = (snap.revision or strings.STATUS_UNKNOWN_VALUE)[:12]
+            tooltip = strings.STATUS_BAR_LOCAL_DICT_TOOLTIP.format(
+                revision=snap.revision or strings.STATUS_UNKNOWN_VALUE,
+                game_version=snap.source_game_version or strings.STATUS_UNKNOWN_VALUE,
+                terms_status=(
+                    strings.STATUS_BAR_LOCAL_DICT_READY_WORD
+                    if snap.terms_ready
+                    else strings.STATUS_BAR_LOCAL_DICT_UNREADY_WORD
+                ),
+                knowledge_status=(
+                    strings.STATUS_BAR_LOCAL_DICT_READY_WORD
+                    if snap.knowledge_ready
+                    else strings.STATUS_BAR_LOCAL_DICT_UNREADY_WORD
+                ),
+            )
+            if snap.state == STATE_DOWNLOADING:
+                return strings.STATUS_BAR_LOCAL_DICT_DOWNLOADING, tooltip
+            if snap.state == STATE_BUILDING_TERMS:
+                return strings.STATUS_BAR_LOCAL_DICT_BUILDING_TERMS, tooltip
+            if snap.state == STATE_BUILDING_KNOWLEDGE:
+                return strings.STATUS_BAR_LOCAL_DICT_BUILDING_KNOWLEDGE.format(version=short), tooltip
+            if snap.state == STATE_READY:
+                return strings.STATUS_BAR_LOCAL_DICT_READY.format(version=short), tooltip
+            if snap.state == STATE_READY_TERMS_ONLY:
+                return strings.STATUS_BAR_LOCAL_DICT_TERMS_ONLY.format(version=short), tooltip
+            if snap.state == STATE_ERROR:
+                if snap.terms_ready:
+                    return strings.STATUS_BAR_LOCAL_DICT_TERMS_ONLY.format(version=short), tooltip
+                return strings.STATUS_BAR_LOCAL_DICT_ERROR, tooltip
+            return strings.STATUS_BAR_LOCAL_DICT_UNREADY, tooltip
+
         if self._meta is not None:
             commit, schema, count = self._meta.source_commit, self._meta.schema_version, self._meta.term_count
         else:
@@ -827,7 +968,10 @@ class MainWindow(QMainWindow):
         self._refresh_setup_card()
         # The footer and each online page already state an unconfigured
         # service; preserve the banner space for actual refusals or errors.
-        standing_notice = self.global_banner.message_text == strings.GLOBAL_BANNER_NOT_CONFIGURED
+        standing_notice = self.global_banner.message_text in (
+            strings.GLOBAL_BANNER_NOT_CONFIGURED,
+            strings.GLOBAL_BANNER_DIRECT_NOT_READY,
+        )
         self.global_banner.setVisible(self.global_banner.is_showing() and not standing_notice)
 
     def _fit_to_workspace(self) -> None:
@@ -887,18 +1031,72 @@ class MainWindow(QMainWindow):
     # -- endpoint state ----------------------------------------------------
 
     def _refresh_endpoint_state(self) -> None:
-        """Restate the address everywhere it is claimed, from one reading.
-
-        The chip, the global banner and the checklist are three views of a
-        single fact. Refreshing them together is what keeps them from
-        disagreeing - a window that says "not configured" in one corner and
-        shows an address in another is worse than one that says nothing.
-        """
+        """Restate the mode and endpoint everywhere it is claimed, from one reading."""
         self._refresh_endpoint_chip()
         self._refresh_global_banner()
         self._refresh_setup_card()
+        self._refresh_status_bar()
 
     def _refresh_endpoint_chip(self) -> None:
+        if self.config.is_direct_mode:
+            self.mode_switch_button.setText(strings.WORKBENCH_MODE_DIRECT)
+            self.mode_switch_button.setToolTip(strings.WORKBENCH_MODE_TOOLTIP_DIRECT)
+            self.mode_switch_button.setAccessibleName(strings.WORKBENCH_MODE_TOOLTIP_DIRECT)
+            self.action_switch_direct.setChecked(True)
+
+            snap = self.dictionary_bootstrap.snapshot()
+            terms_ready = snap.terms_ready
+            llm_ready = self._has_direct_llm_ready()
+            bootstrapping = snap.state in (
+                STATE_DOWNLOADING,
+                STATE_BUILDING_TERMS,
+                STATE_BUILDING_KNOWLEDGE,
+            )
+            if terms_ready and llm_ready:
+                summary = strings.ENDPOINT_DIRECT_READY.format(
+                    model=self.config.llm_model or "",
+                    base_url=self.config.llm_base_url or "",
+                )
+                self.endpoint_chip.set_state(
+                    True,
+                    strings.MODE_DIRECT_SHORT,
+                    self.config.llm_model or strings.MODE_DIRECT_SHORT,
+                    summary,
+                )
+                button_text = strings.WORKBENCH_DIRECT_READY
+            elif terms_ready:
+                summary = strings.ENDPOINT_DIRECT_NO_LLM
+                self.endpoint_chip.set_state(
+                    True,
+                    strings.MODE_DIRECT_SHORT,
+                    strings.MODE_DIRECT_SHORT,
+                    summary,
+                )
+                button_text = strings.WORKBENCH_DIRECT_TERMS_ONLY
+            else:
+                summary = strings.ENDPOINT_DIRECT_NOT_READY
+                self.endpoint_chip.set_state(
+                    False,
+                    strings.ENDPOINT_CHIP_NOT_CONFIGURED,
+                    strings.ENDPOINT_CHIP_NO_ADDRESS,
+                    summary,
+                )
+                button_text = (
+                    strings.WORKBENCH_DIRECT_BOOTSTRAPPING
+                    if bootstrapping
+                    else strings.WORKBENCH_DIRECT_NEEDS_SETUP
+                )
+            self.endpoint_chip.setAccessibleName(summary)
+            self.endpoint_button.setText(button_text)
+            self.endpoint_button.setToolTip(summary)
+            self.endpoint_button.setAccessibleName(summary)
+            return
+
+        self.mode_switch_button.setText(strings.WORKBENCH_MODE_REMOTE)
+        self.mode_switch_button.setToolTip(strings.WORKBENCH_MODE_TOOLTIP_REMOTE)
+        self.mode_switch_button.setAccessibleName(strings.WORKBENCH_MODE_TOOLTIP_REMOTE)
+        self.action_switch_remote.setChecked(True)
+
         base_url = self.config.base_url
         configured = base_url is not None
         if configured:
@@ -912,9 +1110,6 @@ class MainWindow(QMainWindow):
             address_text = strings.ENDPOINT_CHIP_NO_ADDRESS
             tooltip = strings.ENDPOINT_CHIP_TOOLTIP_NOT_CONFIGURED
         self.endpoint_chip.set_state(configured, state_text, address_text, tooltip)
-        # The chip is short by necessity; the full sentence is what a screen
-        # reader gets, so the state is not only available to someone who can
-        # read an elided address.
         self.endpoint_chip.setAccessibleName(endpoint_status_text(base_url))
         has_cred = self._has_service_credential()
         if not configured:
@@ -928,12 +1123,25 @@ class MainWindow(QMainWindow):
         self.endpoint_button.setAccessibleName(endpoint_status_text(base_url))
 
     def _refresh_global_banner(self) -> None:
-        """Show the standing "nothing will be sent" notice, or take it down.
-
-        Not closable: it does not report an event that has passed, it reports
-        the condition the client is in, and dismissing it would leave a
-        window that sends nothing and does not say so.
-        """
+        """Show the standing "nothing will be sent" notice, or take it down."""
+        if self.config.is_direct_mode:
+            snap = self.dictionary_bootstrap.snapshot()
+            bootstrapping = snap.state in (
+                STATE_DOWNLOADING,
+                STATE_BUILDING_TERMS,
+                STATE_BUILDING_KNOWLEDGE,
+            )
+            if not snap.terms_ready and not bootstrapping:
+                self._show_global_banner(
+                    strings.GLOBAL_BANNER_DIRECT_NOT_READY,
+                    error_presentation.SEVERITY_WARN,
+                    action=error_presentation.ACTION_OPEN_SETTINGS,
+                    closable=False,
+                )
+                self.global_banner.hide()
+                return
+            self.global_banner.clear()
+            return
         if self.config.base_url is None:
             self._show_global_banner(
                 strings.GLOBAL_BANNER_NOT_CONFIGURED,
@@ -946,6 +1154,11 @@ class MainWindow(QMainWindow):
         self.global_banner.clear()
 
     def _is_service_ready(self) -> bool:
+        if self.config.is_direct_mode:
+            return (
+                self.dictionary_bootstrap.snapshot().terms_ready
+                and self._has_direct_llm_ready()
+            )
         return self.config.base_url is not None and self._has_service_credential()
 
     def _on_endpoint_button_clicked(self) -> None:
@@ -959,6 +1172,42 @@ class MainWindow(QMainWindow):
         self.setup_card.setVisible(False)
 
     def _refresh_setup_card(self) -> None:
+        if self.config.is_direct_mode:
+            snap = self.dictionary_bootstrap.snapshot()
+            terms_ready = snap.terms_ready
+            llm_ready = self._has_direct_llm_ready()
+            ready = terms_ready and llm_ready
+            self.manuscript_view.set_connection_ready(terms_ready)
+            if ready:
+                self._setup_dismissed = False
+                self.setup_card.setVisible(False)
+                return
+            on_online_page = self.stack.currentIndex() in (
+                PAGE_TERMS,
+                PAGE_TRANSLATE,
+                PAGE_STATUS,
+            )
+            if not on_online_page or self._setup_dismissed:
+                self.setup_card.setVisible(False)
+                return
+            self.setup_card.set_content(
+                strings.SETUP_CARD_DIRECT_TITLE,
+                strings.SETUP_CARD_DIRECT_SUBTITLE,
+            )
+            self.setup_card.set_steps(
+                (
+                    (strings.SETUP_STEP_DIRECT_LLM, llm_ready),
+                    (strings.SETUP_STEP_DIRECT_DICTIONARY, terms_ready),
+                ),
+                action=(strings.SETUP_CARD_DIRECT_BUTTON, self.open_connection_setup),
+                secondary_action=(
+                    strings.SETUP_CARD_DISMISS_BUTTON,
+                    self._dismiss_setup_card,
+                ),
+            )
+            self.setup_card.setVisible(True)
+            return
+
         has_base_url = self.config.base_url is not None
         has_credential = self._has_service_credential()
         ready = has_base_url and has_credential
@@ -967,8 +1216,6 @@ class MainWindow(QMainWindow):
             self._setup_dismissed = False
             self.setup_card.setVisible(False)
             return
-        # Show the inline pairing card only on pages that depend on Core online
-        # services; the local manuscript workbench stays unobstructed.
         on_online_page = self.stack.currentIndex() in (
             PAGE_TERMS,
             PAGE_TRANSLATE,
@@ -1110,32 +1357,180 @@ class MainWindow(QMainWindow):
         self._remember_position()
         self.status_view.cancel_refresh()
         self._cancel_dictionary_identity_refresh()
+        if self._bootstrap_listener_attached:
+            self.dictionary_bootstrap.remove_progress_listener(
+                self._bootstrap_bridge.progressReceived.emit
+            )
+            self._bootstrap_listener_attached = False
+        if self._bootstrap_task is not None and not self._bootstrap_task.done():
+            self.dictionary_bootstrap.cancel_update()
+            self._bootstrap_task.cancel()
+            self._bootstrap_task = None
         self.manuscript_view.cancel_background_work(clear_recovery_draft=True)
         self.translate_view.knowledge_panel.cancel_background_work()
         self.terms_view.knowledge_panel.cancel_background_work()
+        self._schedule_client_close(self.api_client)
         super().closeEvent(event)
+
+    # -- async client teardown & hot switching -----------------------------
+
+    def _track_closing_task(self, task: asyncio.Task | None) -> None:
+        if task is None:
+            return
+        self._closing_clients.add(task)
+        task.add_done_callback(self._closing_clients.discard)
+
+    @staticmethod
+    async def _close_client_safely(client: object) -> None:
+        closer = getattr(client, "aclose", None)
+        if callable(closer):
+            with contextlib.suppress(Exception):
+                await closer()
+
+    def _schedule_client_close(self, client: object) -> None:
+        closer = getattr(client, "aclose", None)
+        if not callable(closer):
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            with contextlib.suppress(Exception):
+                asyncio.run(self._close_client_safely(client))
+        else:
+            task = asyncio.ensure_future(self._close_client_safely(client))
+            self._track_closing_task(task)
+
+    async def drain_closing_clients(self) -> None:
+        """Await every scheduled old-client ``aclose()`` task (useful for tests/teardown)."""
+        while self._closing_clients:
+            pending = list(self._closing_clients)
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    def switch_mode(self, target_mode: str) -> bool:
+        """Hot-switch between ``direct`` and ``remote`` modes safely."""
+        if target_mode not in (MODE_DIRECT, MODE_REMOTE):
+            return False
+        if client_mode(self.config) == target_mode:
+            return False
+        self._apply_settings(dataclasses.replace(self.config, mode=target_mode))
+        return client_mode(self.config) == target_mode
+
+    def _start_dictionary_update(self, *, force: bool = False) -> None:
+        if self._bootstrap_task is not None and not self._bootstrap_task.done():
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _run() -> None:
+            try:
+                await self.dictionary_bootstrap.update(force=force)
+            except asyncio.CancelledError:
+                return
+            finally:
+                self._bootstrap_task = None
+
+        self._bootstrap_task = asyncio.ensure_future(_run())
+
+    def _on_dictionary_progress(self, _progress: BootstrapProgress) -> None:
+        if self._closed:
+            return
+        self._sync_after_dictionary_change()
+
+    def _on_dictionary_changed(self) -> None:
+        if self._closed:
+            return
+        self._sync_after_dictionary_change(force_meta_refresh=True)
+
+    def _sync_after_dictionary_change(self, *, force_meta_refresh: bool = False) -> None:
+        if not self.config.is_direct_mode:
+            return
+        snap = self.dictionary_bootstrap.snapshot()
+        revision_changed = (
+            snap.revision != self._last_dictionary_revision
+            or snap.knowledge_ready != self._last_dictionary_knowledge_ready
+        )
+        self._last_dictionary_revision = snap.revision
+        self._last_dictionary_knowledge_ready = snap.knowledge_ready
+        self.translate_view._apply_endpoint_state()
+        self.terms_view.refresh_for_dictionary_state()
+        self.status_view.refresh_for_dictionary_state()
+        self.manuscript_view._update_controls()
+        self._refresh_endpoint_state()
+        if snap.terms_ready and (revision_changed or force_meta_refresh or self._meta is None):
+            self._auto_meta_requested = False
+            self._meta = None
+            self._cancel_dictionary_identity_refresh()
+            self.status_view.clear_stale_meta()
+            self._schedule_silent_meta_refresh()
+
+    def _on_dialog_llm_credential_changed(self, _origin: str) -> None:
+        self._llm_credential_changed = True
+        if self.config.is_direct_mode and isinstance(self.api_client, LocalCoreClient):
+            self._track_closing_task(self.api_client.invalidate_runtime(self.config))
+            self._auto_meta_requested = False
+            self._meta = None
+            self.status_view.clear_stale_meta()
+            self.status_view.refresh_credential_state()
+            self._refresh_endpoint_state()
+            if self._can_fetch_meta():
+                self._schedule_silent_meta_refresh()
 
     # -- settings ----------------------------------------------------------
 
-    def _on_settings_clicked(self) -> None:
+    def _open_dictionary_settings(self) -> None:
+        """Open Settings directly on the Local Dictionary management page."""
+        self._on_settings_clicked(initial_category=3)
+
+    def _on_settings_clicked(self, *, initial_category: int | None = None) -> None:
         had_credential = self._has_service_credential()
         token_before = self._current_service_token()
         self._credential_changed_for_active_origin = False
+        self._llm_credential_changed = False
         self._open_pairing_after_settings = False
         dialog = self._new_settings_dialog()
+        if initial_category is not None:
+            selector = getattr(dialog, "_select_category", None)
+            if callable(selector):
+                selector(initial_category)
         has_credential_signal = getattr(dialog, "credentialChanged", None) is not None
-        applied_address_change = False
+        applied_address_or_mode_change = False
         if dialog.exec() == QDialog.DialogCode.Accepted:
             previous_base_url = self.config.base_url
+            previous_mode = client_mode(self.config)
             self._apply_settings(dialog.result_config())
-            applied_address_change = self.config.base_url != previous_base_url
+            applied_address_or_mode_change = (
+                self.config.base_url != previous_base_url
+                or client_mode(self.config) != previous_mode
+            )
         # Whether or not the dialog was accepted: entering, changing or
-        # forgetting a token inside it writes to the credential store
-        # immediately, and Cancel does not undo that.
+        # forgetting a credential writes to the OS store immediately.
         self.status_view.refresh_credential_state()
         self._refresh_endpoint_chip()
         self._refresh_setup_card()
-        if not applied_address_change and not self._credential_changed_for_active_origin:
+        if (
+            self.config.is_direct_mode
+            and isinstance(self.api_client, LocalCoreClient)
+            and (
+                self._llm_credential_changed
+                or bool(getattr(dialog, "llm_credential_modified", False))
+            )
+            and not applied_address_or_mode_change
+        ):
+            self._track_closing_task(self.api_client.invalidate_runtime(self.config))
+            self._auto_meta_requested = False
+            self._meta = None
+            self.status_view.clear_stale_meta()
+            self.status_view.refresh_credential_state()
+            self._refresh_endpoint_state()
+            if self._can_fetch_meta():
+                self._schedule_silent_meta_refresh()
+        elif (
+            self.config.is_remote_mode
+            and not applied_address_or_mode_change
+            and not self._credential_changed_for_active_origin
+        ):
             has_credential_now = self._has_service_credential()
             token_after = self._current_service_token()
             token_changed = (
@@ -1156,17 +1551,13 @@ class MainWindow(QMainWindow):
             self.open_connection_setup()
 
     def _new_settings_dialog(self) -> QDialog:
-        """Hand the dialog the address check, so it can refuse before closing.
-
-        This is the whole of the control-flow change behind the inlined
-        refusal: the check used to run after `exec()` returned, by which time
-        the dialog - and the field the owner would have to correct - was
-        already gone.
-        """
+        """Hand the dialog the address check and shared bootstrap service."""
+        kwargs: dict[str, object] = {}
         if _accepts_validator(SettingsDialog):
-            dialog = SettingsDialog(self.config, self, validator=base_url_refusal)
-        else:
-            dialog = SettingsDialog(self.config, self)
+            kwargs["validator"] = base_url_refusal
+        if _accepts_kwarg(SettingsDialog, "dictionary_bootstrap"):
+            kwargs["dictionary_bootstrap"] = self.dictionary_bootstrap
+        dialog = SettingsDialog(self.config, self, **kwargs)
         signal = getattr(dialog, "diagnosticsRequested", None)
         if signal is not None:
             signal.connect(lambda: self.show_page(PAGE_STATUS))
@@ -1178,65 +1569,125 @@ class MainWindow(QMainWindow):
         credential_signal = getattr(dialog, "credentialChanged", None)
         if credential_signal is not None:
             credential_signal.connect(self._on_dialog_credential_changed)
+        llm_credential_signal = getattr(dialog, "llmCredentialChanged", None)
+        if llm_credential_signal is not None:
+            llm_credential_signal.connect(self._on_dialog_llm_credential_changed)
+        dictionary_signal = getattr(dialog, "dictionaryChanged", None)
+        if dictionary_signal is not None:
+            dictionary_signal.connect(self._on_dictionary_changed)
         return dialog
 
     def _apply_settings(self, new_config: ClientConfig) -> None:
-        """Adopt an accepted settings change, or refuse it whole.
+        """Adopt an accepted settings change or hot-switch mode, or refuse it whole."""
+        previous_config = self.config
+        previous_mode = client_mode(previous_config)
+        target_mode = client_mode(new_config)
+        mode_changed = target_mode != previous_mode
 
-        The address goes to the live transport FIRST, because it is the only
-        part the client can refuse: an address that would carry the device
-        token in the clear is rejected there. Adopting such a configuration -
-        or writing it to disk, where it would come back at the next launch -
-        would leave settings that do not describe the running client, so the
-        refusal keeps the previous address in effect and says why.
-
-        Zero half-application is the invariant, and the ordering is what
-        enforces it: on the refusal path `self.config`, the timeouts, the
-        in-flight requests and the file on disk are all still untouched,
-        because every one of them is written after the raising call.
-        """
-        previous_base_url = self.config.base_url
-        if new_config.base_url != previous_base_url:
-            try:
-                self.api_client.update_base_url(new_config.base_url)
-            except ClientError as exc:
-                self._show_refusal(exc)
+        # Pre-validate before mutating any live state (zero half-application).
+        if target_mode == MODE_REMOTE and new_config.base_url is not None:
+            if not usable_base_url(new_config.base_url):
+                self._show_refusal(ClientError(ERROR_INSECURE_ENDPOINT))
                 return
-        self.config = new_config
-        # Timeouts too, or the saved settings and the running client
-        # disagree until the next launch.
-        self.api_client.update_timeouts(
-            self.config.request_timeout_seconds,
-            self.config.translate_timeout_seconds,
-        )
-        address_changed = new_config.base_url != previous_base_url
-        if address_changed:
+        if target_mode == MODE_DIRECT and new_config.llm_base_url is not None:
+            if not usable_base_url(new_config.llm_base_url):
+                self._show_refusal(ClientError(ERROR_INSECURE_ENDPOINT))
+                return
+
+        if mode_changed:
+            new_client = create_api_client(
+                new_config, bootstrap=self.dictionary_bootstrap
+            )
+            old_client = self.api_client
+            self.config = new_config
+            self.api_client = new_client
+            for view in (
+                self.translate_view,
+                self.terms_view,
+                self.status_view,
+                self.manuscript_view,
+            ):
+                view.set_api_client(new_client)
             self._setup_dismissed = False
             self._discard_previous_endpoint_state()
+            self._schedule_client_close(old_client)
+            if new_config.is_remote_mode and new_client.current_origin is not None:
+                try:
+                    migrate_legacy_token(new_client.current_origin)
+                except CredentialStoreUnavailable:
+                    pass
             self.status_view.refresh_credential_state()
-            if self._has_service_credential():
+            self._refresh_endpoint_state()
+            if self._can_fetch_meta():
                 self._schedule_silent_meta_refresh()
-        # ...and the address on screen, which is the whole point of showing
-        # it: a client that has just been configured must stop saying it is
-        # not. This also takes down any refusal banner the last attempt left.
-        self._refresh_endpoint_state()
-        if address_changed:
-            # Three areas going empty at once reads as data loss unless
-            # something says it was deliberate. Informational, and closable:
-            # it reports something that has already finished happening.
             self.global_banner.show_message(
-                strings.ENDPOINT_CHANGED_BANNER,
+                strings.MODE_SWITCHED_DIRECT_BANNER
+                if target_mode == MODE_DIRECT
+                else strings.MODE_SWITCHED_REMOTE_BANNER,
                 error_presentation.SEVERITY_INFO,
             )
             self.endpoint_chip.flash()
+        elif target_mode == MODE_REMOTE:
+            previous_base_url = previous_config.base_url
+            if new_config.base_url != previous_base_url:
+                try:
+                    self.api_client.update_base_url(new_config.base_url)
+                except ClientError as exc:
+                    self._show_refusal(exc)
+                    return
+            self.config = new_config
+            self.api_client.update_timeouts(
+                self.config.request_timeout_seconds,
+                self.config.translate_timeout_seconds,
+            )
+            address_changed = new_config.base_url != previous_base_url
+            if address_changed:
+                self._setup_dismissed = False
+                self._discard_previous_endpoint_state()
+                self.status_view.refresh_credential_state()
+                if self._has_service_credential():
+                    self._schedule_silent_meta_refresh()
+            self._refresh_endpoint_state()
+            if address_changed:
+                self.global_banner.show_message(
+                    strings.ENDPOINT_CHANGED_BANNER,
+                    error_presentation.SEVERITY_INFO,
+                )
+                self.endpoint_chip.flash()
+        else:
+            llm_changed = (
+                new_config.llm_base_url != previous_config.llm_base_url
+                or new_config.llm_model != previous_config.llm_model
+                or new_config.llm_provider_preset != previous_config.llm_provider_preset
+            )
+            self.config = new_config
+            if isinstance(self.api_client, LocalCoreClient):
+                if llm_changed or self._llm_credential_changed:
+                    self._track_closing_task(
+                        self.api_client.invalidate_runtime(self.config)
+                    )
+                    self._auto_meta_requested = False
+                    self._meta = None
+                    self._cancel_dictionary_identity_refresh()
+                    self.status_view.clear_stale_meta()
+                    self.status_view.refresh_credential_state()
+                else:
+                    self.api_client.update_timeouts(
+                        self.config.request_timeout_seconds,
+                        self.config.translate_timeout_seconds,
+                    )
+            self._refresh_endpoint_state()
+            if (llm_changed or self._llm_credential_changed) and self._can_fetch_meta():
+                self._schedule_silent_meta_refresh()
+            if llm_changed:
+                self.global_banner.show_message(
+                    strings.DIRECT_LLM_UPDATED_BANNER,
+                    error_presentation.SEVERITY_INFO,
+                )
+
         try:
             self.config.save()
         except OSError:
-            # The settings still take effect for this session; what the
-            # owner must not be left believing is that they were kept. It
-            # replaces the address-changed notice above because it is the
-            # more consequential of the two, and the banner holds one
-            # message at a time by design.
             self.global_banner.show_message(
                 strings.SETTINGS_NOT_SAVED_MESSAGE,
                 error_presentation.SEVERITY_WARN,
@@ -1261,15 +1712,80 @@ class MainWindow(QMainWindow):
 
     def _build_pairing_dialog(self, initial_base_url: str | None) -> QDialog:
         kwargs: dict[str, object] = {}
+        if _accepts_kwarg(FirstRunDialog, "initial_mode"):
+            kwargs["initial_mode"] = client_mode(self.config)
         if _accepts_kwarg(FirstRunDialog, "initial_base_url"):
             kwargs["initial_base_url"] = initial_base_url
+        if _accepts_kwarg(FirstRunDialog, "initial_llm_provider_preset"):
+            kwargs["initial_llm_provider_preset"] = self.config.llm_provider_preset
+        if _accepts_kwarg(FirstRunDialog, "initial_llm_base_url"):
+            kwargs["initial_llm_base_url"] = self.config.llm_base_url
+        if _accepts_kwarg(FirstRunDialog, "initial_llm_model"):
+            kwargs["initial_llm_model"] = self.config.llm_model
         if _accepts_kwarg(FirstRunDialog, "validator"):
             kwargs["validator"] = base_url_refusal
+        if _accepts_kwarg(FirstRunDialog, "dictionary_bootstrap"):
+            kwargs["dictionary_bootstrap"] = self.dictionary_bootstrap
         return FirstRunDialog(self, **kwargs)
 
     def _run_pairing_dialog(self, *, initial_base_url: str | None) -> bool:
         dialog = self._build_pairing_dialog(initial_base_url)
         while dialog.exec() == QDialog.DialogCode.Accepted:
+            mode_reader = getattr(dialog, "selected_mode", None)
+            chosen_mode = (
+                mode_reader() if callable(mode_reader) else MODE_REMOTE
+            )
+            if chosen_mode == MODE_DIRECT:
+                llm_url = dialog.llm_base_url()
+                llm_model = dialog.llm_model()
+                preset = dialog.llm_provider_preset()
+                api_key = dialog.llm_api_key()
+                existing_key_reader = getattr(dialog, "uses_existing_llm_api_key", None)
+                keep_existing_key = bool(
+                    callable(existing_key_reader) and existing_key_reader()
+                )
+                if not llm_url or not usable_base_url(llm_url):
+                    reporter = getattr(dialog, "show_llm_base_url_error", None)
+                    if callable(reporter):
+                        reporter(strings.FIRST_RUN_DIRECT_INVALID_BASE_URL)
+                        continue
+                    return False
+                if not llm_model or not usable_llm_model(llm_model):
+                    reporter = getattr(dialog, "show_llm_model_error", None)
+                    if callable(reporter):
+                        reporter(strings.FIRST_RUN_DIRECT_MODEL_INVALID)
+                        continue
+                    return False
+                if not api_key and not keep_existing_key:
+                    return False
+                if api_key:
+                    try:
+                        store_llm_api_key(api_key, origin=llm_url)
+                    except (CredentialStoreUnavailable, ValueError):
+                        reporter = getattr(dialog, "show_store_error", None)
+                        if not callable(reporter):
+                            return False
+                        reporter(strings.LLM_KEY_STORE_ERROR_MESSAGE)
+                        continue
+                self._setup_dismissed = False
+                self._llm_credential_changed = bool(api_key)
+                self._apply_settings(
+                    dataclasses.replace(
+                        self.config,
+                        mode=MODE_DIRECT,
+                        llm_provider_preset=preset,
+                        llm_base_url=llm_url,
+                        llm_model=llm_model,
+                    )
+                )
+                self._llm_credential_changed = False
+                if (
+                    not self.dictionary_bootstrap.snapshot().terms_ready
+                    and not self.dictionary_bootstrap.is_updating()
+                ):
+                    self._start_dictionary_update()
+                return True
+
             url_reader = getattr(dialog, "base_url", None)
             entered_url = (
                 url_reader().strip() or None
@@ -1291,9 +1807,6 @@ class MainWindow(QMainWindow):
             existing_reader = getattr(dialog, "uses_existing_token", None)
             keep_existing = bool(callable(existing_reader) and existing_reader())
             if not token and not keep_existing:
-                # The dialog refuses an empty token before it accepts, so
-                # this is a dialog that is not behaving like one; retrying it
-                # would spin rather than get anywhere.
                 return False
             if token:
                 if store_token is _REAL_STORE_TOKEN and credential_origin(entered_url) is None:
@@ -1311,9 +1824,16 @@ class MainWindow(QMainWindow):
                     reporter(strings.CREDENTIAL_STORE_ERROR_MESSAGE)
                     continue
             self._setup_dismissed = False
-            address_changed = entered_url != self.config.base_url
-            if address_changed:
-                self._apply_settings(dataclasses.replace(self.config, base_url=entered_url))
+            needs_apply = (
+                entered_url != self.config.base_url
+                or client_mode(self.config) != MODE_REMOTE
+            )
+            if needs_apply:
+                self._apply_settings(
+                    dataclasses.replace(
+                        self.config, mode=MODE_REMOTE, base_url=entered_url
+                    )
+                )
                 if self.config.base_url != entered_url:
                     return False
                 return True

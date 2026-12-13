@@ -355,7 +355,7 @@ def test_the_model_path_without_a_model_is_an_error_not_a_passthrough(
     """
     monkeypatch.setenv("OPENAI_API_KEY", "sk-host-secret")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://host.example.invalid/v1")
-    monkeypatch.setenv("OPENAI_MODEL", "host-model")
+    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "host-model")
     client = _dictionary_client(tmp_path)
 
     async def exercise():
@@ -509,5 +509,99 @@ def test_close_during_a_build_discards_the_new_runtime(tmp_path: Path) -> None:
             await task
         await closing
         assert created[0].closes == 1
+
+    asyncio.run(scenario())
+
+
+def test_refresh_runtime_rebuilds_with_new_llm_config_and_key(tmp_path: Path) -> None:
+    """Editing direct LLM settings or API key retires the active runtime immediately."""
+    keys = {"https://models-a.example.invalid": "sk-key-a"}
+    initial = ClientConfig(
+        mode="direct",
+        llm_base_url="https://models-a.example.invalid/v1",
+        llm_model="model-a",
+        llm_provider_preset="deepseek",
+    )
+    snap = _snapshot(tmp_path, "r1")
+    client = LocalCoreClient(
+        initial,
+        bootstrap=_MutableBootstrap(snap),  # type: ignore[arg-type]
+        llm_key_reader=lambda *, origin: keys.get(origin),
+    )
+    built: list[tuple[_FakeRuntime, str | None, str | None]] = []
+
+    async def build(s):
+        rt = _FakeRuntime(s)
+        built.append((rt, client.config.llm_model, client._llm_key_reader(origin=client.config.llm_base_url.rstrip("/v1"))))
+        return rt
+
+    client._build_runtime = build  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        async with client._slot() as first:
+            assert first is built[0][0]
+            assert built[0][1] == "model-a"
+
+        keys["https://models-b.example.invalid"] = "sk-key-b"
+        updated = ClientConfig(
+            mode="direct",
+            llm_base_url="https://models-b.example.invalid/v1",
+            llm_model="model-b",
+            llm_provider_preset="openai",
+        )
+        await client.refresh_runtime(updated)
+        assert built[0][0].retired is True
+        assert built[0][0].closes == 1
+
+        async with client._slot() as second:
+            assert second is built[1][0]
+            assert second is not first
+            assert built[1][1] == "model-b"
+            assert built[1][2] == "sk-key-b"
+
+        await client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_invalidate_during_runtime_build_discards_stale_config(tmp_path: Path) -> None:
+    """A runtime built for an older config generation is discarded, never published."""
+    client, _ = _fake_runtime_client(tmp_path, _snapshot(tmp_path, "r1"))
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    built: list[tuple[_FakeRuntime, str | None]] = []
+
+    async def build(snap):
+        model = client.config.llm_model
+        if len(built) == 0:
+            first_started.set()
+            await release_first.wait()
+        rt = _FakeRuntime(snap)
+        built.append((rt, model))
+        return rt
+
+    client._build_runtime = build  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        async def acquire():
+            async with client._slot() as rt:
+                return rt
+
+        task = asyncio.create_task(acquire())
+        await first_started.wait()
+        client.invalidate_runtime(
+            ClientConfig(
+                mode="direct",
+                llm_base_url="https://models.example.invalid/v1",
+                llm_model="new-model",
+            )
+        )
+        release_first.set()
+        active = await task
+        assert len(built) == 2
+        assert built[0][0].closes == 1
+        assert active is built[1][0]
+        assert built[1][1] == "new-model"
+        await client.aclose()
 
     asyncio.run(scenario())

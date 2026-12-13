@@ -217,6 +217,7 @@ class LocalCoreClient:
         self._timeout = config.request_timeout_seconds
         self._translate_timeout = config.translate_timeout_seconds
         self._runtime: _CoreRuntime | None = None
+        self._config_generation = 0
         self._switch_lock = asyncio.Lock()
         self._counts_lock = asyncio.Lock()
         self._closed = False
@@ -225,8 +226,13 @@ class LocalCoreClient:
     # -- Construction ------------------------------------------------------
 
     @classmethod
-    def from_config(cls, config: ClientConfig) -> LocalCoreClient:
-        return cls(config)
+    def from_config(
+        cls,
+        config: ClientConfig,
+        *,
+        bootstrap: DictionaryBootstrapService | None = None,
+    ) -> LocalCoreClient:
+        return cls(config, bootstrap=bootstrap)
 
     @property
     def config(self) -> ClientConfig:
@@ -258,6 +264,46 @@ class LocalCoreClient:
             runtime.llm_config = dataclasses.replace(
                 runtime.llm_config, timeout_seconds=translate_timeout
             )
+
+    def invalidate_runtime(self, config: ClientConfig | None = None) -> asyncio.Task | None:
+        """Apply updated direct-mode settings and retire the active runtime.
+
+        Called synchronously from the Qt UI thread after editing LLM settings
+        or the stored API key. The next Core call builds a fresh runtime with
+        the updated endpoint, model, preset and keyring secret; the retired
+        runtime closes as soon as any in-flight call completes.
+        """
+        if config is not None:
+            self._config = config
+            self._timeout = config.request_timeout_seconds
+            self._translate_timeout = config.translate_timeout_seconds
+        self._config_generation += 1
+        old, self._runtime = self._runtime, None
+        if old is None:
+            return None
+        old.retired = True
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            if old.in_flight == 0 and not old.closing:
+                old.closing = True
+                with contextlib.suppress(Exception):
+                    old.service.close()
+            return None
+        return asyncio.ensure_future(self._retire(old))
+
+    async def refresh_runtime(self, config: ClientConfig | None = None) -> None:
+        """Async counterpart to ``invalidate_runtime``: retire and close now."""
+        async with self._switch_lock:
+            if config is not None:
+                self._config = config
+                self._timeout = config.request_timeout_seconds
+                self._translate_timeout = config.translate_timeout_seconds
+            async with self._counts_lock:
+                self._config_generation += 1
+                old, self._runtime = self._runtime, None
+        if old is not None:
+            await self._retire(old)
 
     # -- Identity ----------------------------------------------------------
 
@@ -355,37 +401,48 @@ class LocalCoreClient:
         if current is not None and not current.retired and current.matches(snapshot):
             return current
         async with self._switch_lock:
-            if self._closed:
-                raise ClientError(ERROR_NOT_CONFIGURED)
-            snapshot = self._bootstrap.snapshot()
-            if not snapshot.terms_ready:
-                raise ClientError(ERROR_NOT_CONFIGURED)
-            current = self._runtime
-            if current is not None and not current.retired and current.matches(snapshot):
-                return current
-            try:
-                runtime = await self._build_runtime(snapshot)
-            except ClientError:
-                raise
-            except Exception as exc:  # one error shape reaches the UI
-                raise self._client_error(exc) from exc
-            async with self._counts_lock:
-                # ``aclose`` may have run while the runtime was being built:
-                # publishing it now would resurrect a closed client.
+            while True:
                 if self._closed:
-                    runtime.closing = True
-                    close_new = True
-                else:
-                    self._runtime = runtime
-                    close_new = False
-            if close_new:
-                await runtime.close()
-                raise ClientError(ERROR_NOT_CONFIGURED)
-            if current is not None:
-                # Retire rather than close: a call already holding the old
-                # runtime finishes on it, and the last one closes it.
-                await self._retire(current)
-            return runtime
+                    raise ClientError(ERROR_NOT_CONFIGURED)
+                snapshot = self._bootstrap.snapshot()
+                if not snapshot.terms_ready:
+                    raise ClientError(ERROR_NOT_CONFIGURED)
+                current = self._runtime
+                if current is not None and not current.retired and current.matches(snapshot):
+                    return current
+                generation = self._config_generation
+                try:
+                    runtime = await self._build_runtime(snapshot)
+                except ClientError:
+                    raise
+                except Exception as exc:  # one error shape reaches the UI
+                    raise self._client_error(exc) from exc
+                stale_generation = False
+                async with self._counts_lock:
+                    # ``aclose`` may have run while the runtime was being built:
+                    # publishing it now would resurrect a closed client. Likewise
+                    # a config/key update during build must not publish stale
+                    # model settings.
+                    if self._closed:
+                        runtime.closing = True
+                        close_new = True
+                    elif generation != self._config_generation:
+                        runtime.closing = True
+                        close_new = True
+                        stale_generation = True
+                    else:
+                        self._runtime = runtime
+                        close_new = False
+                if close_new:
+                    await runtime.close()
+                    if stale_generation:
+                        continue
+                    raise ClientError(ERROR_NOT_CONFIGURED)
+                if current is not None:
+                    # Retire rather than close: a call already holding the old
+                    # runtime finishes on it, and the last one closes it.
+                    await self._retire(current)
+                return runtime
 
     @staticmethod
     async def _knowledge_ready(runtime: _CoreRuntime) -> bool:

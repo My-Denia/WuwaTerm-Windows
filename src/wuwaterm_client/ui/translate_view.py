@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
 from .. import knowledge, semantic, strings
 from ..api import ApiClient, TranslationResult
 from ..errors import ERROR_CANCELLED, ClientError
+from ..local_core_client import LocalCoreClient
 from .components import (
     ChevronComboBox,
     Banner,
@@ -458,6 +459,12 @@ class TranslateView(QWidget):
         )
         self.prompt_references_panel.set_stale(stale)
 
+    def set_api_client(self, api_client: ApiClient) -> None:
+        """Replace the active client during a direct/remote hot switch."""
+        self._api_client = api_client
+        self.knowledge_panel.set_api_client(api_client)
+        self._apply_endpoint_state()
+
     def reset_for_endpoint_change(self) -> None:
         """Drop everything that belonged to the previous server address.
 
@@ -675,9 +682,12 @@ class TranslateView(QWidget):
         """
         configured = self._api_client.is_configured
         self.translate_button.setEnabled(configured)
-        self.translate_button.setToolTip(
-            "" if configured else strings.TOOLTIP_NEEDS_ENDPOINT
+        unconfigured_tip = (
+            strings.TOOLTIP_NEEDS_LOCAL_DICTIONARY
+            if isinstance(self._api_client, LocalCoreClient)
+            else strings.TOOLTIP_NEEDS_ENDPOINT
         )
+        self.translate_button.setToolTip("" if configured else unconfigured_tip)
         if hasattr(self, "knowledge_panel"):
             self.knowledge_panel._sync_controls()
 

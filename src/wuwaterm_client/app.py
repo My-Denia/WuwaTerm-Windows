@@ -42,6 +42,7 @@ def _self_check_direct_mode() -> None:
         if not (package_root / name).is_file():
             raise RuntimeError(f"embedded Core data file is missing: {name}")
 
+    from .client_factory import create_api_client
     from .config import ClientConfig
     from .local_core_client import LocalCoreClient
     from .services.dictionary_bootstrap import DictionaryBootstrapService
@@ -49,7 +50,9 @@ def _self_check_direct_mode() -> None:
     bootstrap = DictionaryBootstrapService(
         data_dir=Path(tempfile.gettempdir()) / "wuwaterm-self-check"
     )
-    client = LocalCoreClient(ClientConfig(), bootstrap=bootstrap)
+    client = create_api_client(ClientConfig(), bootstrap=bootstrap)
+    if not isinstance(client, LocalCoreClient):
+        raise RuntimeError("direct-mode self-check did not construct LocalCoreClient")
     if client.is_configured:
         raise RuntimeError("direct-mode self-check found an unexpected dictionary")
     if client.current_origin is not None:
