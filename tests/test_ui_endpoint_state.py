@@ -617,7 +617,6 @@ def test_pairing_wizard_saves_endpoint_and_keyring_token_from_all_entry_points(
     import json
 
     from wuwaterm_client import config as config_module, credentials
-    from wuwaterm_client.ui import first_run_dialog as first_run_module
 
     vault: dict[tuple[str, str], str] = {}
     monkeypatch.setattr(credentials.keyring, "set_password", lambda s, u, p: vault.__setitem__((s, u), p))
@@ -645,8 +644,6 @@ def test_pairing_wizard_saves_endpoint_and_keyring_token_from_all_entry_points(
             return False
 
     monkeypatch.setattr(main_window_module, "FirstRunDialog", _PairingStub)
-    # Silence unused import lint while keeping module reachable for tests.
-    assert first_run_module.FirstRunDialog is not _PairingStub
 
     window = MainWindow(ClientConfig())
     try:

@@ -511,7 +511,7 @@ MANUSCRIPT_DETAILS = "更多操作"
 
 # -- Workbench navigation and details -------------------------------------
 WORKBENCH_ENDPOINT_CONFIGURED = "服务器已配置"
-WORKBENCH_ENDPOINT_UNCONFIGURED = "服务器未配置 · 设置"
+WORKBENCH_ENDPOINT_UNCONFIGURED = "服务器未配置 · 连接"
 WORKBENCH_ENDPOINT_NEEDS_TOKEN = "缺少设备令牌 · 连接"
 WORKBENCH_DIAGNOSTICS = "服务诊断"
 TERMS_DETAILS_TITLE = "术语详情"

@@ -1316,11 +1316,11 @@ class MainWindow(QMainWindow):
                 self._apply_settings(dataclasses.replace(self.config, base_url=entered_url))
                 if self.config.base_url != entered_url:
                     return False
-                self._refresh_endpoint_state()
                 return True
             self.status_view.refresh_credential_state()
             self._refresh_endpoint_state()
-            self._on_credential_changed(has_credential=self._has_service_credential())
+            if token:
+                self._on_credential_changed(has_credential=self._has_service_credential())
             return True
         return False
 

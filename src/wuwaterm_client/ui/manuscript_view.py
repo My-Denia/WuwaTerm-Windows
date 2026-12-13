@@ -1903,7 +1903,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             return
         configured = self._api_client.is_configured
         ready = getattr(self, "_connection_ready", configured)
-        self.inspector_hint.setText(strings.MANUSCRIPT_HINT_START if configured else strings.MANUSCRIPT_HINT_UNCONFIGURED)
+        self.inspector_hint.setText(strings.MANUSCRIPT_HINT_START if ready else strings.MANUSCRIPT_HINT_UNCONFIGURED)
         self.inspector_hint.show()
         self.inspector_connect_button.setVisible(not ready)
 
