@@ -56,10 +56,16 @@ class RetrievalControlBar(QFrame):
         *,
         show_local_only_note: bool = False,
         compact: bool = False,
+        show_memory_toggle: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("retrievalControlBar")
         self._show_local_only_note = show_local_only_note
+        # The user-memory authorization switch only belongs on surfaces that
+        # can actually send memory references (the manuscript workbench).
+        # The standalone translate page reuses this bar but never reads the
+        # switch, so showing it there would promise a control with no effect.
+        self._show_memory_toggle = bool(show_memory_toggle)
         self._capabilities: frozenset[str] | None = None
         self._busy = False
 
@@ -141,7 +147,13 @@ class RetrievalControlBar(QFrame):
         return self.memory_check.isChecked()
 
     def set_send_user_memory_references(self, enabled: bool) -> None:
-        self.memory_check.setChecked(bool(enabled))
+        # Programmatic mirror of the persisted authorization: block signals
+        # so syncing state never looks like a user toggle (which persists).
+        self.memory_check.blockSignals(True)
+        try:
+            self.memory_check.setChecked(bool(enabled))
+        finally:
+            self.memory_check.blockSignals(False)
 
     def user_memory_enabled(self) -> bool:
         return (
@@ -179,7 +191,7 @@ class RetrievalControlBar(QFrame):
         knowledge_on = self.knowledge_enabled()
         prompt_refs_on = self.prompt_references_enabled()
         context_on = self.context_enabled()
-        memory_on = self.user_memory_enabled()
+        memory_on = self._show_memory_toggle and self.user_memory_enabled()
 
         visible = knowledge_on or prompt_refs_on or memory_on
         self.setVisible(visible)

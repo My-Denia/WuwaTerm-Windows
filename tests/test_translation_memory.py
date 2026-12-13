@@ -934,15 +934,17 @@ def test_a_pass_answers_a_repeated_segment_the_same_way_every_time(tmp_path):
 def test_few_shot_references_prefer_exact_then_masked_then_similar(store):
     store.add("打开宝箱获得奖励", "Open the chest to claim the reward", "en")
     store.add("请打开宝箱获得奖励", "Please open the chest to claim the reward", "en")
-    store.add("打开宝箱获得奖励吧", "Open the chest and claim the reward!", "en")
+    store.add("打开宝箱获得奖励啦朋友们", "Open the chest and claim the reward, friends!", "en")
     store.add("击败敌人获得经验值", "Defeat enemies to gain EXP", "en")
     refs = store.select_tm_few_shot_references("打开宝箱获得奖励", "en")
     # Exact first, then genuinely-similar candidates (Jaccard >= 0.35) ordered
-    # by descending similarity; the unrelated confirmed pair never appears.
+    # by descending similarity — the two similars score differently (a short
+    # shared prefix vs a much longer shared stem) so the order is observable;
+    # the unrelated confirmed pair never appears.
     assert [ref["source"] for ref in refs] == [
         "打开宝箱获得奖励",
         "请打开宝箱获得奖励",
-        "打开宝箱获得奖励吧",
+        "打开宝箱获得奖励啦朋友们",
     ]
     assert [ref["match_kind"] for ref in refs] == ["normalized", "similar", "similar"]
     assert len(refs) <= 3

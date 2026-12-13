@@ -165,9 +165,11 @@ class ManuscriptView(TermReportMixin, QWidget):
         termbase_store: TermbaseStore | None = None,
         translation_memory: tm.TranslationMemory | None = None,
         on_open_settings: Callable[[], None] | None = None,
+        on_send_user_memory_toggled: Callable[[bool], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._on_open_settings = on_open_settings
+        self._on_send_user_memory_toggled = on_send_user_memory_toggled
         self._init_state(api_client, recovery_path=recovery_path, termbase_store=termbase_store,
                          translation_memory=translation_memory)
         self._build_editors()
@@ -697,7 +699,10 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.tm_panel.fill_requested.connect(self._fill_from_memory)
         details.addWidget(self.tm_panel)
         self._refresh_tm_panel()
-        self.retrieval_bar = RetrievalControlBar(inspector_body, show_local_only_note=True, compact=True)
+        self.retrieval_bar = RetrievalControlBar(
+            inspector_body, show_local_only_note=True, compact=True, show_memory_toggle=True
+        )
+        self.retrieval_bar.memory_check.toggled.connect(self._on_memory_toggle_changed)
         details.addWidget(self.retrieval_bar)
         self.prompt_references_panel = PromptReferencesPanel(inspector_body, compact=True, expanded=True)
         self.prompt_references_panel.clear_requested.connect(self._clear_prompt_references)
@@ -4056,6 +4061,14 @@ class ManuscriptView(TermReportMixin, QWidget):
         """Mirror the persisted authorization onto the context control."""
         if hasattr(self, "retrieval_bar"):
             self.retrieval_bar.set_send_user_memory_references(bool(enabled))
+
+    def _on_memory_toggle_changed(self, checked: bool) -> None:
+        # A user toggle is the authorization itself: hand it to the owner of
+        # the persisted config (MainWindow) so settings and workbench can
+        # never disagree about whether local memory content may be sent.
+        callback = getattr(self, "_on_send_user_memory_toggled", None)
+        if callable(callback):
+            callback(bool(checked))
 
     def _on_capabilities_updated(self, capabilities: frozenset[str] | None) -> None:
         if hasattr(self, "retrieval_bar"):

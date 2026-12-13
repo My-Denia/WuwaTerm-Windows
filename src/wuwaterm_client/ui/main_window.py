@@ -267,6 +267,7 @@ class MainWindow(QMainWindow):
             self.api_client, self, recovery_path=default_recovery_path(),
             translation_memory=open_translation_memory(),
             on_open_settings=self._open_llm_settings,
+            on_send_user_memory_toggled=self._on_workbench_memory_toggled,
         )
         self.manuscript_view.set_send_user_memory_references(
             self.config.send_user_memory_references
@@ -1713,6 +1714,28 @@ class MainWindow(QMainWindow):
 
         self.manuscript_view.set_send_user_memory_references(
             new_config.send_user_memory_references
+        )
+        try:
+            self.config.save()
+        except OSError:
+            self.global_banner.show_message(
+                strings.SETTINGS_NOT_SAVED_MESSAGE,
+                error_presentation.SEVERITY_WARN,
+            )
+
+    def _on_workbench_memory_toggled(self, enabled: bool) -> None:
+        """Persist a workbench authorization toggle immediately.
+
+        The config is the single authority for sending local memory content:
+        the workbench switch writes through here (and saves), so a later
+        Settings visit starts from this value instead of resurrecting the
+        pre-toggle one when an unrelated setting is saved.
+        """
+        enabled = bool(enabled)
+        if self.config.send_user_memory_references == enabled:
+            return
+        self.config = dataclasses.replace(
+            self.config, send_user_memory_references=enabled
         )
         try:
             self.config.save()

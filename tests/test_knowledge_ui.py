@@ -321,6 +321,28 @@ def test_retrieval_control_bar_and_prompt_references_panel(qapp) -> None:
     assert any("已锁定术语" in lbl.text() for lbl in panel.findChildren(QLabel))
 
 
+def test_memory_toggle_only_offered_on_the_manuscript_workbench(qapp) -> None:
+    """The standalone translate page never sends local memory, so its shared
+    retrieval bar must not offer the (would-be ineffective) authorization."""
+    caps = ALL_CAPS | {knowledge.CAPABILITY_USER_MEMORY_CONTEXT}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True})
+
+    translate_view = TranslateView(_client(handler))
+    translate_view.set_capabilities(caps)
+    assert not translate_view.retrieval_bar.memory_check.isVisibleTo(
+        translate_view.retrieval_bar
+    )
+    assert translate_view.retrieval_bar.send_user_memory_references() is False
+
+    manuscript_view = ManuscriptView(_client(handler))
+    manuscript_view.set_capabilities(caps)
+    assert manuscript_view.retrieval_bar.memory_check.isVisibleTo(
+        manuscript_view.retrieval_bar
+    )
+
+
 def test_translate_view_sends_retrieval_mode_and_marks_prompt_refs_stale_on_edit(qapp) -> None:
     seen_bodies: list[dict[str, Any]] = []
 

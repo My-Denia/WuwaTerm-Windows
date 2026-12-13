@@ -127,8 +127,6 @@ class TranslationRunner:
         # The two texts the last partial-prefix answer was computed from, and that
         # answer (see resumable_partial_prefix): identity-compared, never mutated.
         self._partial_prefix_cache: tuple[str, str, Any] | None = None
-        # Extracted anchor bases keyed by (segments, index); see _anchor_base.
-        self._anchor_base_cache: dict[tuple[tuple[str, ...], int], dict[str, Any]] = {}
 
     @property
     def _api_client(self) -> Any:
@@ -411,37 +409,6 @@ class TranslationRunner:
             "established_renderings": renderings,
         }
 
-    def _anchor_base(
-        self, segments: Sequence[str], index: int
-    ) -> dict[str, Any] | None:
-        """Core's extracted base anchor (topic/heading/entities), cached.
-
-        The pinned Core is the only implementation of this extraction: when
-        ``wuwaterm.document_anchor`` cannot be imported there is no anchor at
-        all, never a local re-implementation that can drift from how the
-        server reads the same fields.
-        """
-        key = (tuple(segments), index)
-        cache = self._anchor_base_cache
-        if key in cache:
-            return cache[key]
-        try:
-            from wuwaterm.document_anchor import extract_document_anchor
-        except ImportError:
-            return None
-        anchor = extract_document_anchor(list(segments), index)
-        data = anchor.as_prompt_dict()
-        base: dict[str, Any] = {
-            "topic": data.get("topic", ""),
-            "section_heading": data.get("section_heading", ""),
-            "active_entities": tuple(data.get("active_entities") or ()),
-            "established_renderings": (),
-        }
-        if len(cache) > 16:
-            cache.clear()
-        cache[key] = base
-        return base
-
     def _document_anchor(
         self,
         *,
@@ -449,14 +416,23 @@ class TranslationRunner:
         index: int,
         established: Sequence[tuple[str, str]],
     ) -> dict[str, Any] | None:
+        """The pinned Core's anchor for this segment, trimmed to the wire shape.
+
+        ``segments`` is built once per run by the caller; Core's extractor
+        itself is window-bounded, so calling it per piece needs no local
+        cache. When ``wuwaterm.document_anchor`` cannot be imported there
+        is no anchor at all, never a local re-implementation.
+        """
         if not segments or not 0 <= index < len(segments):
             return None
-        base = self._anchor_base(segments, index)
-        if base is None:
+        try:
+            from wuwaterm.document_anchor import extract_document_anchor
+        except ImportError:
             return None
-        merged = dict(base)
-        merged["established_renderings"] = tuple(established)
-        return self._trim_document_anchor(merged)
+        anchor = extract_document_anchor(
+            list(segments), index, established_renderings=tuple(established)
+        )
+        return self._trim_document_anchor(anchor.as_prompt_dict())
 
     def _harvest_established(
         self,
@@ -1203,7 +1179,6 @@ class TranslationRunner:
             prompt_refs_on = knowledge.CAPABILITY_PROMPT_REFERENCES in capabilities
             want_prompt_refs = prompt_refs_on and self._include_prompt_references()
             memory_on = knowledge.CAPABILITY_USER_MEMORY_CONTEXT in capabilities
-            authorized = self._memory_authorized()
             anchor_on = context_on and memory_on
             retrieval_mode = self._retrieval_mode()
             payload = self._edits.payload
@@ -1275,7 +1250,7 @@ class TranslationRunner:
                         before=before,
                         precedents=precedents,
                         memory_on=memory_on,
-                        authorized=authorized,
+                        authorized=self._memory_authorized(),
                         source_text=core,
                         direction=run.direction,
                         segments=anchor_segments,
@@ -1440,7 +1415,6 @@ class TranslationRunner:
             prompt_refs_on = knowledge.CAPABILITY_PROMPT_REFERENCES in capabilities
             want_prompt_refs = prompt_refs_on and self._include_prompt_references()
             memory_on = knowledge.CAPABILITY_USER_MEMORY_CONTEXT in capabilities
-            authorized = self._memory_authorized()
             anchor_on = context_on and memory_on
             retrieval_mode = self._retrieval_mode()
             payload = self._edits.payload
@@ -1514,7 +1488,7 @@ class TranslationRunner:
                     before=before,
                     precedents=precedents,
                     memory_on=memory_on,
-                    authorized=authorized,
+                    authorized=self._memory_authorized(),
                     source_text=core,
                     direction=run.direction,
                     segments=anchor_segments,

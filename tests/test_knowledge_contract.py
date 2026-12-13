@@ -1160,3 +1160,105 @@ def test_translation_runner_gates_retrieval_mode_and_records_prompt_references()
     asyncio.run(run_two())
     assert sent_calls[-1]["context"] is None
     assert sent_calls[-1]["include_prompt_references"] is False
+
+
+def test_revoking_authorization_mid_run_stops_memory_on_the_next_piece() -> None:
+    """Authorization is read per piece, not cached for the whole run."""
+    sent_contexts: list[dict[str, Any] | None] = []
+    authorized = {"on": True}
+
+    class _FakeClient:
+        is_configured = True
+
+        async def get_capabilities(self) -> frozenset[str]:
+            return frozenset(
+                {
+                    semantic.CAPABILITY_TRANSLATION_CONTEXT,
+                    knowledge.CAPABILITY_USER_MEMORY_CONTEXT,
+                }
+            )
+
+        async def translate(self, text, *, to=None, context=None, include_prompt_references=False):
+            sent_contexts.append(context)
+            # The user revokes authorization while the first piece is in flight.
+            authorized["on"] = False
+            return type(
+                "Res",
+                (),
+                {
+                    "kind": "llm",
+                    "text": "Jinhsi entered the tavern.",
+                    "direction": "en",
+                    "dictionary_miss": False,
+                    "request_id": "req-revoke",
+                    "prompt_references": None,
+                },
+            )()
+
+    class _Host:
+        def __init__(self, ctrl_box: list[Any]) -> None:
+            self._ctrl_box = ctrl_box
+
+        def editor_state(self) -> dict[str, Any]:
+            return {}
+
+        def precedents_selected(self) -> bool:
+            return False
+
+        def selected_segment(self):
+            return None
+
+        def retrieval_mode(self) -> str:
+            return "auto"
+
+        def include_prompt_references(self) -> bool:
+            return False
+
+        def record_prompt_references(self, record: knowledge.PromptReferenceRecord) -> None:
+            return None
+
+        def send_user_memory_references(self) -> bool:
+            return authorized["on"]
+
+        def termbase_entries(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": "term-1",
+                    "source": "今汐",
+                    "target": "Jinhsi",
+                    "direction": "en",
+                    "kind": "preferred_term",
+                    "note": "",
+                }
+            ]
+
+        def apply_target_write(self, changed: str, edit: tuple[Any, ...], *, remap=None) -> bool:
+            ctrl = self._ctrl_box[0]
+            val = ctrl.draft_snapshot()
+            val["target"] = changed
+            if remap is not None:
+                val["alignments"] = remap.alignments
+            return ctrl.apply_edit(val, edits=[edit], remap=remap).committed
+
+        def __getattr__(self, name: str):
+            return lambda *args, **kwargs: None
+
+    box: list[Any] = []
+    ctrl = dc.DocumentRunController(_FakeClient(), _Host(box))
+    box.append(ctrl)
+    payload = empty_workfile()
+    payload.update(source="今汐走进酒馆。" * 400, target="", direction="en")
+    ctrl.payload = payload
+
+    async def run_one() -> None:
+        ctrl.start_translation()
+        assert ctrl.translate_task is not None
+        await ctrl.translate_task
+
+    asyncio.run(run_one())
+    assert len(sent_contexts) >= 2
+    assert sent_contexts[0] is not None
+    assert sent_contexts[0].get("user_glossary_references")
+    assert sent_contexts[1] is not None
+    assert "user_glossary_references" not in sent_contexts[1]
+    assert "memory_references" not in sent_contexts[1]
