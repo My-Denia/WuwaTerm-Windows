@@ -164,8 +164,10 @@ class ManuscriptView(TermReportMixin, QWidget):
         recovery_path: Path | None = None,
         termbase_store: TermbaseStore | None = None,
         translation_memory: tm.TranslationMemory | None = None,
+        on_open_settings: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
+        self._on_open_settings = on_open_settings
         self._init_state(api_client, recovery_path=recovery_path, termbase_store=termbase_store,
                          translation_memory=translation_memory)
         self._build_editors()
@@ -566,6 +568,8 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._page_layout.addWidget(self.toolbar)
         self.recovery_banner = Banner(self)
         self._page_layout.addWidget(self.recovery_banner)
+        self.llm_hint_banner = Banner(self)
+        self._page_layout.addWidget(self.llm_hint_banner)
 
         self.editor_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.editor_splitter.setChildrenCollapsible(False)
@@ -1491,11 +1495,33 @@ class ManuscriptView(TermReportMixin, QWidget):
         button = self.track_group.button(index)
         if button is None or button.isHidden():
             if index == TRACK_SEMANTIC:
-                self.status_label.setText(strings.MANUSCRIPT_SEMANTIC_TRACK_UNAVAILABLE)
+                checker = getattr(self._api_client, "has_llm_configured", None)
+                if callable(checker) and not checker():
+                    self.status_label.setText(strings.DIRECT_LLM_MISSING_KEY_SEMANTIC_HINT)
+                    self.show_llm_not_configured_hint(strings.DIRECT_LLM_MISSING_KEY_SEMANTIC_HINT)
+                else:
+                    self.status_label.setText(strings.MANUSCRIPT_SEMANTIC_TRACK_UNAVAILABLE)
             return
         if self.inspector.isHidden():
             self._toggle_inspector()
         self._show_track(index)
+
+    def show_llm_not_configured_hint(self, message: str | None = None) -> None:
+        """Show a gentle banner guiding direct-mode local-only users to configure an API key."""
+        actions = (
+            ((strings.ACTION_OPEN_LLM_SETTINGS, self._on_open_settings),)
+            if callable(self._on_open_settings)
+            else ()
+        )
+        self.llm_hint_banner.show_message(
+            message or strings.DIRECT_LLM_MISSING_KEY_BANNER,
+            "warn",
+            actions=actions,
+        )
+
+    def clear_llm_hint_banner(self) -> None:
+        if hasattr(self, "llm_hint_banner") and self.llm_hint_banner.is_showing():
+            self.llm_hint_banner.clear()
 
     def status_summary(self) -> dict:
         """What the status bar shows about the open manuscript."""
@@ -3586,6 +3612,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._update_controls()
 
     def reset_for_endpoint_change(self) -> None:
+        self.clear_llm_hint_banner()
         self._invalidate_report()
         self._stop_translation()
         self._clear_semantic()

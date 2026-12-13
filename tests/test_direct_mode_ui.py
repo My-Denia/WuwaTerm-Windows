@@ -732,3 +732,361 @@ def test_empty_url_then_key_binds_to_first_url_and_clears_on_second_url(
         assert settings.llm_api_key_edit.text() == ""
     finally:
         settings.close()
+
+
+def test_first_run_dialog_allows_local_only_entry_mirror_prefix_and_offline_import(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
+) -> None:
+    """Direct onboarding allows entering without API key, importing DB, and setting a mirror."""
+    from wuwaterm_client import config as config_module
+
+    monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
+    seen_prefixes: list[str | None] = []
+
+    def prefix_fetcher(dest: Path, *, base_url_prefix: str | None = None):
+        seen_prefixes.append(base_url_prefix)
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+        return SimpleNamespace(game_version="3.9.0")
+
+    bootstrap = _make_bootstrap(tmp_path, fetcher=prefix_fetcher)
+    dialog = FirstRunDialog(dictionary_bootstrap=bootstrap)
+    try:
+        # Local-only button is visible & enabled without an API key; hidden in remote mode.
+        assert dialog.continue_button.isEnabled() is False
+        assert dialog.local_only_button.isEnabled() is True
+        assert dialog.local_only_button.isHidden() is False
+        assert dialog.mirror_container.isHidden() is True
+
+        dialog.select_mode(MODE_REMOTE)
+        assert dialog.local_only_button.isHidden() is True
+        dialog.select_mode(MODE_DIRECT)
+        assert dialog.local_only_button.isHidden() is False
+
+        # Collapsible mirror prefix validates HTTPS-only and blocks invalid entry.
+        dialog.mirror_toggle_button.click()
+        assert dialog.mirror_container.isHidden() is False
+        dialog.mirror_prefix_edit.setText("http://mirror.example.invalid/data")
+        dialog.local_only_button.click()
+        assert dialog.result() != QDialog.DialogCode.Accepted
+        assert dialog.mirror_prefix_error.is_showing() is True
+
+        # Valid HTTPS mirror prefix + offline import directly from FirstRunDialog.
+        dialog.mirror_prefix_edit.setText("https://mirror.example.invalid/WutheringData/")
+        assert dialog.mirror_prefix_error.is_showing() is False
+
+        revision = "f" * 64
+        monkeypatch.setattr(
+            DictionaryBootstrapService,
+            "_validate_terms_db",
+            staticmethod(
+                lambda _source: SimpleNamespace(revision=revision, source_game_version="3.9.0")
+            ),
+        )
+        monkeypatch.setattr(
+            DictionaryBootstrapService,
+            "_validate_knowledge_db",
+            staticmethod(lambda _source, *, expected_terms_revision: expected_terms_revision == revision),
+        )
+        bundle = tmp_path / "bundle"
+        bundle.mkdir()
+        (bundle / "terms.db").write_bytes(b"offline-terms")
+        (bundle / "knowledge.db").write_bytes(b"offline-kb")
+
+        dialog.import_dictionary_file(bundle / "terms.db")
+        assert bootstrap.snapshot().state == STATE_READY
+        assert bootstrap.snapshot().knowledge_ready is True
+        assert dialog.dictionary_banner.is_showing() is True
+        assert revision[:16] in dialog.dictionary_banner.message_text
+
+        # Clicking local-only accepts without requiring an API key.
+        dialog.local_only_button.click()
+        assert dialog.result() == QDialog.DialogCode.Accepted
+        assert dialog.accepted_without_llm() is True
+        assert dialog.dictionary_mirror_prefix() == "https://mirror.example.invalid/WutheringData"
+    finally:
+        dialog.close()
+
+
+def test_local_only_onboarding_persists_mirror_and_guides_gentle_settings_on_llm_actions(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
+) -> None:
+    """Entering local-only persists config/mirror and surfaces gentle Settings hints on LLM calls."""
+    from PySide6.QtWidgets import QPushButton
+
+    from wuwaterm_client import config as config_module
+    from wuwaterm_client.errors import ERROR_LLM_UNAVAILABLE, ClientError
+    from wuwaterm_client.ui.error_presentation import SEVERITY_WARN
+
+    monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
+    bootstrap = _make_bootstrap(tmp_path)
+    asyncio.run(bootstrap.update())
+
+    class _LocalOnlyWizardStub:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def exec(self) -> int:
+            return int(QDialog.DialogCode.Accepted)
+
+        def selected_mode(self) -> str:
+            return MODE_DIRECT
+
+        def accepted_without_llm(self) -> bool:
+            return True
+
+        def dictionary_mirror_prefix(self) -> str | None:
+            return "https://mirror.example.invalid/WutheringData"
+
+    monkeypatch.setattr(main_window_module, "FirstRunDialog", _LocalOnlyWizardStub)
+
+    window = MainWindow(ClientConfig(mode=MODE_DIRECT), dictionary_bootstrap=bootstrap)
+    try:
+        assert window.open_connection_setup() is True
+        assert window.config.mode == MODE_DIRECT
+        assert window.config.llm_base_url is None
+        assert window.config.llm_model is None
+        assert window.config.dictionary_mirror_prefix == "https://mirror.example.invalid/WutheringData"
+        assert bootstrap.base_url_prefix == "https://mirror.example.invalid/WutheringData"
+        assert isinstance(window.api_client, LocalCoreClient)
+        assert window.api_client.has_llm_configured() is False
+
+        # Triggering LLM-backed translation in TranslateView shows a gentle Settings prompt.
+        opened_categories: list[int | None] = []
+        monkeypatch.setattr(
+            window,
+            "_on_settings_clicked",
+            lambda *, initial_category=None: opened_categories.append(initial_category),
+        )
+        window.translate_view._show_error(ClientError(ERROR_LLM_UNAVAILABLE))
+        assert window.translate_view.banner.is_showing() is True
+        assert window.translate_view.banner.property("severity") == SEVERITY_WARN
+        assert window.translate_view.banner.message_text == strings.DIRECT_LLM_MISSING_KEY_BANNER
+        banner_buttons = window.translate_view.banner.findChildren(QPushButton)
+        settings_btn = next(
+            btn for btn in banner_buttons if btn.text() == strings.ACTION_OPEN_LLM_SETTINGS
+        )
+        settings_btn.click()
+        assert opened_categories == [1]
+
+        # Triggering semantic track shortcut in ManuscriptView without LLM shows gentle hint.
+        window.manuscript_view._shortcut_track(1)
+        assert window.manuscript_view.llm_hint_banner.is_showing() is True
+        assert (
+            window.manuscript_view.llm_hint_banner.message_text
+            == strings.DIRECT_LLM_MISSING_KEY_SEMANTIC_HINT
+        )
+        window.manuscript_view.clear_llm_hint_banner()
+        assert window.manuscript_view.llm_hint_banner.is_showing() is False
+
+        # Triggering whole-manuscript translation via TranslationRunner without LLM
+        # degrades cleanly with a gentle Settings hint instead of crashing.
+        async def fail_translate(*_args, **_kwargs):
+            raise ClientError(ERROR_LLM_UNAVAILABLE)
+
+        async def caps():
+            return frozenset({"structure-check-v1"})
+
+        monkeypatch.setattr(window.api_client, "translate", fail_translate)
+        monkeypatch.setattr(window.api_client, "get_capabilities", caps)
+        monkeypatch.setattr(window.manuscript_view, "confirm_discard", lambda: True)
+        window.manuscript_view.source_edit.insertPlainText("这是一段需要模型翻译的句子。")
+        qapp.processEvents()
+        assert window.manuscript_view._payload["source"] == "这是一段需要模型翻译的句子。"
+        runner = window.manuscript_view._controller.translator
+        from wuwaterm_client.segmentation import segment_text
+        from wuwaterm_client.services.translation_runner import Translation
+
+        pieces = segment_text("这是一段需要模型翻译的句子。")
+        tr_run = Translation(
+            generation=runner.translate_generation,
+            source="这是一段需要模型翻译的句子。",
+            direction=window.manuscript_view._payload["direction"],
+            target="",
+            count=len(pieces),
+        )
+        asyncio.run(runner.run_translation(tr_run, None, tr_run.source, pieces))
+        assert window.manuscript_view.llm_hint_banner.is_showing() is True
+        assert (
+            window.manuscript_view.llm_hint_banner.message_text
+            == strings.DIRECT_LLM_MISSING_KEY_BANNER
+        )
+        assert strings.DIRECT_LLM_MISSING_KEY_STATUS in window.manuscript_view.status_label.text()
+    finally:
+        window.close()
+
+
+def test_settings_dialog_views_edits_validates_and_clears_dictionary_mirror_prefix(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
+) -> None:
+    """Settings mirror trial never leaks into service state; MainWindow syncs confirmed config."""
+    from wuwaterm_client import config as config_module
+
+    monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
+    seen_prefixes: list[str | None] = []
+
+    def recording_fetcher(dest: Path, *, base_url_prefix: str | None = None):
+        seen_prefixes.append(base_url_prefix)
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+        return SimpleNamespace(game_version="3.9.0")
+
+    bootstrap = _make_bootstrap(tmp_path, fetcher=recording_fetcher)
+    assert bootstrap.base_url_prefix is None
+
+    # Repro: start with empty mirror -> trial mirror + update -> clear & save ->
+    # service must NEVER retain the temporary trial mirror.
+    empty_cfg = ClientConfig(mode=MODE_DIRECT, dictionary_mirror_prefix=None)
+    trial_dialog = SettingsDialog(empty_cfg, dictionary_bootstrap=bootstrap)
+    try:
+        trial_dialog.mirror_prefix_edit.setText("https://trial.example.invalid/WutheringData/")
+        trial_dialog._on_update_dictionary_clicked(force=False)
+        assert seen_prefixes == ["https://trial.example.invalid/WutheringData"]
+        assert bootstrap.base_url_prefix is None
+
+        trial_dialog.mirror_prefix_edit.clear()
+        trial_dialog._on_accepted()
+        assert trial_dialog.result() == QDialog.DialogCode.Accepted
+        saved_cfg = trial_dialog.result_config()
+        assert saved_cfg.dictionary_mirror_prefix is None
+    finally:
+        trial_dialog.close()
+
+    # MainWindow._apply_settings always syncs bootstrap's confirmed default even if
+    # previous_config.dictionary_mirror_prefix == new_config.dictionary_mirror_prefix.
+    window = MainWindow(empty_cfg, dictionary_bootstrap=bootstrap)
+    try:
+        bootstrap.set_base_url_prefix("https://stale.example.invalid/data")
+        window._apply_settings(empty_cfg)
+        assert bootstrap.base_url_prefix is None
+        asyncio.run(bootstrap.update(force=True))
+        assert seen_prefixes[-1] is None
+    finally:
+        window.close()
+
+    # Editing, validating, clearing, and cancelling with an existing confirmed mirror.
+    bootstrap.set_base_url_prefix("https://initial.example.invalid/data")
+    cfg = ClientConfig(
+        mode=MODE_DIRECT,
+        dictionary_mirror_prefix="https://initial.example.invalid/data",
+    )
+    dialog = SettingsDialog(cfg, dictionary_bootstrap=bootstrap)
+    try:
+        assert dialog.mirror_prefix_edit.text() == "https://initial.example.invalid/data"
+
+        # Invalid mirror prefix is refused on accept and focuses page 3.
+        dialog.mirror_prefix_edit.setText("http://bad.example.invalid/data")
+        dialog._on_accepted()
+        assert dialog.result() != QDialog.DialogCode.Accepted
+        assert dialog.category_stack.currentIndex() == 3
+        assert dialog.mirror_prefix_error.is_showing() is True
+
+        # Updating dictionary uses the newly edited valid mirror prefix for that run
+        # without mutating bootstrap's confirmed default.
+        dialog.mirror_prefix_edit.setText("https://custom.example.invalid/WutheringData/")
+        dialog._on_update_dictionary_clicked(force=True)
+        assert seen_prefixes[-1] == "https://custom.example.invalid/WutheringData"
+        assert bootstrap.base_url_prefix == "https://initial.example.invalid/data"
+
+        # Clearing the field persists None in result_config().
+        dialog.mirror_prefix_edit.clear()
+        dialog._on_accepted()
+        assert dialog.result() == QDialog.DialogCode.Accepted
+        assert dialog.result_config().dictionary_mirror_prefix is None
+    finally:
+        dialog.close()
+
+
+def test_first_run_dialog_disables_both_continue_actions_during_async_offline_import(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
+) -> None:
+    """Async offline import disables both continue paths until completion or error."""
+    import_entered = threading.Event()
+    release_import = threading.Event()
+    revision = "2" * 64
+    should_fail = False
+
+    def gated_validate(_source: Path):
+        import_entered.set()
+        release_import.wait(timeout=5.0)
+        if should_fail:
+            from wuwaterm_client.services.dictionary_bootstrap import DictionaryImportError
+
+            raise DictionaryImportError("corrupt offline db")
+        return SimpleNamespace(revision=revision, source_game_version="3.9.0")
+
+    monkeypatch.setattr(
+        DictionaryBootstrapService,
+        "_validate_terms_db",
+        staticmethod(gated_validate),
+    )
+
+    source_terms = tmp_path / "offline" / "terms.db"
+    source_terms.parent.mkdir(parents=True)
+    source_terms.write_bytes(b"async-offline-terms")
+    fetch_calls: list[Path] = []
+
+    def tracking_fetcher(dest: Path):
+        fetch_calls.append(dest)
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+        return SimpleNamespace(game_version="3.9.0")
+
+    bootstrap = _make_bootstrap(tmp_path, fetcher=tracking_fetcher)
+
+    async def scenario() -> None:
+        nonlocal should_fail
+        dialog = FirstRunDialog(dictionary_bootstrap=bootstrap)
+        try:
+            dialog.llm_api_key_edit.setText("sk-import-guard")
+            assert dialog.continue_button.isEnabled() is True
+            assert dialog.local_only_button.isEnabled() is True
+
+            # 1. Success path: both buttons stay disabled while async import runs,
+            #    and online bootstrap triggers are ignored while importing.
+            dialog.import_dictionary_file(source_terms)
+            assert await asyncio.to_thread(import_entered.wait, 5.0)
+            assert dialog.continue_button.isEnabled() is False
+            assert dialog.local_only_button.isEnabled() is False
+            assert dialog.dictionary_import_button.isEnabled() is False
+
+            # Direct handler calls and online bootstrap triggers are ignored while importing.
+            dialog._on_local_only_clicked()
+            dialog._on_continue_clicked()
+            dialog._on_retry_bootstrap_clicked()
+            dialog._maybe_start_dictionary_bootstrap()
+            assert dialog.result() != QDialog.DialogCode.Accepted
+            assert dialog._bootstrap_task is None
+            assert dialog.bootstrap_started() is False
+            assert fetch_calls == []
+
+            release_import.set()
+            assert dialog._import_task is not None
+            await dialog._import_task
+
+            assert dialog.continue_button.isEnabled() is True
+            assert dialog.local_only_button.isEnabled() is True
+            assert dialog.dictionary_import_button.isEnabled() is True
+            assert bootstrap.snapshot().terms_ready is True
+
+            # 2. Failure path: buttons re-enable cleanly after import error.
+            should_fail = True
+            import_entered.clear()
+            release_import.clear()
+            dialog.import_dictionary_file(source_terms)
+            assert await asyncio.to_thread(import_entered.wait, 5.0)
+            assert dialog.continue_button.isEnabled() is False
+            assert dialog.local_only_button.isEnabled() is False
+
+            release_import.set()
+            assert dialog._import_task is not None
+            await dialog._import_task
+
+            assert dialog.continue_button.isEnabled() is True
+            assert dialog.local_only_button.isEnabled() is True
+            assert dialog.dictionary_import_button.isEnabled() is True
+            assert dialog.dictionary_banner.is_showing() is True
+        finally:
+            dialog.close()
+
+    asyncio.run(scenario())

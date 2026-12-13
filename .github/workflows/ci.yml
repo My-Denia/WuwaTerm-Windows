@@ -127,13 +127,13 @@ jobs:
           wheels=(.kernel-source/wheels/*.whl)
           test "${#wheels[@]}" -eq 1 && test -f "${wheels[0]}"
           python -m pip install --force-reinstall "${wheels[0]}"
-          PYTHONPATH=src:.contract-sources/core/src python -c 'import os, _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT == os.environ["WUWATERM_KERNEL_SOURCE_COMMIT"], k.SOURCE_COMMIT'
+          PYTHONPATH=src:.kernel-source/core/src python -c 'import os, _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT == os.environ["WUWATERM_KERNEL_SOURCE_COMMIT"], k.SOURCE_COMMIT'
       - name: Run without desktop dependencies
         env:
           # segmentation/structure delegate native-kernel loading to the
-          # pinned Core's stdlib-only wuwaterm.native_kernel, so the pure
-          # job needs that checkout on the path (no desktop dependencies).
-          PYTHONPATH: src:.contract-sources/core/src
+          # pinned kernel Core's stdlib-only wuwaterm.native_kernel, so the
+          # pure job needs that checkout on the path (no desktop dependencies).
+          PYTHONPATH: src:.kernel-source/core/src
           WUWATERM_CORE_ROOT: ${{ github.workspace }}/.contract-sources/core
           WUWATERM_WEB_ROOT: ${{ github.workspace }}/.contract-sources/web
           WUWATERM_CONTRACTS_REQUIRED: '1'

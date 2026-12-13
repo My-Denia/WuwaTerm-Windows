@@ -15,12 +15,14 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 
 import httpx
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -40,10 +42,12 @@ from ..config import (
     LLM_PROVIDER_PRESETS,
     MODE_DIRECT,
     MODE_REMOTE,
+    normalize_mirror_prefix,
     provider_preset_key,
     provider_preset_spec,
     usable_base_url,
     usable_llm_model,
+    usable_mirror_prefix,
 )
 from ..credentials import (
     CredentialStoreUnavailable,
@@ -65,6 +69,7 @@ from ..services.dictionary_bootstrap import (
     STATE_READY_TERMS_ONLY,
     BootstrapProgress,
     DictionaryBootstrapService,
+    DictionaryImportError,
     DictionarySnapshot,
 )
 from . import error_presentation
@@ -281,6 +286,7 @@ class FirstRunDialog(QDialog):
         initial_llm_provider_preset: str = DEFAULT_LLM_PROVIDER_PRESET,
         initial_llm_base_url: str | None = None,
         initial_llm_model: str | None = None,
+        initial_dictionary_mirror_prefix: str | None = None,
         validator: BaseUrlValidator | None = None,
         connection_tester: ConnectionTester | None = None,
         llm_connection_tester: LlmConnectionTester | None = None,
@@ -295,7 +301,10 @@ class FirstRunDialog(QDialog):
         self._test_task: asyncio.Task | None = None
         self._test_generation = 0
         self._bootstrap_task: asyncio.Task | None = None
+        self._import_task: asyncio.Task | None = None
+        self._importing_dictionary = False
         self._bootstrap_started_by_dialog = False
+        self._accepted_local_only = False
         self._stored_custom_profile = initial_llm_provider_preset
         self._llm_key_origin: str | None = None
         self._bridge = _BootstrapBridge(self)
@@ -383,9 +392,15 @@ class FirstRunDialog(QDialog):
         self.dictionary_status_label = QLabel(strings.DICTIONARY_STATE_UNREADY, dict_card)
         self.dictionary_status_label.setWordWrap(True)
         self.dictionary_progress = ProgressLine(dict_card)
+        self.dictionary_banner = Banner(dict_card)
         dict_action_row = QHBoxLayout()
         dict_action_row.setContentsMargins(0, 0, 0, 0)
         dict_action_row.setSpacing(8)
+        self.dictionary_import_button = QPushButton(
+            strings.FIRST_RUN_DIRECT_DICT_IMPORT_BUTTON, dict_card
+        )
+        self.dictionary_import_button.setObjectName("secondaryButton")
+        self.dictionary_import_button.clicked.connect(self._on_import_dictionary_clicked)
         self.dictionary_retry_button = QPushButton(
             strings.FIRST_RUN_DIRECT_DICT_RETRY_BUTTON, dict_card
         )
@@ -398,13 +413,51 @@ class FirstRunDialog(QDialog):
         self.dictionary_cancel_button.setObjectName("secondaryButton")
         self.dictionary_cancel_button.setVisible(False)
         self.dictionary_cancel_button.clicked.connect(self._on_cancel_bootstrap_clicked)
+        dict_action_row.addWidget(self.dictionary_import_button)
         dict_action_row.addWidget(self.dictionary_retry_button)
         dict_action_row.addWidget(self.dictionary_cancel_button)
         dict_action_row.addStretch(1)
+
+        # Collapsible custom data source mirror prefix
+        self.mirror_toggle_button = QPushButton(
+            strings.FIRST_RUN_DIRECT_MIRROR_TOGGLE_SHOW, dict_card
+        )
+        self.mirror_toggle_button.setObjectName("linkButton")
+        self.mirror_toggle_button.setCheckable(True)
+        self.mirror_toggle_button.toggled.connect(self._on_mirror_toggled)
+
+        self.mirror_container = QWidget(dict_card)
+        mirror_layout = QVBoxLayout(self.mirror_container)
+        mirror_layout.setContentsMargins(0, 4, 0, 0)
+        mirror_layout.setSpacing(4)
+        mirror_label = QLabel(strings.DICTIONARY_MIRROR_PREFIX_LABEL, self.mirror_container)
+        self.mirror_prefix_edit = QLineEdit(
+            initial_dictionary_mirror_prefix or "", self.mirror_container
+        )
+        self.mirror_prefix_edit.setPlaceholderText(strings.DICTIONARY_MIRROR_PREFIX_PLACEHOLDER)
+        mirror_label.setBuddy(self.mirror_prefix_edit)
+        self.mirror_prefix_edit.textChanged.connect(self._on_mirror_prefix_changed)
+        mirror_hint = QLabel(strings.DICTIONARY_MIRROR_PREFIX_HINT, self.mirror_container)
+        mirror_hint.setObjectName("secondaryText")
+        mirror_hint.setWordWrap(True)
+        self.mirror_prefix_error = FieldError(self.mirror_container)
+        mirror_layout.addWidget(mirror_label)
+        mirror_layout.addWidget(self.mirror_prefix_edit)
+        mirror_layout.addWidget(self.mirror_prefix_error)
+        mirror_layout.addWidget(mirror_hint)
+        has_initial_mirror = bool((initial_dictionary_mirror_prefix or "").strip())
+        self.mirror_toggle_button.setChecked(has_initial_mirror)
+        self.mirror_container.setVisible(has_initial_mirror)
+        if has_initial_mirror:
+            self.mirror_toggle_button.setText(strings.FIRST_RUN_DIRECT_MIRROR_TOGGLE_HIDE)
+
         dict_layout.addWidget(dict_title)
         dict_layout.addWidget(self.dictionary_status_label)
         dict_layout.addWidget(self.dictionary_progress)
+        dict_layout.addWidget(self.dictionary_banner)
         dict_layout.addLayout(dict_action_row)
+        dict_layout.addWidget(self.mirror_toggle_button, 0, Qt.AlignmentFlag.AlignLeft)
+        dict_layout.addWidget(self.mirror_container)
 
         direct_layout.addWidget(direct_message)
         direct_layout.addWidget(direct_storage_note)
@@ -498,6 +551,16 @@ class FirstRunDialog(QDialog):
         self.continue_button.setDefault(True)
         self.continue_button.clicked.connect(self._on_continue_clicked)
 
+        self.local_only_button = QPushButton(strings.FIRST_RUN_DIRECT_LOCAL_ONLY_BUTTON, self)
+        self.local_only_button.setObjectName("secondaryButton")
+        self.local_only_button.clicked.connect(self._on_local_only_clicked)
+
+        local_only_row = QHBoxLayout()
+        local_only_row.setContentsMargins(0, 0, 0, 0)
+        local_only_row.setSpacing(8)
+        local_only_row.addStretch(1)
+        local_only_row.addWidget(self.local_only_button)
+
         button_row = QHBoxLayout()
         button_row.setContentsMargins(0, 0, 0, 0)
         button_row.setSpacing(8)
@@ -510,6 +573,7 @@ class FirstRunDialog(QDialog):
         layout.setContentsMargins(20, 16, 20, 16)
         layout.setSpacing(12)
         layout.addWidget(self.scroll_area, 1)
+        layout.addLayout(local_only_row)
         layout.addLayout(button_row)
 
         # Initialize direct-mode fields from preset or saved values.
@@ -589,8 +653,27 @@ class FirstRunDialog(QDialog):
     def uses_existing_llm_api_key(self) -> bool:
         return not self.llm_api_key() and self._has_stored_llm_key_for(self.llm_base_url())
 
+    def accepted_without_llm(self) -> bool:
+        """Whether the dialog was accepted via the local-dictionary-only path."""
+        return self._accepted_local_only
+
+    def dictionary_mirror_prefix(self) -> str | None:
+        raw = self.mirror_prefix_edit.text().strip()
+        if not raw:
+            return None
+        return normalize_mirror_prefix(raw) or raw
+
     def bootstrap_started(self) -> bool:
         return self._bootstrap_started_by_dialog
+
+    def show_mirror_prefix_error(self, text: str) -> None:
+        self.select_mode(MODE_DIRECT)
+        if not self.mirror_toggle_button.isChecked():
+            self.mirror_toggle_button.setChecked(True)
+        self.mirror_container.setVisible(True)
+        self.mirror_prefix_error.show_error(text)
+        mark_field_invalid(self.mirror_prefix_edit, True)
+        self.mirror_prefix_edit.setFocus()
 
     def show_base_url_error(self, text: str) -> None:
         self.select_mode(MODE_REMOTE)
@@ -648,11 +731,13 @@ class FirstRunDialog(QDialog):
             self._headline.setText(strings.FIRST_RUN_HEADLINE)
             self.test_connection_button.setText(strings.FIRST_RUN_TEST_BUTTON)
             self.continue_button.setText(strings.FIRST_RUN_CONTINUE_BUTTON)
+            self.local_only_button.setVisible(False)
         else:
             self.setWindowTitle(strings.FIRST_RUN_DIRECT_HEADLINE)
             self._headline.setText(strings.FIRST_RUN_DIRECT_HEADLINE)
             self.test_connection_button.setText(strings.FIRST_RUN_DIRECT_TEST_BUTTON)
             self.continue_button.setText(strings.FIRST_RUN_DIRECT_CONTINUE_BUTTON)
+            self.local_only_button.setVisible(True)
         self._sync_action_state()
 
     # -- direct preset & field handlers ------------------------------------
@@ -725,6 +810,18 @@ class FirstRunDialog(QDialog):
             self._llm_key_origin = None
         self._cancel_test_connection(clear_banner=True)
         self._sync_action_state()
+
+    def _on_mirror_toggled(self, checked: bool) -> None:
+        self.mirror_container.setVisible(checked)
+        self.mirror_toggle_button.setText(
+            strings.FIRST_RUN_DIRECT_MIRROR_TOGGLE_HIDE
+            if checked
+            else strings.FIRST_RUN_DIRECT_MIRROR_TOGGLE_SHOW
+        )
+
+    def _on_mirror_prefix_changed(self) -> None:
+        self.mirror_prefix_error.clear()
+        mark_field_invalid(self.mirror_prefix_edit, False)
 
     # -- remote field handlers ---------------------------------------------
 
@@ -799,10 +896,14 @@ class FirstRunDialog(QDialog):
         self._existing_token_note.setVisible(stored_token)
         stored_key = self.uses_existing_llm_api_key()
         self._existing_llm_key_note.setVisible(stored_key)
+        importing = self._importing_dictionary
+        self.local_only_button.setEnabled(not importing)
         if self.selected_mode() == MODE_REMOTE:
-            self.continue_button.setEnabled(bool(self.token() or stored_token))
+            self.continue_button.setEnabled((not importing) and bool(self.token() or stored_token))
         else:
-            self.continue_button.setEnabled(bool(self.llm_api_key() or stored_key))
+            self.continue_button.setEnabled(
+                (not importing) and bool(self.llm_api_key() or stored_key)
+            )
 
     # -- validation --------------------------------------------------------
 
@@ -834,6 +935,15 @@ class FirstRunDialog(QDialog):
             self.show_llm_model_error(strings.FIRST_RUN_DIRECT_MODEL_INVALID)
             return None
         return candidate_url, candidate_model
+
+    def _validate_mirror_prefix(self) -> tuple[bool, str | None]:
+        raw = self.mirror_prefix_edit.text().strip()
+        if not raw:
+            return True, None
+        if not usable_mirror_prefix(raw):
+            self.show_mirror_prefix_error(strings.DICTIONARY_MIRROR_PREFIX_INVALID)
+            return False, None
+        return True, normalize_mirror_prefix(raw)
 
     # -- connectivity testing ----------------------------------------------
 
@@ -989,7 +1099,18 @@ class FirstRunDialog(QDialog):
 
     # -- local dictionary bootstrap ----------------------------------------
 
+    def _effective_bootstrap(self) -> DictionaryBootstrapService:
+        if self._dictionary_bootstrap is None:
+            self._dictionary_bootstrap = DictionaryBootstrapService()
+            self._dictionary_bootstrap.add_progress_listener(
+                self._bridge.progressReceived.emit
+            )
+            self._listener_attached = True
+        return self._dictionary_bootstrap
+
     def _maybe_start_dictionary_bootstrap(self) -> None:
+        if self._importing_dictionary:
+            return
         bootstrap = self._dictionary_bootstrap
         if bootstrap is None:
             return
@@ -999,24 +1120,112 @@ class FirstRunDialog(QDialog):
             return
         if self._bootstrap_task is not None and not self._bootstrap_task.done():
             return
+        ok, prefix = self._validate_mirror_prefix()
+        if not ok:
+            return
         self._bootstrap_started_by_dialog = True
+        self.dictionary_banner.clear()
+        self.dictionary_import_button.setEnabled(False)
         self.dictionary_retry_button.setVisible(False)
         self.dictionary_cancel_button.setVisible(True)
         self.dictionary_progress.start()
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            snapshot = asyncio.run(bootstrap.update())
+            snapshot = asyncio.run(bootstrap.update(base_url_prefix=prefix))
             self._render_dictionary_snapshot(snapshot)
         else:
-            self._bootstrap_task = asyncio.ensure_future(self._run_dictionary_bootstrap())
+            self._bootstrap_task = asyncio.ensure_future(
+                self._run_dictionary_bootstrap(base_url_prefix=prefix)
+            )
 
-    async def _run_dictionary_bootstrap(self) -> None:
+    def _on_import_dictionary_clicked(self) -> None:
+        chosen, _selected_filter = QFileDialog.getOpenFileName(
+            self,
+            strings.SETTINGS_DICTIONARY_IMPORT_TITLE,
+            "",
+            strings.SETTINGS_DICTIONARY_IMPORT_FILTER,
+        )
+        if not chosen:
+            return
+        self.import_dictionary_file(Path(chosen))
+
+    def import_dictionary_file(self, source: Path) -> None:
+        """Import a local ``terms.db`` (and matched companion ``knowledge.db``) read-only."""
+        bootstrap = self._effective_bootstrap()
+        self._importing_dictionary = True
+        self._sync_action_state()
+        self.dictionary_banner.clear()
+        self.dictionary_progress.start()
+        self.dictionary_import_button.setEnabled(False)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                snapshot = asyncio.run(bootstrap.import_terms_db(source))
+            except (DictionaryImportError, OSError) as exc:
+                self._finish_dictionary_import_error(exc)
+            else:
+                self._finish_dictionary_import(snapshot)
+        else:
+            self._import_task = asyncio.ensure_future(
+                self._run_dictionary_import(bootstrap, source)
+            )
+
+    async def _run_dictionary_import(
+        self, bootstrap: DictionaryBootstrapService, source: Path
+    ) -> None:
+        try:
+            snapshot = await bootstrap.import_terms_db(source)
+        except asyncio.CancelledError:
+            self._importing_dictionary = False
+            self._sync_action_state()
+            raise
+        except (DictionaryImportError, OSError) as exc:
+            self._finish_dictionary_import_error(exc)
+        else:
+            self._finish_dictionary_import(snapshot)
+        finally:
+            self._importing_dictionary = False
+            self._import_task = None
+            self._sync_action_state()
+
+    def _finish_dictionary_import(self, snapshot: DictionarySnapshot) -> None:
+        self._importing_dictionary = False
+        self._render_dictionary_snapshot(snapshot)
+        self._sync_action_state()
+        short_rev = (snapshot.revision or strings.STATUS_UNKNOWN_VALUE)[:16]
+        template = (
+            strings.SETTINGS_DICTIONARY_IMPORT_SUCCESS_WITH_KB
+            if snapshot.knowledge_ready
+            else strings.SETTINGS_DICTIONARY_IMPORT_SUCCESS
+        )
+        self.dictionary_banner.show_message(
+            template.format(revision=short_rev),
+            SEVERITY_INFO,
+        )
+
+    def _finish_dictionary_import_error(self, exc: BaseException) -> None:
+        self._importing_dictionary = False
+        if self._dictionary_bootstrap is not None:
+            self._render_dictionary_snapshot(self._dictionary_bootstrap.snapshot())
+        else:
+            self.dictionary_progress.stop()
+            self.dictionary_import_button.setEnabled(True)
+        self._sync_action_state()
+        self.dictionary_banner.show_message(
+            strings.SETTINGS_DICTIONARY_IMPORT_FAILED.format(error=str(exc)),
+            SEVERITY_DANGER,
+        )
+
+    async def _run_dictionary_bootstrap(
+        self, *, base_url_prefix: str | None = None
+    ) -> None:
         bootstrap = self._dictionary_bootstrap
         if bootstrap is None:
             return
         try:
-            snapshot = await bootstrap.update()
+            snapshot = await bootstrap.update(base_url_prefix=base_url_prefix)
         except asyncio.CancelledError:
             return
         else:
@@ -1029,6 +1238,7 @@ class FirstRunDialog(QDialog):
             self.dictionary_progress.stop()
             self.dictionary_cancel_button.setVisible(False)
             self.dictionary_retry_button.setVisible(True)
+            self.dictionary_import_button.setEnabled(not self._importing_dictionary)
             self.dictionary_status_label.setText(strings.DICTIONARY_STATE_CANCELLED)
             return
         bootstrap = self._dictionary_bootstrap
@@ -1042,10 +1252,11 @@ class FirstRunDialog(QDialog):
             STATE_BUILDING_TERMS,
             STATE_BUILDING_KNOWLEDGE,
         )
-        if running:
+        if running or self._importing_dictionary:
             self.dictionary_progress.start()
         else:
             self.dictionary_progress.stop()
+        self.dictionary_import_button.setEnabled(not running and not self._importing_dictionary)
         self.dictionary_cancel_button.setVisible(running)
         self.dictionary_retry_button.setVisible(snapshot.state == STATE_ERROR)
 
@@ -1072,7 +1283,20 @@ class FirstRunDialog(QDialog):
 
     # -- acceptance --------------------------------------------------------
 
+    def _on_local_only_clicked(self) -> None:
+        """Enter direct mode with local dictionary only (model API key configured later)."""
+        if self._importing_dictionary:
+            return
+        ok, _prefix = self._validate_mirror_prefix()
+        if not ok:
+            return
+        self._accepted_local_only = True
+        self.accept()
+
     def _on_continue_clicked(self) -> None:
+        if self._importing_dictionary:
+            return
+        self._accepted_local_only = False
         if self.selected_mode() == MODE_REMOTE:
             if not self.token() and not self.uses_existing_token():
                 self.token_edit.setFocus()
@@ -1086,5 +1310,8 @@ class FirstRunDialog(QDialog):
             self.llm_api_key_edit.setFocus()
             return
         if self._validate_direct_inputs() is None:
+            return
+        ok, _prefix = self._validate_mirror_prefix()
+        if not ok:
             return
         self.accept()

@@ -314,6 +314,15 @@ class LocalCoreClient:
             return False
         return self._bootstrap.snapshot().terms_ready
 
+    def has_llm_configured(self) -> bool:
+        """Whether direct mode currently has a usable LLM endpoint, model, and API key."""
+        if self._closed:
+            return False
+        runtime = self._runtime
+        if runtime is not None and not runtime.retired:
+            return bool(runtime.llm_config.is_configured())
+        return bool(self._read_llm_config().is_configured())
+
     @property
     def current_origin(self) -> str | None:
         """Always ``None``: direct mode has no server origin.

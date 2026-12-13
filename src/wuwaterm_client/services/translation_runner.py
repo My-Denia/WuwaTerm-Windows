@@ -24,7 +24,7 @@ from ..document_edits import (
     remap_for_target_fill,
     remap_splice,
 )
-from ..errors import ERROR_CANCELLED, ClientError
+from ..errors import ERROR_CANCELLED, ERROR_LLM_UNAVAILABLE, ClientError
 from ..segmentation import (
     SEGMENT_LIMIT,
     STATUS_NEEDS_MANUAL_SPLIT,
@@ -1046,6 +1046,13 @@ class TranslationRunner:
                 run.count = run.batch_total
                 if exc.code == ERROR_CANCELLED:
                     self.translation_stopped(run, "paused")
+                elif self._is_direct_llm_unconfigured(exc):
+                    self._notify_llm_not_configured()
+                    self.translation_stopped(
+                        run,
+                        "failed",
+                        strings.DIRECT_LLM_MISSING_KEY_STATUS,
+                    )
                 else:
                     self.translation_stopped(
                         run,
@@ -1092,6 +1099,17 @@ class TranslationRunner:
             if l1_started:
                 self._note_structure_progress(summary_text)
         self.host.refresh_segments_if_shown()
+
+    def _is_direct_llm_unconfigured(self, exc: ClientError) -> bool:
+        if exc.code != ERROR_LLM_UNAVAILABLE:
+            return False
+        checker = getattr(self._api_client, "has_llm_configured", None)
+        return callable(checker) and not checker()
+
+    def _notify_llm_not_configured(self) -> None:
+        notifier = getattr(self.host, "report_llm_not_configured", None)
+        if callable(notifier):
+            notifier(strings.DIRECT_LLM_MISSING_KEY_BANNER)
 
     def translation_done(self, run: Translation) -> None:
         if run.generation == self.translate_generation and self.translate_state in ("waiting", "retrying"):
@@ -1164,6 +1182,13 @@ class TranslationRunner:
             if generation == self.translate_generation:
                 if exc.code == ERROR_CANCELLED:
                     self.translation_stopped(run, "paused")
+                elif self._is_direct_llm_unconfigured(exc):
+                    self._notify_llm_not_configured()
+                    self.translation_stopped(
+                        run,
+                        "failed",
+                        strings.DIRECT_LLM_MISSING_KEY_STATUS,
+                    )
                 else:
                     self.translation_stopped(
                         run,
