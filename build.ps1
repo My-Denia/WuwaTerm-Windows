@@ -37,6 +37,7 @@ if (-not (Test-Path $VenvPython)) {
 Client virtual environment not found at: $VenvPython
 Create it first, from the product directory:
   uv sync --locked --python 3.12 --extra dev --extra build
+Then install the pinned _wuwaterm_text_kernel wheel into .venv (see README.md).
 "@
     exit 1
 }
@@ -60,7 +61,18 @@ if ($LASTEXITCODE -ne 0) {
 
 & $VenvPython -c "import _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT, (k.SOURCE_COMMIT, s.KERNEL_SOURCE_COMMIT)" 2>$null
 if ($LASTEXITCODE -ne 0) {
-    Write-Error "_wuwaterm_text_kernel is missing or mismatched in $VenvPython."
+    $ExpectedKernelCommit = (& $VenvPython -c 'import ast, pathlib, sys; tree = ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")); print(next((n.value.value for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "KERNEL_SOURCE_COMMIT" for t in n.targets) and isinstance(n.value, ast.Constant)), "unknown"))' "$ClientRoot\src\wuwaterm_client\segmentation.py" 2>$null)
+    Write-Error @"
+_wuwaterm_text_kernel is missing or does not match KERNEL_SOURCE_COMMIT ($ExpectedKernelCommit) in $VenvPython.
+uv sync --locked does not install this native wheel. Install the matching cp312-win_amd64 wheel from Core (My-Denia/WuwaTerm):
+  uv pip install --python $VenvPython --no-deps --force-reinstall <path-to-wuwaterm_text_kernel-*-cp312-cp312-win_amd64.whl>
+Or build from Core commit ${ExpectedKernelCommit} with maturin==1.16.0:
+  `$env:WUWATERM_KERNEL_SOURCE_COMMIT = "$ExpectedKernelCommit"
+  uv run --no-project --python 3.12 --with maturin==1.16.0 maturin build --locked --release --manifest-path <core>\crates\wuwaterm-text-kernel-py\Cargo.toml --interpreter $VenvPython --out dist-native
+  uv pip install --python $VenvPython --no-deps --force-reinstall dist-native\wuwaterm_text_kernel-*.whl
+Then verify:
+  $VenvPython -c "import _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT"
+"@
     exit 1
 }
 

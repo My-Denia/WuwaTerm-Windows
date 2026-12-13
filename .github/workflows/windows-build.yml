@@ -18,6 +18,8 @@ jobs:
   native-wheel:
     name: native wheel
     runs-on: windows-latest
+    outputs:
+      has_native_kernel: ${{ steps.pin.outputs.has_native_kernel }}
     steps:
       - uses: actions/setup-python@v7
         with:
@@ -38,15 +40,29 @@ jobs:
           set -euo pipefail
           [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$SOURCE"
-          kernel=$(python -c 'import pathlib, re; m = re.search(r"^KERNEL_SOURCE_COMMIT\s*=\s*\"([0-9a-f]{40})\"", pathlib.Path("src/wuwaterm_client/segmentation.py").read_text(encoding="utf-8"), re.M); assert m; print(m.group(1))')
-          echo "kernel=$kernel" >> "$GITHUB_OUTPUT"
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import pathlib
+          import re
+
+          text = pathlib.Path("src/wuwaterm_client/segmentation.py").read_text(encoding="utf-8")
+          if re.search(r"^KERNEL_SOURCE_COMMIT\s*=", text, re.M) is None:
+              print("has_native_kernel=false")
+              print("kernel=")
+          else:
+              m = re.search(r'^KERNEL_SOURCE_COMMIT\s*=\s*"([0-9a-f]{40})"', text, re.M)
+              assert m is not None, "KERNEL_SOURCE_COMMIT must be a 40-char lowercase hex SHA"
+              print("has_native_kernel=true")
+              print(f"kernel={m.group(1)}")
+          PY
       - uses: actions/checkout@v7
+        if: steps.pin.outputs.has_native_kernel == 'true'
         with:
           repository: My-Denia/WuwaTerm
           ref: ${{ steps.pin.outputs.kernel }}
           path: .kernel-source/core
           persist-credentials: false
       - name: Build and verify native text kernel wheel
+        if: steps.pin.outputs.has_native_kernel == 'true'
         shell: bash
         env:
           WUWATERM_KERNEL_SOURCE_COMMIT: ${{ steps.pin.outputs.kernel }}
@@ -60,6 +76,7 @@ jobs:
           python -m pip install --force-reinstall "${wheels[0]}"
           PYTHONPATH=src python -c 'import os, _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT == os.environ["WUWATERM_KERNEL_SOURCE_COMMIT"], k.SOURCE_COMMIT'
       - uses: actions/upload-artifact@v7
+        if: steps.pin.outputs.has_native_kernel == 'true'
         with:
           name: windows-native-kernel-wheel
           path: dist-native/*.whl
@@ -78,6 +95,7 @@ jobs:
         with:
           ref: ${{ inputs.source_commit }}
       - uses: actions/download-artifact@v8
+        if: needs.native-wheel.outputs.has_native_kernel == 'true'
         with:
           name: windows-native-kernel-wheel
           path: ${{ runner.temp }}/native-wheel
@@ -87,7 +105,7 @@ jobs:
           extras: '--extra dev'
           with-contracts: 'true'
           use-cache: 'true'
-          native-wheel-dir: ${{ runner.temp }}/native-wheel
+          native-wheel-dir: ${{ needs.native-wheel.outputs.has_native_kernel == 'true' && format('{0}/native-wheel', runner.temp) || '' }}
       - name: Complete desktop and cross-product suite (shard ${{ matrix.shard }}/2)
         shell: bash
         env:
@@ -131,6 +149,7 @@ jobs:
         with:
           ref: ${{ inputs.source_commit }}
       - uses: actions/download-artifact@v8
+        if: needs.native-wheel.outputs.has_native_kernel == 'true'
         with:
           name: windows-native-kernel-wheel
           path: ${{ runner.temp }}/native-wheel
@@ -140,7 +159,7 @@ jobs:
           extras: ''
           with-contracts: 'false'
           use-cache: 'true'
-          native-wheel-dir: ${{ runner.temp }}/native-wheel
+          native-wheel-dir: ${{ needs.native-wheel.outputs.has_native_kernel == 'true' && format('{0}/native-wheel', runner.temp) || '' }}
       - name: Capture workbench screenshots (simulated, offscreen)
         shell: bash
         run: |
@@ -172,6 +191,7 @@ jobs:
         with:
           ref: ${{ inputs.source_commit }}
       - uses: actions/download-artifact@v8
+        if: needs.native-wheel.outputs.has_native_kernel == 'true'
         with:
           name: windows-native-kernel-wheel
           path: ${{ runner.temp }}/native-wheel
@@ -181,7 +201,7 @@ jobs:
           extras: '--extra build'
           with-contracts: 'false'
           use-cache: 'false'
-          native-wheel-dir: ${{ runner.temp }}/native-wheel
+          native-wheel-dir: ${{ needs.native-wheel.outputs.has_native_kernel == 'true' && format('{0}/native-wheel', runner.temp) || '' }}
       - name: Build and inspect Python distribution artifacts
         run: |
           uv build --no-cache --out-dir dist

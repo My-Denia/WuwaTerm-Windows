@@ -585,26 +585,50 @@ Windows 凭据,找到 WuwaTerm 条目并删除(每个服务器地址一条)。
 
 完整测试和构建由 CI 运行。推送分支并开拉取请求（草稿即可）：`CI` 工作流在 `pull_request` 和推送到 `main` 时启动，只推送其他分支不会启动。只改 `README*.md`、`CHANGELOG.md`、`docs/**`、`provenance/**` 的拉取请求按 `ci.yml` 的 `paths-ignore` 跳过 CI；GitHub 对拉取请求比较的是整个 PR 相对基线的改动，不是单个提交，PR 里只要有一个文件不在忽略列表里，整个 PR 都会运行。要对这样的分支做一次完整运行，手动 dispatch `ci.yml`：`gh workflow run ci.yml --ref <分支>`。手动 dispatch 只能指定分支或标签，运行的是它的最新提交，不能指定其中某个提交。CI 运行的内容：
 
-- `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：固定的 Core、Web 源码下的纯稿件与契约测试文件。
-- `Windows build and contracts`（`windows-build.yml`）：并行运行 `test (1/2)` 与 `test (2/2)`（`windows-latest`、`uv sync --locked` 与完整 `pytest` 套件）、`screenshots`（离屏工作台截图）、`package`（`uv build --no-cache` 与制品检查、`build.ps1` PyInstaller 打包、ZIP 校验与解压自检、构建残留检查），并由汇总门禁 `build and test` 确认全部通过。
+- `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：先从固定 Core 提交编译并安装 `_wuwaterm_text_kernel`，再运行固定的 Core、Web 源码下的纯稿件与契约测试文件。
+- `Windows build and contracts`（`windows-build.yml`）：由 `native-wheel` 从固定 Core 提交构建并校验 `_wuwaterm_text_kernel` wheel，随后并行运行 `test (1/2)` 与 `test (2/2)`（`windows-latest`、`uv sync --locked`、安装原生内核 wheel 与完整 `pytest` 套件）、`screenshots`（离屏工作台截图）、`package`（`uv build --no-cache` 与制品检查、`build.ps1` PyInstaller 打包、ZIP 校验与解压自检、构建残留检查），并由汇总门禁 `build and test` 确认全部通过。
 
-下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后运行：
+下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再安装匹配的共享原生文本内核 `_wuwaterm_text_kernel`（`uv sync --locked` 不会从 PyPI 安装该原生扩展，固定 Core 提交见 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `8ab1b19189e8d542f565768090ee792c892e344f`）：
 
 ```powershell
 uv sync --locked --python 3.12 --extra dev --extra build
+```
+
+接着二选一安装匹配的 `cp312-win_amd64` wheel 并校验 `SOURCE_COMMIT`：
+
+1. 若对应 Core Release（`My-Denia/WuwaTerm`）已发布匹配该固定提交的 `wuwaterm_text_kernel-*-cp312-cp312-win_amd64.whl` 资产，直接安装：
+
+```powershell
+uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall .\wuwaterm_text_kernel-*-cp312-cp312-win_amd64.whl
+```
+
+2. 若需从 Core 源码编译（需已安装 Rust 工具链与 MSVC Build Tools）：
+
+```powershell
+git clone --no-checkout https://github.com/My-Denia/WuwaTerm .kernel-source\core
+git -C .kernel-source\core checkout 8ab1b19189e8d542f565768090ee792c892e344f
+$env:WUWATERM_KERNEL_SOURCE_COMMIT = "8ab1b19189e8d542f565768090ee792c892e344f"
+uv run --no-project --python 3.12 --with maturin==1.16.0 maturin build --locked --release --manifest-path .kernel-source\core\crates\wuwaterm-text-kernel-py\Cargo.toml --interpreter .venv\Scripts\python.exe --out .kernel-source\wheels
+uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .kernel-source\wheels\wuwaterm_text_kernel-*-cp312-cp312-win_amd64.whl).FullName
+```
+
+安装完成后校验版本一致性，再运行测试与打包：
+
+```powershell
+.venv\Scripts\python.exe -c "import _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT, (k.SOURCE_COMMIT, s.KERNEL_SOURCE_COMMIT)"
 .venv\Scripts\python.exe -m pytest
 pwsh -NoProfile -File .\build.ps1
 ```
 
-构建脚本用 PyInstaller 生成 `dist\WuwaTerm\WuwaTerm.exe`，核对图标资源并运行离屏自检，通过后创建 `dist\WuwaTerm-<版本>-windows-x64.zip`。这些构建没有代码签名。`uv.lock` 固定依赖，但构建环境并非逐字节可复现。
+构建脚本用 PyInstaller 生成 `dist\WuwaTerm\WuwaTerm.exe`，核对图标资源并运行离屏自检（含 `_wuwaterm_text_kernel` 导入与 `SOURCE_COMMIT` 校验），通过后创建 `dist\WuwaTerm-<版本>-windows-x64.zip`。这些构建没有代码签名。`uv.lock` 固定依赖，但构建环境并非逐字节可复现。
 
-复现单个失败的测试：`uv sync` 在仓库根目录创建 `.venv`，用其中的 Python 按节点名指定，只运行这一个测试。解释器和上面整套命令、CI 的 `windows-build.yml` 用的是同一个，例如：
+复现单个失败的测试：`uv sync` 在仓库根目录创建 `.venv`，安装上述 `_wuwaterm_text_kernel` wheel 后，用其中的 Python 按节点名指定，只运行这一个测试。解释器和上面整套命令、CI 的 `windows-build.yml` 用的是同一个，例如：
 
 ```powershell
 .venv\Scripts\python.exe -m pytest tests/test_manuscript.py::test_serializing_runtime_fields_never_exports_trust
 ```
 
-测试使用模拟 HTTP 和内存凭据存储，不访问真实服务或 Windows 凭据管理器。独立运行纯稿件文件测试无需 Qt 或 keyring：
+测试使用模拟 HTTP 和内存凭据存储，不访问真实服务或 Windows 凭据管理器。独立运行纯稿件文件测试无需 Qt 或 keyring（仍需已安装对应 Python 版本的 `_wuwaterm_text_kernel` wheel）：
 
 ```powershell
 python -m pip install pytest

@@ -135,8 +135,15 @@ verify_native_kernel()
 
 def _core(text: str, start: int, end: int) -> tuple[int, int]:
     """Core of [start, end): WS trimmed; an all-WS region has core (start, start)."""
-    cs, ce = _native_kernel.segment_core(text, start, end)
-    return int(cs), int(ce)
+    a = start
+    while a < end and text[a] in WHITESPACE:
+        a += 1
+    if a == end:
+        return start, start
+    b = end
+    while text[b - 1] in WHITESPACE:
+        b -= 1
+    return a, b
 
 
 def _paragraph_ranges(text: str) -> list[tuple[int, int]]:
@@ -250,7 +257,7 @@ def utf16_index(text: str, scalar_index: int) -> int:
 
 def scalar_index(text: str, utf16_index: int) -> int | None:
     """Scalar offset of a UTF-16 offset; None inside a surrogate pair or out of range."""
-    if utf16_index < 0:
+    if utf16_index < 0 or utf16_index > 2 * len(text):
         return None
     idx = int(_native_kernel.utf16_to_scalar(text, utf16_index))
     return idx if _native_kernel.scalar_to_utf16(text, idx) == utf16_index else None
