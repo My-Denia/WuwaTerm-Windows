@@ -789,7 +789,6 @@ class DictionaryBootstrapService:
                     return self.snapshot()
                 return self._rebuild_drifted_knowledge(
                     active=active,
-                    revision=revision,
                     pinned=pinned,
                     terms_db=terms_db,
                     source_dir=source_dir,
@@ -953,7 +952,6 @@ class DictionaryBootstrapService:
         self,
         *,
         active: DictionarySnapshot,
-        revision: str,
         pinned: str,
         terms_db: Path,
         source_dir: Path,
