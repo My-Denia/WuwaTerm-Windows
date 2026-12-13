@@ -9,7 +9,9 @@
 
 ## 版本与接口兼容
 
-当前版本 **0.13.0**（下载步骤以它为例；历次已发布版本的发布日期与资产见下文「发布」一节的发布记录）。客户端有自己的版本号，与服务端的版本号分开走。自 `0.7.0` 以来新增：
+当前版本 **0.14.0**（下载步骤以它为例；历次已发布版本的发布日期与资产见下文「发布」一节的发布记录）。客户端有自己的版本号，与服务端的版本号分开走。自 `0.7.0` 以来新增：
+
+- **0.14.0**（#93–#95）：未配置或缺少设备令牌时在工作台展示内联连接引导卡，并提供含连接测试的一步式 Core 服务器地址与设备令牌配对向导，保留「暂不连接」离线编辑（#93）；接入共享 Core Rust 原生文本内核 `_wuwaterm_text_kernel` 负责 `segmentation-v1` / `segmentation-v1-gaps` 与 UTF-16 坐标转换（#94），并将 Layer 1 确定性结构核查（`structure-check-v1`）下沉至本机执行（0 HTTP 请求、离线可用、不消耗审校额度），同步修复 `build.ps1` 与构建文档的 PowerShell 通配符传参（#95）；将 `KERNEL_SOURCE_COMMIT` 与 `cp311-abi3-win_amd64` wheel 安装指引对齐至 Core `v0.22.0`（`ce6c97d2a0bfc1a0ab38373970025e939c6c6778`）。
 
 - **0.13.0**（#90、#91）：原生 Qt 工作台接入 Core `v0.20.0` 的 `POST /v1/reviews/targets`（`targeted-review-v1`）与 `POST /v1/reviews/repair-preview`（`targeted-repair-v1`）定向复核与单段修复预览 UI，按风险优先级标记重点复核段落并在应用语义候选修复前预检结构与数值归属风险（#90，MY-490）；新增 `.github/actions/setup-windows-env` 并将 `windows-build.yml` 关键路径并行拆分为 2 路测试分片、并行 `1x`/`1.5x` 离屏截图与独立打包作业及 `build and test` 汇总门禁（#91，Windows CI 耗时从 5m44s 降至 2m25s，降耗 58%）。
 - **0.12.0**（#83–#88）：修复 PySide6 6.12.1 下 `ImCursorRectangle` / `ImAnchorRectangle` 视口坐标双重偏移回归（改为直接从 `cursorRect()` 经 `viewport().mapTo(self, ...)` 映射，在 PySide6 6.12.0 与 6.12.1 均保持 0 px 偏移），并将锁定依赖升至 `PySide6 6.12.1`、`httpx 0.29.0` 与 `PyYAML 6.0.4`（#87）；`contracts/sources.json` 固定契约源码经 Core 0.18.0 与 Web 0.9.1（#83）后将 Core pin 与全部 23 项追踪文件哈希对齐到 Core `v0.20.0`（`696efffd5fcf7e6a68bb92246e38311e02faf867`，#88）；每次提交编辑后第二层语义审校列表只重绘一次并拆分工作台宿主适配器与术语报告模块（#84、#86）；翻译记忆单次稿件匹配共用一条 SQLite 只读连接且每个键只查一次，并按 `_RANK` 优先级顺序读取候选（#85）。
@@ -50,11 +52,11 @@
 
 可从 [WuwaTerm Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载便携压缩包及同次发布的 `SHA256SUMS`；也可按下文自行构建。
 
-1. 下载对应版本的便携压缩包（例如 `WuwaTerm-0.13.0-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
+1. 下载对应版本的便携压缩包（例如 `WuwaTerm-0.14.0-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
 2. 核对校验和，再解压：
 
 ```powershell
-Get-FileHash .\WuwaTerm-0.13.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\WuwaTerm-0.14.0-windows-x64.zip -Algorithm SHA256
 ```
 
    将输出与 `SHA256SUMS` 中该文件的哈希比对，不一致时不要解压。
@@ -85,7 +87,7 @@ Get-FileHash .\WuwaTerm-0.13.0-windows-x64.zip -Algorithm SHA256
 
 ## 它能做什么
 
-以下为 0.13.0 的能力;0.3.0 及更早的客户端包不含稿件内语义审校、翻译上下文与分段审校,请以对应发布说明为准。
+以下为 0.14.0 的能力;0.3.0 及更早的客户端包不含稿件内语义审校、翻译上下文与分段审校,请以对应发布说明为准。
 
 - 通过共享的「词典优先」流水线翻译文本(`POST /v1/translations`),方向可自动判定,
   也可强制指定。
@@ -589,28 +591,28 @@ Windows 凭据,找到 WuwaTerm 条目并删除(每个服务器地址一条)。
 - `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：先从固定 Core 提交编译并安装 `_wuwaterm_text_kernel`，再运行固定的 Core、Web 源码下的纯稿件与契约测试文件。
 - `Windows build and contracts`（`windows-build.yml`）：由 `native-wheel` 从固定 Core 提交构建并校验 `_wuwaterm_text_kernel` wheel，随后并行运行 `test (1/2)` 与 `test (2/2)`（`windows-latest`、`uv sync --locked`、安装原生内核 wheel 与完整 `pytest` 套件）、`screenshots`（离屏工作台截图）、`package`（`uv build --no-cache` 与制品检查、`build.ps1` PyInstaller 打包、ZIP 校验与解压自检、构建残留检查），并由汇总门禁 `build and test` 确认全部通过。
 
-下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再安装匹配的共享原生文本内核 `_wuwaterm_text_kernel`（`uv sync --locked` 不会从 PyPI 安装该原生扩展，固定 Core 提交见 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `8ab1b19189e8d542f565768090ee792c892e344f`）：
+下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再安装匹配的共享原生文本内核 `_wuwaterm_text_kernel`（`uv sync --locked` 不会从 PyPI 安装该原生扩展，固定 Core 提交见 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `ce6c97d2a0bfc1a0ab38373970025e939c6c6778`）：
 
 ```powershell
 uv sync --locked --python 3.12 --extra dev --extra build
 ```
 
-接着二选一安装匹配的 `cp312-win_amd64` wheel 并校验 `SOURCE_COMMIT`：
+接着二选一安装匹配的 `cp311-abi3-win_amd64` wheel 并校验 `SOURCE_COMMIT`：
 
-1. 若对应 Core Release（`My-Denia/WuwaTerm`）已发布匹配该固定提交的 `wuwaterm_text_kernel-*-cp312-cp312-win_amd64.whl` 资产，直接安装：
+1. 从对应 Core Release（`My-Denia/WuwaTerm` `v0.22.0`）直接下载预编译的 `wuwaterm_text_kernel-0.1.0-cp311-abi3-win_amd64.whl`（SHA-256 `bb105a4ee46cbc26747a7b4554ae12f069d34cf6a27a9ad125a9692d28c73fea`）并安装：
 
 ```powershell
-uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .\wuwaterm_text_kernel-*-cp312-cp312-win_amd64.whl).FullName
+uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .\wuwaterm_text_kernel-*-cp311-abi3-win_amd64.whl).FullName
 ```
 
 2. 若需从 Core 源码编译（需已安装 Rust 工具链与 MSVC Build Tools）：
 
 ```powershell
 git clone --no-checkout https://github.com/My-Denia/WuwaTerm .kernel-source\core
-git -C .kernel-source\core checkout 8ab1b19189e8d542f565768090ee792c892e344f
-$env:WUWATERM_KERNEL_SOURCE_COMMIT = "8ab1b19189e8d542f565768090ee792c892e344f"
+git -C .kernel-source\core checkout ce6c97d2a0bfc1a0ab38373970025e939c6c6778
+$env:WUWATERM_KERNEL_SOURCE_COMMIT = "ce6c97d2a0bfc1a0ab38373970025e939c6c6778"
 uv run --no-project --python 3.12 --with maturin==1.16.0 maturin build --locked --release --manifest-path .kernel-source\core\crates\wuwaterm-text-kernel-py\Cargo.toml --interpreter .venv\Scripts\python.exe --out .kernel-source\wheels
-uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .kernel-source\wheels\wuwaterm_text_kernel-*-cp312-cp312-win_amd64.whl).FullName
+uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .kernel-source\wheels\wuwaterm_text_kernel-*-cp311-abi3-win_amd64.whl).FullName
 ```
 
 安装完成后校验版本一致性，再运行测试与打包：
