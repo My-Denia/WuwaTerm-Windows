@@ -16,6 +16,7 @@ from __future__ import annotations
 from .api import ApiClient
 from .config import MODE_DIRECT, MODE_REMOTE, ClientConfig
 from .local_core_client import LocalCoreClient
+from .services.dictionary_bootstrap import DictionaryBootstrapService
 
 # The concrete client types. A union, not a new protocol: both already
 # satisfy ``WorkbenchApiClient``, and a second structural type would only be
@@ -33,8 +34,12 @@ def client_mode(config: ClientConfig) -> str:
     return MODE_REMOTE if config.mode == MODE_REMOTE else MODE_DIRECT
 
 
-def create_api_client(config: ClientConfig) -> Client:
+def create_api_client(
+    config: ClientConfig,
+    *,
+    bootstrap: DictionaryBootstrapService | None = None,
+) -> Client:
     """Build the client for ``config`` - the only constructor a view needs."""
     if client_mode(config) == MODE_REMOTE:
         return ApiClient.from_config(config)
-    return LocalCoreClient.from_config(config)
+    return LocalCoreClient.from_config(config, bootstrap=bootstrap)

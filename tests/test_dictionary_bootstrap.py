@@ -21,6 +21,7 @@ from wuwaterm_client.services.dictionary_bootstrap import (
     ACTIVE_FILE_NAME,
     STATE_BUILDING_KNOWLEDGE,
     STATE_BUILDING_TERMS,
+    STATE_CANCELLED,
     STATE_DOWNLOADING,
     STATE_ERROR,
     STATE_READY,
@@ -98,7 +99,13 @@ def test_update_publishes_terms_before_knowledge(service: DictionaryBootstrapSer
     assert snapshot.terms_db == service.terms_db_path(revision)
     assert snapshot.knowledge_db == service.knowledge_db_path(revision)
     assert snapshot.source_game_version == "9.9.9"
-    assert states == [STATE_DOWNLOADING, STATE_BUILDING_TERMS, STATE_BUILDING_KNOWLEDGE]
+    assert states == [
+        STATE_DOWNLOADING,
+        STATE_BUILDING_TERMS,
+        STATE_READY_TERMS_ONLY,
+        STATE_BUILDING_KNOWLEDGE,
+        STATE_READY,
+    ]
     pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
     assert pointer["revision"] == revision
     assert pointer["terms"] is True and pointer["knowledge"] is True
@@ -222,3 +229,99 @@ def test_a_locked_old_revision_is_left_for_next_time(
     service._cleanup("keep")
 
     assert (service.revisions_dir / "locked").is_dir()
+
+
+def test_normal_update_after_forced_rebuild_stays_on_rebuilt_revision(
+    service: DictionaryBootstrapService,
+) -> None:
+    """Initial build A -> forced rebuild B -> normal update must stay on B, never revert to A."""
+    first = asyncio.run(service.update())
+    rebuilt = asyncio.run(service.update(force=True))
+    assert rebuilt.revision is not None
+    assert rebuilt.revision != first.revision
+    assert first.terms_db is not None and first.terms_db.is_file()
+    assert rebuilt.terms_db is not None and rebuilt.terms_db.is_file()
+
+    after_normal = asyncio.run(service.update())
+
+    assert after_normal.state == STATE_READY
+    assert after_normal.revision == rebuilt.revision
+    assert after_normal.terms_db == rebuilt.terms_db
+    pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
+    assert pointer["revision"] == rebuilt.revision
+
+
+def test_missing_terms_db_with_remaining_knowledge_db_is_unready(tmp_path: Path) -> None:
+    """A lone knowledge.db without terms.db must never report ready_terms_only."""
+    data = tmp_path / "data"
+    revision = "rev-missing-terms"
+    rev_dir = data / "revisions" / revision
+    rev_dir.mkdir(parents=True)
+    (rev_dir / "knowledge.db").write_bytes(b"knowledge-only")
+    (data / ACTIVE_FILE_NAME).write_text(
+        json.dumps(
+            {
+                "format": 1,
+                "revision": revision,
+                "terms": True,
+                "knowledge": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    snapshot = DictionaryBootstrapService(data_dir=data).snapshot()
+
+    assert snapshot.state == STATE_UNREADY
+    assert snapshot.terms_ready is False
+    assert snapshot.knowledge_ready is False
+    assert snapshot.terms_db is None
+    assert snapshot.knowledge_db is None
+
+
+def test_cancel_signal_stops_bootstrap_before_building_terms(tmp_path: Path) -> None:
+    """Cancelling an update stops the worker thread cleanly instead of publishing in background."""
+    import threading
+
+    fetch_entered = threading.Event()
+    release_fetch = threading.Event()
+    terms_built: list[Path] = []
+    progress_states: list[str] = []
+
+    def blocking_fetcher(destination: Path, *, cancel_event: threading.Event):
+        fetch_entered.set()
+        release_fetch.wait(timeout=5.0)
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+        return SimpleNamespace(game_version="9.9.9")
+
+    def recording_terms_builder(source: Path, terms_db: Path, **_kwargs) -> int:
+        terms_built.append(terms_db)
+        Path(terms_db).write_bytes(b"terms")
+        return 1
+
+    svc = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        source_fetcher=blocking_fetcher,
+        terms_builder=recording_terms_builder,
+        knowledge_builder=_knowledge_builder,
+        on_progress=lambda p: progress_states.append(p.state),
+    )
+
+    async def scenario() -> None:
+        task = asyncio.create_task(svc.update())
+        await asyncio.to_thread(fetch_entered.wait, 5.0)
+        task.cancel()
+        release_fetch.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # Wait for the underlying thread task to unwind completely.
+        if svc._task is not None:
+            await asyncio.gather(svc._task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+    assert terms_built == []
+    assert svc.snapshot().state == STATE_UNREADY
+    assert svc.snapshot().terms_ready is False
+    assert STATE_CANCELLED in progress_states

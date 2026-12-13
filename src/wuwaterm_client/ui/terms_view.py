@@ -767,6 +767,12 @@ class TermsView(QWidget):
         self.query_edit.setFocus()
         self.query_edit.selectAll()
 
+    def set_api_client(self, api_client: ApiClient) -> None:
+        """Replace the active client during a direct/remote hot switch."""
+        self._api_client = api_client
+        self.knowledge_panel.set_api_client(api_client)
+        self._apply_endpoint_state()
+
     def reset_for_endpoint_change(self) -> None:
         """Drop everything that came from the previous server address.
 

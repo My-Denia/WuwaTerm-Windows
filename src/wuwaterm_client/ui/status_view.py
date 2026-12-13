@@ -32,9 +32,11 @@ from ..credentials import (
     CredentialStoreUnavailable,
     active_backend_name,
     call_with_origin,
+    read_llm_api_key,
     read_token,
 )
 from ..errors import ClientError
+from ..local_core_client import LocalCoreClient
 from . import error_presentation
 from .components import (
     Banner,
@@ -208,6 +210,13 @@ class StatusView(QWidget):
         """
         self.refresh_button.setFocus()
 
+    def set_api_client(self, api_client: ApiClient | LocalCoreClient) -> None:
+        """Replace the active client during a direct/remote hot switch."""
+        self._api_client = api_client
+        self._refresh_credential_labels()
+        self._apply_empty_state()
+        self._apply_endpoint_state()
+
     def refresh_credential_state(self) -> None:
         """Public: the credential can change outside this view (first run,
         Settings), and the labels are only read when something asks."""
@@ -294,17 +303,28 @@ class StatusView(QWidget):
     # -- internals ---------------------------------------------------------
 
     def _refresh_credential_labels(self) -> None:
+        backend_ok = True
         try:
             backend = active_backend_name()
         except Exception:
             # Keyring backend discovery itself can fail before a read is
             # attempted; it must not prevent the local editor from opening.
+            backend_ok = False
             self.keyring_backend_value.setText(strings.STATUS_UNKNOWN_VALUE)
             self.keyring_backend_value.setToolTip("")
         else:
             apply_credential_backend(self.keyring_backend_value, backend)
         try:
-            stored = call_with_origin(read_token, origin=self._api_client.current_origin) is not None
+            if isinstance(self._api_client, LocalCoreClient):
+                if not backend_ok:
+                    raise CredentialStoreUnavailable("keyring backend unavailable")
+                llm_url = self._api_client.config.llm_base_url
+                stored = (
+                    llm_url is not None
+                    and read_llm_api_key(origin=llm_url) is not None
+                )
+            else:
+                stored = call_with_origin(read_token, origin=self._api_client.current_origin) is not None
         except CredentialStoreUnavailable:
             credential_status = strings.SETTINGS_TOKEN_STATUS_UNKNOWN
         else:

@@ -155,7 +155,7 @@ def test_the_first_run_dialog_will_not_continue_without_a_token(qapp) -> None:
     """
     from PySide6.QtWidgets import QDialog
 
-    dialog = FirstRunDialog()
+    dialog = FirstRunDialog(initial_mode="remote")
     assert dialog.continue_button.isEnabled() is False
 
     dialog.token_edit.setText("   ")
@@ -509,7 +509,7 @@ def test_translate_submit_is_disabled_without_an_endpoint(qapp, tmp_path, monkey
     任何请求。
     """
     monkeypatch.setenv("APPDATA", str(tmp_path))
-    window = MainWindow(config=ClientConfig())
+    window = MainWindow(config=ClientConfig(mode="remote"))
 
     assert window.translate_view.translate_button.isEnabled() is False
     assert window.terms_view.search_button.isEnabled() is False

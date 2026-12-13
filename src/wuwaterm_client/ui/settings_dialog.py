@@ -1,20 +1,26 @@
-"""Appearance, service and device credential settings.
+"""Appearance, engine mode, connection, credentials and local dictionary settings.
 
-Appearance is previewed immediately and reverted on cancel. Service settings
-are applied only on acceptance; credential changes take effect immediately.
+Appearance is previewed immediately and reverted on cancel. Mode, connection and
+direct LLM settings are applied on acceptance; credential and dictionary actions
+take effect immediately.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import dataclasses
 from collections.abc import Callable
+from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QObject, QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -35,50 +41,75 @@ from ..config import (
     APPEARANCE_SYSTEM,
     APPEARANCE_VALUES,
     DEFAULT_APPEARANCE,
+    LLM_PROVIDER_PRESETS,
+    MODE_DIRECT,
+    MODE_REMOTE,
     ClientConfig,
+    provider_preset_key,
+    provider_preset_spec,
     usable_base_url,
+    usable_llm_model,
 )
 from ..credentials import (
     CredentialStoreUnavailable,
     active_backend_name,
     call_with_origin,
     credential_origin,
+    delete_llm_api_key,
     delete_token,
+    read_llm_api_key,
     read_token,
+    store_llm_api_key,
     store_token,
 )
+from ..services.dictionary_bootstrap import (
+    STATE_BUILDING_KNOWLEDGE,
+    STATE_BUILDING_TERMS,
+    STATE_CANCELLED,
+    STATE_DOWNLOADING,
+    STATE_ERROR,
+    BootstrapProgress,
+    DictionaryBootstrapService,
+    DictionaryImportError,
+    DictionarySnapshot,
+)
 from .components import (
+    Banner,
     ChevronComboBox,
     ChevronDoubleSpinBox,
-    Banner,
     FieldError,
+    ProgressLine,
     apply_credential_backend,
     fit_to_workspace,
     mark_field_invalid,
 )
-from .error_presentation import SEVERITY_DANGER
-from .token_dialog import TokenDialog
+from .error_presentation import SEVERITY_DANGER, SEVERITY_INFO
+from .first_run_dialog import describe_dictionary_snapshot
 from .icons import icon
+from .token_dialog import TokenDialog, TokenField
 
 BaseUrlValidator = Callable[[str], "str | None"]
 
-# What the three cards want when nothing constrains them; a PREFERENCE, not a
-# floor. `fit_to_workspace` clamps it to the desktop that is actually there.
-SETTINGS_PREFERRED_MINIMUM = (600, 400)
-SETTINGS_DEFAULT_SIZE = (760, 560)
-# The floor. Small enough for a 1366x768 panel at 200% scaling, which reports
-# roughly 683x384 logical pixels - the case that made the button box
-# unreachable before the scroll area existed.
+# What the dialog wants when nothing constrains it; a PREFERENCE, not a floor.
+SETTINGS_PREFERRED_MINIMUM = (600, 420)
+SETTINGS_DEFAULT_SIZE = (780, 600)
 SETTINGS_ABSOLUTE_MINIMUM = (320, 240)
+
+_PROVIDER_LABELS = {
+    "deepseek": strings.LLM_PROVIDER_DEEPSEEK,
+    "openai": strings.LLM_PROVIDER_OPENAI,
+    "custom": strings.LLM_PROVIDER_CUSTOM,
+}
+
+
+class _SettingsBootstrapBridge(QObject):
+    """Marshals worker-thread dictionary progress onto the Qt main thread."""
+
+    progressReceived = Signal(object)
 
 
 def _card(title: str, parent: QWidget) -> tuple[QFrame, QVBoxLayout]:
-    """A titled surface, and the layout its content goes in.
-
-    QFrame, not QWidget: a bare QWidget draws no background or border from a
-    stylesheet. The margins are zeroed because the surface's own padding comes
-    from the stylesheet.
-    """
+    """A titled surface, and the layout its content goes in."""
     frame = QFrame(parent)
     frame.setObjectName("card")
     layout = QVBoxLayout(frame)
@@ -91,62 +122,152 @@ def _card(title: str, parent: QWidget) -> tuple[QFrame, QVBoxLayout]:
 
 
 class SettingsDialog(QDialog):
-    """Edit the client's settings, or refuse the edit without closing.
-
-    ``validator`` lets the caller add a second, non-local check to the
-    address - the window passes the one the live transport applies - so that a
-    refusal the client would make anyway is made HERE, against the field the
-    owner is looking at, instead of after the dialog has closed on a value it
-    will never use.
-    """
+    """Edit client settings, switch direct/remote mode, and manage local dictionary."""
 
     diagnosticsRequested = Signal()
     pairingRequested = Signal()
     credentialChanged = Signal(str)
+    llmCredentialChanged = Signal(str)
+    dictionaryChanged = Signal()
 
     def __init__(
         self,
         config: ClientConfig,
         parent=None,
         validator: BaseUrlValidator | None = None,
+        *,
+        dictionary_bootstrap: DictionaryBootstrapService | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(strings.SETTINGS_TITLE)
         self._config = config
         self._validator = validator
+        self._dictionary_bootstrap = dictionary_bootstrap
+        self._stored_custom_profile = config.llm_provider_preset
         self.credential_modified = False
+        self.llm_credential_modified = False
+        self._dict_task: asyncio.Task | None = None
+        self._term_count_task: asyncio.Task | None = None
+        self._bridge = _SettingsBootstrapBridge(self)
+        self._bridge.progressReceived.connect(self._on_bootstrap_progress)
+        self._listener_attached = False
 
         title = QLabel(strings.SETTINGS_TITLE, self)
         title.setObjectName("pageTitle")
 
-        # -- connection ----------------------------------------------------
+        # -- mode & connection (page 1) ------------------------------------
 
-        connection_card, connection_layout = _card(
+        mode_card, mode_layout = _card(strings.SETTINGS_MODE_SECTION_TITLE, self)
+        self.mode_direct_radio = QRadioButton(strings.MODE_DIRECT_LABEL, mode_card)
+        self.mode_remote_radio = QRadioButton(strings.MODE_REMOTE_LABEL, mode_card)
+        self._mode_group = QButtonGroup(self)
+        self._mode_group.addButton(self.mode_direct_radio)
+        self._mode_group.addButton(self.mode_remote_radio)
+        mode_layout.addWidget(self.mode_direct_radio)
+        mode_layout.addWidget(self.mode_remote_radio)
+
+        # Direct-mode LLM settings card
+        self.direct_settings_card, direct_layout = _card(
+            strings.SETTINGS_DIRECT_SECTION_TITLE, self
+        )
+        llm_provider_label = QLabel(
+            strings.FIRST_RUN_DIRECT_PROVIDER_LABEL, self.direct_settings_card
+        )
+        self.llm_provider_combo = ChevronComboBox(self.direct_settings_card)
+        for spec in LLM_PROVIDER_PRESETS:
+            self.llm_provider_combo.addItem(_PROVIDER_LABELS[spec.key], spec.key)
+        llm_provider_label.setBuddy(self.llm_provider_combo)
+
+        llm_base_url_label = QLabel(
+            strings.FIRST_RUN_DIRECT_BASE_URL_LABEL, self.direct_settings_card
+        )
+        self.llm_base_url_edit = QLineEdit(
+            config.llm_base_url or "", self.direct_settings_card
+        )
+        self.llm_base_url_edit.setPlaceholderText(
+            strings.FIRST_RUN_DIRECT_BASE_URL_PLACEHOLDER
+        )
+        llm_base_url_label.setBuddy(self.llm_base_url_edit)
+        self.llm_base_url_error = FieldError(self.direct_settings_card)
+
+        llm_model_label = QLabel(
+            strings.FIRST_RUN_DIRECT_MODEL_LABEL, self.direct_settings_card
+        )
+        self.llm_model_edit = QLineEdit(
+            config.llm_model or "", self.direct_settings_card
+        )
+        self.llm_model_edit.setPlaceholderText(strings.FIRST_RUN_DIRECT_MODEL_PLACEHOLDER)
+        llm_model_label.setBuddy(self.llm_model_edit)
+        self.llm_model_error = FieldError(self.direct_settings_card)
+
+        llm_api_key_label = QLabel(
+            strings.FIRST_RUN_DIRECT_API_KEY_LABEL, self.direct_settings_card
+        )
+        self._llm_key_field = TokenField(self.direct_settings_card)
+        self.llm_api_key_edit = self._llm_key_field.edit
+        self.llm_api_key_edit.setPlaceholderText(
+            strings.FIRST_RUN_DIRECT_API_KEY_PLACEHOLDER
+        )
+        llm_api_key_label.setBuddy(self.llm_api_key_edit)
+
+        self.llm_key_status_label = QLabel(self.direct_settings_card)
+        self.llm_key_status_label.setObjectName("secondaryText")
+        self.llm_key_status_label.setWordWrap(True)
+
+        self.llm_key_banner = Banner(self.direct_settings_card)
+
+        llm_key_row = QHBoxLayout()
+        llm_key_row.setContentsMargins(0, 0, 0, 0)
+        llm_key_row.setSpacing(8)
+        self.manage_dictionary_button = QPushButton(
+            strings.SETTINGS_DICTIONARY_MANAGE_LINK, self.direct_settings_card
+        )
+        self.manage_dictionary_button.setObjectName("linkButton")
+        self.manage_dictionary_button.clicked.connect(lambda: self._select_category(3))
+        self.forget_llm_key_button = QPushButton(
+            strings.SETTINGS_FORGET_LLM_KEY_BUTTON, self.direct_settings_card
+        )
+        self.forget_llm_key_button.setObjectName("secondaryButton")
+        self.forget_llm_key_button.clicked.connect(self._on_forget_llm_key_clicked)
+        llm_key_row.addWidget(self.manage_dictionary_button)
+        llm_key_row.addStretch(1)
+        llm_key_row.addWidget(self.forget_llm_key_button)
+
+        direct_layout.addWidget(llm_provider_label)
+        direct_layout.addWidget(self.llm_provider_combo)
+        direct_layout.addWidget(llm_base_url_label)
+        direct_layout.addWidget(self.llm_base_url_edit)
+        direct_layout.addWidget(self.llm_base_url_error)
+        direct_layout.addWidget(llm_model_label)
+        direct_layout.addWidget(self.llm_model_edit)
+        direct_layout.addWidget(self.llm_model_error)
+        direct_layout.addWidget(llm_api_key_label)
+        direct_layout.addWidget(self._llm_key_field)
+        direct_layout.addWidget(self.llm_key_status_label)
+        direct_layout.addWidget(self.llm_key_banner)
+        direct_layout.addLayout(llm_key_row)
+
+        # Remote server connection card
+        self.connection_card, connection_layout = _card(
             strings.SETTINGS_CONNECTION_SECTION_TITLE, self
         )
 
-        base_url_label = QLabel(strings.SETTINGS_BASE_URL_LABEL, connection_card)
-
-        # Empty when the client is unconfigured: the field shows what is set,
-        # and there is nothing set. The placeholder carries the example.
-        self.base_url_edit = QLineEdit(config.base_url or "", connection_card)
+        base_url_label = QLabel(strings.SETTINGS_BASE_URL_LABEL, self.connection_card)
+        self.base_url_edit = QLineEdit(config.base_url or "", self.connection_card)
         self.base_url_edit.setPlaceholderText(strings.SETTINGS_BASE_URL_PLACEHOLDER)
         self.base_url_edit.textChanged.connect(self._on_base_url_changed)
-        # main 用的是 QFormLayout.addRow(文字, 控件),Qt 在那里**自动**把标签设为
-        # 控件的 buddy。改成卡片 + 手排布局之后这层关联没了,标签只是碰巧摆在
-        # 旁边——辅助技术读到的是一个无名输入框,而占位符在输入内容之后就消失了。
         base_url_label.setBuddy(self.base_url_edit)
 
-        self.base_url_error = FieldError(connection_card)
+        self.base_url_error = FieldError(self.connection_card)
 
-        self.timeout_spin = ChevronDoubleSpinBox(connection_card)
+        self.timeout_spin = ChevronDoubleSpinBox(self.connection_card)
         self.timeout_spin.setRange(1.0, 600.0)
         self.timeout_spin.setValue(config.request_timeout_seconds)
 
         timeout_row = QHBoxLayout()
         timeout_row.setContentsMargins(0, 0, 0, 0)
         timeout_row.setSpacing(8)
-        timeout_label = QLabel(strings.SETTINGS_TIMEOUT_LABEL, connection_card)
+        timeout_label = QLabel(strings.SETTINGS_TIMEOUT_LABEL, self.connection_card)
         timeout_label.setBuddy(self.timeout_spin)
         timeout_row.addWidget(timeout_label)
         timeout_row.addStretch(1)
@@ -157,7 +278,19 @@ class SettingsDialog(QDialog):
         connection_layout.addWidget(self.base_url_error)
         connection_layout.addLayout(timeout_row)
 
-        # -- device credential ---------------------------------------------
+        self.pairing_button = QPushButton(strings.SETTINGS_OPEN_PAIRING, self.connection_card)
+        self.pairing_button.setObjectName("commandButton")
+        self.pairing_button.clicked.connect(self._open_pairing)
+        connection_layout.addWidget(self.pairing_button)
+
+        self.diagnostics_button = QPushButton(
+            strings.SETTINGS_OPEN_DIAGNOSTICS, self.connection_card
+        )
+        self.diagnostics_button.setObjectName("commandButton")
+        self.diagnostics_button.clicked.connect(self._open_diagnostics)
+        connection_layout.addWidget(self.diagnostics_button)
+
+        # -- device credential (page 2) ------------------------------------
 
         credential_card, credential_layout = _card(
             strings.SETTINGS_CREDENTIAL_SECTION_TITLE, self
@@ -193,9 +326,6 @@ class SettingsDialog(QDialog):
         self.forget_token_button.setObjectName("secondaryButton")
         self.forget_token_button.clicked.connect(self._on_forget_token_clicked)
 
-        # The credential store can be unavailable for a moment, and the answer
-        # to that is to try again - which needs this dialog still open. A modal
-        # error box whose only button dismissed it took that away.
         self.credential_banner = Banner(credential_card)
 
         credential_row = QHBoxLayout()
@@ -210,7 +340,94 @@ class SettingsDialog(QDialog):
         credential_layout.addWidget(self.credential_banner)
         credential_layout.addLayout(credential_row)
 
-        # -- appearance ------------------------------------------------------
+        # -- local dictionary (page 3) -------------------------------------
+
+        dictionary_card, dictionary_layout = _card(
+            strings.SETTINGS_DICTIONARY_SECTION_TITLE, self
+        )
+        self.dictionary_status_value = QLabel(
+            strings.DICTIONARY_STATE_UNREADY, dictionary_card
+        )
+        self.dictionary_status_value.setWordWrap(True)
+        self.dictionary_revision_value = QLabel(
+            strings.STATUS_UNKNOWN_VALUE, dictionary_card
+        )
+        self.dictionary_revision_value.setObjectName("monoLabel")
+        self.dictionary_game_version_value = QLabel(
+            strings.STATUS_UNKNOWN_VALUE, dictionary_card
+        )
+        self.dictionary_term_count_value = QLabel(
+            strings.STATUS_UNKNOWN_VALUE, dictionary_card
+        )
+        self.dictionary_term_count_value.setObjectName("monoLabel")
+        self.dictionary_knowledge_value = QLabel(
+            strings.STATUS_BAR_LOCAL_DICT_UNREADY_WORD, dictionary_card
+        )
+
+        dict_form = QFormLayout()
+        dict_form.setContentsMargins(0, 0, 0, 0)
+        dict_form.setHorizontalSpacing(16)
+        dict_form.setVerticalSpacing(6)
+        dict_form.addRow(strings.SETTINGS_DICTIONARY_STATUS_LABEL, self.dictionary_status_value)
+        dict_form.addRow(strings.SETTINGS_DICTIONARY_REVISION_LABEL, self.dictionary_revision_value)
+        dict_form.addRow(
+            strings.SETTINGS_DICTIONARY_GAME_VERSION_LABEL,
+            self.dictionary_game_version_value,
+        )
+        dict_form.addRow(
+            strings.SETTINGS_DICTIONARY_TERM_COUNT_LABEL,
+            self.dictionary_term_count_value,
+        )
+        dict_form.addRow(
+            strings.SETTINGS_DICTIONARY_KNOWLEDGE_LABEL,
+            self.dictionary_knowledge_value,
+        )
+
+        self.dictionary_progress = ProgressLine(dictionary_card)
+        self.dictionary_banner = Banner(dictionary_card)
+
+        self.update_dictionary_button = QPushButton(
+            strings.SETTINGS_DICTIONARY_UPDATE_BUTTON, dictionary_card
+        )
+        self.update_dictionary_button.setObjectName("primaryButton")
+        self.update_dictionary_button.clicked.connect(
+            lambda: self._on_update_dictionary_clicked(force=False)
+        )
+        self.rebuild_dictionary_button = QPushButton(
+            strings.SETTINGS_DICTIONARY_REBUILD_BUTTON, dictionary_card
+        )
+        self.rebuild_dictionary_button.setObjectName("secondaryButton")
+        self.rebuild_dictionary_button.clicked.connect(
+            lambda: self._on_update_dictionary_clicked(force=True)
+        )
+        self.cancel_dictionary_button = QPushButton(
+            strings.SETTINGS_DICTIONARY_CANCEL_UPDATE_BUTTON, dictionary_card
+        )
+        self.cancel_dictionary_button.setObjectName("secondaryButton")
+        self.cancel_dictionary_button.setVisible(False)
+        self.cancel_dictionary_button.clicked.connect(self._on_cancel_dictionary_clicked)
+
+        self.import_dictionary_button = QPushButton(
+            strings.SETTINGS_DICTIONARY_IMPORT_BUTTON, dictionary_card
+        )
+        self.import_dictionary_button.setObjectName("secondaryButton")
+        self.import_dictionary_button.clicked.connect(self._on_import_dictionary_clicked)
+
+        dict_actions = QHBoxLayout()
+        dict_actions.setContentsMargins(0, 0, 0, 0)
+        dict_actions.setSpacing(8)
+        dict_actions.addWidget(self.update_dictionary_button)
+        dict_actions.addWidget(self.rebuild_dictionary_button)
+        dict_actions.addWidget(self.cancel_dictionary_button)
+        dict_actions.addStretch(1)
+        dict_actions.addWidget(self.import_dictionary_button)
+
+        dictionary_layout.addLayout(dict_form)
+        dictionary_layout.addWidget(self.dictionary_progress)
+        dictionary_layout.addWidget(self.dictionary_banner)
+        dictionary_layout.addLayout(dict_actions)
+
+        # -- appearance (page 0) -------------------------------------------
 
         appearance_card, appearance_layout = _card(
             strings.SETTINGS_APPEARANCE_SECTION_TITLE, self
@@ -229,10 +446,6 @@ class SettingsDialog(QDialog):
             APPEARANCE_LIGHT: self.theme_light_radio,
             APPEARANCE_DARK: self.theme_dark_radio,
         }
-        # Explicit group rather than relying on a shared parent: the three are
-        # laid out in a row inside a card that also holds a label, and
-        # auto-exclusivity by parentage is a property of the layout rather
-        # than of the choice being one choice.
         self._appearance_group = QButtonGroup(self)
         for value, button in self._appearance_buttons.items():
             self._appearance_group.addButton(button)
@@ -247,14 +460,6 @@ class SettingsDialog(QDialog):
             if config.appearance in APPEARANCE_VALUES
             else DEFAULT_APPEARANCE
         )
-        # Signals blocked while the initial state is set. `setChecked` emits
-        # `toggled`, and the handler re-renders the WHOLE application's
-        # styling - so merely constructing this dialog used to reach out and
-        # restyle the window behind it. With config and the running theme in
-        # agreement that is an invisible no-op, which is exactly why it
-        # survived: it is only visible when they disagree, and then it snaps
-        # the application back without anybody choosing anything. Opening a
-        # settings dialog is not a decision to change settings.
         initial_button = self._appearance_buttons[self._initial_appearance]
         was_blocked = initial_button.blockSignals(True)
         initial_button.setChecked(True)
@@ -265,16 +470,12 @@ class SettingsDialog(QDialog):
         for radio in (self.theme_system_radio, self.theme_light_radio, self.theme_dark_radio):
             appearance_layout.addWidget(radio)
 
-        # -- frame ------------------------------------------------------------
+        # -- frame ---------------------------------------------------------
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
             self,
         )
-        # Qt labels its own standard buttons, in English, from a translation
-        # this application does not install - so the two most-clicked buttons
-        # in the window were the only English left on screen. Relabelled from
-        # strings.py like everything else the owner reads.
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText(
             strings.DIALOG_OK_BUTTON
         )
@@ -283,40 +484,27 @@ class SettingsDialog(QDialog):
         )
         buttons.accepted.connect(self._on_accepted)
         buttons.rejected.connect(self.reject)
-        # Cancel has to undo the live preview as well as the edits, or a
-        # dialog that changed nothing would leave the window a different
-        # colour than it found it.
         self.rejected.connect(self._restore_initial_appearance)
 
-        # Each category remains a separate scrollable page. The navigation
-        # becomes a combo at compact widths, leaving the controls usable.
         self.category_stack = QStackedWidget(self)
-        for card, description in (
-            (appearance_card, strings.SETTINGS_APPEARANCE_DESCRIPTION),
-            (connection_card, strings.SETTINGS_CONNECTION_DESCRIPTION),
-            (credential_card, strings.SETTINGS_CREDENTIAL_DESCRIPTION),
-        ):
-            page = QWidget(self.category_stack)
-            page_layout = QVBoxLayout(page)
-            page_layout.setContentsMargins(8, 8, 8, 8)
-            page_layout.setSpacing(14)
-            subtitle = QLabel(description, page)
-            subtitle.setObjectName("secondaryText")
-            subtitle.setWordWrap(True)
-            page_layout.addWidget(subtitle)
-            page_layout.addWidget(card)
-            page_layout.addStretch(1)
-            self.category_stack.addWidget(page)
 
-        self.pairing_button = QPushButton(strings.SETTINGS_OPEN_PAIRING, connection_card)
-        self.pairing_button.setObjectName("commandButton")
-        self.pairing_button.clicked.connect(self._open_pairing)
-        connection_layout.addWidget(self.pairing_button)
-
-        self.diagnostics_button = QPushButton(strings.SETTINGS_OPEN_DIAGNOSTICS, connection_card)
-        self.diagnostics_button.setObjectName("commandButton")
-        self.diagnostics_button.clicked.connect(self._open_diagnostics)
-        connection_layout.addWidget(self.diagnostics_button)
+        # Page 0: Appearance
+        self._add_category_page(
+            (appearance_card,), strings.SETTINGS_APPEARANCE_DESCRIPTION
+        )
+        # Page 1: Mode & Connection (both direct and remote cards live here)
+        self._add_category_page(
+            (mode_card, self.direct_settings_card, self.connection_card),
+            strings.SETTINGS_CONNECTION_DESCRIPTION,
+        )
+        # Page 2: Credentials
+        self._add_category_page(
+            (credential_card,), strings.SETTINGS_CREDENTIAL_DESCRIPTION
+        )
+        # Page 3: Local Dictionary
+        self._add_category_page(
+            (dictionary_card,), strings.SETTINGS_DICTIONARY_DESCRIPTION
+        )
 
         self.scroll_area = QScrollArea(self)
         self.scroll_area.setObjectName("settingsScroll")
@@ -329,6 +517,7 @@ class SettingsDialog(QDialog):
             (strings.SETTINGS_APPEARANCE_SECTION_TITLE, "panels-top-left"),
             (strings.SETTINGS_CONNECTION_SECTION_TITLE, "link-2"),
             (strings.SETTINGS_CREDENTIAL_SECTION_TITLE, "clipboard"),
+            (strings.SETTINGS_DICTIONARY_SECTION_TITLE, "book-open"),
         )
         self.category_sidebar = QFrame(self)
         sidebar_layout = QVBoxLayout(self.category_sidebar)
@@ -343,7 +532,9 @@ class SettingsDialog(QDialog):
             button.setCheckable(True)
             button.setIcon(icon(icon_name))
             button.setIconSize(QSize(17, 17))
-            button.clicked.connect(lambda _checked=False, page=index: self._select_category(page))
+            button.clicked.connect(
+                lambda _checked=False, page=index: self._select_category(page)
+            )
             sidebar_layout.addWidget(button)
             self.category_buttons.append(button)
             self.category_combo.addItem(label)
@@ -361,13 +552,25 @@ class SettingsDialog(QDialog):
         layout.addWidget(self.category_combo)
         layout.addLayout(body, 1)
         layout.addWidget(buttons)
+
+        # Initialize preset selection and mode toggle without side effects.
+        preset_key = provider_preset_key(config.llm_provider_preset)
+        preset_index = max(0, self.llm_provider_combo.findData(preset_key))
+        self.llm_provider_combo.setCurrentIndex(preset_index)
+        self.llm_provider_combo.currentIndexChanged.connect(self._on_llm_provider_changed)
+        self.llm_base_url_edit.textChanged.connect(self._on_llm_base_url_changed)
+        self.llm_model_edit.textChanged.connect(self._on_llm_model_changed)
+
+        is_remote = config.is_remote_mode
+        self.mode_remote_radio.setChecked(is_remote)
+        self.mode_direct_radio.setChecked(not is_remote)
+        self.mode_direct_radio.toggled.connect(self._on_mode_toggled)
+        self.mode_remote_radio.toggled.connect(self._on_mode_toggled)
+        self._apply_mode_visibility()
+
         self._select_category(0)
         self._update_compact_navigation()
 
-        # Same clamp the main window uses, from the same function. The dialog
-        # is the reason that function is shared rather than a method: it had no
-        # sizing logic of its own, so it inherited whatever its content asked
-        # for, however tall that was.
         fit_to_workspace(
             self,
             SETTINGS_PREFERRED_MINIMUM,
@@ -376,6 +579,27 @@ class SettingsDialog(QDialog):
         )
 
         self._refresh_credential_status()
+        self._refresh_llm_key_status()
+        if self._dictionary_bootstrap is not None:
+            self._dictionary_bootstrap.add_progress_listener(
+                self._bridge.progressReceived.emit
+            )
+            self._listener_attached = True
+        self._refresh_dictionary_status()
+
+    def _add_category_page(self, cards: tuple[QFrame, ...], description: str) -> None:
+        page = QWidget(self.category_stack)
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(8, 8, 8, 8)
+        page_layout.setSpacing(14)
+        subtitle = QLabel(description, page)
+        subtitle.setObjectName("secondaryText")
+        subtitle.setWordWrap(True)
+        page_layout.addWidget(subtitle)
+        for card in cards:
+            page_layout.addWidget(card)
+        page_layout.addStretch(1)
+        self.category_stack.addWidget(page)
 
     def _select_category(self, index: int) -> None:
         if not 0 <= index < self.category_stack.count():
@@ -387,6 +611,8 @@ class SettingsDialog(QDialog):
         self.category_combo.setCurrentIndex(index)
         self.category_combo.blockSignals(False)
         self.scroll_area.verticalScrollBar().setValue(0)
+        if index == 3:
+            self._refresh_dictionary_status()
 
     def _update_compact_navigation(self) -> None:
         compact = self.width() < 560
@@ -398,6 +624,25 @@ class SettingsDialog(QDialog):
         if hasattr(self, "category_sidebar"):
             self._update_compact_navigation()
 
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._detach_bootstrap_listener()
+        super().closeEvent(event)
+
+    def reject(self) -> None:
+        self._detach_bootstrap_listener()
+        super().reject()
+
+    def accept(self) -> None:
+        self._detach_bootstrap_listener()
+        super().accept()
+
+    def _detach_bootstrap_listener(self) -> None:
+        if self._listener_attached and self._dictionary_bootstrap is not None:
+            self._dictionary_bootstrap.remove_progress_listener(
+                self._bridge.progressReceived.emit
+            )
+            self._listener_attached = False
+
     def _open_diagnostics(self) -> None:
         self.reject()
         self.diagnosticsRequested.emit()
@@ -408,32 +653,49 @@ class SettingsDialog(QDialog):
 
     # -- public API --------------------------------------------------------
 
-    def show_base_url_error(self, text: str) -> None:
-        """Refuse the address on the field itself, with the dialog still open.
+    def selected_mode(self) -> str:
+        return MODE_REMOTE if self.mode_remote_radio.isChecked() else MODE_DIRECT
 
-        Public because the window makes the same refusal from the other side:
-        the live transport rejects an address that would carry the device
-        token in the clear, and that answer has to land on the field that
-        holds it rather than in a box over a dialog that has already closed.
-        """
+    def selected_llm_provider_preset(self) -> str:
+        key = str(self.llm_provider_combo.currentData() or "deepseek")
+        if key == "custom" and provider_preset_key(self._stored_custom_profile) == "custom":
+            return self._stored_custom_profile
+        return provider_preset_spec(key).core_profile
+
+    def show_base_url_error(self, text: str) -> None:
+        """Refuse the remote address on the field itself, with the dialog still open."""
         self._select_category(1)
+        self.connection_card.setVisible(True)
         self.base_url_error.show_error(text)
         mark_field_invalid(self.base_url_edit, True)
         self.base_url_edit.setFocus()
 
-    def result_config(self) -> ClientConfig:
-        """The edited settings.
+    def show_llm_base_url_error(self, text: str) -> None:
+        self._select_category(1)
+        self.direct_settings_card.setVisible(True)
+        self.llm_base_url_error.show_error(text)
+        mark_field_invalid(self.llm_base_url_edit, True)
+        self.llm_base_url_edit.setFocus()
 
-        An empty field is `None` - unconfigured - and not a development
-        address substituted for one. Leaving an already unconfigured address
-        empty is valid; clearing a configured address is refused.
-        """
+    def show_llm_model_error(self, text: str) -> None:
+        self._select_category(1)
+        self.direct_settings_card.setVisible(True)
+        self.llm_model_error.show_error(text)
+        mark_field_invalid(self.llm_model_edit, True)
+        self.llm_model_edit.setFocus()
+
+    def result_config(self) -> ClientConfig:
+        """The edited settings, preserving fields this dialog does not edit."""
         base_url = self.base_url_edit.text().strip() or None
-        # `replace`, not a fresh ClientConfig: fields this dialog does not
-        # edit (the recent-files list) must survive an accepted dialog.
+        llm_base_url = self.llm_base_url_edit.text().strip() or None
+        llm_model = self.llm_model_edit.text().strip() or None
         return dataclasses.replace(
             self._config,
+            mode=self.selected_mode(),
             base_url=base_url,
+            llm_provider_preset=self.selected_llm_provider_preset(),
+            llm_base_url=llm_base_url,
+            llm_model=llm_model,
             request_timeout_seconds=self.timeout_spin.value(),
             appearance=self.selected_appearance(),
         )
@@ -444,7 +706,289 @@ class SettingsDialog(QDialog):
                 return value
         return DEFAULT_APPEARANCE
 
-    # -- internals ---------------------------------------------------------
+    # -- mode & direct LLM internals ---------------------------------------
+
+    def _on_mode_toggled(self, checked: bool) -> None:
+        if not checked:
+            return
+        self._apply_mode_visibility()
+
+    def _apply_mode_visibility(self) -> None:
+        is_direct = self.selected_mode() == MODE_DIRECT
+        self.direct_settings_card.setVisible(is_direct)
+        # Remote connection card stays visible when remote mode is selected, or
+        # when it is currently reporting a validation error.
+        self.connection_card.setVisible((not is_direct) or self.base_url_error.is_showing())
+
+    def _on_llm_provider_changed(self) -> None:
+        key = str(self.llm_provider_combo.currentData() or "deepseek")
+        spec = provider_preset_spec(key)
+        known_urls = {p.default_base_url for p in LLM_PROVIDER_PRESETS}
+        known_models = {p.default_model for p in LLM_PROVIDER_PRESETS}
+        if key != "custom":
+            self.llm_base_url_edit.setText(spec.default_base_url)
+            self.llm_model_edit.setText(spec.default_model)
+        else:
+            if self.llm_base_url_edit.text().strip() in known_urls:
+                self.llm_base_url_edit.clear()
+            if self.llm_model_edit.text().strip() in known_models:
+                self.llm_model_edit.clear()
+        self._refresh_llm_key_status()
+
+    def _on_llm_base_url_changed(self) -> None:
+        self.llm_base_url_error.clear()
+        mark_field_invalid(self.llm_base_url_edit, False)
+        self.llm_key_banner.clear()
+        self._refresh_llm_key_status()
+
+    def _on_llm_model_changed(self) -> None:
+        self.llm_model_error.clear()
+        mark_field_invalid(self.llm_model_edit, False)
+
+    def _llm_credential_origin(self) -> str | None:
+        candidate = self.llm_base_url_edit.text().strip()
+        if not candidate or not usable_base_url(candidate):
+            return None
+        return credential_origin(candidate)
+
+    def _refresh_llm_key_status(self) -> None:
+        origin = self._llm_credential_origin()
+        if origin is None:
+            self.llm_key_status_label.setText(strings.SETTINGS_DIRECT_LLM_KEY_STATUS_MISSING)
+            self.forget_llm_key_button.setEnabled(False)
+            return
+        try:
+            stored = read_llm_api_key(origin=origin) is not None
+        except CredentialStoreUnavailable:
+            self.llm_key_status_label.setText(strings.SETTINGS_DIRECT_LLM_KEY_STATUS_UNKNOWN)
+            self.forget_llm_key_button.setEnabled(False)
+            return
+        self.llm_key_status_label.setText(
+            strings.SETTINGS_DIRECT_LLM_KEY_STATUS_STORED
+            if stored
+            else strings.SETTINGS_DIRECT_LLM_KEY_STATUS_MISSING
+        )
+        self.forget_llm_key_button.setEnabled(stored)
+
+    def _on_forget_llm_key_clicked(self) -> None:
+        origin = self._llm_credential_origin()
+        if origin is None:
+            self.show_llm_base_url_error(strings.FIRST_RUN_DIRECT_INVALID_BASE_URL)
+            return
+        question = QMessageBox(self)
+        question.setWindowTitle(strings.CONFIRM_FORGET_LLM_KEY_TITLE)
+        question.setText(strings.CONFIRM_FORGET_LLM_KEY_MESSAGE)
+        question.setIcon(QMessageBox.Icon.Question)
+        question.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        question.button(QMessageBox.StandardButton.Yes).setText(strings.DIALOG_YES_BUTTON)
+        question.button(QMessageBox.StandardButton.No).setText(strings.DIALOG_NO_BUTTON)
+        question.setDefaultButton(QMessageBox.StandardButton.No)
+        if question.exec() != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            delete_llm_api_key(origin=origin)
+        except CredentialStoreUnavailable:
+            self.llm_key_banner.show_message(
+                strings.LLM_KEY_FORGET_ERROR_MESSAGE, SEVERITY_DANGER
+            )
+            return
+        self.llm_credential_modified = True
+        self.llm_key_banner.clear()
+        self._refresh_llm_key_status()
+        self.llmCredentialChanged.emit(origin)
+
+    # -- local dictionary internals ----------------------------------------
+
+    def _effective_bootstrap(self) -> DictionaryBootstrapService:
+        if self._dictionary_bootstrap is None:
+            self._dictionary_bootstrap = DictionaryBootstrapService()
+            self._dictionary_bootstrap.add_progress_listener(
+                self._bridge.progressReceived.emit
+            )
+            self._listener_attached = True
+        return self._dictionary_bootstrap
+
+    def _refresh_dictionary_status(self) -> None:
+        bootstrap = self._dictionary_bootstrap
+        if bootstrap is None:
+            self._render_dictionary_snapshot(DictionarySnapshot())
+            return
+        self._render_dictionary_snapshot(bootstrap.snapshot())
+
+    def _render_dictionary_snapshot(self, snapshot: DictionarySnapshot) -> None:
+        self.dictionary_status_value.setText(describe_dictionary_snapshot(snapshot))
+        if snapshot.revision:
+            self.dictionary_revision_value.setText(snapshot.revision[:16])
+            self.dictionary_revision_value.setToolTip(snapshot.revision)
+        else:
+            self.dictionary_revision_value.setText(strings.STATUS_UNKNOWN_VALUE)
+            self.dictionary_revision_value.setToolTip("")
+        self.dictionary_game_version_value.setText(
+            snapshot.source_game_version or strings.STATUS_UNKNOWN_VALUE
+        )
+        self.dictionary_knowledge_value.setText(
+            strings.STATUS_BAR_LOCAL_DICT_READY_WORD
+            if snapshot.knowledge_ready
+            else strings.STATUS_BAR_LOCAL_DICT_UNREADY_WORD
+        )
+        if snapshot.terms_ready and snapshot.terms_db is not None:
+            self._refresh_term_count(snapshot.terms_db)
+        else:
+            self.dictionary_term_count_value.setText(strings.STATUS_UNKNOWN_VALUE)
+
+        running = snapshot.state in (
+            STATE_DOWNLOADING,
+            STATE_BUILDING_TERMS,
+            STATE_BUILDING_KNOWLEDGE,
+        )
+        if running:
+            self.dictionary_progress.start()
+        else:
+            self.dictionary_progress.stop()
+        self.update_dictionary_button.setEnabled(not running)
+        self.rebuild_dictionary_button.setEnabled(not running)
+        self.import_dictionary_button.setEnabled(not running)
+        self.cancel_dictionary_button.setVisible(running)
+
+    def _refresh_term_count(self, terms_db: Path) -> None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            count = DictionaryBootstrapService.read_term_count(terms_db)
+            self.dictionary_term_count_value.setText(
+                str(count) if count is not None else strings.STATUS_UNKNOWN_VALUE
+            )
+            return
+
+        async def _load() -> None:
+            count = await asyncio.to_thread(
+                DictionaryBootstrapService.read_term_count, terms_db
+            )
+            self.dictionary_term_count_value.setText(
+                str(count) if count is not None else strings.STATUS_UNKNOWN_VALUE
+            )
+
+        if self._term_count_task is not None and not self._term_count_task.done():
+            self._term_count_task.cancel()
+        self._term_count_task = asyncio.ensure_future(_load())
+
+    def _on_bootstrap_progress(self, progress: BootstrapProgress) -> None:
+        if progress.state == STATE_CANCELLED:
+            self.dictionary_progress.stop()
+            self.cancel_dictionary_button.setVisible(False)
+            self.update_dictionary_button.setEnabled(True)
+            self.rebuild_dictionary_button.setEnabled(True)
+            self.import_dictionary_button.setEnabled(True)
+            self.dictionary_banner.show_message(
+                strings.DICTIONARY_STATE_CANCELLED, SEVERITY_INFO
+            )
+        self._refresh_dictionary_status()
+
+    def _on_update_dictionary_clicked(self, *, force: bool) -> None:
+        bootstrap = self._effective_bootstrap()
+        self.dictionary_banner.clear()
+        self.dictionary_progress.start()
+        self.update_dictionary_button.setEnabled(False)
+        self.rebuild_dictionary_button.setEnabled(False)
+        self.import_dictionary_button.setEnabled(False)
+        self.cancel_dictionary_button.setVisible(True)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            snapshot = asyncio.run(bootstrap.update(force=force))
+            self._finish_dictionary_update(snapshot)
+        else:
+            self._dict_task = asyncio.ensure_future(
+                self._run_dictionary_update(bootstrap, force=force)
+            )
+
+    async def _run_dictionary_update(
+        self, bootstrap: DictionaryBootstrapService, *, force: bool
+    ) -> None:
+        try:
+            snapshot = await bootstrap.update(force=force)
+        except asyncio.CancelledError:
+            return
+        else:
+            self._finish_dictionary_update(snapshot)
+        finally:
+            self._dict_task = None
+
+    def _finish_dictionary_update(self, snapshot: DictionarySnapshot) -> None:
+        self._render_dictionary_snapshot(snapshot)
+        if snapshot.state == STATE_ERROR:
+            self.dictionary_banner.show_message(
+                describe_dictionary_snapshot(snapshot), SEVERITY_DANGER
+            )
+        if snapshot.terms_ready:
+            self.dictionaryChanged.emit()
+
+    def _on_cancel_dictionary_clicked(self) -> None:
+        if self._dictionary_bootstrap is not None:
+            self._dictionary_bootstrap.cancel_update()
+
+    def _on_import_dictionary_clicked(self) -> None:
+        chosen, _selected_filter = QFileDialog.getOpenFileName(
+            self,
+            strings.SETTINGS_DICTIONARY_IMPORT_TITLE,
+            "",
+            strings.SETTINGS_DICTIONARY_IMPORT_FILTER,
+        )
+        if not chosen:
+            return
+        self.import_dictionary_file(Path(chosen))
+
+    def import_dictionary_file(self, source: Path) -> None:
+        """Import a local ``terms.db`` read-only via ``DictionaryBootstrapService``."""
+        bootstrap = self._effective_bootstrap()
+        self.dictionary_banner.clear()
+        self.dictionary_progress.start()
+        self.import_dictionary_button.setEnabled(False)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                snapshot = asyncio.run(bootstrap.import_terms_db(source))
+            except (DictionaryImportError, OSError) as exc:
+                self._finish_dictionary_import_error(exc)
+            else:
+                self._finish_dictionary_import(snapshot)
+        else:
+            self._dict_task = asyncio.ensure_future(
+                self._run_dictionary_import(bootstrap, source)
+            )
+
+    async def _run_dictionary_import(
+        self, bootstrap: DictionaryBootstrapService, source: Path
+    ) -> None:
+        try:
+            snapshot = await bootstrap.import_terms_db(source)
+        except (DictionaryImportError, OSError) as exc:
+            self._finish_dictionary_import_error(exc)
+        else:
+            self._finish_dictionary_import(snapshot)
+        finally:
+            self._dict_task = None
+
+    def _finish_dictionary_import(self, snapshot: DictionarySnapshot) -> None:
+        self._render_dictionary_snapshot(snapshot)
+        short_rev = (snapshot.revision or strings.STATUS_UNKNOWN_VALUE)[:16]
+        self.dictionary_banner.show_message(
+            strings.SETTINGS_DICTIONARY_IMPORT_SUCCESS.format(revision=short_rev),
+            SEVERITY_INFO,
+        )
+        self.dictionaryChanged.emit()
+
+    def _finish_dictionary_import_error(self, exc: BaseException) -> None:
+        self._refresh_dictionary_status()
+        self.dictionary_banner.show_message(
+            strings.SETTINGS_DICTIONARY_IMPORT_FAILED.format(error=str(exc)),
+            SEVERITY_DANGER,
+        )
+
+    # -- remote credential internals ---------------------------------------
 
     def _credential_origin(self) -> str | None:
         candidate = self.base_url_edit.text().strip()
@@ -461,16 +1005,16 @@ class SettingsDialog(QDialog):
             return
         self.credential_status_label.setText(
             strings.SETTINGS_TOKEN_STATUS_STORED
-            if stored else strings.SETTINGS_TOKEN_STATUS_MISSING
+            if stored
+            else strings.SETTINGS_TOKEN_STATUS_MISSING
         )
         self.enter_token_button.setText(
             strings.SETTINGS_CHANGE_TOKEN_BUTTON
-            if stored else strings.SETTINGS_ENTER_TOKEN_BUTTON
+            if stored
+            else strings.SETTINGS_ENTER_TOKEN_BUTTON
         )
 
     def _on_base_url_changed(self) -> None:
-        # The complaint is about the text that was there when OK was pressed.
-        # Leaving it up while the owner edits marks a value nobody has judged.
         self._clear_base_url_error()
         self._refresh_credential_status()
 
@@ -479,12 +1023,6 @@ class SettingsDialog(QDialog):
         mark_field_invalid(self.base_url_edit, False)
 
     def _on_appearance_toggled(self, checked: bool, chosen: str) -> None:
-        """Re-render immediately, so the choice is judged by looking at it.
-
-        `apply_theme` never raises and needs no application instance to be
-        safe, which is what lets this run from a dialog constructed in a test
-        with no styling in effect.
-        """
         if not checked:
             return
         theme.apply_theme(QApplication.instance(), chosen)
@@ -507,10 +1045,6 @@ class SettingsDialog(QDialog):
             try:
                 call_with_origin(store_token, token, origin=origin)
             except (CredentialStoreUnavailable, ValueError):
-                # Kept open with the token still in the field. Reporting this
-                # on the card behind a closed dialog threw away what had just
-                # been pasted, and a temporarily unavailable credential store
-                # is exactly the failure where retrying is the right move.
                 dialog.show_store_error(strings.CREDENTIAL_STORE_ERROR_MESSAGE)
                 continue
             break
@@ -524,12 +1058,6 @@ class SettingsDialog(QDialog):
         if origin is None:
             self.show_base_url_error(strings.SETTINGS_INVALID_BASE_URL_MESSAGE)
             return
-        # The one modal left in this dialog, deliberately: deleting the
-        # credential cannot be undone from here, and a confirmation the owner
-        # can dismiss by looking away is not a decision.
-        # Built rather than called through the static helper, for one reason:
-        # the helper's Yes/No come from Qt's own English defaults, and this is
-        # the most consequential question the application asks.
         question = QMessageBox(self)
         question.setWindowTitle(strings.CONFIRM_FORGET_TOKEN_TITLE)
         question.setText(strings.CONFIRM_FORGET_TOKEN_MESSAGE)
@@ -543,7 +1071,6 @@ class SettingsDialog(QDialog):
         question.button(QMessageBox.StandardButton.No).setText(
             strings.DIALOG_NO_BUTTON
         )
-        # The safe answer is the one a stray Return key lands on.
         question.setDefaultButton(QMessageBox.StandardButton.No)
         confirm = question.exec()
         if confirm == QMessageBox.StandardButton.Yes:
@@ -560,28 +1087,60 @@ class SettingsDialog(QDialog):
             self.credentialChanged.emit(origin)
 
     def _on_accepted(self) -> None:
-        """A saved address that cannot be used is worse than no change.
-
-        An address like `http://127.0.0.1:notaport` is accepted by a plain
-        text field and then fails on every request until the operator works
-        out that the setting itself is wrong.
-
-        A refusal here applies NOTHING: no configuration is built, no timeout
-        is pushed anywhere, nothing is written to disk. All of that happens in
-        the caller, after `accept`, and the only exit that reaches it is the
-        last line.
-        """
+        """Validate edited settings and persist any newly entered LLM API key."""
         self._clear_base_url_error()
+        self.llm_base_url_error.clear()
+        mark_field_invalid(self.llm_base_url_edit, False)
+        self.llm_model_error.clear()
+        mark_field_invalid(self.llm_model_edit, False)
+        self.llm_key_banner.clear()
+
+        # Validate remote base URL when entered or when clearing an existing
+        # configured remote address in remote mode.
         candidate = self.base_url_edit.text().strip()
-        # An unchanged unconfigured endpoint is valid for local work. Clearing
-        # an existing endpoint is not an implicit disconnect operation.
-        unchanged_unconfigured = not candidate and self._config.base_url is None
-        if not unchanged_unconfigured and not usable_base_url(candidate):
-            self.show_base_url_error(strings.SETTINGS_INVALID_BASE_URL_MESSAGE)
-            return
-        if self._validator is not None and not unchanged_unconfigured:
-            message = self._validator(candidate)
-            if message:
-                self.show_base_url_error(message)
+        clearing_remote = (
+            self.selected_mode() == MODE_REMOTE
+            and not candidate
+            and self._config.base_url is not None
+        )
+        if candidate or clearing_remote:
+            if not usable_base_url(candidate):
+                self.show_base_url_error(strings.SETTINGS_INVALID_BASE_URL_MESSAGE)
                 return
+            if self._validator is not None:
+                message = self._validator(candidate)
+                if message:
+                    self.show_base_url_error(message)
+                    return
+
+        # Validate direct LLM settings when entered.
+        llm_url = self.llm_base_url_edit.text().strip()
+        llm_model = self.llm_model_edit.text().strip()
+        entered_llm_key = self.llm_api_key_edit.text().strip()
+
+        if llm_url and not usable_base_url(llm_url):
+            self.show_llm_base_url_error(strings.FIRST_RUN_DIRECT_INVALID_BASE_URL)
+            return
+        if llm_model and not usable_llm_model(llm_model):
+            self.show_llm_model_error(strings.FIRST_RUN_DIRECT_MODEL_INVALID)
+            return
+        if entered_llm_key:
+            origin = credential_origin(llm_url) if usable_base_url(llm_url) else None
+            if origin is None:
+                self.show_llm_base_url_error(strings.FIRST_RUN_DIRECT_INVALID_BASE_URL)
+                return
+            try:
+                store_llm_api_key(entered_llm_key, origin=origin)
+            except (CredentialStoreUnavailable, ValueError):
+                self._select_category(1)
+                self.direct_settings_card.setVisible(True)
+                self.llm_key_banner.show_message(
+                    strings.LLM_KEY_STORE_ERROR_MESSAGE, SEVERITY_DANGER
+                )
+                return
+            self.llm_credential_modified = True
+            self.llm_api_key_edit.clear()
+            self._refresh_llm_key_status()
+            self.llmCredentialChanged.emit(origin)
+
         self.accept()

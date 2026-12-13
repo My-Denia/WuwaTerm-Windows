@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import os
 import shutil
@@ -57,6 +58,7 @@ STATE_READY_TERMS_ONLY = "ready_terms_only"
 STATE_BUILDING_KNOWLEDGE = "building_knowledge"
 STATE_READY = "ready"
 STATE_ERROR = "error"
+STATE_CANCELLED = "cancelled"
 
 DATA_DIR_NAME = "data"
 REVISIONS_DIR_NAME = "revisions"
@@ -77,6 +79,10 @@ class DictionaryBootstrapError(RuntimeError):
 
 class DictionaryImportError(DictionaryBootstrapError):
     """A file offered as a dictionary is not one this client can use."""
+
+
+class _UpdateCancelled(Exception):
+    """Internal signal raised at cancellation checkpoints inside a worker thread."""
 
 
 @dataclass(frozen=True)
@@ -103,6 +109,7 @@ class DictionarySnapshot:
     knowledge_db: Path | None = None
     source_game_version: str | None = None
     error: str | None = None
+    pinned_commit: str | None = None
 
     @property
     def terms_ready(self) -> bool:
@@ -142,6 +149,7 @@ class DictionaryBootstrapService:
         self._data_dir = Path(data_dir) if data_dir is not None else _default_data_dir()
         self._profile_name = profile_name
         self._on_progress = on_progress
+        self._progress_listeners: list[ProgressCallback] = []
         self._source_fetcher = source_fetcher
         self._terms_builder = terms_builder
         self._knowledge_builder = knowledge_builder
@@ -151,6 +159,8 @@ class DictionaryBootstrapService:
         # different worker threads.
         self._write_lock = threading.Lock()
         self._task: asyncio.Task | None = None
+        self._cancel_event: threading.Event | None = None
+        self._update_waiters = 0
         self._snapshot = self._read_active()
 
     # -- Paths -------------------------------------------------------------
@@ -182,6 +192,30 @@ class DictionaryBootstrapService:
         with self._lock:
             return self._snapshot
 
+    def is_updating(self) -> bool:
+        task = self._task
+        return task is not None and not task.done()
+
+    def add_progress_listener(self, callback: ProgressCallback) -> None:
+        with self._lock:
+            if callback not in self._progress_listeners:
+                self._progress_listeners.append(callback)
+
+    def remove_progress_listener(self, callback: ProgressCallback) -> None:
+        with self._lock:
+            with contextlib.suppress(ValueError):
+                self._progress_listeners.remove(callback)
+
+    def _emit_progress(self, progress: BootstrapProgress) -> None:
+        with self._lock:
+            callbacks: list[ProgressCallback] = []
+            if self._on_progress is not None:
+                callbacks.append(self._on_progress)
+            callbacks.extend(self._progress_listeners)
+        for callback in callbacks:
+            with contextlib.suppress(Exception):
+                callback(progress)
+
     def _store_snapshot(self, snapshot: DictionarySnapshot) -> None:
         with self._lock:
             self._snapshot = snapshot
@@ -197,6 +231,7 @@ class DictionaryBootstrapService:
         knowledge_db: Path | None = None,
         source_game_version: str | None = None,
         error: str | None = None,
+        pinned_commit: str | None = None,
     ) -> None:
         snapshot = DictionarySnapshot(
             state=state,
@@ -205,12 +240,12 @@ class DictionaryBootstrapService:
             knowledge_db=knowledge_db,
             source_game_version=source_game_version,
             error=error,
+            pinned_commit=pinned_commit,
         )
         self._store_snapshot(snapshot)
-        callback = self._on_progress
-        if callback is not None:
-            with contextlib.suppress(Exception):
-                callback(BootstrapProgress(state=state, message=message, fraction=fraction))
+        self._emit_progress(
+            BootstrapProgress(state=state, message=message, fraction=fraction)
+        )
 
     def _read_active(self) -> DictionarySnapshot:
         """The published revision, or an unready snapshot. Never raises."""
@@ -231,16 +266,21 @@ class DictionaryBootstrapService:
         if not terms.resolve().is_relative_to(root) or not knowledge.resolve().is_relative_to(root):
             return DictionarySnapshot()
         has_terms = raw.get("terms") is True and terms.is_file()
-        has_knowledge = raw.get("knowledge") is True and knowledge.is_file()
-        if not has_terms and not has_knowledge:
+        # ``terms.db`` is the primary dictionary; a lone companion
+        # ``knowledge.db`` without ``terms.db`` is never usable and must not
+        # report ``ready_terms_only``.
+        if not has_terms:
             return DictionarySnapshot()
+        has_knowledge = raw.get("knowledge") is True and knowledge.is_file()
         game_version = raw.get("source_game_version")
+        pinned_commit = raw.get("pinned_commit")
         return DictionarySnapshot(
-            state=STATE_READY if has_terms and has_knowledge else STATE_READY_TERMS_ONLY,
+            state=STATE_READY if has_knowledge else STATE_READY_TERMS_ONLY,
             revision=revision,
-            terms_db=terms if has_terms else None,
+            terms_db=terms,
             knowledge_db=knowledge if has_knowledge else None,
             source_game_version=game_version if isinstance(game_version, str) else None,
+            pinned_commit=pinned_commit if isinstance(pinned_commit, str) and pinned_commit else None,
         )
 
     # -- Publication -------------------------------------------------------
@@ -252,16 +292,20 @@ class DictionaryBootstrapService:
         terms: bool,
         knowledge: bool,
         source_game_version: str | None,
+        pinned_commit: str | None = None,
     ) -> DictionarySnapshot:
         """Atomically replace ``active.json`` with the named revision."""
         self._data_dir.mkdir(parents=True, exist_ok=True)
-        payload = {
+        effective_knowledge = bool(terms and knowledge)
+        payload: dict[str, Any] = {
             "format": ACTIVE_FORMAT_VERSION,
             "revision": revision,
             "terms": bool(terms),
-            "knowledge": bool(knowledge),
+            "knowledge": effective_knowledge,
             "source_game_version": source_game_version,
         }
+        if pinned_commit:
+            payload["pinned_commit"] = pinned_commit
         descriptor, temporary = tempfile.mkstemp(
             prefix=f".{ACTIVE_FILE_NAME}.", dir=self._data_dir
         )
@@ -280,12 +324,19 @@ class DictionaryBootstrapService:
             with contextlib.suppress(OSError):
                 os.unlink(temporary)
             raise
+        if not terms:
+            state = STATE_UNREADY
+        elif effective_knowledge:
+            state = STATE_READY
+        else:
+            state = STATE_READY_TERMS_ONLY
         snapshot = DictionarySnapshot(
-            state=STATE_READY if terms and knowledge else STATE_READY_TERMS_ONLY,
-            revision=revision,
+            state=state,
+            revision=revision if terms else None,
             terms_db=self.terms_db_path(revision) if terms else None,
-            knowledge_db=self.knowledge_db_path(revision) if knowledge else None,
-            source_game_version=source_game_version,
+            knowledge_db=self.knowledge_db_path(revision) if effective_knowledge else None,
+            source_game_version=source_game_version if terms else None,
+            pinned_commit=pinned_commit if terms else None,
         )
         self._store_snapshot(snapshot)
         return snapshot
@@ -298,8 +349,10 @@ class DictionaryBootstrapService:
 
         return str(get_source_profile(self._profile_name).pinned_commit)
 
-    def _fetch_source(self, destination: Path) -> Any:
+    def _fetch_source(self, destination: Path, *, cancel_event: threading.Event | None = None) -> Any:
         if self._source_fetcher is not None:
+            if cancel_event is not None and _accepts_kwarg(self._source_fetcher, "cancel_event"):
+                return self._source_fetcher(destination, cancel_event=cancel_event)
             return self._source_fetcher(destination)
         from wuwaterm.data_source import fetch_pinned_source_http
 
@@ -307,74 +360,134 @@ class DictionaryBootstrapService:
             destination, profile_name=self._profile_name
         )
 
-    def _build_terms(self, source_dir: Path, terms_db: Path, revision: str) -> int:
+    def _build_terms(
+        self,
+        source_dir: Path,
+        terms_db: Path,
+        revision: str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> int:
         builder = self._terms_builder
         if builder is None:
             from wuwaterm.builder import build_database_atomic
 
             builder = build_database_atomic
-        return int(
-            builder(
-                source_dir,
-                terms_db,
-                profile_name=self._profile_name,
-                source_commit=revision,
-            )
-        )
+        kwargs: dict[str, Any] = {
+            "profile_name": self._profile_name,
+            "source_commit": revision,
+        }
+        if cancel_event is not None and _accepts_kwarg(builder, "cancel_event"):
+            kwargs["cancel_event"] = cancel_event
+        return int(builder(source_dir, terms_db, **kwargs))
 
-    def _build_knowledge(self, source_dir: Path, knowledge_db: Path, terms_db: Path) -> Any:
+    def _build_knowledge(
+        self,
+        source_dir: Path,
+        knowledge_db: Path,
+        terms_db: Path,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> Any:
         builder = self._knowledge_builder
         if builder is None:
             from wuwaterm.knowledge_builder import build_knowledge_database_atomic
 
             builder = build_knowledge_database_atomic
-        return builder(
-            source_dir,
-            knowledge_db,
-            terms_db_path=terms_db,
-            profile_name=self._profile_name,
-        )
+        kwargs: dict[str, Any] = {
+            "terms_db_path": terms_db,
+            "profile_name": self._profile_name,
+        }
+        if cancel_event is not None and _accepts_kwarg(builder, "cancel_event"):
+            kwargs["cancel_event"] = cancel_event
+        return builder(source_dir, knowledge_db, **kwargs)
 
     # -- Update ------------------------------------------------------------
+
+    def cancel_update(self) -> bool:
+        """Signal the active background dictionary update to stop cleanly.
+
+        Returns ``True`` if an update was in flight and received the signal.
+        """
+        with self._lock:
+            event = self._cancel_event
+        if event is None:
+            return False
+        event.set()
+        return True
 
     async def update(self, *, force: bool = False) -> DictionarySnapshot:
         """Fetch, build and publish the pinned revision.
 
         One update runs at a time; a second caller joins the running one
-        instead of starting a parallel build over the same files.
+        instead of starting a parallel build over the same files. Cancelling
+        the last active caller propagates the cancellation signal to the
+        worker thread instead of stranding an uncontrolled background build.
         """
         task = self._task
-        if task is not None and not task.done():
-            return await asyncio.shield(task)
-        task = asyncio.ensure_future(asyncio.to_thread(self._update_blocking, force))
-        self._task = task
+        if task is None or task.done():
+            cancel_event = threading.Event()
+            with self._lock:
+                self._cancel_event = cancel_event
+            task = asyncio.ensure_future(
+                asyncio.to_thread(self._update_blocking, force, cancel_event)
+            )
+            self._task = task
+        self._update_waiters += 1
         try:
             return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            self._update_waiters = max(0, self._update_waiters - 1)
+            if self._update_waiters == 0:
+                self.cancel_update()
+            raise
+        else:
+            self._update_waiters = max(0, self._update_waiters - 1)
         finally:
             if self._task is task and task.done():
                 self._task = None
+                with self._lock:
+                    if self._cancel_event is not None and self._task is None:
+                        self._cancel_event = None
 
-    def _update_blocking(self, force: bool) -> DictionarySnapshot:
+    @staticmethod
+    def _check_cancelled(cancel_event: threading.Event) -> None:
+        if cancel_event.is_set():
+            raise _UpdateCancelled
+
+    def _update_blocking(self, force: bool, cancel_event: threading.Event) -> DictionarySnapshot:
         with self._write_lock:
-            return self._update_locked(force)
+            return self._update_locked(force, cancel_event)
 
-    def _update_locked(self, force: bool) -> DictionarySnapshot:
+    def _update_locked(self, force: bool, cancel_event: threading.Event) -> DictionarySnapshot:
         try:
+            self._check_cancelled(cancel_event)
             pinned = self._pinned_source_revision()
+        except _UpdateCancelled:
+            return self._cancel_active()
         except Exception as exc:  # noqa: BLE001 - reported, never raised into the UI
             return self._fail(f"cannot resolve the pinned dictionary source: {exc}")
 
+        active = self._read_active()
         # A forced rebuild writes a NEW revision directory. Replacing the
         # files of the revision a running client has open is what fails with
-        # WinError 32 on Windows, and there is no reason to risk it.
-        revision = pinned if not force else _unique_revision(pinned)
+        # WinError 32 on Windows, and there is no reason to risk it. A later
+        # normal update for the same pinned commit stays on that active
+        # revision instead of reverting to an older predecessor directory.
+        if force:
+            revision = _unique_revision(pinned)
+        elif active.terms_ready and _revision_matches_pinned(active, pinned):
+            assert active.revision is not None
+            revision = active.revision
+        else:
+            revision = pinned
         terms_db = self.terms_db_path(revision)
         knowledge_db = self.knowledge_db_path(revision)
         source_dir = self.source_dir(revision)
-        active = self._read_active()
         game_version = active.source_game_version if active.revision == revision else None
 
         try:
+            self._check_cancelled(cancel_event)
             if not force and terms_db.is_file() and knowledge_db.is_file():
                 if (
                     active.revision != revision
@@ -386,6 +499,7 @@ class DictionaryBootstrapService:
                         terms=True,
                         knowledge=True,
                         source_game_version=game_version or self._terms_game_version(terms_db),
+                        pinned_commit=pinned,
                     )
                 return self.snapshot()
 
@@ -403,27 +517,40 @@ class DictionaryBootstrapService:
                         terms=True,
                         knowledge=False,
                         source_game_version=game_version,
+                        pinned_commit=pinned,
                     )
+                self._check_cancelled(cancel_event)
                 game_version = self._ensure_source(
                     source_dir,
                     revision=revision,
                     terms_db=terms_db,
                     knowledge_db=None,
                     game_version=game_version,
+                    pinned_commit=pinned,
+                    cancel_event=cancel_event,
                 )
+                self._check_cancelled(cancel_event)
                 self._report(
                     STATE_BUILDING_KNOWLEDGE,
                     message="building knowledge database",
                     revision=revision,
                     terms_db=terms_db,
                     source_game_version=game_version,
+                    pinned_commit=pinned,
                 )
-                self._build_knowledge(source_dir, knowledge_db, terms_db)
+                self._build_knowledge(
+                    source_dir, knowledge_db, terms_db, cancel_event=cancel_event
+                )
+                self._check_cancelled(cancel_event)
                 published = self._publish(
                     revision,
                     terms=True,
                     knowledge=True,
                     source_game_version=game_version,
+                    pinned_commit=pinned,
+                )
+                self._emit_progress(
+                    BootstrapProgress(state=STATE_READY, message="dictionary ready", fraction=1.0)
                 )
                 self._cleanup(published.revision)
                 return published
@@ -434,7 +561,10 @@ class DictionaryBootstrapService:
                 terms_db=active.terms_db,
                 knowledge_db=active.knowledge_db,
                 game_version=game_version,
+                pinned_commit=pinned,
+                cancel_event=cancel_event,
             )
+            self._check_cancelled(cancel_event)
 
             self._report(
                 STATE_BUILDING_TERMS,
@@ -443,16 +573,26 @@ class DictionaryBootstrapService:
                 terms_db=active.terms_db,
                 knowledge_db=active.knowledge_db,
                 source_game_version=game_version,
+                pinned_commit=pinned,
             )
             # The build provenance is the pinned source commit, not the
             # directory name a forced rebuild may have added a suffix to.
-            self._build_terms(source_dir, terms_db, pinned)
+            self._build_terms(source_dir, terms_db, pinned, cancel_event=cancel_event)
+            self._check_cancelled(cancel_event)
             self._publish(
                 revision,
                 terms=True,
                 knowledge=False,
                 source_game_version=game_version,
+                pinned_commit=pinned,
             )
+            self._emit_progress(
+                BootstrapProgress(
+                    state=STATE_READY_TERMS_ONLY,
+                    message="term dictionary ready",
+                )
+            )
+            self._check_cancelled(cancel_event)
 
             self._report(
                 STATE_BUILDING_KNOWLEDGE,
@@ -460,14 +600,24 @@ class DictionaryBootstrapService:
                 revision=revision,
                 terms_db=terms_db,
                 source_game_version=game_version,
+                pinned_commit=pinned,
             )
-            self._build_knowledge(source_dir, knowledge_db, terms_db)
+            self._build_knowledge(
+                source_dir, knowledge_db, terms_db, cancel_event=cancel_event
+            )
+            self._check_cancelled(cancel_event)
             published = self._publish(
                 revision,
                 terms=True,
                 knowledge=True,
                 source_game_version=game_version,
+                pinned_commit=pinned,
             )
+            self._emit_progress(
+                BootstrapProgress(state=STATE_READY, message="dictionary ready", fraction=1.0)
+            )
+        except _UpdateCancelled:
+            return self._cancel_active()
         except Exception as exc:  # noqa: BLE001 - a failed build is a reported state
             return self._fail(_describe(exc))
         self._cleanup(published.revision)
@@ -481,8 +631,12 @@ class DictionaryBootstrapService:
         terms_db: Path | None,
         knowledge_db: Path | None,
         game_version: str | None,
+        pinned_commit: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> str | None:
         """Fetch the pinned TextMaps when they are not on disk yet."""
+        if cancel_event is not None:
+            self._check_cancelled(cancel_event)
         if (source_dir / ".wuwaterm-source.json").is_file():
             return game_version
         self._report(
@@ -492,12 +646,39 @@ class DictionaryBootstrapService:
             terms_db=terms_db,
             knowledge_db=knowledge_db,
             source_game_version=game_version,
+            pinned_commit=pinned_commit,
         )
-        provenance = self._fetch_source(source_dir)
+        provenance = self._fetch_source(source_dir, cancel_event=cancel_event)
+        if cancel_event is not None:
+            self._check_cancelled(cancel_event)
         raw_game = getattr(provenance, "game_version", None)
         if isinstance(raw_game, str) and raw_game:
             return raw_game
         return game_version
+
+    def _cancel_active(self) -> DictionarySnapshot:
+        """Restore the active revision snapshot after cancellation."""
+        active = self._read_active()
+        self._store_snapshot(active)
+        self._emit_progress(
+            BootstrapProgress(state=STATE_CANCELLED, message="dictionary update cancelled")
+        )
+        return active
+
+    @staticmethod
+    def read_term_count(terms_db: Path | None) -> int | None:
+        """Read term count from a local ``terms.db``, or ``None`` if unavailable."""
+        if terms_db is None or not terms_db.is_file():
+            return None
+        from wuwaterm.lookup import TermService
+
+        service = TermService(terms_db)
+        try:
+            return int(service.term_count())
+        except Exception:  # noqa: BLE001
+            return None
+        finally:
+            service.close()
 
     def _terms_game_version(self, terms_db: Path) -> str | None:
         """The game version recorded in an existing dictionary, or None."""
@@ -523,6 +704,7 @@ class DictionaryBootstrapService:
             knowledge_db=active.knowledge_db,
             source_game_version=active.source_game_version,
             error=message,
+            pinned_commit=active.pinned_commit,
         )
         return self.snapshot()
 
@@ -599,6 +781,13 @@ class DictionaryBootstrapService:
             knowledge=knowledge.is_file(),
             source_game_version=identity.source_game_version,
         )
+        self._emit_progress(
+            BootstrapProgress(
+                state=published.state,
+                message="imported local dictionary",
+                fraction=1.0 if published.knowledge_ready else None,
+            )
+        )
         self._cleanup(revision)
         return published
 
@@ -636,6 +825,25 @@ def _safe_revision_name(value: object) -> bool:
     if value in (".", "..") or value != value.strip():
         return False
     return all(ch.isascii() and (ch.isalnum() or ch in "._-") for ch in value)
+
+
+def _accepts_kwarg(func: object, name: str) -> bool:
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+
+
+def _revision_matches_pinned(active: DictionarySnapshot, pinned: str) -> bool:
+    if active.revision is None:
+        return False
+    if active.pinned_commit is not None:
+        return active.pinned_commit == pinned
+    return active.revision == pinned or active.revision.startswith(f"{pinned}-r")
 
 
 def _unique_revision(pinned: str) -> str:
