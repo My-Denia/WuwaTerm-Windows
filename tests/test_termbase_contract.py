@@ -397,6 +397,154 @@ def test_import_and_export_move_whole_canonical_files_only(tmp_path, cases, cont
         tb.import_termbase_file(tmp_path / "missing.json")
 
 
+# -- one-click promotion from a confirmed segment edit -------------------------
+
+
+def test_tm_promotion_extracts_single_lexical_edits_in_both_directions() -> None:
+    quoted = tb.extract_term_promotion_candidate(
+        source_text="我们决定先前往《黑海岸》集合。",
+        before_target='We decided to gather at "Dark Coast" first.',
+        after_target='We decided to gather at "Black Shores" first.',
+        direction="en",
+    )
+    assert quoted is not None
+    assert (quoted.source, quoted.target, quoted.kind, quoted.action) == (
+        "黑海岸", "Black Shores", "preferred_term", "add",
+    )
+    assert quoted.existing_entry_id is None and quoted.before_fragment == "Dark Coast"
+
+    from_reference = tb.extract_term_promotion_candidate(
+        source_text="今汐作为主C，在队伍中承担核心输出。",
+        before_target="Jinhsi, as the main carry, handles core damage in the team.",
+        after_target="Jinhsi, as the main DPS, handles core damage in the team.",
+        direction="en",
+        term_references=[("主C", "main carry")],
+    )
+    assert from_reference is not None
+    assert (from_reference.source, from_reference.target) == ("主C", "main DPS")
+
+    short_term = tb.extract_term_promotion_candidate(
+        source_text="共鸣回路",
+        before_target="Resonance Circuit",
+        after_target="Forte Circuit",
+        direction="en",
+    )
+    assert short_term is not None
+    assert (short_term.source, short_term.target) == ("共鸣回路", "Forte Circuit")
+
+    speaker = tb.extract_term_promotion_candidate(
+        source_text="心：我们已经准备好了。",
+        before_target="Heart: We are ready.",
+        after_target="Hsin: We are ready.",
+        direction="en",
+    )
+    assert speaker is not None
+    assert (speaker.source, speaker.target) == ("心", "Hsin")
+
+    keep_as_written = tb.extract_term_promotion_candidate(
+        source_text="Jinhsi enters Forte state during combat.",
+        before_target="今汐在战斗中进入强音状态。",
+        after_target="今汐在战斗中进入Forte状态。",
+        direction="zh",
+    )
+    assert keep_as_written is not None
+    assert (keep_as_written.source, keep_as_written.target, keep_as_written.kind) == (
+        "Forte", "Forte", "do_not_translate",
+    )
+
+
+def test_tm_promotion_rejects_rewrites_scattered_edits_and_noise_only_changes() -> None:
+    def extract(source: str, before: str, after: str, direction: str = "en"):
+        return tb.extract_term_promotion_candidate(
+            source_text=source, before_target=before, after_target=after, direction=direction,
+        )
+
+    # Whole-sentence and short-clause rewrites offer nothing.
+    assert extract(
+        "今汐在空中释放技能，对前方造成高额伤害。",
+        "Jinhsi casts her skill in mid-air, dealing high damage ahead.",
+        "While airborne, Jinhsi unleashes a burst that heavily strikes enemies in front of her.",
+    ) is None
+    assert extract("我想回家", "I want to go home", "Take me back") is None
+    # Two non-contiguous edits in one segment offer nothing.
+    assert extract(
+        "我们去《黑海岸》寻找线索。",
+        'We travel to "Dark Coast" to search for old clues.',
+        'They sail to "Black Shores" to search for new clues.',
+    ) is None
+    # Punctuation-only, whitespace-only and blank edits offer nothing.
+    assert extract("共鸣技能", "Resonance Skill", "Resonance Skill.") is None
+    assert extract("共鸣技能", "Resonance Skill", "Resonance  Skill") is None
+    assert extract("共鸣技能", "Resonance Skill", "   ") is None
+    assert extract("共鸣技能", "Resonance Skill", "Resonance Skill") is None
+    # An oversized replacement phrase offers nothing.
+    oversized = " ".join(["Black Shores Extended"] * 4)
+    assert extract(
+        "我们决定先前往《黑海岸》集合。",
+        'We decided to gather at "Dark Coast" first.',
+        f'We decided to gather at "{oversized}" first.',
+    ) is None
+
+
+def test_tm_promotion_duplicate_offers_nothing_and_same_source_target_offers_an_update() -> None:
+    existing_main = _entry("tb-001", "主C", "en", target="Main Carry", kind="preferred_term", note="primary role")
+    existing_alt = _entry("tb-002", "主C", "en", target="Main Attacker", note="alt phrasing")
+
+    duplicate = tb.extract_term_promotion_candidate(
+        source_text="我们决定先前往《黑海岸》集合。",
+        before_target='We decided to gather at "Dark Coast" first.',
+        after_target='We decided to gather at "Black Shores" first.',
+        direction="en",
+        existing_entries=[_entry("tb-009", "黑海岸", "en", target="Black Shores")],
+    )
+    assert duplicate is None
+
+    update = tb.extract_term_promotion_candidate(
+        source_text="今汐作为主C出场。",
+        before_target="Jinhsi enters as Main Carry.",
+        after_target="Jinhsi enters as Main DPS.",
+        direction="en",
+        existing_entries=[existing_main, existing_alt],
+    )
+    assert update is not None
+    assert update.action == "update"
+    assert update.existing_entry_id == "tb-001"
+    assert update.existing_target == "Main Carry"
+    assert (update.source, update.target, update.kind) == ("主C", "Main DPS", "preferred_term")
+
+
+def test_promote_updates_one_same_source_entry_in_place_and_leaves_the_others_untouched(tmp_path) -> None:
+    path = tmp_path / "termbase.json"
+    store = tb.TermbaseStore(path, clock=_clock())
+    store.add(source="主C", target="Main Carry", direction="en", kind="preferred_term", note="primary role")
+    store.add(source="主C", target="Main Attacker", direction="en", kind="community_term", note="alt phrasing")
+    before = store.entries
+
+    entry, updated = store.promote(
+        source="主C", target="Main DPS", direction="en", kind="preferred_term", existing_entry_id="tb-001",
+    )
+    assert updated is True and entry["id"] == "tb-001"
+    entries = store.entries
+    assert [item["id"] for item in entries] == ["tb-001", "tb-002"]
+    assert entries[0]["target"] == "Main DPS" and entries[0]["note"] == "primary role"
+    assert entries[1] == before[1]
+    assert tb.TermbaseStore(path, clock=_clock()).entries == entries
+
+    # Promoting the identical pair again writes nothing and adds no copy.
+    again, updated_again = store.promote(
+        source="主C", target="Main DPS", direction="en", kind="preferred_term", existing_entry_id="tb-001",
+    )
+    assert updated_again is False and again["id"] == "tb-001" and store.entries == entries
+
+    # A new pair appends a fresh entry; a vanished update target also appends.
+    added, was_updated = store.promote(source="黑海岸", target="Black Shores", direction="en")
+    assert was_updated is False and added["id"] == "tb-003"
+    fallback, fallback_updated = store.promote(
+        source="主C", target="Main Burst", direction="en", existing_entry_id="tb-404",
+    )
+    assert fallback_updated is False and fallback["source"] == "主C"
+
+
 # -- what a termbase never does ---------------------------------------------------------
 
 _NETWORK_AND_SECRET_MODULES = {

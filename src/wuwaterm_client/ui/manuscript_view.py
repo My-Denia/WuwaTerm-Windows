@@ -79,7 +79,7 @@ from ..services.workspace_io import (
     save_manuscript_file,
 )
 from .. import targeted_review as tr
-from ..termbase import TermbaseStore
+from ..termbase import TermPromotionCandidate, TermbaseError, TermbaseStore, extract_term_promotion_candidate
 from . import review_states
 from .components import Banner, ChevronComboBox
 from .editor_widget import (
@@ -105,7 +105,7 @@ from .review_tracks import (
 )
 from .scroll_sync import ScrollSync
 from .term_report_view import TermReportMixin
-from .termbase_dialog import MyTermsPanel, TermbaseDialog
+from .termbase_dialog import MyTermsPanel, TermbaseDialog, refusal_text as termbase_refusal_text
 from .tm_dialog import TranslationMemoryDialog, refusal_text as tm_refusal_text
 from .tm_panel import ActiveSegment, ReuseSummary, TranslationMemoryPanel, stale_labels
 # Re-exported: the adapter is the view's ``document_controller.WorkbenchHost``,
@@ -210,6 +210,12 @@ class ManuscriptView(TermReportMixin, QWidget):
         # person's own confirmation puts text into the memory.
         self._translation_memory = translation_memory
         self._tm_fill_plan: list[tuple[int, int, str, int, int]] = []
+        # Pre-edit target text per segment source core, for offering one clean
+        # lexical change into the personal termbase after a TM confirmation.
+        # Captured when a document replaces the open one and after a run writes
+        # a target; refreshed to the confirmed text on every confirmation.
+        self._tm_promote_baselines: dict[str, str] = {}
+        self._tm_promote_candidate: TermPromotionCandidate | None = None
         self._my_terms_timer = QTimer(self)
         self._my_terms_timer.setSingleShot(True)
         self._my_terms_timer.setInterval(300)
@@ -698,6 +704,36 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.tm_panel.check_requested.connect(self._check_memory_reuse)
         self.tm_panel.fill_requested.connect(self._fill_from_memory)
         details.addWidget(self.tm_panel)
+        # One-click term promotion after a TM confirmation: a quiet bar under
+        # the memory panel, never a dialog. It writes only when its button is
+        # pressed and disappears on the next edit or segment change.
+        self.tm_promote_bar = QFrame(inspector_body)
+        self.tm_promote_bar.setObjectName("tmPromoteBar")
+        promote_layout = QVBoxLayout(self.tm_promote_bar)
+        promote_layout.setContentsMargins(10, 6, 10, 6)
+        promote_layout.setSpacing(6)
+        self.tm_promote_label = QLabel(self.tm_promote_bar)
+        self.tm_promote_label.setObjectName("secondaryText")
+        self.tm_promote_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.tm_promote_label.setWordWrap(True)
+        promote_layout.addWidget(self.tm_promote_label)
+        promote_actions = QHBoxLayout()
+        promote_actions.setContentsMargins(0, 0, 0, 0)
+        promote_actions.setSpacing(6)
+        self.tm_promote_button = QPushButton(self.tm_promote_bar)
+        self.tm_promote_button.setObjectName("secondaryButton")
+        self.tm_promote_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.tm_promote_button.clicked.connect(self._promote_tm_candidate_to_termbase)
+        self.tm_promote_dismiss_button = QPushButton(strings.TM_PROMOTE_DISMISS_BUTTON, self.tm_promote_bar)
+        self.tm_promote_dismiss_button.setObjectName("secondaryButton")
+        self.tm_promote_dismiss_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.tm_promote_dismiss_button.clicked.connect(self._dismiss_tm_promote_bar)
+        promote_actions.addWidget(self.tm_promote_button)
+        promote_actions.addWidget(self.tm_promote_dismiss_button)
+        promote_actions.addStretch(1)
+        promote_layout.addLayout(promote_actions)
+        self.tm_promote_bar.hide()
+        details.addWidget(self.tm_promote_bar)
         self._refresh_tm_panel()
         self.retrieval_bar = RetrievalControlBar(
             inspector_body, show_local_only_note=True, compact=True, show_memory_toggle=True
@@ -3382,6 +3418,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         controller), so this only says so: the direction's results are gone,
         the listed report is stale, the rows and the buttons follow.
         """
+        self._hide_tm_promote_bar()
         if outcome.semantic_cleared:
             self.status_label.setText(strings.MANUSCRIPT_SEMANTIC_DIRECTION_CHANGED)
         if outcome.review_inputs_changed:
@@ -3447,6 +3484,9 @@ class ManuscriptView(TermReportMixin, QWidget):
         outcome = self._controller.apply_edit(value, view_state=editor_state, edits=edits, exempt=exempt,
                                               remap=remap, alignment_reset=alignment_reset)
         self._finish(outcome, editors=not editors_already_updated)
+        # A target written by a run or a chosen replacement is the text the
+        # person's next own edit is compared against.
+        self._capture_tm_promote_baselines()
 
     def _apply_endpoint_state(self) -> None:
         self._render_inspector_hint()
@@ -3957,6 +3997,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             self._document_revision += 1
         finally:
             self._updating = False
+        self._hide_tm_promote_bar()
         # The status bar's counts follow a replaced text after the same pause.
         self._caret_timer.start()
         self._my_terms_timer.start()
@@ -4250,6 +4291,7 @@ class ManuscriptView(TermReportMixin, QWidget):
     def _refresh_tm_panel(self) -> None:
         """Re-read the memory for the active segment. Reads only."""
         self._tm_timer.stop()
+        self._hide_tm_promote_bar()
         # A fill plan belongs to the text it counted; a refresh is a new reading.
         self._tm_fill_plan = []
         self.tm_panel.set_context(self._active_segment_context())
@@ -4362,6 +4404,136 @@ class ManuscriptView(TermReportMixin, QWidget):
             return
         self._refresh_tm_panel()
         self.status_label.setText(strings.TM_PANEL_CONFIRMED.format(count=entry.use_count))
+        self._offer_term_promotion(active)
+
+    # -- one-click promotion of a confirmed edit into the personal termbase ----
+
+    def _capture_tm_promote_baselines(self) -> None:
+        """Remember each segment's current target as its pre-edit baseline.
+
+        Keyed by the segment's source core text, so a later target edit is
+        compared against the text this segment held when the document was
+        opened or last written by a run -- never against a guess. A source
+        core shared by segments with different targets is ambiguous and is
+        left out: no baseline, no offer.
+        """
+        pairs = self._current_pairs()
+        source, target = self._payload["source"], self._payload["target"]
+        baselines: dict[str, str] = {}
+        ambiguous: set[str] = set()
+        for pair in pairs:
+            src = source[pair.source.core_start:pair.source.core_end]
+            if not src.strip():
+                continue
+            tgt = target[pair.target.core_start:pair.target.core_end]
+            if src in baselines and baselines[src] != tgt:
+                ambiguous.add(src)
+            baselines[src] = tgt
+        for src in ambiguous:
+            baselines.pop(src, None)
+        self._tm_promote_baselines = baselines
+
+    def _tm_promote_term_references(self, active: ActiveSegment) -> list[tuple[str, str]]:
+        """Known ``(source, target)`` pairs for this segment, for aligning the edit."""
+        references: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+
+        def offer(source_text: str, target_text: str) -> None:
+            key = (source_text, target_text)
+            if source_text and target_text and key not in seen:
+                seen.add(key)
+                references.append(key)
+
+        records = []
+        pair = self._active_segment_pair()
+        if pair is not None:
+            records.append(self._segment_prompt_refs.get(pair.index))
+        records.append(self._document_prompt_ref)
+        for record in records:
+            if record is None or record.references is None:
+                continue
+            for item in record.references.items:
+                if item.kind != "memory_reference":
+                    offer(item.source, item.en if active.direction == "en" else item.zh)
+        if self._report is not None:
+            for finding in self._report.get("findings") or ():
+                source_span = finding.get("source_span") or {}
+                target_span = finding.get("target_span") or {}
+                source_text, target_text = source_span.get("text"), target_span.get("text")
+                if isinstance(source_text, str) and isinstance(target_text, str):
+                    offer(source_text, target_text)
+        return references
+
+    def _offer_term_promotion(self, active: ActiveSegment) -> None:
+        """After a successful confirmation, offer one clean lexical save.
+
+        Runs after the panel refresh, so the refresh's own cleanup cannot hide
+        the bar it is about to show. The confirmed text becomes the new
+        baseline either way: confirming the same text again offers nothing.
+        """
+        before = self._tm_promote_baselines.get(active.source)
+        self._tm_promote_baselines[active.source] = active.target
+        store = self._termbase_store
+        if before is None or store is None or not store.usable:
+            return
+        candidate = extract_term_promotion_candidate(
+            source_text=active.source,
+            before_target=before,
+            after_target=active.target,
+            direction=active.direction,
+            existing_entries=store.entries,
+            term_references=self._tm_promote_term_references(active),
+        )
+        if candidate is None:
+            return
+        self._tm_promote_candidate = candidate
+        if candidate.action == "update":
+            self.tm_promote_label.setText(strings.TM_PROMOTE_HINT_UPDATE.format(
+                source=candidate.source, target=candidate.target))
+            self.tm_promote_button.setText(strings.TM_PROMOTE_UPDATE_BUTTON)
+        else:
+            self.tm_promote_label.setText(strings.TM_PROMOTE_HINT.format(
+                source=candidate.source, target=candidate.target))
+            self.tm_promote_button.setText(strings.TM_PROMOTE_ADD_BUTTON)
+        self.tm_promote_bar.show()
+
+    def _hide_tm_promote_bar(self) -> None:
+        """Drop any pending promotion offer. Text edits and segment changes call this."""
+        self._tm_promote_candidate = None
+        bar = getattr(self, "tm_promote_bar", None)
+        if bar is not None:
+            bar.hide()
+
+    def _dismiss_tm_promote_bar(self) -> None:
+        """Ignore the offer. Nothing is written and the confirmation stands."""
+        self._hide_tm_promote_bar()
+
+    def _promote_tm_candidate_to_termbase(self) -> None:
+        """Write the offered pair into the personal termbase, in place if it updates one."""
+        candidate = self._tm_promote_candidate
+        if candidate is None:
+            return
+        store = self._termbase_store
+        if store is None or not store.usable:
+            reason = termbase_refusal_text(store.error) if store is not None and store.error is not None else ""
+            self.status_label.setText(strings.TM_PROMOTE_FAILED.format(reason=reason))
+            self._hide_tm_promote_bar()
+            return
+        try:
+            _entry, updated = store.promote(
+                source=candidate.source,
+                target=candidate.target,
+                direction=candidate.direction,
+                kind=candidate.kind,
+                existing_entry_id=candidate.existing_entry_id,
+            )
+        except (TermbaseError, OSError) as error:
+            self.status_label.setText(strings.TM_PROMOTE_FAILED.format(reason=termbase_refusal_text(error)))
+            return
+        self._hide_tm_promote_bar()
+        self._refresh_my_terms()
+        template = strings.TM_PROMOTE_DONE_UPDATE if updated else strings.TM_PROMOTE_DONE_ADD
+        self.status_label.setText(template.format(source=candidate.source, target=candidate.target))
 
     def _classify_reuse(self, sources: list[str]) -> list[tm.TmSegmentClassification | None]:
         """Classify the segments the store can hold, keeping each one's neighbours.
@@ -4906,6 +5078,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         # index. Rebuilt after the cursor reset, so progress.current is the
         # row selected, never the old one.
         self._refresh_segments()
+        self._capture_tm_promote_baselines()
         self.workbenchStatusChanged.emit()
 
     # -- report export ----------------------------------------------------------
