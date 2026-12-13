@@ -64,8 +64,8 @@ if ($LASTEXITCODE -ne 0) {
     $ExpectedKernelCommit = (& $VenvPython -c 'import ast, pathlib, sys; tree = ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")); print(next((n.value.value for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "KERNEL_SOURCE_COMMIT" for t in n.targets) and isinstance(n.value, ast.Constant)), "unknown"))' "$ClientRoot\src\wuwaterm_client\segmentation.py" 2>$null)
     Write-Error @"
 _wuwaterm_text_kernel is missing or does not match KERNEL_SOURCE_COMMIT ($ExpectedKernelCommit) in $VenvPython.
-uv sync --locked does not install this native wheel. Install the matching cp312-win_amd64 wheel from Core (My-Denia/WuwaTerm):
-  uv pip install --python $VenvPython --no-deps --force-reinstall <path-to-wuwaterm_text_kernel-*-cp312-cp312-win_amd64.whl>
+uv sync --locked does not install this native wheel. Install the matching cp311-abi3-win_amd64 wheel from Core (My-Denia/WuwaTerm):
+  uv pip install --python $VenvPython --no-deps --force-reinstall <path-to-wuwaterm_text_kernel-*-cp311-abi3-win_amd64.whl>
 Or build from Core commit ${ExpectedKernelCommit} with maturin==1.16.0:
   `$env:WUWATERM_KERNEL_SOURCE_COMMIT = "$ExpectedKernelCommit"
   uv run --no-project --python 3.12 --with maturin==1.16.0 maturin build --locked --release --manifest-path <core>\crates\wuwaterm-text-kernel-py\Cargo.toml --interpreter $VenvPython --out dist-native
