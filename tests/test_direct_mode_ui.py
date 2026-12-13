@@ -673,3 +673,62 @@ def test_direct_mode_missing_dictionary_guides_to_local_dictionary_and_refreshes
         assert window.status_view._empty_card.title_text == strings.EMPTY_STATUS_TITLE
     finally:
         window.close()
+
+
+def test_empty_url_then_key_binds_to_first_url_and_clears_on_second_url(
+    qapp, memory_vault
+) -> None:
+    """Typing a key before any URL must bind on URL A and clear on URL B in both dialogs."""
+    # FirstRunDialog: switch to custom (empty URL), enter key, fill URL A, switch to URL B.
+    first = FirstRunDialog()
+    try:
+        first.llm_provider_combo.setCurrentIndex(first.llm_provider_combo.findData("custom"))
+        assert first.llm_base_url() == ""
+        first.llm_api_key_edit.setText("sk-for-origin-a")
+
+        # First valid origin keeps the key and binds it to origin A.
+        first.llm_base_url_edit.setText("https://a.example.invalid/v1")
+        assert first.llm_api_key() == "sk-for-origin-a"
+
+        # Same-origin path edit keeps the key.
+        first.llm_base_url_edit.setText("https://a.example.invalid/v2")
+        assert first.llm_api_key() == "sk-for-origin-a"
+
+        # Switching to origin B clears the key immediately.
+        first.llm_base_url_edit.setText("https://b.example.invalid/v1")
+        assert first.llm_api_key() == ""
+
+        # Re-entering a key binds to origin B and clears on origin C.
+        first.llm_api_key_edit.setText("sk-for-origin-b")
+        first.llm_base_url_edit.setText("https://c.example.invalid/v1")
+        assert first.llm_api_key() == ""
+    finally:
+        first.close()
+
+    # SettingsDialog: start with empty custom URL, enter key, fill URL A, switch to URL B.
+    settings = SettingsDialog(
+        ClientConfig(
+            mode=MODE_DIRECT,
+            llm_provider_preset="custom",
+            llm_base_url=None,
+            llm_model=None,
+        )
+    )
+    try:
+        assert settings.llm_base_url_edit.text() == ""
+        settings.llm_api_key_edit.setText("sk-settings-a")
+
+        settings.llm_base_url_edit.setText("https://a.example.invalid/v1")
+        assert settings.llm_api_key_edit.text() == "sk-settings-a"
+
+        settings.llm_base_url_edit.setText("https://a.example.invalid/beta/v1")
+        assert settings.llm_api_key_edit.text() == "sk-settings-a"
+
+        settings.llm_base_url_edit.setText("https://b.example.invalid/v1")
+        assert settings.llm_api_key_edit.text() == ""
+
+        settings.llm_api_key_edit.setText("sk-settings-b")
+        settings.llm_base_url_edit.setText("https://c.example.invalid/v1")
+        assert settings.llm_api_key_edit.text() == ""
+    finally:
+        settings.close()

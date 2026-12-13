@@ -658,14 +658,27 @@ class FirstRunDialog(QDialog):
     # -- direct preset & field handlers ------------------------------------
 
     def _clear_llm_key_for_origin_change(self, *, force: bool = False) -> None:
-        """Drop a pending typed API key when switching provider or endpoint origin."""
-        if not self.llm_api_key_edit.text():
+        """Bind an unbound pending key to the first valid origin; clear on cross-origin."""
+        raw_key = self.llm_api_key_edit.text()
+        if not raw_key.strip():
+            if force and raw_key:
+                self.llm_api_key_edit.blockSignals(True)
+                self.llm_api_key_edit.clear()
+                self.llm_api_key_edit.blockSignals(False)
             self._llm_key_origin = None
             return
         current_origin = credential_origin(self.llm_base_url_edit.text())
-        if force or (
-            self._llm_key_origin is not None and current_origin != self._llm_key_origin
-        ):
+        if force:
+            self.llm_api_key_edit.blockSignals(True)
+            self.llm_api_key_edit.clear()
+            self.llm_api_key_edit.blockSignals(False)
+            self._llm_key_origin = None
+            return
+        if self._llm_key_origin is None:
+            if current_origin is not None:
+                self._llm_key_origin = current_origin
+            return
+        if current_origin != self._llm_key_origin:
             self.llm_api_key_edit.blockSignals(True)
             self.llm_api_key_edit.clear()
             self.llm_api_key_edit.blockSignals(False)

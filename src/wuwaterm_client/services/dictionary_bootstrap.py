@@ -97,7 +97,14 @@ class _CancellableStream(httpx.SyncByteStream):
     def __iter__(self) -> Iterator[bytes]:
         if self._cancel_event.is_set():
             raise _UpdateCancelled
-        for chunk in self._inner:
+        iterator = iter(self._inner)
+        while True:
+            if self._cancel_event.is_set():
+                raise _UpdateCancelled
+            try:
+                chunk = next(iterator)
+            except StopIteration:
+                return
             if self._cancel_event.is_set():
                 raise _UpdateCancelled
             yield chunk
@@ -107,16 +114,41 @@ class _CancellableStream(httpx.SyncByteStream):
 
 
 class _CancellableTransport(httpx.BaseTransport):
-    """Wrap an httpx transport so each request and response chunk can abort immediately."""
+    """Wrap an httpx transport (or env-proxy router) to abort requests and streams on cancel."""
 
-    def __init__(self, inner: httpx.BaseTransport, cancel_event: threading.Event) -> None:
+    def __init__(
+        self,
+        inner: httpx.BaseTransport,
+        cancel_event: threading.Event,
+        *,
+        mounts: dict[Any, httpx.BaseTransport | None] | None = None,
+    ) -> None:
         self._inner = inner
+        self._mounts = dict(mounts) if mounts else {}
         self._cancel_event = cancel_event
+        self._closed = False
+
+    @classmethod
+    def from_env(cls, cancel_event: threading.Event) -> _CancellableTransport:
+        """Build a cancellable transport preserving httpx's ``trust_env=True`` proxy routing."""
+        probe = httpx.Client(
+            trust_env=True,
+            follow_redirects=False,
+            limits=httpx.Limits(max_connections=4, max_keepalive_connections=4),
+        )
+        return cls(probe._transport, cancel_event, mounts=probe._mounts)
+
+    def _transport_for_url(self, url: httpx.URL) -> httpx.BaseTransport:
+        for pattern, transport in self._mounts.items():
+            if pattern.matches(url):
+                return self._inner if transport is None else transport
+        return self._inner
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         if self._cancel_event.is_set():
             raise _UpdateCancelled
-        response = self._inner.handle_request(request)
+        target = self._transport_for_url(request.url)
+        response = target.handle_request(request)
         if self._cancel_event.is_set():
             response.close()
             raise _UpdateCancelled
@@ -128,7 +160,13 @@ class _CancellableTransport(httpx.BaseTransport):
         )
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         self._inner.close()
+        for transport in self._mounts.values():
+            if transport is not None:
+                transport.close()
 
 
 @dataclass
@@ -212,6 +250,10 @@ class DictionaryBootstrapService:
         self._knowledge_builder = knowledge_builder
         self._http_transport = http_transport
         self._lock = threading.Lock()
+        # Short critical section serializing update cancellation acceptance and
+        # the final ``os.replace`` of ``active.json`` (temp-file write and
+        # ``os.fsync`` stay outside this lock).
+        self._cancel_lock = threading.Lock()
         # One writer at a time: an update and an import both create revision
         # directories and republish the pointer, and they may run in two
         # different worker threads.
@@ -254,12 +296,13 @@ class DictionaryBootstrapService:
             return self._snapshot
 
     def is_updating(self) -> bool:
-        active = self._active_update
-        return (
-            active is not None
-            and not active.task.done()
-            and not active.cancelled
-        )
+        with self._cancel_lock:
+            active = self._active_update
+            return (
+                active is not None
+                and not active.task.done()
+                and not active.cancelled
+            )
 
     def add_progress_listener(self, callback: ProgressCallback) -> None:
         with self._lock:
@@ -358,8 +401,11 @@ class DictionaryBootstrapService:
         knowledge: bool,
         source_game_version: str | None,
         pinned_commit: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> DictionarySnapshot:
         """Atomically replace ``active.json`` with the named revision."""
+        if cancel_event is not None:
+            self._check_cancelled(cancel_event)
         self._data_dir.mkdir(parents=True, exist_ok=True)
         effective_knowledge = bool(terms and knowledge)
         payload: dict[str, Any] = {
@@ -384,7 +430,10 @@ class DictionaryBootstrapService:
                 json.dump(payload, handle, indent=2, sort_keys=True)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary, self.active_path)
+            with self._cancel_lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _UpdateCancelled
+                os.replace(temporary, self.active_path)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(temporary)
@@ -421,21 +470,27 @@ class DictionaryBootstrapService:
             return self._source_fetcher(destination)
         from wuwaterm.data_source import fetch_pinned_source_http
 
-        base_transport = (
-            self._http_transport
-            if self._http_transport is not None
-            else httpx.HTTPTransport()
-        )
-        transport = (
-            _CancellableTransport(base_transport, cancel_event)
-            if cancel_event is not None
-            else base_transport
-        )
-        return fetch_pinned_source_http(
-            destination,
-            profile_name=self._profile_name,
-            transport=transport,
-        )
+        owned_transport: _CancellableTransport | None = None
+        if self._http_transport is not None:
+            transport: httpx.BaseTransport | None = (
+                _CancellableTransport(self._http_transport, cancel_event)
+                if cancel_event is not None
+                else self._http_transport
+            )
+        elif cancel_event is not None:
+            owned_transport = _CancellableTransport.from_env(cancel_event)
+            transport = owned_transport
+        else:
+            transport = None
+        try:
+            return fetch_pinned_source_http(
+                destination,
+                profile_name=self._profile_name,
+                transport=transport,
+            )
+        finally:
+            if owned_transport is not None:
+                owned_transport.close()
 
     def _build_terms(
         self,
@@ -486,12 +541,13 @@ class DictionaryBootstrapService:
 
         Returns ``True`` if a live update was in flight and received the signal.
         """
-        active = self._active_update
-        if active is None or active.task.done():
-            return False
-        active.cancelled = True
-        active.cancel_event.set()
-        return True
+        with self._cancel_lock:
+            active = self._active_update
+            if active is None or active.task.done():
+                return False
+            active.cancelled = True
+            active.cancel_event.set()
+            return True
 
     async def update(self, *, force: bool = False) -> DictionarySnapshot:
         """Fetch, build and publish the pinned revision.
@@ -512,30 +568,34 @@ class DictionaryBootstrapService:
           cancelled update never publishes or overwrites ``active.json``.
         """
         while True:
-            current = self._active_update
-            if current is not None and not current.task.done() and current.cancelled:
+            wait_for: asyncio.Task[DictionarySnapshot] | None = None
+            with self._cancel_lock:
+                current = self._active_update
+                if current is not None and not current.task.done() and current.cancelled:
+                    wait_for = current.task
+                elif current is None or current.task.done():
+                    cancel_event = threading.Event()
+                    task = asyncio.ensure_future(
+                        asyncio.to_thread(self._update_blocking, force, cancel_event)
+                    )
+                    active = _ActiveUpdate(task=task, cancel_event=cancel_event, waiters=1)
+                    self._active_update = active
+                else:
+                    active = current
+                    active.waiters += 1
+            if wait_for is not None:
                 # A previous generation was cancelled and is still unwinding its
                 # worker thread / write lock. Never join a cancelled generation;
                 # wait for it to finish cleanly, then start a fresh generation.
                 try:
-                    await asyncio.shield(current.task)
+                    await asyncio.shield(wait_for)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
                     pass
                 continue
-            if current is None or current.task.done():
-                cancel_event = threading.Event()
-                task = asyncio.ensure_future(
-                    asyncio.to_thread(self._update_blocking, force, cancel_event)
-                )
-                active = _ActiveUpdate(task=task, cancel_event=cancel_event)
-                self._active_update = active
-            else:
-                active = current
             break
 
-        active.waiters += 1
         caller_cancelled = False
         try:
             return await asyncio.shield(active.task)
@@ -543,12 +603,13 @@ class DictionaryBootstrapService:
             caller_cancelled = True
             raise
         finally:
-            active.waiters = max(0, active.waiters - 1)
-            if caller_cancelled and active.waiters == 0 and not active.task.done():
-                active.cancelled = True
-                active.cancel_event.set()
-            if self._active_update is active and active.task.done():
-                self._active_update = None
+            with self._cancel_lock:
+                active.waiters = max(0, active.waiters - 1)
+                if caller_cancelled and active.waiters == 0 and not active.task.done():
+                    active.cancelled = True
+                    active.cancel_event.set()
+                if self._active_update is active and active.task.done():
+                    self._active_update = None
 
     @staticmethod
     def _check_cancelled(cancel_event: threading.Event) -> None:
@@ -600,6 +661,7 @@ class DictionaryBootstrapService:
                         knowledge=True,
                         source_game_version=game_version or self._terms_game_version(terms_db),
                         pinned_commit=pinned,
+                        cancel_event=cancel_event,
                     )
                 return self.snapshot()
 
@@ -618,6 +680,7 @@ class DictionaryBootstrapService:
                         knowledge=False,
                         source_game_version=game_version,
                         pinned_commit=pinned,
+                        cancel_event=cancel_event,
                     )
                 self._check_cancelled(cancel_event)
                 game_version = self._ensure_source(
@@ -648,6 +711,7 @@ class DictionaryBootstrapService:
                     knowledge=True,
                     source_game_version=game_version,
                     pinned_commit=pinned,
+                    cancel_event=cancel_event,
                 )
                 self._emit_progress(
                     BootstrapProgress(state=STATE_READY, message="dictionary ready", fraction=1.0)
@@ -685,6 +749,7 @@ class DictionaryBootstrapService:
                 knowledge=False,
                 source_game_version=game_version,
                 pinned_commit=pinned,
+                cancel_event=cancel_event,
             )
             self._emit_progress(
                 BootstrapProgress(
@@ -712,6 +777,7 @@ class DictionaryBootstrapService:
                 knowledge=True,
                 source_game_version=game_version,
                 pinned_commit=pinned,
+                cancel_event=cancel_event,
             )
             self._emit_progress(
                 BootstrapProgress(state=STATE_READY, message="dictionary ready", fraction=1.0)
