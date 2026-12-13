@@ -2,7 +2,7 @@
 
 Delegates segmentation, bilingual pairing, gap-tolerant pairing, text span
 primitives, and UTF-16 coordinate conversion to the shared Core Rust PyO3
-extension built from pinned commit ``ce6c97d2a0bfc1a0ab38373970025e939c6c6778``.
+extension built from pinned commit ``42c113a4a90bc3582a7a8d428fd315bf776b25e5``.
 All offsets are Unicode scalar indices; convert UTF-16 code-unit offsets with
 ``utf16_index`` / ``scalar_index``.
 """
@@ -16,7 +16,7 @@ import unicodedata
 
 import _wuwaterm_text_kernel as _native_kernel
 
-KERNEL_SOURCE_COMMIT = "ce6c97d2a0bfc1a0ab38373970025e939c6c6778"
+KERNEL_SOURCE_COMMIT = "42c113a4a90bc3582a7a8d428fd315bf776b25e5"
 
 SEGMENTATION_VERSION = "segmentation-v1"
 GAP_SEGMENTATION_VERSION = "segmentation-v1-gaps"

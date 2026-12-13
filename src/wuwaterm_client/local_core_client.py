@@ -1,0 +1,971 @@
+"""Direct-mode client: the shared Core engine running in this process.
+
+This is the second implementation of the same client surface ``api.py``
+serves over HTTP, and it exists for one reason: a single-machine install has
+no server to talk to. It therefore does NOT re-implement translation,
+lookup, review, structure checks or knowledge retrieval. Every operation is
+delegated to the same ``wuwaterm`` application entry points the HTTP service
+calls (``wuwaterm.application``, ``wuwaterm.lookup``,
+``wuwaterm.knowledge_runtime``), and the wire-shaped results are produced by
+the same projections the service publishes, then accepted by this client's
+own validators (``structure``, ``semantic``, ``targeted_review``,
+``manuscript``). Nothing about the engine lives here: this module is the
+adapter between Qt's event loop, the local files, and Core.
+
+Two properties are deliberate:
+
+* **The event loop is never blocked.** Every SQLite read, dictionary match,
+  build and review runs through ``asyncio.to_thread``; Core's own objects are
+  thread-safe snapshots.
+* **One revision at a time.** The dictionary files are swapped underneath a
+  running client by ``DictionaryBootstrapService``. The runtime here is
+  reference-counted: a switch retires the old handles and closes them when
+  the last in-flight call finishes, never in the middle of one.
+
+The remote client stays exactly as it is; ``client_factory`` chooses between
+the two from configuration.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import uuid
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from . import structure
+from .api import (
+    DictionaryIdentityResult,
+    MetaResult,
+    TermMatch,
+    TermsResult,
+    TranslationResult,
+)
+from .config import ClientConfig, usable_base_url
+from .credentials import CredentialStoreUnavailable, credential_origin, read_llm_api_key
+from .errors import (
+    ERROR_INVALID_REQUEST,
+    ERROR_KNOWLEDGE_UNAVAILABLE,
+    ERROR_NOT_CONFIGURED,
+    ERROR_UNKNOWN,
+    ClientError,
+)
+from .knowledge import (
+    DEFAULT_TOP_K,
+    KnowledgeQueryRequest,
+    KnowledgeQueryResponse,
+    validate_translation_context,
+)
+from .manuscript import ReviewReport, valid_report
+from .semantic import SemanticReviewReport, valid_semantic_report
+from .services.dictionary_bootstrap import (
+    DictionaryBootstrapService,
+    DictionarySnapshot,
+)
+from .targeted_review import (
+    REPAIR_VERSION,
+    TARGET_REASONS,
+    TARGETS_VERSION,
+    TargetedRepairEdit,
+    TargetedRepairPreviewResult,
+    TargetedReviewResult,
+    TargetedReviewSegment,
+    build_repair_preview_request,
+    build_targets_request,
+)
+from .termbase import TermbaseStore, match_termbase, termbase_path
+
+# Capabilities this adapter deliberately does not announce even though Core's
+# service-level list contains them: the direct adapter translates plain text
+# only, and it has no prompt-references payload to return.
+_UNSERVED_CAPABILITIES = frozenset({"prompt-references-v1", "protected-translation-v1"})
+
+# The local service speaks the same v1 application contract as the HTTP API.
+LOCAL_API_VERSION = "v1"
+
+_MAX_KNOWLEDGE_CONTEXT_ZH = 160
+_MAX_KNOWLEDGE_CONTEXT_EN = 320
+_MAX_KNOWLEDGE_CONTEXTS = 2
+_MAX_KNOWLEDGE_RELATIONS = 3
+
+
+def _request_id() -> str:
+    """A local correlation id in the same shape the service returns."""
+    return f"local-{uuid.uuid4().hex}"
+
+
+def _application():
+    from wuwaterm import application
+
+    return application
+
+
+def _core_version() -> str:
+    """The embedded Core's distribution version, or ``unknown``.
+
+    A frozen build may not carry the wheel's metadata; the version is then
+    reported as unknown rather than guessed from a hard-coded string that
+    would drift from the wheel actually embedded.
+    """
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("wuwaterm")
+    except PackageNotFoundError:
+        return "unknown"
+
+
+def _provider_profile(preset: str):
+    from wuwaterm.provider_capabilities import (
+        BUILTIN_PROVIDER_PROFILES,
+        DEFAULT_PROVIDER_PROFILE,
+    )
+
+    return BUILTIN_PROVIDER_PROFILES.get(preset, DEFAULT_PROVIDER_PROFILE)
+
+
+class _CoreRuntime:
+    """The Core handles for one published dictionary revision."""
+
+    def __init__(
+        self,
+        *,
+        revision: str | None,
+        terms_db: Path,
+        knowledge_db: Path | None,
+        service: Any,
+        translator: Any,
+        llm_config: Any,
+    ) -> None:
+        self.revision = revision
+        self.terms_db = terms_db
+        self.knowledge_db = knowledge_db
+        self.service = service
+        self.translator = translator
+        self.llm_config = llm_config
+        self.in_flight = 0
+        self.retired = False
+        self._closed = False
+
+    def matches(self, snapshot: DictionarySnapshot) -> bool:
+        return (
+            self.terms_db == snapshot.terms_db
+            and self.knowledge_db == snapshot.knowledge_db
+            and self.revision == snapshot.revision
+        )
+
+    @property
+    def knowledge_ready(self) -> bool:
+        return self.knowledge_db is not None
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(Exception):
+            await self.translator.aclose()
+        with contextlib.suppress(Exception):
+            self.service.close()
+
+
+class LocalCoreClient:
+    """The workbench client served by the embedded Core engine.
+
+    It offers the same public surface as :class:`wuwaterm_client.api.ApiClient`
+    (and so satisfies the narrower ``WorkbenchApiClient`` protocol), with one
+    honest difference: ``current_origin`` is ``None``, because direct mode has
+    no server origin and no device token. The model credential is scoped to
+    the model endpoint's own origin inside the request path, never exposed as
+    "the origin of this client".
+    """
+
+    def __init__(
+        self,
+        config: ClientConfig,
+        *,
+        bootstrap: DictionaryBootstrapService | None = None,
+        data_dir: Path | None = None,
+        termbase: TermbaseStore | None = None,
+        llm_key_reader=read_llm_api_key,
+    ) -> None:
+        self._config = config
+        self._bootstrap = bootstrap if bootstrap is not None else DictionaryBootstrapService(
+            data_dir=data_dir
+        )
+        self._timeout = config.request_timeout_seconds
+        self._translate_timeout = config.translate_timeout_seconds
+        self._runtime: _CoreRuntime | None = None
+        self._switch_lock = asyncio.Lock()
+        self._counts_lock = asyncio.Lock()
+        self._closed = False
+        self._termbase = termbase
+        self._termbase_injected = termbase is not None
+        self._termbase_stamp: tuple[int, int, int, int, int] | None = None
+        self._llm_key_reader = llm_key_reader
+
+    # -- Construction ------------------------------------------------------
+
+    @classmethod
+    def from_config(cls, config: ClientConfig) -> LocalCoreClient:
+        return cls(config)
+
+    @property
+    def config(self) -> ClientConfig:
+        return self._config
+
+    @property
+    def bootstrap(self) -> DictionaryBootstrapService:
+        return self._bootstrap
+
+    # -- Lifecycle ---------------------------------------------------------
+
+    async def aclose(self) -> None:
+        self._closed = True
+        runtime, self._runtime = self._runtime, None
+        if runtime is not None:
+            # Retire instead of closing outright: a call already in flight
+            # finishes on its handles and the last one closes them.
+            runtime.retired = True
+            await self._release(runtime)
+
+    def update_timeouts(self, timeout: float, translate_timeout: float) -> None:
+        self._timeout = timeout
+        self._translate_timeout = translate_timeout
+        runtime = self._runtime
+        if runtime is not None:
+            runtime.translator.llm_timeout_seconds = translate_timeout
+
+    # -- Identity ----------------------------------------------------------
+
+    @property
+    def is_configured(self) -> bool:
+        """Whether a dictionary is active; nothing is sent anywhere either way."""
+        if self._closed:
+            return False
+        return self._bootstrap.snapshot().terms_ready
+
+    @property
+    def current_origin(self) -> str | None:
+        """Always ``None``: direct mode has no server origin.
+
+        Returning the model endpoint's origin here would be wrong in a way
+        that matters: the window uses this value to scope the *device token*
+        of remote mode, and a direct-mode client has none to migrate or
+        delete.
+        """
+        return None
+
+    # -- Runtime management ------------------------------------------------
+
+    def _read_llm_config(self) -> Any:
+        base_url = self._config.llm_base_url
+        model = self._config.llm_model
+        if not base_url or not model or not usable_base_url(base_url):
+            return None
+        origin = credential_origin(base_url)
+        if origin is None:
+            return None
+        try:
+            api_key = self._llm_key_reader(origin=origin)
+        except CredentialStoreUnavailable:
+            return None
+        if not api_key:
+            return None
+        from wuwaterm.llm_transport import LlmRuntimeConfig
+
+        return LlmRuntimeConfig(
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            timeout_seconds=self._translate_timeout,
+        )
+
+    async def _build_runtime(self, snapshot: DictionarySnapshot) -> _CoreRuntime:
+        application = _application()
+        assert snapshot.terms_db is not None
+        llm_config = await asyncio.to_thread(self._read_llm_config)
+        service = application.build_term_service(snapshot.terms_db)
+        translator = application.build_translator(
+            snapshot.terms_db,
+            service=service,
+            timeout=self._translate_timeout,
+            provider_profile=_provider_profile(self._config.llm_provider_preset),
+            knowledge_db_path=snapshot.knowledge_db,
+            llm_config=llm_config,
+        )
+        return _CoreRuntime(
+            revision=snapshot.revision,
+            terms_db=snapshot.terms_db,
+            knowledge_db=snapshot.knowledge_db,
+            service=service,
+            translator=translator,
+            llm_config=llm_config,
+        )
+
+    async def _ensure_runtime(self) -> _CoreRuntime:
+        snapshot = self._bootstrap.snapshot()
+        if not snapshot.terms_ready:
+            raise ClientError(ERROR_NOT_CONFIGURED)
+        current = self._runtime
+        if current is not None and current.matches(snapshot):
+            return current
+        async with self._switch_lock:
+            snapshot = self._bootstrap.snapshot()
+            if not snapshot.terms_ready:
+                raise ClientError(ERROR_NOT_CONFIGURED)
+            current = self._runtime
+            if current is not None and current.matches(snapshot):
+                return current
+            try:
+                runtime = await self._build_runtime(snapshot)
+            except ClientError:
+                raise
+            except Exception as exc:  # one error shape reaches the UI
+                raise self._client_error(exc) from exc
+            self._runtime = runtime
+            if current is not None:
+                # Retire rather than close: a call already holding the old
+                # runtime finishes on it, and the last one closes it.
+                current.retired = True
+                await self._release(current)
+            return runtime
+
+    async def _release(self, runtime: _CoreRuntime) -> None:
+        async with self._counts_lock:
+            if not runtime.retired or runtime.in_flight > 0:
+                return
+        await runtime.close()
+
+    @contextlib.asynccontextmanager
+    async def _slot(self) -> AsyncIterator[_CoreRuntime]:
+        runtime = await self._ensure_runtime()
+        async with self._counts_lock:
+            runtime.in_flight += 1
+        try:
+            yield runtime
+        finally:
+            close = False
+            async with self._counts_lock:
+                runtime.in_flight -= 1
+                close = runtime.retired and runtime.in_flight == 0
+            if close:
+                await runtime.close()
+
+    # -- Context conversion ------------------------------------------------
+
+    @staticmethod
+    def _context_before(raw: Any) -> Any:
+        if not isinstance(raw, Mapping):
+            return None
+        source, target = raw.get("source"), raw.get("target")
+        if not isinstance(source, str) or not isinstance(target, str):
+            return None
+        if not source and not target:
+            return None
+        from wuwaterm.semantic_review import ContextBefore
+
+        return ContextBefore(source=source, target=target)
+
+    @staticmethod
+    def _precedents(raw: Any) -> tuple[Any, ...]:
+        if not raw:
+            return ()
+        from wuwaterm.semantic_review import Precedent
+
+        kept: list[Any] = []
+        for item in raw:
+            if not isinstance(item, Mapping):
+                continue
+            anchor = item.get("anchor")
+            if not isinstance(anchor, Mapping):
+                anchor = {}
+            kept.append(
+                Precedent(
+                    surface=str(item.get("surface", "")),
+                    choice=str(item.get("choice", "")),
+                    rendering=item.get("rendering"),
+                    snippet=str(item.get("snippet", "")),
+                    segment_index=int(anchor.get("segment_index", 0) or 0),
+                    source_start=int(anchor.get("source_start", 0) or 0),
+                    source_end=int(anchor.get("source_end", 0) or 0),
+                )
+            )
+        return tuple(kept)
+
+    def _translation_context(self, context: Mapping[str, Any] | None, text: str, to: str | None):
+        validated = dict(context) if context is not None else None
+        references = self._user_glossary_references(text, to)
+        if (validated is None or not validated) and not references:
+            return None
+        application = _application()
+        before = self._context_before((validated or {}).get("before"))
+        precedents = self._precedents((validated or {}).get("precedents"))
+        retrieval = (validated or {}).get("retrieval_mode") or "auto"
+        return application.TranslationContext(
+            before=before,
+            precedents=precedents,
+            user_glossary_references=references,
+            retrieval_mode=retrieval,
+        )
+
+    def _termbase_entries(self) -> list[Any]:
+        """The owner's termbase entries, reloaded when the file changes."""
+        if self._termbase_injected:
+            return self._termbase.entries if self._termbase is not None else []
+        path = termbase_path()
+        try:
+            stat = path.stat()
+            stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        except OSError:
+            stamp = None
+        if self._termbase is None or stamp != self._termbase_stamp:
+            self._termbase = TermbaseStore(path)
+            self._termbase_stamp = stamp
+        return self._termbase.entries
+
+    def _user_glossary_references(self, text: str, to: str | None) -> tuple[Any, ...]:
+        """Termbase hits as Core's non-binding glossary references.
+
+        The direction is the SOURCE side: English source for a translation
+        into Chinese, Chinese source otherwise.
+        """
+        try:
+            entries = self._termbase_entries()
+        except Exception:  # noqa: BLE001 - a broken termbase must not stop translation
+            return ()
+        if not entries or not text:
+            return ()
+        direction = "en" if to != "en" else "zh"
+        matches = match_termbase(entries, text, direction)
+        if not matches.matches:
+            return ()
+        from wuwaterm.termbase import UserGlossaryReference
+
+        return tuple(
+            UserGlossaryReference(
+                id=match.entry["id"],
+                source=match.entry["source"],
+                target=match.entry["target"],
+                direction=match.entry["direction"],
+                kind=match.entry["kind"],
+                note=match.entry["note"],
+            )
+            for match in matches.matches
+        )
+
+    # -- Translation -------------------------------------------------------
+
+    async def translate(
+        self,
+        text: str,
+        *,
+        to: str | None = None,
+        context: dict[str, Any] | None = None,
+        include_prompt_references: bool = False,
+    ) -> TranslationResult:
+        if to not in (None, "zh", "en"):
+            raise ClientError(ERROR_INVALID_REQUEST)
+        validated = validate_translation_context(context) if context is not None else None
+        application = _application()
+        async with self._slot() as runtime:
+            # Reading the termbase is file I/O; keep it off the event loop for
+            # the same reason every Core call is offloaded.
+            translation_context = await asyncio.to_thread(
+                self._translation_context, validated, text, to
+            )
+            job = application.TranslationJob(
+                text=text,
+                forced_to_chinese=True if to == "zh" else (False if to == "en" else None),
+                context=translation_context,
+            )
+            try:
+                outcome = await application.translate_request_async(
+                    runtime.service,
+                    runtime.translator,
+                    job,
+                    input_limit=application.LLM_INPUT_CHAR_LIMIT,
+                    retrieval_mode=(validated or {}).get("retrieval_mode") or "auto",
+                    llm_config=runtime.llm_config,
+                )
+            except Exception as exc:
+                raise self._client_error(exc) from exc
+            if outcome.failed:
+                raise ClientError(outcome.error_code or ERROR_UNKNOWN)
+            return TranslationResult(
+                kind=outcome.kind,
+                text=outcome.text,
+                direction=outcome.direction,
+                dictionary_miss=outcome.dictionary_miss,
+                request_id=_request_id(),
+                # The shared pipeline does not return a prompt-references
+                # payload; the capability is not announced either.
+                prompt_references=None,
+            )
+
+    # -- Dictionary lookups ------------------------------------------------
+
+    async def lookup_terms(self, query: str) -> TermsResult:
+        application = _application()
+        async with self._slot() as runtime:
+            try:
+                matches = await asyncio.to_thread(
+                    application.lookup_terms, runtime.service, query
+                )
+            except Exception as exc:
+                raise self._client_error(exc) from exc
+            return TermsResult(
+                query=query,
+                matches=tuple(
+                    TermMatch(
+                        zh=match.zh,
+                        en=match.en,
+                        category=match.category,
+                        score=match.score,
+                        reason=match.reason,
+                    )
+                    for match in matches
+                ),
+                request_id=_request_id(),
+            )
+
+    async def query_knowledge(
+        self,
+        query: str,
+        *,
+        top_k: int = DEFAULT_TOP_K,
+        categories: Sequence[str] | None = None,
+    ) -> KnowledgeQueryResponse:
+        request_model = KnowledgeQueryRequest.build(
+            query, top_k=top_k, categories=categories
+        )
+        application = _application()
+        async with self._slot() as runtime:
+            if not runtime.knowledge_ready:
+                raise ClientError(ERROR_KNOWLEDGE_UNAVAILABLE)
+            try:
+                result = await asyncio.to_thread(
+                    application.query_domain_knowledge,
+                    runtime.service,
+                    runtime.translator.knowledge_runtime,
+                    request_model.query,
+                    top_k=request_model.top_k,
+                    mode="lexical",
+                    categories=request_model.categories,
+                    hybrid_rag_available=False,
+                )
+            except Exception as exc:
+                raise self._client_error(exc) from exc
+            payload = self._knowledge_payload(result)
+        try:
+            return KnowledgeQueryResponse.from_json(
+                payload, query=request_model.query, top_k=request_model.top_k
+            )
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ClientError(ERROR_UNKNOWN) from exc
+
+    @staticmethod
+    def _knowledge_payload(result: Any) -> dict[str, Any]:
+        provenance = result.source_provenance
+        hits: list[dict[str, Any]] = []
+        for item in result.hits:
+            reason = item.match_reason
+            contexts = [
+                {
+                    "context_kind": context.context_kind,
+                    "source_file": context.source_file,
+                    "text_key": context.text_key,
+                    "zh_text": context.zh_text[:_MAX_KNOWLEDGE_CONTEXT_ZH],
+                    "en_text": context.en_text[:_MAX_KNOWLEDGE_CONTEXT_EN],
+                    "truncated": bool(context.truncated)
+                    or len(context.zh_text) > _MAX_KNOWLEDGE_CONTEXT_ZH
+                    or len(context.en_text) > _MAX_KNOWLEDGE_CONTEXT_EN,
+                }
+                for context in item.contexts[:_MAX_KNOWLEDGE_CONTEXTS]
+            ]
+            relations = [
+                {
+                    "relation_type": relation.relation_type,
+                    "direction": relation.direction,
+                    "related_entity_id": relation.related_entity_id,
+                    "related_zh": relation.related_zh,
+                    "related_en": relation.related_en,
+                    "source_file": relation.source_file,
+                    "evidence_key": relation.evidence_key,
+                }
+                for relation in item.relations[:_MAX_KNOWLEDGE_RELATIONS]
+            ]
+            hits.append(
+                {
+                    "entity_id": item.entity_id,
+                    "source_surface": item.source_surface,
+                    "zh": item.zh,
+                    "en": item.en,
+                    "entity_type": item.entity_type,
+                    "trust_tier": item.trust_tier,
+                    "retrieval_channel": item.retrieval_channel,
+                    "score": item.score,
+                    "context_gloss": item.context_gloss,
+                    "source_file": item.source_file,
+                    "source_id": item.source_id,
+                    "match_reason": {
+                        "primary_channel": reason.primary_channel,
+                        "channels": list(reason.channels),
+                        "evidence_kind": reason.evidence_kind,
+                        "matched_spans": [
+                            {"start": start, "end": end}
+                            for start, end in reason.matched_spans
+                        ],
+                        "graph_boosted": reason.graph_boosted,
+                        # The contract allows anchors only on a graph-boosted
+                        # hit; a non-boosted hit has none to explain.
+                        "anchor_entity_ids": (
+                            list(reason.anchor_entity_ids) if reason.graph_boosted else []
+                        ),
+                    },
+                    "contexts": contexts,
+                    "relations": relations,
+                    "lock_eligible": False,
+                }
+            )
+        return {
+            "request_id": _request_id(),
+            "knowledge_revision": result.knowledge_revision,
+            "mode_used": result.mode_used,
+            "hits": hits,
+            "source_provenance": {
+                "source_profile": provenance.source_profile,
+                "source_commit": provenance.source_commit,
+                "source_game_version": provenance.source_game_version,
+                "source_resource_version": provenance.source_resource_version,
+                "source_changelist": provenance.source_changelist,
+                "terms_db_revision": provenance.terms_db_revision,
+            },
+            "abstained": bool(result.abstained),
+            "decision_reason": result.decision_reason,
+        }
+
+    # -- Reviews -----------------------------------------------------------
+
+    async def review_pair(
+        self,
+        source: str,
+        target: str,
+        direction: str,
+        *,
+        alignments: list[dict[str, Any]] | None = None,
+        resolutions: list[dict[str, Any]] | None = None,
+        resolution_context: dict[str, str] | None = None,
+        review_version: str = "review-v2",
+        features: Any = (),
+    ) -> ReviewReport:
+        if resolutions and resolution_context is None:
+            raise ValueError("resolutions need a resolution_context")
+        application = _application()
+        v2 = review_version == "review-v2"
+        ambiguous = v2 and "ambiguous-mention-v1" in tuple(features or ())
+        async with self._slot() as runtime:
+            try:
+                report = await asyncio.to_thread(
+                    application.review_pair,
+                    runtime.service,
+                    source,
+                    target,
+                    direction,
+                    tuple(resolutions or ()),
+                    review_version=review_version,
+                    alignments=alignments,
+                    resolution_context=resolution_context,
+                    ambiguous_mentions=ambiguous,
+                )
+            except Exception as exc:
+                raise self._client_error(exc) from exc
+            body = application.project_review_report(
+                report,
+                _request_id(),
+                max_findings=application.REVIEW_DENSE_MAX_FINDINGS if v2 else application.REVIEW_MAX_FINDINGS,
+                include_reason=v2,
+            )
+        if not valid_report(body, source, target, v4=v2, v5=ambiguous):
+            raise ClientError(ERROR_UNKNOWN)
+        return body
+
+    async def structure_check(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not structure.valid_request(body):
+            raise ValueError("not a structure-check-v1 request")
+        application = _application()
+        segments = tuple(
+            application.StructureCheckSegment(
+                segment_id=segment.get("segment_id"),
+                source=segment["source"],
+                target=segment["target"],
+            )
+            for segment in body["segments"]
+        )
+        async with self._slot():
+            try:
+                results = await asyncio.to_thread(application.check_structure, segments)
+            except Exception as exc:
+                raise self._client_error(exc) from exc
+        payload = {
+            "request_id": _request_id(),
+            "check_version": structure.STRUCTURE_CHECK_VERSION,
+            "checks": list(structure.STRUCTURE_CHECKS),
+            "segments": [
+                {
+                    "index": result.index,
+                    "segment_id": result.segment_id,
+                    "findings": [
+                        {
+                            "rule_id": finding.rule_id,
+                            "source_span": _span(finding.source_span),
+                            "target_span": _span(finding.target_span),
+                        }
+                        for finding in result.findings
+                    ],
+                    "omitted_findings": result.omitted_findings,
+                    "layout": {
+                        "source_paragraphs": result.layout.source_paragraphs,
+                        "target_paragraphs": result.layout.target_paragraphs,
+                        "source_lines": result.layout.source_lines,
+                        "target_lines": result.layout.target_lines,
+                    },
+                }
+                for result in results
+            ],
+        }
+        if not structure.valid_response(payload, body):
+            raise ClientError(ERROR_UNKNOWN)
+        return payload
+
+    async def semantic_review(
+        self,
+        source: str,
+        target: str,
+        direction: str,
+        *,
+        explain_language: str = "zh",
+        before: dict[str, str] | None = None,
+        precedents: Any = (),
+    ) -> SemanticReviewReport:
+        application = _application()
+        from wuwaterm.semantic_review import SemanticReviewJob
+
+        job = SemanticReviewJob(
+            source=source,
+            target=target,
+            direction=direction,
+            explain_language=explain_language,
+            context_before=self._context_before(before),
+            precedents=self._precedents(precedents),
+        )
+        request_id = _request_id()
+        async with self._slot() as runtime:
+            try:
+                outcome = await application.semantic_review_async(
+                    runtime.service,
+                    runtime.translator,
+                    job,
+                    request_id=request_id,
+                    llm_config=runtime.llm_config,
+                )
+            except Exception as exc:
+                raise self._client_error(exc) from exc
+            if outcome.error_code is not None or outcome.body is None:
+                raise ClientError(outcome.error_code or ERROR_UNKNOWN)
+            body = outcome.body
+        if not valid_semantic_report(body, source, target):
+            raise ClientError(ERROR_UNKNOWN)
+        return body
+
+    async def review_targets(
+        self,
+        direction: str,
+        segments: Sequence[TargetedReviewSegment | Mapping[str, Any]],
+        *,
+        capabilities: Collection[str] | None = None,
+    ) -> TargetedReviewResult | None:
+        from .targeted_review import CAPABILITY_TARGETED_REVIEW
+
+        if capabilities is not None and CAPABILITY_TARGETED_REVIEW not in capabilities:
+            return None
+        body = build_targets_request(direction, segments)
+        application = _application()
+        core_segments = tuple(
+            application.TargetedReviewSegment(
+                segment_id=segment.get("segment_id"),
+                source=segment["source"],
+                target=segment["target"],
+            )
+            for segment in body["segments"]
+        )
+        async with self._slot() as runtime:
+            try:
+                targets = await asyncio.to_thread(
+                    application.select_review_targets,
+                    runtime.service,
+                    core_segments,
+                    direction,
+                )
+            except Exception as exc:
+                raise self._client_error(exc) from exc
+        payload = {
+            "request_id": _request_id(),
+            "targets_version": TARGETS_VERSION,
+            "reasons": list(TARGET_REASONS),
+            "segments_checked": len(core_segments),
+            "targets": [
+                {
+                    "index": target.index,
+                    "segment_id": target.segment_id,
+                    "priority": target.priority,
+                    "reasons": list(target.reasons),
+                }
+                for target in targets
+            ],
+        }
+        try:
+            return TargetedReviewResult.from_json(payload, request=body)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ClientError(ERROR_UNKNOWN) from exc
+
+    async def review_repair_preview(
+        self,
+        source: str,
+        target: str,
+        direction: str,
+        edit: TargetedRepairEdit | Mapping[str, Any],
+        *,
+        segment_id: str | None = None,
+        capabilities: Collection[str] | None = None,
+    ) -> TargetedRepairPreviewResult | None:
+        from .targeted_review import CAPABILITY_TARGETED_REPAIR
+
+        if capabilities is not None and CAPABILITY_TARGETED_REPAIR not in capabilities:
+            return None
+        _body, normalized = build_repair_preview_request(
+            source, target, direction, edit, segment_id=segment_id
+        )
+        application = _application()
+        span = normalized.target_span
+        core_edit = application.RepairEdit(
+            start=span.start,
+            end=span.end,
+            text=span.text,
+            replacement=normalized.replacement,
+        )
+        async with self._slot() as runtime:
+            try:
+                preview = await asyncio.to_thread(
+                    application.preview_targeted_repair,
+                    runtime.service,
+                    source,
+                    target,
+                    direction,
+                    core_edit,
+                )
+            except Exception as exc:
+                raise self._client_error(exc) from exc
+        payload = {
+            "request_id": _request_id(),
+            "repair_version": REPAIR_VERSION,
+            "segment_id": segment_id,
+            "repaired_target": preview.repaired_target,
+            "target_revision_before": preview.target_revision_before,
+            "target_revision_after": preview.target_revision_after,
+            "term_effect": preview.term_effect,
+            "structure_delta": {
+                "resolved_rules": list(preview.resolved_rules),
+                "introduced_rules": list(preview.introduced_rules),
+            },
+            "attribution_cleared": preview.attribution_cleared,
+            "safe_to_apply": preview.safe_to_apply,
+        }
+        try:
+            return TargetedRepairPreviewResult.from_json(
+                payload, target=target, edit=normalized, segment_id=segment_id
+            )
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ClientError(ERROR_UNKNOWN) from exc
+
+    # -- Service facts -----------------------------------------------------
+
+    async def get_meta(self) -> MetaResult:
+        application = _application()
+        async with self._slot() as runtime:
+            try:
+                metadata = await asyncio.to_thread(
+                    application.service_metadata, runtime.service
+                )
+            except Exception as exc:
+                raise self._client_error(exc) from exc
+            return MetaResult(
+                service_version=_core_version(),
+                api_version=LOCAL_API_VERSION,
+                schema_version=metadata.schema_version,
+                source_profile=metadata.source_profile,
+                source_commit=metadata.source_commit,
+                term_count=metadata.term_count,
+                llm_configured=runtime.llm_config is not None,
+                request_id=_request_id(),
+                source_game_version=metadata.source_game_version,
+            )
+
+    async def get_dictionary(self) -> DictionaryIdentityResult | None:
+        application = _application()
+        async with self._slot() as runtime:
+            try:
+                identity = await asyncio.to_thread(
+                    application.dictionary_identity, runtime.service
+                )
+            except Exception as exc:
+                raise self._client_error(exc) from exc
+        return DictionaryIdentityResult(
+            revision=identity.revision,
+            schema_version=identity.schema_version,
+            source_commit=identity.source_commit,
+            source_game_version=identity.source_game_version,
+            term_count=identity.term_count,
+            request_id=_request_id(),
+        )
+
+    async def get_capabilities(self) -> frozenset[str]:
+        application = _application()
+        async with self._slot() as runtime:
+            try:
+                capabilities = await asyncio.to_thread(
+                    application.service_capabilities,
+                    knowledge_retrieval_available=runtime.knowledge_ready,
+                    hybrid_rag_available=False,
+                    llm_config=runtime.llm_config,
+                )
+            except Exception as exc:
+                raise self._client_error(exc) from exc
+        return frozenset(capabilities) - _UNSERVED_CAPABILITIES
+
+    # -- Error mapping -----------------------------------------------------
+
+    @staticmethod
+    def _client_error(exc: BaseException) -> ClientError:
+        """One ``ClientError`` for every Core failure.
+
+        Core's contract error codes are the same enumerated strings this
+        client already mirrors in ``errors.py``; anything else (a broken
+        database, a programming error) is reported as ``unknown`` rather
+        than leaked as a traceback into a Qt callback.
+        """
+        from .errors import MESSAGE_BY_CODE
+
+        if isinstance(exc, ClientError):
+            return exc
+        code = getattr(exc, "code", None)
+        if isinstance(code, str) and code in MESSAGE_BY_CODE:
+            return ClientError(code)
+        return ClientError(ERROR_UNKNOWN)
+
+
+def _span(span: Any) -> dict[str, Any] | None:
+    if span is None:
+        return None
+    return {"start": span.start, "end": span.end, "text": span.text}
