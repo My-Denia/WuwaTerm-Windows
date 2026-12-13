@@ -165,8 +165,25 @@ def test_utf16_helpers_with_astral_and_crlf():
     assert seg.scalar_index(text, 5) == 4  # LF after CR
     assert seg.scalar_index(text, 7) == len(text)
     assert seg.scalar_index(text, 8) is None
+    assert seg.scalar_index(text, 1 << 80) is None
     assert seg.scalar_index(text, -1) is None
     for i in range(len(text) + 1):
         assert seg.scalar_index(text, seg.utf16_index(text, i)) == i
     with pytest.raises(IndexError):
         seg.utf16_index(text, len(text) + 1)
+
+
+def test_segmentation_uses_pinned_native_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
+    import _wuwaterm_text_kernel as kernel
+
+    assert seg.verify_native_kernel() == seg.KERNEL_SOURCE_COMMIT
+    assert kernel.SOURCE_COMMIT == seg.KERNEL_SOURCE_COMMIT
+    assert seg.segment_text("你好。")
+    assert seg.pair_segments("你好。", "Hello.")
+    assert seg.pair_segments_with_gaps("你好。", "Hello.")[1] == seg.SEGMENTATION_VERSION
+
+    with pytest.raises(RuntimeError, match="SOURCE_COMMIT mismatch"):
+        seg.verify_native_kernel("0" * 40)
+    monkeypatch.setattr(seg._native_kernel, "SOURCE_COMMIT", "0" * 40)
+    with pytest.raises(RuntimeError, match="SOURCE_COMMIT mismatch"):
+        seg.verify_native_kernel()
