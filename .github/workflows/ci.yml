@@ -7,6 +7,15 @@ name: CI
 # keeps its own full run. workflow_dispatch keeps a full run available for a
 # documentation commit that skipped its push run; release.yml accepts that run
 # through scripts/verify_ci_source.py.
+#
+# Pull requests additionally route by the behaviour they touch
+# (scripts/ci_route.py): pure controller/manuscript/contract changes run
+# only the ubuntu contract job, UI changes add Windows tests and
+# screenshots, service/config changes add Windows tests, and startup,
+# dependency or packaging changes (or anything unrecognised) run the full
+# lane including the packaged EXE self-check. Push and workflow_dispatch
+# always take the full lane, so a main run remains a release receipt with
+# every job successful, exactly as scripts/verify_ci_source.py requires.
 on:
   push:
     branches: [main]
@@ -30,6 +39,40 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  route:
+    name: Route CI lanes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      lane: ${{ steps.plan.outputs.lane }}
+      run_test: ${{ steps.plan.outputs.run_test }}
+      run_screenshots: ${{ steps.plan.outputs.run_screenshots }}
+      run_package: ${{ steps.plan.outputs.run_package }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Plan lanes for this event
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}/files" --paginate > "$RUNNER_TEMP/pr-files.json"
+            python3 scripts/ci_route.py "$RUNNER_TEMP/pr-files.json" >> "$GITHUB_OUTPUT"
+          else
+            echo "lane=full" >> "$GITHUB_OUTPUT"
+            echo "run_test=true" >> "$GITHUB_OUTPUT"
+            echo "run_screenshots=true" >> "$GITHUB_OUTPUT"
+            echo "run_package=true" >> "$GITHUB_OUTPUT"
+          fi
+          cat "$GITHUB_OUTPUT"
   pure:
     name: Pure manuscript contract
     runs-on: ubuntu-latest
@@ -47,9 +90,14 @@ jobs:
       - name: Resolve pinned Core, Web, and kernel sources
         id: pins
         run: |
-          echo "core=$(python -c 'import json; print(json.load(open("contracts/sources.json"))["core"]["commit"])')" >> "$GITHUB_OUTPUT"
-          echo "web=$(python -c 'import json; print(json.load(open("contracts/sources.json"))["web"]["commit"])')" >> "$GITHUB_OUTPUT"
-          echo "kernel=$(python -c 'import pathlib, re; m = re.search(r"^KERNEL_SOURCE_COMMIT\s*=\s*\"([0-9a-f]{40})\"", pathlib.Path("src/wuwaterm_client/segmentation.py").read_text(encoding="utf-8"), re.M); assert m; print(m.group(1))')" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          core=$(python -c 'import json; print(json.load(open("contracts/sources.json"))["core"]["commit"])')
+          web=$(python -c 'import json; print(json.load(open("contracts/sources.json"))["web"]["commit"])')
+          kernel=$(python -c 'import pathlib, re; m = re.search(r"^KERNEL_SOURCE_COMMIT\s*=\s*\"([0-9a-f]{40})\"", pathlib.Path("src/wuwaterm_client/segmentation.py").read_text(encoding="utf-8"), re.M); assert m; print(m.group(1))')
+          echo "core=$core" >> "$GITHUB_OUTPUT"
+          echo "web=$web" >> "$GITHUB_OUTPUT"
+          echo "kernel=$kernel" >> "$GITHUB_OUTPUT"
+          echo "contract pins: windows_sha=${{ github.sha }} core_sha=$core web_sha=$web kernel_sha=$kernel"
       - uses: actions/checkout@v7
         with:
           repository: My-Denia/WuwaTerm
@@ -88,9 +136,13 @@ jobs:
           WUWATERM_CONTRACTS_REQUIRED: '1'
         run: |
           python -c "import importlib.util as u; assert u.find_spec('PySide6') is None and u.find_spec('keyring') is None"
-          python -m pytest tests/test_document_controller.py tests/test_edit_transactions_contract.py tests/test_manuscript.py tests/test_manuscript_v3.py tests/test_manuscript_v4.py tests/test_manuscript_v5.py tests/test_layered_review_controller.py tests/test_structure_contract.py tests/test_segment_records.py tests/test_markdown_report.py tests/test_segmentation.py tests/test_semantic_contract.py tests/test_termbase_contract.py tests/test_pyinstaller_version_info.py
+          python -m pytest --durations=15 tests/test_document_controller.py tests/test_edit_transactions_contract.py tests/test_manuscript.py tests/test_manuscript_v3.py tests/test_manuscript_v4.py tests/test_manuscript_v5.py tests/test_layered_review_controller.py tests/test_structure_contract.py tests/test_segment_records.py tests/test_markdown_report.py tests/test_segmentation.py tests/test_semantic_contract.py tests/test_termbase_contract.py tests/test_pyinstaller_version_info.py
   windows:
     name: Windows build and contracts
+    needs: route
     uses: ./.github/workflows/windows-build.yml
     with:
       source_commit: ${{ github.sha }}
+      run_test: ${{ needs.route.outputs.run_test == 'true' }}
+      run_screenshots: ${{ needs.route.outputs.run_screenshots == 'true' }}
+      run_package: ${{ needs.route.outputs.run_package == 'true' }}

@@ -5,6 +5,21 @@ on:
       source_commit:
         required: true
         type: string
+      # Lane routing for pull requests (see scripts/ci_route.py). Defaults
+      # keep every caller that passes no routing — release.yml above all —
+      # on the full lane: native wheel, tests, screenshots and package.
+      run_test:
+        required: false
+        type: boolean
+        default: true
+      run_screenshots:
+        required: false
+        type: boolean
+        default: true
+      run_package:
+        required: false
+        type: boolean
+        default: true
 permissions:
   contents: read
 # Apply before every checkout, including the pinned external repositories.
@@ -17,6 +32,7 @@ env:
 jobs:
   native-wheel:
     name: native wheel
+    if: ${{ inputs.run_test || inputs.run_screenshots || inputs.run_package }}
     runs-on: windows-latest
     outputs:
       has_native_kernel: ${{ steps.pin.outputs.has_native_kernel }}
@@ -84,6 +100,7 @@ jobs:
 
   test:
     name: test (${{ matrix.shard }}/2)
+    if: ${{ inputs.run_test }}
     needs: native-wheel
     runs-on: windows-latest
     strategy:
@@ -106,42 +123,42 @@ jobs:
           with-contracts: 'true'
           use-cache: 'true'
           native-wheel-dir: ${{ needs.native-wheel.outputs.has_native_kernel == 'true' && format('{0}/native-wheel', runner.temp) || '' }}
+      - name: Print contract pins (windows, core, web, kernel)
+        shell: bash
+        env:
+          WINDOWS_SHA: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+          .venv/Scripts/python.exe - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+
+          pins = json.loads(pathlib.Path("contracts/sources.json").read_text(encoding="utf-8"))
+          text = pathlib.Path("src/wuwaterm_client/segmentation.py").read_text(encoding="utf-8")
+          m = re.search(r'^KERNEL_SOURCE_COMMIT\s*=\s*"([0-9a-f]{40})"', text, re.M)
+          kernel = m.group(1) if m else "none"
+          print(f"contract pins: windows_sha={os.environ['WINDOWS_SHA']} core_sha={pins['core']['commit']} web_sha={pins['web']['commit']} kernel_sha={kernel}")
+          PY
       - name: Complete desktop and cross-product suite (shard ${{ matrix.shard }}/2)
         shell: bash
         env:
           WUWATERM_CORE_ROOT: ${{ github.workspace }}/.contract-sources/core
           WUWATERM_WEB_ROOT: ${{ github.workspace }}/.contract-sources/web
           WUWATERM_CONTRACTS_REQUIRED: '1'
-          SHARD_INDEX: ${{ matrix.shard }}
-          SHARD_TOTAL: '2'
         run: |
           set -euo pipefail
-          .venv/Scripts/python.exe - <<'PY'
-          import os
-          import subprocess
-          import sys
-          from pathlib import Path
-
-          shard = int(os.environ["SHARD_INDEX"]) - 1
-          total = int(os.environ["SHARD_TOTAL"])
-          files = sorted(
-              (p.as_posix() for p in Path("tests").rglob("test_*.py")),
-              key=lambda p: (-Path(p).stat().st_size, p),
-          )
-          totals = [0] * total
-          buckets = [[] for _ in range(total)]
-          for path in files:
-              idx = min(range(total), key=totals.__getitem__)
-              buckets[idx].append(path)
-              totals[idx] += Path(path).stat().st_size
-          selected = buckets[shard]
-          assert selected, f"empty test shard {shard + 1}/{total}"
-          print(f"Shard {shard + 1}/{total}: {len(selected)}/{len(files)} test files ({totals[shard]} bytes)")
-          raise SystemExit(subprocess.call([sys.executable, "-m", "pytest", *selected]))
-          PY
+          # Weighted shards (scripts/ci_shards.py): test count priced by
+          # Qt/widget and subprocess use, not file bytes. The slowest-15
+          # durations line keeps the weights recalibratable from real runs.
+          selected=$(.venv/Scripts/python.exe scripts/ci_shards.py --shard "${{ matrix.shard }}" --total 2)
+          # Word splitting of $selected is intended: paths contain no spaces.
+          .venv/Scripts/python.exe -m pytest --durations=15 $selected
 
   screenshots:
     name: screenshots
+    if: ${{ inputs.run_screenshots }}
     needs: native-wheel
     runs-on: windows-latest
     steps:
@@ -184,6 +201,7 @@ jobs:
 
   package:
     name: package
+    if: ${{ inputs.run_package }}
     needs: native-wheel
     runs-on: windows-latest
     steps:
@@ -248,15 +266,37 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
-      - name: Verify all Windows jobs succeeded
+      - name: Verify all required Windows jobs succeeded
         env:
           NATIVE_WHEEL_RESULT: ${{ needs.native-wheel.result }}
           TEST_RESULT: ${{ needs.test.result }}
           SCREENSHOTS_RESULT: ${{ needs.screenshots.result }}
           PACKAGE_RESULT: ${{ needs.package.result }}
+          RUN_TEST: ${{ inputs.run_test }}
+          RUN_SCREENSHOTS: ${{ inputs.run_screenshots }}
+          RUN_PACKAGE: ${{ inputs.run_package }}
         run: |
           echo "native_wheel=$NATIVE_WHEEL_RESULT test=$TEST_RESULT screenshots=$SCREENSHOTS_RESULT package=$PACKAGE_RESULT"
-          test "$NATIVE_WHEEL_RESULT" = "success"
-          test "$TEST_RESULT" = "success"
-          test "$SCREENSHOTS_RESULT" = "success"
-          test "$PACKAGE_RESULT" = "success"
+          echo "required: test=$RUN_TEST screenshots=$RUN_SCREENSHOTS package=$RUN_PACKAGE"
+          check_required() {
+            name="$1"; result="$2"; required="$3"
+            if [ "$required" = "true" ]; then
+              if [ "$result" != "success" ]; then
+                echo "$name is required but ended as $result" >&2; exit 1
+              fi
+            else
+              # Routed out by the lane plan: skipped is the only expected
+              # outcome, and a success means the job ran anyway.
+              if [ "$result" != "skipped" ] && [ "$result" != "success" ]; then
+                echo "$name was not required but ended as $result" >&2; exit 1
+              fi
+            fi
+          }
+          native_required=false
+          if [ "$RUN_TEST" = "true" ] || [ "$RUN_SCREENSHOTS" = "true" ] || [ "$RUN_PACKAGE" = "true" ]; then
+            native_required=true
+          fi
+          check_required native_wheel "$NATIVE_WHEEL_RESULT" "$native_required"
+          check_required test "$TEST_RESULT" "$RUN_TEST"
+          check_required screenshots "$SCREENSHOTS_RESULT" "$RUN_SCREENSHOTS"
+          check_required package "$PACKAGE_RESULT" "$RUN_PACKAGE"
