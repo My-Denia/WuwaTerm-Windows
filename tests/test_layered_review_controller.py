@@ -20,7 +20,6 @@ from test_document_controller import BASIS, CANDIDATE, TERM, FakeClient, StubHos
 from wuwaterm_client import document_controller as dc
 from wuwaterm_client import segment_records as sr
 from wuwaterm_client import strings
-from wuwaterm_client.api import ApiClient
 from wuwaterm_client.errors import ERROR_INVALID_REQUEST, ClientError
 from wuwaterm_client.segmentation import GAP_SEGMENTATION_VERSION
 from wuwaterm_client.manuscript import (
@@ -83,15 +82,17 @@ def missing_number(seg: dict) -> list[dict]:
 
 def test_the_structure_check_runs_locally_with_zero_http_requests(monkeypatch: pytest.MonkeyPatch) -> None:
     async def scenario() -> None:
-        # Even offline (unconfigured ApiClient) or against a server without structure-check-v1,
+        # Even offline (unconfigured client) or against a server without structure-check-v1,
         # Layer 1 runs locally through _wuwaterm_text_kernel with zero HTTP requests.
-        offline_client = ApiClient(None)
+        offline_client = FakeClient(capabilities=())
+        offline_client.configured = False
         payload = empty_workfile()
         payload.update(source="价格是 100 元。", target="The price is 10 yuan.")
         controller, _, _ = make(offline_client, payload)
         assert not controller.structure_known_unavailable()
         assert controller.start_structure_check()
         await settle(controller)
+        assert offline_client.capability_calls == 0 and offline_client.structure_calls == []
         assert controller.structure.phase == "done"
         views = controller.structure_views()
         assert [v.flagged for v in views] == [True]
@@ -107,6 +108,26 @@ def test_the_structure_check_runs_locally_with_zero_http_requests(monkeypatch: p
         await settle(controller2)
         assert client2.capability_calls == 0 and client2.structure_calls == []
         assert controller2.structure.phase == "done"
+
+    asyncio.run(scenario())
+
+
+def test_local_native_structure_check_error_transitions_to_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(_segments):
+        raise RuntimeError("kernel failure")
+
+    monkeypatch.setattr(dc.structure.segmentation._native_kernel, "check_segments_batch", boom)
+
+    async def scenario() -> None:
+        client = FakeClient(capabilities=())
+        client.configured = False
+        controller, _, host = make(client, short_payload())
+        assert controller.start_structure_check()
+        await settle(controller)
+        assert controller.structure.phase == "failed"
+        assert controller.structure.error == ("kernel failure", None)
+        assert controller.structure_task is None
+        assert host.statuses[-1] == strings.MANUSCRIPT_L1_FAILED.format(reason="kernel failure")
 
     asyncio.run(scenario())
 

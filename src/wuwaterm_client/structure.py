@@ -592,7 +592,7 @@ def check_batch_native(body: Mapping[str, Any]) -> dict[str, Any] | None:
     out_segments: list[dict[str, Any]] = []
     for index, (seg, raw_report) in enumerate(zip(sent_segments, raw_reports, strict=True)):
         raw_findings, raw_layout = raw_report
-        kept = list(raw_findings)[:MAX_FINDINGS]
+        kept = raw_findings[:MAX_FINDINGS]
         findings = [
             {
                 "rule_id": str(rule_id),

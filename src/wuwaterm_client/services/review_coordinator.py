@@ -829,18 +829,7 @@ class ReviewCoordinator:
         self.cancel_structure_check()
         generation = self.structure_generation
         self.structure.phase, self.structure.error = "running", None
-        coro = self.run_structure_check(generation)
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            if not structure.native_check_available():
-                coro.close()
-                self.structure.phase = "idle"
-                return False
-            self.host.render_structure()
-            asyncio.run(coro)
-            return True
-        self.structure_task = asyncio.ensure_future(coro)
+        self.structure_task = asyncio.ensure_future(self.run_structure_check(generation))
         self.host.render_structure()
         return True
 
@@ -878,7 +867,7 @@ class ReviewCoordinator:
             self.structure.skipped = len(skipped)
             for body in batches:
                 if use_native:
-                    response = structure.check_batch_native(body)
+                    response = await asyncio.to_thread(structure.check_batch_native, body)
                     if response is None:
                         raise RuntimeError("native structure check became unavailable")
                 else:
@@ -918,6 +907,15 @@ class ReviewCoordinator:
                     self.structure.phase = "failed"
                     self.structure.error = (exc.message, exc.request_id)
                     status_note = strings.MANUSCRIPT_L1_FAILED.format(reason=exc.message)
+        except (ValueError, RuntimeError) as exc:
+            if generation == self.structure_generation:
+                if self._structure_snapshot() != snapshot:
+                    status_note = self._abort_stale_structure_check()
+                else:
+                    reason = str(exc) or strings.ERROR_MSG_UNKNOWN
+                    self.structure.phase = "failed"
+                    self.structure.error = (reason, None)
+                    status_note = strings.MANUSCRIPT_L1_FAILED.format(reason=reason)
         except asyncio.CancelledError:
             if generation == self.structure_generation:
                 self.structure.phase = "idle"

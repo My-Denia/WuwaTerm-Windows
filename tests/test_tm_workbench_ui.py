@@ -305,82 +305,90 @@ def test_a_segment_with_only_a_translation_is_not_read_as_a_broken_memory(qapp, 
 
 def test_consecutive_untranslated_segments_are_filled_in_document_order(qapp, memory) -> None:
     """Two empty targets at one offset: the later translation can sort first."""
-    source = "First line. Second line. Third line."
-    target = "甲句。"
-    alignments = alignments_for(source, target, [("First line.", "甲句。"), ("Second line.", ""),
-                                                 ("Third line.", "")])
-    memory.add("First line.", "甲句。", "en", next_source="Second line.", origin="human_confirmed",
-               terms_db_revision=REVISION)
-    memory.add("Second line.", "zulu.", "en", prev_source="First line.", next_source="Third line.",
-               origin="human_confirmed", terms_db_revision=REVISION)
-    memory.add("Third line.", "alpha.", "en", prev_source="Second line.", origin="human_confirmed",
-               terms_db_revision=REVISION)
-    view = ManuscriptView(ApiClient(None), translation_memory=memory)
-    try:
-        view._record_live_review_dictionary({"revision": REVISION})
-        install(view, source, target, alignments=alignments)
-        view._check_memory_reuse()
-        assert view.tm_panel.summary.fillable == 2
-        view._fill_from_memory()
-        # Both segments are empty at target offset 3; the text must follow the
-        # source order, not the translations' alphabetical order.
-        assert view._payload["target"] == "甲句。zulu.alpha."
-        view._refresh_derived()
-        filled = view._payload["alignments"]
-        assert [entry["target"]["text"] for entry in filled] == ["甲句。", "zulu.", "alpha."]
-        assert all(entry["target"] is not None for entry in filled)
-        assert "needs_manual_split" not in [pair.status for pair in view._current_pairs()]
-        # One edit step: undo puts the single translated paragraph back.
-        view.target_edit.setFocus()
-        QTest.keyClick(view.target_edit, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
-        assert view._payload["target"] == target
-    finally:
-        view.close()
+    async def scenario() -> None:
+        source = "First line. Second line. Third line."
+        target = "甲句。"
+        alignments = alignments_for(source, target, [("First line.", "甲句。"), ("Second line.", ""),
+                                                     ("Third line.", "")])
+        memory.add("First line.", "甲句。", "en", next_source="Second line.", origin="human_confirmed",
+                   terms_db_revision=REVISION)
+        memory.add("Second line.", "zulu.", "en", prev_source="First line.", next_source="Third line.",
+                   origin="human_confirmed", terms_db_revision=REVISION)
+        memory.add("Third line.", "alpha.", "en", prev_source="Second line.", origin="human_confirmed",
+                   terms_db_revision=REVISION)
+        view = ManuscriptView(ApiClient(None), translation_memory=memory)
+        try:
+            view._record_live_review_dictionary({"revision": REVISION})
+            install(view, source, target, alignments=alignments)
+            view._check_memory_reuse()
+            assert view.tm_panel.summary.fillable == 2
+            view._fill_from_memory()
+            # Both segments are empty at target offset 3; the text must follow the
+            # source order, not the translations' alphabetical order.
+            assert view._payload["target"] == "甲句。zulu.alpha."
+            view._refresh_derived()
+            filled = view._payload["alignments"]
+            assert [entry["target"]["text"] for entry in filled] == ["甲句。", "zulu.", "alpha."]
+            assert all(entry["target"] is not None for entry in filled)
+            assert "needs_manual_split" not in [pair.status for pair in view._current_pairs()]
+            # One edit step: undo puts the single translated paragraph back.
+            view.target_edit.setFocus()
+            QTest.keyClick(view.target_edit, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+            assert view._payload["target"] == target
+        finally:
+            view.close()
+            await asyncio.sleep(0)
+
+    asyncio.run(scenario())
 
 
 def test_filling_keeps_every_reviewed_segment_span_on_its_own_text(qapp, memory) -> None:
     """Four segments, translated and untranslated alternating: the semantic
     session's spans must land on the same text after two insertions."""
-    source = "Alpha line. Beta line. Gamma line. Delta line. Epsilon line."
-    target = "甲句。丙句。戊句。"
-    alignments = alignments_for(source, target, [("Alpha line.", "甲句。"), ("Beta line.", ""),
-                                                 ("Gamma line.", "丙句。"), ("Delta line.", ""),
-                                                 ("Epsilon line.", "戊句。")])
-    memory.add("Beta line.", "zulu.", "en", prev_source="Alpha line.", next_source="Gamma line.",
-               origin="human_confirmed", terms_db_revision=REVISION)
-    memory.add("Delta line.", "alpha.", "en", prev_source="Gamma line.", next_source="Epsilon line.",
-               origin="human_confirmed", terms_db_revision=REVISION)
-    view = ManuscriptView(ApiClient(None), translation_memory=memory)
-    try:
-        view._record_live_review_dictionary({"revision": REVISION})
-        install(view, source, target, alignments=alignments)
-        pairs = view._current_pairs()
-        assert [pair.status for pair in pairs] == [
-            "ready", "untranslated", "ready", "untranslated", "ready"]
-        results = []
-        for index in (0, 2, 4):
-            pair = pairs[index]
-            result = SegmentResult(
-                sent_source=source[pair.source.core_start:pair.source.core_end],
-                sent_target=target[pair.target.core_start:pair.target.core_end],
-                source_core=(pair.source.core_start, pair.source.core_end),
-                target_core=(pair.target.core_start, pair.target.core_end),
-                hard_cut=pair.hard_cut, report=None, index=index)
-            view._controller.session.add(result)
-            results.append(result)
-        view._check_memory_reuse()
-        assert view.tm_panel.summary.fillable == 2
-        view._fill_from_memory()
-        assert view._payload["target"] == "甲句。zulu.丙句。alpha.戊句。"
-        # Every reviewed span lies on its own translation in the new text.
-        for result, text in zip(results, ("甲句。", "丙句。", "戊句。")):
-            start, end = result.target_core
-            assert view._payload["target"][start:end] == text
-            assert result.invalid is False
-        assert view._payload["alignments"][1]["target"]["text"] == "zulu."
-        assert view._payload["alignments"][3]["target"]["text"] == "alpha."
-    finally:
-        view.close()
+    async def scenario() -> None:
+        source = "Alpha line. Beta line. Gamma line. Delta line. Epsilon line."
+        target = "甲句。丙句。戊句。"
+        alignments = alignments_for(source, target, [("Alpha line.", "甲句。"), ("Beta line.", ""),
+                                                     ("Gamma line.", "丙句。"), ("Delta line.", ""),
+                                                     ("Epsilon line.", "戊句。")])
+        memory.add("Beta line.", "zulu.", "en", prev_source="Alpha line.", next_source="Gamma line.",
+                   origin="human_confirmed", terms_db_revision=REVISION)
+        memory.add("Delta line.", "alpha.", "en", prev_source="Gamma line.", next_source="Epsilon line.",
+                   origin="human_confirmed", terms_db_revision=REVISION)
+        view = ManuscriptView(ApiClient(None), translation_memory=memory)
+        try:
+            view._record_live_review_dictionary({"revision": REVISION})
+            install(view, source, target, alignments=alignments)
+            pairs = view._current_pairs()
+            assert [pair.status for pair in pairs] == [
+                "ready", "untranslated", "ready", "untranslated", "ready"]
+            results = []
+            for index in (0, 2, 4):
+                pair = pairs[index]
+                result = SegmentResult(
+                    sent_source=source[pair.source.core_start:pair.source.core_end],
+                    sent_target=target[pair.target.core_start:pair.target.core_end],
+                    source_core=(pair.source.core_start, pair.source.core_end),
+                    target_core=(pair.target.core_start, pair.target.core_end),
+                    hard_cut=pair.hard_cut, report=None, index=index)
+                view._controller.session.add(result)
+                results.append(result)
+            view._check_memory_reuse()
+            assert view.tm_panel.summary.fillable == 2
+            view._fill_from_memory()
+            assert view._payload["target"] == "甲句。zulu.丙句。alpha.戊句。"
+            # Every reviewed span lies on its own translation in the new text.
+            for result, text in zip(results, ("甲句。", "丙句。", "戊句。")):
+                start, end = result.target_core
+                assert view._payload["target"][start:end] == text
+                assert result.invalid is False
+            assert view._payload["alignments"][1]["target"]["text"] == "zulu."
+            assert view._payload["alignments"][3]["target"]["text"] == "alpha."
+        finally:
+            view.close()
+            await asyncio.sleep(0)
+
+    asyncio.run(scenario())
 
 
 # -- adopting a candidate into an untranslated segment ----------------------------
@@ -608,40 +616,50 @@ def test_the_manager_dialog_writes_the_file_the_panel_reads(qapp, memory) -> Non
 
 
 def test_the_reuse_check_counts_fresh_stale_and_unmatched_segments(qapp, memory) -> None:
-    source = "First line. Second line. Third line, +2."
-    target = "甲句。"
-    alignments = alignments_for(source, target, [("First line.", "甲句。"), ("Second line.", ""),
-                                                 ("Third line, +2.", "")])
-    memory.add("First line.", "甲句。", "en", next_source="Second line.", origin="human_confirmed",
-               terms_db_revision=REVISION)
-    memory.add("Second line.", "乙句。", "en", prev_source="First line.", next_source="Third line, +2.",
-               origin="human_confirmed", terms_db_revision=REVISION)
-    memory.add("Third line, +5.", "丙句，+5。", "en", prev_source="Second line.", origin="human_confirmed",
-               terms_db_revision=REVISION)
-    view = ManuscriptView(ApiClient(None), translation_memory=memory)
-    try:
-        view._record_live_review_dictionary({"revision": REVISION})
-        install(view, source, target, alignments=alignments)
-        view._check_memory_reuse()
-        summary = view.tm_panel.summary
-        assert summary is not None
-        # The first two match with their neighbours and verified revision; the third only references.
-        assert (summary.fresh, summary.stale, summary.unmatched) == (2, 1, 0)
-        assert summary.fillable == 1
-        assert view.status_label.text() == strings.TM_PANEL_CHECK_SUMMARY.format(fresh=2, stale=1, unmatched=0)
-        assert view.tm_panel.fill_button.text() == strings.TM_PANEL_CHECK_FILL.format(n=1)
+    async def scenario() -> None:
+        source = "First line. Second line. Third line, +2."
+        target = "甲句。"
+        alignments = alignments_for(source, target, [("First line.", "甲句。"), ("Second line.", ""),
+                                                     ("Third line, +2.", "")])
+        memory.add("First line.", "甲句。", "en", next_source="Second line.", origin="human_confirmed",
+                   terms_db_revision=REVISION)
+        memory.add("Second line.", "乙句。", "en", prev_source="First line.", next_source="Third line, +2.",
+                   origin="human_confirmed", terms_db_revision=REVISION)
+        memory.add("Third line, +5.", "丙句，+5。", "en", prev_source="Second line.", origin="human_confirmed",
+                   terms_db_revision=REVISION)
+        view = ManuscriptView(ApiClient(None), translation_memory=memory)
+        try:
+            view._record_live_review_dictionary({"revision": REVISION})
+            install(view, source, target, alignments=alignments)
+            view._check_memory_reuse()
+            summary = view.tm_panel.summary
+            assert summary is not None
+            # The first two match with their neighbours and verified revision; the third only references.
+            assert (summary.fresh, summary.stale, summary.unmatched) == (2, 1, 0)
+            assert summary.fillable == 1
+            assert view.status_label.text() == strings.TM_PANEL_CHECK_SUMMARY.format(fresh=2, stale=1, unmatched=0)
+            assert view.tm_panel.fill_button.text() == strings.TM_PANEL_CHECK_FILL.format(n=1)
 
-        # Filling writes the one empty target, as one edit that undo takes back,
-        # and starts local Layer 1 check even when unconfigured.
-        view._fill_from_memory()
-        assert view._payload["target"] == "甲句。乙句。"
-        assert view.status_label.text() == strings.TM_PANEL_CHECK_FILLED_CHECKING.format(n=1)
-        assert view._controller.structure.phase == "done"
-        view.target_edit.setFocus()
-        QTest.keyClick(view.target_edit, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
-        assert view._payload["target"] == target
-    finally:
-        view.close()
+            # Filling writes the one empty target, as one edit that undo takes back,
+            # and schedules local Layer 1 check asynchronously even when unconfigured.
+            view._fill_from_memory()
+            assert view._payload["target"] == "甲句。乙句。"
+            assert view.status_label.text() == strings.TM_PANEL_CHECK_FILLED_CHECKING.format(n=1)
+            assert view._controller.structure.phase == "running"
+            task = view._controller.structure_task
+            assert task is not None
+            await task
+            assert view._controller.structure.phase == "done"
+            assert view.status_label.text() == strings.MANUSCRIPT_L1_SUMMARY.format(
+                checked=2, segments=1, count=1
+            )
+            view.target_edit.setFocus()
+            QTest.keyClick(view.target_edit, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+            assert view._payload["target"] == target
+        finally:
+            view.close()
+
+    asyncio.run(scenario())
 
 
 def test_the_reuse_check_writes_nothing_while_it_counts(qapp, memory) -> None:
