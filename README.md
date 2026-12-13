@@ -1,15 +1,23 @@
 # WuwaTerm 桌面客户端
 
-面向 Windows 的鸣潮术语与双语稿件工作台。本地编辑和文件保存不需要服务连接；
-查词、翻译和术语审校调用 HTTP 接口，词典查找、方向判定以及翻译流水线不会在客户端重新实现。
+面向 Windows 的鸣潮术语与双语稿件工作台。本地编辑和文件保存不需要服务连接。
+默认是**单机直连模式**：不需要自建服务器——填入你自己的 LLM API Key（兼容 OpenAI 接口的模型端点），
+程序用内嵌的共享 Core 引擎与本地官方词库完成查词、翻译与审校，首次引导会顺带把本地词库初始化好。
+也可以切换到**远程模式**，连接你自托管的 Core HTTP API v1 服务器（服务器地址 + 设备令牌一步配对）。
+两种模式共用同一套工作台，可在程序内直接热切换；词典查找、方向判定以及翻译流水线不在客户端重新实现——
+单机模式委托给内嵌的共享 Core 引擎，远程模式通过 HTTP API 调用服务端同一套流水线。
 
-这是独立的 Windows 产品仓库，不属于服务端 wheel，也不发布到包索引。运行时通过 HTTP API 使用服务，客户端不安装服务端翻译规则。
+这是独立的 Windows 产品仓库，不属于服务端 wheel，也不发布到包索引。单机模式内嵌的 Core 引擎按固定的
+Core 提交构建并打进发布包；客户端自身不安装服务端翻译规则之外的任何词库，本地词库数据由程序在本机
+生成和维护（见「获取与运行」）。
 
 界面语言是中文,且只有中文。
 
 ## 版本与接口兼容
 
-当前版本 **0.14.0**（下载步骤以它为例；历次已发布版本的发布日期与资产见下文「发布」一节的发布记录）。客户端有自己的版本号，与服务端的版本号分开走。自 `0.7.0` 以来新增：
+当前版本 **0.15.0**（下载步骤以它为例；历次已发布版本的发布日期与资产见下文「发布」一节的发布记录）。客户端有自己的版本号，与服务端的版本号分开走。自 `0.7.0` 以来新增：
+
+- **0.15.0**（#98、#99）：新增单机直连模式（默认，无需自建服务器）——把与 HTTP 服务共享的 Core 引擎内嵌进客户端，在本机用版本化本地词库（`%APPDATA%\WuwaTerm\data\`）完成查词、翻译与审校，只有需要模型的步骤才请求你填写的 LLM API（#98）；补齐首次引导与设置：可选模型厂商预设、填写并测试模型 API Key、自动准备本地官方词库，也可手动导入已有的 `terms.db`，并支持单机/远程两种模式在工作台内热切换（#99）。同步把内嵌 Core 与契约 pin 更新至 Core `v0.23.1`（`8f320d5a9dc5102175bb268a2b454a4431e54d02`，带入 #508 的 protected 文本修复与 #510 的清理）。
 
 - **0.14.0**（#93–#95）：未配置或缺少设备令牌时在工作台展示内联连接引导卡，并提供含连接测试的一步式 Core 服务器地址与设备令牌配对向导，保留「暂不连接」离线编辑（#93）；接入共享 Core Rust 原生文本内核 `_wuwaterm_text_kernel` 负责 `segmentation-v1` / `segmentation-v1-gaps` 与 UTF-16 坐标转换（#94），并将 Layer 1 确定性结构核查（`structure-check-v1`）下沉至本机执行（0 HTTP 请求、离线可用、不消耗审校额度），同步修复 `build.ps1` 与构建文档的 PowerShell 通配符传参（#95）；将 `KERNEL_SOURCE_COMMIT` 与 `cp311-abi3-win_amd64` wheel 安装指引对齐至 Core `v0.23.0`（`42c113a4a90bc3582a7a8d428fd315bf776b25e5`）。
 
@@ -22,9 +30,9 @@
 - **0.7.1**（#58、#59）：修复打开稿件后无改动保存丢失 `progress.current` 的问题。
 - **0.7.0**（#51–#55）：编辑正文时只让被改动波及的段落对应失效，撤销保留最近 50 步；两侧编辑器同步滚动、键盘导航、光标跟随、五种审校状态图标与底部状态栏；本机术语表「我的术语(参考)」（`wuwaterm-termbase-v1`）；稿件格式 `wuwaterm-manuscript-v5`、缺口配对 `segmentation-v1-gaps`、按需运行的格式与数字核查（`structure-check-v1`）以及单独列出的「可能是角色名的单字」（`ambiguous-mention-v1`）。
 
-`contracts/sources.json` 固定的契约源码现为 Core `0.23.0` 发布准备提交（`42c113a4`）与 Web `0.9.1` 的发布提交（`0f220b3f`）。Core 这一跳只改动了 `docs/api/openapi.json` 的字节，`/v1/*` 这组路径和下述 `api_version` 不变，也没有删除或改动在用的响应结构。稿件格式在 `v1` 至 `v4` 之外新增 `v5`，0.6.6 打不开 v5 稿件。
+`contracts/sources.json` 固定的契约源码现为 Core `0.23.1` 发布准备提交（`8f320d5a`）与 Web `0.9.1` 的发布提交（`0f220b3f`）。Core 这一跳在固定契约文件里只改动了 `docs/api/openapi.json` 的字节（版本号与接口说明文字），`/v1/*` 这组路径和下述 `api_version` 不变，也没有删除或改动在用的响应结构；内嵌 Core 引擎同时带入 Core `v0.23.1` 的 #508 protected 文本修复与 #510 清理。稿件格式在 `v1` 至 `v4` 之外新增 `v5`，0.6.6 打不开 v5 稿件。
 
-这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
+单机直连模式不经过这组 HTTP 接口：查词、翻译与审校由内嵌的共享 Core 引擎在本机完成，只有需要模型的步骤会请求你在引导或设置里填写的 LLM 端点。远程模式下，这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
 `GET /v1/meta` 回复里的 `api_version` 字段。稿件审校还需要服务端支持 `review-v2`;语义审校和翻译
 上下文只在 `GET /v1/capabilities` 列出时使用。Web 稿件互通使用 `wuwaterm-manuscript-v1`,有语义
 数据时使用 `wuwaterm-manuscript-v2`;v2 稿件需要包含语义审校的 Web 版本才能打开。长稿件(任一侧
@@ -52,11 +60,11 @@
 
 可从 [WuwaTerm Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载便携压缩包及同次发布的 `SHA256SUMS`；也可按下文自行构建。
 
-1. 下载对应版本的便携压缩包（例如 `WuwaTerm-0.14.0-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
+1. 下载对应版本的便携压缩包（例如 `WuwaTerm-0.15.0-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
 2. 核对校验和，再解压：
 
 ```powershell
-Get-FileHash .\WuwaTerm-0.14.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\WuwaTerm-0.15.0-windows-x64.zip -Algorithm SHA256
 ```
 
    将输出与 `SHA256SUMS` 中该文件的哈希比对，不一致时不要解压。
@@ -65,9 +73,10 @@ Get-FileHash .\WuwaTerm-0.14.0-windows-x64.zip -Algorithm SHA256
    它是便携版,不写注册表,也没有安装程序;整个目录就是这个程序。
    但删掉这个目录并不等于删干净:设置文件留在 `%APPDATA%\WuwaTerm\config.json`,
    未保存稿件的恢复草稿留在 `%APPDATA%\WuwaTerm\recovery\draft.json`,
-   设备令牌留在 Windows 凭据管理器里,每个服务器地址(协议、主机和端口)各一条。要彻底移除,
+   单机模式的本地词库留在 `%APPDATA%\WuwaTerm\data\`(见下文),
+   设备令牌与模型 API Key 留在 Windows 凭据管理器里(设备令牌每个服务器地址一条,模型 API Key 按端点域名隔离)。要彻底移除,
    先在程序里对用过的每个服务器地址执行「设置 → 遗忘令牌」(或从凭据管理器删除所有 WuwaTerm 条目),
-   再删掉那个设置文件和 `recovery` 目录,最后删目录。
+   再删掉那个设置文件、`data` 目录和 `recovery` 目录,最后删目录。
 4. 运行目录里的 `WuwaTerm.exe`。
 
 **这个程序没有代码签名。** 首次运行时 Windows SmartScreen 会弹出一块蓝色提示,
@@ -75,7 +84,10 @@ Get-FileHash .\WuwaTerm-0.14.0-windows-x64.zip -Algorithm SHA256
 能靠改代码消除的提示:消除它需要一张付费的代码签名证书,而这是个业余项目,没有买。
 如果你不接受这一点,请按下文「构建」在本机自行构建。
 
-启动后可直接编辑、保存和重开本地稿件。在线查词、翻译和审校需要在设置中配置两样东西，均由服务运营方提供：
+启动后可直接编辑、保存和重开本地稿件。首次启动的引导会让你选择运行模式，两种模式共用同一套工作台，随时可以在工作台（状态栏模式入口）或设置里互相切换，切换后上一个模式的状态与缓存结果会清除，本地稿件、翻译记忆和「我的术语(参考)」不受影响：
+
+- **单机直连模式（默认，无需自建服务器）**：在引导里选择模型厂商预设（或自定义的兼容 OpenAI 接口端点）、填写模型 API Key 与模型名称，测试连通后程序会下载并构建本地官方词库——词典先就绪可用，知识库随后补齐，构建中断也不会留下一个用一半的词库。本地词库保存在 `%APPDATA%\WuwaTerm\data\`：当前修订的 `terms.db`、`knowledge.db` 和来源快照位于 `revisions\<来源提交>\` 子目录，`active.json` 指向当前修订；这里的数据库是程序生成的派生数据，不在发布包里。手头已有现成的 `terms.db` 时，可在「设置 → 本地词库」点「导入外部 terms.db…」手动导入：程序会先用 Core 自己的读取器校验该文件，再以只读方式复制成一个新修订，绝不修改源文件。模型 API Key 与设备令牌一样保存在 Windows 凭据管理器里，按端点域名隔离，不写入明文配置文件或日志；只有需要模型的翻译、审校步骤会把文本发往你填写的模型端点，词典命中不调用模型。
+- **远程模式（连接自托管 Core 服务器）**：在设置中配置两样东西，均由服务运营方提供，一步配对（引导里含连接测试，保留「暂不连接」离线编辑）：
 
 - **服务器地址**:已发布服务的基地址(`https://<主机名>[/<路径前缀>]`);如果服务就跑在你自己这台
   电脑上,则填 `http://127.0.0.1:8788`。规则见下文「配置服务器地址」。
@@ -87,7 +99,9 @@ Get-FileHash .\WuwaTerm-0.14.0-windows-x64.zip -Algorithm SHA256
 
 ## 它能做什么
 
-以下为 0.14.0 的能力;0.3.0 及更早的客户端包不含稿件内语义审校、翻译上下文与分段审校,请以对应发布说明为准。
+以下为 0.15.0 的能力;0.3.0 及更早的客户端包不含稿件内语义审校、翻译上下文与分段审校,请以对应发布说明为准。
+
+- **两种运行模式**：单机直连模式（默认）用内嵌的共享 Core 引擎和 `%APPDATA%\WuwaTerm\data\` 下的本地词库在本机查词、翻译与审校，只把需要模型的步骤发往你自己填写的 LLM API；远程模式通过 HTTP API 连接自托管的 Core 服务器（下述 `POST /v1/*`、`GET /v1/*` 条目即远程模式的接口）。两种模式可在工作台内热切换，本地稿件与本机数据不随切换丢失。
 
 - 通过共享的「词典优先」流水线翻译文本(`POST /v1/translations`),方向可自动判定,
   也可强制指定。
@@ -591,7 +605,7 @@ Windows 凭据,找到 WuwaTerm 条目并删除(每个服务器地址一条)。
 - `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：先从固定 Core 提交编译并安装 `_wuwaterm_text_kernel`，再运行固定的 Core、Web 源码下的纯稿件与契约测试文件。
 - `Windows build and contracts`（`windows-build.yml`）：由 `native-wheel` 从固定 Core 提交构建并校验 `_wuwaterm_text_kernel` wheel，随后并行运行 `test (1/2)` 与 `test (2/2)`（`windows-latest`、`uv sync --locked`、安装原生内核 wheel 与完整 `pytest` 套件）、`screenshots`（离屏工作台截图）、`package`（`uv build --no-cache` 与制品检查、`build.ps1` PyInstaller 打包、ZIP 校验与解压自检、构建残留检查），并由汇总门禁 `build and test` 确认全部通过。
 
-下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再安装匹配的共享原生文本内核 `_wuwaterm_text_kernel`（`uv sync --locked` 不会从 PyPI 安装该原生扩展，固定 Core 提交见 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `42c113a4a90bc3582a7a8d428fd315bf776b25e5`）：
+下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再安装匹配的共享原生文本内核 `_wuwaterm_text_kernel`（`uv sync --locked` 不会从 PyPI 安装该原生扩展，固定 Core 提交见 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `8f320d5a9dc5102175bb268a2b454a4431e54d02`）：
 
 ```powershell
 uv sync --locked --python 3.12 --extra dev --extra build
@@ -599,7 +613,7 @@ uv sync --locked --python 3.12 --extra dev --extra build
 
 接着二选一安装匹配的 `cp311-abi3-win_amd64` wheel 并校验 `SOURCE_COMMIT`：
 
-1. 从对应 Core Release（`My-Denia/WuwaTerm` `v0.23.0`）直接下载预编译的 `wuwaterm_text_kernel-0.1.0-cp311-abi3-win_amd64.whl`（SHA-256 `e156a4a913c3b35f769a91c0b2a79a04b14d73ae8b611adcb4496c67c2999083`）并安装：
+1. 从对应 Core Release（`My-Denia/WuwaTerm` `v0.23.1`）直接下载预编译的 `wuwaterm_text_kernel-0.1.0-cp311-abi3-win_amd64.whl`（SHA-256 `6838b2f706ff933f643ab6e67e005bb1d436ad7bc88008728a9ead2055fa2fe3`）并安装：
 
 ```powershell
 uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .\wuwaterm_text_kernel-*-cp311-abi3-win_amd64.whl).FullName
@@ -609,18 +623,18 @@ uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Ge
 
 ```powershell
 git clone --no-checkout https://github.com/My-Denia/WuwaTerm .kernel-source\core
-git -C .kernel-source\core checkout 42c113a4a90bc3582a7a8d428fd315bf776b25e5
-$env:WUWATERM_KERNEL_SOURCE_COMMIT = "42c113a4a90bc3582a7a8d428fd315bf776b25e5"
+git -C .kernel-source\core checkout 8f320d5a9dc5102175bb268a2b454a4431e54d02
+$env:WUWATERM_KERNEL_SOURCE_COMMIT = "8f320d5a9dc5102175bb268a2b454a4431e54d02"
 uv run --no-project --python 3.12 --with maturin==1.16.0 maturin build --locked --release --manifest-path .kernel-source\core\crates\wuwaterm-text-kernel-py\Cargo.toml --interpreter .venv\Scripts\python.exe --out .kernel-source\wheels
 uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .kernel-source\wheels\wuwaterm_text_kernel-*-cp311-abi3-win_amd64.whl).FullName
 ```
 
 安装完成后校验版本一致性，再运行测试与打包：
 
-单机模式还内嵌同一版本的共享 Core 引擎 `wuwaterm`。CI 的 `native-wheel` 作业从同一个固定 Core 提交构建纯 Python wheel 并注入环境；手工复现时从 Core `v0.23.0` Release 下载 `wuwaterm-0.23.0-py3-none-any.whl`（SHA-256 `1d09f63e0236153c5d55b1675e83f2ad2f3ad8b4178aa3cda66a7b66461fa2ca`）后安装：
+单机模式还内嵌同一版本的共享 Core 引擎 `wuwaterm`。CI 的 `native-wheel` 作业从同一个固定 Core 提交构建纯 Python wheel 并注入环境；手工复现时从 Core `v0.23.1` Release 下载 `wuwaterm-0.23.1-py3-none-any.whl`（SHA-256 `19d8665d6c512ee51191f3600e3fed47a9c5c20ea292d5f8a3f1979cfafd63fa`）后安装：
 
 ```powershell
-uv pip install --python .venv\Scripts\python.exe --no-deps (Get-Item .\wuwaterm-0.23.0-py3-none-any.whl).FullName
+uv pip install --python .venv\Scripts\python.exe --no-deps (Get-Item .\wuwaterm-0.23.1-py3-none-any.whl).FullName
 ```
 
 ```powershell
