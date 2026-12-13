@@ -105,4 +105,4 @@ runs:
         wheels=("$WHEEL_DIR"/*.whl)
         test "${#wheels[@]}" -eq 1 && test -f "${wheels[0]}"
         uv pip install --no-cache --python .venv/Scripts/python.exe --no-deps "${wheels[0]}"
-        .venv/Scripts/python.exe -c 'import wuwaterm; print("embedded Core", wuwaterm.__version__)'
+        .venv/Scripts/python.exe -c 'import importlib.metadata, wuwaterm; print("embedded Core", importlib.metadata.version("wuwaterm"))'

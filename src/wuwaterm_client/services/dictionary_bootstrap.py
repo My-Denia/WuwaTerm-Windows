@@ -8,8 +8,8 @@ active*, and delegates every build step to Core's own entry points
 ``wuwaterm.knowledge_builder.build_knowledge_database_atomic``).
 
 Layout under ``%APPDATA%/WuwaTerm/data`` (never inside the frozen
-``_internal`` directory, and never the workbench's own ``termbase.json`` or
-``tm.sqlite3``)::
+``_internal`` directory, and never the workbench's own glossary or
+translation-memory files)::
 
     data/
       active.json                 # which revision the client should use
@@ -39,8 +39,10 @@ import os
 import shutil
 import tempfile
 import threading
+import time
+import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -144,6 +146,10 @@ class DictionaryBootstrapService:
         self._terms_builder = terms_builder
         self._knowledge_builder = knowledge_builder
         self._lock = threading.Lock()
+        # One writer at a time: an update and an import both create revision
+        # directories and republish the pointer, and they may run in two
+        # different worker threads.
+        self._write_lock = threading.Lock()
         self._task: asyncio.Task | None = None
         self._snapshot = self._read_active()
 
@@ -215,10 +221,15 @@ class DictionaryBootstrapService:
         if not isinstance(raw, dict) or raw.get("format") != ACTIVE_FORMAT_VERSION:
             return DictionarySnapshot()
         revision = raw.get("revision")
-        if not isinstance(revision, str) or not revision or "/" in revision or "\\" in revision:
+        if not _safe_revision_name(revision):
             return DictionarySnapshot()
+        # A pointer is data from disk: a hand-edited or corrupted value must
+        # not be able to name anything outside the revisions directory.
+        root = self.revisions_dir.resolve()
         terms = self.terms_db_path(revision)
         knowledge = self.knowledge_db_path(revision)
+        if not terms.resolve().is_relative_to(root) or not knowledge.resolve().is_relative_to(root):
+            return DictionarySnapshot()
         has_terms = raw.get("terms") is True and terms.is_file()
         has_knowledge = raw.get("knowledge") is True and knowledge.is_file()
         if not has_terms and not has_knowledge:
@@ -344,28 +355,62 @@ class DictionaryBootstrapService:
                 self._task = None
 
     def _update_blocking(self, force: bool) -> DictionarySnapshot:
+        with self._write_lock:
+            return self._update_locked(force)
+
+    def _update_locked(self, force: bool) -> DictionarySnapshot:
         try:
-            revision = self._pinned_source_revision()
+            pinned = self._pinned_source_revision()
         except Exception as exc:  # noqa: BLE001 - reported, never raised into the UI
             return self._fail(f"cannot resolve the pinned dictionary source: {exc}")
 
+        # A forced rebuild writes a NEW revision directory. Replacing the
+        # files of the revision a running client has open is what fails with
+        # WinError 32 on Windows, and there is no reason to risk it.
+        revision = pinned if not force else _unique_revision(pinned)
         terms_db = self.terms_db_path(revision)
         knowledge_db = self.knowledge_db_path(revision)
-        active = self._read_active()
         source_dir = self.source_dir(revision)
+        active = self._read_active()
         game_version = active.source_game_version if active.revision == revision else None
 
         try:
+            if not force and terms_db.is_file() and knowledge_db.is_file():
+                if (
+                    active.revision != revision
+                    or active.terms_db != terms_db
+                    or active.knowledge_db != knowledge_db
+                ):
+                    return self._publish(
+                        revision,
+                        terms=True,
+                        knowledge=True,
+                        source_game_version=game_version or self._terms_game_version(terms_db),
+                    )
+                return self.snapshot()
+
             if not force and terms_db.is_file():
-                if active.revision != revision or active.terms_db != terms_db:
+                # Terms are usable and only the companion database is
+                # missing: finish that stage instead of rebuilding terms.
+                game_version = game_version or self._terms_game_version(terms_db)
+                if (
+                    active.revision != revision
+                    or active.terms_db != terms_db
+                    or active.knowledge_db is not None
+                ):
                     self._publish(
                         revision,
                         terms=True,
-                        knowledge=knowledge_db.is_file(),
+                        knowledge=False,
                         source_game_version=game_version,
                     )
-                if knowledge_db.is_file():
-                    return self.snapshot()
+                game_version = self._ensure_source(
+                    source_dir,
+                    revision=revision,
+                    terms_db=terms_db,
+                    knowledge_db=None,
+                    game_version=game_version,
+                )
                 self._report(
                     STATE_BUILDING_KNOWLEDGE,
                     message="building knowledge database",
@@ -374,27 +419,22 @@ class DictionaryBootstrapService:
                     source_game_version=game_version,
                 )
                 self._build_knowledge(source_dir, knowledge_db, terms_db)
-                return self._publish(
+                published = self._publish(
                     revision,
                     terms=True,
                     knowledge=True,
                     source_game_version=game_version,
                 )
+                self._cleanup(published.revision)
+                return published
 
-            source_ready = (source_dir / ".wuwaterm-source.json").is_file()
-            if not source_ready:
-                self._report(
-                    STATE_DOWNLOADING,
-                    message="downloading pinned game data",
-                    revision=revision,
-                    terms_db=active.terms_db,
-                    knowledge_db=active.knowledge_db,
-                    source_game_version=game_version,
-                )
-                provenance = self._fetch_source(source_dir)
-                raw_game = getattr(provenance, "game_version", None)
-                if isinstance(raw_game, str) and raw_game:
-                    game_version = raw_game
+            game_version = self._ensure_source(
+                source_dir,
+                revision=revision,
+                terms_db=active.terms_db,
+                knowledge_db=active.knowledge_db,
+                game_version=game_version,
+            )
 
             self._report(
                 STATE_BUILDING_TERMS,
@@ -404,7 +444,9 @@ class DictionaryBootstrapService:
                 knowledge_db=active.knowledge_db,
                 source_game_version=game_version,
             )
-            self._build_terms(source_dir, terms_db, revision)
+            # The build provenance is the pinned source commit, not the
+            # directory name a forced rebuild may have added a suffix to.
+            self._build_terms(source_dir, terms_db, pinned)
             self._publish(
                 revision,
                 terms=True,
@@ -431,6 +473,45 @@ class DictionaryBootstrapService:
         self._cleanup(published.revision)
         return published
 
+    def _ensure_source(
+        self,
+        source_dir: Path,
+        *,
+        revision: str,
+        terms_db: Path | None,
+        knowledge_db: Path | None,
+        game_version: str | None,
+    ) -> str | None:
+        """Fetch the pinned TextMaps when they are not on disk yet."""
+        if (source_dir / ".wuwaterm-source.json").is_file():
+            return game_version
+        self._report(
+            STATE_DOWNLOADING,
+            message="downloading pinned game data",
+            revision=revision,
+            terms_db=terms_db,
+            knowledge_db=knowledge_db,
+            source_game_version=game_version,
+        )
+        provenance = self._fetch_source(source_dir)
+        raw_game = getattr(provenance, "game_version", None)
+        if isinstance(raw_game, str) and raw_game:
+            return raw_game
+        return game_version
+
+    def _terms_game_version(self, terms_db: Path) -> str | None:
+        """The game version recorded in an existing dictionary, or None."""
+        from wuwaterm.lookup import TermService
+
+        service = TermService(terms_db)
+        try:
+            value = service.metadata().get("source_game_version")
+        except Exception:  # noqa: BLE001 - a missing value is not a failure
+            return None
+        finally:
+            service.close()
+        return value if isinstance(value, str) and value else None
+
     def _fail(self, message: str) -> DictionarySnapshot:
         """Report a failed attempt while keeping the active revision usable."""
         active = self._read_active()
@@ -444,48 +525,6 @@ class DictionaryBootstrapService:
             error=message,
         )
         return self.snapshot()
-
-    # -- Import ------------------------------------------------------------
-
-    async def import_terms_db(self, source: Path) -> DictionarySnapshot:
-        """Adopt a local ``terms.db`` as a new revision, without editing it.
-
-        The file is validated by Core's own reader, copied into a fresh
-        revision directory and published; the user's file is opened read-only
-        and never modified or moved.
-        """
-        return await asyncio.to_thread(self._import_blocking, Path(source))
-
-    def _import_blocking(self, source: Path) -> DictionarySnapshot:
-        identity = self._validate_terms_db(source)
-        revision = identity.revision
-        target_dir = self.revisions_dir / revision
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target = target_dir / TERMS_DB_NAME
-        if not (target.exists() and source.resolve() == target.resolve()):
-            descriptor, temporary = tempfile.mkstemp(
-                prefix=f".{TERMS_DB_NAME}.", suffix=".tmp", dir=target_dir
-            )
-            os.close(descriptor)
-            temp_path = Path(temporary)
-            try:
-                shutil.copyfile(source, temp_path)
-                if temp_path.stat().st_size != source.stat().st_size:
-                    raise DictionaryImportError("the copied dictionary is incomplete")
-                os.replace(temp_path, target)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    temp_path.unlink()
-                raise
-        knowledge = self.knowledge_db_path(revision)
-        published = self._publish(
-            revision,
-            terms=True,
-            knowledge=knowledge.is_file(),
-            source_game_version=identity.source_game_version,
-        )
-        self._cleanup(revision)
-        return published
 
     @staticmethod
     def _validate_terms_db(source: Path) -> Any:
@@ -513,6 +552,56 @@ class DictionaryBootstrapService:
             if service is not None:
                 service.close()
 
+    # -- Import ------------------------------------------------------------
+
+    async def import_terms_db(self, source: Path) -> DictionarySnapshot:
+        """Adopt a local ``terms.db`` as a new revision, without editing it.
+
+        The file is validated by Core's own reader, copied into a fresh
+        revision directory and published; the user's file is opened read-only
+        and never modified or moved.
+        """
+        return await asyncio.to_thread(self._import_blocking, Path(source))
+
+    def _import_blocking(self, source: Path) -> DictionarySnapshot:
+        with self._write_lock:
+            return self._import_locked(source)
+
+    def _import_locked(self, source: Path) -> DictionarySnapshot:
+        identity = self._validate_terms_db(source)
+        revision = identity.revision
+        target_dir = self.revisions_dir / revision
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / TERMS_DB_NAME
+        readable = target.is_file() and os.access(target, os.R_OK)
+        if not readable:
+            descriptor, temporary = tempfile.mkstemp(
+                prefix=f".{TERMS_DB_NAME}.", suffix=".tmp", dir=target_dir
+            )
+            os.close(descriptor)
+            temp_path = Path(temporary)
+            try:
+                with source.open("rb") as reader, open(temp_path, "wb") as writer:
+                    shutil.copyfileobj(reader, writer)
+                    writer.flush()
+                    os.fsync(writer.fileno())
+                if temp_path.stat().st_size != source.stat().st_size:
+                    raise DictionaryImportError("the copied dictionary is incomplete")
+                os.replace(temp_path, target)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    temp_path.unlink()
+                raise
+        knowledge = self.knowledge_db_path(revision)
+        published = self._publish(
+            revision,
+            terms=True,
+            knowledge=knowledge.is_file(),
+            source_game_version=identity.source_game_version,
+        )
+        self._cleanup(revision)
+        return published
+
     # -- Cleanup -----------------------------------------------------------
 
     def _cleanup(self, keep: str | None) -> None:
@@ -536,6 +625,24 @@ class DictionaryBootstrapService:
                 continue
 
 
+def _safe_revision_name(value: object) -> bool:
+    """One plain directory name, never a path or a drive.
+
+    ``active.json`` is ordinary data on disk, so ``..``, an absolute path or a
+    ``C:`` prefix would otherwise escape the revisions directory.
+    """
+    if not isinstance(value, str) or not value or len(value) > 128:
+        return False
+    if value in (".", "..") or value != value.strip():
+        return False
+    return all(ch.isascii() and (ch.isalnum() or ch in "._-") for ch in value)
+
+
+def _unique_revision(pinned: str) -> str:
+    """A fresh revision directory name for a forced rebuild."""
+    return f"{pinned}-r{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+
+
 def _last_modified(path: Path) -> float:
     try:
         return path.stat().st_mtime
@@ -546,12 +653,3 @@ def _last_modified(path: Path) -> float:
 def _describe(exc: BaseException) -> str:
     text = str(exc).strip()
     return text if text else type(exc).__name__
-
-
-def snapshot_with_state(
-    snapshot: DictionarySnapshot, state: str, error: str | None = None
-) -> DictionarySnapshot:
-    """A copy of ``snapshot`` carrying another state, for callers that
-    compose this service's state with their own (e.g. a client that is
-    waiting for the model credential)."""
-    return replace(snapshot, state=state, error=error)

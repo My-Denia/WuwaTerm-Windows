@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
+import functools
 import uuid
 from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from pathlib import Path
@@ -46,8 +48,10 @@ from .api import (
 from .config import ClientConfig, usable_base_url
 from .credentials import CredentialStoreUnavailable, credential_origin, read_llm_api_key
 from .errors import (
+    ERROR_CANCELLED,
     ERROR_INVALID_REQUEST,
     ERROR_KNOWLEDGE_UNAVAILABLE,
+    ERROR_LLM_UNAVAILABLE,
     ERROR_NOT_CONFIGURED,
     ERROR_UNKNOWN,
     ClientError,
@@ -75,7 +79,7 @@ from .targeted_review import (
     build_repair_preview_request,
     build_targets_request,
 )
-from .termbase import TermbaseStore, match_termbase, termbase_path
+from .translation_memory import normalize_provenance_value
 
 # Capabilities this adapter deliberately does not announce even though Core's
 # service-level list contains them: the direct adapter translates plain text
@@ -126,6 +130,25 @@ def _provider_profile(preset: str):
     return BUILTIN_PROVIDER_PROFILES.get(preset, DEFAULT_PROVIDER_PROFILE)
 
 
+def _cancellation_as_error(method):
+    """Mirror ``ApiClient``: a cancelled call completes with a ClientError.
+
+    The HTTP client consumes the cancellation and reports ``cancelled`` rather
+    than re-raising it, because the workbench renders an outcome for every
+    call and a task that simply vanishes leaves its status line "in progress".
+    Direct mode owes its callers the same shape.
+    """
+
+    @functools.wraps(method)
+    async def wrapper(self, *args, **kwargs):
+        try:
+            return await method(self, *args, **kwargs)
+        except asyncio.CancelledError:
+            raise ClientError(ERROR_CANCELLED) from None
+
+    return wrapper
+
+
 class _CoreRuntime:
     """The Core handles for one published dictionary revision."""
 
@@ -147,6 +170,7 @@ class _CoreRuntime:
         self.llm_config = llm_config
         self.in_flight = 0
         self.retired = False
+        self.closing = False
         self._closed = False
 
     def matches(self, snapshot: DictionarySnapshot) -> bool:
@@ -156,9 +180,6 @@ class _CoreRuntime:
             and self.revision == snapshot.revision
         )
 
-    @property
-    def knowledge_ready(self) -> bool:
-        return self.knowledge_db is not None
 
     async def close(self) -> None:
         if self._closed:
@@ -187,7 +208,6 @@ class LocalCoreClient:
         *,
         bootstrap: DictionaryBootstrapService | None = None,
         data_dir: Path | None = None,
-        termbase: TermbaseStore | None = None,
         llm_key_reader=read_llm_api_key,
     ) -> None:
         self._config = config
@@ -200,9 +220,6 @@ class LocalCoreClient:
         self._switch_lock = asyncio.Lock()
         self._counts_lock = asyncio.Lock()
         self._closed = False
-        self._termbase = termbase
-        self._termbase_injected = termbase is not None
-        self._termbase_stamp: tuple[int, int, int, int, int] | None = None
         self._llm_key_reader = llm_key_reader
 
     # -- Construction ------------------------------------------------------
@@ -222,13 +239,13 @@ class LocalCoreClient:
     # -- Lifecycle ---------------------------------------------------------
 
     async def aclose(self) -> None:
-        self._closed = True
-        runtime, self._runtime = self._runtime, None
+        async with self._counts_lock:
+            self._closed = True
+            runtime, self._runtime = self._runtime, None
         if runtime is not None:
             # Retire instead of closing outright: a call already in flight
             # finishes on its handles and the last one closes them.
-            runtime.retired = True
-            await self._release(runtime)
+            await self._retire(runtime)
 
     def update_timeouts(self, timeout: float, translate_timeout: float) -> None:
         self._timeout = timeout
@@ -236,6 +253,11 @@ class LocalCoreClient:
         runtime = self._runtime
         if runtime is not None:
             runtime.translator.llm_timeout_seconds = translate_timeout
+            # Core prefers the per-request config's timeout over the
+            # translator's, so both have to move or the edit does nothing.
+            runtime.llm_config = dataclasses.replace(
+                runtime.llm_config, timeout_seconds=translate_timeout
+            )
 
     # -- Identity ----------------------------------------------------------
 
@@ -259,21 +281,39 @@ class LocalCoreClient:
 
     # -- Runtime management ------------------------------------------------
 
+    @staticmethod
+    def _unconfigured_llm_config() -> Any:
+        """An explicit empty model configuration.
+
+        ``None`` means "fall back to the process environment", which is how
+        the server reads its own deployment settings - but this desktop
+        process must never pick up a host ``OPENAI_API_KEY``/``OPENAI_BASE_URL``
+        the owner did not enter in this application. An explicit empty config
+        is the Core-supported way to say "no model" and keeps the fallback
+        closed.
+        """
+        from wuwaterm.llm_transport import LlmRuntimeConfig
+
+        return LlmRuntimeConfig(
+            base_url="", api_key="", model="", semantic_review_enabled=False
+        )
+
     def _read_llm_config(self) -> Any:
+        from wuwaterm.llm_transport import LlmRuntimeConfig
+
         base_url = self._config.llm_base_url
         model = self._config.llm_model
         if not base_url or not model or not usable_base_url(base_url):
-            return None
+            return self._unconfigured_llm_config()
         origin = credential_origin(base_url)
         if origin is None:
-            return None
+            return self._unconfigured_llm_config()
         try:
             api_key = self._llm_key_reader(origin=origin)
         except CredentialStoreUnavailable:
-            return None
+            return self._unconfigured_llm_config()
         if not api_key:
-            return None
-        from wuwaterm.llm_transport import LlmRuntimeConfig
+            return self._unconfigured_llm_config()
 
         return LlmRuntimeConfig(
             base_url=base_url,
@@ -291,6 +331,7 @@ class LocalCoreClient:
             snapshot.terms_db,
             service=service,
             timeout=self._translate_timeout,
+            en_zh_protocol=True,
             provider_profile=_provider_profile(self._config.llm_provider_preset),
             knowledge_db_path=snapshot.knowledge_db,
             llm_config=llm_config,
@@ -305,18 +346,22 @@ class LocalCoreClient:
         )
 
     async def _ensure_runtime(self) -> _CoreRuntime:
+        if self._closed:
+            raise ClientError(ERROR_NOT_CONFIGURED)
         snapshot = self._bootstrap.snapshot()
         if not snapshot.terms_ready:
             raise ClientError(ERROR_NOT_CONFIGURED)
         current = self._runtime
-        if current is not None and current.matches(snapshot):
+        if current is not None and not current.retired and current.matches(snapshot):
             return current
         async with self._switch_lock:
+            if self._closed:
+                raise ClientError(ERROR_NOT_CONFIGURED)
             snapshot = self._bootstrap.snapshot()
             if not snapshot.terms_ready:
                 raise ClientError(ERROR_NOT_CONFIGURED)
             current = self._runtime
-            if current is not None and current.matches(snapshot):
+            if current is not None and not current.retired and current.matches(snapshot):
                 return current
             try:
                 runtime = await self._build_runtime(snapshot)
@@ -324,32 +369,66 @@ class LocalCoreClient:
                 raise
             except Exception as exc:  # one error shape reaches the UI
                 raise self._client_error(exc) from exc
-            self._runtime = runtime
+            async with self._counts_lock:
+                # ``aclose`` may have run while the runtime was being built:
+                # publishing it now would resurrect a closed client.
+                if self._closed:
+                    runtime.closing = True
+                    close_new = True
+                else:
+                    self._runtime = runtime
+                    close_new = False
+            if close_new:
+                await runtime.close()
+                raise ClientError(ERROR_NOT_CONFIGURED)
             if current is not None:
                 # Retire rather than close: a call already holding the old
                 # runtime finishes on it, and the last one closes it.
-                current.retired = True
-                await self._release(current)
+                await self._retire(current)
             return runtime
 
-    async def _release(self, runtime: _CoreRuntime) -> None:
+    @staticmethod
+    async def _knowledge_ready(runtime: _CoreRuntime) -> bool:
+        """Whether the companion knowledge database is ready right now.
+
+        The translator owns the revision-matched runtime check, and it touches
+        the filesystem, so it runs in a worker thread like every other Core
+        read.
+        """
+        return bool(await asyncio.to_thread(runtime.translator.knowledge_retrieval_available))
+
+    async def _retire(self, runtime: _CoreRuntime) -> None:
+        """Mark a runtime unusable and close it once nobody is using it."""
+        close = False
         async with self._counts_lock:
-            if not runtime.retired or runtime.in_flight > 0:
-                return
-        await runtime.close()
+            runtime.retired = True
+            if runtime.in_flight == 0 and not runtime.closing:
+                runtime.closing = True
+                close = True
+        if close:
+            await runtime.close()
 
     @contextlib.asynccontextmanager
     async def _slot(self) -> AsyncIterator[_CoreRuntime]:
-        runtime = await self._ensure_runtime()
-        async with self._counts_lock:
-            runtime.in_flight += 1
+        while True:
+            runtime = await self._ensure_runtime()
+            async with self._counts_lock:
+                if self._closed:
+                    raise ClientError(ERROR_NOT_CONFIGURED)
+                if runtime.retired:
+                    # Retired between the two steps; take the next one.
+                    continue
+                runtime.in_flight += 1
+                break
         try:
             yield runtime
         finally:
             close = False
             async with self._counts_lock:
                 runtime.in_flight -= 1
-                close = runtime.retired and runtime.in_flight == 0
+                if runtime.retired and runtime.in_flight == 0 and not runtime.closing:
+                    runtime.closing = True
+                    close = True
             if close:
                 await runtime.close()
 
@@ -394,69 +473,23 @@ class LocalCoreClient:
             )
         return tuple(kept)
 
-    def _translation_context(self, context: Mapping[str, Any] | None, text: str, to: str | None):
+    def _translation_context(self, context: Mapping[str, Any] | None):
         validated = dict(context) if context is not None else None
-        references = self._user_glossary_references(text, to)
-        if (validated is None or not validated) and not references:
+        if not validated:
             return None
         application = _application()
-        before = self._context_before((validated or {}).get("before"))
-        precedents = self._precedents((validated or {}).get("precedents"))
-        retrieval = (validated or {}).get("retrieval_mode") or "auto"
+        before = self._context_before(validated.get("before"))
+        precedents = self._precedents(validated.get("precedents"))
+        retrieval = validated.get("retrieval_mode") or "auto"
         return application.TranslationContext(
             before=before,
             precedents=precedents,
-            user_glossary_references=references,
             retrieval_mode=retrieval,
-        )
-
-    def _termbase_entries(self) -> list[Any]:
-        """The owner's termbase entries, reloaded when the file changes."""
-        if self._termbase_injected:
-            return self._termbase.entries if self._termbase is not None else []
-        path = termbase_path()
-        try:
-            stat = path.stat()
-            stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-        except OSError:
-            stamp = None
-        if self._termbase is None or stamp != self._termbase_stamp:
-            self._termbase = TermbaseStore(path)
-            self._termbase_stamp = stamp
-        return self._termbase.entries
-
-    def _user_glossary_references(self, text: str, to: str | None) -> tuple[Any, ...]:
-        """Termbase hits as Core's non-binding glossary references.
-
-        The direction is the SOURCE side: English source for a translation
-        into Chinese, Chinese source otherwise.
-        """
-        try:
-            entries = self._termbase_entries()
-        except Exception:  # noqa: BLE001 - a broken termbase must not stop translation
-            return ()
-        if not entries or not text:
-            return ()
-        direction = "en" if to != "en" else "zh"
-        matches = match_termbase(entries, text, direction)
-        if not matches.matches:
-            return ()
-        from wuwaterm.termbase import UserGlossaryReference
-
-        return tuple(
-            UserGlossaryReference(
-                id=match.entry["id"],
-                source=match.entry["source"],
-                target=match.entry["target"],
-                direction=match.entry["direction"],
-                kind=match.entry["kind"],
-                note=match.entry["note"],
-            )
-            for match in matches.matches
         )
 
     # -- Translation -------------------------------------------------------
 
+    @_cancellation_as_error
     async def translate(
         self,
         text: str,
@@ -470,15 +503,10 @@ class LocalCoreClient:
         validated = validate_translation_context(context) if context is not None else None
         application = _application()
         async with self._slot() as runtime:
-            # Reading the termbase is file I/O; keep it off the event loop for
-            # the same reason every Core call is offloaded.
-            translation_context = await asyncio.to_thread(
-                self._translation_context, validated, text, to
-            )
             job = application.TranslationJob(
                 text=text,
                 forced_to_chinese=True if to == "zh" else (False if to == "en" else None),
-                context=translation_context,
+                context=self._translation_context(validated),
             )
             try:
                 outcome = await application.translate_request_async(
@@ -486,6 +514,7 @@ class LocalCoreClient:
                     runtime.translator,
                     job,
                     input_limit=application.LLM_INPUT_CHAR_LIMIT,
+                    offload=asyncio.to_thread,
                     retrieval_mode=(validated or {}).get("retrieval_mode") or "auto",
                     llm_config=runtime.llm_config,
                 )
@@ -493,6 +522,14 @@ class LocalCoreClient:
                 raise self._client_error(exc) from exc
             if outcome.failed:
                 raise ClientError(outcome.error_code or ERROR_UNKNOWN)
+            if (
+                outcome.kind == application.KIND_LLM
+                and not runtime.llm_config.is_configured()
+            ):
+                # Without a model Core passes the text through unchanged. The
+                # HTTP route answers llm_unavailable for the same request, and
+                # a silent untranslated answer would look like success.
+                raise ClientError(ERROR_LLM_UNAVAILABLE)
             return TranslationResult(
                 kind=outcome.kind,
                 text=outcome.text,
@@ -506,6 +543,7 @@ class LocalCoreClient:
 
     # -- Dictionary lookups ------------------------------------------------
 
+    @_cancellation_as_error
     async def lookup_terms(self, query: str) -> TermsResult:
         application = _application()
         async with self._slot() as runtime:
@@ -530,6 +568,7 @@ class LocalCoreClient:
                 request_id=_request_id(),
             )
 
+    @_cancellation_as_error
     async def query_knowledge(
         self,
         query: str,
@@ -542,7 +581,7 @@ class LocalCoreClient:
         )
         application = _application()
         async with self._slot() as runtime:
-            if not runtime.knowledge_ready:
+            if not await self._knowledge_ready(runtime):
                 raise ClientError(ERROR_KNOWLEDGE_UNAVAILABLE)
             try:
                 result = await asyncio.to_thread(
@@ -648,6 +687,7 @@ class LocalCoreClient:
 
     # -- Reviews -----------------------------------------------------------
 
+    @_cancellation_as_error
     async def review_pair(
         self,
         source: str,
@@ -691,6 +731,7 @@ class LocalCoreClient:
             raise ClientError(ERROR_UNKNOWN)
         return body
 
+    @_cancellation_as_error
     async def structure_check(self, body: dict[str, Any]) -> dict[str, Any]:
         if not structure.valid_request(body):
             raise ValueError("not a structure-check-v1 request")
@@ -739,6 +780,7 @@ class LocalCoreClient:
             raise ClientError(ERROR_UNKNOWN)
         return payload
 
+    @_cancellation_as_error
     async def semantic_review(
         self,
         source: str,
@@ -768,6 +810,7 @@ class LocalCoreClient:
                     runtime.translator,
                     job,
                     request_id=request_id,
+                    offload=asyncio.to_thread,
                     llm_config=runtime.llm_config,
                 )
             except Exception as exc:
@@ -779,6 +822,7 @@ class LocalCoreClient:
             raise ClientError(ERROR_UNKNOWN)
         return body
 
+    @_cancellation_as_error
     async def review_targets(
         self,
         direction: str,
@@ -830,6 +874,7 @@ class LocalCoreClient:
         except (ValueError, KeyError, TypeError) as exc:
             raise ClientError(ERROR_UNKNOWN) from exc
 
+    @_cancellation_as_error
     async def review_repair_preview(
         self,
         source: str,
@@ -891,6 +936,7 @@ class LocalCoreClient:
 
     # -- Service facts -----------------------------------------------------
 
+    @_cancellation_as_error
     async def get_meta(self) -> MetaResult:
         application = _application()
         async with self._slot() as runtime:
@@ -907,11 +953,12 @@ class LocalCoreClient:
                 source_profile=metadata.source_profile,
                 source_commit=metadata.source_commit,
                 term_count=metadata.term_count,
-                llm_configured=runtime.llm_config is not None,
+                llm_configured=runtime.llm_config.is_configured(),
                 request_id=_request_id(),
-                source_game_version=metadata.source_game_version,
+                source_game_version=normalize_provenance_value(metadata.source_game_version),
             )
 
+    @_cancellation_as_error
     async def get_dictionary(self) -> DictionaryIdentityResult | None:
         application = _application()
         async with self._slot() as runtime:
@@ -925,18 +972,19 @@ class LocalCoreClient:
             revision=identity.revision,
             schema_version=identity.schema_version,
             source_commit=identity.source_commit,
-            source_game_version=identity.source_game_version,
+            source_game_version=normalize_provenance_value(identity.source_game_version),
             term_count=identity.term_count,
             request_id=_request_id(),
         )
 
+    @_cancellation_as_error
     async def get_capabilities(self) -> frozenset[str]:
         application = _application()
         async with self._slot() as runtime:
             try:
                 capabilities = await asyncio.to_thread(
                     application.service_capabilities,
-                    knowledge_retrieval_available=runtime.knowledge_ready,
+                    knowledge_retrieval_available=await self._knowledge_ready(runtime),
                     hybrid_rag_available=False,
                     llm_config=runtime.llm_config,
                 )
@@ -959,6 +1007,12 @@ class LocalCoreClient:
 
         if isinstance(exc, ClientError):
             return exc
+        # Core's own "the companion knowledge database is not usable" carries
+        # no contract code; map it to the one this client already renders.
+        from wuwaterm.knowledge_runtime import KnowledgeUnavailableError
+
+        if isinstance(exc, KnowledgeUnavailableError):
+            return ClientError(ERROR_KNOWLEDGE_UNAVAILABLE)
         code = getattr(exc, "code", None)
         if isinstance(code, str) and code in MESSAGE_BY_CODE:
             return ClientError(code)

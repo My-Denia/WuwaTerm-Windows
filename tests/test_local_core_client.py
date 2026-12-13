@@ -2,8 +2,8 @@
 
 The translation pipeline itself belongs to Core and is not re-tested here.
 What is tested is this adapter: the unconfigured state, argument conversion
-into Core's context types, the termbase-to-glossary bridge, the knowledge
-wire projection, and the single error shape.
+into Core's context types, the knowledge wire projection, and the single
+error shape.
 
 A full local translation needs a built ``terms.db`` plus a model, which is
 what the packaged application's self-check and the owner's first run cover;
@@ -23,7 +23,6 @@ from wuwaterm_client.errors import ClientError
 from wuwaterm_client.knowledge import KnowledgeQueryResponse
 from wuwaterm_client.local_core_client import LocalCoreClient
 from wuwaterm_client.services.dictionary_bootstrap import DictionaryBootstrapService
-from wuwaterm_client.termbase import TermbaseStore
 
 
 def _client(tmp_path: Path, **kwargs) -> LocalCoreClient:
@@ -70,27 +69,6 @@ def test_precedents_flatten_the_anchor() -> None:
     assert len(precedents) == 1
     assert (precedents[0].surface, precedents[0].segment_index) == ("今州", 4)
     assert (precedents[0].source_start, precedents[0].source_end) == (10, 12)
-
-
-def test_termbase_entries_become_source_directed_glossary_references(tmp_path: Path) -> None:
-    store = TermbaseStore(tmp_path / "termbase.json")
-    store.add(source="Wuthering", target="鸣潮", direction="en", kind="community_term")
-
-    client = _client(tmp_path, termbase=store)
-
-    references = client._user_glossary_references("Wuthering Waves", "zh")
-    assert len(references) == 1
-    assert (references[0].source, references[0].target) == ("Wuthering", "鸣潮")
-    # The same entry is not a reference for a Chinese source.
-    assert client._user_glossary_references("Wuthering Waves", "en") == ()
-
-
-def test_a_broken_termbase_file_never_stops_translation(tmp_path: Path) -> None:
-    broken = tmp_path / "termbase.json"
-    broken.write_text("not json", encoding="utf-8")
-    store = TermbaseStore(broken)
-    client = _client(tmp_path, termbase=store)
-    assert client._user_glossary_references("anything", "zh") == ()
 
 
 def test_knowledge_result_is_projected_into_the_wire_shape() -> None:
@@ -168,21 +146,61 @@ def test_knowledge_result_is_projected_into_the_wire_shape() -> None:
 
 
 def test_every_core_failure_becomes_one_client_error_shape() -> None:
+    from wuwaterm.knowledge_runtime import KnowledgeUnavailableError
+
     coded = ClientError("invalid_request")
     assert LocalCoreClient._client_error(coded) is coded
     contract = SimpleNamespace(code="input_too_long")
     assert LocalCoreClient._client_error(contract).code == "input_too_long"  # type: ignore[arg-type]
+    assert LocalCoreClient._client_error(KnowledgeUnavailableError("no kb")).code == "knowledge_unavailable"
     assert LocalCoreClient._client_error(RuntimeError("boom")).code == "unknown"
 
 
-def test_timeouts_are_pushed_to_a_live_translator(tmp_path: Path) -> None:
+def test_a_cancelled_call_reports_the_cancelled_code(tmp_path: Path, monkeypatch) -> None:
+    """ApiClient consumes the cancellation; direct mode must match it."""
+    import contextlib
+
     client = _client(tmp_path)
-    client._runtime = SimpleNamespace(  # type: ignore[assignment]
-        translator=SimpleNamespace(llm_timeout_seconds=1.0)
+
+    @contextlib.asynccontextmanager
+    async def cancelled_slot():
+        raise asyncio.CancelledError
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(client, "_slot", cancelled_slot)
+    with pytest.raises(ClientError) as caught:
+        asyncio.run(client.lookup_terms("今州"))
+    assert caught.value.code == "cancelled"
+
+
+def test_timeouts_are_pushed_to_a_live_translator(tmp_path: Path) -> None:
+    """The edited timeout must be the one Core resolves, not just a stored field.
+
+    Core prefers ``request_llm_config.timeout_seconds`` over the translator's
+    own, so the test asks the translator what it would actually use.
+    """
+    from wuwaterm.llm_transport import LlmRuntimeConfig
+    from wuwaterm.sentence import SentenceTranslator
+
+    client = _client(tmp_path)
+    translator = SentenceTranslator(tmp_path / "unused.db")
+    llm_config = LlmRuntimeConfig(
+        base_url="https://models.example.invalid/v1",
+        api_key="sk-test",
+        model="test-model",
+        timeout_seconds=1.0,
     )
+    client._runtime = SimpleNamespace(  # type: ignore[assignment]
+        translator=translator, llm_config=llm_config
+    )
+
     client.update_timeouts(5.0, 55.0)
-    assert client._runtime.translator.llm_timeout_seconds == 55.0
+
     assert client._timeout == 5.0
+    assert translator.llm_timeout_seconds == 55.0
+    assert client._runtime.llm_config.timeout_seconds == 55.0
+    assert translator.effective_timeout_seconds(client._runtime.llm_config) == 55.0
+    asyncio.run(translator.aclose())
 
 
 # -- against a real (tiny) dictionary ---------------------------------------
@@ -317,16 +335,179 @@ def test_exact_dictionary_translation_needs_no_model(tmp_path: Path) -> None:
 
     async def exercise():
         exact = await client.translate("今州", to="en")
-        # No model is configured: Core returns the text unchanged rather than
-        # inventing a translation, and this adapter passes that through.
-        passthrough = await client.translate(
-            "a sentence with no dictionary term at all", to="zh"
-        )
         await client.aclose()
-        return exact, passthrough
+        return exact
 
-    exact, passthrough = asyncio.run(exercise())
+    exact = asyncio.run(exercise())
 
     assert exact.text == "Jinzhou"
     assert exact.direction == "en"
-    assert passthrough.text == "a sentence with no dictionary term at all"
+
+
+def test_the_model_path_without_a_model_is_an_error_not_a_passthrough(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host model key must neither be used nor turned into a silent answer.
+
+    The empty explicit configuration keeps Core from reading the process
+    environment, and the adapter reports the same ``llm_unavailable`` the
+    HTTP route reports instead of returning the source text as a translation.
+    """
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-host-secret")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://host.example.invalid/v1")
+    monkeypatch.setenv("OPENAI_MODEL", "host-model")
+    client = _dictionary_client(tmp_path)
+
+    async def exercise():
+        with pytest.raises(ClientError) as caught:
+            await client.translate("a sentence with no dictionary term at all", to="zh")
+        await client.aclose()
+        return caught.value.code
+
+    assert asyncio.run(exercise()) == "llm_unavailable"
+
+
+# -- runtime lifecycle -----------------------------------------------------
+#
+# The dictionary can be switched or the client closed while a call is in
+# flight. These use a fake runtime so the interleaving is exact, not timing
+# dependent: the handles must close only after the last call releases them,
+# and a closed client must never build another runtime.
+
+class _FakeRuntime:
+    def __init__(self, snapshot) -> None:
+        self.revision = snapshot.revision
+        self.terms_db = snapshot.terms_db
+        self.knowledge_db = snapshot.knowledge_db
+        self.in_flight = 0
+        self.retired = False
+        self.closing = False
+        self.closes = 0
+
+    def matches(self, snapshot) -> bool:
+        return (
+            self.terms_db == snapshot.terms_db
+            and self.knowledge_db == snapshot.knowledge_db
+            and self.revision == snapshot.revision
+        )
+
+    async def close(self) -> None:
+        self.closes += 1
+
+
+class _MutableBootstrap:
+    def __init__(self, snapshot) -> None:
+        self.current = snapshot
+
+    def snapshot(self):
+        return self.current
+
+
+def _snapshot(tmp_path: Path, revision: str):
+    from wuwaterm_client.services.dictionary_bootstrap import DictionarySnapshot
+
+    return DictionarySnapshot(
+        state="ready_terms_only",
+        revision=revision,
+        terms_db=tmp_path / f"{revision}.db",
+    )
+
+
+def _fake_runtime_client(tmp_path: Path, snapshot):
+    client = LocalCoreClient(ClientConfig(), bootstrap=_MutableBootstrap(snapshot))
+    built: list[_FakeRuntime] = []
+
+    async def build(snap):
+        runtime = _FakeRuntime(snap)
+        built.append(runtime)
+        return runtime
+
+    client._build_runtime = build  # type: ignore[method-assign]
+    return client, built
+
+
+def test_close_waits_for_an_in_flight_call(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        client, built = _fake_runtime_client(tmp_path, _snapshot(tmp_path, "r1"))
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def call() -> None:
+            async with client._slot():
+                entered.set()
+                await finish.wait()
+
+        task = asyncio.create_task(call())
+        await entered.wait()
+        runtime = built[0]
+        closing = asyncio.create_task(client.aclose())
+        await asyncio.sleep(0)
+        assert runtime.closes == 0  # still in use
+        finish.set()
+        await task
+        await closing
+        assert runtime.closes == 1
+
+    asyncio.run(scenario())
+
+
+def test_no_runtime_is_built_after_close(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        client, built = _fake_runtime_client(tmp_path, _snapshot(tmp_path, "r1"))
+        await client.aclose()
+        with pytest.raises(ClientError):
+            async with client._slot():
+                pass
+        assert built == []
+
+    asyncio.run(scenario())
+
+
+def test_a_switch_retires_the_old_runtime_after_its_last_call(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        client, _ = _fake_runtime_client(tmp_path, _snapshot(tmp_path, "r1"))
+        first = client._slot()
+        first_runtime = await first.__aenter__()
+        client._bootstrap.current = _snapshot(tmp_path, "r2")
+
+        async with client._slot() as second_runtime:
+            assert second_runtime is not first_runtime
+            assert first_runtime.retired and first_runtime.closes == 0
+
+        await first.__aexit__(None, None, None)
+        assert first_runtime.closes == 1
+
+    asyncio.run(scenario())
+
+
+def test_close_during_a_build_discards_the_new_runtime(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        client, _ = _fake_runtime_client(tmp_path, _snapshot(tmp_path, "r1"))
+        build_started = asyncio.Event()
+        allow = asyncio.Event()
+        created: list[_FakeRuntime] = []
+
+        async def slow_build(snap):
+            build_started.set()
+            await allow.wait()
+            runtime = _FakeRuntime(snap)
+            created.append(runtime)
+            return runtime
+
+        client._build_runtime = slow_build  # type: ignore[method-assign]
+
+        async def call() -> None:
+            async with client._slot():
+                pass
+
+        task = asyncio.create_task(call())
+        await build_started.wait()
+        closing = asyncio.create_task(client.aclose())
+        await asyncio.sleep(0)
+        allow.set()
+        with pytest.raises(ClientError):
+            await task
+        await closing
+        assert created[0].closes == 1
+
+    asyncio.run(scenario())

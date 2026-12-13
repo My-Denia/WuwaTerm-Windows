@@ -59,6 +59,18 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
+& $VenvPython -c "import wuwaterm" 2>$null
+if ($LASTEXITCODE -ne 0) {
+    Write-Error @"
+The embedded shared Core (wuwaterm) is not importable in $VenvPython.
+uv sync --locked does not install it. Install the matching wheel from Core (My-Denia/WuwaTerm):
+  uv pip install --python $VenvPython --no-deps <path-to-wuwaterm-*-py3-none-any.whl>
+Then verify:
+  $VenvPython -c "import wuwaterm"
+"@
+    exit 1
+}
+
 & $VenvPython -c "import _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT, (k.SOURCE_COMMIT, s.KERNEL_SOURCE_COMMIT)" 2>$null
 if ($LASTEXITCODE -ne 0) {
     $ExpectedKernelCommit = (& $VenvPython -c 'import ast, pathlib, sys; tree = ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")); print(next((n.value.value for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "KERNEL_SOURCE_COMMIT" for t in n.targets) and isinstance(n.value, ast.Constant)), "unknown"))' "$ClientRoot\src\wuwaterm_client\segmentation.py" 2>$null)
@@ -253,6 +265,8 @@ $ZipBytes = (Get-Item -LiteralPath $ZipPath).Length
 # refusal read from the archive's own entry list.
 $MaxZipBytes = 60MB
 if ($ZipBytes -gt $MaxZipBytes) {
+    # A failed build must not leave an archive that looks like its output.
+    Remove-Item -LiteralPath $ZipPath -Force
     Write-Error "Release asset is $([math]::Round($ZipBytes / 1MB, 1)) MB, over the $([math]::Round($MaxZipBytes / 1MB, 0)) MB limit: $ZipPath"
     exit 1
 }
@@ -265,6 +279,7 @@ finally {
     $ZipArchive.Dispose()
 }
 if ($ForbiddenEntries.Count -gt 0) {
+    Remove-Item -LiteralPath $ZipPath -Force
     Write-Error "Refusing to publish an archive containing dictionary databases: $($ForbiddenEntries.FullName -join ', ')"
     exit 1
 }

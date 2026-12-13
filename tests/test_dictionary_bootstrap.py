@@ -28,7 +28,6 @@ from wuwaterm_client.services.dictionary_bootstrap import (
     STATE_UNREADY,
     DictionaryBootstrapService,
     DictionaryImportError,
-    DictionarySnapshot,
 )
 
 
@@ -149,6 +148,10 @@ def test_a_second_update_does_not_refetch_or_rebuild_terms(tmp_path: Path) -> No
     terms = service.terms_db_path(revision)
     terms.parent.mkdir(parents=True)
     terms.write_bytes(b"terms")
+    # The TextMaps are already on disk: a resume must not fetch them again.
+    source = service.source_dir(revision)
+    source.mkdir(parents=True)
+    (source / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
 
     snapshot = asyncio.run(service.update())
 
@@ -219,9 +222,3 @@ def test_a_locked_old_revision_is_left_for_next_time(
     service._cleanup("keep")
 
     assert (service.revisions_dir / "locked").is_dir()
-
-
-def test_snapshot_with_state_is_a_copy() -> None:
-    original = DictionarySnapshot(state=STATE_READY_TERMS_ONLY, revision="r")
-    changed = bootstrap.snapshot_with_state(original, STATE_ERROR, error="x")
-    assert original.state == STATE_READY_TERMS_ONLY and changed.state == STATE_ERROR

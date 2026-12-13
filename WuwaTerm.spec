@@ -12,10 +12,9 @@ they are not imports.
 
 from __future__ import annotations
 
+import pkgutil
 import sys
 from pathlib import Path
-
-from PyInstaller.utils.hooks import collect_submodules, copy_metadata
 
 block_cipher = None
 
@@ -184,11 +183,21 @@ CORE_DATA_FILES = ("cjk_words.txt", "curated_aliases.json")
 CORE_DATAS = [(str(CORE_ROOT / name), "wuwaterm") for name in CORE_DATA_FILES]
 for _source, _target in CORE_DATAS:
     assert not _source.lower().endswith((".db", ".sqlite", ".sqlite3")), _source
-CORE_HIDDENIMPORTS = collect_submodules("wuwaterm")
+CORE_HIDDENIMPORTS = [
+    module.name
+    for module in pkgutil.walk_packages(wuwaterm.__path__, prefix="wuwaterm.")
+]
 # ``importlib.metadata.version("wuwaterm")`` backs the version the direct
 # client reports in /meta; without the wheel's metadata in the bundle it
-# would only ever answer "unknown".
-CORE_METADATA_DATAS = copy_metadata("wuwaterm")
+# would only ever answer "unknown". This spec is also executed outside a
+# PyInstaller environment (a test reads its datas), so the hook import is
+# optional and only a real build carries the metadata.
+try:
+    from PyInstaller.utils.hooks import copy_metadata
+except ImportError:  # pragma: no cover - exercised by the non-build environment
+    CORE_METADATA_DATAS = []
+else:
+    CORE_METADATA_DATAS = copy_metadata("wuwaterm")
 
 
 a = Analysis(
