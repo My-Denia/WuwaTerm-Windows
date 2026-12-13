@@ -1207,6 +1207,18 @@ TM_PANEL_CHECK_FILLED_CHECKING = "已按可信复用填入 {n} 段空译文；�
 TM_PANEL_CHECK_FILLED_OFFLINE = "已按可信复用填入 {n} 段空译文；当前未连接服务，请连线后运行格式与数字核查。可以撤销。"
 TM_PANEL_CHECK_FILLED_UNAVAILABLE = "已按可信复用填入 {n} 段空译文；当前服务不支持格式与数字核查。可以撤销。"
 TM_PANEL_CHECK_NOTHING = "没有可以填入的段落：只填译文为空的段落，且只填上下文一致且版本已核验的可信匹配。"
+# After a segment is confirmed into translation memory, one clean word-level
+# change in the person's edit is offered for the personal termbase here. The
+# bar is non-blocking: it never takes focus, never writes anything by itself,
+# and disappears on the next edit or segment change.
+TM_PROMOTE_HINT = "这段确认译文里有一处词面改动：{source} → {target}。"
+TM_PROMOTE_HINT_UPDATE = "这段确认译文里改动了已有词条的译法：{source} → {target}（将更新已有条目，其他同源条目不变）。"
+TM_PROMOTE_ADD_BUTTON = "同时记入我的词库"
+TM_PROMOTE_UPDATE_BUTTON = "更新词库译名"
+TM_PROMOTE_DISMISS_BUTTON = "忽略"
+TM_PROMOTE_DONE_ADD = "已记入我的词库：{source} → {target}。"
+TM_PROMOTE_DONE_UPDATE = "已更新词库译名：{source} → {target}。"
+TM_PROMOTE_FAILED = "没有记入词库，词库保持原样：{reason}"
 MANUSCRIPT_TRANSLATE_TM_PREFILL = "已从记忆可信复用 {reused} 段（跳过模型调用），剩余 {remaining} 段待翻译（预计 {planned} 次模型请求，基线 {baseline} 次；词库 {revision}）。"
 MANUSCRIPT_TRANSLATE_TM_SUMMARY = "增量翻译完成：记忆复用 {reused}/{total} 段，模型翻译 {translated} 段（模型请求 {baseline}→{actual} 次，节省 {pct}% 请求；词库 {revision}）。{l1_note}{tail_note}"
 MANUSCRIPT_TRANSLATE_TM_SUMMARY_NO_SAVING = "增量翻译完成：已从记忆复用 {reused}/{total} 段，其余 {translated} 段分 {actual} 次发送（未减少模型请求数，基线 {baseline} 次；词库 {revision}）。{l1_note}{tail_note}"
