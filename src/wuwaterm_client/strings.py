@@ -32,6 +32,7 @@ from __future__ import annotations
 APP_TITLE = "WuwaTerm"
 
 MENU_FILE = "文件(&F)"
+MENU_CONNECT_SERVER = "连接服务器…"
 MENU_QUIT = "退出"
 MENU_HELP = "帮助(&H)"
 MENU_ABOUT = "关于"
@@ -292,6 +293,10 @@ SETUP_STEP_BASE_URL = "① 填写服务器地址"
 SETUP_STEP_TOKEN = "② 录入设备令牌"
 SETUP_STEP_QUERY = "③ 开始查询"
 STEP_DONE_MARK = "✓ 已完成"
+SETUP_CARD_TITLE = "尚未连接 WuwaTerm Core 服务器"
+SETUP_CARD_SUBTITLE = "填写服务器地址与 Core 设备令牌后即可使用查词、翻译与审校；本地稿件编辑无需连接。"
+SETUP_CARD_CONNECT_BUTTON = "连接服务器 / 输入令牌"
+SETUP_CARD_DISMISS_BUTTON = "暂不连接（离线编辑）"
 
 # -- Endpoint change -------------------------------------------------------
 # Changing the address clears all three areas. Without a word about it the
@@ -374,6 +379,7 @@ GLOBAL_BANNER_INSECURE_ENDPOINT = (
 )
 
 FIELD_ERROR_EMPTY_INPUT = "请先输入内容。"
+FIELD_ERROR_BASE_URL_REQUIRED = "请输入 Core 服务器地址。"
 FIELD_ERROR_TOKEN_REQUIRED = "请输入设备令牌。"
 
 TOOLTIP_NEEDS_ENDPOINT = "尚未配置服务器地址；请先在设置中填写。"
@@ -439,15 +445,27 @@ TOKEN_DIALOG_CANCEL_BUTTON = "取消"
 TOKEN_SHOW_BUTTON = "显示"
 TOKEN_HIDE_BUTTON = "隐藏"
 
-# -- First-run flow -----------------------------------------------------
+# -- First-run / pairing wizard -----------------------------------------
 
-FIRST_RUN_TITLE = "欢迎使用 WuwaTerm"
-FIRST_RUN_HEADLINE = "欢迎使用 WuwaTerm"
-FIRST_RUN_MESSAGE = "请输入服务运营方发给你的设备令牌以继续。"
-FIRST_RUN_STORAGE_NOTE = "令牌保存在 Windows 凭据管理器中，不会写进配置文件。"
-FIRST_RUN_TOKEN_PLACEHOLDER = "在此粘贴设备令牌"
-FIRST_RUN_CONTINUE_BUTTON = "继续"
-FIRST_RUN_QUIT_BUTTON = "退出"
+FIRST_RUN_TITLE = "连接 WuwaTerm Core 服务器"
+FIRST_RUN_HEADLINE = "连接 WuwaTerm Core 服务器"
+FIRST_RUN_MESSAGE = (
+    "输入 WuwaTerm Core 服务器地址与设备令牌，即可启用在线查词、翻译与审校"
+    "（设备令牌由 Core 服务端签发，并非大模型 API Key；本地稿件编辑无需连接）。"
+    "支持 https:// 地址与本机 http://127.0.0.1 / localhost。"
+)
+FIRST_RUN_STORAGE_NOTE = "设备令牌保存在 Windows 凭据管理器中，不会写进明文配置文件或日志。"
+FIRST_RUN_TOKEN_PLACEHOLDER = "在此粘贴 Core 设备令牌"
+FIRST_RUN_EXISTING_TOKEN_NOTE = "此服务器已保存设备凭据；留空将沿用已保存令牌，或输入新令牌覆盖。"
+FIRST_RUN_TEST_BUTTON = "测试连接"
+FIRST_RUN_TESTING_MESSAGE = "正在连接 WuwaTerm Core 服务器…"
+FIRST_RUN_TEST_SUCCESS = "连接成功：服务端版本 {service_version} · 词典版本 {revision}（{term_count} 条术语）"
+FIRST_RUN_TEST_VERSION_WARN = (
+    "已连接服务端（版本 {service_version} · 词典版本 {revision}），"
+    "但服务端接口版本 {reported} 与客户端支持的 {supported} 不一致。"
+)
+FIRST_RUN_CONTINUE_BUTTON = "保存并连接"
+FIRST_RUN_QUIT_BUTTON = "稍后配置（仅离线编辑）"
 
 # -- Error / status messages -----------------------------------------------
 # Keys mirror the stable error codes in errors.py (server codes plus the
@@ -493,7 +511,8 @@ MANUSCRIPT_DETAILS = "更多操作"
 
 # -- Workbench navigation and details -------------------------------------
 WORKBENCH_ENDPOINT_CONFIGURED = "服务器已配置"
-WORKBENCH_ENDPOINT_UNCONFIGURED = "服务器未配置 · 设置"
+WORKBENCH_ENDPOINT_UNCONFIGURED = "服务器未配置 · 连接"
+WORKBENCH_ENDPOINT_NEEDS_TOKEN = "缺少设备令牌 · 连接"
 WORKBENCH_DIAGNOSTICS = "服务诊断"
 TERMS_DETAILS_TITLE = "术语详情"
 TERMS_DETAILS_PROMPT = "选择一条术语查看详情。"
@@ -512,6 +531,7 @@ TERMS_RESULTS_TITLE = "匹配结果"
 SETTINGS_APPEARANCE_DESCRIPTION = "选择桌面客户端的外观。更改会立即预览，取消时恢复。"
 SETTINGS_CONNECTION_DESCRIPTION = "配置在线查词、翻译和审校使用的服务地址。地址已配置不代表连接成功。"
 SETTINGS_CREDENTIAL_DESCRIPTION = "设备令牌保存在系统凭据存储中；修改凭据会立即生效。"
+SETTINGS_OPEN_PAIRING = "打开配对向导（一站式配置地址与令牌）…"
 SETTINGS_OPEN_DIAGNOSTICS = "放弃未保存的设置并打开服务诊断"
 SETTINGS_CATEGORY_LABEL = "设置分类"
 MANUSCRIPT_NO_FINDINGS = "本次报告没有术语发现。"
