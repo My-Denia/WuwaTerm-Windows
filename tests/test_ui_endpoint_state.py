@@ -479,3 +479,205 @@ def test_settings_and_main_window_scope_credentials_by_origin(
     window._apply_settings(ClientConfig(base_url="https://b.example/api"))
     assert window.status_view.credential_status_value.text() == strings.SETTINGS_TOKEN_STATUS_MISSING
     window.close()
+
+
+def test_setup_card_is_visible_on_online_pages_only_until_paired_or_dismissed(
+    qapp, tmp_path, monkeypatch
+) -> None:
+    """Offline manuscript startup stays unobstructed while online pages show a collapsible pairing card."""
+    from PySide6.QtWidgets import QPushButton
+
+    from wuwaterm_client import config as config_module, credentials
+
+    vault: dict[tuple[str, str], str] = {}
+    monkeypatch.setattr(credentials.keyring, "set_password", lambda s, u, p: vault.__setitem__((s, u), p))
+    monkeypatch.setattr(credentials.keyring, "get_password", lambda s, u: vault.get((s, u)))
+    monkeypatch.setattr(credentials.keyring, "delete_password", lambda s, u: vault.pop((s, u), None))
+    monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
+
+    window = MainWindow(ClientConfig())
+    try:
+        # Startup manuscript page stays unobstructed even when unconfigured.
+        assert window.stack.currentWidget() is window.manuscript_view
+        assert window.setup_card.isVisibleTo(window) is False
+        assert window.manuscript_view.inspector_connect_button.isVisibleTo(window.manuscript_view) is True
+
+        # Online pages surface the non-blocking setup card with both actions.
+        for page in (
+            main_window_module.PAGE_TERMS,
+            main_window_module.PAGE_TRANSLATE,
+            main_window_module.PAGE_STATUS,
+        ):
+            window.show_page(page)
+            assert window.setup_card.isVisibleTo(window) is True
+            assert window.setup_card.title_text == strings.SETUP_CARD_TITLE
+
+        buttons = window.setup_card._action_host.findChildren(QPushButton)
+        assert [button.text() for button in buttons] == [
+            strings.SETUP_CARD_CONNECT_BUTTON,
+            strings.SETUP_CARD_DISMISS_BUTTON,
+        ]
+
+        # Dismissing ("暂不连接（离线编辑）") collapses the card across online pages.
+        buttons[1].click()
+        assert window.setup_card.isVisibleTo(window) is False
+        window.show_page(main_window_module.PAGE_TERMS)
+        assert window.setup_card.isVisibleTo(window) is False
+
+        # Switching to an endpoint with no token resets dismissal so missing-token state is visible.
+        window._apply_settings(ClientConfig(base_url=CONFIGURED))
+        assert window.endpoint_button.text() == strings.WORKBENCH_ENDPOINT_NEEDS_TOKEN
+        assert window.setup_card.isVisibleTo(window) is True
+
+        # Saving a token automatically hides the setup card and inspector connect button.
+        credentials.store_token("wtd1.device.secret", origin=CONFIGURED)
+        window.status_view.refresh_credential_state()
+        window._on_credential_changed(has_credential=True)
+        assert window.setup_card.isVisibleTo(window) is False
+        assert window.endpoint_button.text() == strings.WORKBENCH_ENDPOINT_CONFIGURED
+        assert window.manuscript_view.inspector_connect_button.isVisibleTo(window.manuscript_view) is False
+    finally:
+        window.close()
+
+
+def test_first_run_dialog_tests_connection_and_validates_url(qapp) -> None:
+    """FirstRunDialog validates HTTPS/loopback URLs and runs GET /v1/meta connection tests."""
+    import httpx
+
+    from wuwaterm_client.api import ApiClient
+    from wuwaterm_client.ui.first_run_dialog import FirstRunDialog
+
+    seen: list[tuple[str, str]] = []
+
+    async def fake_test_connection(base_url: str, token: str):
+        seen.append((base_url, token))
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.path.endswith("/v1/meta")
+            assert request.headers["Authorization"] == f"Bearer {token}"
+            if token == "bad":
+                return httpx.Response(
+                    401,
+                    json={"error": {"code": "unauthorized"}, "request_id": "req-401"},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "service_version": "0.21.0",
+                    "api_version": "v1",
+                    "schema_version": "1",
+                    "source_profile": "full",
+                    "source_commit": "abcdef1234567890",
+                    "term_count": 4321,
+                    "llm_configured": True,
+                    "request_id": "req-meta-1",
+                },
+            )
+
+        client = ApiClient(base_url, token_provider=lambda: token, _test_transport=httpx.MockTransport(handler))
+        try:
+            return await client.get_meta()
+        finally:
+            await client.aclose()
+
+    dialog = FirstRunDialog(connection_tester=fake_test_connection)
+    # Non-loopback plain HTTP is rejected on the URL field without sending anything.
+    dialog.base_url_edit.setText("http://198.51.100.7:8787")
+    dialog.token_edit.setText("wtd1.secret")
+    dialog.test_connection_button.click()
+    assert dialog.base_url_error.is_showing() is True
+    assert seen == []
+
+    # Local loopback HTTP is allowed and surfaces 401 errors clearly.
+    dialog.base_url_edit.setText("http://127.0.0.1:8788")
+    dialog.token_edit.setText("bad")
+    dialog.test_connection_button.click()
+    assert dialog.base_url_error.is_showing() is False
+    assert dialog._banner.is_showing() is True
+    assert strings.ERROR_MSG_UNAUTHORIZED in dialog._banner.message_text
+
+    # Successful GET /v1/meta reports server version and dictionary commit/revision.
+    dialog.base_url_edit.setText("https://core.example.invalid/api")
+    dialog.token_edit.setText("wtd1.good")
+    dialog.test_connection_button.click()
+    assert seen[-1] == ("https://core.example.invalid/api", "wtd1.good")
+    assert "0.21.0" in dialog._banner.message_text
+    assert "abcdef123456" in dialog._banner.message_text
+    assert "4321" in dialog._banner.message_text
+
+    # "Later (offline editing)" rejects cleanly without accepting.
+    dialog.later_button.click()
+    assert dialog.result() == QDialog.DialogCode.Rejected
+
+
+def test_pairing_wizard_saves_endpoint_and_keyring_token_from_all_entry_points(
+    qapp, tmp_path, monkeypatch
+) -> None:
+    """ensure_credential, setup card, menu, footer, and Settings reuse the same pairing flow."""
+    import json
+
+    from wuwaterm_client import config as config_module, credentials
+
+    vault: dict[tuple[str, str], str] = {}
+    monkeypatch.setattr(credentials.keyring, "set_password", lambda s, u, p: vault.__setitem__((s, u), p))
+    monkeypatch.setattr(credentials.keyring, "get_password", lambda s, u: vault.get((s, u)))
+    monkeypatch.setattr(credentials.keyring, "delete_password", lambda s, u: vault.pop((s, u), None))
+    monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
+
+    class _PairingStub:
+        calls = 0
+
+        def __init__(self, parent=None, *, initial_base_url=None, validator=None):
+            _PairingStub.calls += 1
+            self.initial_base_url = initial_base_url
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+        def base_url(self):
+            return "http://localhost:8788"
+
+        def token(self):
+            return "wtd1.local.secret"
+
+        def uses_existing_token(self):
+            return False
+
+    monkeypatch.setattr(main_window_module, "FirstRunDialog", _PairingStub)
+
+    window = MainWindow(ClientConfig())
+    try:
+        window.show_page(main_window_module.PAGE_TRANSLATE)
+        assert window.setup_card.isVisibleTo(window) is True
+
+        assert window.ensure_credential() is True
+        assert window.config.base_url == "http://localhost:8788"
+        assert window.api_client.is_configured is True
+        assert vault == {
+            (credentials.SERVICE_NAME, "device-token@http://localhost:8788"): "wtd1.local.secret"
+        }
+        # Token must never be written to config.json.
+        saved_json = json.loads(config_module.config_path(tmp_path).read_text(encoding="utf-8"))
+        assert saved_json["base_url"] == "http://localhost:8788"
+        assert "wtd1.local.secret" not in json.dumps(saved_json)
+        assert window.setup_card.isVisibleTo(window) is False
+
+        # Menu, footer (when not ready), and Settings pairing button reuse the same dialog.
+        window.connect_action.trigger()
+        assert _PairingStub.calls == 2
+
+        window._apply_settings(ClientConfig(base_url="https://other.example.invalid"))
+        assert window.endpoint_button.text() == strings.WORKBENCH_ENDPOINT_NEEDS_TOKEN
+        window.endpoint_button.click()
+        assert _PairingStub.calls == 3
+
+        from wuwaterm_client.ui.settings_dialog import SettingsDialog
+
+        real_settings = SettingsDialog(window.config)
+        emitted: list[bool] = []
+        real_settings.pairingRequested.connect(lambda: emitted.append(True))
+        real_settings.pairing_button.click()
+        assert emitted == [True]
+        assert real_settings.result() == QDialog.DialogCode.Rejected
+    finally:
+        window.close()

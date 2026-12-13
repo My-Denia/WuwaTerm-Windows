@@ -174,6 +174,13 @@ def test_the_first_run_dialog_will_not_continue_without_a_token(qapp) -> None:
 
     dialog.token_edit.setText("wtd1.device.secret")
     assert dialog.continue_button.isEnabled() is True
+    # Without a Core server address, continuing keeps the dialog open and shows a field error.
+    dialog.continue_button.click()
+    assert dialog.result() != QDialog.DialogCode.Accepted
+    assert dialog.base_url_error.is_showing() is True
+
+    dialog.base_url_edit.setText("https://core.example.invalid")
+    assert dialog.base_url_error.is_showing() is False
     dialog.continue_button.click()
     assert dialog.result() == QDialog.DialogCode.Accepted
 

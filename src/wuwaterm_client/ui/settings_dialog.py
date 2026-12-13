@@ -101,6 +101,7 @@ class SettingsDialog(QDialog):
     """
 
     diagnosticsRequested = Signal()
+    pairingRequested = Signal()
     credentialChanged = Signal(str)
 
     def __init__(
@@ -307,6 +308,11 @@ class SettingsDialog(QDialog):
             page_layout.addStretch(1)
             self.category_stack.addWidget(page)
 
+        self.pairing_button = QPushButton(strings.SETTINGS_OPEN_PAIRING, connection_card)
+        self.pairing_button.setObjectName("commandButton")
+        self.pairing_button.clicked.connect(self._open_pairing)
+        connection_layout.addWidget(self.pairing_button)
+
         self.diagnostics_button = QPushButton(strings.SETTINGS_OPEN_DIAGNOSTICS, connection_card)
         self.diagnostics_button.setObjectName("commandButton")
         self.diagnostics_button.clicked.connect(self._open_diagnostics)
@@ -395,6 +401,10 @@ class SettingsDialog(QDialog):
     def _open_diagnostics(self) -> None:
         self.reject()
         self.diagnosticsRequested.emit()
+
+    def _open_pairing(self) -> None:
+        self.reject()
+        self.pairingRequested.emit()
 
     # -- public API --------------------------------------------------------
 

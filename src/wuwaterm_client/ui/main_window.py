@@ -148,25 +148,26 @@ def base_url_refusal(base_url: str | None) -> str | None:
     return None
 
 
-def _accepts_validator(factory: object) -> bool:
-    """Whether `factory` will take a `validator=` keyword.
+def _accepts_kwarg(factory: object, name: str) -> bool:
+    """Whether `factory` accepts keyword argument `name`.
 
-    The settings dialog is asked to check the address before it closes, which
-    it can only do if it has been given something to check with. Passing the
-    callback blindly would turn a dialog that does not take one yet - or a
-    stand-in a test substitutes - into a TypeError at the moment the owner
-    opens Settings, which is precisely the screen they went there to fix.
+    Used when constructing dialogs that may be replaced by minimal test doubles
+    in unit tests, so extra keyword arguments never raise TypeError.
     """
     try:
         parameters = inspect.signature(factory).parameters
     except (TypeError, ValueError):
         return False
-    if "validator" in parameters:
+    if name in parameters:
         return True
     return any(
         parameter.kind is inspect.Parameter.VAR_KEYWORD
         for parameter in parameters.values()
     )
+
+
+def _accepts_validator(factory: object) -> bool:
+    return _accepts_kwarg(factory, "validator")
 
 
 class MainWindow(QMainWindow):
@@ -246,7 +247,7 @@ class MainWindow(QMainWindow):
         footer_layout.setSpacing(6)
         self.endpoint_button = QPushButton(footer)
         self.endpoint_button.setObjectName("commandButton")
-        self.endpoint_button.clicked.connect(self._on_settings_clicked)
+        self.endpoint_button.clicked.connect(self._on_endpoint_button_clicked)
         self.dictionary_label = ElidedLabel(footer)
         self.dictionary_label.setObjectName("secondaryText")
         self.dictionary_label.setMinimumWidth(48)
@@ -279,6 +280,8 @@ class MainWindow(QMainWindow):
         self._closed = False
         self._auto_meta_requested = False
         self._credential_changed_for_active_origin = False
+        self._setup_dismissed = False
+        self._open_pairing_after_settings = False
         # The live dictionary identity (``GET /v1/dictionary``) and the refresh
         # that fetches it. Generation-guarded like every other answer in this
         # window: a reply for the previous address must never describe this one.
@@ -308,6 +311,7 @@ class MainWindow(QMainWindow):
         self.manuscript_view.workbenchStatusChanged.connect(self._refresh_status_bar)
         self.manuscript_view.serviceMetaRefreshRequested.connect(self._on_service_meta_refresh_requested)
         self.manuscript_view.capabilitiesChanged.connect(self._on_capabilities_broadcast)
+        self.manuscript_view.connect_requested.connect(self.open_connection_setup)
         self.status_view.metaChanged.connect(self._on_meta_changed)
         sync = self.manuscript_view.scroll_sync
         self.scroll_sync_button.setChecked(sync.is_enabled())
@@ -399,6 +403,10 @@ class MainWindow(QMainWindow):
         add(edit_menu, strings.TERMBASE_MENU, None, view.show_termbase_dialog)
         add(edit_menu, strings.TM_MENU, "Ctrl+M", view.show_tm_dialog)
         file_menu.addSeparator()
+        connect_action = QAction(strings.MENU_CONNECT_SERVER, self)
+        connect_action.triggered.connect(self.open_connection_setup)
+        file_menu.addAction(connect_action)
+        self.connect_action = connect_action
         settings_action = QAction(strings.SETTINGS_MENU_LABEL, self)
         settings_action.triggered.connect(self._on_settings_clicked)
         file_menu.addAction(settings_action)
@@ -737,6 +745,10 @@ class MainWindow(QMainWindow):
         self.status_view.clear_stale_meta()
         self.manuscript_view.reset_for_credential_change()
         self._refresh_status_bar()
+        if not has_credential:
+            self._setup_dismissed = False
+        self._refresh_endpoint_chip()
+        self._refresh_setup_card()
         if has_credential:
             self._schedule_silent_meta_refresh()
 
@@ -812,6 +824,7 @@ class MainWindow(QMainWindow):
         for page, button in self._nav_by_page.items():
             button.setChecked(page == index)
         self._refresh_status_bar()
+        self._refresh_setup_card()
         # The footer and each online page already state an unconfigured
         # service; preserve the banner space for actual refusals or errors.
         standing_notice = self.global_banner.message_text == strings.GLOBAL_BANNER_NOT_CONFIGURED
@@ -903,10 +916,14 @@ class MainWindow(QMainWindow):
         # reader gets, so the state is not only available to someone who can
         # read an elided address.
         self.endpoint_chip.setAccessibleName(endpoint_status_text(base_url))
-        self.endpoint_button.setText(
-            strings.WORKBENCH_ENDPOINT_CONFIGURED if configured
-            else strings.WORKBENCH_ENDPOINT_UNCONFIGURED
-        )
+        has_cred = self._has_service_credential()
+        if not configured:
+            button_text = strings.WORKBENCH_ENDPOINT_UNCONFIGURED
+        elif not has_cred:
+            button_text = strings.WORKBENCH_ENDPOINT_NEEDS_TOKEN
+        else:
+            button_text = strings.WORKBENCH_ENDPOINT_CONFIGURED
+        self.endpoint_button.setText(button_text)
         self.endpoint_button.setToolTip(endpoint_status_text(base_url))
         self.endpoint_button.setAccessibleName(endpoint_status_text(base_url))
 
@@ -928,10 +945,54 @@ class MainWindow(QMainWindow):
             return
         self.global_banner.clear()
 
-    def _refresh_setup_card(self) -> None:
-        # Online pages expose configuration in their own empty states; local
-        # work must never be displaced by a setup checklist.
+    def _is_service_ready(self) -> bool:
+        return self.config.base_url is not None and self._has_service_credential()
+
+    def _on_endpoint_button_clicked(self) -> None:
+        if not self._is_service_ready():
+            self.open_connection_setup()
+            return
+        self._on_settings_clicked()
+
+    def _dismiss_setup_card(self) -> None:
+        self._setup_dismissed = True
         self.setup_card.setVisible(False)
+
+    def _refresh_setup_card(self) -> None:
+        has_base_url = self.config.base_url is not None
+        has_credential = self._has_service_credential()
+        ready = has_base_url and has_credential
+        self.manuscript_view.set_connection_ready(ready)
+        if ready:
+            self._setup_dismissed = False
+            self.setup_card.setVisible(False)
+            return
+        # Show the inline pairing card only on pages that depend on Core online
+        # services; the local manuscript workbench stays unobstructed.
+        on_online_page = self.stack.currentIndex() in (
+            PAGE_TERMS,
+            PAGE_TRANSLATE,
+            PAGE_STATUS,
+        )
+        if not on_online_page or self._setup_dismissed:
+            self.setup_card.setVisible(False)
+            return
+        self.setup_card.set_content(
+            strings.SETUP_CARD_TITLE,
+            strings.SETUP_CARD_SUBTITLE,
+        )
+        self.setup_card.set_steps(
+            (
+                (strings.SETUP_STEP_BASE_URL, has_base_url),
+                (strings.SETUP_STEP_TOKEN, has_credential),
+            ),
+            action=(strings.SETUP_CARD_CONNECT_BUTTON, self.open_connection_setup),
+            secondary_action=(
+                strings.SETUP_CARD_DISMISS_BUTTON,
+                self._dismiss_setup_card,
+            ),
+        )
+        self.setup_card.setVisible(True)
 
     def _show_global_banner(
         self,
@@ -1060,6 +1121,7 @@ class MainWindow(QMainWindow):
         had_credential = self._has_service_credential()
         token_before = self._current_service_token()
         self._credential_changed_for_active_origin = False
+        self._open_pairing_after_settings = False
         dialog = self._new_settings_dialog()
         has_credential_signal = getattr(dialog, "credentialChanged", None) is not None
         applied_address_change = False
@@ -1071,6 +1133,7 @@ class MainWindow(QMainWindow):
         # forgetting a token inside it writes to the credential store
         # immediately, and Cancel does not undo that.
         self.status_view.refresh_credential_state()
+        self._refresh_endpoint_chip()
         self._refresh_setup_card()
         if not applied_address_change and not self._credential_changed_for_active_origin:
             has_credential_now = self._has_service_credential()
@@ -1088,6 +1151,9 @@ class MainWindow(QMainWindow):
                 self._on_credential_changed(has_credential=has_credential_now)
             elif has_credential_now and self._meta is None and not self._auto_meta_requested:
                 self._schedule_silent_meta_refresh()
+        if self._open_pairing_after_settings:
+            self._open_pairing_after_settings = False
+            self.open_connection_setup()
 
     def _new_settings_dialog(self) -> QDialog:
         """Hand the dialog the address check, so it can refuse before closing.
@@ -1104,6 +1170,11 @@ class MainWindow(QMainWindow):
         signal = getattr(dialog, "diagnosticsRequested", None)
         if signal is not None:
             signal.connect(lambda: self.show_page(PAGE_STATUS))
+        pairing_signal = getattr(dialog, "pairingRequested", None)
+        if pairing_signal is not None:
+            pairing_signal.connect(
+                lambda: setattr(self, "_open_pairing_after_settings", True)
+            )
         credential_signal = getattr(dialog, "credentialChanged", None)
         if credential_signal is not None:
             credential_signal.connect(self._on_dialog_credential_changed)
@@ -1140,6 +1211,7 @@ class MainWindow(QMainWindow):
         )
         address_changed = new_config.base_url != previous_base_url
         if address_changed:
+            self._setup_dismissed = False
             self._discard_previous_endpoint_state()
             self.status_view.refresh_credential_state()
             if self._has_service_credential():
@@ -1185,56 +1257,83 @@ class MainWindow(QMainWindow):
         about.button(QMessageBox.StandardButton.Ok).setText(strings.DIALOG_OK_BUTTON)
         about.exec()
 
-    # -- first run ---------------------------------------------------------
+    # -- first run / pairing -----------------------------------------------
 
-    def ensure_credential(self) -> bool:
-        """Run the first-run flow if no device credential is stored yet.
+    def _build_pairing_dialog(self, initial_base_url: str | None) -> QDialog:
+        kwargs: dict[str, object] = {}
+        if _accepts_kwarg(FirstRunDialog, "initial_base_url"):
+            kwargs["initial_base_url"] = initial_base_url
+        if _accepts_kwarg(FirstRunDialog, "validator"):
+            kwargs["validator"] = base_url_refusal
+        return FirstRunDialog(self, **kwargs)
 
-        Returns True once a credential is present (already stored, or just
-        entered); False if the user chose to quit instead.
-
-        A credential store that cannot be written is NOT a reason to return
-        True: the whole point of the return value is that no window opens
-        without a credential. It is also not a reason to return False, which
-        would close the application over a vault that is momentarily
-        unavailable - so the failure is reported inside the dialog and the
-        dialog is offered again. Only `reject` - the Quit button - ends this.
-        """
-        if call_with_origin(has_token, origin=self.config.base_url):
-            return True
-        dialog = FirstRunDialog(self)
+    def _run_pairing_dialog(self, *, initial_base_url: str | None) -> bool:
+        dialog = self._build_pairing_dialog(initial_base_url)
         while dialog.exec() == QDialog.DialogCode.Accepted:
+            url_reader = getattr(dialog, "base_url", None)
+            entered_url = (
+                url_reader().strip() or None
+                if callable(url_reader)
+                else self.config.base_url
+            )
+            refusal = base_url_refusal(entered_url)
+            if refusal is not None:
+                url_reporter = getattr(dialog, "show_base_url_error", None)
+                if callable(url_reporter):
+                    url_reporter(refusal)
+                    continue
+                store_reporter = getattr(dialog, "show_store_error", None)
+                if callable(store_reporter):
+                    store_reporter(refusal)
+                    continue
+                return False
             token = dialog.token()
-            if not token:
+            existing_reader = getattr(dialog, "uses_existing_token", None)
+            keep_existing = bool(callable(existing_reader) and existing_reader())
+            if not token and not keep_existing:
                 # The dialog refuses an empty token before it accepts, so
                 # this is a dialog that is not behaving like one; retrying it
                 # would spin rather than get anywhere.
                 return False
-            origin = self.config.base_url
-            if store_token is _REAL_STORE_TOKEN and credential_origin(origin) is None:
-                reporter = getattr(dialog, "show_store_error", None)
-                if not callable(reporter):
+            if token:
+                if store_token is _REAL_STORE_TOKEN and credential_origin(entered_url) is None:
+                    reporter = getattr(dialog, "show_store_error", None)
+                    if not callable(reporter):
+                        return False
+                    reporter(strings.CREDENTIAL_NEEDS_SERVER_MESSAGE)
+                    continue
+                try:
+                    call_with_origin(store_token, token, origin=entered_url)
+                except (CredentialStoreUnavailable, ValueError):
+                    reporter = getattr(dialog, "show_store_error", None)
+                    if not callable(reporter):
+                        return False
+                    reporter(strings.CREDENTIAL_STORE_ERROR_MESSAGE)
+                    continue
+            self._setup_dismissed = False
+            address_changed = entered_url != self.config.base_url
+            if address_changed:
+                self._apply_settings(dataclasses.replace(self.config, base_url=entered_url))
+                if self.config.base_url != entered_url:
                     return False
-                reporter(strings.CREDENTIAL_NEEDS_SERVER_MESSAGE)
-                continue
-            try:
-                call_with_origin(store_token, token, origin=origin)
-            except (CredentialStoreUnavailable, ValueError):
-                reporter = getattr(dialog, "show_store_error", None)
-                if not callable(reporter):
-                    # Nowhere to put the failure means nothing for the owner
-                    # to retry against; refusing entry is the safe end of
-                    # this branch, and it is the behaviour that predates the
-                    # inline report.
-                    return False
-                reporter(strings.CREDENTIAL_STORE_ERROR_MESSAGE)
-                continue
-            # The status view read the credential state when it was built,
-            # which was before this. Without the refresh it keeps reporting a
-            # missing credential for the whole session - and the setup
-            # checklist would keep showing step two unfinished.
+                return True
             self.status_view.refresh_credential_state()
-            self._refresh_setup_card()
-            self._on_credential_changed(has_credential=self._has_service_credential())
+            self._refresh_endpoint_state()
+            if token:
+                self._on_credential_changed(has_credential=self._has_service_credential())
             return True
         return False
+
+    def open_connection_setup(self) -> bool:
+        """Open the one-step Core pairing wizard from any onboarding entry point."""
+        return self._run_pairing_dialog(initial_base_url=self.config.base_url)
+
+    def ensure_credential(self) -> bool:
+        """Run the pairing wizard when server address or device credential is missing.
+
+        Returns True once both server address and credential are present; False if
+        the user deferred setup for offline manuscript editing.
+        """
+        if self._is_service_ready():
+            return True
+        return self._run_pairing_dialog(initial_base_url=self.config.base_url)
