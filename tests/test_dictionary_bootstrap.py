@@ -49,13 +49,37 @@ class _Fetcher:
         return SimpleNamespace(game_version="9.9.9")
 
 
+def _write_minimal_terms_db(path: Path) -> None:
+    """A minimal real ``terms.db`` that Core's revision hash can read."""
+    import sqlite3
+
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "CREATE TABLE terms ("
+            "category TEXT, source_file TEXT, source_id TEXT, text_key TEXT, "
+            "zh TEXT, en TEXT, pinyin TEXT, pinyin_abbrev TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO terms VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("test", "min.json", "1", "k1", "\u6d4b\u8bd5", "test", "ce shi", "cs"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _terms_builder(source: Path, terms_db: Path, *, profile_name=None, source_commit=None) -> int:
-    Path(terms_db).write_bytes(b"terms")
+    _write_minimal_terms_db(Path(terms_db))
     return 7
 
 
 def _knowledge_builder(source: Path, knowledge_db: Path, *, terms_db_path=None, profile_name=None):
-    Path(knowledge_db).write_bytes(b"knowledge")
+    from wuwaterm.knowledge_db import compute_terms_db_revision
+
+    _write_real_knowledge_db(
+        Path(knowledge_db), terms_db_revision=compute_terms_db_revision(Path(terms_db_path))
+    )
     return SimpleNamespace(entities=1)
 
 
@@ -154,7 +178,7 @@ def test_a_second_update_does_not_refetch_or_rebuild_terms(tmp_path: Path) -> No
     revision = _pinned_commit()
     terms = service.terms_db_path(revision)
     terms.parent.mkdir(parents=True)
-    terms.write_bytes(b"terms")
+    _write_minimal_terms_db(terms)
     # The TextMaps are already on disk: a resume must not fetch them again.
     source = service.source_dir(revision)
     source.mkdir(parents=True)
@@ -592,9 +616,14 @@ def test_cancel_during_publish_fsync_never_replaces_active_json(
     )
     pinned = svc_reuse._pinned_source_revision()
     rev_dir = svc_reuse.revisions_dir / pinned
+    from wuwaterm.knowledge_db import compute_terms_db_revision
+
     rev_dir.mkdir(parents=True, exist_ok=True)
-    (rev_dir / "terms.db").write_bytes(b"terms")
-    (rev_dir / "knowledge.db").write_bytes(b"knowledge")
+    _write_minimal_terms_db(rev_dir / "terms.db")
+    _write_real_knowledge_db(
+        rev_dir / "knowledge.db",
+        terms_db_revision=compute_terms_db_revision(rev_dir / "terms.db"),
+    )
     monkeypatch.setattr(svc_reuse, "_terms_game_version", lambda _p: "9.9.9")
     run_fsync_cancel_case(svc_reuse)
 
@@ -680,7 +709,12 @@ def _write_real_knowledge_db(path: Path, *, terms_db_revision: str) -> None:
     """Create a real SQLite ``knowledge.db`` matching Core's ``KnowledgeBaseReader`` schema."""
     import sqlite3
 
-    from wuwaterm.knowledge_db import KB_BUILDER_VERSION, KB_SCHEMA, KB_SCHEMA_VERSION
+    from wuwaterm.knowledge_db import (
+        KB_BUILDER_VERSION,
+        KB_SCHEMA,
+        KB_SCHEMA_VERSION,
+        compute_kb_feature_fingerprint,
+    )
 
     conn = sqlite3.connect(path)
     try:
@@ -690,6 +724,7 @@ def _write_real_knowledge_db(path: Path, *, terms_db_revision: str) -> None:
             [
                 ("kb_schema_version", KB_SCHEMA_VERSION),
                 ("kb_builder_version", KB_BUILDER_VERSION),
+                ("kb_feature_fingerprint", compute_kb_feature_fingerprint()),
                 ("terms_db_revision", terms_db_revision),
             ],
         )
@@ -985,3 +1020,303 @@ def test_import_succeeds_when_companion_knowledge_mkstemp_raises_oserror(
     assert source_kb.read_bytes() == original_kb_bytes
     pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
     assert pointer["terms"] is True and pointer["knowledge"] is False
+
+
+def _tamper_kb_metadata(knowledge_db: Path, key: str, value: str) -> None:
+    """Rewrite one ``kb_metadata`` value, simulating a database from an older Core."""
+    import sqlite3
+
+    conn = sqlite3.connect(knowledge_db)
+    try:
+        conn.execute("UPDATE kb_metadata SET value = ? WHERE key = ?", (value, key))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _counting_builders():
+    """Real-file fakes that count how often each build stage runs."""
+    from wuwaterm.knowledge_db import compute_terms_db_revision
+
+    builds = {"terms": 0, "knowledge": 0}
+
+    def terms_builder(source, terms_db, *, profile_name=None, source_commit=None) -> int:
+        builds["terms"] += 1
+        _write_minimal_terms_db(Path(terms_db))
+        return 1
+
+    def knowledge_builder(source, knowledge_db, *, terms_db_path=None, profile_name=None):
+        builds["knowledge"] += 1
+        _write_real_knowledge_db(
+            Path(knowledge_db),
+            terms_db_revision=compute_terms_db_revision(Path(terms_db_path)),
+        )
+        return SimpleNamespace(entities=1)
+
+    return builds, terms_builder, knowledge_builder
+
+
+def test_matching_embedded_knowledge_identity_hits_cache_without_download_or_rebuild(
+    tmp_path: Path,
+) -> None:
+    """Same upstream commit + a knowledge.db current for this Core: no refetch/rebuild."""
+    fetcher = _Fetcher()
+    builds, terms_builder, knowledge_builder = _counting_builders()
+    service = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        source_fetcher=fetcher,
+        terms_builder=terms_builder,
+        knowledge_builder=knowledge_builder,
+    )
+
+    first = asyncio.run(service.update())
+    assert first.state == STATE_READY
+    assert builds == {"terms": 1, "knowledge": 1}
+
+    second = asyncio.run(service.update())
+
+    assert second.state == STATE_READY
+    assert second.revision == first.revision
+    assert second.terms_db == first.terms_db
+    assert second.knowledge_db == first.knowledge_db
+    assert builds == {"terms": 1, "knowledge": 1}
+    assert len(fetcher.calls) == 1
+
+
+def test_stale_knowledge_fingerprint_rebuilds_in_candidate_and_switches(
+    tmp_path: Path,
+) -> None:
+    """Same upstream commit + stale fingerprint/builder: rebuild knowledge only, then switch."""
+    from wuwaterm.knowledge_db import compute_terms_db_revision
+
+    fetcher = _Fetcher()
+    builds, terms_builder, knowledge_builder = _counting_builders()
+    service = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        source_fetcher=fetcher,
+        terms_builder=terms_builder,
+        knowledge_builder=knowledge_builder,
+    )
+    first = asyncio.run(service.update())
+    assert first.state == STATE_READY
+    assert first.revision is not None and first.knowledge_db is not None
+    old_knowledge = first.knowledge_db
+    old_terms = first.terms_db
+    assert old_terms is not None
+    _tamper_kb_metadata(old_knowledge, "kb_feature_fingerprint", "0" * 64)
+
+    second = asyncio.run(service.update())
+
+    assert second.state == STATE_READY
+    assert second.revision is not None and second.revision != first.revision
+    # Terms were copied into the candidate, not rebuilt; nothing was refetched.
+    assert builds == {"terms": 1, "knowledge": 2}
+    assert len(fetcher.calls) == 1
+    assert second.terms_db is not None and second.terms_db.is_file()
+    assert second.knowledge_db is not None
+    assert DictionaryBootstrapService._validate_knowledge_db(
+        second.knowledge_db,
+        expected_terms_revision=compute_terms_db_revision(second.terms_db),
+    )
+    # The drifted revision stays on disk untouched; only the pointer moved.
+    assert old_knowledge.is_file() and old_terms.is_file()
+    pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
+    assert pointer["revision"] == second.revision and pointer["knowledge"] is True
+
+    # A stale builder version is drift too: tamper again and update once more.
+    # The second candidate carries no source copy, so this drift must reuse
+    # the pinned source retained on disk instead of downloading it again.
+    _tamper_kb_metadata(second.knowledge_db, "kb_builder_version", "0")
+    third = asyncio.run(service.update())
+    assert third.state == STATE_READY
+    assert third.revision is not None and third.revision != second.revision
+    assert builds == {"terms": 1, "knowledge": 3}
+    assert len(fetcher.calls) == 1
+
+
+def test_stale_knowledge_fingerprint_rebuild_failure_preserves_active_revision(
+    tmp_path: Path,
+) -> None:
+    """A failed drift rebuild leaves the active pointer and both old files untouched."""
+    from wuwaterm.knowledge_db import compute_terms_db_revision
+
+    knowledge_calls = 0
+
+    def flaky_knowledge(source, knowledge_db, *, terms_db_path=None, profile_name=None):
+        nonlocal knowledge_calls
+        knowledge_calls += 1
+        if knowledge_calls > 1:
+            raise RuntimeError("knowledge rebuild failed offline")
+        _write_real_knowledge_db(
+            Path(knowledge_db),
+            terms_db_revision=compute_terms_db_revision(Path(terms_db_path)),
+        )
+        return SimpleNamespace(entities=1)
+
+    service = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        source_fetcher=_Fetcher(),
+        terms_builder=_terms_builder,
+        knowledge_builder=flaky_knowledge,
+    )
+    first = asyncio.run(service.update())
+    assert first.state == STATE_READY
+    assert first.revision is not None
+    assert first.terms_db is not None and first.knowledge_db is not None
+    _tamper_kb_metadata(first.knowledge_db, "kb_feature_fingerprint", "0" * 64)
+    tampered_bytes = first.knowledge_db.read_bytes()
+    terms_bytes = first.terms_db.read_bytes()
+
+    result = asyncio.run(service.update())
+
+    assert result.state == STATE_ERROR
+    assert "knowledge rebuild failed offline" in (result.error or "")
+    assert result.revision == first.revision
+    assert result.terms_db == first.terms_db
+    assert result.knowledge_db == first.knowledge_db
+    assert first.knowledge_db.read_bytes() == tampered_bytes
+    assert first.terms_db.read_bytes() == terms_bytes
+    pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
+    assert pointer["revision"] == first.revision and pointer["knowledge"] is True
+    # No candidate revision is left behind, and a fresh read still sees the old dictionary.
+    assert [entry.name for entry in service.revisions_dir.iterdir()] == [first.revision]
+    fresh = DictionaryBootstrapService(data_dir=service.data_dir)
+    assert fresh.snapshot().state == STATE_READY
+    assert fresh.snapshot().revision == first.revision
+
+
+def test_validate_knowledge_db_rejects_internally_corrupt_kb_with_intact_metadata(
+    tmp_path: Path,
+) -> None:
+    """Metadata and table names intact but a damaged internal page: not valid."""
+    import sqlite3
+
+    kb = tmp_path / "knowledge.db"
+    revision = "a" * 64
+    _write_real_knowledge_db(kb, terms_db_revision=revision)
+    assert DictionaryBootstrapService._validate_knowledge_db(
+        kb, expected_terms_revision=revision
+    )
+
+    conn = sqlite3.connect(kb)
+    try:
+        rootpage = conn.execute(
+            "SELECT rootpage FROM sqlite_master WHERE name = 'kb_entities'"
+        ).fetchone()[0]
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        metadata_before = dict(
+            conn.execute("SELECT key, value FROM kb_metadata").fetchall()
+        )
+    finally:
+        conn.close()
+    offset = (int(rootpage) - 1) * int(page_size)
+    damaged = bytearray(kb.read_bytes())
+    assert len(damaged) > offset + 64
+    damaged[offset : offset + 64] = b"\xff" * 64
+    kb.write_bytes(bytes(damaged))
+
+    # The identity rows themselves are untouched: only quick_check can see this.
+    conn = sqlite3.connect(f"{kb.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        metadata_after = dict(conn.execute("SELECT key, value FROM kb_metadata").fetchall())
+    finally:
+        conn.close()
+    assert metadata_after == metadata_before
+    assert not DictionaryBootstrapService._validate_knowledge_db(
+        kb, expected_terms_revision=revision
+    )
+
+
+def test_validate_knowledge_db_rejects_unmerged_transaction_sidecars(tmp_path: Path) -> None:
+    """A standalone artifact with -wal/-journal state beside it is not validated as-is."""
+    kb = tmp_path / "knowledge.db"
+    revision = "b" * 64
+    _write_real_knowledge_db(kb, terms_db_revision=revision)
+    assert DictionaryBootstrapService._validate_knowledge_db(
+        kb, expected_terms_revision=revision
+    )
+
+    for suffix in ("-wal", "-journal"):
+        sidecar = kb.with_name(kb.name + suffix)
+        sidecar.write_bytes(b"unmerged")
+        assert not DictionaryBootstrapService._validate_knowledge_db(
+            kb, expected_terms_revision=revision
+        )
+        sidecar.unlink()
+    assert DictionaryBootstrapService._validate_knowledge_db(
+        kb, expected_terms_revision=revision
+    )
+
+
+def test_drift_rebuild_progress_keeps_original_active_until_failure(tmp_path: Path) -> None:
+    """Active is an imported revision; a drifted pinned cache must not leak into progress."""
+    from wuwaterm.knowledge_db import compute_terms_db_revision
+
+    pinned = _pinned_commit()
+    data_dir = tmp_path / "data"
+    pinned_dir = data_dir / "revisions" / pinned
+    pinned_dir.mkdir(parents=True)
+    _write_minimal_terms_db(pinned_dir / "terms.db")
+    _write_real_knowledge_db(
+        pinned_dir / "knowledge.db",
+        terms_db_revision=compute_terms_db_revision(pinned_dir / "terms.db"),
+    )
+    _tamper_kb_metadata(pinned_dir / "knowledge.db", "kb_feature_fingerprint", "0" * 64)
+    pinned_source = pinned_dir / "source"
+    pinned_source.mkdir()
+    (pinned_source / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+
+    imported_dir = data_dir / "revisions" / "importedrev"
+    imported_dir.mkdir(parents=True)
+    _write_minimal_terms_db(imported_dir / "terms.db")
+    imported_terms_bytes = (imported_dir / "terms.db").read_bytes()
+    (data_dir / ACTIVE_FILE_NAME).write_text(
+        json.dumps(
+            {
+                "format": 1,
+                "revision": "importedrev",
+                "terms": True,
+                "knowledge": False,
+                "source_game_version": "3.9.0",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def failing_knowledge(source, knowledge_db, *, terms_db_path=None, profile_name=None):
+        raise RuntimeError("rebuild failed offline")
+
+    service = DictionaryBootstrapService(
+        data_dir=data_dir,
+        source_fetcher=_Fetcher(),
+        terms_builder=_terms_builder,
+        knowledge_builder=failing_knowledge,
+    )
+    recorded: list[tuple[str, str | None, Path | None, Path | None]] = []
+
+    def record(progress) -> None:
+        snapshot = service.snapshot()
+        recorded.append(
+            (progress.state, snapshot.revision, snapshot.terms_db, snapshot.knowledge_db)
+        )
+
+    service.add_progress_listener(record)
+
+    result = asyncio.run(service.update())
+
+    assert result.state == STATE_ERROR
+    assert "rebuild failed offline" in (result.error or "")
+    # Every progress snapshot described the imported active revision only:
+    # the unverified candidate/pinned paths never became the runtime snapshot.
+    assert recorded
+    imported_terms = imported_dir / "terms.db"
+    for _state, revision, terms_db, knowledge_db in recorded:
+        assert revision == "importedrev"
+        assert terms_db == imported_terms
+        assert knowledge_db is None
+    pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
+    assert pointer["revision"] == "importedrev" and pointer["knowledge"] is False
+    assert imported_terms.read_bytes() == imported_terms_bytes
+    assert sorted(entry.name for entry in service.revisions_dir.iterdir()) == sorted(
+        ["importedrev", pinned]
+    )
