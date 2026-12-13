@@ -32,9 +32,11 @@ from ..credentials import (
     CredentialStoreUnavailable,
     active_backend_name,
     call_with_origin,
+    read_llm_api_key,
     read_token,
 )
 from ..errors import ClientError
+from ..local_core_client import LocalCoreClient
 from . import error_presentation
 from .components import (
     Banner,
@@ -75,12 +77,14 @@ class StatusView(QWidget):
         parent: QWidget | None = None,
         *,
         on_enter_token: "object | None" = None,
+        on_open_dictionary_settings: "object | None" = None,
     ) -> None:
         super().__init__(parent)
         # See TermsView: the credential dialog belongs to the window, so the
         # "enter a new token" action the dispatch table assigns to a rejected
         # credential can only be offered if the window hands down a way in.
         self._on_enter_token = on_enter_token
+        self._on_open_dictionary_settings = on_open_dictionary_settings
         self._api_client = api_client
         self._task: asyncio.Task | None = None
         # Every refresh carries the generation it began in, and writes nothing
@@ -208,6 +212,13 @@ class StatusView(QWidget):
         """
         self.refresh_button.setFocus()
 
+    def set_api_client(self, api_client: ApiClient | LocalCoreClient) -> None:
+        """Replace the active client during a direct/remote hot switch."""
+        self._api_client = api_client
+        self._refresh_credential_labels()
+        self._apply_empty_state()
+        self._apply_endpoint_state()
+
     def refresh_credential_state(self) -> None:
         """Public: the credential can change outside this view (first run,
         Settings), and the labels are only read when something asks."""
@@ -294,17 +305,28 @@ class StatusView(QWidget):
     # -- internals ---------------------------------------------------------
 
     def _refresh_credential_labels(self) -> None:
+        backend_ok = True
         try:
             backend = active_backend_name()
         except Exception:
             # Keyring backend discovery itself can fail before a read is
             # attempted; it must not prevent the local editor from opening.
+            backend_ok = False
             self.keyring_backend_value.setText(strings.STATUS_UNKNOWN_VALUE)
             self.keyring_backend_value.setToolTip("")
         else:
             apply_credential_backend(self.keyring_backend_value, backend)
         try:
-            stored = call_with_origin(read_token, origin=self._api_client.current_origin) is not None
+            if isinstance(self._api_client, LocalCoreClient):
+                if not backend_ok:
+                    raise CredentialStoreUnavailable("keyring backend unavailable")
+                llm_url = self._api_client.config.llm_base_url
+                stored = (
+                    llm_url is not None
+                    and read_llm_api_key(origin=llm_url) is not None
+                )
+            else:
+                stored = call_with_origin(read_token, origin=self._api_client.current_origin) is not None
         except CredentialStoreUnavailable:
             credential_status = strings.SETTINGS_TOKEN_STATUS_UNKNOWN
         else:
@@ -314,14 +336,13 @@ class StatusView(QWidget):
             )
         self.credential_status_value.setText(credential_status)
 
-    def _apply_endpoint_state(self) -> None:
-        """Refuse to offer a request this client would refuse to send.
+    def refresh_for_dictionary_state(self) -> None:
+        """Refresh empty card and controls when local dictionary readiness changes."""
+        self._apply_empty_state()
+        self._apply_endpoint_state()
 
-        The transport still answers `not_configured` underneath - that is the
-        guarantee. Disabling the button is noise reduction on top of it, so
-        the owner is not invited to press something whose only outcome is an
-        error they have already been told about above.
-        """
+    def _apply_endpoint_state(self) -> None:
+        """Refuse to offer a request this client would refuse to send."""
         configured = self._api_client.is_configured
         busy_manual = (
             self._task is not None
@@ -329,9 +350,12 @@ class StatusView(QWidget):
             and (not self._active_silent or self._pending_manual_feedback)
         )
         self.refresh_button.setEnabled(configured and not busy_manual)
-        self.refresh_button.setToolTip(
-            "" if configured else strings.TOOLTIP_NEEDS_ENDPOINT
+        unconfigured_tip = (
+            strings.TOOLTIP_NEEDS_LOCAL_DICTIONARY
+            if isinstance(self._api_client, LocalCoreClient)
+            else strings.TOOLTIP_NEEDS_ENDPOINT
         )
+        self.refresh_button.setToolTip("" if configured else unconfigured_tip)
 
     def _apply_empty_state(self) -> None:
         """Whichever of the three empty states is true, and never the card and
@@ -341,11 +365,23 @@ class StatusView(QWidget):
             self._service_card.setVisible(True)
             return
         if not self._api_client.is_configured:
-            # This state is local and must not trigger a service request.
-            self._empty_card.set_content(
-                strings.EMPTY_STATUS_UNCONFIGURED_TITLE,
-                strings.EMPTY_UNCONFIGURED_SUBTITLE,
-            )
+            if isinstance(self._api_client, LocalCoreClient):
+                action = (
+                    (strings.ACTION_OPEN_DICTIONARY_SETTINGS, self._on_open_dictionary_settings)
+                    if callable(self._on_open_dictionary_settings)
+                    else None
+                )
+                self._empty_card.set_content(
+                    strings.EMPTY_STATUS_UNCONFIGURED_TITLE,
+                    strings.EMPTY_DIRECT_DICTIONARY_SUBTITLE,
+                    action,
+                )
+            else:
+                # This state is local and must not trigger a service request.
+                self._empty_card.set_content(
+                    strings.EMPTY_STATUS_UNCONFIGURED_TITLE,
+                    strings.EMPTY_UNCONFIGURED_SUBTITLE,
+                )
         elif self._endpoint_changed:
             self._empty_card.set_content(
                 strings.ENDPOINT_CHANGED_TITLE,

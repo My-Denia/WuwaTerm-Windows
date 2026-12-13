@@ -90,7 +90,7 @@ def test_a_saved_configuration_is_really_on_disk(tmp_path: Path) -> None:
         "translate_timeout_seconds": 45.0,
         "appearance": "dark",
         "recent": [],
-        "mode": "direct",
+        "mode": "remote",
         "llm_base_url": None,
         "llm_model": None,
         "llm_provider_preset": "deepseek",

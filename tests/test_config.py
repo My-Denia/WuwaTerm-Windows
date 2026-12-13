@@ -310,3 +310,53 @@ def test_a_secure_model_endpoint_survives_and_a_control_character_does_not(tmp_p
     assert loaded.llm_base_url == "https://models.example.invalid/v1"
     assert loaded.llm_model is None
     assert loaded.llm_provider_preset == "deepseek"
+
+
+def test_readiness_separates_direct_and_remote_modes() -> None:
+    """Mode readiness must not conflate a remote address with direct LLM config."""
+    fresh = ClientConfig()
+    assert fresh.is_direct_mode is True
+    assert fresh.is_remote_mode is False
+    assert fresh.is_direct_llm_configured is False
+    assert fresh.is_remote_configured is False
+    assert fresh.is_configured is False
+
+    # Direct mode with a leftover remote base_url is NOT configured for direct LLM.
+    direct_with_stale_remote = ClientConfig(
+        mode="direct", base_url="https://api.example.invalid"
+    )
+    assert direct_with_stale_remote.is_direct_mode is True
+    assert direct_with_stale_remote.is_remote_configured is True
+    assert direct_with_stale_remote.is_direct_llm_configured is False
+    assert direct_with_stale_remote.is_configured is False
+
+    # Direct mode needs both a usable LLM endpoint and model name.
+    direct_ready = ClientConfig(
+        mode="direct",
+        llm_base_url="https://api.deepseek.com/v1",
+        llm_model="deepseek-chat",
+    )
+    assert direct_ready.is_direct_llm_configured is True
+    assert direct_ready.is_configured is True
+
+    direct_missing_model = ClientConfig(
+        mode="direct",
+        llm_base_url="https://api.deepseek.com/v1",
+    )
+    assert direct_missing_model.is_direct_llm_configured is False
+    assert direct_missing_model.is_configured is False
+
+    # Remote mode with direct LLM settings but no server base_url is NOT configured.
+    remote_missing_server = ClientConfig(
+        mode="remote",
+        llm_base_url="https://api.deepseek.com/v1",
+        llm_model="deepseek-chat",
+    )
+    assert remote_missing_server.is_remote_mode is True
+    assert remote_missing_server.is_remote_configured is False
+    assert remote_missing_server.is_direct_llm_configured is True
+    assert remote_missing_server.is_configured is False
+
+    remote_ready = ClientConfig(mode="remote", base_url="https://api.example.invalid")
+    assert remote_ready.is_remote_configured is True
+    assert remote_ready.is_configured is True

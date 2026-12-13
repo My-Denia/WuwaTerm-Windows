@@ -40,6 +40,59 @@ DEFAULT_LLM_PROVIDER_PRESET = "deepseek"
 MAX_LLM_MODEL_CHARS = 200
 MAX_PROVIDER_PRESET_CHARS = 64
 
+
+@dataclasses.dataclass(frozen=True)
+class LlmProviderPresetSpec:
+    """Built-in direct-mode provider profile defaults shared by the dialogs."""
+
+    key: str
+    core_profile: str
+    default_base_url: str
+    default_model: str
+
+
+LLM_PROVIDER_PRESETS: tuple[LlmProviderPresetSpec, ...] = (
+    LlmProviderPresetSpec(
+        key="deepseek",
+        core_profile="deepseek",
+        default_base_url="https://api.deepseek.com/v1",
+        default_model="deepseek-chat",
+    ),
+    LlmProviderPresetSpec(
+        key="openai",
+        core_profile="openai",
+        default_base_url="https://api.openai.com/v1",
+        default_model="gpt-4o-mini",
+    ),
+    LlmProviderPresetSpec(
+        key="custom",
+        core_profile="omit_all",
+        default_base_url="",
+        default_model="",
+    ),
+)
+
+
+def provider_preset_key(core_profile: str | None) -> str:
+    """Map a stored Core provider profile name back to a UI preset key."""
+    if core_profile in ("deepseek", "openai_compatible_deepseek"):
+        return "deepseek"
+    if core_profile in ("openai", "openai_reasoning"):
+        return "openai"
+    return "custom"
+
+
+def provider_preset_spec(key: str) -> LlmProviderPresetSpec:
+    for spec in LLM_PROVIDER_PRESETS:
+        if spec.key == key:
+            return spec
+    return LLM_PROVIDER_PRESETS[-1]
+
+
+def usable_llm_model(value: object) -> bool:
+    """Whether ``value`` is a valid, non-empty model identifier."""
+    return _stored_llm_model(value) is not None
+
 # There is deliberately NO default server address. See ClientConfig.base_url.
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 10.0
 DEFAULT_TRANSLATE_TIMEOUT_SECONDS = 100.0
@@ -421,8 +474,10 @@ class ClientConfig:
     recent: tuple[RecentEntry, ...] = ()
     # ``direct`` (the shared Core runs here) or ``remote`` (a WuwaTerm HTTP
     # API). Appended after the pre-existing fields on purpose: a positional
-    # constructor call written before this release keeps its meaning.
-    mode: str = DEFAULT_MODE
+    # constructor call written before this release keeps its meaning. When
+    # omitted, an explicit ``base_url`` implies ``remote`` and an empty config
+    # defaults to ``direct`` — matching the file migration rule in ``load``.
+    mode: str = ""
     # Direct mode's OpenAI-compatible model endpoint, model id and Core
     # provider preset. The API key is not here - it lives in the OS
     # credential store under its own origin-scoped slot (credentials.py).
@@ -430,10 +485,43 @@ class ClientConfig:
     llm_model: str | None = None
     llm_provider_preset: str = DEFAULT_LLM_PROVIDER_PRESET
 
+    def __post_init__(self) -> None:
+        if not self.mode:
+            inferred = MODE_REMOTE if self.base_url is not None else DEFAULT_MODE
+            object.__setattr__(self, "mode", inferred)
+
+    @property
+    def is_remote_mode(self) -> bool:
+        """Whether this configuration selects a remote Core HTTP server."""
+        return self.mode == MODE_REMOTE
+
+    @property
+    def is_direct_mode(self) -> bool:
+        """Whether this configuration selects the embedded local Core engine."""
+        return self.mode != MODE_REMOTE
+
+    @property
+    def is_remote_configured(self) -> bool:
+        """Whether remote mode names a usable Core server address."""
+        return self.base_url is not None
+
+    @property
+    def is_direct_llm_configured(self) -> bool:
+        """Whether direct mode names a usable model endpoint and model id."""
+        return self.llm_base_url is not None and self.llm_model is not None
+
     @property
     def is_configured(self) -> bool:
-        """Whether this configuration names a server address to talk to."""
-        return self.base_url is not None
+        """Whether the active mode's non-secret configuration is ready.
+
+        Remote mode requires a usable Core server address (``base_url``).
+        Direct mode requires a usable model endpoint and model id
+        (``llm_base_url`` and ``llm_model``); local dictionary availability
+        and OS keyring secrets are checked separately by the runtime.
+        """
+        if self.is_remote_mode:
+            return self.is_remote_configured
+        return self.is_direct_llm_configured
 
     @classmethod
     def load(cls, base_dir: Path | None = None) -> ClientConfig:

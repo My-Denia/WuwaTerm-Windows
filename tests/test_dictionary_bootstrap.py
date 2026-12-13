@@ -21,6 +21,7 @@ from wuwaterm_client.services.dictionary_bootstrap import (
     ACTIVE_FILE_NAME,
     STATE_BUILDING_KNOWLEDGE,
     STATE_BUILDING_TERMS,
+    STATE_CANCELLED,
     STATE_DOWNLOADING,
     STATE_ERROR,
     STATE_READY,
@@ -98,7 +99,13 @@ def test_update_publishes_terms_before_knowledge(service: DictionaryBootstrapSer
     assert snapshot.terms_db == service.terms_db_path(revision)
     assert snapshot.knowledge_db == service.knowledge_db_path(revision)
     assert snapshot.source_game_version == "9.9.9"
-    assert states == [STATE_DOWNLOADING, STATE_BUILDING_TERMS, STATE_BUILDING_KNOWLEDGE]
+    assert states == [
+        STATE_DOWNLOADING,
+        STATE_BUILDING_TERMS,
+        STATE_READY_TERMS_ONLY,
+        STATE_BUILDING_KNOWLEDGE,
+        STATE_READY,
+    ]
     pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
     assert pointer["revision"] == revision
     assert pointer["terms"] is True and pointer["knowledge"] is True
@@ -222,3 +229,448 @@ def test_a_locked_old_revision_is_left_for_next_time(
     service._cleanup("keep")
 
     assert (service.revisions_dir / "locked").is_dir()
+
+
+def test_normal_update_after_forced_rebuild_stays_on_rebuilt_revision(
+    service: DictionaryBootstrapService,
+) -> None:
+    """Initial build A -> forced rebuild B -> normal update must stay on B, never revert to A."""
+    first = asyncio.run(service.update())
+    rebuilt = asyncio.run(service.update(force=True))
+    assert rebuilt.revision is not None
+    assert rebuilt.revision != first.revision
+    assert first.terms_db is not None and first.terms_db.is_file()
+    assert rebuilt.terms_db is not None and rebuilt.terms_db.is_file()
+
+    after_normal = asyncio.run(service.update())
+
+    assert after_normal.state == STATE_READY
+    assert after_normal.revision == rebuilt.revision
+    assert after_normal.terms_db == rebuilt.terms_db
+    pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
+    assert pointer["revision"] == rebuilt.revision
+
+
+def test_missing_terms_db_with_remaining_knowledge_db_is_unready(tmp_path: Path) -> None:
+    """A lone knowledge.db without terms.db must never report ready_terms_only."""
+    data = tmp_path / "data"
+    revision = "rev-missing-terms"
+    rev_dir = data / "revisions" / revision
+    rev_dir.mkdir(parents=True)
+    (rev_dir / "knowledge.db").write_bytes(b"knowledge-only")
+    (data / ACTIVE_FILE_NAME).write_text(
+        json.dumps(
+            {
+                "format": 1,
+                "revision": revision,
+                "terms": True,
+                "knowledge": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    snapshot = DictionaryBootstrapService(data_dir=data).snapshot()
+
+    assert snapshot.state == STATE_UNREADY
+    assert snapshot.terms_ready is False
+    assert snapshot.knowledge_ready is False
+    assert snapshot.terms_db is None
+    assert snapshot.knowledge_db is None
+
+
+def test_cancel_signal_stops_bootstrap_before_building_terms(tmp_path: Path) -> None:
+    """Cancelling an update stops the worker thread cleanly instead of publishing in background."""
+    import threading
+
+    fetch_entered = threading.Event()
+    observed_cancel = threading.Event()
+    release_fetch = threading.Event()
+    terms_built: list[Path] = []
+    progress_states: list[str] = []
+
+    def blocking_fetcher(destination: Path, *, cancel_event: threading.Event):
+        fetch_entered.set()
+        if cancel_event.wait(timeout=5.0):
+            observed_cancel.set()
+        release_fetch.wait(timeout=5.0)
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+        return SimpleNamespace(game_version="9.9.9")
+
+    def recording_terms_builder(source: Path, terms_db: Path, **_kwargs) -> int:
+        terms_built.append(terms_db)
+        Path(terms_db).write_bytes(b"terms")
+        return 1
+
+    svc = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        source_fetcher=blocking_fetcher,
+        terms_builder=recording_terms_builder,
+        knowledge_builder=_knowledge_builder,
+        on_progress=lambda p: progress_states.append(p.state),
+    )
+
+    async def scenario() -> None:
+        task = asyncio.create_task(svc.update())
+        await asyncio.to_thread(fetch_entered.wait, 5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # Wait until the worker thread actually observed cancel_event before releasing.
+        assert await asyncio.to_thread(observed_cancel.wait, 5.0)
+        release_fetch.set()
+        if svc._task is not None:
+            await asyncio.gather(svc._task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+    assert terms_built == []
+    assert svc.snapshot().state == STATE_UNREADY
+    assert svc.snapshot().terms_ready is False
+    assert STATE_CANCELLED in progress_states
+
+
+def test_successful_update_resets_waiters_and_allows_subsequent_cancel(tmp_path: Path) -> None:
+    """Waiters must return to 0 after normal completion so a later cancel still signals."""
+    import threading
+
+    fetch_entered = threading.Event()
+    observed_cancel = threading.Event()
+    call_index = 0
+
+    def fetcher(destination: Path, *, cancel_event: threading.Event):
+        nonlocal call_index
+        call_index += 1
+        if call_index == 2:
+            fetch_entered.set()
+            if cancel_event.wait(timeout=5.0):
+                observed_cancel.set()
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+        return SimpleNamespace(game_version="9.9.9")
+
+    svc = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        source_fetcher=fetcher,
+        terms_builder=_terms_builder,
+        knowledge_builder=_knowledge_builder,
+    )
+
+    async def scenario() -> None:
+        first = await svc.update()
+        assert first.state == STATE_READY
+        assert svc._active_update is None
+
+        second_task = asyncio.create_task(svc.update(force=True))
+        await asyncio.to_thread(fetch_entered.wait, 5.0)
+        second_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second_task
+        assert await asyncio.to_thread(observed_cancel.wait, 5.0)
+        if svc._task is not None:
+            await asyncio.gather(svc._task, return_exceptions=True)
+
+    asyncio.run(scenario())
+    assert observed_cancel.is_set() is True
+
+
+def test_shared_update_cancels_only_when_last_waiter_cancels(tmp_path: Path) -> None:
+    """Cancelling one caller of a shared update must not abort other active waiters."""
+    import threading
+
+    fetch_entered = threading.Event()
+    release_fetch = threading.Event()
+    seen_cancel_states: list[bool] = []
+
+    def blocking_fetcher(destination: Path, *, cancel_event: threading.Event):
+        fetch_entered.set()
+        release_fetch.wait(timeout=5.0)
+        seen_cancel_states.append(cancel_event.is_set())
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+        return SimpleNamespace(game_version="9.9.9")
+
+    svc = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        source_fetcher=blocking_fetcher,
+        terms_builder=_terms_builder,
+        knowledge_builder=_knowledge_builder,
+    )
+
+    async def scenario() -> None:
+        caller1 = asyncio.create_task(svc.update())
+        await asyncio.to_thread(fetch_entered.wait, 5.0)
+        caller2 = asyncio.create_task(svc.update())
+        await asyncio.sleep(0)
+        assert svc._active_update is not None and svc._active_update.waiters == 2
+
+        caller1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller1
+        # Caller 2 is still waiting, so the generation must stay uncancelled.
+        assert svc._active_update is not None
+        assert svc._active_update.waiters == 1
+        assert svc._active_update.cancelled is False
+        assert svc._active_update.cancel_event.is_set() is False
+
+        release_fetch.set()
+        result = await caller2
+        assert result.state == STATE_READY
+        assert svc._active_update is None
+
+    asyncio.run(scenario())
+    assert seen_cancel_states == [False]
+
+
+def test_retry_after_cancel_starts_fresh_generation_with_uncancelled_event(
+    tmp_path: Path,
+) -> None:
+    """A retry must never join an already-cancelled generation's event."""
+    import threading
+
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    observed_events: list[bool] = []
+    call_count = 0
+
+    def fetcher(destination: Path, *, cancel_event: threading.Event):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            first_entered.set()
+            assert cancel_event.wait(timeout=5.0)
+            release_first.wait(timeout=5.0)
+            observed_events.append(cancel_event.is_set())
+            # Mirror real fetch_pinned_source_http: aborted fetch does not promote source.
+            return SimpleNamespace(game_version="9.9.9")
+        observed_events.append(cancel_event.is_set())
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+        return SimpleNamespace(game_version="9.9.9")
+
+    svc = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        source_fetcher=fetcher,
+        terms_builder=_terms_builder,
+        knowledge_builder=_knowledge_builder,
+    )
+
+    async def scenario() -> None:
+        first_task = asyncio.create_task(svc.update())
+        await asyncio.to_thread(first_entered.wait, 5.0)
+        first_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_task
+        # Start a retry WHILE the cancelled generation is still winding down.
+        retry_task = asyncio.create_task(svc.update())
+        await asyncio.sleep(0)
+        release_first.set()
+        result = await retry_task
+        assert result.state == STATE_READY
+        assert result.terms_ready is True
+
+    asyncio.run(scenario())
+    # Generation 1 saw cancelled=True; generation 2 got a brand-new uncancelled event.
+    assert observed_events == [True, False]
+
+
+def test_http_download_aborts_mid_stream_on_cancel(tmp_path: Path) -> None:
+    """Real fetch_pinned_source_http download aborts chunk-by-chunk when cancelled."""
+    import threading
+
+    import httpx
+
+    chunk1_started = threading.Event()
+    release_chunk1 = threading.Event()
+    chunks_yielded: list[int] = []
+    terms_built: list[Path] = []
+    progress_states: list[str] = []
+
+    class _SlowChunkStream(httpx.SyncByteStream):
+        def __iter__(self):
+            chunks_yielded.append(1)
+            chunk1_started.set()
+            release_chunk1.wait(timeout=5.0)
+            yield b'{"k":"v"'
+            chunks_yielded.append(2)
+            yield b"}"
+
+        def close(self) -> None:
+            pass
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, stream=_SlowChunkStream(), request=request)
+    )
+
+    def recording_terms(source: Path, terms_db: Path, **_kwargs) -> int:
+        terms_built.append(terms_db)
+        return 1
+
+    svc = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        http_transport=transport,
+        terms_builder=recording_terms,
+        knowledge_builder=_knowledge_builder,
+        on_progress=lambda p: progress_states.append(p.state),
+    )
+
+    async def scenario() -> None:
+        task = asyncio.create_task(svc.update())
+        assert await asyncio.to_thread(chunk1_started.wait, 5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release_chunk1.set()
+        if svc._task is not None:
+            await asyncio.gather(svc._task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+    assert 1 in chunks_yielded
+    assert 2 not in chunks_yielded
+    assert terms_built == []
+    assert svc.snapshot().state == STATE_UNREADY
+    assert svc.snapshot().terms_ready is False
+    assert not svc.active_path.exists()
+    assert STATE_CANCELLED in progress_states
+
+
+def test_cancel_during_publish_fsync_never_replaces_active_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling during ``os.fsync`` in ``_publish`` must abort before ``os.replace``."""
+    import os
+
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def run_fsync_cancel_case(svc: DictionaryBootstrapService) -> None:
+        cancel_results: list[bool] = []
+        replace_after_cancel = 0
+
+        def intercept_fsync(fd: int) -> None:
+            real_fsync(fd)
+            if not cancel_results:
+                cancel_results.append(svc.cancel_update())
+
+        def intercept_replace(src, dst) -> None:
+            nonlocal replace_after_cancel
+            if cancel_results and Path(dst) == svc.active_path:
+                replace_after_cancel += 1
+            real_replace(src, dst)
+
+        monkeypatch.setattr(os, "fsync", intercept_fsync)
+        monkeypatch.setattr(os, "replace", intercept_replace)
+        try:
+            result = asyncio.run(svc.update())
+        finally:
+            monkeypatch.setattr(os, "fsync", real_fsync)
+            monkeypatch.setattr(os, "replace", real_replace)
+
+        assert cancel_results == [True]
+        assert replace_after_cancel == 0
+        assert not svc.active_path.exists()
+        assert result.state == STATE_UNREADY
+        assert list(svc.data_dir.glob(".active.json.*")) == []
+
+    # 1. Full build path.
+    svc_full = DictionaryBootstrapService(
+        data_dir=tmp_path / "data-full",
+        source_fetcher=_Fetcher(),
+        terms_builder=_terms_builder,
+        knowledge_builder=_knowledge_builder,
+    )
+    run_fsync_cancel_case(svc_full)
+
+    # 2. Existing revision reuse path (terms.db & knowledge.db already on disk, no active.json).
+    svc_reuse = DictionaryBootstrapService(
+        data_dir=tmp_path / "data-reuse",
+        source_fetcher=_Fetcher(),
+        terms_builder=_terms_builder,
+        knowledge_builder=_knowledge_builder,
+    )
+    pinned = svc_reuse._pinned_source_revision()
+    rev_dir = svc_reuse.revisions_dir / pinned
+    rev_dir.mkdir(parents=True, exist_ok=True)
+    (rev_dir / "terms.db").write_bytes(b"terms")
+    (rev_dir / "knowledge.db").write_bytes(b"knowledge")
+    monkeypatch.setattr(svc_reuse, "_terms_game_version", lambda _p: "9.9.9")
+    run_fsync_cancel_case(svc_reuse)
+
+
+def test_default_http_transport_preserves_env_proxy_routing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default cancellable transport must keep httpx ``HTTPS_PROXY`` / ``NO_PROXY`` routing."""
+    import threading
+
+    import httpx
+    import wuwaterm.data_source as data_source_module
+
+    from wuwaterm_client.services.dictionary_bootstrap import _CancellableTransport
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
+    monkeypatch.setenv("NO_PROXY", "bypass.example.invalid")
+
+    captured_transports: list[httpx.BaseTransport | None] = []
+
+    def fake_fetch(destination: Path, *, profile_name=None, transport=None):
+        captured_transports.append(transport)
+        assert isinstance(transport, _CancellableTransport)
+        https_target = transport._transport_for_url(
+            httpx.URL("https://raw.githubusercontent.com/org/repo/main/file.json")
+        )
+        bypass_target = transport._transport_for_url(
+            httpx.URL("https://bypass.example.invalid/file.json")
+        )
+        assert https_target is not transport._inner
+        assert bypass_target is transport._inner
+
+        routed: list[str] = []
+        closed: list[str] = []
+
+        def proxy_handle(req: httpx.Request) -> httpx.Response:
+            routed.append(f"proxy:{req.url.host}")
+            return httpx.Response(200, content=b"{}", request=req)
+
+        def direct_handle(req: httpx.Request) -> httpx.Response:
+            routed.append(f"direct:{req.url.host}")
+            return httpx.Response(200, content=b"{}", request=req)
+
+        real_proxy_close = https_target.close
+        real_direct_close = transport._inner.close
+
+        def spy_proxy_close() -> None:
+            closed.append("proxy")
+            real_proxy_close()
+
+        def spy_direct_close() -> None:
+            closed.append("direct")
+            real_direct_close()
+
+        monkeypatch.setattr(https_target, "handle_request", proxy_handle)
+        monkeypatch.setattr(transport._inner, "handle_request", direct_handle)
+        monkeypatch.setattr(https_target, "close", spy_proxy_close)
+        monkeypatch.setattr(transport._inner, "close", spy_direct_close)
+
+        resp_proxy = transport.handle_request(
+            httpx.Request("GET", "https://raw.githubusercontent.com/org/repo/main/file.json")
+        )
+        resp_proxy.close()
+        resp_direct = transport.handle_request(
+            httpx.Request("GET", "https://bypass.example.invalid/file.json")
+        )
+        resp_direct.close()
+        assert routed == ["proxy:raw.githubusercontent.com", "direct:bypass.example.invalid"]
+
+        transport.close()
+        assert "direct" in closed
+        assert "proxy" in closed
+        return SimpleNamespace(game_version="9.9.9")
+
+    monkeypatch.setattr(data_source_module, "fetch_pinned_source_http", fake_fetch)
+
+    svc = DictionaryBootstrapService(data_dir=tmp_path / "data")
+    svc._fetch_source(tmp_path / "source", cancel_event=threading.Event())
+    assert len(captured_transports) == 1

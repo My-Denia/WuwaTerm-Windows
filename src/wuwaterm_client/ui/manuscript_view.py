@@ -3580,6 +3580,11 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.target_edit.setExtraSelections([])
         self._update_controls()
 
+    def set_api_client(self, api_client) -> None:
+        """Replace the active client across controller, runners and knowledge panel."""
+        self._api_client = api_client
+        self._update_controls()
+
     def reset_for_endpoint_change(self) -> None:
         self._invalidate_report()
         self._stop_translation()

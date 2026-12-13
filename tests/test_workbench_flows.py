@@ -80,14 +80,14 @@ raise SystemExit(app.run(["WuwaTerm"]))
 
 
 def test_unconfigured_appearance_save_does_not_change_endpoint(qapp, monkeypatch):
-    dialog = SettingsDialog(ClientConfig(), validator=lambda _value: "unexpected")
+    dialog = SettingsDialog(ClientConfig(mode="remote"), validator=lambda _value: "unexpected")
     dialog.theme_dark_radio.setChecked(True)
     dialog._on_accepted()
     assert dialog.result() == QDialog.DialogCode.Accepted
     new_config = dialog.result_config()
     assert new_config.base_url is None and new_config.appearance == APPEARANCE_DARK
 
-    window = MainWindow(ClientConfig())
+    window = MainWindow(ClientConfig(mode="remote"))
     calls = []
     monkeypatch.setattr(window.api_client, "update_base_url", lambda value: calls.append(value))
     monkeypatch.setattr(ClientConfig, "save", lambda self: None)

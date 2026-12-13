@@ -141,6 +141,9 @@ def test_compare_perf_revisions_quick_json_cli(tmp_path: Path) -> None:
     env["APPDATA"] = str(sentinel)
     env["XDG_CONFIG_HOME"] = str(sentinel)
 
+    # Use a single size tier so the CLI smoke test avoids spawning redundant
+    # extra cold-start memory subprocesses per tier; multi-size parsing and
+    # forwarding are covered directly by test_main_exports_after_ref_and_passes_custom_sizes.
     proc = subprocess.run(
         [
             sys.executable,
@@ -149,7 +152,7 @@ def test_compare_perf_revisions_quick_json_cli(tmp_path: Path) -> None:
             str(REPO_ROOT),
             "--quick",
             "--sizes",
-            "50,150",
+            "50",
             "--json",
         ],
         cwd=str(REPO_ROOT),
@@ -171,20 +174,19 @@ def test_compare_perf_revisions_quick_json_cli(tmp_path: Path) -> None:
         "draft_recovery",
     ):
         assert key in data
-    assert set(data["large_manuscript_list_refresh"]["sizes"].keys()) == {"50", "150"}
+    assert set(data["large_manuscript_list_refresh"]["sizes"].keys()) == {"50"}
     assert data["large_manuscript_list_refresh"]["sizes"]["50"]["term_group_count"] > 0
-    assert data["large_manuscript_list_refresh"]["sizes"]["150"]["term_group_count"] > 0
     assert data["typing_latency"]["keystroke_dispatch_ms"]["p50"] > 0
     assert data["typing_latency"]["state_sync_ms"]["p95"] > 0
     assert data["typing_latency"]["combined_cpu_ms"]["p50"] >= 0
-    assert set(data["typing_latency_by_size"].keys()) == {"50", "150"}
-    assert data["typing_latency_by_size"]["150"]["segments"] == 150
-    assert set(data["scroll_perf_by_size"].keys()) == {"50", "150"}
-    assert data["scroll_perf_by_size"]["150"]["item_count"] == 150
-    assert set(data["incremental_update"]["sizes"].keys()) == {"50", "150"}
-    assert data["incremental_update"]["sizes"]["150"]["view_update_1_segment"]["findings_scope"]["source"]["reset_avoided"] is True
-    assert set(data["memory_by_size"]["sizes"].keys()) == {"50", "150"}
-    assert data["memory_by_size"]["sizes"]["150"]["tracemalloc_peak_mib"]["p50"] > 0
+    assert set(data["typing_latency_by_size"].keys()) == {"50"}
+    assert data["typing_latency_by_size"]["50"]["segments"] == 50
+    assert set(data["scroll_perf_by_size"].keys()) == {"50"}
+    assert data["scroll_perf_by_size"]["50"]["item_count"] == 50
+    assert set(data["incremental_update"]["sizes"].keys()) == {"50"}
+    assert data["incremental_update"]["sizes"]["50"]["view_update_1_segment"]["findings_scope"]["source"]["reset_avoided"] is True
+    assert set(data["memory_by_size"]["sizes"].keys()) == {"50"}
+    assert data["memory_by_size"]["sizes"]["50"]["tracemalloc_peak_mib"]["p50"] > 0
     assert data["cold_start"]["cold_start_cpu_ms"]["p50"] > 0
     assert data["process_cpu"]["cpu_ms"] > 0
     assert data["draft_recovery"]["segments"] == 500
