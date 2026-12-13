@@ -38,6 +38,7 @@ import inspect
 import json
 import os
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
@@ -65,6 +66,7 @@ STATE_CANCELLED = "cancelled"
 DATA_DIR_NAME = "data"
 REVISIONS_DIR_NAME = "revisions"
 SOURCE_DIR_NAME = "source"
+SOURCE_MARKER_NAME = ".wuwaterm-source.json"
 ACTIVE_FILE_NAME = "active.json"
 TERMS_DB_NAME = "terms.db"
 KNOWLEDGE_DB_NAME = "knowledge.db"
@@ -762,20 +764,39 @@ class DictionaryBootstrapService:
         try:
             self._check_cancelled(cancel_event)
             if not force and terms_db.is_file() and knowledge_db.is_file():
-                if (
-                    active.revision != revision
-                    or active.terms_db != terms_db
-                    or active.knowledge_db != knowledge_db
+                # Cache hit requires identity, not just presence: a client
+                # upgrade can keep the same upstream commit while the
+                # embedded Core's KB schema/builder/feature fingerprint
+                # moves on, leaving the cached knowledge.db stale.
+                expected_terms_revision = self._terms_db_revision(terms_db)
+                if expected_terms_revision is not None and self._validate_knowledge_db(
+                    knowledge_db, expected_terms_revision=expected_terms_revision
                 ):
-                    return self._publish(
-                        revision,
-                        terms=True,
-                        knowledge=True,
-                        source_game_version=game_version or self._terms_game_version(terms_db),
-                        pinned_commit=pinned,
-                        cancel_event=cancel_event,
-                    )
-                return self.snapshot()
+                    if (
+                        active.revision != revision
+                        or active.terms_db != terms_db
+                        or active.knowledge_db != knowledge_db
+                    ):
+                        return self._publish(
+                            revision,
+                            terms=True,
+                            knowledge=True,
+                            source_game_version=game_version
+                            or self._terms_game_version(terms_db),
+                            pinned_commit=pinned,
+                            cancel_event=cancel_event,
+                        )
+                    return self.snapshot()
+                return self._rebuild_drifted_knowledge(
+                    active=active,
+                    pinned=pinned,
+                    terms_db=terms_db,
+                    source_dir=source_dir,
+                    game_version=game_version,
+                    expected_terms_revision=expected_terms_revision,
+                    cancel_event=cancel_event,
+                    base_url_prefix=base_url_prefix,
+                )
 
             if not force and terms_db.is_file():
                 # Terms are usable and only the companion database is
@@ -903,6 +924,122 @@ class DictionaryBootstrapService:
         self._cleanup(published.revision)
         return published
 
+    def _existing_pinned_source_dir(self, pinned: str, preferred: Path) -> Path:
+        """A retained source directory for ``pinned``, if one is on disk.
+
+        Drift candidates are published without a source copy, so a second
+        drift would otherwise download the same pinned TextMaps again.
+        Prefers ``preferred``, then the exact pinned revision, then any
+        ``<pinned>-r*`` rebuild revision still retained.
+        """
+        if (preferred / SOURCE_MARKER_NAME).is_file():
+            return preferred
+        exact = self.source_dir(pinned)
+        if (exact / SOURCE_MARKER_NAME).is_file():
+            return exact
+        try:
+            entries = sorted(self.revisions_dir.iterdir())
+        except OSError:
+            return preferred
+        for entry in entries:
+            if entry.is_dir() and entry.name.startswith(f"{pinned}-r"):
+                candidate = entry / SOURCE_DIR_NAME
+                if (candidate / SOURCE_MARKER_NAME).is_file():
+                    return candidate
+        return preferred
+
+    def _rebuild_drifted_knowledge(
+        self,
+        *,
+        active: DictionarySnapshot,
+        pinned: str,
+        terms_db: Path,
+        source_dir: Path,
+        game_version: str | None,
+        expected_terms_revision: str | None,
+        cancel_event: threading.Event,
+        base_url_prefix: str | None = _UNSET,
+    ) -> DictionarySnapshot:
+        """Rebuild a drifted ``knowledge.db`` beside the active revision.
+
+        The replacement is built in a candidate revision directory (with a
+        copy of the unchanged ``terms.db``) from the existing pinned
+        source, and ``active.json`` switches only after the rebuilt file
+        passes the same embedded-Core identity check that detected the
+        drift. Any failure -- offline, cancelled, or a build error --
+        removes the candidate and leaves the active pointer and the old
+        revision's files untouched, so the previous dictionary stays
+        usable; the caller reports the failure via ``_fail``.
+
+        Progress snapshots keep describing the *active* revision (or stay
+        empty when there is none) for the whole rebuild: the candidate
+        paths are unverified until ``_publish`` succeeds, and exposing
+        them early would make runtime consumers switch to a revision
+        that a failure then has to roll back.
+        """
+        if expected_terms_revision is None:
+            raise DictionaryBootstrapError(
+                "cannot verify the existing dictionary against the embedded Core"
+            )
+        candidate_revision = _unique_revision(pinned)
+        candidate_terms = self.terms_db_path(candidate_revision)
+        candidate_knowledge = self.knowledge_db_path(candidate_revision)
+        candidate_game_version = game_version or self._terms_game_version(terms_db)
+        build_source_dir = self._existing_pinned_source_dir(pinned, source_dir)
+        try:
+            candidate_terms.parent.mkdir(parents=True, exist_ok=True)
+            _copy_readonly_atomic(terms_db, candidate_terms, prefix=f".{TERMS_DB_NAME}.")
+            self._check_cancelled(cancel_event)
+            fetched_game_version = self._ensure_source(
+                build_source_dir,
+                revision=active.revision,
+                terms_db=active.terms_db,
+                knowledge_db=active.knowledge_db,
+                game_version=active.source_game_version,
+                pinned_commit=active.pinned_commit,
+                cancel_event=cancel_event,
+                base_url_prefix=base_url_prefix,
+            )
+            self._check_cancelled(cancel_event)
+            self._report(
+                STATE_BUILDING_KNOWLEDGE,
+                message="building knowledge database",
+                revision=active.revision,
+                terms_db=active.terms_db,
+                knowledge_db=active.knowledge_db,
+                source_game_version=active.source_game_version,
+                pinned_commit=active.pinned_commit,
+            )
+            self._build_knowledge(
+                build_source_dir, candidate_knowledge, candidate_terms, cancel_event=cancel_event
+            )
+            self._check_cancelled(cancel_event)
+            if not self._validate_knowledge_db(
+                candidate_knowledge, expected_terms_revision=expected_terms_revision
+            ):
+                raise DictionaryBootstrapError(
+                    "the rebuilt knowledge database does not match the embedded Core"
+                )
+            published = self._publish(
+                candidate_revision,
+                terms=True,
+                knowledge=True,
+                source_game_version=candidate_game_version
+                or fetched_game_version
+                or self._terms_game_version(candidate_terms),
+                pinned_commit=pinned,
+                cancel_event=cancel_event,
+            )
+        except BaseException:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(candidate_terms.parent, ignore_errors=True)
+            raise
+        self._emit_progress(
+            BootstrapProgress(state=STATE_READY, message="dictionary ready", fraction=1.0)
+        )
+        self._cleanup(published.revision)
+        return published
+
     def _ensure_source(
         self,
         source_dir: Path,
@@ -918,7 +1055,7 @@ class DictionaryBootstrapService:
         """Fetch the pinned TextMaps when they are not on disk yet."""
         if cancel_event is not None:
             self._check_cancelled(cancel_event)
-        if (source_dir / ".wuwaterm-source.json").is_file():
+        if (source_dir / SOURCE_MARKER_NAME).is_file():
             return game_version
         self._report(
             STATE_DOWNLOADING,
@@ -1030,32 +1167,94 @@ class DictionaryBootstrapService:
                 service.close()
 
     @staticmethod
-    def _validate_knowledge_db(source: Path, *, expected_terms_revision: str) -> bool:
-        """Whether ``source`` is an intact ``knowledge.db`` matching ``expected_terms_revision``.
+    def _terms_db_revision(terms_db: Path) -> str | None:
+        """The embedded Core's revision hash for ``terms_db``, or ``None``.
 
-        Opens strictly read-only via Core's ``KnowledgeBaseReader`` and runs
-        SQLite ``PRAGMA quick_check``; never modifies ``source`` and never
-        raises (returns ``False`` on any mismatch, corruption, or I/O error).
+        ``None`` means the file could not be verified (missing, unreadable,
+        or not a dictionary this Core can hash); callers treat that as
+        identity drift rather than a cache hit or a hard failure here.
         """
-        if not expected_terms_revision or not source.is_file():
-            return False
-        from wuwaterm.knowledge_db import KnowledgeBaseReader
-
-        reader = None
         try:
-            reader = KnowledgeBaseReader(
-                source,
-                expected_terms_db_revision=expected_terms_revision,
+            from wuwaterm.knowledge_db import compute_terms_db_revision
+
+            return compute_terms_db_revision(terms_db)
+        except Exception:  # noqa: BLE001 - unverifiable is drift, decided by the caller
+            return None
+
+    @staticmethod
+    def _validate_knowledge_db(source: Path, *, expected_terms_revision: str) -> bool:
+        """Whether ``source`` is a ``knowledge.db`` built by this embedded Core.
+
+        The one identity check for both the update cache and companion
+        imports. ``source`` is treated as a standalone read-only artifact:
+        a symlink or any unmerged transaction sidecar (``-wal``/``-shm``/
+        ``-journal``) beside it is a mismatch, and the file is opened with
+        ``immutable=1`` so SQLite never replays or creates sidecars here.
+        Identity is a read-only pass over ``kb_metadata`` where
+        ``kb_schema_version``, ``kb_builder_version`` and
+        ``kb_feature_fingerprint`` must equal the embedded Core's current
+        values (read from ``wuwaterm.knowledge_db`` -- never copied here)
+        and ``terms_db_revision`` must match the corresponding ``terms.db``.
+        The required logical tables must be present and
+        ``PRAGMA quick_check`` must return exactly ``ok`` -- metadata
+        alone cannot see internal page corruption. Missing keys (a
+        database written by an older Core), mismatched values, missing
+        tables, corruption, or any I/O error are all a mismatch.
+
+        Never raises and never writes to ``source``.
+        """
+        if not expected_terms_revision or not source.is_file() or source.is_symlink():
+            return False
+        if any(
+            source.with_name(source.name + suffix).exists()
+            or source.with_name(source.name + suffix).is_symlink()
+            for suffix in ("-wal", "-shm", "-journal")
+        ):
+            return False
+        try:
+            from wuwaterm.knowledge_db import (
+                EXPECTED_KB_LOGICAL_TABLES,
+                KB_BUILDER_VERSION,
+                KB_SCHEMA_VERSION,
+                compute_kb_feature_fingerprint,
             )
-            with reader.session():
-                row = reader._conn.execute("PRAGMA quick_check").fetchone()
-            return row is not None and str(row[0]).strip().lower() == "ok"
-        except Exception:  # noqa: BLE001 - companion KB is optional; degrade safely
+
+            expected = {
+                "kb_schema_version": str(KB_SCHEMA_VERSION),
+                "kb_builder_version": str(KB_BUILDER_VERSION),
+                "kb_feature_fingerprint": compute_kb_feature_fingerprint(),
+                "terms_db_revision": expected_terms_revision,
+            }
+        except Exception:  # noqa: BLE001 - without Core identity, nothing matches
+            return False
+        conn: sqlite3.Connection | None = None
+        metadata: dict[str, str] = {}
+        tables: set[str] = set()
+        quick_check: list[str] = []
+        try:
+            conn = sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+            metadata = {
+                str(key): str(value)
+                for key, value in conn.execute("SELECT key, value FROM kb_metadata")
+            }
+            tables = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            quick_check = [
+                str(row[0]).strip().lower() for row in conn.execute("PRAGMA quick_check")
+            ]
+        except Exception:  # noqa: BLE001 - corrupt or unreadable is a mismatch
             return False
         finally:
-            if reader is not None:
+            if conn is not None:
                 with contextlib.suppress(Exception):
-                    reader.close()
+                    conn.close()
+        if not EXPECTED_KB_LOGICAL_TABLES.issubset(tables) or quick_check != ["ok"]:
+            return False
+        return all(metadata.get(key) == value for key, value in expected.items())
 
     # -- Import ------------------------------------------------------------
 
