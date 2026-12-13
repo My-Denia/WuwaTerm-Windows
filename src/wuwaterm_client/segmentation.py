@@ -3,18 +3,19 @@
 Delegates segmentation, bilingual pairing, gap-tolerant pairing, text span
 primitives, and UTF-16 coordinate conversion to the shared Core Rust PyO3
 extension built from pinned commit ``8f320d5a9dc5102175bb268a2b454a4431e54d02``.
-All offsets are Unicode scalar indices; convert UTF-16 code-unit offsets with
-``utf16_index`` / ``scalar_index``.
+The extension is loaded, and its frozen ``isdigit()`` table aligned with the
+running Python, by the embedded shared Core (``wuwaterm.native_kernel``);
+this module only pins which build it must be. All offsets are Unicode scalar
+indices; convert UTF-16 code-unit offsets with ``utf16_index`` /
+``scalar_index``.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from types import ModuleType
-import unicodedata
 
-import _wuwaterm_text_kernel as _native_kernel
+from wuwaterm.native_kernel import require_native_module
 
 KERNEL_SOURCE_COMMIT = "8f320d5a9dc5102175bb268a2b454a4431e54d02"
 
@@ -36,7 +37,6 @@ STATUS_NEEDS_MANUAL_SPLIT = "needs_manual_split"
 STATUS_UNTRANSLATED = "untranslated"
 STATUS_UNPAIRED_TARGET = "unpaired_target"
 
-_RUST_DIGIT_UNICODE_VERSION = "15.0.0"
 _DIGIT_PARITY_PROBES = ("\U00011f50", "\U0001e4f0", "\u00b2", "\u00bd", "\u0660", "\uff10")
 
 
@@ -92,28 +92,6 @@ class SegmentPair:
         }
 
 
-def _compress_ranges(codepoints: Iterable[int]) -> list[tuple[int, int]]:
-    ranges: list[list[int]] = []
-    for cp in sorted(codepoints):
-        if ranges and cp == ranges[-1][1] + 1:
-            ranges[-1][1] = cp
-        else:
-            ranges.append([cp, cp])
-    return [(lo, hi) for lo, hi in ranges]
-
-
-def _configure_digit_table(mod: ModuleType) -> None:
-    """Align the kernel's frozen Unicode 15.0.0 ``isdigit()`` table with the runtime."""
-    if unicodedata.unidata_version == _RUST_DIGIT_UNICODE_VERSION:
-        return
-    frozen = {cp for lo, hi in mod.digit_ranges() for cp in range(int(lo), int(hi) + 1)}
-    runtime = {cp for cp in range(0x110000) if chr(cp).isdigit()}
-    mod.set_digit_overrides(
-        _compress_ranges(runtime - frozen),
-        _compress_ranges(frozen - runtime),
-    )
-
-
 def verify_native_kernel(expected_commit: str = KERNEL_SOURCE_COMMIT) -> str:
     """Assert the loaded ``_wuwaterm_text_kernel`` matches ``expected_commit`` and runtime digits."""
     commit = getattr(_native_kernel, "SOURCE_COMMIT", None)
@@ -129,7 +107,7 @@ def verify_native_kernel(expected_commit: str = KERNEL_SOURCE_COMMIT) -> str:
     return str(commit)
 
 
-_configure_digit_table(_native_kernel)
+_native_kernel = require_native_module()
 verify_native_kernel()
 
 

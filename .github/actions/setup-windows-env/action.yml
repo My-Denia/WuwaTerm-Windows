@@ -94,7 +94,6 @@ runs:
         wheels=("$WHEEL_DIR"/*.whl)
         test "${#wheels[@]}" -eq 1 && test -f "${wheels[0]}"
         uv pip install --no-cache --python .venv/Scripts/python.exe --no-deps --force-reinstall "${wheels[0]}"
-        .venv/Scripts/python.exe -c 'import _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT, k.SOURCE_COMMIT'
     - name: Install embedded Core wheel
       if: inputs.core-wheel-dir != ''
       shell: bash
@@ -106,3 +105,6 @@ runs:
         test "${#wheels[@]}" -eq 1 && test -f "${wheels[0]}"
         uv pip install --no-cache --python .venv/Scripts/python.exe --no-deps "${wheels[0]}"
         .venv/Scripts/python.exe -c 'import importlib.metadata, wuwaterm; print("embedded Core", importlib.metadata.version("wuwaterm"))'
+        # segmentation loads the kernel through wuwaterm.native_kernel, so
+        # its import can only be proven once the embedded Core is installed.
+        .venv/Scripts/python.exe -c 'import _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT, k.SOURCE_COMMIT'

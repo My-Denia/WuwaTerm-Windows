@@ -32,6 +32,8 @@ from functools import lru_cache
 from types import ModuleType
 from typing import Any
 
+from wuwaterm.native_kernel import compress_ranges
+
 from . import segmentation
 from .segmentation import STATUS_READY, STATUS_UNTRANSLATED
 
@@ -493,7 +495,7 @@ def _configure_native_structure_unicode(mod: ModuleType) -> None:
                 for cp in range(max(lo_i, 0x80), hi_i + 1):
                     if not chr(cp).isalnum():
                         removed_word_cps.append(cp)
-            word_removed = segmentation._compress_ranges(removed_word_cps)
+            word_removed = compress_ranges(removed_word_cps)
         else:
             builtin_word = {
                 cp
@@ -524,8 +526,8 @@ def _configure_native_structure_unicode(mod: ModuleType) -> None:
                         extra_word_cps.append(cp)
                     elif rs_w and not py_w:
                         removed_word_cps.append(cp)
-            word_extra = segmentation._compress_ranges(extra_word_cps)
-            word_removed = segmentation._compress_ranges(removed_word_cps)
+            word_extra = compress_ranges(extra_word_cps)
+            word_removed = compress_ranges(removed_word_cps)
 
     if runtime_ver != rust_nfkc_tuple:
         rust_nfkc = nfkc_fn()
