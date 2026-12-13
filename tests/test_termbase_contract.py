@@ -661,6 +661,52 @@ def test_promote_never_overwrites_an_entry_rewritten_since_the_offer(tmp_path) -
     assert (store.entries[2]["source"], store.entries[2]["target"]) == ("主C", "Main Burst")
 
 
+def test_tm_promotion_existing_entry_alignment_must_be_unique() -> None:
+    kwargs = dict(
+        source_text="今汐作为主C出场。",
+        before_target="Jinhsi enters as Main Attacker.",
+        after_target="Jinhsi enters as Main DPS.",
+        direction="en",
+    )
+
+    # Two same-source renderings both enclose the edit ("Attacker" is the
+    # tail of "Main Attacker"): never guess the first in list order.
+    both_enclose = [
+        _entry("tb-001", "主C", "en", target="Attacker", note="short form"),
+        _entry("tb-002", "主C", "en", target="Main Attacker", note="full form"),
+    ]
+    assert tb.extract_term_promotion_candidate(existing_entries=both_enclose, **kwargs) is None
+
+    # The same rendering twice with different notes is still ambiguous.
+    same_rendering_twice = [
+        _entry("tb-001", "主C", "en", target="Main Attacker", note="p1"),
+        _entry("tb-002", "主C", "en", target="Main Attacker", note="p2"),
+    ]
+    assert tb.extract_term_promotion_candidate(existing_entries=same_rendering_twice, **kwargs) is None
+
+    # One enclosing entry is unambiguous and updates that entry.
+    only_full = tb.extract_term_promotion_candidate(existing_entries=[both_enclose[1]], **kwargs)
+    assert only_full is not None
+    assert only_full.existing_entry_id == "tb-002" and only_full.target == "Main DPS"
+
+
+def test_tm_promotion_quoted_edit_with_two_separated_changes_offers_nothing() -> None:
+    assert tb.extract_term_promotion_candidate(
+        source_text="《红色大门》",
+        before_target="“Red Iron Gate”",
+        after_target="“Blue Iron Door”",
+        direction="en",
+    ) is None
+    # A single contiguous quoted replacement still offers its term.
+    offered = tb.extract_term_promotion_candidate(
+        source_text="我们决定先前往《黑海岸》集合。",
+        before_target='We decided to gather at "Dark Coast" first.',
+        after_target='We decided to gather at "Black Shores" first.',
+        direction="en",
+    )
+    assert offered is not None and (offered.source, offered.target) == ("黑海岸", "Black Shores")
+
+
 # -- what a termbase never does ---------------------------------------------------------
 
 _NETWORK_AND_SECRET_MODULES = {

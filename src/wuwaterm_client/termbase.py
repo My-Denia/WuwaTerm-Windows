@@ -29,6 +29,7 @@ non-finite numbers through hooks that run in a different order.
 from __future__ import annotations
 
 import datetime
+import difflib
 import json
 import os
 import re
@@ -918,19 +919,6 @@ def find_matching_termbase_entry(
     return None
 
 
-def find_same_source_termbase_entry(
-    entries: Iterable[TermbaseEntry], *, source: str, direction: str
-) -> TermbaseEntry | None:
-    """The first entry of this direction whose source surface matches, case-insensitively."""
-    normalized = source.strip().lower()
-    if not normalized:
-        return None
-    for entry in entries:
-        if entry["direction"] == direction and entry["source"].strip().lower() == normalized:
-            return entry
-    return None
-
-
 def _has_han(text: str) -> bool:
     return any(low <= ord(ch) <= high for ch in text for low, high in _HAN_RANGES)
 
@@ -985,6 +973,21 @@ def _surface_cuts_han(text: str, surface: str) -> bool:
     if end - start == 1:
         return True
     return (start > 0 and _is_cjk(text[start - 1])) or (end < len(text) and _is_cjk(text[end]))
+
+
+def _is_scattered_token_edit(before: str, after: str) -> bool:
+    """Whether the word-token diff changes in more than one separated place.
+
+    One contiguous replacement group (however many tokens it spans, as in
+    ``Dark Coast`` -> ``Black Shores``) is a single edit; two changes with
+    an unchanged token between them (``Red Iron Gate`` -> ``Blue Iron
+    Door``) are scattered edits, never one lexical change.
+    """
+    old_tokens, new_tokens = before.split(), after.split()
+    if len(old_tokens) < 2 or len(new_tokens) < 2:
+        return False
+    opcodes = difflib.SequenceMatcher(a=old_tokens, b=new_tokens, autojunk=False).get_opcodes()
+    return sum(1 for tag, *_rest in opcodes if tag != "equal") > 1
 
 
 def _single_token_group_edit(before: str, after: str) -> bool:
@@ -1295,15 +1298,30 @@ def extract_term_promotion_candidate(
                     if hit is not None:
                         return hit
         # 2. An existing personal entry whose old rendering was edited.
+        # Collect every entry whose rendering encloses the edit first: with
+        # several same-source entries ("Attacker" and "Main Attacker", or
+        # the same rendering twice with different notes) more than one can
+        # enclose it, and picking the first in list order would save the
+        # wrong slice ("DPS") or update the wrong entry. Ambiguity stops.
+        enclosing: list[tuple[TermbaseEntry, tuple[str, str]]] = []
+        enclosed_ids: set[str] = set()
         for entry in existing:
             if entry["direction"] != direction or _surface_match(source, entry["source"]) is None:
                 continue
             for span_start, span_end, _matched in _find_surface_spans(before, entry["target"]):
                 replacement = enclosing_replacement(span_start, span_end)
-                if replacement is not None:
-                    hit = finalize(entry["source"], replacement[1], replacement[0], entry["kind"], False, hit_entry=entry)
-                    if hit is not None:
-                        return hit
+                if replacement is None or entry["id"] in enclosed_ids:
+                    continue
+                enclosed_ids.add(entry["id"])
+                enclosing.append((entry, replacement))
+                break
+        if len(enclosing) > 1:
+            raise _AlignedButRefused
+        if enclosing:
+            entry, replacement = enclosing[0]
+            hit = finalize(entry["source"], replacement[1], replacement[0], entry["kind"], False, hit_entry=entry)
+            if hit is not None:
+                return hit
         # 3. Structure both sides share line by line: speaker tag, heading, quotes.
         source_lines = _split_non_empty_lines(source)
         before_lines = _split_non_empty_lines(before)
@@ -1330,7 +1348,9 @@ def extract_term_promotion_candidate(
                 if len(src_quotes) == 1 and len(before_quotes) == 1:
                     quote = before_quotes[0]
                     replacement = enclosing_replacement(before_start + quote[0], before_start + quote[1])
-                    if replacement is not None:
+                    # A quoted term changed in two separated places is a
+                    # scattered edit, not one lexical save.
+                    if replacement is not None and not _is_scattered_token_edit(before, after):
                         standalone = len(source_lines) == 1 and len(before_chars) <= (quote[1] - quote[0]) + 2
                         hit = finalize(src_quotes[0][2], replacement[1], replacement[0], "preferred_term", standalone)
                         if hit is not None:

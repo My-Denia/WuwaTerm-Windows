@@ -4386,6 +4386,12 @@ class ManuscriptView(TermReportMixin, QWidget):
         if problem is not None:
             self.status_label.setText(problem)
             return
+        # Flush a pending caret-follow before reading the active segment:
+        # it may switch the segment, and the confirmation, the candidate
+        # and the baseline update must all use the one segment it settles on.
+        if self._caret_timer.isActive():
+            self._caret_timer.stop()
+            self._follow_caret()
         active = self._active_segment_context()
         if active is None:
             self.status_label.setText(strings.TM_PANEL_CONFIRM_NO_SEGMENT)
@@ -4416,11 +4422,6 @@ class ManuscriptView(TermReportMixin, QWidget):
             return
         self._refresh_tm_panel()
         self.status_label.setText(strings.TM_PANEL_CONFIRMED.format(count=entry.use_count))
-        # Flush a pending caret-follow now, before the offer shows: its
-        # refresh would otherwise land up to 300 ms later and hide the bar.
-        if self._caret_timer.isActive():
-            self._caret_timer.stop()
-            self._follow_caret()
         self._offer_term_promotion(active)
 
     # -- one-click promotion of a confirmed edit into the personal termbase ----
