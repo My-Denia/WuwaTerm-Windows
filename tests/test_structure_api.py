@@ -11,7 +11,7 @@ import json
 import httpx
 import pytest
 
-from wuwaterm_client import structure
+from wuwaterm_client import segmentation, structure
 from wuwaterm_client.api import ApiClient, review_feature_header
 from wuwaterm_client.errors import ERROR_NOT_CONFIGURED, ERROR_UNKNOWN, ClientError
 
@@ -125,6 +125,62 @@ def test_a_service_error_keeps_its_code_and_request_id() -> None:
     with pytest.raises(ClientError) as raised:
         run(client, client.structure_check(body()))
     assert (raised.value.code, raised.value.request_id, raised.value.status_code) == ("input_too_long", "rid", 422)
+
+
+def test_native_structure_check_matches_contract_and_falls_back_when_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    structure.verify_native_structure_check()
+    request = body()
+    expected = answer()
+
+    class StubKernel:
+        def check_segments_batch(self, pairs):
+            assert pairs == [(SOURCE, TARGET), ("一", "")]
+            return [
+                (
+                    [
+                        ("number_missing", (4, 7, "100"), None),
+                        ("number_unexpected", None, (13, 15, "10")),
+                    ],
+                    (1, 1, 1, 1),
+                ),
+                (
+                    [("empty_target", None, None)],
+                    (1, 0, 1, 0),
+                ),
+            ]
+
+    monkeypatch.setattr(segmentation, "_native_kernel", StubKernel())
+    assert structure.native_check_available() is True
+    result = structure.check_batch_native(request)
+    assert result is not None
+    assert structure.valid_response(result, request)
+    assert result == {**expected, "request_id": result["request_id"]}
+
+    # Over-limit findings are truncated to MAX_FINDINGS and counted in omitted_findings.
+    class ManyFindingsKernel:
+        def check_segments_batch(self, pairs):
+            assert pairs == [(SOURCE, TARGET)]
+            return [
+                (
+                    [("number_missing", (4, 7, "100"), None) for _ in range(structure.MAX_FINDINGS + 3)],
+                    (1, 1, 1, 1),
+                )
+            ]
+
+    single = {"check_version": "structure-check-v1", "segments": [request["segments"][0]]}
+    monkeypatch.setattr(segmentation, "_native_kernel", ManyFindingsKernel())
+    truncated = structure.check_batch_native(single)
+    assert truncated is not None
+    assert structure.valid_response(truncated, single)
+    assert len(truncated["segments"][0]["findings"]) == structure.MAX_FINDINGS
+    assert truncated["segments"][0]["omitted_findings"] == 3
+
+    # Missing check_segments_batch (legacy wheel) disables local mode and returns None for HTTP fallback.
+    monkeypatch.setattr(segmentation, "_native_kernel", object())
+    assert structure.native_check_available() is False
+    assert structure.check_batch_native(request) is None
 
 
 # -- review features on /v1/reviews --------------------------------------------

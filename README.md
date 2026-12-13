@@ -599,7 +599,7 @@ uv sync --locked --python 3.12 --extra dev --extra build
 1. 若对应 Core Release（`My-Denia/WuwaTerm`）已发布匹配该固定提交的 `wuwaterm_text_kernel-*-cp312-cp312-win_amd64.whl` 资产，直接安装：
 
 ```powershell
-uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall .\wuwaterm_text_kernel-*-cp312-cp312-win_amd64.whl
+uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .\wuwaterm_text_kernel-*-cp312-cp312-win_amd64.whl).FullName
 ```
 
 2. 若需从 Core 源码编译（需已安装 Rust 工具链与 MSVC Build Tools）：

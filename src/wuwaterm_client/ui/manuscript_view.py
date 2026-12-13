@@ -1100,7 +1100,9 @@ class ManuscriptView(TermReportMixin, QWidget):
 
     # -- Layer 1: deterministic structure checks -------------------------------
     def _run_structure_check(self) -> None:
-        if not self._input_ready() or not self._api_client.is_configured:
+        if not self._input_ready():
+            return
+        if not self._api_client.is_configured and not l1.native_check_available():
             return
         if self._controller.start_structure_check():
             self.status_label.setText(strings.MANUSCRIPT_L1_RUNNING)
@@ -1124,7 +1126,7 @@ class ManuscriptView(TermReportMixin, QWidget):
                 self.l1_list.clear()
                 self.l1_list.hide()
             return
-        configured = self._api_client.is_configured
+        configured = self._api_client.is_configured or l1.native_check_available()
         unavailable = controller.structure_known_unavailable()
         lines: list[str] = []
         items, batches, skipped = controller.structure_plan()
@@ -1158,7 +1160,7 @@ class ManuscriptView(TermReportMixin, QWidget):
                 lines.append(strings.MANUSCRIPT_L1_UNCHECKED.format(count=summary.unchecked))
         elif not running and not unavailable and state.phase != "failed":
             lines.append(strings.MANUSCRIPT_L1_NOT_RUN)
-        if batches and not running and not unavailable and not summary.checked:
+        if batches and not running and not unavailable and not summary.checked and not l1.native_check_available():
             lines.append(strings.MANUSCRIPT_L1_COST.format(count=len(batches)))
         if skipped:
             lines.append(strings.MANUSCRIPT_L1_SKIPPED.format(count=len(skipped)))
@@ -3251,7 +3253,8 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._update_choice_actions()
         self._update_segment_actions()
         self.l1_run_button.setEnabled(bool(
-            self._l1_sendable and self._api_client.is_configured and not composing and not self._translating()
+            self._l1_sendable and (self._api_client.is_configured or l1.native_check_available())
+            and not composing and not self._translating()
             and not self._controller.structure_running() and not self._controller.structure_known_unavailable()))
         self._update_ambiguous_actions()
         self.save_label.setText(strings.MANUSCRIPT_SAVED if self._payload == self._saved_payload else strings.MANUSCRIPT_UNSAVED)
@@ -4446,12 +4449,13 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._apply_edit(value, edits=edits, remap=combined_remap)
         self._tm_fill_plan = []
         self.tm_panel.clear_reuse()
-        l1_started = self._controller.start_structure_check(restart=True) if self._api_client.is_configured else False
+        can_l1 = self._api_client.is_configured or l1.native_check_available()
+        l1_started = self._controller.start_structure_check(restart=True) if can_l1 else False
         if l1_started:
             progress = strings.TM_PANEL_CHECK_FILLED_CHECKING.format(n=len(plan))
             self.status_label.setText(progress)
             self._controller.note_structure_progress(progress)
-        elif not self._api_client.is_configured:
+        elif not can_l1:
             self.status_label.setText(strings.TM_PANEL_CHECK_FILLED_OFFLINE.format(n=len(plan)))
         elif self._controller.structure_known_unavailable():
             self.status_label.setText(strings.TM_PANEL_CHECK_FILLED_UNAVAILABLE.format(n=len(plan)))

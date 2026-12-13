@@ -275,6 +275,8 @@ class ReviewCoordinator:
         return sr.session_review_features(self.capabilities)
 
     def structure_known_unavailable(self) -> bool:
+        if structure.native_check_available():
+            return False
         return self.capabilities is not None and structure.CAPABILITY_STRUCTURE_CHECK not in self.capabilities
 
     def texts_for_reconcile(self) -> dict[str, str]:
@@ -827,7 +829,18 @@ class ReviewCoordinator:
         self.cancel_structure_check()
         generation = self.structure_generation
         self.structure.phase, self.structure.error = "running", None
-        self.structure_task = asyncio.ensure_future(self.run_structure_check(generation))
+        coro = self.run_structure_check(generation)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            if not structure.native_check_available():
+                coro.close()
+                self.structure.phase = "idle"
+                return False
+            self.host.render_structure()
+            asyncio.run(coro)
+            return True
+        self.structure_task = asyncio.ensure_future(coro)
         self.host.render_structure()
         return True
 
@@ -845,24 +858,31 @@ class ReviewCoordinator:
         status_note: str | None = None
         snapshot = self._structure_snapshot()
         try:
-            if self.capabilities is None:
-                self.capabilities = await self._api_client.get_capabilities()
-                if generation != self.structure_generation:
+            use_native = structure.native_check_available()
+            if not use_native:
+                if self.capabilities is None:
+                    self.capabilities = await self._api_client.get_capabilities()
+                    if generation != self.structure_generation:
+                        return
+                    if self._structure_snapshot() != snapshot:
+                        status_note = self._abort_stale_structure_check()
+                        return
+                    self.host.update_controls()
+                if structure.CAPABILITY_STRUCTURE_CHECK not in self.capabilities:
+                    self.structure.phase = "failed"
+                    self.structure.error = (strings.MANUSCRIPT_L1_UNAVAILABLE, None)
+                    status_note = strings.MANUSCRIPT_L1_UNAVAILABLE
                     return
-                if self._structure_snapshot() != snapshot:
-                    status_note = self._abort_stale_structure_check()
-                    return
-                self.host.update_controls()
-            if structure.CAPABILITY_STRUCTURE_CHECK not in self.capabilities:
-                self.structure.phase = "failed"
-                self.structure.error = (strings.MANUSCRIPT_L1_UNAVAILABLE, None)
-                status_note = strings.MANUSCRIPT_L1_UNAVAILABLE
-                return
             items, batches, skipped = self.structure_plan()
             keys = {item.segment_id: item.key for item in items}
             self.structure.skipped = len(skipped)
             for body in batches:
-                response = await self._api_client.structure_check(body)
+                if use_native:
+                    response = structure.check_batch_native(body)
+                    if response is None:
+                        raise RuntimeError("native structure check became unavailable")
+                else:
+                    response = await self._api_client.structure_check(body)
                 if generation != self.structure_generation:
                     return
                 if self._structure_snapshot() != snapshot:

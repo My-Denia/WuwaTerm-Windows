@@ -632,10 +632,11 @@ def test_the_reuse_check_counts_fresh_stale_and_unmatched_segments(qapp, memory)
         assert view.tm_panel.fill_button.text() == strings.TM_PANEL_CHECK_FILL.format(n=1)
 
         # Filling writes the one empty target, as one edit that undo takes back,
-        # and reports offline Layer 1 check guidance when unconfigured.
+        # and starts local Layer 1 check even when unconfigured.
         view._fill_from_memory()
         assert view._payload["target"] == "甲句。乙句。"
-        assert view.status_label.text() == strings.TM_PANEL_CHECK_FILLED_OFFLINE.format(n=1)
+        assert view.status_label.text() == strings.TM_PANEL_CHECK_FILLED_CHECKING.format(n=1)
+        assert view._controller.structure.phase == "done"
         view.target_edit.setFocus()
         QTest.keyClick(view.target_edit, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
         assert view._payload["target"] == target
@@ -854,11 +855,10 @@ def test_fill_from_memory_triggers_layer_one_structure_check_and_restarts_inflig
                 if task is None or task.done():
                     break
                 await asyncio.sleep(0.01)
-            assert [path for path, _ in requests if path == "/v1/structure-checks"]
+            assert requests == []
             # Latest structure check covered the newly filled target and updated the status bar.
-            last_l1_body = [body for path, body in requests if path == "/v1/structure-checks"][-1]
-            assert "乙句。" in last_l1_body["segments"][0]["target"]
             assert view._controller.structure.phase == "done"
+            assert view._controller.structure_views()[0].result is not None
             assert view.status_label.text() == strings.MANUSCRIPT_L1_CLEAN.format(checked=1)
             # Undo remains intact and reverts the batch fill cleanly.
             assert view._controller.can_undo() is True
@@ -911,7 +911,13 @@ def test_confirming_segment_beside_overlong_neighbour_stores_no_context(qapp, me
         view.close()
 
 
-def test_undoing_fill_during_inflight_layer_one_does_not_report_zero_checked(qapp, memory) -> None:
+def test_undoing_fill_during_inflight_layer_one_does_not_report_zero_checked(
+    qapp, memory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wuwaterm_client import segmentation
+
+    monkeypatch.delattr(segmentation._native_kernel, "check_segments_batch", raising=False)
+
     async def scenario() -> None:
         source = "First line. Second line."
         target = "甲句。"
@@ -979,7 +985,13 @@ def test_undoing_fill_during_inflight_layer_one_does_not_report_zero_checked(qap
     asyncio.run(scenario())
 
 
-def test_editing_during_inflight_layer_one_clears_running_status_when_stale_response_returns(qapp, memory) -> None:
+def test_editing_during_inflight_layer_one_clears_running_status_when_stale_response_returns(
+    qapp, memory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wuwaterm_client import segmentation
+
+    monkeypatch.delattr(segmentation._native_kernel, "check_segments_batch", raising=False)
+
     async def scenario() -> None:
         source = "First line. Second line."
         target = "甲句。"
@@ -1049,7 +1061,13 @@ def test_editing_during_inflight_layer_one_clears_running_status_when_stale_resp
     asyncio.run(scenario())
 
 
-def test_undoing_fill_during_inflight_layer_one_503_keeps_undo_status(qapp, memory) -> None:
+def test_undoing_fill_during_inflight_layer_one_503_keeps_undo_status(
+    qapp, memory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wuwaterm_client import segmentation
+
+    monkeypatch.delattr(segmentation._native_kernel, "check_segments_batch", raising=False)
+
     async def scenario() -> None:
         source = "First line. Second line."
         target = "甲句。"

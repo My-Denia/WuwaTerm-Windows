@@ -19,7 +19,7 @@ from PySide6.QtWidgets import QApplication
 from test_manuscript_semantic import issue, semantic_report
 
 from wuwaterm_client import markdown_report as mdr
-from wuwaterm_client import strings, theme
+from wuwaterm_client import segmentation, strings, theme
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.manuscript import empty_workfile, serialize_workfile
 from wuwaterm_client.ui import review_states
@@ -156,12 +156,12 @@ def test_layer_one_runs_when_pressed_locates_and_is_never_written(qapp, tmp_path
         report_before = view.report_markdown()
         view.l1_run_button.click()
         await settle(view)
-        assert server.paths() == ["/v1/capabilities", "/v1/structure-checks"]
-        assert view.l1_list.count() == 1
+        assert server.paths() == []
+        assert view.l1_list.count() == 2
         row = view.l1_list.item(0)
         assert strings.MANUSCRIPT_L1_RULES["number_missing"] in row.text() and "100" in row.text()
         assert row.data(review_states.STATE_ROLE) == review_states.NEEDS_CHECK
-        assert strings.MANUSCRIPT_L1_SUMMARY.format(checked=1, segments=1, count=1) in view.l1_status.text()
+        assert strings.MANUSCRIPT_L1_SUMMARY.format(checked=1, segments=1, count=2) in view.l1_status.text()
         assert view.l1_run_button.text() == strings.MANUSCRIPT_L1_RERUN.format(count=1)
         view.l1_list.setCurrentRow(0)
         assert view.source_edit.textCursor().selectedText() == "100"
@@ -185,11 +185,13 @@ def test_layer_one_runs_when_pressed_locates_and_is_never_written(qapp, tmp_path
         # Undo brings the text back, and the result made for it.
         view._undo_replace()
         view._refresh_derived()
-        assert view.l1_list.count() == 1
+        assert view.l1_list.count() == 2
     asyncio.run(scenario())
 
 
-def test_layer_one_says_when_the_service_does_not_offer_it(qapp) -> None:
+def test_layer_one_says_when_the_service_does_not_offer_it(qapp, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(segmentation._native_kernel, "check_segments_batch", raising=False)
+
     async def scenario():
         server = Server(capabilities=())
         view = make_view(server, NUMBER_SOURCE, NUMBER_TARGET)
@@ -226,10 +228,10 @@ def test_layer_two_folds_low_confidence_and_leaves_out_what_layer_one_shows(qapp
         assert view.low_toggle.text() == strings.MANUSCRIPT_L2_LOW_SHOW.format(count=1)
         assert view.l2_covered.isHidden()
         assert view.l2_title.text() == strings.MANUSCRIPT_L2_TITLE
-        # Layer 1 finds the missing number: the quantity issue on it is not raised twice.
+        # Layer 1 finds the missing/unexpected numbers: the quantity issue on it is not raised twice.
         view.l1_run_button.click()
         await settle(view)
-        assert view.l1_list.count() == 1
+        assert view.l1_list.count() == 2
         assert [i.issue["confidence"] for i in view._issue_rows] == ["medium"]
         assert view.l2_covered.text() == strings.MANUSCRIPT_L2_COVERED.format(count=1)
         assert view.semantic_track_button.text() == strings.MANUSCRIPT_TRACK_SEMANTIC.format(count=2)
@@ -321,7 +323,11 @@ def test_layer_one_leaves_out_a_low_confidence_issue_while_every_issue_is_folded
     asyncio.run(scenario())
 
 
-def test_closing_the_window_cancels_a_structure_check_in_flight(qapp) -> None:
+def test_closing_the_window_cancels_a_structure_check_in_flight(
+    qapp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delattr(segmentation._native_kernel, "check_segments_batch", raising=False)
+
     async def scenario():
         server = Server(capabilities=(STRUCTURE,))
         gate = asyncio.Event()
