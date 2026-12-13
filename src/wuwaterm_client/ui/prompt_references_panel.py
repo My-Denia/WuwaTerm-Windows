@@ -5,8 +5,9 @@ Implements the ADR 0025 prompt-reference surface:
   ``lexical`` / ``off`` only — never ``hybrid``) and the opt-in
   ``include_prompt_references`` switch, gated by server capabilities.
 * ``PromptReferencesPanel`` renders document-level and segment-level prompt
-  reference records grouped into ``locked_term``, ``dictionary_reference``, and
-  ``domain_knowledge``, alongside the ``calls`` log, ``truncated`` warning, and
+  reference records grouped into ``locked_term``, ``dictionary_reference``,
+  ``domain_knowledge``, ``user_glossary``, and ``memory_reference``, alongside
+  the ``calls`` log, ``truncated`` warning, and
   explicit ``stale`` banner whenever source, target, or document revision moves.
 """
 
@@ -55,10 +56,16 @@ class RetrievalControlBar(QFrame):
         *,
         show_local_only_note: bool = False,
         compact: bool = False,
+        show_memory_toggle: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("retrievalControlBar")
         self._show_local_only_note = show_local_only_note
+        # The user-memory authorization switch only belongs on surfaces that
+        # can actually send memory references (the manuscript workbench).
+        # The standalone translate page reuses this bar but never reads the
+        # switch, so showing it there would promise a control with no effect.
+        self._show_memory_toggle = bool(show_memory_toggle)
         self._capabilities: frozenset[str] | None = None
         self._busy = False
 
@@ -98,6 +105,15 @@ class RetrievalControlBar(QFrame):
         self.include_check.setAccessibleName(strings.PROMPT_REFS_INCLUDE_TOGGLE)
         self.include_check.setChecked(False)
         self._controls_row.addWidget(self.include_check)
+
+        # Privacy authorization for user-memory-context-v1. Off by default and
+        # only ever offered when the serving side lists the capability; the
+        # runner reads it through the host adapter on every build.
+        self.memory_check = QCheckBox(strings.USER_MEMORY_SEND_TOGGLE, self)
+        self.memory_check.setToolTip(strings.USER_MEMORY_SEND_TOOLTIP)
+        self.memory_check.setAccessibleName(strings.USER_MEMORY_SEND_TOGGLE)
+        self.memory_check.setChecked(False)
+        self._controls_row.addWidget(self.memory_check)
         if not compact:
             self._controls_row.addStretch(1)
         outer.addLayout(self._controls_row)
@@ -126,6 +142,24 @@ class RetrievalControlBar(QFrame):
 
     def set_include_prompt_references(self, enabled: bool) -> None:
         self.include_check.setChecked(bool(enabled))
+
+    def send_user_memory_references(self) -> bool:
+        return self.memory_check.isChecked()
+
+    def set_send_user_memory_references(self, enabled: bool) -> None:
+        # Programmatic mirror of the persisted authorization: block signals
+        # so syncing state never looks like a user toggle (which persists).
+        self.memory_check.blockSignals(True)
+        try:
+            self.memory_check.setChecked(bool(enabled))
+        finally:
+            self.memory_check.blockSignals(False)
+
+    def user_memory_enabled(self) -> bool:
+        return (
+            self._capabilities is not None
+            and knowledge.CAPABILITY_USER_MEMORY_CONTEXT in self._capabilities
+        )
 
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
@@ -157,8 +191,9 @@ class RetrievalControlBar(QFrame):
         knowledge_on = self.knowledge_enabled()
         prompt_refs_on = self.prompt_references_enabled()
         context_on = self.context_enabled()
+        memory_on = self._show_memory_toggle and self.user_memory_enabled()
 
-        visible = knowledge_on or prompt_refs_on
+        visible = knowledge_on or prompt_refs_on or memory_on
         self.setVisible(visible)
         if not visible:
             return
@@ -167,6 +202,8 @@ class RetrievalControlBar(QFrame):
         self.mode_combo.setEnabled(knowledge_on and context_on and not self._busy)
         self.include_check.setVisible(prompt_refs_on)
         self.include_check.setEnabled(prompt_refs_on and not self._busy)
+        self.memory_check.setVisible(memory_on)
+        self.memory_check.setEnabled(memory_on and not self._busy)
 
         if knowledge_on and not context_on:
             self.note_label.setText(strings.RETRIEVAL_MODE_NO_CONTEXT)
@@ -320,7 +357,7 @@ class PromptReferencesPanel(QFrame):
         self.calls_card.hide()
         body.addWidget(self.calls_card)
 
-        # Groups container (locked_term / dictionary_reference / domain_knowledge)
+        # Groups container (one section per prompt-reference kind)
         self._groups_host = QWidget(self._body)
         self._groups_host.setObjectName("inspectorBody" if compact else "")
         self._groups_layout = QVBoxLayout(self._groups_host)
@@ -505,7 +542,7 @@ class PromptReferencesPanel(QFrame):
                 self._calls_layout.addWidget(revs_line)
             self.calls_card.show()
 
-            # Three grouped sections in ADR 0025 order
+            # Five grouped sections in ADR 0025 kind order
             grouped = refs.items_by_kind()
             for kind in knowledge.PROMPT_REFERENCE_KINDS:
                 items = grouped[kind]

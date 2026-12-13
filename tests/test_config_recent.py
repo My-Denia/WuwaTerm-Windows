@@ -42,7 +42,7 @@ def test_an_old_four_key_file_loads_and_resaves_with_the_same_four_values(tmp_pa
     assert data == {"base_url": URL, "request_timeout_seconds": 7.0, "translate_timeout_seconds": 30.0,
                     "appearance": "dark", "recent": [], "mode": "remote",
                     "llm_base_url": None, "llm_model": None, "llm_provider_preset": "deepseek",
-                    "dictionary_mirror_prefix": None}
+                    "dictionary_mirror_prefix": None, "send_user_memory_references": False}
 
 
 def test_recent_round_trips_and_the_config_stays_hashable(tmp_path: Path) -> None:

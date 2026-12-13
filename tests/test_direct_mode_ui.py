@@ -1090,3 +1090,31 @@ def test_first_run_dialog_disables_both_continue_actions_during_async_offline_im
             dialog.close()
 
     asyncio.run(scenario())
+
+
+def test_workbench_memory_toggle_is_the_persisted_authorization(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
+) -> None:
+    """One authority: workbench toggle writes config; Settings starts from it."""
+    from wuwaterm_client import config as config_module
+
+    monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
+    bootstrap = _make_bootstrap(tmp_path)
+    window = MainWindow(
+        ClientConfig(mode=MODE_DIRECT, send_user_memory_references=True),
+        dictionary_bootstrap=bootstrap,
+    )
+    bar = window.manuscript_view.retrieval_bar
+    assert bar.send_user_memory_references() is True
+
+    # The user turns authorization off in the workbench mid-session.
+    bar.memory_check.setChecked(False)
+    assert window.config.send_user_memory_references is False
+    assert ClientConfig.load(tmp_path).send_user_memory_references is False
+
+    # A later Settings visit (saving unrelated fields) must not resurrect it.
+    dialog = SettingsDialog(window.config, window)
+    assert dialog.memory_send_check.isChecked() is False
+    window._apply_settings(dialog.result_config())
+    assert window.config.send_user_memory_references is False
+    assert bar.send_user_memory_references() is False

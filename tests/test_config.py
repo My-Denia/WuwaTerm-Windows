@@ -48,6 +48,7 @@ def test_config_file_never_contains_the_credential(tmp_path: Path) -> None:
         "llm_model",
         "llm_provider_preset",
         "dictionary_mirror_prefix",
+        "send_user_memory_references",
     }
 
 
@@ -407,3 +408,24 @@ def test_dictionary_mirror_prefix_validation_and_persistence(tmp_path: Path) -> 
     repaired = ClientConfig.load(tmp_path)
     assert repaired.dictionary_mirror_prefix is None
     assert repaired.llm_base_url == "https://api.deepseek.com/v1"
+
+
+def test_send_user_memory_references_is_opt_in_and_only_true_loads(tmp_path: Path) -> None:
+    """The privacy authorization defaults off; anything but JSON true stays off."""
+    assert ClientConfig().send_user_memory_references is False
+
+    saved = ClientConfig(mode="direct", send_user_memory_references=True)
+    saved.save(base_dir=tmp_path)
+    assert ClientConfig.load(tmp_path).send_user_memory_references is True
+
+    for bogus in ("yes", 1, "true"):
+        config_path(tmp_path).write_text(
+            json.dumps({"mode": "direct", "send_user_memory_references": bogus}),
+            encoding="utf-8",
+        )
+        assert ClientConfig.load(tmp_path).send_user_memory_references is False
+
+    config_path(tmp_path).write_text(
+        json.dumps({"mode": "direct"}), encoding="utf-8"
+    )
+    assert ClientConfig.load(tmp_path).send_user_memory_references is False

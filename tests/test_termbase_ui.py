@@ -70,7 +70,12 @@ def test_the_dialog_says_a_term_is_the_persons_own_reference_and_where_it_lives(
     dialog = TermbaseDialog(store)
     text = dialog.reference_label.text()
     assert strings.TERMBASE_HIT_BADGE in text and strings.TERMBASE_REFERENCE_NOTE in text
-    assert "不写入稿件" in text and "不上传" in text and "凭据" in text
+    # Default-off sending: nothing leaves unless the user explicitly opts in;
+    # the boundaries that still hold unconditionally are no manuscript write
+    # and the separate credential store.
+    assert "不写入稿件" in text and "凭据" in text
+    assert "默认不发送" in text and "显式开启" in text
+    assert "模型端点或 API 服务端" in text
     assert dialog.empty_label.isHidden() is False and dialog.windowTitle() == strings.TERMBASE_DIALOG_TITLE
 
 

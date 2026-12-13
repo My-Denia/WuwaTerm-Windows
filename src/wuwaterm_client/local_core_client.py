@@ -60,6 +60,7 @@ from .knowledge import (
     DEFAULT_TOP_K,
     KnowledgeQueryRequest,
     KnowledgeQueryResponse,
+    PromptReferences,
     validate_translation_context,
 )
 from .manuscript import ReviewReport, valid_report
@@ -83,16 +84,11 @@ from .translation_memory import normalize_provenance_value
 
 # Capabilities this adapter deliberately does not announce even though Core's
 # service-level list contains them: the direct adapter translates plain text
-# only, and it has no prompt-references payload to return.
-_UNSERVED_CAPABILITIES = frozenset({"prompt-references-v1", "protected-translation-v1"})
+# only, so the protected-segment endpoint stays unserved.
+_UNSERVED_CAPABILITIES = frozenset({"protected-translation-v1"})
 
 # The local service speaks the same v1 application contract as the HTTP API.
 LOCAL_API_VERSION = "v1"
-
-_MAX_KNOWLEDGE_CONTEXT_ZH = 160
-_MAX_KNOWLEDGE_CONTEXT_EN = 320
-_MAX_KNOWLEDGE_CONTEXTS = 2
-_MAX_KNOWLEDGE_RELATIONS = 3
 
 
 def _request_id() -> str:
@@ -539,6 +535,64 @@ class LocalCoreClient:
             )
         return tuple(kept)
 
+    @staticmethod
+    def _document_anchor(raw: Any) -> Any:
+        if not isinstance(raw, Mapping):
+            return None
+        application = _application()
+        renderings = tuple(
+            (str(pair.get("source", "")), str(pair.get("target", "")))
+            for pair in raw.get("established_renderings") or ()
+            if isinstance(pair, Mapping)
+        )
+        return application.DocumentAnchor(
+            topic=str(raw.get("topic", "") or ""),
+            section_heading=str(raw.get("section_heading", "") or ""),
+            active_entities=tuple(
+                str(entity) for entity in raw.get("active_entities") or ()
+            ),
+            established_renderings=renderings,
+        )
+
+    @staticmethod
+    def _user_glossary_references(raw: Any) -> tuple[Any, ...]:
+        if not raw:
+            return ()
+        application = _application()
+        kept: list[Any] = []
+        for item in raw:
+            if not isinstance(item, Mapping):
+                continue
+            kept.append(
+                application.UserGlossaryReference(
+                    id=str(item.get("id", "")),
+                    source=str(item.get("source", "")),
+                    target=str(item.get("target", "")),
+                    direction=str(item.get("direction", "")),
+                    kind=str(item.get("kind", "")),
+                    note=str(item.get("note", "") or ""),
+                )
+            )
+        return tuple(kept)
+
+    @staticmethod
+    def _memory_references(raw: Any) -> tuple[Any, ...]:
+        if not raw:
+            return ()
+        application = _application()
+        kept: list[Any] = []
+        for item in raw:
+            if not isinstance(item, Mapping):
+                continue
+            kept.append(
+                application.MemoryReference(
+                    source=str(item.get("source", "")),
+                    target=str(item.get("target", "")),
+                    match_kind=str(item.get("match_kind", "")),
+                )
+            )
+        return tuple(kept)
+
     def _translation_context(self, context: Mapping[str, Any] | None):
         validated = dict(context) if context is not None else None
         if not validated:
@@ -550,6 +604,11 @@ class LocalCoreClient:
         return application.TranslationContext(
             before=before,
             precedents=precedents,
+            document_anchor=self._document_anchor(validated.get("document_anchor")),
+            user_glossary_references=self._user_glossary_references(
+                validated.get("user_glossary_references")
+            ),
+            memory_references=self._memory_references(validated.get("memory_references")),
             retrieval_mode=retrieval,
         )
 
@@ -574,16 +633,27 @@ class LocalCoreClient:
                 forced_to_chinese=True if to == "zh" else (False if to == "en" else None),
                 context=self._translation_context(validated),
             )
+            # Mirror the HTTP route: the collector exists only when the caller
+            # asked for prompt references, and the snapshot is projected with
+            # the same response-bounded shape (this adapter never serves
+            # long-text requests, so the base-response ceiling applies).
+            collector_cm = (
+                application.collect_prompt_references()
+                if include_prompt_references
+                else contextlib.nullcontext()
+            )
             try:
-                outcome = await application.translate_request_async(
-                    runtime.service,
-                    runtime.translator,
-                    job,
-                    input_limit=application.LLM_INPUT_CHAR_LIMIT,
-                    offload=asyncio.to_thread,
-                    retrieval_mode=(validated or {}).get("retrieval_mode") or "auto",
-                    llm_config=runtime.llm_config,
-                )
+                with collector_cm as collector:
+                    outcome = await application.translate_request_async(
+                        runtime.service,
+                        runtime.translator,
+                        job,
+                        input_limit=application.LLM_INPUT_CHAR_LIMIT,
+                        offload=asyncio.to_thread,
+                        retrieval_mode=(validated or {}).get("retrieval_mode") or "auto",
+                        llm_config=runtime.llm_config,
+                    )
+                    prompt_snapshot = collector.snapshot() if collector is not None else None
             except Exception as exc:
                 raise self._client_error(exc) from exc
             if outcome.failed:
@@ -596,15 +666,31 @@ class LocalCoreClient:
                 # HTTP route answers llm_unavailable for the same request, and
                 # a silent untranslated answer would look like success.
                 raise ClientError(ERROR_LLM_UNAVAILABLE)
+            request_id = _request_id()
+            prompt_references = None
+            if prompt_snapshot is not None:
+                projected = application.project_prompt_references(
+                    prompt_snapshot,
+                    base_response={
+                        "kind": outcome.kind,
+                        "text": outcome.text,
+                        "direction": outcome.direction,
+                        "dictionary_miss": outcome.dictionary_miss,
+                        "request_id": request_id,
+                    },
+                    max_response_bytes=application.PROMPT_REFERENCES_MAX_RESPONSE_BYTES,
+                )
+                try:
+                    prompt_references = PromptReferences.from_json(projected)
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise ClientError(ERROR_UNKNOWN) from exc
             return TranslationResult(
                 kind=outcome.kind,
                 text=outcome.text,
                 direction=outcome.direction,
                 dictionary_miss=outcome.dictionary_miss,
-                request_id=_request_id(),
-                # The shared pipeline does not return a prompt-references
-                # payload; the capability is not announced either.
-                prompt_references=None,
+                request_id=request_id,
+                prompt_references=prompt_references,
             )
 
     # -- Dictionary lookups ------------------------------------------------
@@ -661,94 +747,23 @@ class LocalCoreClient:
                 )
             except Exception as exc:
                 raise self._client_error(exc) from exc
-            payload = self._knowledge_payload(result)
+            # The shared Core projection (#513) owns the wire shape and its
+            # caps; this adapter only adds the local request id. One anchor
+            # compatibility step stays: our validator accepts graph anchors
+            # only on a graph-boosted hit, so a non-boosted hit's anchors are
+            # cleared here instead of failing the whole response.
+            payload = application.project_knowledge_query_result(
+                result, request_id=_request_id()
+            )
+            for hit in payload["hits"]:
+                if not hit["match_reason"]["graph_boosted"]:
+                    hit["match_reason"]["anchor_entity_ids"] = []
         try:
             return KnowledgeQueryResponse.from_json(
                 payload, query=request_model.query, top_k=request_model.top_k
             )
         except (ValueError, KeyError, TypeError) as exc:
             raise ClientError(ERROR_UNKNOWN) from exc
-
-    @staticmethod
-    def _knowledge_payload(result: Any) -> dict[str, Any]:
-        provenance = result.source_provenance
-        hits: list[dict[str, Any]] = []
-        for item in result.hits:
-            reason = item.match_reason
-            contexts = [
-                {
-                    "context_kind": context.context_kind,
-                    "source_file": context.source_file,
-                    "text_key": context.text_key,
-                    "zh_text": context.zh_text[:_MAX_KNOWLEDGE_CONTEXT_ZH],
-                    "en_text": context.en_text[:_MAX_KNOWLEDGE_CONTEXT_EN],
-                    "truncated": bool(context.truncated)
-                    or len(context.zh_text) > _MAX_KNOWLEDGE_CONTEXT_ZH
-                    or len(context.en_text) > _MAX_KNOWLEDGE_CONTEXT_EN,
-                }
-                for context in item.contexts[:_MAX_KNOWLEDGE_CONTEXTS]
-            ]
-            relations = [
-                {
-                    "relation_type": relation.relation_type,
-                    "direction": relation.direction,
-                    "related_entity_id": relation.related_entity_id,
-                    "related_zh": relation.related_zh,
-                    "related_en": relation.related_en,
-                    "source_file": relation.source_file,
-                    "evidence_key": relation.evidence_key,
-                }
-                for relation in item.relations[:_MAX_KNOWLEDGE_RELATIONS]
-            ]
-            hits.append(
-                {
-                    "entity_id": item.entity_id,
-                    "source_surface": item.source_surface,
-                    "zh": item.zh,
-                    "en": item.en,
-                    "entity_type": item.entity_type,
-                    "trust_tier": item.trust_tier,
-                    "retrieval_channel": item.retrieval_channel,
-                    "score": item.score,
-                    "context_gloss": item.context_gloss,
-                    "source_file": item.source_file,
-                    "source_id": item.source_id,
-                    "match_reason": {
-                        "primary_channel": reason.primary_channel,
-                        "channels": list(reason.channels),
-                        "evidence_kind": reason.evidence_kind,
-                        "matched_spans": [
-                            {"start": start, "end": end}
-                            for start, end in reason.matched_spans
-                        ],
-                        "graph_boosted": reason.graph_boosted,
-                        # The contract allows anchors only on a graph-boosted
-                        # hit; a non-boosted hit has none to explain.
-                        "anchor_entity_ids": (
-                            list(reason.anchor_entity_ids) if reason.graph_boosted else []
-                        ),
-                    },
-                    "contexts": contexts,
-                    "relations": relations,
-                    "lock_eligible": False,
-                }
-            )
-        return {
-            "request_id": _request_id(),
-            "knowledge_revision": result.knowledge_revision,
-            "mode_used": result.mode_used,
-            "hits": hits,
-            "source_provenance": {
-                "source_profile": provenance.source_profile,
-                "source_commit": provenance.source_commit,
-                "source_game_version": provenance.source_game_version,
-                "source_resource_version": provenance.source_resource_version,
-                "source_changelist": provenance.source_changelist,
-                "terms_db_revision": provenance.terms_db_revision,
-            },
-            "abstained": bool(result.abstained),
-            "decision_reason": result.decision_reason,
-        }
 
     # -- Reviews -----------------------------------------------------------
 

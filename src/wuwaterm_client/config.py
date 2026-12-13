@@ -532,6 +532,14 @@ class ClientConfig:
     # ``fetch_pinned_source_http(..., base_url_prefix=...)`` when fetching
     # pinned WutheringData sources for the local dictionary.
     dictionary_mirror_prefix: str | None = None
+    # Privacy authorization for user-memory-context-v1, explicit and OFF by
+    # default: when true (and the serving side lists the capability),
+    # matched personal-glossary entries (including notes) and confirmed
+    # translation-memory pairs may ride along on a translation request as
+    # read-only references. Appended last like the fields above so older
+    # positional constructions keep their meaning; a config file without it
+    # loads as False.
+    send_user_memory_references: bool = False
 
     def __post_init__(self) -> None:
         if not self.mode:
@@ -628,6 +636,11 @@ class ClientConfig:
         )
         filtered["dictionary_mirror_prefix"] = normalize_mirror_prefix(
             filtered.get("dictionary_mirror_prefix")
+        )
+        # Only an actual JSON true authorizes sending local memory content;
+        # anything else (missing, string, number) stays at the safe default.
+        filtered["send_user_memory_references"] = (
+            filtered.get("send_user_memory_references") is True
         )
         if "appearance" in filtered:
             filtered["appearance"] = _stored_appearance(filtered["appearance"])

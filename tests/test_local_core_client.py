@@ -102,7 +102,7 @@ def test_knowledge_result_is_projected_into_the_wire_shape() -> None:
                     evidence_kind="surface",
                     matched_spans=((0, 2),),
                     graph_boosted=False,
-                    anchor_entity_ids=("faction:midnight-rangers",),
+                    anchor_entity_ids=(),
                 ),
                 contexts=(
                     SimpleNamespace(
@@ -131,7 +131,11 @@ def test_knowledge_result_is_projected_into_the_wire_shape() -> None:
         decision_reason="matched",
     )
 
-    payload = LocalCoreClient._knowledge_payload(result)
+    # The adapter now sends Core's shared #513 projection, not a local copy:
+    # the dict it produces must pass this client's own wire validator.
+    from wuwaterm.application import project_knowledge_query_result
+
+    payload = project_knowledge_query_result(result, request_id="local-test")
     parsed = KnowledgeQueryResponse.from_json(payload, query="忌炎", top_k=5)
 
     assert parsed.knowledge_revision == "b" * 64
@@ -143,6 +147,81 @@ def test_knowledge_result_is_projected_into_the_wire_shape() -> None:
     # Core's own cap is applied here, not left to the client's validator.
     assert len(hit.contexts[0].zh_text) == 160
     assert hit.contexts[0].truncated is True
+
+
+def test_query_knowledge_clears_anchors_on_non_graph_boosted_hits(tmp_path: Path, monkeypatch) -> None:
+    """Through the public path: Core may carry anchors on a non-boosted hit,
+    the client's wire validator must still accept the response."""
+    client = _dictionary_client(tmp_path)
+    result = SimpleNamespace(
+        knowledge_revision="b" * 64,
+        mode_used="lexical",
+        source_provenance=SimpleNamespace(
+            source_profile="profile",
+            source_commit="c" * 40,
+            source_game_version="3.8.0",
+            source_resource_version="3.8.9",
+            source_changelist="1",
+            terms_db_revision="a" * 64,
+        ),
+        hits=(
+            SimpleNamespace(
+                entity_id="character:jiyan",
+                source_surface="忌炎",
+                zh="忌炎",
+                en="Jiyan",
+                entity_type="character",
+                trust_tier="official_authoritative",
+                retrieval_channel="lexical_alias",
+                score=2.5,
+                context_gloss="General",
+                source_file="zh/characters.json",
+                source_id="1001",
+                match_reason=SimpleNamespace(
+                    primary_channel="lexical_alias",
+                    channels=("lexical_alias",),
+                    evidence_kind="surface",
+                    matched_spans=((0, 2),),
+                    graph_boosted=False,
+                    anchor_entity_ids=("faction:midnight-rangers",),
+                ),
+                contexts=(
+                    SimpleNamespace(
+                        context_kind="dialogue",
+                        source_file="zh/story.json",
+                        text_key="k1",
+                        zh_text="中" * 200,
+                        en_text="EN",
+                        truncated=False,
+                    ),
+                ),
+                relations=(),
+            ),
+        ),
+        abstained=False,
+        decision_reason="matched",
+    )
+
+    async def _ready(_runtime) -> bool:
+        return True
+
+    monkeypatch.setattr(client, "_knowledge_ready", _ready)
+    monkeypatch.setattr(
+        "wuwaterm.application.query_domain_knowledge",
+        lambda *_args, **_kwargs: result,
+    )
+
+    async def exercise():
+        parsed = await client.query_knowledge("忌炎")
+        await client.aclose()
+        return parsed
+
+    parsed = asyncio.run(exercise())
+    hit = parsed.hits[0]
+    assert hit.match_reason is not None
+    assert hit.match_reason.graph_boosted is False
+    assert hit.match_reason.anchor_entity_ids == ()
+    assert len(hit.contexts[0].zh_text) == 160
 
 
 def test_every_core_failure_becomes_one_client_error_shape() -> None:
@@ -291,8 +370,10 @@ def test_dictionary_lookup_meta_and_identity_through_the_real_core(tmp_path: Pat
     assert len(identity.revision) == 64 and identity.revision == identity.revision.lower()
     assert "structure-check-v1" in capabilities
     assert "targeted-review-v1" in capabilities and "targeted-repair-v1" in capabilities
-    # Not announced: nothing this adapter can actually serve.
-    assert "prompt-references-v1" not in capabilities
+    # Announced only when this adapter can actually serve it: prompt
+    # references need no model, user-memory-context-v1 does.
+    assert "prompt-references-v1" in capabilities
+    assert "user-memory-context-v1" not in capabilities
     assert "protected-translation-v1" not in capabilities
     assert "knowledge-retrieval-v1" not in capabilities
 
@@ -342,6 +423,86 @@ def test_exact_dictionary_translation_needs_no_model(tmp_path: Path) -> None:
 
     assert exact.text == "Jinzhou"
     assert exact.direction == "en"
+
+
+def test_direct_translate_returns_prompt_references_only_when_requested(tmp_path: Path) -> None:
+    """Direct mode mirrors the HTTP route: references only on request."""
+    client = _dictionary_client(tmp_path)
+
+    async def exercise():
+        plain = await client.translate("今州", to="en")
+        with_refs = await client.translate("今州", to="en", include_prompt_references=True)
+        await client.aclose()
+        return plain, with_refs
+
+    plain, with_refs = asyncio.run(exercise())
+
+    assert plain.prompt_references is None
+    assert with_refs.prompt_references is not None
+    assert with_refs.text == "Jinzhou"
+
+
+def test_direct_capabilities_announce_user_memory_only_with_a_model(tmp_path: Path) -> None:
+    from wuwaterm_client.services.dictionary_bootstrap import DictionarySnapshot
+
+    terms_db = tmp_path / "data" / "revisions" / "test" / "terms.db"
+    _write_terms_db(terms_db)
+    snapshot = DictionarySnapshot(
+        state="ready_terms_only", revision="test", terms_db=terms_db
+    )
+    client = LocalCoreClient(
+        ClientConfig(
+            mode="direct",
+            llm_base_url="https://models.example.invalid/v1",
+            llm_model="test-model",
+        ),
+        bootstrap=_StaticBootstrap(snapshot),  # type: ignore[arg-type]
+        llm_key_reader=lambda *, origin: "sk-test",
+    )
+
+    async def exercise():
+        capabilities = await client.get_capabilities()
+        await client.aclose()
+        return capabilities
+
+    capabilities = asyncio.run(exercise())
+    assert "user-memory-context-v1" in capabilities
+    assert "prompt-references-v1" in capabilities
+
+
+def test_direct_translation_context_maps_the_user_memory_fields(tmp_path: Path) -> None:
+    client = _client(tmp_path)
+    context = client._translation_context(
+        {
+            "before": {"source": "前文", "target": "Before"},
+            "user_glossary_references": [
+                {
+                    "id": "term-1",
+                    "source": "今汐",
+                    "target": "Jinhsi",
+                    "direction": "en",
+                    "kind": "preferred_term",
+                    "note": "",
+                }
+            ],
+            "document_anchor": {
+                "topic": "今州",
+                "section_heading": "",
+                "active_entities": ["今汐"],
+                "established_renderings": [{"source": "岁主", "target": "Sentinel"}],
+            },
+            "memory_references": [
+                {"source": "开门", "target": "Open the door", "match_kind": "similar"}
+            ],
+        }
+    )
+    assert context is not None
+    assert context.user_glossary_references[0].source == "今汐"
+    assert context.user_glossary_references[0].target == "Jinhsi"
+    assert context.document_anchor is not None
+    assert context.document_anchor.topic == "今州"
+    assert context.document_anchor.established_renderings == (("岁主", "Sentinel"),)
+    assert context.memory_references[0].match_kind == "similar"
 
 
 def test_the_model_path_without_a_model_is_an_error_not_a_passthrough(
