@@ -1,0 +1,187 @@
+"""CI lane routing and test sharding must widen, never narrow, by mistake.
+
+These are plain-Python checks on scripts/ci_route.py and
+scripts/ci_shards.py plus the workflow text that wires them in: the lane
+plan is what decides whether a pull request pays for PyInstaller and
+screenshots, so a router regression that silently drops a lane must fail
+here instead of on a release.
+"""
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load(name: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+route = _load("ci_route")
+shards = _load("ci_shards")
+
+
+def plan(*paths: str):
+    return route.plan([(path, "") for path in paths])
+
+
+def test_pure_only_change_needs_no_windows_lane():
+    result = plan(
+        "src/wuwaterm_client/document_controller.py",
+        "src/wuwaterm_client/manuscript.py",
+        "tests/test_manuscript.py",
+    )
+    assert result == {
+        "lane": "pure",
+        "run_test": "false",
+        "run_screenshots": "false",
+        "run_package": "false",
+    }
+
+
+def test_ui_change_runs_windows_tests_and_screenshots_without_package():
+    result = plan("src/wuwaterm_client/ui/main_window.py", "assets/icon.svg")
+    assert result["lane"] == "ui"
+    assert result["run_test"] == result["run_screenshots"] == "true"
+    assert result["run_package"] == "false"
+
+
+def test_qt_ui_test_change_takes_the_ui_lane():
+    assert plan("tests/test_ui_smoke.py")["lane"] == "ui"
+    assert plan("tests/test_manuscript_view.py")["lane"] == "ui"
+
+
+def test_service_change_runs_windows_tests_only():
+    for path in (
+        "src/wuwaterm_client/api.py",
+        "src/wuwaterm_client/config.py",
+        "src/wuwaterm_client/credentials.py",
+        "src/wuwaterm_client/services/translation_runner.py",
+        "src/wuwaterm_client/translation_memory.py",
+        "contracts/sources.json",
+    ):
+        result = plan(path)
+        assert result["lane"] == "service", path
+        assert result["run_test"] == "true"
+        assert result["run_screenshots"] == result["run_package"] == "false"
+
+
+def test_startup_dependency_and_packaging_changes_run_the_full_lane():
+    for path in (
+        "src/wuwaterm_client/app.py",
+        "src/wuwaterm_client/__init__.py",
+        "main.py",
+        "pyproject.toml",
+        "uv.lock",
+        "WuwaTerm.spec",
+        "build.ps1",
+        "scripts/check_python_artifacts.py",
+        ".github/workflows/ci.yml",
+        "scripts/ci_route.py",
+    ):
+        assert plan(path)["lane"] == "full", path
+
+
+def test_kernel_pin_change_in_segmentation_takes_the_full_lane():
+    patch = (
+        '-KERNEL_SOURCE_COMMIT = "' + "a" * 40 + '"\n'
+        '+KERNEL_SOURCE_COMMIT = "' + "b" * 40 + '"'
+    )
+    result = route.plan([("src/wuwaterm_client/segmentation.py", patch)])
+    assert result["lane"] == "full"
+    assert result["run_package"] == "true"
+    ordinary = route.plan([("src/wuwaterm_client/segmentation.py", "+# comment")])
+    assert ordinary["lane"] == "pure"
+
+
+def test_docs_changes_never_widen_the_lane():
+    assert plan("docs/guide.md", "README.md", "src/wuwaterm_client/manuscript.py")["lane"] == "pure"
+    assert plan("docs/guide.md", "src/wuwaterm_client/ui/main_window.py")["lane"] == "ui"
+
+
+def test_mixed_and_unknown_changes_widen_to_the_widest_lane():
+    assert plan("src/wuwaterm_client/manuscript.py", "src/wuwaterm_client/ui/main_window.py")["lane"] == "ui"
+    assert plan("src/wuwaterm_client/api.py", "src/wuwaterm_client/ui/main_window.py")["lane"] == "ui"
+    assert plan("totally/new/surface.py")["lane"] == "full"
+    assert route.plan([])["lane"] == "full"
+
+
+def test_paginated_file_lists_parse_as_one_change_set():
+    raw = '[{"filename": "src/wuwaterm_client/api.py"}][{"filename": "tests/test_api.py"}]'
+    assert route.load_changes(raw) == [
+        ("src/wuwaterm_client/api.py", ""),
+        ("tests/test_api.py", ""),
+    ]
+
+
+def test_shards_partition_every_test_file_exactly_once():
+    buckets = shards.shard_files(ROOT / "tests", 2)
+    flat = [path for bucket in buckets for path in bucket]
+    assert len(flat) == len(set(flat))
+    assert set(flat) == set((ROOT / "tests").rglob("test_*.py"))
+    assert all(buckets)
+
+
+def test_shards_balance_total_and_qt_weight():
+    buckets = shards.shard_files(ROOT / "tests", 2)
+    totals, qt_totals = [], []
+    for bucket in buckets:
+        weights = [shards.file_weight(path) for path in bucket]
+        totals.append(sum(weight for weight, _ in weights))
+        qt_totals.append(sum(weight for weight, is_qt in weights if is_qt))
+    for pair in (totals, qt_totals):
+        lighter, heavier = min(pair), max(pair)
+        assert heavier <= lighter * 1.25, pair
+
+
+def test_workflows_wire_the_plan_without_breaking_release_gates():
+    ci = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    windows = yaml.load(
+        (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
+    )
+    release = yaml.load(
+        (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
+    )
+
+    # The reusable workflow defaults to the full lane, so release.yml —
+    # which passes no routing inputs — still builds and packages.
+    inputs = windows["on"]["workflow_call"]["inputs"]
+    for lane_input in ("run_test", "run_screenshots", "run_package"):
+        assert inputs[lane_input]["type"] == "boolean"
+        assert inputs[lane_input]["default"] == "true"
+    assert set(release["jobs"]["windows"]["with"]) == {"source_commit"}
+
+    # ci.yml forwards the routed lanes to the Windows workflow.
+    forwarded = ci["jobs"]["windows"]["with"]
+    assert set(forwarded) == {"source_commit", "run_test", "run_screenshots", "run_package"}
+    assert ci["jobs"]["windows"]["needs"] == "route"
+
+    # The summary gate keeps its release-visible name and checks every
+    # needed job, allowing only routed-out jobs to be skipped.
+    gate = windows["jobs"]["build"]
+    assert gate["name"] == "build and test"
+    assert set(gate["needs"]) == set(windows["jobs"]) - {"build"}
+    gate_steps = gate["steps"][0]
+    assert "--durations=15" not in str(gate_steps)
+    windows_text = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
+    assert "--durations=15" in windows_text
+    assert "contract pins:" in windows_text
+    ci_text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "contract pins:" in ci_text
+
+
+@pytest.mark.parametrize("job", ["native-wheel", "test", "screenshots", "package"])
+def test_each_windows_lane_job_is_routable(job):
+    windows = yaml.load(
+        (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
+    )
+    condition = windows["jobs"][job]["if"]
+    assert "inputs." in condition
