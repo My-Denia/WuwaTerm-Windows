@@ -145,11 +145,6 @@ class SettingsDialog(QDialog):
         self._config = config
         self._validator = validator
         self._dictionary_bootstrap = dictionary_bootstrap
-        self._initial_mirror_prefix = (
-            dictionary_bootstrap.base_url_prefix
-            if dictionary_bootstrap is not None
-            else config.dictionary_mirror_prefix
-        )
         self._stored_custom_profile = config.llm_provider_preset
         self._llm_key_origin: str | None = None
         self.credential_modified = False
@@ -650,22 +645,12 @@ class SettingsDialog(QDialog):
             self._update_compact_navigation()
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self.result() != QDialog.DialogCode.Accepted:
-            self._restore_initial_mirror_prefix()
         self._detach_bootstrap_listener()
         super().closeEvent(event)
 
     def reject(self) -> None:
-        self._restore_initial_mirror_prefix()
         self._detach_bootstrap_listener()
         super().reject()
-
-    def _restore_initial_mirror_prefix(self) -> None:
-        if self._dictionary_bootstrap is not None:
-            try:
-                self._dictionary_bootstrap.set_base_url_prefix(self._initial_mirror_prefix)
-            except ValueError:
-                pass
 
     def accept(self) -> None:
         self._detach_bootstrap_listener()
@@ -987,7 +972,6 @@ class SettingsDialog(QDialog):
         if not ok:
             return
         bootstrap = self._effective_bootstrap()
-        bootstrap.set_base_url_prefix(mirror_prefix)
         self.dictionary_banner.clear()
         self.dictionary_progress.start()
         self.update_dictionary_button.setEnabled(False)
@@ -997,18 +981,28 @@ class SettingsDialog(QDialog):
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            snapshot = asyncio.run(bootstrap.update(force=force))
+            snapshot = asyncio.run(
+                bootstrap.update(force=force, base_url_prefix=mirror_prefix)
+            )
             self._finish_dictionary_update(snapshot)
         else:
             self._dict_task = asyncio.ensure_future(
-                self._run_dictionary_update(bootstrap, force=force)
+                self._run_dictionary_update(
+                    bootstrap, force=force, base_url_prefix=mirror_prefix
+                )
             )
 
     async def _run_dictionary_update(
-        self, bootstrap: DictionaryBootstrapService, *, force: bool
+        self,
+        bootstrap: DictionaryBootstrapService,
+        *,
+        force: bool,
+        base_url_prefix: str | None = None,
     ) -> None:
         try:
-            snapshot = await bootstrap.update(force=force)
+            snapshot = await bootstrap.update(
+                force=force, base_url_prefix=base_url_prefix
+            )
         except asyncio.CancelledError:
             return
         else:

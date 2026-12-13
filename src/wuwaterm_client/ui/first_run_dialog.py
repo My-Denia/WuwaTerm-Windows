@@ -298,15 +298,11 @@ class FirstRunDialog(QDialog):
         self._connection_tester = connection_tester or _default_test_connection
         self._llm_connection_tester = llm_connection_tester or _default_test_llm_connection
         self._dictionary_bootstrap = dictionary_bootstrap
-        self._initial_mirror_prefix = (
-            dictionary_bootstrap.base_url_prefix
-            if dictionary_bootstrap is not None
-            else normalize_mirror_prefix(initial_dictionary_mirror_prefix)
-        )
         self._test_task: asyncio.Task | None = None
         self._test_generation = 0
         self._bootstrap_task: asyncio.Task | None = None
         self._import_task: asyncio.Task | None = None
+        self._importing_dictionary = False
         self._bootstrap_started_by_dialog = False
         self._accepted_local_only = False
         self._stored_custom_profile = initial_llm_provider_preset
@@ -709,7 +705,6 @@ class FirstRunDialog(QDialog):
     def reject(self) -> None:
         self._cancel_test_connection()
         self._cancel_owned_bootstrap()
-        self._restore_initial_mirror_prefix()
         self._detach_bootstrap_listener()
         super().reject()
 
@@ -717,16 +712,8 @@ class FirstRunDialog(QDialog):
         self._cancel_test_connection()
         if self.result() != QDialog.DialogCode.Accepted:
             self._cancel_owned_bootstrap()
-            self._restore_initial_mirror_prefix()
         self._detach_bootstrap_listener()
         super().closeEvent(event)
-
-    def _restore_initial_mirror_prefix(self) -> None:
-        if self._dictionary_bootstrap is not None:
-            try:
-                self._dictionary_bootstrap.set_base_url_prefix(self._initial_mirror_prefix)
-            except ValueError:
-                pass
 
     # -- mode switching ----------------------------------------------------
 
@@ -909,10 +896,14 @@ class FirstRunDialog(QDialog):
         self._existing_token_note.setVisible(stored_token)
         stored_key = self.uses_existing_llm_api_key()
         self._existing_llm_key_note.setVisible(stored_key)
+        importing = self._importing_dictionary
+        self.local_only_button.setEnabled(not importing)
         if self.selected_mode() == MODE_REMOTE:
-            self.continue_button.setEnabled(bool(self.token() or stored_token))
+            self.continue_button.setEnabled((not importing) and bool(self.token() or stored_token))
         else:
-            self.continue_button.setEnabled(bool(self.llm_api_key() or stored_key))
+            self.continue_button.setEnabled(
+                (not importing) and bool(self.llm_api_key() or stored_key)
+            )
 
     # -- validation --------------------------------------------------------
 
@@ -1130,7 +1121,6 @@ class FirstRunDialog(QDialog):
         ok, prefix = self._validate_mirror_prefix()
         if not ok:
             return
-        bootstrap.set_base_url_prefix(prefix)
         self._bootstrap_started_by_dialog = True
         self.dictionary_banner.clear()
         self.dictionary_import_button.setEnabled(False)
@@ -1140,10 +1130,12 @@ class FirstRunDialog(QDialog):
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            snapshot = asyncio.run(bootstrap.update())
+            snapshot = asyncio.run(bootstrap.update(base_url_prefix=prefix))
             self._render_dictionary_snapshot(snapshot)
         else:
-            self._bootstrap_task = asyncio.ensure_future(self._run_dictionary_bootstrap())
+            self._bootstrap_task = asyncio.ensure_future(
+                self._run_dictionary_bootstrap(base_url_prefix=prefix)
+            )
 
     def _on_import_dictionary_clicked(self) -> None:
         chosen, _selected_filter = QFileDialog.getOpenFileName(
@@ -1159,6 +1151,8 @@ class FirstRunDialog(QDialog):
     def import_dictionary_file(self, source: Path) -> None:
         """Import a local ``terms.db`` (and matched companion ``knowledge.db``) read-only."""
         bootstrap = self._effective_bootstrap()
+        self._importing_dictionary = True
+        self._sync_action_state()
         self.dictionary_banner.clear()
         self.dictionary_progress.start()
         self.dictionary_import_button.setEnabled(False)
@@ -1181,15 +1175,23 @@ class FirstRunDialog(QDialog):
     ) -> None:
         try:
             snapshot = await bootstrap.import_terms_db(source)
+        except asyncio.CancelledError:
+            self._importing_dictionary = False
+            self._sync_action_state()
+            raise
         except (DictionaryImportError, OSError) as exc:
             self._finish_dictionary_import_error(exc)
         else:
             self._finish_dictionary_import(snapshot)
         finally:
+            self._importing_dictionary = False
             self._import_task = None
+            self._sync_action_state()
 
     def _finish_dictionary_import(self, snapshot: DictionarySnapshot) -> None:
+        self._importing_dictionary = False
         self._render_dictionary_snapshot(snapshot)
+        self._sync_action_state()
         short_rev = (snapshot.revision or strings.STATUS_UNKNOWN_VALUE)[:16]
         template = (
             strings.SETTINGS_DICTIONARY_IMPORT_SUCCESS_WITH_KB
@@ -1202,22 +1204,26 @@ class FirstRunDialog(QDialog):
         )
 
     def _finish_dictionary_import_error(self, exc: BaseException) -> None:
+        self._importing_dictionary = False
         if self._dictionary_bootstrap is not None:
             self._render_dictionary_snapshot(self._dictionary_bootstrap.snapshot())
         else:
             self.dictionary_progress.stop()
             self.dictionary_import_button.setEnabled(True)
+        self._sync_action_state()
         self.dictionary_banner.show_message(
             strings.SETTINGS_DICTIONARY_IMPORT_FAILED.format(error=str(exc)),
             SEVERITY_DANGER,
         )
 
-    async def _run_dictionary_bootstrap(self) -> None:
+    async def _run_dictionary_bootstrap(
+        self, *, base_url_prefix: str | None = None
+    ) -> None:
         bootstrap = self._dictionary_bootstrap
         if bootstrap is None:
             return
         try:
-            snapshot = await bootstrap.update()
+            snapshot = await bootstrap.update(base_url_prefix=base_url_prefix)
         except asyncio.CancelledError:
             return
         else:
@@ -1230,7 +1236,7 @@ class FirstRunDialog(QDialog):
             self.dictionary_progress.stop()
             self.dictionary_cancel_button.setVisible(False)
             self.dictionary_retry_button.setVisible(True)
-            self.dictionary_import_button.setEnabled(True)
+            self.dictionary_import_button.setEnabled(not self._importing_dictionary)
             self.dictionary_status_label.setText(strings.DICTIONARY_STATE_CANCELLED)
             return
         bootstrap = self._dictionary_bootstrap
@@ -1244,11 +1250,11 @@ class FirstRunDialog(QDialog):
             STATE_BUILDING_TERMS,
             STATE_BUILDING_KNOWLEDGE,
         )
-        if running:
+        if running or self._importing_dictionary:
             self.dictionary_progress.start()
         else:
             self.dictionary_progress.stop()
-        self.dictionary_import_button.setEnabled(not running)
+        self.dictionary_import_button.setEnabled(not running and not self._importing_dictionary)
         self.dictionary_cancel_button.setVisible(running)
         self.dictionary_retry_button.setVisible(snapshot.state == STATE_ERROR)
 
@@ -1277,6 +1283,8 @@ class FirstRunDialog(QDialog):
 
     def _on_local_only_clicked(self) -> None:
         """Enter direct mode with local dictionary only (model API key configured later)."""
+        if self._importing_dictionary:
+            return
         ok, _prefix = self._validate_mirror_prefix()
         if not ok:
             return
@@ -1284,6 +1292,8 @@ class FirstRunDialog(QDialog):
         self.accept()
 
     def _on_continue_clicked(self) -> None:
+        if self._importing_dictionary:
+            return
         self._accepted_local_only = False
         if self.selected_mode() == MODE_REMOTE:
             if not self.token() and not self.uses_existing_token():

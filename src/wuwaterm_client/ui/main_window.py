@@ -1614,8 +1614,7 @@ class MainWindow(QMainWindow):
                     new_config, dictionary_mirror_prefix=normalized_mirror
                 )
 
-        if new_config.dictionary_mirror_prefix != previous_config.dictionary_mirror_prefix:
-            self.dictionary_bootstrap.set_base_url_prefix(new_config.dictionary_mirror_prefix)
+        self.dictionary_bootstrap.set_base_url_prefix(new_config.dictionary_mirror_prefix)
 
         if mode_changed:
             new_client = create_api_client(

@@ -917,9 +917,12 @@ def test_local_only_onboarding_persists_mirror_and_guides_gentle_settings_on_llm
 
 
 def test_settings_dialog_views_edits_validates_and_clears_dictionary_mirror_prefix(
-    qapp, tmp_path: Path, memory_vault
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
 ) -> None:
-    """Settings Local Dictionary page shows, validates, applies, clears, and reverts mirror prefix."""
+    """Settings mirror trial never leaks into service state; MainWindow syncs confirmed config."""
+    from wuwaterm_client import config as config_module
+
+    monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
     seen_prefixes: list[str | None] = []
 
     def recording_fetcher(dest: Path, *, base_url_prefix: str | None = None):
@@ -929,8 +932,40 @@ def test_settings_dialog_views_edits_validates_and_clears_dictionary_mirror_pref
         return SimpleNamespace(game_version="3.9.0")
 
     bootstrap = _make_bootstrap(tmp_path, fetcher=recording_fetcher)
-    bootstrap.set_base_url_prefix("https://initial.example.invalid/data")
+    assert bootstrap.base_url_prefix is None
 
+    # Repro: start with empty mirror -> trial mirror + update -> clear & save ->
+    # service must NEVER retain the temporary trial mirror.
+    empty_cfg = ClientConfig(mode=MODE_DIRECT, dictionary_mirror_prefix=None)
+    trial_dialog = SettingsDialog(empty_cfg, dictionary_bootstrap=bootstrap)
+    try:
+        trial_dialog.mirror_prefix_edit.setText("https://trial.example.invalid/WutheringData/")
+        trial_dialog._on_update_dictionary_clicked(force=False)
+        assert seen_prefixes == ["https://trial.example.invalid/WutheringData"]
+        assert bootstrap.base_url_prefix is None
+
+        trial_dialog.mirror_prefix_edit.clear()
+        trial_dialog._on_accepted()
+        assert trial_dialog.result() == QDialog.DialogCode.Accepted
+        saved_cfg = trial_dialog.result_config()
+        assert saved_cfg.dictionary_mirror_prefix is None
+    finally:
+        trial_dialog.close()
+
+    # MainWindow._apply_settings always syncs bootstrap's confirmed default even if
+    # previous_config.dictionary_mirror_prefix == new_config.dictionary_mirror_prefix.
+    window = MainWindow(empty_cfg, dictionary_bootstrap=bootstrap)
+    try:
+        bootstrap.set_base_url_prefix("https://stale.example.invalid/data")
+        window._apply_settings(empty_cfg)
+        assert bootstrap.base_url_prefix is None
+        asyncio.run(bootstrap.update(force=True))
+        assert seen_prefixes[-1] is None
+    finally:
+        window.close()
+
+    # Editing, validating, clearing, and cancelling with an existing confirmed mirror.
+    bootstrap.set_base_url_prefix("https://initial.example.invalid/data")
     cfg = ClientConfig(
         mode=MODE_DIRECT,
         dictionary_mirror_prefix="https://initial.example.invalid/data",
@@ -946,10 +981,12 @@ def test_settings_dialog_views_edits_validates_and_clears_dictionary_mirror_pref
         assert dialog.category_stack.currentIndex() == 3
         assert dialog.mirror_prefix_error.is_showing() is True
 
-        # Updating dictionary uses the newly edited valid mirror prefix immediately.
+        # Updating dictionary uses the newly edited valid mirror prefix for that run
+        # without mutating bootstrap's confirmed default.
         dialog.mirror_prefix_edit.setText("https://custom.example.invalid/WutheringData/")
-        dialog._on_update_dictionary_clicked(force=False)
-        assert seen_prefixes == ["https://custom.example.invalid/WutheringData"]
+        dialog._on_update_dictionary_clicked(force=True)
+        assert seen_prefixes[-1] == "https://custom.example.invalid/WutheringData"
+        assert bootstrap.base_url_prefix == "https://initial.example.invalid/data"
 
         # Clearing the field persists None in result_config().
         dialog.mirror_prefix_edit.clear()
@@ -959,14 +996,83 @@ def test_settings_dialog_views_edits_validates_and_clears_dictionary_mirror_pref
     finally:
         dialog.close()
 
-    # Rejecting restores the original mirror prefix on bootstrap.
-    bootstrap.set_base_url_prefix("https://initial.example.invalid/data")
-    cancelled = SettingsDialog(cfg, dictionary_bootstrap=bootstrap)
-    try:
-        cancelled.mirror_prefix_edit.setText("https://temporary.example.invalid/data")
-        cancelled._on_update_dictionary_clicked(force=True)
-        assert bootstrap.base_url_prefix == "https://temporary.example.invalid/data"
-        cancelled.reject()
-        assert bootstrap.base_url_prefix == "https://initial.example.invalid/data"
-    finally:
-        cancelled.close()
+
+def test_first_run_dialog_disables_both_continue_actions_during_async_offline_import(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
+) -> None:
+    """Async offline import disables both continue paths until completion or error."""
+    import_entered = threading.Event()
+    release_import = threading.Event()
+    revision = "2" * 64
+    should_fail = False
+
+    def gated_validate(_source: Path):
+        import_entered.set()
+        release_import.wait(timeout=5.0)
+        if should_fail:
+            from wuwaterm_client.services.dictionary_bootstrap import DictionaryImportError
+
+            raise DictionaryImportError("corrupt offline db")
+        return SimpleNamespace(revision=revision, source_game_version="3.9.0")
+
+    monkeypatch.setattr(
+        DictionaryBootstrapService,
+        "_validate_terms_db",
+        staticmethod(gated_validate),
+    )
+
+    source_terms = tmp_path / "offline" / "terms.db"
+    source_terms.parent.mkdir(parents=True)
+    source_terms.write_bytes(b"async-offline-terms")
+    bootstrap = _make_bootstrap(tmp_path)
+
+    async def scenario() -> None:
+        nonlocal should_fail
+        dialog = FirstRunDialog(dictionary_bootstrap=bootstrap)
+        try:
+            dialog.llm_api_key_edit.setText("sk-import-guard")
+            assert dialog.continue_button.isEnabled() is True
+            assert dialog.local_only_button.isEnabled() is True
+
+            # 1. Success path: both buttons stay disabled while async import runs.
+            dialog.import_dictionary_file(source_terms)
+            assert await asyncio.to_thread(import_entered.wait, 5.0)
+            assert dialog.continue_button.isEnabled() is False
+            assert dialog.local_only_button.isEnabled() is False
+            assert dialog.dictionary_import_button.isEnabled() is False
+
+            # Direct handler calls are also ignored while import is in flight.
+            dialog._on_local_only_clicked()
+            dialog._on_continue_clicked()
+            assert dialog.result() != QDialog.DialogCode.Accepted
+
+            release_import.set()
+            assert dialog._import_task is not None
+            await dialog._import_task
+
+            assert dialog.continue_button.isEnabled() is True
+            assert dialog.local_only_button.isEnabled() is True
+            assert dialog.dictionary_import_button.isEnabled() is True
+            assert bootstrap.snapshot().terms_ready is True
+
+            # 2. Failure path: buttons re-enable cleanly after import error.
+            should_fail = True
+            import_entered.clear()
+            release_import.clear()
+            dialog.import_dictionary_file(source_terms)
+            assert await asyncio.to_thread(import_entered.wait, 5.0)
+            assert dialog.continue_button.isEnabled() is False
+            assert dialog.local_only_button.isEnabled() is False
+
+            release_import.set()
+            assert dialog._import_task is not None
+            await dialog._import_task
+
+            assert dialog.continue_button.isEnabled() is True
+            assert dialog.local_only_button.isEnabled() is True
+            assert dialog.dictionary_import_button.isEnabled() is True
+            assert dialog.dictionary_banner.is_showing() is True
+        finally:
+            dialog.close()
+
+    asyncio.run(scenario())

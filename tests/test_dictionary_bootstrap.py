@@ -845,3 +845,90 @@ def test_mirror_prefix_is_validated_and_forwarded_to_core_http_fetch(
     assert svc.base_url_prefix is None
     svc._fetch_source(tmp_path / "source2")
     assert captured[-1]["base_url_prefix"] is None
+
+
+def test_per_update_mirror_prefix_override_does_not_mutate_confirmed_default(
+    tmp_path: Path,
+) -> None:
+    """Per-update ``base_url_prefix`` scopes to that run without leaving residual state."""
+    seen: list[str | None] = []
+
+    def fetcher(destination: Path, *, base_url_prefix: str | None = None):
+        seen.append(base_url_prefix)
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+        return SimpleNamespace(game_version="9.9.9")
+
+    svc = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        source_fetcher=fetcher,
+        terms_builder=_terms_builder,
+        knowledge_builder=_knowledge_builder,
+    )
+    assert svc.base_url_prefix is None
+
+    # Trial override on a single update must not mutate the service default.
+    asyncio.run(svc.update(base_url_prefix="https://trial.example.invalid/WutheringData/"))
+    assert seen == ["https://trial.example.invalid/WutheringData"]
+    assert svc.base_url_prefix is None
+
+    # Next default update uses None, never the earlier trial mirror.
+    asyncio.run(svc.update(force=True))
+    assert seen == ["https://trial.example.invalid/WutheringData", None]
+
+    # Confirmed default can also be explicitly overridden with None for one run.
+    svc.set_base_url_prefix("https://confirmed.example.invalid/data")
+    asyncio.run(svc.update(force=True, base_url_prefix=None))
+    assert seen[-1] is None
+    assert svc.base_url_prefix == "https://confirmed.example.invalid/data"
+    asyncio.run(svc.update(force=True))
+    assert seen[-1] == "https://confirmed.example.invalid/data"
+
+
+def test_import_succeeds_when_companion_knowledge_mkstemp_raises_oserror(
+    service: DictionaryBootstrapService, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Failure creating the optional ``knowledge.db`` temp file never blocks ``terms.db`` import."""
+    import tempfile
+
+    revision = "1" * 64
+    monkeypatch.setattr(
+        DictionaryBootstrapService,
+        "_validate_terms_db",
+        staticmethod(
+            lambda _source: SimpleNamespace(revision=revision, source_game_version="3.9.0")
+        ),
+    )
+    bundle = tmp_path / "mkstemp-fail-bundle"
+    bundle.mkdir(parents=True)
+    source_terms = bundle / "terms.db"
+    source_kb = bundle / "knowledge.db"
+    source_terms.write_bytes(b"terms-ok")
+    _write_real_knowledge_db(source_kb, terms_db_revision=revision)
+    original_kb_bytes = source_kb.read_bytes()
+
+    real_mkstemp = tempfile.mkstemp
+    failed_kb_mkstemp = 0
+
+    def fail_on_kb_mkstemp(*args, **kwargs):
+        nonlocal failed_kb_mkstemp
+        prefix = kwargs.get("prefix", "")
+        if isinstance(prefix, str) and "knowledge.db" in prefix:
+            failed_kb_mkstemp += 1
+            raise OSError("simulated disk full during companion KB copy")
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(bootstrap.tempfile, "mkstemp", fail_on_kb_mkstemp)
+
+    snapshot = asyncio.run(service.import_terms_db(source_terms))
+
+    assert failed_kb_mkstemp == 1
+    assert snapshot.state == STATE_READY_TERMS_ONLY
+    assert snapshot.revision == revision
+    assert snapshot.terms_ready is True
+    assert snapshot.knowledge_ready is False
+    assert not service.knowledge_db_path(revision).exists()
+    assert source_terms.read_bytes() == b"terms-ok"
+    assert source_kb.read_bytes() == original_kb_bytes
+    pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
+    assert pointer["terms"] is True and pointer["knowledge"] is False

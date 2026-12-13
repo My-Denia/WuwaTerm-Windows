@@ -49,7 +49,7 @@ from typing import Any
 
 import httpx
 
-from ..config import app_data_dir, normalize_mirror_prefix, usable_mirror_prefix
+from ..config import app_data_dir, normalize_mirror_prefix
 
 # -- State names -----------------------------------------------------------
 
@@ -73,6 +73,10 @@ ACTIVE_FORMAT_VERSION = 1
 # The active revision plus one predecessor: enough to roll back a bad build,
 # small enough that the two databases cannot pile up.
 KEEP_INACTIVE_REVISIONS = 1
+
+# Distinguishes "use the service's confirmed default mirror prefix" from an
+# explicit per-update override of ``None`` (no mirror).
+_UNSET: Any = object()
 
 
 class DictionaryBootstrapError(RuntimeError):
@@ -476,8 +480,18 @@ class DictionaryBootstrapService:
 
         return str(get_source_profile(self._profile_name).pinned_commit)
 
-    def _fetch_source(self, destination: Path, *, cancel_event: threading.Event | None = None) -> Any:
-        prefix = self.base_url_prefix
+    def _fetch_source(
+        self,
+        destination: Path,
+        *,
+        cancel_event: threading.Event | None = None,
+        base_url_prefix: str | None = _UNSET,
+    ) -> Any:
+        prefix = (
+            self.base_url_prefix
+            if base_url_prefix is _UNSET
+            else _coerce_mirror_prefix(base_url_prefix)
+        )
         if self._source_fetcher is not None:
             fetcher_kwargs: dict[str, Any] = {}
             if cancel_event is not None and _accepts_kwarg(self._source_fetcher, "cancel_event"):
@@ -568,8 +582,17 @@ class DictionaryBootstrapService:
             active.cancel_event.set()
             return True
 
-    async def update(self, *, force: bool = False) -> DictionarySnapshot:
+    async def update(
+        self,
+        *,
+        force: bool = False,
+        base_url_prefix: str | None = _UNSET,
+    ) -> DictionarySnapshot:
         """Fetch, build and publish the pinned revision.
+
+        ``base_url_prefix`` scopes a mirror override to this single update
+        generation without mutating the service's confirmed default; omitting
+        it uses ``self.base_url_prefix``.
 
         One non-cancelled update runs at a time; concurrent callers join the
         same generation and share its waiter count. If the last active caller
@@ -586,6 +609,11 @@ class DictionaryBootstrapService:
           after each build stage and before publishing ``active.json``, so a
           cancelled update never publishes or overwrites ``active.json``.
         """
+        resolved_prefix = (
+            self.base_url_prefix
+            if base_url_prefix is _UNSET
+            else _coerce_mirror_prefix(base_url_prefix)
+        )
         while True:
             wait_for: asyncio.Task[DictionarySnapshot] | None = None
             with self._cancel_lock:
@@ -595,7 +623,9 @@ class DictionaryBootstrapService:
                 elif current is None or current.task.done():
                     cancel_event = threading.Event()
                     task = asyncio.ensure_future(
-                        asyncio.to_thread(self._update_blocking, force, cancel_event)
+                        asyncio.to_thread(
+                            self._update_blocking, force, cancel_event, resolved_prefix
+                        )
                     )
                     active = _ActiveUpdate(task=task, cancel_event=cancel_event, waiters=1)
                     self._active_update = active
@@ -635,11 +665,21 @@ class DictionaryBootstrapService:
         if cancel_event.is_set():
             raise _UpdateCancelled
 
-    def _update_blocking(self, force: bool, cancel_event: threading.Event) -> DictionarySnapshot:
+    def _update_blocking(
+        self,
+        force: bool,
+        cancel_event: threading.Event,
+        base_url_prefix: str | None = _UNSET,
+    ) -> DictionarySnapshot:
         with self._write_lock:
-            return self._update_locked(force, cancel_event)
+            return self._update_locked(force, cancel_event, base_url_prefix)
 
-    def _update_locked(self, force: bool, cancel_event: threading.Event) -> DictionarySnapshot:
+    def _update_locked(
+        self,
+        force: bool,
+        cancel_event: threading.Event,
+        base_url_prefix: str | None = _UNSET,
+    ) -> DictionarySnapshot:
         try:
             self._check_cancelled(cancel_event)
             pinned = self._pinned_source_revision()
@@ -710,6 +750,7 @@ class DictionaryBootstrapService:
                     game_version=game_version,
                     pinned_commit=pinned,
                     cancel_event=cancel_event,
+                    base_url_prefix=base_url_prefix,
                 )
                 self._check_cancelled(cancel_event)
                 self._report(
@@ -746,6 +787,7 @@ class DictionaryBootstrapService:
                 game_version=game_version,
                 pinned_commit=pinned,
                 cancel_event=cancel_event,
+                base_url_prefix=base_url_prefix,
             )
             self._check_cancelled(cancel_event)
 
@@ -818,6 +860,7 @@ class DictionaryBootstrapService:
         game_version: str | None,
         pinned_commit: str | None = None,
         cancel_event: threading.Event | None = None,
+        base_url_prefix: str | None = _UNSET,
     ) -> str | None:
         """Fetch the pinned TextMaps when they are not on disk yet."""
         if cancel_event is not None:
@@ -834,7 +877,11 @@ class DictionaryBootstrapService:
             pinned_commit=pinned_commit,
         )
         try:
-            provenance = self._fetch_source(source_dir, cancel_event=cancel_event)
+            provenance = self._fetch_source(
+                source_dir,
+                cancel_event=cancel_event,
+                base_url_prefix=base_url_prefix,
+            )
         except _UpdateCancelled:
             raise
         except Exception:
@@ -1023,13 +1070,18 @@ class DictionaryBootstrapService:
         expected_terms_revision: str,
     ) -> bool:
         """Copy a validated companion ``knowledge.db`` atomically without blocking import."""
-        descriptor, temporary = tempfile.mkstemp(
-            prefix=f".{KNOWLEDGE_DB_NAME}.", suffix=".tmp", dir=target.parent
-        )
-        os.close(descriptor)
-        temp_path = Path(temporary)
+        temp_path: Path | None = None
         try:
-            with source.open("rb") as reader, open(temp_path, "wb") as writer:
+            descriptor, temporary = tempfile.mkstemp(
+                prefix=f".{KNOWLEDGE_DB_NAME}.", suffix=".tmp", dir=target.parent
+            )
+            temp_path = Path(temporary)
+            try:
+                writer = os.fdopen(descriptor, "wb")
+            except BaseException:
+                os.close(descriptor)
+                raise
+            with source.open("rb") as reader, writer:
                 shutil.copyfileobj(reader, writer)
                 writer.flush()
                 os.fsync(writer.fileno())
@@ -1046,9 +1098,10 @@ class DictionaryBootstrapService:
         except Exception:  # noqa: BLE001 - companion KB failure never blocks terms.db import
             return False
         finally:
-            with contextlib.suppress(OSError):
-                if temp_path.exists():
-                    temp_path.unlink()
+            if temp_path is not None:
+                with contextlib.suppress(OSError):
+                    if temp_path.exists():
+                        temp_path.unlink()
 
     # -- Cleanup -----------------------------------------------------------
 
@@ -1129,9 +1182,10 @@ def _coerce_mirror_prefix(value: str | None) -> str | None:
         raise ValueError("dictionary mirror prefix must be an HTTPS URL string")
     if not value.strip():
         return None
-    if not usable_mirror_prefix(value):
+    normalized = normalize_mirror_prefix(value)
+    if normalized is None:
         raise ValueError(f"invalid dictionary mirror prefix: {value!r}")
-    return normalize_mirror_prefix(value)
+    return normalized
 
 
 def _same_file_path(left: Path, right: Path) -> bool:
