@@ -61,7 +61,6 @@ PURE_PREFIXES = ("src/wuwaterm_client/document/",)
 # Startup/dependency/install/packaging/version surface: a change here can
 # only be proven by building the package and self-checking the EXE.
 FULL_PATHS = {
-    ".github",
     "pyproject.toml",
     "uv.lock",
     "WuwaTerm.spec",
@@ -104,16 +103,27 @@ LANE_ORDER = ("pure", "service", "ui", "full")
 # The paths-ignore set from ci.yml: a pull request that mixes docs with
 # code still runs the workflow, and the docs must not widen its lane.
 IGNORED_PATHS = {"README.md", "CHANGELOG.md"}
-IGNORED_PREFIXES = ("README.", "docs/", "provenance/")
+IGNORED_PREFIXES = ("docs/", "provenance/")
 
 
-def classify(path: str, patch: str = "") -> str:
-    """Return the narrowest lane that proves one changed path."""
-    if path in IGNORED_PATHS or path.startswith(IGNORED_PREFIXES):
+def classify(path: str, patch: str | None = None) -> str:
+    """Return the narrowest lane that proves one changed path.
+
+    ``patch=None`` means the diff text is unavailable (the API omitted it
+    or paths came in on stdin): for the kernel-pin module that fails wide
+    to the full lane instead of assuming the pin is untouched.
+    """
+    if (
+        path in IGNORED_PATHS
+        or (path.startswith("README.") and path.endswith(".md"))
+        or path.startswith(IGNORED_PREFIXES)
+    ):
         return "pure"
     if path in FULL_PATHS or path.startswith(FULL_PREFIXES):
         return "full"
-    if path == "src/wuwaterm_client/segmentation.py" and KERNEL_PIN_CHANGE.search(patch or ""):
+    if path == "src/wuwaterm_client/segmentation.py" and (
+        patch is None or KERNEL_PIN_CHANGE.search(patch)
+    ):
         # The pin selects the native kernel in the packaged EXE; only the
         # package job's extracted --self-check proves that combination.
         return "full"
@@ -133,7 +143,7 @@ def classify(path: str, patch: str = "") -> str:
     return "full"
 
 
-def plan(changes: list[tuple[str, str]]) -> dict[str, str]:
+def plan(changes: list[tuple[str, str | None]]) -> dict[str, str]:
     """Union the per-path lanes and expand them to routing outputs."""
     if not changes:
         return {"lane": "full", "run_test": "true", "run_screenshots": "true", "run_package": "true"}
@@ -149,8 +159,13 @@ def plan(changes: list[tuple[str, str]]) -> dict[str, str]:
     return {"lane": lane, **outputs}
 
 
-def load_changes(raw: str) -> list[tuple[str, str]]:
-    """Parse one JSON array, or several concatenated (gh --paginate)."""
+def load_changes(raw: str) -> list[tuple[str, str | None]]:
+    """Parse one JSON array, or several concatenated (gh --paginate).
+
+    A rename entry also contributes its ``previous_filename`` with the
+    same patch, so renaming a high-impact path away cannot hide the old
+    lane from the plan. ``patch`` stays ``None`` when the API omits it.
+    """
     data: list[dict] = []
     decoder = json.JSONDecoder()
     text = raw.lstrip()
@@ -158,14 +173,19 @@ def load_changes(raw: str) -> list[tuple[str, str]]:
         page, end = decoder.raw_decode(text)
         data.extend(page)
         text = text[end:].lstrip()
-    return [(entry["filename"], entry.get("patch") or "") for entry in data]
+    changes: list[tuple[str, str | None]] = []
+    for entry in data:
+        changes.append((entry["filename"], entry.get("patch")))
+        if entry.get("previous_filename"):
+            changes.append((entry["previous_filename"], entry.get("patch")))
+    return changes
 
 
 def main(argv: list[str]) -> int:
     if len(argv) == 2 and argv[1] != "-":
         changes = load_changes(open(argv[1], encoding="utf-8").read())
     else:
-        changes = [(line.strip(), "") for line in sys.stdin if line.strip()]
+        changes = [(line.strip(), None) for line in sys.stdin if line.strip()]
     for key, value in plan(changes).items():
         print(f"{key}={value}")
     return 0

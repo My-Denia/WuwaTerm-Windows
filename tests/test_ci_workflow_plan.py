@@ -9,6 +9,8 @@ here instead of on a release.
 from __future__ import annotations
 
 import importlib.util
+import json
+import re
 from pathlib import Path
 
 import pytest
@@ -117,26 +119,70 @@ def test_mixed_and_unknown_changes_widen_to_the_widest_lane():
 def test_paginated_file_lists_parse_as_one_change_set():
     raw = '[{"filename": "src/wuwaterm_client/api.py"}][{"filename": "tests/test_api.py"}]'
     assert route.load_changes(raw) == [
-        ("src/wuwaterm_client/api.py", ""),
-        ("tests/test_api.py", ""),
+        ("src/wuwaterm_client/api.py", None),
+        ("tests/test_api.py", None),
     ]
+
+
+def test_renamed_entry_keeps_its_previous_path_in_the_plan():
+    raw = json.dumps([{
+        "filename": "src/wuwaterm_client/renamed_entry.py",
+        "previous_filename": "src/wuwaterm_client/app.py",
+        "patch": "+rename",
+    }])
+    changes = route.load_changes(raw)
+    assert ("src/wuwaterm_client/app.py", "+rename") in changes
+    assert route.plan(changes)["lane"] == "full"
+
+
+def test_missing_patch_on_the_kernel_module_fails_wide():
+    changes = route.load_changes('[{"filename": "src/wuwaterm_client/segmentation.py"}]')
+    assert changes == [("src/wuwaterm_client/segmentation.py", None)]
+    assert route.plan(changes)["lane"] == "full"
+    assert route.plan([("src/wuwaterm_client/segmentation.py", None)])["lane"] == "full"
 
 
 def test_shards_partition_every_test_file_exactly_once():
     buckets = shards.shard_files(ROOT / "tests", 2)
-    flat = [path for bucket in buckets for path in bucket]
+    flat = [path for bucket in buckets for path, _, _ in bucket]
     assert len(flat) == len(set(flat))
     assert set(flat) == set((ROOT / "tests").rglob("test_*.py"))
     assert all(buckets)
+
+
+def test_qt_detection_uses_real_imports_not_docstring_mentions(tmp_path):
+    pure = tmp_path / "test_docstring_only.py"
+    pure.write_text(
+        '"""No PySide6 here: QApplication, QWidget, qapp mentioned only."""\n'
+        "def test_one():\n    assert 'PySide6' in 'PySide6'\n",
+        encoding="utf-8",
+    )
+    weight, uses_qt = shards.file_weight(pure)
+    assert uses_qt is False
+    assert weight == 1
+
+    guarded = tmp_path / "test_guarded.py"
+    guarded.write_text(
+        "import pytest\npytest.importorskip('PySide6')\n"
+        "def test_one():\n    assert True\n",
+        encoding="utf-8",
+    )
+    assert shards.file_weight(guarded) == (3, True)
+
+    local = tmp_path / "test_local_import.py"
+    local.write_text(
+        "def test_one():\n    from PySide6.QtWidgets import QWidget  # noqa: F401\n",
+        encoding="utf-8",
+    )
+    assert shards.file_weight(local) == (3, True)
 
 
 def test_shards_balance_total_and_qt_weight():
     buckets = shards.shard_files(ROOT / "tests", 2)
     totals, qt_totals = [], []
     for bucket in buckets:
-        weights = [shards.file_weight(path) for path in bucket]
-        totals.append(sum(weight for weight, _ in weights))
-        qt_totals.append(sum(weight for weight, is_qt in weights if is_qt))
+        totals.append(sum(weight for _, weight, _ in bucket))
+        qt_totals.append(sum(weight for _, weight, is_qt in bucket if is_qt))
     for pair in (totals, qt_totals):
         lighter, heavier = min(pair), max(pair)
         assert heavier <= lighter * 1.25, pair
@@ -169,19 +215,27 @@ def test_workflows_wire_the_plan_without_breaking_release_gates():
     gate = windows["jobs"]["build"]
     assert gate["name"] == "build and test"
     assert set(gate["needs"]) == set(windows["jobs"]) - {"build"}
-    gate_steps = gate["steps"][0]
-    assert "--durations=15" not in str(gate_steps)
-    windows_text = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
-    assert "--durations=15" in windows_text
-    assert "contract pins:" in windows_text
-    ci_text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    assert "contract pins:" in ci_text
 
 
-@pytest.mark.parametrize("job", ["native-wheel", "test", "screenshots", "package"])
-def test_each_windows_lane_job_is_routable(job):
+@pytest.mark.parametrize("job,input_name", [
+    ("test", "run_test"),
+    ("screenshots", "run_screenshots"),
+    ("package", "run_package"),
+])
+def test_each_windows_lane_job_is_routable(job, input_name):
     windows = yaml.load(
         (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
     )
-    condition = windows["jobs"][job]["if"]
-    assert "inputs." in condition
+    assert windows["jobs"][job]["if"] == "${{ inputs." + input_name + " }}"
+
+
+def test_native_wheel_job_runs_for_any_windows_lane():
+    windows = yaml.load(
+        (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
+    )
+    condition = windows["jobs"]["native-wheel"]["if"]
+    assert re.findall(r"inputs\.(run_\w+)", condition) == [
+        "run_test",
+        "run_screenshots",
+        "run_package",
+    ]

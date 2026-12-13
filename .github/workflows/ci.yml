@@ -90,10 +90,14 @@ jobs:
       - name: Resolve pinned Core, Web, and kernel sources
         id: pins
         run: |
-          echo "core=$(python -c 'import json; print(json.load(open("contracts/sources.json"))["core"]["commit"])')" >> "$GITHUB_OUTPUT"
-          echo "web=$(python -c 'import json; print(json.load(open("contracts/sources.json"))["web"]["commit"])')" >> "$GITHUB_OUTPUT"
-          echo "kernel=$(python -c 'import pathlib, re; m = re.search(r"^KERNEL_SOURCE_COMMIT\s*=\s*\"([0-9a-f]{40})\"", pathlib.Path("src/wuwaterm_client/segmentation.py").read_text(encoding="utf-8"), re.M); assert m; print(m.group(1))')" >> "$GITHUB_OUTPUT"
-          echo "contract pins: windows_sha=${{ github.sha }} core_sha=${{ steps.pins.outputs.core }} web_sha=${{ steps.pins.outputs.web }} kernel_sha=${{ steps.pins.outputs.kernel }}"
+          set -euo pipefail
+          core=$(python -c 'import json; print(json.load(open("contracts/sources.json"))["core"]["commit"])')
+          web=$(python -c 'import json; print(json.load(open("contracts/sources.json"))["web"]["commit"])')
+          kernel=$(python -c 'import pathlib, re; m = re.search(r"^KERNEL_SOURCE_COMMIT\s*=\s*\"([0-9a-f]{40})\"", pathlib.Path("src/wuwaterm_client/segmentation.py").read_text(encoding="utf-8"), re.M); assert m; print(m.group(1))')
+          echo "core=$core" >> "$GITHUB_OUTPUT"
+          echo "web=$web" >> "$GITHUB_OUTPUT"
+          echo "kernel=$kernel" >> "$GITHUB_OUTPUT"
+          echo "contract pins: windows_sha=${{ github.sha }} core_sha=$core web_sha=$web kernel_sha=$kernel"
       - uses: actions/checkout@v7
         with:
           repository: My-Denia/WuwaTerm
