@@ -66,6 +66,9 @@ class _WorkbenchHostAdapter(WorkbenchHost):
     def report_status(self, text: str) -> None:
         self._view.status_label.setText(text)
 
+    def report_llm_not_configured(self, message: str | None = None) -> None:
+        self._view.show_llm_not_configured_hint(message)
+
     def current_status(self) -> str:
         return self._view.status_label.text()
 

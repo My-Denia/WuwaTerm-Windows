@@ -674,3 +674,261 @@ def test_default_http_transport_preserves_env_proxy_routing(
     svc = DictionaryBootstrapService(data_dir=tmp_path / "data")
     svc._fetch_source(tmp_path / "source", cancel_event=threading.Event())
     assert len(captured_transports) == 1
+
+
+def _write_real_knowledge_db(path: Path, *, terms_db_revision: str) -> None:
+    """Create a real SQLite ``knowledge.db`` matching Core's ``KnowledgeBaseReader`` schema."""
+    import sqlite3
+
+    from wuwaterm.knowledge_db import KB_BUILDER_VERSION, KB_SCHEMA, KB_SCHEMA_VERSION
+
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(KB_SCHEMA)
+        conn.executemany(
+            "INSERT INTO kb_metadata (key, value) VALUES (?, ?)",
+            [
+                ("kb_schema_version", KB_SCHEMA_VERSION),
+                ("kb_builder_version", KB_BUILDER_VERSION),
+                ("terms_db_revision", terms_db_revision),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_import_adopts_revision_matched_sibling_knowledge_db_readonly(
+    service: DictionaryBootstrapService, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A valid sibling ``knowledge.db`` matching ``terms.db`` revision is copied and activated."""
+    revision = "c" * 64
+    monkeypatch.setattr(
+        DictionaryBootstrapService,
+        "_validate_terms_db",
+        staticmethod(
+            lambda _source: SimpleNamespace(revision=revision, source_game_version="3.9.0")
+        ),
+    )
+    bundle = tmp_path / "offline-bundle"
+    bundle.mkdir(parents=True)
+    source_terms = bundle / "terms.db"
+    source_kb = bundle / "knowledge.db"
+    source_terms.write_bytes(b"user-terms-bytes")
+    _write_real_knowledge_db(source_kb, terms_db_revision=revision)
+    original_kb_bytes = source_kb.read_bytes()
+
+    snapshot = asyncio.run(service.import_terms_db(source_terms))
+
+    assert snapshot.state == STATE_READY
+    assert snapshot.revision == revision
+    assert snapshot.terms_ready is True
+    assert snapshot.knowledge_ready is True
+    assert snapshot.knowledge_db == service.knowledge_db_path(revision)
+    assert service.knowledge_db_path(revision).read_bytes() == original_kb_bytes
+    # User source files are opened read-only and never modified.
+    assert source_terms.read_bytes() == b"user-terms-bytes"
+    assert source_kb.read_bytes() == original_kb_bytes
+    pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
+    assert pointer["revision"] == revision
+    assert pointer["terms"] is True and pointer["knowledge"] is True
+
+
+def test_import_ignores_mismatched_or_corrupt_sibling_knowledge_db_safely(
+    service: DictionaryBootstrapService, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Mismatched or corrupt sibling ``knowledge.db`` degrades to terms-only without blocking."""
+    rev_mismatch = "d" * 64
+    rev_corrupt = "e" * 64
+    revisions_by_name = {"mismatch": rev_mismatch, "corrupt": rev_corrupt}
+    monkeypatch.setattr(
+        DictionaryBootstrapService,
+        "_validate_terms_db",
+        staticmethod(
+            lambda source: SimpleNamespace(
+                revision=revisions_by_name[source.parent.name],
+                source_game_version="3.9.0",
+            )
+        ),
+    )
+
+    # 1. Revision mismatch: valid SQLite KB built for a different terms.db revision.
+    mismatch_dir = tmp_path / "mismatch"
+    mismatch_dir.mkdir(parents=True)
+    mismatch_terms = mismatch_dir / "terms.db"
+    mismatch_kb = mismatch_dir / "knowledge.db"
+    mismatch_terms.write_bytes(b"terms-mismatch")
+    _write_real_knowledge_db(mismatch_kb, terms_db_revision="9" * 64)
+    mismatch_kb_bytes = mismatch_kb.read_bytes()
+
+    snap_mismatch = asyncio.run(service.import_terms_db(mismatch_terms))
+
+    assert snap_mismatch.state == STATE_READY_TERMS_ONLY
+    assert snap_mismatch.terms_ready is True
+    assert snap_mismatch.knowledge_ready is False
+    assert snap_mismatch.knowledge_db is None
+    assert not service.knowledge_db_path(rev_mismatch).exists()
+    assert mismatch_kb.read_bytes() == mismatch_kb_bytes
+    pointer_mismatch = json.loads(service.active_path.read_text(encoding="utf-8"))
+    assert pointer_mismatch["terms"] is True and pointer_mismatch["knowledge"] is False
+
+    # 2. Corrupt companion file: non-SQLite garbage bytes.
+    corrupt_dir = tmp_path / "corrupt"
+    corrupt_dir.mkdir(parents=True)
+    corrupt_terms = corrupt_dir / "terms.db"
+    corrupt_kb = corrupt_dir / "knowledge.db"
+    corrupt_terms.write_bytes(b"terms-corrupt")
+    corrupt_kb.write_bytes(b"not a sqlite file at all")
+
+    snap_corrupt = asyncio.run(service.import_terms_db(corrupt_terms))
+
+    assert snap_corrupt.state == STATE_READY_TERMS_ONLY
+    assert snap_corrupt.terms_ready is True
+    assert snap_corrupt.knowledge_ready is False
+    assert not service.knowledge_db_path(rev_corrupt).exists()
+    assert corrupt_kb.read_bytes() == b"not a sqlite file at all"
+    # No leftover temporary files in revision directory.
+    assert list((service.revisions_dir / rev_corrupt).glob("*.tmp")) == []
+
+
+def test_mirror_prefix_is_validated_and_forwarded_to_core_http_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Custom HTTPS mirror prefix reaches Core's ``fetch_pinned_source_http`` normalized."""
+    import wuwaterm.data_source as data_source_module
+
+    captured: list[dict[str, object]] = []
+
+    def spy_fetch(
+        destination: Path,
+        *,
+        profile_name=None,
+        base_url_prefix=None,
+        transport=None,
+    ):
+        captured.append(
+            {
+                "destination": destination,
+                "profile_name": profile_name,
+                "base_url_prefix": base_url_prefix,
+            }
+        )
+        return SimpleNamespace(game_version="3.9.0")
+
+    monkeypatch.setattr(data_source_module, "fetch_pinned_source_http", spy_fetch)
+
+    with pytest.raises(ValueError):
+        DictionaryBootstrapService(
+            data_dir=tmp_path / "bad",
+            base_url_prefix="http://mirror.example.invalid/data",
+        )
+
+    svc = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        base_url_prefix="https://mirror.example.invalid/WutheringData/",
+    )
+    assert svc.base_url_prefix == "https://mirror.example.invalid/WutheringData"
+    svc._fetch_source(tmp_path / "source")
+    assert captured == [
+        {
+            "destination": tmp_path / "source",
+            "profile_name": None,
+            "base_url_prefix": "https://mirror.example.invalid/WutheringData",
+        }
+    ]
+
+    with pytest.raises(ValueError):
+        svc.set_base_url_prefix("https://mirror.example.invalid/a/../b")
+    assert svc.base_url_prefix == "https://mirror.example.invalid/WutheringData"
+
+    svc.set_base_url_prefix("")
+    assert svc.base_url_prefix is None
+    svc._fetch_source(tmp_path / "source2")
+    assert captured[-1]["base_url_prefix"] is None
+
+
+def test_per_update_mirror_prefix_override_does_not_mutate_confirmed_default(
+    tmp_path: Path,
+) -> None:
+    """Per-update ``base_url_prefix`` scopes to that run without leaving residual state."""
+    seen: list[str | None] = []
+
+    def fetcher(destination: Path, *, base_url_prefix: str | None = None):
+        seen.append(base_url_prefix)
+        destination.mkdir(parents=True, exist_ok=True)
+        (destination / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
+        return SimpleNamespace(game_version="9.9.9")
+
+    svc = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        source_fetcher=fetcher,
+        terms_builder=_terms_builder,
+        knowledge_builder=_knowledge_builder,
+    )
+    assert svc.base_url_prefix is None
+
+    # Trial override on a single update must not mutate the service default.
+    asyncio.run(svc.update(base_url_prefix="https://trial.example.invalid/WutheringData/"))
+    assert seen == ["https://trial.example.invalid/WutheringData"]
+    assert svc.base_url_prefix is None
+
+    # Next default update uses None, never the earlier trial mirror.
+    asyncio.run(svc.update(force=True))
+    assert seen == ["https://trial.example.invalid/WutheringData", None]
+
+    # Confirmed default can also be explicitly overridden with None for one run.
+    svc.set_base_url_prefix("https://confirmed.example.invalid/data")
+    asyncio.run(svc.update(force=True, base_url_prefix=None))
+    assert seen[-1] is None
+    assert svc.base_url_prefix == "https://confirmed.example.invalid/data"
+    asyncio.run(svc.update(force=True))
+    assert seen[-1] == "https://confirmed.example.invalid/data"
+
+
+def test_import_succeeds_when_companion_knowledge_mkstemp_raises_oserror(
+    service: DictionaryBootstrapService, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Failure creating the optional ``knowledge.db`` temp file never blocks ``terms.db`` import."""
+    import tempfile
+
+    revision = "1" * 64
+    monkeypatch.setattr(
+        DictionaryBootstrapService,
+        "_validate_terms_db",
+        staticmethod(
+            lambda _source: SimpleNamespace(revision=revision, source_game_version="3.9.0")
+        ),
+    )
+    bundle = tmp_path / "mkstemp-fail-bundle"
+    bundle.mkdir(parents=True)
+    source_terms = bundle / "terms.db"
+    source_kb = bundle / "knowledge.db"
+    source_terms.write_bytes(b"terms-ok")
+    _write_real_knowledge_db(source_kb, terms_db_revision=revision)
+    original_kb_bytes = source_kb.read_bytes()
+
+    real_mkstemp = tempfile.mkstemp
+    failed_kb_mkstemp = 0
+
+    def fail_on_kb_mkstemp(*args, **kwargs):
+        nonlocal failed_kb_mkstemp
+        prefix = kwargs.get("prefix", "")
+        if isinstance(prefix, str) and "knowledge.db" in prefix:
+            failed_kb_mkstemp += 1
+            raise OSError("simulated disk full during companion KB copy")
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(bootstrap.tempfile, "mkstemp", fail_on_kb_mkstemp)
+
+    snapshot = asyncio.run(service.import_terms_db(source_terms))
+
+    assert failed_kb_mkstemp == 1
+    assert snapshot.state == STATE_READY_TERMS_ONLY
+    assert snapshot.revision == revision
+    assert snapshot.terms_ready is True
+    assert snapshot.knowledge_ready is False
+    assert not service.knowledge_db_path(revision).exists()
+    assert source_terms.read_bytes() == b"terms-ok"
+    assert source_kb.read_bytes() == original_kb_bytes
+    pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
+    assert pointer["terms"] is True and pointer["knowledge"] is False

@@ -45,10 +45,12 @@ from ..config import (
     MODE_DIRECT,
     MODE_REMOTE,
     ClientConfig,
+    normalize_mirror_prefix,
     provider_preset_key,
     provider_preset_spec,
     usable_base_url,
     usable_llm_model,
+    usable_mirror_prefix,
 )
 from ..credentials import (
     CredentialStoreUnavailable,
@@ -423,7 +425,23 @@ class SettingsDialog(QDialog):
         dict_actions.addStretch(1)
         dict_actions.addWidget(self.import_dictionary_button)
 
+        mirror_label = QLabel(strings.DICTIONARY_MIRROR_PREFIX_LABEL, dictionary_card)
+        self.mirror_prefix_edit = QLineEdit(
+            config.dictionary_mirror_prefix or "", dictionary_card
+        )
+        self.mirror_prefix_edit.setPlaceholderText(strings.DICTIONARY_MIRROR_PREFIX_PLACEHOLDER)
+        mirror_label.setBuddy(self.mirror_prefix_edit)
+        self.mirror_prefix_edit.textChanged.connect(self._on_mirror_prefix_changed)
+        self.mirror_prefix_error = FieldError(dictionary_card)
+        mirror_hint = QLabel(strings.DICTIONARY_MIRROR_PREFIX_HINT, dictionary_card)
+        mirror_hint.setObjectName("secondaryText")
+        mirror_hint.setWordWrap(True)
+
         dictionary_layout.addLayout(dict_form)
+        dictionary_layout.addWidget(mirror_label)
+        dictionary_layout.addWidget(self.mirror_prefix_edit)
+        dictionary_layout.addWidget(self.mirror_prefix_error)
+        dictionary_layout.addWidget(mirror_hint)
         dictionary_layout.addWidget(self.dictionary_progress)
         dictionary_layout.addWidget(self.dictionary_banner)
         dictionary_layout.addLayout(dict_actions)
@@ -686,11 +704,19 @@ class SettingsDialog(QDialog):
         mark_field_invalid(self.llm_model_edit, True)
         self.llm_model_edit.setFocus()
 
+    def show_mirror_prefix_error(self, text: str) -> None:
+        self._select_category(3)
+        self.mirror_prefix_error.show_error(text)
+        mark_field_invalid(self.mirror_prefix_edit, True)
+        self.mirror_prefix_edit.setFocus()
+
     def result_config(self) -> ClientConfig:
         """The edited settings, preserving fields this dialog does not edit."""
         base_url = self.base_url_edit.text().strip() or None
         llm_base_url = self.llm_base_url_edit.text().strip() or None
         llm_model = self.llm_model_edit.text().strip() or None
+        raw_mirror = self.mirror_prefix_edit.text().strip()
+        mirror_prefix = normalize_mirror_prefix(raw_mirror) if raw_mirror else None
         return dataclasses.replace(
             self._config,
             mode=self.selected_mode(),
@@ -698,6 +724,7 @@ class SettingsDialog(QDialog):
             llm_provider_preset=self.selected_llm_provider_preset(),
             llm_base_url=llm_base_url,
             llm_model=llm_model,
+            dictionary_mirror_prefix=mirror_prefix,
             request_timeout_seconds=self.timeout_spin.value(),
             appearance=self.selected_appearance(),
         )
@@ -927,7 +954,23 @@ class SettingsDialog(QDialog):
             )
         self._refresh_dictionary_status()
 
+    def _on_mirror_prefix_changed(self) -> None:
+        self.mirror_prefix_error.clear()
+        mark_field_invalid(self.mirror_prefix_edit, False)
+
+    def _validate_mirror_prefix(self) -> tuple[bool, str | None]:
+        raw = self.mirror_prefix_edit.text().strip()
+        if not raw:
+            return True, None
+        if not usable_mirror_prefix(raw):
+            self.show_mirror_prefix_error(strings.DICTIONARY_MIRROR_PREFIX_INVALID)
+            return False, None
+        return True, normalize_mirror_prefix(raw)
+
     def _on_update_dictionary_clicked(self, *, force: bool) -> None:
+        ok, mirror_prefix = self._validate_mirror_prefix()
+        if not ok:
+            return
         bootstrap = self._effective_bootstrap()
         self.dictionary_banner.clear()
         self.dictionary_progress.start()
@@ -938,18 +981,28 @@ class SettingsDialog(QDialog):
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            snapshot = asyncio.run(bootstrap.update(force=force))
+            snapshot = asyncio.run(
+                bootstrap.update(force=force, base_url_prefix=mirror_prefix)
+            )
             self._finish_dictionary_update(snapshot)
         else:
             self._dict_task = asyncio.ensure_future(
-                self._run_dictionary_update(bootstrap, force=force)
+                self._run_dictionary_update(
+                    bootstrap, force=force, base_url_prefix=mirror_prefix
+                )
             )
 
     async def _run_dictionary_update(
-        self, bootstrap: DictionaryBootstrapService, *, force: bool
+        self,
+        bootstrap: DictionaryBootstrapService,
+        *,
+        force: bool,
+        base_url_prefix: str | None = None,
     ) -> None:
         try:
-            snapshot = await bootstrap.update(force=force)
+            snapshot = await bootstrap.update(
+                force=force, base_url_prefix=base_url_prefix
+            )
         except asyncio.CancelledError:
             return
         else:
@@ -1016,8 +1069,13 @@ class SettingsDialog(QDialog):
     def _finish_dictionary_import(self, snapshot: DictionarySnapshot) -> None:
         self._render_dictionary_snapshot(snapshot)
         short_rev = (snapshot.revision or strings.STATUS_UNKNOWN_VALUE)[:16]
+        template = (
+            strings.SETTINGS_DICTIONARY_IMPORT_SUCCESS_WITH_KB
+            if snapshot.knowledge_ready
+            else strings.SETTINGS_DICTIONARY_IMPORT_SUCCESS
+        )
         self.dictionary_banner.show_message(
-            strings.SETTINGS_DICTIONARY_IMPORT_SUCCESS.format(revision=short_rev),
+            template.format(revision=short_rev),
             SEVERITY_INFO,
         )
         self.dictionaryChanged.emit()
@@ -1134,6 +1192,8 @@ class SettingsDialog(QDialog):
         mark_field_invalid(self.llm_base_url_edit, False)
         self.llm_model_error.clear()
         mark_field_invalid(self.llm_model_edit, False)
+        self.mirror_prefix_error.clear()
+        mark_field_invalid(self.mirror_prefix_edit, False)
         self.llm_key_banner.clear()
 
         # Validate remote base URL when entered or when clearing an existing
@@ -1164,6 +1224,9 @@ class SettingsDialog(QDialog):
             return
         if llm_model and not usable_llm_model(llm_model):
             self.show_llm_model_error(strings.FIRST_RUN_DIRECT_MODEL_INVALID)
+            return
+        ok_mirror, _mirror = self._validate_mirror_prefix()
+        if not ok_mirror:
             return
         if entered_llm_key:
             origin = credential_origin(llm_url) if usable_base_url(llm_url) else None

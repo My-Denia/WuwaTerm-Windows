@@ -1261,9 +1261,19 @@ class ReviewCoordinator:
                     self.segment_failures_version += 1
                 if code in FATAL_CODES or failure_streak[1] >= REPEATED_FAILURES:
                     self.semantic_state = "error"
-                    self.semantic_detail = (
-                        strings.MANUSCRIPT_TERM_NOT_STORABLE if code == "not_storable" else error.message
-                    )
+                    if (
+                        code == ERROR_LLM_UNAVAILABLE
+                        and callable(getattr(self._api_client, "has_llm_configured", None))
+                        and not self._api_client.has_llm_configured()
+                    ):
+                        self.semantic_detail = strings.DIRECT_LLM_MISSING_KEY_SEMANTIC_HINT
+                        notifier = getattr(self.host, "report_llm_not_configured", None)
+                        if callable(notifier):
+                            notifier(strings.DIRECT_LLM_MISSING_KEY_SEMANTIC_HINT)
+                    else:
+                        self.semantic_detail = (
+                            strings.MANUSCRIPT_TERM_NOT_STORABLE if code == "not_storable" else error.message
+                        )
                     return
                 self.host.refresh_semantic()
                 self.host.refresh_segments_if_shown()

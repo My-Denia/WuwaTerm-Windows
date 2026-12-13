@@ -40,10 +40,12 @@ from ..config import (
     MODE_REMOTE,
     ClientConfig,
     RecentEntry,
+    normalize_mirror_prefix,
     sanitize_recent_entry,
     stored_file_is_replaceable,
     usable_base_url,
     usable_llm_model,
+    usable_mirror_prefix,
 )
 from ..credentials import (
     CredentialStoreUnavailable,
@@ -211,7 +213,9 @@ class MainWindow(QMainWindow):
         self.dictionary_bootstrap = (
             dictionary_bootstrap
             if dictionary_bootstrap is not None
-            else DictionaryBootstrapService()
+            else DictionaryBootstrapService(
+                base_url_prefix=self.config.dictionary_mirror_prefix
+            )
         )
         self._closing_clients: set[asyncio.Task] = set()
         self._bootstrap_task: asyncio.Task | None = None
@@ -244,6 +248,7 @@ class MainWindow(QMainWindow):
             self.api_client,
             self,
             on_open_settings=self._on_settings_clicked,
+            on_open_llm_settings=self._open_llm_settings,
             on_enter_token=self.enter_token,
         )
         self.terms_view = TermsView(
@@ -261,6 +266,7 @@ class MainWindow(QMainWindow):
         self.manuscript_view = ManuscriptView(
             self.api_client, self, recovery_path=default_recovery_path(),
             translation_memory=open_translation_memory(),
+            on_open_settings=self._open_llm_settings,
         )
 
         self.stack = QStackedWidget(self)
@@ -1469,6 +1475,7 @@ class MainWindow(QMainWindow):
         self._llm_credential_changed = True
         if self.config.is_direct_mode and isinstance(self.api_client, LocalCoreClient):
             self._track_closing_task(self.api_client.invalidate_runtime(self.config))
+            self.manuscript_view.clear_llm_hint_banner()
             self._auto_meta_requested = False
             self._meta = None
             self.status_view.clear_stale_meta()
@@ -1478,6 +1485,10 @@ class MainWindow(QMainWindow):
                 self._schedule_silent_meta_refresh()
 
     # -- settings ----------------------------------------------------------
+
+    def _open_llm_settings(self) -> None:
+        """Open Settings directly on the Mode & Connection page to configure direct LLM."""
+        self._on_settings_clicked(initial_category=1)
 
     def _open_dictionary_settings(self) -> None:
         """Open Settings directly on the Local Dictionary management page."""
@@ -1593,6 +1604,17 @@ class MainWindow(QMainWindow):
             if not usable_base_url(new_config.llm_base_url):
                 self._show_refusal(ClientError(ERROR_INSECURE_ENDPOINT))
                 return
+        if new_config.dictionary_mirror_prefix is not None:
+            if not usable_mirror_prefix(new_config.dictionary_mirror_prefix):
+                self._show_refusal(ClientError(ERROR_INSECURE_ENDPOINT))
+                return
+            normalized_mirror = normalize_mirror_prefix(new_config.dictionary_mirror_prefix)
+            if normalized_mirror != new_config.dictionary_mirror_prefix:
+                new_config = dataclasses.replace(
+                    new_config, dictionary_mirror_prefix=normalized_mirror
+                )
+
+        self.dictionary_bootstrap.set_base_url_prefix(new_config.dictionary_mirror_prefix)
 
         if mode_changed:
             new_client = create_api_client(
@@ -1666,6 +1688,7 @@ class MainWindow(QMainWindow):
                     self._track_closing_task(
                         self.api_client.invalidate_runtime(self.config)
                     )
+                    self.manuscript_view.clear_llm_hint_banner()
                     self._auto_meta_requested = False
                     self._meta = None
                     self._cancel_dictionary_identity_refresh()
@@ -1722,6 +1745,8 @@ class MainWindow(QMainWindow):
             kwargs["initial_llm_base_url"] = self.config.llm_base_url
         if _accepts_kwarg(FirstRunDialog, "initial_llm_model"):
             kwargs["initial_llm_model"] = self.config.llm_model
+        if _accepts_kwarg(FirstRunDialog, "initial_dictionary_mirror_prefix"):
+            kwargs["initial_dictionary_mirror_prefix"] = self.config.dictionary_mirror_prefix
         if _accepts_kwarg(FirstRunDialog, "validator"):
             kwargs["validator"] = base_url_refusal
         if _accepts_kwarg(FirstRunDialog, "dictionary_bootstrap"):
@@ -1736,6 +1761,41 @@ class MainWindow(QMainWindow):
                 mode_reader() if callable(mode_reader) else MODE_REMOTE
             )
             if chosen_mode == MODE_DIRECT:
+                mirror_reader = getattr(dialog, "dictionary_mirror_prefix", None)
+                raw_mirror = (
+                    mirror_reader()
+                    if callable(mirror_reader)
+                    else self.config.dictionary_mirror_prefix
+                )
+                if raw_mirror is not None and not usable_mirror_prefix(raw_mirror):
+                    mirror_reporter = getattr(dialog, "show_mirror_prefix_error", None)
+                    if callable(mirror_reporter):
+                        mirror_reporter(strings.DICTIONARY_MIRROR_PREFIX_INVALID)
+                        continue
+                    return False
+                mirror_prefix = (
+                    normalize_mirror_prefix(raw_mirror) if raw_mirror is not None else None
+                )
+
+                local_only_reader = getattr(dialog, "accepted_without_llm", None)
+                local_only = bool(callable(local_only_reader) and local_only_reader())
+                if local_only:
+                    self._apply_settings(
+                        dataclasses.replace(
+                            self.config,
+                            mode=MODE_DIRECT,
+                            dictionary_mirror_prefix=mirror_prefix,
+                        )
+                    )
+                    self._setup_dismissed = True
+                    self._refresh_setup_card()
+                    if (
+                        not self.dictionary_bootstrap.snapshot().terms_ready
+                        and not self.dictionary_bootstrap.is_updating()
+                    ):
+                        self._start_dictionary_update()
+                    return True
+
                 llm_url = dialog.llm_base_url()
                 llm_model = dialog.llm_model()
                 preset = dialog.llm_provider_preset()
@@ -1776,6 +1836,7 @@ class MainWindow(QMainWindow):
                         llm_provider_preset=preset,
                         llm_base_url=llm_url,
                         llm_model=llm_model,
+                        dictionary_mirror_prefix=mirror_prefix,
                     )
                 )
                 self._llm_credential_changed = False

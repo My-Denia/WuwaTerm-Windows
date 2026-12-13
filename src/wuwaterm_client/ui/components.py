@@ -882,9 +882,11 @@ class _FirstShowWorkspaceFit(QObject):
         widget.installEventFilter(self)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
-        if watched is self._widget and event.type() == QEvent.Type.Show:
-            self._widget.removeEventFilter(self)
-            self._timer.start(0)
+        if event.type() == QEvent.Type.Show:
+            widget = getattr(self, "_widget", None)
+            if widget is not None and watched is widget:
+                widget.removeEventFilter(self)
+                self._timer.start(0)
         return False
 
     def _correct(self) -> None:

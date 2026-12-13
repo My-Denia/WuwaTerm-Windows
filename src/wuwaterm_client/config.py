@@ -352,6 +352,50 @@ def usable_base_url(value: object) -> bool:
     return True
 
 
+def usable_mirror_prefix(value: object) -> bool:
+    """Whether ``value`` is a safe HTTPS prefix for pinned game-data fetches.
+
+    Mirrors Core's ``wuwaterm.data_source._validate_base_url_prefix`` plus
+    ``httpx.URL`` parsing: must be ``https://`` with a valid host/port, no
+    embedded credentials, no query or fragment, and no ``.``/``..`` path
+    traversal segments.
+    """
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip().rstrip("/")
+    if not cleaned:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        return False
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    try:
+        parsed.port
+    except ValueError:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.query or parsed.fragment:
+        return False
+    if any(seg in (".", "..") for seg in parsed.path.split("/") if seg):
+        return False
+    try:
+        httpx.URL(cleaned)
+    except (httpx.InvalidURL, ValueError, UnicodeError):
+        return False
+    return True
+
+
+def normalize_mirror_prefix(value: object) -> str | None:
+    """Return the normalized HTTPS mirror prefix, or ``None`` if unusable."""
+    if not usable_mirror_prefix(value):
+        return None
+    assert isinstance(value, str)
+    return value.strip().rstrip("/")
+
+
 def _stored_appearance(value: object) -> str:
     """A stored appearance preference, or the default if it is not one of the
     three the application knows.
@@ -484,6 +528,10 @@ class ClientConfig:
     llm_base_url: str | None = None
     llm_model: str | None = None
     llm_provider_preset: str = DEFAULT_LLM_PROVIDER_PRESET
+    # Optional HTTPS base URL prefix passed to Core's
+    # ``fetch_pinned_source_http(..., base_url_prefix=...)`` when fetching
+    # pinned WutheringData sources for the local dictionary.
+    dictionary_mirror_prefix: str | None = None
 
     def __post_init__(self) -> None:
         if not self.mode:
@@ -577,6 +625,9 @@ class ClientConfig:
         filtered["llm_model"] = _stored_llm_model(filtered.get("llm_model"))
         filtered["llm_provider_preset"] = _stored_provider_preset(
             filtered.get("llm_provider_preset")
+        )
+        filtered["dictionary_mirror_prefix"] = normalize_mirror_prefix(
+            filtered.get("dictionary_mirror_prefix")
         )
         if "appearance" in filtered:
             filtered["appearance"] = _stored_appearance(filtered["appearance"])
