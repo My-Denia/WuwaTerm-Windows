@@ -649,7 +649,6 @@ class LocalCoreClient:
                     top_k=request_model.top_k,
                     mode="lexical",
                     categories=request_model.categories,
-                    hybrid_rag_available=False,
                 )
             except Exception as exc:
                 raise self._client_error(exc) from exc
@@ -1042,7 +1041,6 @@ class LocalCoreClient:
                 capabilities = await asyncio.to_thread(
                     application.service_capabilities,
                     knowledge_retrieval_available=await self._knowledge_ready(runtime),
-                    hybrid_rag_available=False,
                     llm_config=runtime.llm_config,
                 )
             except Exception as exc:
