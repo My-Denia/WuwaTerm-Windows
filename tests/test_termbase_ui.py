@@ -783,3 +783,156 @@ def test_no_promotion_offer_for_a_rewrite_or_an_unusable_termbase(qapp, store, t
         assert broken_path.read_bytes() == b"{"
     finally:
         broken_view.close()
+
+# -- review fixes: stale offers, caret race, per-segment baselines --------------------
+
+
+def test_termbase_dialog_change_hides_a_pending_promotion_offer(qapp, store, tmp_path, monkeypatch) -> None:
+    memory = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
+    view = _tm_promote_view(store, memory)
+    try:
+        _install_and_edit(
+            view,
+            "我们决定先前往《黑海岸》集合。",
+            'We decided to gather at "Dark Coast" first.',
+            'We decided to gather at "Black Shores" first.',
+        )
+        view.tm_panel.confirm_button.click()
+        assert not view.tm_promote_bar.isHidden()
+
+        def open_dialog(self):
+            fill(self, "弹窗里加的词", "dialog entry")
+            self._submit()
+            return 0
+
+        monkeypatch.setattr(TermbaseDialog, "exec", open_dialog)
+        view.my_terms.manage_button.click()
+        # The dialog changed the termbase, so the pending offer is stale and gone.
+        assert view.tm_promote_bar.isHidden()
+        assert [(e["source"], e["target"]) for e in store.entries] == [("弹窗里加的词", "dialog entry")]
+    finally:
+        view.close()
+
+
+def test_caret_timer_flush_on_confirm_keeps_the_offer_visible(qapp, store, tmp_path) -> None:
+    memory = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
+    view = _tm_promote_view(store, memory)
+    try:
+        _install_and_edit(view, "共鸣回路", "Resonance Circuit", "Forte Circuit")
+        # A caret-follow is pending when the person confirms well inside the
+        # 300 ms pause; the confirmation must flush it, not be flashed by it.
+        view._caret_timer.start()
+        assert view._caret_timer.isActive()
+        view.tm_panel.confirm_button.click()
+        assert not view._caret_timer.isActive()
+        assert not view.tm_promote_bar.isHidden()
+        # Even a manual caret-follow for the same segment keeps the offer.
+        view._follow_caret()
+        assert not view.tm_promote_bar.isHidden()
+        assert len(store) == 0
+    finally:
+        view.close()
+
+
+def _two_segment_tm_view(store: tb.TermbaseStore, memory: tm.TranslationMemory):
+    """A long document whose first and third segments share one source text.
+
+    Short documents pair as a single segment, so the filler paragraph puts
+    this over the long-mode threshold and each paragraph is its own segment:
+    indexes 0 and 2 then have identical source cores with distinct baselines.
+    """
+    view = _tm_promote_view(store, memory)
+    seg_source = "《黑海岸》。"
+    machine = 'Visit "Dark Coast".'
+    source = seg_source + "\n\n" + "甲" * 2100 + "\n\n" + seg_source
+    target = machine + "\n\n" + "乙" * 2100 + "\n\n" + machine
+    value = empty_workfile()
+    value.update(source=source, target=target, direction="en")
+    view._replace_document(value, None)
+    assert view.segment_list.count() == 3
+    return view, seg_source, machine
+
+
+def test_same_source_segments_do_not_share_a_baseline_and_replace_path_still_offers(qapp, store, tmp_path) -> None:
+    from wuwaterm_client.document_edits import remap_splice
+
+    memory = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
+    view, seg_source, machine = _two_segment_tm_view(store, memory)
+    try:
+        # Edit only the third segment and confirm it: its baseline is its own.
+        payload_target = view._payload["target"]
+        second = payload_target.index(machine, 1)
+        view.target_edit.set_raw_text(payload_target[:second] + 'Visit "Black Shores".')
+        view._on_edit()
+        view._refresh_segments()
+        view.segment_list.setCurrentRow(2)
+        view._refresh_tm_panel()
+        view.tm_panel.confirm_button.click()
+        assert not view.tm_promote_bar.isHidden()
+        view.tm_promote_dismiss_button.click()
+        assert view.tm_promote_bar.isHidden() and len(store) == 0
+        # Segment 0's baseline was not lent segment 2's confirmed text.
+        assert view._tm_promote_baselines.get((0, seg_source)) == machine
+
+        # Confirming the untouched first segment offers nothing.
+        view.segment_list.setCurrentRow(0)
+        view._refresh_tm_panel()
+        view.tm_panel.confirm_button.click()
+        assert view.tm_promote_bar.isHidden() and len(store) == 0
+
+        # A find/replace-style programmatic rewrite of segment 0 (the entry
+        # point FindReplaceBar uses) keeps the pre-edit baseline, so the
+        # confirmation after it still offers the lexical save.
+        raw = view._payload["target"]
+        start = raw.index("Dark Coast")
+        changed = raw[:start] + "Black Shores" + raw[start + len("Dark Coast"):]
+        remap = remap_splice(view._payload["alignments"], "target", view._payload["source"], changed,
+                             start, start + len("Dark Coast"), len("Black Shores"))
+        value = view._draft_snapshot()
+        value["target"] = changed
+        value["alignments"] = remap.alignments
+        view._apply_edit(value, edits=[("target", start, start + len("Dark Coast"), len("Black Shores"))], remap=remap)
+        view._refresh_segments()
+        view.segment_list.setCurrentRow(0)
+        view._refresh_tm_panel()
+        view.tm_panel.confirm_button.click()
+        assert not view.tm_promote_bar.isHidden()
+        assert view.tm_promote_label.text() == strings.TM_PROMOTE_HINT.format(
+            source="黑海岸", target="Black Shores")
+    finally:
+        view.close()
+
+
+def test_single_segment_machine_write_does_not_wash_another_segments_baseline(qapp, store, tmp_path) -> None:
+    from wuwaterm_client.ui.manuscript_view import _WorkbenchHostAdapter
+
+    memory = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
+    view, seg_source, machine = _two_segment_tm_view(store, memory)
+    try:
+        # The person edits segment 0 (unconfirmed) …
+        target = view._payload["target"]
+        start0 = target.index("Dark Coast")
+        view.target_edit.set_raw_text(
+            target[:start0] + "Black Shores" + target[start0 + len("Dark Coast"):])
+        view._on_edit()
+        # … then a run/machine write lands on segment 2 only.
+        raw = view._payload["target"]
+        start2 = raw.index(machine, 1)
+        replacement = "Visit the Dark Coast."
+        changed = raw[:start2] + replacement + raw[start2 + len(machine):]
+        adapter = _WorkbenchHostAdapter(view)
+        assert adapter.apply_target_edits(
+            changed, [("target", start2, start2 + len(machine), len(replacement))])
+        # Segment 2's baseline refreshed; segment 0's manual edit baseline intact.
+        assert view._tm_promote_baselines.get((2, seg_source)) == replacement
+        assert view._tm_promote_baselines.get((0, seg_source)) == machine
+
+        view._refresh_segments()
+        view.segment_list.setCurrentRow(0)
+        view._refresh_tm_panel()
+        view.tm_panel.confirm_button.click()
+        assert not view.tm_promote_bar.isHidden()
+        assert view.tm_promote_label.text() == strings.TM_PROMOTE_HINT.format(
+            source="黑海岸", target="Black Shores")
+    finally:
+        view.close()

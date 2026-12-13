@@ -545,6 +545,122 @@ def test_promote_updates_one_same_source_entry_in_place_and_leaves_the_others_un
     assert fallback_updated is False and fallback["source"] == "主C"
 
 
+def test_tm_promotion_updates_the_entry_whose_rendering_was_edited_not_the_first_same_source(tmp_path) -> None:
+    entries = [
+        _entry("tb-001", "主C", "en", target="Main Carry", kind="preferred_term", note="p1"),
+        _entry("tb-002", "主C", "en", target="Main Attacker", note="p2"),
+    ]
+    candidate = tb.extract_term_promotion_candidate(
+        source_text="今汐作为主C出场。",
+        before_target="Jinhsi enters as Main Attacker.",
+        after_target="Jinhsi enters as Main DPS.",
+        direction="en",
+        existing_entries=entries,
+    )
+    assert candidate is not None
+    assert candidate.existing_entry_id == "tb-002"
+    assert candidate.existing_target == "Main Attacker"
+    # The edited entry's kind survives: community_term is not upgraded.
+    assert candidate.kind == "community_term"
+
+    store = tb.TermbaseStore(tmp_path / "termbase.json", clock=_clock())
+    store.add(source="主C", target="Main Carry", direction="en", kind="preferred_term", note="p1")
+    store.add(source="主C", target="Main Attacker", direction="en", kind="community_term", note="p2")
+    before = store.entries
+    entry, updated = store.promote(
+        source=candidate.source,
+        target=candidate.target,
+        direction=candidate.direction,
+        kind="preferred_term",
+        existing_entry_id=candidate.existing_entry_id,
+        expected_target=candidate.existing_target,
+    )
+    assert updated is True and entry["id"] == "tb-002"
+    assert entry["target"] == "Main DPS" and entry["kind"] == "community_term" and entry["note"] == "p2"
+    assert store.entries[0] == before[0]
+    assert [item["id"] for item in store.entries] == ["tb-001", "tb-002"]
+
+
+def test_tm_promotion_case_insensitive_source_duplicate_returns_none() -> None:
+    existing = [_entry("tb-001", "Forte", "zh", target="共鸣回路")]
+    assert tb.find_matching_termbase_entry(
+        existing, source="forte", target="共鸣回路", direction="zh") is not None
+    assert tb.extract_term_promotion_candidate(
+        source_text="Jinhsi enters forte state during combat.",
+        before_target="今汐在战斗中进入强音状态。",
+        after_target="今汐在战斗中进入共鸣回路状态。",
+        direction="zh",
+        existing_entries=existing,
+        term_references=[("forte", "强音")],
+    ) is None
+
+
+def test_tm_promotion_aligned_duplicate_stops_without_falling_through_to_heuristics() -> None:
+    kwargs = dict(
+        source_text="我们先前往《黑海岸》。",
+        before_target='Visit "Dark Coast".',
+        after_target='Visit "Black Shores".',
+        direction="en",
+    )
+    # Without the duplicate in the termbase the quoted edit is offered…
+    offered = tb.extract_term_promotion_candidate(**kwargs)
+    assert offered is not None and (offered.source, offered.target) == ("黑海岸", "Black Shores")
+    # …but with it present the aligned duplicate ends the search: no
+    # short-segment fallback may invent a whole-sentence term instead.
+    assert tb.extract_term_promotion_candidate(
+        existing_entries=[_entry("tb-001", "黑海岸", "en", target="Black Shores")], **kwargs,
+    ) is None
+
+
+def test_tm_promotion_rejects_predicative_and_multi_edit_short_segments() -> None:
+    assert tb.extract_term_promotion_candidate(
+        source_text="Open the gate", before_target="打开大门", after_target="关闭大门", direction="zh",
+    ) is None
+    assert tb.extract_term_promotion_candidate(
+        source_text="攻击红色目标",
+        before_target="Attack the red target",
+        after_target="Defend the blue target",
+        direction="en",
+    ) is None
+
+
+def test_tm_promotion_verbatim_surface_cutting_a_han_word_offers_nothing() -> None:
+    assert tb.extract_term_promotion_candidate(
+        source_text="信号来自黑海岸的基地。",
+        before_target="信号来自黑海岸的基地。",
+        after_target="信号来自黑海滨的基地。",
+        direction="zh",
+    ) is None
+
+
+def test_promote_never_overwrites_an_entry_rewritten_since_the_offer(tmp_path) -> None:
+    path = tmp_path / "termbase.json"
+    store = tb.TermbaseStore(path, clock=_clock())
+    store.add(source="主C", target="Main Carry", direction="en", kind="preferred_term", note="primary role")
+    # The entry the offer pointed at has since been rewritten into another term.
+    store.update("tb-001", source="今州", target="Jinzhou", direction="en", kind="community_term", note="changed")
+
+    entry, updated = store.promote(
+        source="主C", target="Main DPS", direction="en", kind="preferred_term",
+        existing_entry_id="tb-001", expected_target="Main Carry",
+    )
+    assert updated is False
+    entries = store.entries
+    assert entries[0]["id"] == "tb-001" and entries[0]["source"] == "今州" and entries[0]["target"] == "Jinzhou"
+    assert (entries[1]["source"], entries[1]["target"]) == ("主C", "Main DPS")
+
+    # Same source but the expected old rendering no longer matches: still no
+    # overwrite -- the candidate is added beside the rewritten entry.
+    store.update("tb-002", source="主C", target="Main Attacker", direction="en", kind="community_term", note="alt")
+    entry, updated = store.promote(
+        source="主C", target="Main Burst", direction="en",
+        existing_entry_id="tb-002", expected_target="Main DPS",
+    )
+    assert updated is False
+    assert store.entries[1]["target"] == "Main Attacker"
+    assert (store.entries[2]["source"], store.entries[2]["target"]) == ("主C", "Main Burst")
+
+
 # -- what a termbase never does ---------------------------------------------------------
 
 _NETWORK_AND_SECRET_MODULES = {

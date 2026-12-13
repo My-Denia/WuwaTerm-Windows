@@ -612,17 +612,24 @@ class TermbaseStore:
         kind: str = "preferred_term",
         note: str = "",
         existing_entry_id: str | None = None,
+        expected_target: str | None = None,
     ) -> tuple[TermbaseEntry, bool]:
         """Saves one extracted lexical pair, updating one entry in place when asked.
 
         An identical ``(source, target, direction)`` entry already present is
         returned unchanged with ``updated`` False and nothing is written. When
-        ``existing_entry_id`` names a current entry, only that entry changes:
-        its position and its note stay (an empty ``note`` keeps the old one),
-        and every other entry -- including other same-source entries with
-        their own notes -- is left exactly as it was. An ``existing_entry_id``
-        that no longer exists falls back to adding a new entry. Field bounds
-        are the store's own, enforced by the same commit every other edit uses.
+        ``existing_entry_id`` names the entry the caller saw, and that entry
+        still carries the same direction, source (case-insensitively) and --
+        when given -- ``expected_target``, only that entry changes: its
+        position and note stay (an empty ``note`` keeps the old one), its
+        ``kind`` stays too unless the candidate is keep-as-written, and every
+        other entry -- including other same-source entries with their own
+        notes -- is left exactly as it was. An ``existing_entry_id`` that no
+        longer exists, or whose entry has since been rewritten into a
+        different term, is never overwritten: the candidate falls back to
+        being added as its own entry (after the duplicate check above).
+        Field bounds are the store's own, enforced by the same commit every
+        other edit uses, because the write reuses ``add`` / ``update``.
         """
         self._require_usable()
         clean_source = source.strip()
@@ -635,33 +642,35 @@ class TermbaseStore:
         if exact is not None:
             return dict(exact), False  # type: ignore[return-value]
         if existing_entry_id is not None:
-            for index, existing in enumerate(entries):
-                if existing["id"] != existing_entry_id:
-                    continue
-                updated: TermbaseEntry = {
-                    "id": existing_entry_id,
-                    "source": clean_source,
-                    "target": clean_target,
-                    "direction": direction,  # type: ignore[typeddict-item]
-                    "kind": kind,  # type: ignore[typeddict-item]
-                    "note": clean_note or existing["note"],
-                    "updated_at": self._clock(),
-                }
-                entries[index] = updated
-                self._commit(self._next(entries))
-                return dict(updated), True  # type: ignore[return-value]
-        entry: TermbaseEntry = {
-            "id": next_entry_id(entries),
-            "source": clean_source,
-            "target": clean_target,
-            "direction": direction,  # type: ignore[typeddict-item]
-            "kind": kind,  # type: ignore[typeddict-item]
-            "note": clean_note,
-            "updated_at": self._clock(),
-        }
-        entries.append(entry)
-        self._commit(self._next(entries))
-        return dict(entry), False  # type: ignore[return-value]
+            existing = next((entry for entry in entries if entry["id"] == existing_entry_id), None)
+            if existing is not None and self._promote_target_still_matches(
+                existing, source=clean_source, direction=direction, expected_target=expected_target
+            ):
+                effective_kind = existing["kind"] if kind != "do_not_translate" else kind
+                updated = self.update(
+                    existing_entry_id,
+                    source=clean_source,
+                    target=clean_target,
+                    direction=direction,
+                    kind=effective_kind,
+                    note=clean_note or existing["note"],
+                )
+                return updated, True
+        added = self.add(
+            source=clean_source, target=clean_target, direction=direction, kind=kind, note=clean_note,
+        )
+        return added, False
+
+    @staticmethod
+    def _promote_target_still_matches(
+        existing: TermbaseEntry, *, source: str, direction: str, expected_target: str | None
+    ) -> bool:
+        """Whether the entry at the offered id is still the term the offer was made for."""
+        if existing["direction"] != direction:
+            return False
+        if existing["source"].strip().lower() != source.lower():
+            return False
+        return expected_target is None or existing["target"].strip() == expected_target.strip()
 
     def replace(self, termbase: Termbase) -> None:
         """Replaces the whole termbase with an already validated one (an import), or resets it."""
@@ -833,7 +842,20 @@ _ENGLISH_CLAUSE_WORDS: Final = frozenset(
     "i you we they he she it me him her us them my your our their am is are was were be been do "
     "does did have has had will would can could shall should may might must want wants wanted "
     "need needs go going went take took make made get got let don't doesn't didn't won't can't "
-    "couldn't i'm you're we're they're it's that's let's".split()
+    "couldn't i'm you're we're they're it's that's let's "
+    # Action verbs: a phrase built on one is a predicative clause ("open the
+    # gate"), never a nominal term, so the short-segment path refuses it.
+    "open opens opened close closes closed attack attacks defend defends "
+    "enter enters leave leaves arrive arrives return returns start starts stop stops "
+    "begin begins continue continues follow follows lead leads bring brings send sends "
+    "meet meets find finds search searches gather gathers travel travels use uses "
+    "cast casts strike strikes hit hits throw throws hold holds stand stands sit sits "
+    "speak speaks say says tell tells ask asks look looks watch watches wait waits "
+    "stay stays escape escapes defeat defeats win wins lose loses release releases "
+    "summon summons destroy destroys break breaks move moves run runs walk walks "
+    "jump jumps fly flies shoot shoots answer answers shout shouts whisper whispers "
+    "laugh laughs cry cries smile smiles nod nods wave waves point points push pushes "
+    "pull pulls lift lifts drop drops".split()
 )
 _CJK_CLAUSE_MARKERS: Final = frozenset("我你您他她它咱了吗呢吧啊呀哦哈")
 _NON_SPEAKER_LABELS: Final = frozenset(
@@ -872,6 +894,17 @@ class TermPromotionCandidate:
         return "update" if self.existing_entry_id is not None else "add"
 
 
+class _AlignedButRefused(Exception):
+    """An alignment was found, but the termbase already holds the pair (or the
+    update target cannot be told apart from other same-source entries).
+
+    Raised out of ``finalize`` inside ``extract_term_promotion_candidate`` so
+    the search stops there: falling through to the weaker short-segment or
+    verbatim heuristics after a real alignment matched a duplicate would
+    offer a bogus whole-sentence term instead of nothing.
+    """
+
+
 def find_matching_termbase_entry(
     entries: Iterable[TermbaseEntry], *, source: str, target: str, direction: str
 ) -> TermbaseEntry | None:
@@ -880,7 +913,7 @@ def find_matching_termbase_entry(
     if not clean_source or not clean_target:
         return None
     for entry in entries:
-        if entry["direction"] == direction and entry["source"].strip() == clean_source and entry["target"].strip() == clean_target:
+        if entry["direction"] == direction and entry["source"].strip().lower() == clean_source.lower() and entry["target"].strip() == clean_target:
             return entry
     return None
 
@@ -934,6 +967,48 @@ def _find_surface_spans(text: str, needle: str) -> list[tuple[int, int, str]]:
 def _surface_match(text: str, needle: str) -> str | None:
     spans = _find_surface_spans(text, needle)
     return spans[0][2] if spans else None
+
+
+def _surface_cuts_han(text: str, surface: str) -> bool:
+    """Whether ``surface`` as matched in ``text`` slices a Han run.
+
+    A one-character Han surface, or one sitting directly against another CJK
+    character in the source, is a cut through a longer word (``岸`` inside
+    ``黑海岸``), not a term surface of its own.
+    """
+    if not _has_han(surface):
+        return False
+    spans = _find_surface_spans(text, surface)
+    if not spans:
+        return False
+    start, end, _matched = spans[0]
+    if end - start == 1:
+        return True
+    return (start > 0 and _is_cjk(text[start - 1])) or (end < len(text) and _is_cjk(text[end]))
+
+
+def _single_token_group_edit(before: str, after: str) -> bool:
+    """Whether the word-token diff is one contiguous replacement group.
+
+    Common prefix/suffix tokens are stripped; what remains on either side
+    must be a single token. Two separated word changes
+    (``Attack the red target`` -> ``Defend the blue target``) leave a
+    multi-token middle group and are refused. Space-free (CJK) texts are
+    one token each here and are judged by the phrase checks instead.
+    """
+    old_words, new_words = before.split(), after.split()
+    if len(old_words) < 2 or len(new_words) < 2:
+        return True
+    prefix = 0
+    while prefix < min(len(old_words), len(new_words)) and old_words[prefix] == new_words[prefix]:
+        prefix += 1
+    suffix = 0
+    while (prefix + suffix < min(len(old_words), len(new_words))
+           and old_words[-1 - suffix] == new_words[-1 - suffix]):
+        suffix += 1
+    old_mid = old_words[prefix:len(old_words) - suffix if suffix else None]
+    new_mid = new_words[prefix:len(new_words) - suffix if suffix else None]
+    return len(old_mid) <= 1 and len(new_mid) <= 1
 
 
 def _split_non_empty_lines(text: str) -> list[tuple[int, str]]:
@@ -1142,7 +1217,7 @@ def extract_term_promotion_candidate(
     exp_new = "".join(after_chars[exp_start:exp_new_end]).strip()
     existing = list(existing_entries)
 
-    def finalize(raw_source: str, raw_target: str, before_fragment: str, kind: str, is_short_segment: bool) -> TermPromotionCandidate | None:
+    def finalize(raw_source: str, raw_target: str, before_fragment: str, kind: str, is_short_segment: bool, hit_entry: TermbaseEntry | None = None) -> TermPromotionCandidate | None:
         cand_source, cand_target, old_fragment = raw_source.strip(), raw_target.strip(), before_fragment.strip()
         if not old_fragment or cand_target == old_fragment:
             return None
@@ -1160,16 +1235,43 @@ def extract_term_promotion_candidate(
             if _has_scattered_interior_match(raw_old, raw_new):
                 return None
         if find_matching_termbase_entry(existing, source=cand_source, target=cand_target, direction=direction) is not None:
-            return None
-        same_source = find_same_source_termbase_entry(existing, source=cand_source, direction=direction)
+            # An alignment matched a pair the termbase already holds. Stop:
+            # weaker heuristics downstream must not offer a bogus term.
+            raise _AlignedButRefused
+        # The entry an update would rewrite. An entry that produced this
+        # alignment (strategy 2) is that entry, even among several
+        # same-source entries. Otherwise the old rendering must pick the
+        # entry out uniquely; with several same-source entries and no
+        # unique match the target cannot be told apart, so stop rather
+        # than overwrite the first entry that happens to share the source.
+        if hit_entry is not None:
+            update_entry: TermbaseEntry | None = hit_entry
+        else:
+            same_source = [
+                entry for entry in existing
+                if entry["direction"] == direction and entry["source"].strip().lower() == cand_source.lower()
+            ]
+            if len(same_source) == 1:
+                update_entry = same_source[0]
+            elif len(same_source) > 1:
+                exact = [entry for entry in same_source if entry["target"].strip() == old_fragment]
+                if len(exact) != 1:
+                    raise _AlignedButRefused
+                update_entry = exact[0]
+            else:
+                update_entry = None
+        # Updating an entry keeps its kind (a community term does not become
+        # preferred merely because it was re-rendered), except for an
+        # explicit keep-as-written candidate.
+        effective_kind = update_entry["kind"] if update_entry is not None and kind != "do_not_translate" else kind
         return TermPromotionCandidate(
             source=cand_source,
             target=cand_target,
             direction=direction,
-            kind=kind,
+            kind=effective_kind,
             before_fragment=old_fragment,
-            existing_entry_id=same_source["id"] if same_source is not None else None,
-            existing_target=same_source["target"] if same_source is not None else None,
+            existing_entry_id=update_entry["id"] if update_entry is not None else None,
+            existing_target=update_entry["target"] if update_entry is not None else None,
         )
 
     def enclosing_replacement(span_start: int, span_end: int) -> tuple[str, str] | None:
@@ -1180,80 +1282,92 @@ def extract_term_promotion_candidate(
             return None
         return ("".join(before_chars[span_start:span_end]), "".join(after_chars[span_start:new_end]))
 
-    # 1. A known reference pair whose target surface encloses the whole edit.
-    for ref_source, ref_target in term_references:
-        ref_source, ref_target = ref_source.strip(), ref_target.strip()
-        if not ref_source or not ref_target or _surface_match(source, ref_source) is None:
-            continue
-        for span_start, span_end, _matched in _find_surface_spans(before, ref_target):
-            replacement = enclosing_replacement(span_start, span_end)
-            if replacement is not None:
-                hit = finalize(ref_source, replacement[1], replacement[0], "preferred_term", False)
-                if hit is not None:
-                    return hit
-    # 2. An existing personal entry whose old rendering was edited.
-    for entry in existing:
-        if entry["direction"] != direction or _surface_match(source, entry["source"]) is None:
-            continue
-        for span_start, span_end, _matched in _find_surface_spans(before, entry["target"]):
-            replacement = enclosing_replacement(span_start, span_end)
-            if replacement is not None:
-                hit = finalize(entry["source"], replacement[1], replacement[0], entry["kind"], False)
-                if hit is not None:
-                    return hit
-    # 3. Structure both sides share line by line: speaker tag, heading, quotes.
-    source_lines = _split_non_empty_lines(source)
-    before_lines = _split_non_empty_lines(before)
-    if source_lines and len(source_lines) == len(before_lines):
-        for (src_start, src_line), (before_start, before_line) in zip(source_lines, before_lines):
-            src_speaker = _extract_speaker_span(src_start, src_line)
-            before_speaker = _extract_speaker_span(before_start, before_line)
-            if src_speaker is not None and before_speaker is not None:
-                replacement = enclosing_replacement(before_speaker[0], before_speaker[1])
+    try:
+        # 1. A known reference pair whose target surface encloses the whole edit.
+        for ref_source, ref_target in term_references:
+            ref_source, ref_target = ref_source.strip(), ref_target.strip()
+            if not ref_source or not ref_target or _surface_match(source, ref_source) is None:
+                continue
+            for span_start, span_end, _matched in _find_surface_spans(before, ref_target):
+                replacement = enclosing_replacement(span_start, span_end)
                 if replacement is not None:
-                    hit = finalize(src_speaker[2], replacement[1], replacement[0], "preferred_term", False)
+                    hit = finalize(ref_source, replacement[1], replacement[0], "preferred_term", False)
                     if hit is not None:
                         return hit
-            src_heading = _extract_heading_span(src_start, src_line)
-            before_heading = _extract_heading_span(before_start, before_line)
-            if src_heading is not None and before_heading is not None:
-                replacement = enclosing_replacement(before_heading[0], before_heading[1])
+        # 2. An existing personal entry whose old rendering was edited.
+        for entry in existing:
+            if entry["direction"] != direction or _surface_match(source, entry["source"]) is None:
+                continue
+            for span_start, span_end, _matched in _find_surface_spans(before, entry["target"]):
+                replacement = enclosing_replacement(span_start, span_end)
                 if replacement is not None:
-                    hit = finalize(src_heading[2], replacement[1], replacement[0], "preferred_term", len(source_lines) == 1)
+                    hit = finalize(entry["source"], replacement[1], replacement[0], entry["kind"], False, hit_entry=entry)
                     if hit is not None:
                         return hit
-            src_quotes = [span for span in _extract_quoted_spans(src_line) if _is_valid_term_side(span[2], _MAX_PROMOTE_SOURCE_SCALARS)]
-            before_quotes = [span for span in _extract_quoted_spans(before_line) if _is_valid_term_side(span[2], _MAX_PROMOTE_TARGET_SCALARS)]
-            if len(src_quotes) == 1 and len(before_quotes) == 1:
-                quote = before_quotes[0]
-                replacement = enclosing_replacement(before_start + quote[0], before_start + quote[1])
-                if replacement is not None:
-                    standalone = len(source_lines) == 1 and len(before_chars) <= (quote[1] - quote[0]) + 2
-                    hit = finalize(src_quotes[0][2], replacement[1], replacement[0], "preferred_term", standalone)
-                    if hit is not None:
-                        return hit
-    # 4. The whole segment is one concise nominal phrase with a shared anchor.
-    prefix_text = "".join(before_chars[:prefix])
-    suffix_text = "".join(before_chars[len(before_chars) - suffix:]) if suffix else ""
-    if (
-        _is_concise_nominal_phrase(source, _MAX_PROMOTE_SOURCE_SCALARS)
-        and _is_concise_nominal_phrase(before, _MAX_PROMOTE_TARGET_SCALARS)
-        and _is_concise_nominal_phrase(after, _MAX_PROMOTE_TARGET_SCALARS)
-        and _has_shared_lexical_anchor(prefix_text, suffix_text)
-    ):
-        hit = finalize(source, after, before, "preferred_term", True)
-        if hit is not None:
-            return hit
-    # 5. A surface kept verbatim from the source, or restored to it by the edit.
-    if exp_old and exp_new:
-        old_in_source = _surface_match(source, exp_old)
-        if old_in_source is not None and old_in_source.lower() not in _ENGLISH_FUNCTION_WORDS:
-            hit = finalize(old_in_source, exp_new, exp_old, "preferred_term", False)
+        # 3. Structure both sides share line by line: speaker tag, heading, quotes.
+        source_lines = _split_non_empty_lines(source)
+        before_lines = _split_non_empty_lines(before)
+        if source_lines and len(source_lines) == len(before_lines):
+            for (src_start, src_line), (before_start, before_line) in zip(source_lines, before_lines):
+                src_speaker = _extract_speaker_span(src_start, src_line)
+                before_speaker = _extract_speaker_span(before_start, before_line)
+                if src_speaker is not None and before_speaker is not None:
+                    replacement = enclosing_replacement(before_speaker[0], before_speaker[1])
+                    if replacement is not None:
+                        hit = finalize(src_speaker[2], replacement[1], replacement[0], "preferred_term", False)
+                        if hit is not None:
+                            return hit
+                src_heading = _extract_heading_span(src_start, src_line)
+                before_heading = _extract_heading_span(before_start, before_line)
+                if src_heading is not None and before_heading is not None:
+                    replacement = enclosing_replacement(before_heading[0], before_heading[1])
+                    if replacement is not None:
+                        hit = finalize(src_heading[2], replacement[1], replacement[0], "preferred_term", len(source_lines) == 1)
+                        if hit is not None:
+                            return hit
+                src_quotes = [span for span in _extract_quoted_spans(src_line) if _is_valid_term_side(span[2], _MAX_PROMOTE_SOURCE_SCALARS)]
+                before_quotes = [span for span in _extract_quoted_spans(before_line) if _is_valid_term_side(span[2], _MAX_PROMOTE_TARGET_SCALARS)]
+                if len(src_quotes) == 1 and len(before_quotes) == 1:
+                    quote = before_quotes[0]
+                    replacement = enclosing_replacement(before_start + quote[0], before_start + quote[1])
+                    if replacement is not None:
+                        standalone = len(source_lines) == 1 and len(before_chars) <= (quote[1] - quote[0]) + 2
+                        hit = finalize(src_quotes[0][2], replacement[1], replacement[0], "preferred_term", standalone)
+                        if hit is not None:
+                            return hit
+        # 4. The whole segment is one concise nominal phrase with a shared anchor.
+        prefix_text = "".join(before_chars[:prefix])
+        suffix_text = "".join(before_chars[len(before_chars) - suffix:]) if suffix else ""
+        if (
+            _is_concise_nominal_phrase(source, _MAX_PROMOTE_SOURCE_SCALARS)
+            and _is_concise_nominal_phrase(before, _MAX_PROMOTE_TARGET_SCALARS)
+            and _is_concise_nominal_phrase(after, _MAX_PROMOTE_TARGET_SCALARS)
+            and _single_token_group_edit(before, after)
+            and _has_shared_lexical_anchor(prefix_text, suffix_text)
+        ):
+            hit = finalize(source, after, before, "preferred_term", True)
             if hit is not None:
                 return hit
-        new_in_source = _surface_match(source, exp_new)
-        if new_in_source is not None and new_in_source.lower() not in _ENGLISH_FUNCTION_WORDS:
-            hit = finalize(new_in_source, new_in_source, exp_old, "do_not_translate", False)
-            if hit is not None:
-                return hit
+        # 5. A surface kept verbatim from the source, or restored to it by the edit.
+        if exp_old and exp_new:
+            old_in_source = _surface_match(source, exp_old)
+            if (
+                old_in_source is not None
+                and old_in_source.lower() not in _ENGLISH_FUNCTION_WORDS
+                and not _surface_cuts_han(source, old_in_source)
+            ):
+                hit = finalize(old_in_source, exp_new, exp_old, "preferred_term", False)
+                if hit is not None:
+                    return hit
+            new_in_source = _surface_match(source, exp_new)
+            if (
+                new_in_source is not None
+                and new_in_source.lower() not in _ENGLISH_FUNCTION_WORDS
+                and not _surface_cuts_han(source, new_in_source)
+            ):
+                hit = finalize(new_in_source, new_in_source, exp_old, "do_not_translate", False)
+                if hit is not None:
+                    return hit
+    except _AlignedButRefused:
+        return None
     return None

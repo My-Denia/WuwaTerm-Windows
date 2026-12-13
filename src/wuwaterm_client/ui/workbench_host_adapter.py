@@ -149,7 +149,12 @@ class _WorkbenchHostAdapter(WorkbenchHost):
             value["alignments"] = remap.alignments
         elif value["alignments"] is not None:
             value["alignments"] = []
+        # A run-written target becomes those segments' pre-edit baseline;
+        # segments the run did not touch keep theirs (a manual edit there
+        # is still unconfirmed and must stay comparable).
+        written = view._tm_promote_segment_indexes_for_edits(edits)
         view._apply_edit(value, edits=edits, remap=remap)
+        view._capture_tm_promote_baselines(written)
         view._save_recovery_snapshot()
         return True
 

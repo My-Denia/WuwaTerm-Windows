@@ -214,8 +214,9 @@ class ManuscriptView(TermReportMixin, QWidget):
         # lexical change into the personal termbase after a TM confirmation.
         # Captured when a document replaces the open one and after a run writes
         # a target; refreshed to the confirmed text on every confirmation.
-        self._tm_promote_baselines: dict[str, str] = {}
+        self._tm_promote_baselines: dict[tuple[int, str], str] = {}
         self._tm_promote_candidate: TermPromotionCandidate | None = None
+        self._tm_promote_segment: tuple[int, str] | None = None
         self._my_terms_timer = QTimer(self)
         self._my_terms_timer.setSingleShot(True)
         self._my_terms_timer.setInterval(300)
@@ -3484,9 +3485,10 @@ class ManuscriptView(TermReportMixin, QWidget):
         outcome = self._controller.apply_edit(value, view_state=editor_state, edits=edits, exempt=exempt,
                                               remap=remap, alignment_reset=alignment_reset)
         self._finish(outcome, editors=not editors_already_updated)
-        # A target written by a run or a chosen replacement is the text the
-        # person's next own edit is compared against.
-        self._capture_tm_promote_baselines()
+        # No baseline recapture here: this path is shared with the person's
+        # own replacements (find/replace), whose edits must stay visible as
+        # the change a later confirmation compares. Machine/external writers
+        # recapture their own segments explicitly after landing.
 
     def _apply_endpoint_state(self) -> None:
         self._render_inspector_hint()
@@ -3956,7 +3958,9 @@ class ManuscriptView(TermReportMixin, QWidget):
         remap = remap_splice(value["alignments"], "target", value["source"], changed,
                              span["start"], span["end"], len(replacement))
         value["alignments"] = remap.alignments
+        written = self._tm_promote_segment_indexes_for_edits([("target", span["start"], span["end"], len(replacement))])
         self._apply_edit(value, edits=[("target", span["start"], span["end"], len(replacement))], remap=remap)
+        self._capture_tm_promote_baselines(written)
         self.status_label.setText(strings.MANUSCRIPT_REPLACED)
         self._update_controls()
 
@@ -4029,6 +4033,9 @@ class ManuscriptView(TermReportMixin, QWidget):
                 kind=kind or "preferred_term",
                 note=note,
             )
+        # A termbase change through this dialog can stale a pending offer
+        # (its target entry may have moved); drop the bar before refreshing.
+        dialog.changed.connect(self._hide_tm_promote_bar)
         dialog.changed.connect(self._refresh_my_terms)
         dialog.exec()
         self._refresh_my_terms()
@@ -4291,7 +4298,11 @@ class ManuscriptView(TermReportMixin, QWidget):
     def _refresh_tm_panel(self) -> None:
         """Re-read the memory for the active segment. Reads only."""
         self._tm_timer.stop()
-        self._hide_tm_promote_bar()
+        # A refresh for the same segment (the caret pause landing just after
+        # a confirmation) must not flash-hide the offer it just produced;
+        # only an actual segment switch drops it.
+        if self._tm_promote_candidate is not None and self._tm_promote_segment_identity() != self._tm_promote_segment:
+            self._hide_tm_promote_bar()
         # A fill plan belongs to the text it counted; a refresh is a new reading.
         self._tm_fill_plan = []
         self.tm_panel.set_context(self._active_segment_context())
@@ -4354,6 +4365,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         value["target"] = changed
         value["alignments"] = remap.alignments
         self._apply_edit(value, edits=[edit], remap=remap)
+        self._capture_tm_promote_baselines({pair.index})
         if match.needs_recheck:
             self.status_label.setText(strings.TM_PANEL_APPLIED_RECHECK.format(
                 reasons="、".join(stale_labels(match.stale_reasons))))
@@ -4404,34 +4416,71 @@ class ManuscriptView(TermReportMixin, QWidget):
             return
         self._refresh_tm_panel()
         self.status_label.setText(strings.TM_PANEL_CONFIRMED.format(count=entry.use_count))
+        # Flush a pending caret-follow now, before the offer shows: its
+        # refresh would otherwise land up to 300 ms later and hide the bar.
+        if self._caret_timer.isActive():
+            self._caret_timer.stop()
+            self._follow_caret()
         self._offer_term_promotion(active)
 
     # -- one-click promotion of a confirmed edit into the personal termbase ----
 
-    def _capture_tm_promote_baselines(self) -> None:
-        """Remember each segment's current target as its pre-edit baseline.
+    def _capture_tm_promote_baselines(self, segment_indexes: set[int] | None = None) -> None:
+        """Remember segments' current targets as their pre-edit baselines.
 
-        Keyed by the segment's source core text, so a later target edit is
-        compared against the text this segment held when the document was
-        opened or last written by a run -- never against a guess. A source
-        core shared by segments with different targets is ambiguous and is
-        left out: no baseline, no offer.
+        Keyed by segment identity ``(index, source core)``, so two segments
+        with the same source text never share a baseline: confirming one
+        cannot lend its confirmed text to the other. With no argument every
+        baseline is recaptured (a document was opened or a whole side was
+        replaced); with segment indexes only those segments refresh, so a
+        machine write to one segment never washes another segment's
+        unconfirmed manual edit out of its baseline.
         """
         pairs = self._current_pairs()
         source, target = self._payload["source"], self._payload["target"]
-        baselines: dict[str, str] = {}
-        ambiguous: set[str] = set()
+        captured: dict[tuple[int, str], str] = {}
+        ambiguous: set[tuple[int, str]] = set()
         for pair in pairs:
+            if segment_indexes is not None and pair.index not in segment_indexes:
+                continue
             src = source[pair.source.core_start:pair.source.core_end]
             if not src.strip():
                 continue
+            key = (pair.index, src)
             tgt = target[pair.target.core_start:pair.target.core_end]
-            if src in baselines and baselines[src] != tgt:
-                ambiguous.add(src)
-            baselines[src] = tgt
-        for src in ambiguous:
-            baselines.pop(src, None)
-        self._tm_promote_baselines = baselines
+            if key in captured and captured[key] != tgt:
+                ambiguous.add(key)
+            captured[key] = tgt
+        for key in ambiguous:
+            captured.pop(key, None)
+        if segment_indexes is None:
+            self._tm_promote_baselines = captured
+        else:
+            self._tm_promote_baselines = {
+                key: text for key, text in self._tm_promote_baselines.items() if key[0] not in segment_indexes
+            }
+            self._tm_promote_baselines.update(captured)
+
+    def _tm_promote_segment_identity(self) -> tuple[int, str] | None:
+        """The active segment's baseline/offer identity, or None without a segment."""
+        pair = self._active_segment_pair()
+        if pair is None:
+            return None
+        source = self._payload["source"]
+        return (pair.index, source[pair.source.core_start:pair.source.core_end])
+
+    def _tm_promote_segment_indexes_for_edits(self, edits) -> set[int]:
+        """Segment indexes a set of target edits touches, read before they land."""
+        indexes: set[int] = set()
+        pairs = self._current_pairs()
+        for edit in edits or []:
+            if not edit or edit[0] != "target":
+                continue
+            start, end = int(edit[1]), int(edit[2])
+            for pair in pairs:
+                if start <= pair.target.core_end and pair.target.core_start <= end:
+                    indexes.add(pair.index)
+        return indexes
 
     def _tm_promote_term_references(self, active: ActiveSegment) -> list[tuple[str, str]]:
         """Known ``(source, target)`` pairs for this segment, for aligning the edit."""
@@ -4471,8 +4520,10 @@ class ManuscriptView(TermReportMixin, QWidget):
         the bar it is about to show. The confirmed text becomes the new
         baseline either way: confirming the same text again offers nothing.
         """
-        before = self._tm_promote_baselines.get(active.source)
-        self._tm_promote_baselines[active.source] = active.target
+        identity = self._tm_promote_segment_identity()
+        before = self._tm_promote_baselines.get(identity) if identity is not None else None
+        if identity is not None:
+            self._tm_promote_baselines[identity] = active.target
         store = self._termbase_store
         if before is None or store is None or not store.usable:
             return
@@ -4487,6 +4538,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         if candidate is None:
             return
         self._tm_promote_candidate = candidate
+        self._tm_promote_segment = identity
         if candidate.action == "update":
             self.tm_promote_label.setText(strings.TM_PROMOTE_HINT_UPDATE.format(
                 source=candidate.source, target=candidate.target))
@@ -4500,6 +4552,7 @@ class ManuscriptView(TermReportMixin, QWidget):
     def _hide_tm_promote_bar(self) -> None:
         """Drop any pending promotion offer. Text edits and segment changes call this."""
         self._tm_promote_candidate = None
+        self._tm_promote_segment = None
         bar = getattr(self, "tm_promote_bar", None)
         if bar is not None:
             bar.hide()
@@ -4508,6 +4561,21 @@ class ManuscriptView(TermReportMixin, QWidget):
         """Ignore the offer. Nothing is written and the confirmation stands."""
         self._hide_tm_promote_bar()
 
+    @staticmethod
+    def _termbase_failure_reason(error: BaseException) -> str:
+        """Why a termbase write failed, in the person's words.
+
+        A refused file gets the termbase refusal wording; an ``OSError``
+        (a failed write, e.g. a read-only folder) gets its reason without
+        any path -- the same rule the termbase dialog applies -- and is
+        never reported as a read failure.
+        """
+        if isinstance(error, TermbaseError):
+            return termbase_refusal_text(error)
+        if isinstance(error, OSError):
+            return error.strerror or type(error).__name__
+        return termbase_refusal_text(error)
+
     def _promote_tm_candidate_to_termbase(self) -> None:
         """Write the offered pair into the personal termbase, in place if it updates one."""
         candidate = self._tm_promote_candidate
@@ -4515,7 +4583,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             return
         store = self._termbase_store
         if store is None or not store.usable:
-            reason = termbase_refusal_text(store.error) if store is not None and store.error is not None else ""
+            reason = self._termbase_failure_reason(store.error) if store is not None and store.error is not None else ""
             self.status_label.setText(strings.TM_PROMOTE_FAILED.format(reason=reason))
             self._hide_tm_promote_bar()
             return
@@ -4526,9 +4594,10 @@ class ManuscriptView(TermReportMixin, QWidget):
                 direction=candidate.direction,
                 kind=candidate.kind,
                 existing_entry_id=candidate.existing_entry_id,
+                expected_target=candidate.existing_target,
             )
         except (TermbaseError, OSError) as error:
-            self.status_label.setText(strings.TM_PROMOTE_FAILED.format(reason=termbase_refusal_text(error)))
+            self.status_label.setText(strings.TM_PROMOTE_FAILED.format(reason=self._termbase_failure_reason(error)))
             return
         self._hide_tm_promote_bar()
         self._refresh_my_terms()
@@ -4673,7 +4742,9 @@ class ManuscriptView(TermReportMixin, QWidget):
         value = self._draft_snapshot()
         value["target"] = changed
         value["alignments"] = combined_remap.alignments
+        written = self._tm_promote_segment_indexes_for_edits(edits)
         self._apply_edit(value, edits=edits, remap=combined_remap)
+        self._capture_tm_promote_baselines(written)
         self._tm_fill_plan = []
         self.tm_panel.clear_reuse()
         can_l1 = self._api_client.is_configured or l1.native_check_available()
@@ -5318,6 +5389,7 @@ class ManuscriptView(TermReportMixin, QWidget):
                                     value["source"], value["target"])
         value["alignments"] = remap.alignments
         self._apply_edit(value, remap=remap)
+        self._capture_tm_promote_baselines()
         self.status_label.setText(strings.IMPORT_REPLACED[side])
         return True
 
