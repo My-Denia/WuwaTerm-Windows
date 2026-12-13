@@ -480,6 +480,37 @@ class DictionaryBootstrapService:
 
         return str(get_source_profile(self._profile_name).pinned_commit)
 
+    def _download_progress(
+        self, completed_files: int, total_files: int, downloaded_bytes: int
+    ) -> None:
+        """Core's ``on_progress`` sink: one downloading progress event per call.
+
+        The message is the language-neutral ``done/total · MiB`` readout the
+        dialogs append to their localized downloading line; the fraction is
+        the completed-file share. Emitted as progress only — the stored
+        snapshot still describes the active revision, not this attempt.
+        """
+        try:
+            done = int(completed_files)
+            total = int(total_files)
+            downloaded = int(downloaded_bytes)
+        except (TypeError, ValueError):
+            return
+        fraction = None
+        if total > 0:
+            fraction = min(1.0, max(0.0, done / total))
+        megabytes = downloaded / (1024 * 1024)
+        message = (
+            f"{done}/{total} · {megabytes:.1f} MB"
+            if total > 0
+            else f"{megabytes:.1f} MB"
+        )
+        self._emit_progress(
+            BootstrapProgress(
+                state=STATE_DOWNLOADING, message=message, fraction=fraction
+            )
+        )
+
     def _fetch_source(
         self,
         destination: Path,
@@ -498,6 +529,8 @@ class DictionaryBootstrapService:
                 fetcher_kwargs["cancel_event"] = cancel_event
             if _accepts_kwarg(self._source_fetcher, "base_url_prefix"):
                 fetcher_kwargs["base_url_prefix"] = prefix
+            if _accepts_kwarg(self._source_fetcher, "on_progress"):
+                fetcher_kwargs["on_progress"] = self._download_progress
             return self._source_fetcher(destination, **fetcher_kwargs)
         from wuwaterm.data_source import fetch_pinned_source_http
 
@@ -520,6 +553,8 @@ class DictionaryBootstrapService:
             }
             if prefix is not None:
                 fetch_kwargs["base_url_prefix"] = prefix
+            if _accepts_kwarg(fetch_pinned_source_http, "on_progress"):
+                fetch_kwargs["on_progress"] = self._download_progress
             return fetch_pinned_source_http(destination, **fetch_kwargs)
         finally:
             if owned_transport is not None:

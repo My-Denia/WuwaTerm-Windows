@@ -847,6 +847,38 @@ def test_mirror_prefix_is_validated_and_forwarded_to_core_http_fetch(
     assert captured[-1]["base_url_prefix"] is None
 
 
+def test_download_progress_reports_files_bytes_and_fraction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Core's on_progress callback becomes downloading BootstrapProgress."""
+    import wuwaterm.data_source as data_source_module
+
+    from wuwaterm_client.services.dictionary_bootstrap import BootstrapProgress
+
+    seen_callbacks = []
+
+    def fake_fetch(destination, *, profile_name=None, transport=None, on_progress=None):
+        assert on_progress is not None
+        on_progress(0, 33, 0)
+        on_progress(12, 33, int(48.2 * 1024 * 1024))
+        on_progress(33, 33, int(48.2 * 1024 * 1024))
+        return SimpleNamespace(game_version="3.9.0")
+
+    monkeypatch.setattr(data_source_module, "fetch_pinned_source_http", fake_fetch)
+    svc = DictionaryBootstrapService(
+        data_dir=tmp_path / "data", on_progress=seen_callbacks.append
+    )
+    svc._fetch_source(tmp_path / "source")
+
+    downloads = [p for p in seen_callbacks if isinstance(p, BootstrapProgress)]
+    assert [p.state for p in downloads] == [STATE_DOWNLOADING] * 3
+    assert downloads[0].message == "0/33 · 0.0 MB"
+    assert downloads[0].fraction == 0.0
+    assert downloads[1].message.startswith("12/33 · 48.")
+    assert downloads[1].fraction == pytest.approx(12 / 33)
+    assert downloads[2].fraction == 1.0
+
+
 def test_per_update_mirror_prefix_override_does_not_mutate_confirmed_default(
     tmp_path: Path,
 ) -> None:

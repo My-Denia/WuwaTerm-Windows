@@ -150,6 +150,7 @@ class SettingsDialog(QDialog):
         self.credential_modified = False
         self.llm_credential_modified = False
         self._dict_task: asyncio.Task | None = None
+        self._download_detail = ""
         self._term_count_task: asyncio.Task | None = None
         self._bridge = _SettingsBootstrapBridge(self)
         self._bridge.progressReceived.connect(self._on_bootstrap_progress)
@@ -886,7 +887,12 @@ class SettingsDialog(QDialog):
         self._render_dictionary_snapshot(bootstrap.snapshot())
 
     def _render_dictionary_snapshot(self, snapshot: DictionarySnapshot) -> None:
-        self.dictionary_status_value.setText(describe_dictionary_snapshot(snapshot))
+        self.dictionary_status_value.setText(
+            describe_dictionary_snapshot(
+                snapshot,
+                self._download_detail if snapshot.state == STATE_DOWNLOADING else "",
+            )
+        )
         if snapshot.revision:
             self.dictionary_revision_value.setText(snapshot.revision[:16])
             self.dictionary_revision_value.setToolTip(snapshot.revision)
@@ -943,6 +949,12 @@ class SettingsDialog(QDialog):
         self._term_count_task = asyncio.ensure_future(_load())
 
     def _on_bootstrap_progress(self, progress: BootstrapProgress) -> None:
+        # Same live download readout as the first-run dialog: the latest
+        # Core-reported counts ride here, cleared once downloading ends.
+        if progress.state == STATE_DOWNLOADING and progress.fraction is not None:
+            self._download_detail = progress.message or ""
+        elif progress.state != STATE_CANCELLED:
+            self._download_detail = ""
         if progress.state == STATE_CANCELLED:
             self.dictionary_progress.stop()
             self.cancel_dictionary_button.setVisible(False)

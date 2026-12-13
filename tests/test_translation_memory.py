@@ -926,3 +926,42 @@ def test_a_pass_answers_a_repeated_segment_the_same_way_every_time(tmp_path):
                                        status=item.status, match=item.match)
             for offset, item in enumerate(first)
         ]
+
+
+# -- few-shot references for user-memory-context-v1 --------------------------
+
+
+def test_few_shot_references_prefer_exact_then_masked_then_similar(store):
+    store.add("打开宝箱获得奖励", "Open the chest to claim the reward", "en")
+    store.add("打开宝箱并领取奖励", "Open the chest and claim the reward", "en")
+    store.add("击败敌人获得经验值", "Defeat enemies to gain EXP", "en")
+    refs = store.select_tm_few_shot_references("打开宝箱获得奖励", "en")
+    assert refs[0] == {
+        "source": "打开宝箱获得奖励",
+        "target": "Open the chest to claim the reward",
+        "match_kind": "normalized",
+    }
+    assert len(refs) <= 3
+
+
+def test_few_shot_references_mask_numbers_and_skip_known_stale(store):
+    store.add("获得100经验值", "Gain 100 EXP", "en", terms_db_revision="r-old")
+    store.add("获得200经验值", "Gain 200 EXP", "en", terms_db_revision="r-new")
+    refs = store.select_tm_few_shot_references(
+        "获得300经验值", "en", current_terms_db_revision="r-new"
+    )
+    assert list(refs) == [
+        {"source": "获得200经验值", "target": "Gain 200 EXP", "match_kind": "masked"}
+    ]
+
+
+def test_few_shot_references_respect_direction_and_wire_caps(store):
+    store.add("同一句", "Same sentence", "en")
+    store.add("同一句", "同一句的中文目标", "zh")
+    long_target = "目" * 500
+    store.add("同一句啊", long_target, "en")
+    refs = store.select_tm_few_shot_references("同一句", "en")
+    assert list(refs) == [
+        {"source": "同一句", "target": "Same sentence", "match_kind": "normalized"}
+    ]
+    assert store.select_tm_few_shot_references("完全无关的内容啊", "en") == ()

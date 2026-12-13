@@ -1361,6 +1361,8 @@ PROMPT_REFS_GROUP_TITLE = {
     "locked_term": "已锁定术语 (locked_term)",
     "dictionary_reference": "词典参考 (dictionary_reference)",
     "domain_knowledge": "领域知识 (domain_knowledge)",
+    "user_glossary": "个人术语表 (user_glossary)",
+    "memory_reference": "翻译记忆参考 (memory_reference)",
 }
 PROMPT_REFS_GROUP_EMPTY = "无此组条目。"
 PROMPT_REFS_ITEM_META_CALLS = "调用 {calls}"

@@ -5,8 +5,9 @@ Implements the ADR 0025 prompt-reference surface:
   ``lexical`` / ``off`` only — never ``hybrid``) and the opt-in
   ``include_prompt_references`` switch, gated by server capabilities.
 * ``PromptReferencesPanel`` renders document-level and segment-level prompt
-  reference records grouped into ``locked_term``, ``dictionary_reference``, and
-  ``domain_knowledge``, alongside the ``calls`` log, ``truncated`` warning, and
+  reference records grouped into ``locked_term``, ``dictionary_reference``,
+  ``domain_knowledge``, ``user_glossary``, and ``memory_reference``, alongside
+  the ``calls`` log, ``truncated`` warning, and
   explicit ``stale`` banner whenever source, target, or document revision moves.
 """
 

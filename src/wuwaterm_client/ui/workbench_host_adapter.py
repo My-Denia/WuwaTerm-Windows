@@ -98,6 +98,18 @@ class _WorkbenchHostAdapter(WorkbenchHost):
     def include_prompt_references(self) -> bool:
         return self._view.retrieval_bar.include_prompt_references()
 
+    def termbase_entries(self) -> list:
+        """The person's own termbase entries, for user-memory-context-v1.
+
+        An unusable store contributes nothing: its entries list is already
+        empty when the file was refused, and a read failure here must not
+        stop a translation run.
+        """
+        store = self._view._termbase_store
+        if store is None or not store.usable:
+            return []
+        return store.entries
+
     def record_prompt_references(self, record: knowledge.PromptReferenceRecord) -> None:
         self._view._record_prompt_references(record)
 

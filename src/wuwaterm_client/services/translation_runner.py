@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from collections.abc import Awaitable, Callable, Sequence
+import re
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -25,6 +26,7 @@ from ..document_edits import (
     remap_splice,
 )
 from ..errors import ERROR_CANCELLED, ERROR_LLM_UNAVAILABLE, ClientError
+from ..termbase import match_termbase as _match_termbase
 from ..segmentation import (
     SEGMENT_LIMIT,
     STATUS_NEEDS_MANUAL_SPLIT,
@@ -36,6 +38,51 @@ from ..segmentation import (
     segment_text,
 )
 from .review_coordinator import QUOTA_CODES
+
+# Lightweight established-rendering fallback patterns, used only when Core's
+# ``wuwaterm.document_anchor`` helpers cannot be imported (HTTP-only installs
+# without the embedded engine). They mirror Core's evidence classes — a
+# speaker label, a book-title span, a quoted Title Case name — at a smaller
+# scale; Core's own harvest always wins when it is importable.
+_SPEAKER_LINE_RE = re.compile(
+    r"^[ \t]*(?:[-*+>]|[0-9]+[.)])?[ \t]*([^:\n：]{1,30}?)[ \t]*[:：][ \t]*(\S.*)$"
+)
+_BOOK_TITLE_RE = re.compile(r"《([^《》\n]{1,40})》")
+_QUOTED_SPAN_RE = re.compile(r"[“\"]([^“”\"\n]{1,40})[”\"]")
+_LATIN_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9'’\-]*")
+_TITLE_CONNECTORS = frozenset({"of", "the", "in", "on", "to", "for", "and"})
+_TITLE_NAME_FUNCTION_WORDS = frozenset(
+    {
+        "a", "an", "and", "are", "as", "at", "be", "but", "by", "do", "does",
+        "for", "from", "he", "her", "his", "i", "if", "in", "is", "it", "my",
+        "not", "of", "on", "or", "our", "she", "that", "the", "their", "they",
+        "this", "to", "was", "we", "were", "when", "while", "with", "you", "your",
+    }
+)
+_ESTABLISHED_MAX_PAIRS = 6
+_ESTABLISHED_SIDE_SCALARS = 60
+
+
+def _is_title_case_name(span: str) -> bool:
+    """A >=2-word English Title Case proper-name shape (fallback evidence)."""
+    if any("\u4e00" <= char <= "\u9fff" for char in span):
+        return False
+    tokens = _LATIN_TOKEN_RE.findall(span)
+    if not 2 <= len(tokens) <= 6:
+        return False
+    for index, token in enumerate(tokens):
+        if "'" in token or "’" in token:
+            return False
+        folded = token.casefold()
+        if index in (0, len(tokens) - 1):
+            if not token[0].isupper() or folded in _TITLE_NAME_FUNCTION_WORDS:
+                return False
+        elif folded in _TITLE_CONNECTORS:
+            continue
+        elif not token[0].isupper() or folded in _TITLE_NAME_FUNCTION_WORDS:
+            return False
+    return True
+
 
 TRANSLATION_RESUMABLE = ("paused", "failed")
 TRANSLATION_IDLE = "idle"
@@ -269,6 +316,265 @@ class TranslationRunner:
                 )
         return None
 
+    # -- user-memory-context-v1 assembly -----------------------------------
+    #
+    # Everything below is read-only prompt background gated on the
+    # ``user-memory-context-v1`` capability: it never locks a term, never
+    # skips the model and never changes a payload that predates the
+    # capability (no fields are added at all then).
+
+    def _termbase_entries(self) -> list[Mapping[str, Any]]:
+        getter = getattr(self.host, "termbase_entries", None)
+        if not callable(getter):
+            return []
+        try:
+            entries = getter()
+        except Exception:  # a broken local store must not stop a translation
+            return []
+        return [entry for entry in entries or () if isinstance(entry, Mapping)]
+
+    def _user_glossary_references(self, text: str, direction: str) -> list[dict[str, Any]]:
+        entries = self._termbase_entries()
+        if not entries or not text.strip():
+            return []
+        try:
+            matches = _match_termbase(entries, text, direction)  # type: ignore[arg-type]
+        except Exception:
+            return []
+        out: list[dict[str, Any]] = []
+        for match in matches.matches[:16]:
+            entry = match.entry
+            reference = {
+                "id": entry.get("id"),
+                "source": entry.get("source"),
+                "target": entry.get("target"),
+                "direction": entry.get("direction"),
+                "kind": entry.get("kind"),
+                "note": entry.get("note", "") or "",
+            }
+            if not all(isinstance(reference[key], str) and reference[key] for key in ("id", "source", "target", "direction", "kind")):
+                continue
+            out.append(reference)
+        return out
+
+    def _memory_references(self, text: str, direction: str) -> list[dict[str, Any]]:
+        memory = self.translation_memory
+        if memory is None or not memory.usable:
+            return []
+        if not text.strip() or len(text) > tm.SOURCE_SCALARS[1]:
+            return []
+        try:
+            terms_rev, game_ver = self._tm_provenance()
+        except Exception:
+            terms_rev, game_ver = None, None
+        try:
+            references = memory.select_tm_few_shot_references(
+                text,
+                direction,
+                current_terms_db_revision=terms_rev,
+                current_game_version=game_ver,
+            )
+        except Exception:
+            return []
+        return [dict(reference) for reference in references]
+
+    @staticmethod
+    def _trim_document_anchor(data: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Normalize an anchor-shaped mapping to the bounded wire shape."""
+        def _text(value: Any, limit: int) -> str:
+            return value[:limit].strip() if isinstance(value, str) else ""
+
+        topic = _text(data.get("topic"), knowledge.MAX_DOCUMENT_ANCHOR_TOPIC_SCALARS)
+        heading = _text(
+            data.get("section_heading"), knowledge.MAX_DOCUMENT_ANCHOR_HEADING_SCALARS
+        )
+        entities: list[str] = []
+        used = len(topic) + len(heading)
+        for raw in data.get("active_entities") or ():
+            if len(entities) >= knowledge.MAX_DOCUMENT_ANCHOR_ENTITIES:
+                break
+            entity = _text(raw, knowledge.MAX_DOCUMENT_ANCHOR_ENTITY_SCALARS)
+            if not entity or entity in entities:
+                continue
+            if used + len(entity) > knowledge.MAX_DOCUMENT_ANCHOR_BASE_SCALARS:
+                break
+            entities.append(entity)
+            used += len(entity)
+        renderings: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for raw_pair in data.get("established_renderings") or ():
+            if len(renderings) >= knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS:
+                break
+            if isinstance(raw_pair, Mapping):
+                pair = (raw_pair.get("source"), raw_pair.get("target"))
+            elif isinstance(raw_pair, (tuple, list)) and len(raw_pair) == 2:
+                pair = (raw_pair[0], raw_pair[1])
+            else:
+                continue
+            source = _text(pair[0], knowledge.MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS)
+            target = _text(pair[1], knowledge.MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS)
+            if not source or not target or source == target:
+                continue
+            key = (source.casefold(), target.casefold())
+            if key in seen:
+                continue
+            if used + len(source) + len(target) > knowledge.MAX_DOCUMENT_ANCHOR_SCALARS:
+                break
+            seen.add(key)
+            renderings.append({"source": source, "target": target})
+            used += len(source) + len(target)
+        if not topic and not heading and not entities and not renderings:
+            return None
+        return {
+            "topic": topic,
+            "section_heading": heading,
+            "active_entities": entities,
+            "established_renderings": renderings,
+        }
+
+    def _fallback_document_anchor(
+        self, segments: Sequence[str], index: int, established: Sequence[tuple[str, str]]
+    ) -> dict[str, Any]:
+        """Topic/heading-only anchor when Core's extractor is unavailable."""
+        heading_re = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$")
+        topic = ""
+        for segment in segments[:8]:
+            for line in segment.splitlines():
+                match = heading_re.match(line)
+                if match is not None and match.group(1) == "#":
+                    topic = match.group(2).strip()
+                    break
+            if topic:
+                break
+        if not topic:
+            for segment in segments[: min(index, 8)]:
+                for line in segment.splitlines():
+                    candidate = line.strip().lstrip("#").strip()
+                    if candidate:
+                        topic = candidate
+                        break
+                if topic:
+                    break
+        heading = ""
+        for segment in reversed(list(segments[:index])):
+            for line in reversed(segment.splitlines()):
+                match = heading_re.match(line)
+                if match is not None:
+                    heading = match.group(2).strip()
+                    break
+            if heading:
+                break
+        return {
+            "topic": topic,
+            "section_heading": heading,
+            "active_entities": (),
+            "established_renderings": tuple(established),
+        }
+
+    def _document_anchor(
+        self,
+        *,
+        segments: Sequence[str],
+        index: int,
+        established: Sequence[tuple[str, str]],
+    ) -> dict[str, Any] | None:
+        if not segments or not 0 <= index < len(segments):
+            return None
+        data: Any = None
+        try:
+            from wuwaterm.document_anchor import extract_document_anchor
+
+            anchor = extract_document_anchor(
+                list(segments), index, established_renderings=tuple(established)
+            )
+            data = anchor.as_prompt_dict()
+        except Exception:
+            data = self._fallback_document_anchor(segments, index, established)
+        return self._trim_document_anchor(data)
+
+    def _harvest_established(
+        self,
+        source_text: str,
+        target_text: str,
+        *,
+        direction: str,
+        references: knowledge.PromptReferences | None,
+        already: Sequence[tuple[str, str]],
+    ) -> tuple[tuple[str, str], ...]:
+        """Accumulate established renderings from one finished piece.
+
+        Prompt-reference pairs verified present on both sides (locked,
+        dictionary and personal terms) come first, then Core's deterministic
+        harvest (speaker labels, book-title spans, Title Case names); the
+        fallback below mirrors those evidence classes at a smaller scale.
+        First rendering per source wins; at most six pairs are kept.
+        """
+        accumulated: list[tuple[str, str]] = list(already)[:_ESTABLISHED_MAX_PAIRS]
+        seen = {source.casefold() for source, _target in accumulated}
+
+        def add(source: object, target: object) -> None:
+            if len(accumulated) >= _ESTABLISHED_MAX_PAIRS:
+                return
+            if not isinstance(source, str) or not isinstance(target, str):
+                return
+            src = source.strip()[:_ESTABLISHED_SIDE_SCALARS].strip()
+            tgt = target.strip()[:_ESTABLISHED_SIDE_SCALARS].strip()
+            if not src or not tgt or src == tgt:
+                return
+            key = src.casefold()
+            if key in seen:
+                return
+            seen.add(key)
+            accumulated.append((src, tgt))
+
+        official_pairs: list[tuple[str, str]] = []
+        if references is not None:
+            target_field = "zh" if direction == "zh" else "en"
+            for item in references.items:
+                if item.kind not in ("locked_term", "dictionary_reference", "user_glossary"):
+                    continue
+                target_side = item.zh if target_field == "zh" else item.en
+                if item.source and item.source in source_text and target_side and target_side in target_text:
+                    official_pairs.append((item.source, target_side))
+                    add(item.source, target_side)
+        try:
+            from wuwaterm.document_anchor import extract_established_renderings
+
+            harvested = extract_established_renderings(
+                source_text,
+                target_text,
+                official_pairs=tuple(official_pairs),
+                already_established=tuple(accumulated),
+            )
+            for pair in harvested:
+                add(pair[0], pair[1])
+            return tuple(accumulated)
+        except Exception:
+            pass
+        source_lines = source_text.splitlines()
+        target_lines = target_text.splitlines()
+        if len(source_lines) != len(target_lines):
+            return tuple(accumulated)
+        for src_line, tgt_line in zip(source_lines, target_lines, strict=True):
+            src_speaker = _SPEAKER_LINE_RE.match(src_line)
+            tgt_speaker = _SPEAKER_LINE_RE.match(tgt_line)
+            if src_speaker is not None and tgt_speaker is not None:
+                label = src_speaker.group(1).strip().strip("“”「」『』《》\"'").strip()
+                if label and not any(ch in label for ch in "，。；！？,.!?;"):
+                    add(label, tgt_speaker.group(1).strip().strip("“”「」『』《》\"'").strip())
+            src_books = [m.group(1).strip() for m in _BOOK_TITLE_RE.finditer(src_line)]
+            tgt_books = [m.group(1).strip() for m in _BOOK_TITLE_RE.finditer(tgt_line)]
+            if len(src_books) == 1 and len(tgt_books) == 1:
+                add(src_books[0], tgt_books[0])
+                continue
+            src_quoted = [m.group(1).strip() for m in _QUOTED_SPAN_RE.finditer(src_line)]
+            tgt_quoted = [m.group(1).strip() for m in _QUOTED_SPAN_RE.finditer(tgt_line)]
+            if len(src_quoted) == 1 and len(tgt_quoted) == 1 and (
+                _is_title_case_name(src_quoted[0]) or _is_title_case_name(tgt_quoted[0])
+            ):
+                add(src_quoted[0], tgt_quoted[0])
+        return tuple(accumulated)
+
     def _build_translation_context(
         self,
         *,
@@ -277,16 +583,43 @@ class TranslationRunner:
         retrieval_mode: str,
         before: dict[str, str] | None,
         precedents: list[dict[str, Any]],
+        memory_on: bool = False,
+        source_text: str = "",
+        direction: str = "",
+        segments: Sequence[str] = (),
+        segment_index: int | None = None,
+        established_renderings: Sequence[tuple[str, str]] = (),
     ) -> dict[str, Any] | None:
-        if not context_on:
+        if not context_on and not memory_on:
             return None
         ctx: dict[str, Any] = {}
-        if before is not None:
-            ctx["before"] = before
-        if precedents:
-            ctx["precedents"] = precedents
-        if knowledge_on:
-            ctx["retrieval_mode"] = retrieval_mode
+        if context_on:
+            if before is not None:
+                ctx["before"] = before
+            if precedents:
+                ctx["precedents"] = precedents
+            if knowledge_on:
+                ctx["retrieval_mode"] = retrieval_mode
+        if memory_on:
+            # Personal termbase and confirmed memory are assembled per piece:
+            # matches are against this piece's source text only. The anchor
+            # carries whatever earlier pieces of this run established.
+            glossary = self._user_glossary_references(source_text, direction) if source_text else []
+            if glossary:
+                ctx["user_glossary_references"] = glossary
+            memory_references = (
+                self._memory_references(source_text, direction) if source_text else []
+            )
+            if memory_references:
+                ctx["memory_references"] = memory_references
+            if segment_index is not None:
+                anchor = self._document_anchor(
+                    segments=segments,
+                    index=segment_index,
+                    established=tuple(established_renderings),
+                )
+                if anchor is not None:
+                    ctx["document_anchor"] = anchor
         return ctx or None
 
     def _translation_ui(self) -> None:
@@ -924,6 +1257,7 @@ class TranslationRunner:
             knowledge_on = knowledge.CAPABILITY_KNOWLEDGE_RETRIEVAL in capabilities
             prompt_refs_on = knowledge.CAPABILITY_PROMPT_REFERENCES in capabilities
             want_prompt_refs = prompt_refs_on and self._include_prompt_references()
+            memory_on = knowledge.CAPABILITY_USER_MEMORY_CONTEXT in capabilities
             retrieval_mode = self._retrieval_mode()
             payload = self._edits.payload
             candidates = (
@@ -932,6 +1266,7 @@ class TranslationRunner:
                 else []
             )
             doc_prompt_refs: list[knowledge.PromptReferences] = []
+            established: tuple[tuple[str, str], ...] = ()
             last_request_id: str | None = None
             last_kind = "llm"
             template = strings.MANUSCRIPT_TRANSLATE_RETRYING if run.retry else strings.MANUSCRIPT_TRANSLATING
@@ -948,6 +1283,17 @@ class TranslationRunner:
                     continue
                 ctx_previous = self._alignment.adjacent_before_context(payload, pairs, pair)
                 pair_source = run.source[pair.source.core_start:pair.source.core_end]
+                anchor_segments = [
+                    payload["source"][p.source.core_start:p.source.core_end] for p in pairs
+                ]
+                anchor_index = next(
+                    (
+                        index
+                        for index, candidate in enumerate(pairs)
+                        if candidate.source.core_start == pair.source.core_start
+                    ),
+                    None,
+                )
                 pieces = segment_text(pair_source, SEGMENT_LIMIT)
                 self.host.report_status(template.format(index=run.batch_done + 1, total=run.batch_total))
                 translated_parts: list[str] = []
@@ -977,6 +1323,12 @@ class TranslationRunner:
                         retrieval_mode=retrieval_mode,
                         before=before,
                         precedents=precedents,
+                        memory_on=memory_on,
+                        source_text=core,
+                        direction=run.direction,
+                        segments=anchor_segments,
+                        segment_index=anchor_index,
+                        established_renderings=established,
                     )
                     run.tm_model_calls += 1
                     result = await self._call_translate(
@@ -999,6 +1351,14 @@ class TranslationRunner:
                     if isinstance(refs, knowledge.PromptReferences):
                         seg_prompt_refs.append(refs)
                         doc_prompt_refs.append(refs)
+                    if memory_on:
+                        established = self._harvest_established(
+                            core,
+                            result.text,
+                            direction=run.direction,
+                            references=refs if isinstance(refs, knowledge.PromptReferences) else None,
+                            already=established,
+                        )
                 if generation != self.translate_generation:
                     return
                 if not self.translation_basis_unchanged(run):
@@ -1126,6 +1486,7 @@ class TranslationRunner:
             knowledge_on = knowledge.CAPABILITY_KNOWLEDGE_RETRIEVAL in capabilities
             prompt_refs_on = knowledge.CAPABILITY_PROMPT_REFERENCES in capabilities
             want_prompt_refs = prompt_refs_on and self._include_prompt_references()
+            memory_on = knowledge.CAPABILITY_USER_MEMORY_CONTEXT in capabilities
             retrieval_mode = self._retrieval_mode()
             payload = self._edits.payload
             candidates = (
@@ -1133,6 +1494,37 @@ class TranslationRunner:
                 if context_on and self.host.precedents_selected()
                 else []
             )
+            # Anchor segments: the manuscript's pairs when this run has one,
+            # otherwise this run's own piece cores (whole-text / tail runs).
+            if pair is not None:
+                anchor_pairs = self._alignment.current_pairs(payload)
+                anchor_segments = [
+                    payload["source"][p.source.core_start:p.source.core_end]
+                    for p in anchor_pairs
+                ]
+                anchor_index = next(
+                    (
+                        index
+                        for index, candidate in enumerate(anchor_pairs)
+                        if candidate.source.core_start == pair.source.core_start
+                    ),
+                    None,
+                )
+                piece_anchor_indexes: dict[int, int] = {}
+            else:
+                anchor_segments = [
+                    text[piece.core_start:piece.core_end]
+                    for piece in pieces
+                    if piece.core_end > piece.core_start
+                ]
+                anchor_index = None
+                piece_anchor_indexes = {}
+                ordinal = 0
+                for piece_position, piece in enumerate(pieces):
+                    if piece.core_end > piece.core_start:
+                        piece_anchor_indexes[piece_position] = ordinal
+                        ordinal += 1
+            established: tuple[tuple[str, str], ...] = ()
             collected_refs: list[knowledge.PromptReferences] = []
             last_request_id: str | None = None
             last_kind = "llm"
@@ -1161,6 +1553,16 @@ class TranslationRunner:
                     retrieval_mode=retrieval_mode,
                     before=before,
                     precedents=precedents,
+                    memory_on=memory_on,
+                    source_text=core,
+                    direction=run.direction,
+                    segments=anchor_segments,
+                    segment_index=(
+                        anchor_index
+                        if pair is not None
+                        else piece_anchor_indexes.get(position)
+                    ),
+                    established_renderings=established,
                 )
                 result = await self._call_translate(
                     core,
@@ -1178,6 +1580,14 @@ class TranslationRunner:
                 refs = getattr(result, "prompt_references", None)
                 if isinstance(refs, knowledge.PromptReferences):
                     collected_refs.append(refs)
+                if memory_on:
+                    established = self._harvest_established(
+                        core,
+                        result.text,
+                        direction=run.direction,
+                        references=refs if isinstance(refs, knowledge.PromptReferences) else None,
+                        already=established,
+                    )
         except ClientError as exc:
             if generation == self.translate_generation:
                 if exc.code == ERROR_CANCELLED:

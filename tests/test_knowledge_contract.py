@@ -460,6 +460,189 @@ def test_retrieval_mode_allows_auto_lexical_off_and_rejects_hybrid() -> None:
     assert sent == [], "hybrid retrieval_mode must be rejected before any request is sent"
 
 
+# -- user-memory-context-v1 context validation ---------------------------
+
+
+def test_translation_context_validates_user_memory_fields() -> None:
+    out = knowledge.validate_translation_context(
+        {
+            "user_glossary_references": [
+                {
+                    "id": "term-1",
+                    "source": "今汐",
+                    "target": "Jinhsi",
+                    "direction": "en",
+                    "kind": "preferred_term",
+                    "note": "多用此译",
+                }
+            ],
+            "document_anchor": {
+                "topic": "今州",
+                "section_heading": "令尹",
+                "active_entities": ["今汐"],
+                "established_renderings": [{"source": "岁主", "target": "Sentinel"}],
+            },
+            "memory_references": [
+                {"source": "开门", "target": "Open the door", "match_kind": "similar"}
+            ],
+        }
+    )
+    assert out["user_glossary_references"][0]["target"] == "Jinhsi"
+    assert out["document_anchor"]["established_renderings"] == [
+        {"source": "岁主", "target": "Sentinel"}
+    ]
+    assert out["memory_references"][0]["match_kind"] == "similar"
+
+    glossary_entry = {
+        "id": "t",
+        "source": "词",
+        "target": "Word",
+        "direction": "en",
+        "kind": "preferred_term",
+    }
+    with pytest.raises(ValueError, match="user_glossary_references"):
+        knowledge.validate_translation_context(
+            {"user_glossary_references": [dict(glossary_entry) for _ in range(17)]}
+        )
+    with pytest.raises(ValueError, match="kind"):
+        knowledge.validate_translation_context(
+            {"user_glossary_references": [{**glossary_entry, "kind": "official"}]}
+        )
+    with pytest.raises(ValueError, match="document_anchor"):
+        knowledge.validate_translation_context(
+            {
+                "document_anchor": {
+                    "topic": "题" * 120,
+                    "section_heading": "节" * 120,
+                    "active_entities": ["实" * 60, "体" * 60],
+                }
+            }
+        )
+    with pytest.raises(ValueError, match="established_renderings"):
+        knowledge.validate_translation_context(
+            {
+                "document_anchor": {
+                    "established_renderings": [{"source": "源" * 61, "target": "Target"}]
+                }
+            }
+        )
+    with pytest.raises(ValueError, match="memory_references"):
+        knowledge.validate_translation_context(
+            {
+                "memory_references": [
+                    {"source": "源" * 400, "target": "目" * 400, "match_kind": "similar"},
+                    {"source": "源" * 400, "target": "目" * 400, "match_kind": "masked"},
+                ]
+            }
+        )
+
+
+def test_prompt_references_accept_user_glossary_and_memory_kinds() -> None:
+    payload = _prompt_references_payload()
+    payload["items"] = [
+        {
+            "kind": "user_glossary",
+            "source": "今汐",
+            "zh": "今汐",
+            "en": "Jinhsi",
+            "category": "preferred_term",
+            "entity_id": "term-1",
+            "entity_type": None,
+            "trust_tier": None,
+            "retrieval_channel": None,
+            "gloss": "多用此译",
+            "call_indexes": [0],
+        },
+        {
+            "kind": "memory_reference",
+            "source": "开门",
+            "zh": "开门",
+            "en": "Open the door",
+            "category": "similar",
+            "entity_id": None,
+            "entity_type": None,
+            "trust_tier": None,
+            "retrieval_channel": None,
+            "gloss": None,
+            "call_indexes": [0],
+        },
+    ]
+    parsed = knowledge.PromptReferences.from_json(payload)
+    grouped = parsed.items_by_kind()
+    assert len(grouped["user_glossary"]) == 1
+    assert len(grouped["memory_reference"]) == 1
+
+
+def test_api_translate_strips_user_memory_fields_without_the_capability() -> None:
+    memory_context = {
+        "retrieval_mode": "auto",
+        "user_glossary_references": [
+            {
+                "id": "term-1",
+                "source": "今汐",
+                "target": "Jinhsi",
+                "direction": "en",
+                "kind": "preferred_term",
+                "note": "",
+            }
+        ],
+        "memory_references": [{"source": "开门", "target": "Open", "match_kind": "masked"}],
+    }
+
+    def capabilities_handler(caps: list[str]):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/capabilities":
+                return httpx.Response(
+                    200,
+                    json={"api_version": "v1", "capabilities": caps, "request_id": "req-caps"},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "kind": "llm",
+                    "text": "Jinhsi",
+                    "direction": "en",
+                    "dictionary_miss": False,
+                    "request_id": "req-tr",
+                },
+            )
+
+        return handler
+
+    # Older server: the capability list lacks user-memory-context-v1.
+    sent_old: list[dict[str, Any]] = []
+
+    def old_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/translations":
+            sent_old.append(json.loads(request.content))
+        return capabilities_handler(["translation-context-v1"])(request)
+
+    async def old_scenario(client: ApiClient) -> None:
+        await client.get_capabilities()
+        await client.translate("今汐", to="en", context=dict(memory_context))
+
+    _run(_client(old_handler), old_scenario)
+    assert sent_old[-1]["context"] == {"retrieval_mode": "auto"}
+
+    # Newer server: the fields pass through once the capability is listed.
+    sent_new: list[dict[str, Any]] = []
+
+    def new_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/translations":
+            sent_new.append(json.loads(request.content))
+        return capabilities_handler(["translation-context-v1", "user-memory-context-v1"])(
+            request
+        )
+
+    async def new_scenario(client: ApiClient) -> None:
+        await client.get_capabilities()
+        await client.translate("今汐", to="en", context=dict(memory_context))
+
+    _run(_client(new_handler), new_scenario)
+    assert sent_new[-1]["context"]["user_glossary_references"][0]["source"] == "今汐"
+    assert sent_new[-1]["context"]["memory_references"][0]["match_kind"] == "masked"
+
+
 # -- ApiClient.query_knowledge & 503 handling ------------------------------
 
 
@@ -646,6 +829,87 @@ def test_merge_prompt_references_and_stale_detection() -> None:
     assert record.is_stale(source_text="今汐。", target_text="Jinhsi", document_revision=3)
     assert record.is_stale(source_text="今汐", target_text="Jinhsi!", document_revision=3)
     assert record.is_stale(source_text="今汐", target_text="Jinhsi", document_revision=4)
+
+
+# -- TranslationRunner user-memory-context assembly ------------------------
+
+
+def test_translation_runner_assembles_user_memory_context_and_harvests() -> None:
+    from types import SimpleNamespace
+
+    from wuwaterm_client.services.translation_runner import TranslationRunner
+
+    host = SimpleNamespace(
+        termbase_entries=lambda: [
+            {
+                "id": "term-1",
+                "source": "今汐",
+                "target": "Jinhsi",
+                "direction": "en",
+                "kind": "preferred_term",
+                "note": "",
+            }
+        ]
+    )
+    runner = TranslationRunner(
+        get_api_client=lambda: None,
+        host=host,
+        edits=None,
+        alignment=None,
+        translation_memory=None,
+        tm_provenance=lambda: (None, None),
+        refresh_identity=lambda: None,
+        set_capabilities=lambda caps: None,
+        structure_known_unavailable=lambda: False,
+        start_structure_check=lambda **kwargs: False,
+        note_structure_progress=lambda text: None,
+    )
+    segments = ["# 今州指南\n今汐登场。", "今汐走进酒馆。"]
+    ctx = runner._build_translation_context(
+        context_on=True,
+        knowledge_on=False,
+        retrieval_mode="auto",
+        before=None,
+        precedents=[],
+        memory_on=True,
+        source_text="今汐走进酒馆。",
+        direction="en",
+        segments=segments,
+        segment_index=1,
+        established_renderings=(("岁主", "Sentinel"),),
+    )
+    assert ctx is not None
+    assert ctx["user_glossary_references"][0]["source"] == "今汐"
+    assert ctx["document_anchor"]["topic"] == "今州指南"
+    assert ctx["document_anchor"]["established_renderings"] == [
+        {"source": "岁主", "target": "Sentinel"}
+    ]
+    assert "memory_references" not in ctx  # no memory attached to this runner
+
+    legacy = runner._build_translation_context(
+        context_on=True,
+        knowledge_on=False,
+        retrieval_mode="auto",
+        before={"source": "前文", "target": "Before"},
+        precedents=[],
+        source_text="今汐走进酒馆。",
+        direction="en",
+        segments=segments,
+        segment_index=1,
+    )
+    assert legacy == {"before": {"source": "前文", "target": "Before"}}
+
+    payload = _prompt_references_payload()
+    payload["items"] = payload["items"][:1]  # locked 今汐 -> Jinhsi
+    refs = knowledge.PromptReferences.from_json(payload)
+    harvested = runner._harvest_established(
+        "今汐：我们走。",
+        "Jinhsi: Let's go.",
+        direction="en",
+        references=refs,
+        already=(),
+    )
+    assert ("今汐", "Jinhsi") in harvested
 
 
 # -- TranslationRunner capability-gated retrieval_mode & prompt_references -

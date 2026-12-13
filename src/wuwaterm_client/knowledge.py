@@ -27,6 +27,7 @@ from typing import Any, Literal
 
 CAPABILITY_KNOWLEDGE_RETRIEVAL = "knowledge-retrieval-v1"
 CAPABILITY_PROMPT_REFERENCES = "prompt-references-v1"
+CAPABILITY_USER_MEMORY_CONTEXT = "user-memory-context-v1"
 
 KNOWLEDGE_QUERY_MODE: Literal["lexical"] = "lexical"
 
@@ -57,6 +58,8 @@ PROMPT_REFERENCE_KINDS: tuple[str, ...] = (
     "locked_term",
     "dictionary_reference",
     "domain_knowledge",
+    "user_glossary",
+    "memory_reference",
 )
 PROMPT_CALL_ATTEMPT_KINDS: tuple[str, ...] = (
     "initial",
@@ -78,6 +81,35 @@ MAX_CONTEXT_EN_SCALARS = 320
 MAX_RELATIONS_PER_HIT = 3
 MAX_PROMPT_REFERENCE_CALLS = 64
 MAX_PROMPT_REFERENCE_ITEMS = 128
+# user-memory-context-v1 bounds, aligned with Core's schemas.py:
+# user glossary references (at most 16, per-field scalar caps).
+MAX_USER_GLOSSARY_REFERENCES = 16
+MAX_GLOSSARY_ID_SCALARS = 64
+MAX_GLOSSARY_SOURCE_SCALARS = 120
+MAX_GLOSSARY_TARGET_SCALARS = 160
+MAX_GLOSSARY_NOTE_SCALARS = 160
+USER_GLOSSARY_DIRECTIONS: tuple[str, ...] = ("en", "zh")
+USER_GLOSSARY_KINDS: tuple[str, ...] = (
+    "community_term",
+    "preferred_term",
+    "do_not_translate",
+)
+# document_anchor: topic/heading/entities share a 280-scalar base budget;
+# established_renderings bring the total budget to 420 scalars.
+MAX_DOCUMENT_ANCHOR_TOPIC_SCALARS = 120
+MAX_DOCUMENT_ANCHOR_HEADING_SCALARS = 120
+MAX_DOCUMENT_ANCHOR_ENTITY_SCALARS = 60
+MAX_DOCUMENT_ANCHOR_ENTITIES = 8
+MAX_DOCUMENT_ANCHOR_RENDERINGS = 6
+MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS = 60
+MAX_DOCUMENT_ANCHOR_BASE_SCALARS = 280
+MAX_DOCUMENT_ANCHOR_SCALARS = 420
+# memory_references: at most 3 confirmed pairs, <=400 scalars per side and
+# <=1200 scalars across the whole list on this client.
+MAX_MEMORY_REFERENCES = 3
+MAX_MEMORY_REFERENCE_SIDE_SCALARS = 400
+MAX_MEMORY_REFERENCES_SCALARS = 1200
+MEMORY_REFERENCE_MATCH_KINDS: tuple[str, ...] = ("similar", "normalized", "masked")
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -151,7 +183,23 @@ _PROMPT_ITEM_KEYS = frozenset(
         "call_indexes",
     }
 )
-_TRANSLATION_CONTEXT_KEYS = frozenset({"before", "precedents", "retrieval_mode"})
+_TRANSLATION_CONTEXT_KEYS = frozenset(
+    {
+        "before",
+        "precedents",
+        "retrieval_mode",
+        "user_glossary_references",
+        "document_anchor",
+        "memory_references",
+    }
+)
+_USER_GLOSSARY_KEYS = frozenset({"id", "source", "target", "direction", "kind", "note"})
+_USER_GLOSSARY_REQUIRED_KEYS = _USER_GLOSSARY_KEYS - {"note"}
+_DOCUMENT_ANCHOR_KEYS = frozenset(
+    {"topic", "section_heading", "active_entities", "established_renderings"}
+)
+_RENDERING_KEYS = frozenset({"source", "target"})
+_MEMORY_REFERENCE_KEYS = frozenset({"source", "target", "match_kind"})
 
 
 # -- Primitive wire guards -------------------------------------------------
@@ -241,8 +289,129 @@ def validate_retrieval_mode(mode: Any) -> str:
     return _require_enum(mode, TRANSLATION_RETRIEVAL_MODES, "retrieval_mode")
 
 
+def _validated_user_glossary_references(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list) or len(value) > MAX_USER_GLOSSARY_REFERENCES:
+        raise ValueError("user_glossary_references must be a list of at most 16 entries")
+    out: list[dict[str, Any]] = []
+    for index, item in enumerate(value):
+        name = f"user_glossary_references[{index}]"
+        obj = _require_mapping(item, name)
+        keys = set(obj.keys())
+        if not _USER_GLOSSARY_REQUIRED_KEYS.issubset(keys) or not keys.issubset(_USER_GLOSSARY_KEYS):
+            raise ValueError(f"{name} has unexpected or missing keys")
+        out.append(
+            {
+                "id": _require_non_blank(obj["id"], f"{name}.id", MAX_GLOSSARY_ID_SCALARS),
+                "source": _require_non_blank(
+                    obj["source"], f"{name}.source", MAX_GLOSSARY_SOURCE_SCALARS
+                ),
+                "target": _require_non_blank(
+                    obj["target"], f"{name}.target", MAX_GLOSSARY_TARGET_SCALARS
+                ),
+                "direction": _require_enum(
+                    obj["direction"], USER_GLOSSARY_DIRECTIONS, f"{name}.direction"
+                ),
+                "kind": _require_enum(obj["kind"], USER_GLOSSARY_KINDS, f"{name}.kind"),
+                "note": _require_no_control(
+                    obj.get("note", ""), f"{name}.note", MAX_GLOSSARY_NOTE_SCALARS
+                ),
+            }
+        )
+    return out
+
+
+def _validated_document_anchor(value: Any) -> dict[str, Any]:
+    obj = _require_mapping(value, "document_anchor")
+    if not set(obj.keys()).issubset(_DOCUMENT_ANCHOR_KEYS):
+        raise ValueError("document_anchor has unexpected keys")
+    topic = _require_no_control(
+        obj.get("topic", ""), "document_anchor.topic", MAX_DOCUMENT_ANCHOR_TOPIC_SCALARS
+    )
+    heading = _require_no_control(
+        obj.get("section_heading", ""),
+        "document_anchor.section_heading",
+        MAX_DOCUMENT_ANCHOR_HEADING_SCALARS,
+    )
+    raw_entities = obj.get("active_entities", [])
+    if not isinstance(raw_entities, list) or len(raw_entities) > MAX_DOCUMENT_ANCHOR_ENTITIES:
+        raise ValueError("document_anchor.active_entities must be a list of at most 8 entries")
+    entities = [
+        _require_no_control(
+            entity, "document_anchor.active_entities[]", MAX_DOCUMENT_ANCHOR_ENTITY_SCALARS
+        )
+        for entity in raw_entities
+    ]
+    raw_renderings = obj.get("established_renderings", [])
+    if (
+        not isinstance(raw_renderings, list)
+        or len(raw_renderings) > MAX_DOCUMENT_ANCHOR_RENDERINGS
+    ):
+        raise ValueError("document_anchor.established_renderings must be a list of at most 6 pairs")
+    renderings: list[dict[str, Any]] = []
+    for index, pair in enumerate(raw_renderings):
+        name = f"document_anchor.established_renderings[{index}]"
+        pair_obj = _require_exact_keys(pair, _RENDERING_KEYS, name)
+        renderings.append(
+            {
+                "source": _require_non_blank(
+                    pair_obj["source"], f"{name}.source", MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS
+                ),
+                "target": _require_non_blank(
+                    pair_obj["target"], f"{name}.target", MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS
+                ),
+            }
+        )
+    base_scalars = len(topic) + len(heading) + sum(len(entity) for entity in entities)
+    if base_scalars > MAX_DOCUMENT_ANCHOR_BASE_SCALARS:
+        raise ValueError("document_anchor base fields exceed 280 scalars in total")
+    total_scalars = base_scalars + sum(
+        len(pair["source"]) + len(pair["target"]) for pair in renderings
+    )
+    if total_scalars > MAX_DOCUMENT_ANCHOR_SCALARS:
+        raise ValueError("document_anchor exceeds 420 scalars in total")
+    return {
+        "topic": topic,
+        "section_heading": heading,
+        "active_entities": entities,
+        "established_renderings": renderings,
+    }
+
+
+def _validated_memory_references(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list) or len(value) > MAX_MEMORY_REFERENCES:
+        raise ValueError("memory_references must be a list of at most 3 entries")
+    out: list[dict[str, Any]] = []
+    total = 0
+    for index, item in enumerate(value):
+        name = f"memory_references[{index}]"
+        obj = _require_exact_keys(item, _MEMORY_REFERENCE_KEYS, name)
+        entry = {
+            "source": _require_non_blank(
+                obj["source"], f"{name}.source", MAX_MEMORY_REFERENCE_SIDE_SCALARS
+            ),
+            "target": _require_non_blank(
+                obj["target"], f"{name}.target", MAX_MEMORY_REFERENCE_SIDE_SCALARS
+            ),
+            "match_kind": _require_enum(
+                obj["match_kind"], MEMORY_REFERENCE_MATCH_KINDS, f"{name}.match_kind"
+            ),
+        }
+        total += len(entry["source"]) + len(entry["target"])
+        out.append(entry)
+    if total > MAX_MEMORY_REFERENCES_SCALARS:
+        raise ValueError("memory_references exceed 1200 scalars in total")
+    return out
+
+
 def validate_translation_context(context: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate and copy a translation ``context`` payload before sending."""
+    """Validate and copy a translation ``context`` payload before sending.
+
+    The ``user-memory-context-v1`` fields (``user_glossary_references``,
+    ``document_anchor``, ``memory_references``) are checked against the same
+    bounds Core's schemas enforce, so a malformed local payload fails here
+    instead of at the server. ``before``/``precedents`` keep their existing
+    pass-through validation.
+    """
     if not isinstance(context, Mapping):
         raise ValueError("context must be a mapping")
     unknown = set(context.keys()) - _TRANSLATION_CONTEXT_KEYS
@@ -251,6 +420,14 @@ def validate_translation_context(context: Mapping[str, Any]) -> dict[str, Any]:
     out = dict(context)
     if "retrieval_mode" in out and out["retrieval_mode"] is not None:
         out["retrieval_mode"] = validate_retrieval_mode(out["retrieval_mode"])
+    if "user_glossary_references" in out:
+        out["user_glossary_references"] = _validated_user_glossary_references(
+            out["user_glossary_references"]
+        )
+    if "document_anchor" in out and out["document_anchor"] is not None:
+        out["document_anchor"] = _validated_document_anchor(out["document_anchor"])
+    if "memory_references" in out:
+        out["memory_references"] = _validated_memory_references(out["memory_references"])
     return out
 
 
@@ -683,6 +860,20 @@ class PromptReferenceItem:
             category = _require_nullable_non_blank(category, "category", 256)
             if any(v is not None for v in (entity_id, entity_type, trust_tier, retrieval_channel, gloss)):
                 raise ValueError("dictionary_reference item must leave knowledge metadata null")
+        elif kind == "user_glossary":
+            category = _require_enum(category, USER_GLOSSARY_KINDS, "category")
+            entity_id = _require_non_blank(entity_id, "entity_id", MAX_GLOSSARY_ID_SCALARS)
+            if any(v is not None for v in (entity_type, trust_tier, retrieval_channel)):
+                raise ValueError("user_glossary item must leave knowledge metadata null")
+            if gloss is not None:
+                gloss = _require_safe_text(gloss, "gloss", MAX_GLOSSARY_NOTE_SCALARS)
+        elif kind == "memory_reference":
+            category = _require_enum(category, MEMORY_REFERENCE_MATCH_KINDS, "category")
+            if any(
+                v is not None
+                for v in (entity_id, entity_type, trust_tier, retrieval_channel, gloss)
+            ):
+                raise ValueError("memory_reference item must leave knowledge metadata null")
         else:
             if category is not None:
                 raise ValueError("domain_knowledge item must leave category null")

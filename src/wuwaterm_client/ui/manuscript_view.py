@@ -194,13 +194,17 @@ class ManuscriptView(TermReportMixin, QWidget):
         """
         self._recovery_path = recovery_path
         # The person's own terms: a local reference list. It is read for the
-        # source text on screen and never reaches a request, a review or a
-        # manuscript file.
+        # source text on screen, and — only when the server lists
+        # user-memory-context-v1 — matched entries ride along on a
+        # translation request as non-binding references. It never reaches a
+        # review or a manuscript file.
         self._termbase_store = termbase_store if termbase_store is not None else TermbaseStore()
         # Confirmed translations, read for the segment at the caret. None means
         # this workbench was opened without one: the panel then says so and
-        # nothing is read or written. It reaches no request and no file either,
-        # and only the person's own confirmation puts text into it.
+        # nothing is read or written. Under the same capability gate a few
+        # confirmed pairs may ride along as read-only style references; they
+        # reach no file, and only the person's own confirmation puts text
+        # into the memory.
         self._translation_memory = translation_memory
         self._tm_fill_plan: list[tuple[int, int, str, int, int]] = []
         self._my_terms_timer = QTimer(self)

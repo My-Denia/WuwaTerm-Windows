@@ -102,7 +102,7 @@ def test_knowledge_result_is_projected_into_the_wire_shape() -> None:
                     evidence_kind="surface",
                     matched_spans=((0, 2),),
                     graph_boosted=False,
-                    anchor_entity_ids=("faction:midnight-rangers",),
+                    anchor_entity_ids=(),
                 ),
                 contexts=(
                     SimpleNamespace(
@@ -131,7 +131,11 @@ def test_knowledge_result_is_projected_into_the_wire_shape() -> None:
         decision_reason="matched",
     )
 
-    payload = LocalCoreClient._knowledge_payload(result)
+    # The adapter now sends Core's shared #513 projection, not a local copy:
+    # the dict it produces must pass this client's own wire validator.
+    from wuwaterm.application import project_knowledge_query_result
+
+    payload = project_knowledge_query_result(result, request_id="local-test")
     parsed = KnowledgeQueryResponse.from_json(payload, query="忌炎", top_k=5)
 
     assert parsed.knowledge_revision == "b" * 64
@@ -291,8 +295,10 @@ def test_dictionary_lookup_meta_and_identity_through_the_real_core(tmp_path: Pat
     assert len(identity.revision) == 64 and identity.revision == identity.revision.lower()
     assert "structure-check-v1" in capabilities
     assert "targeted-review-v1" in capabilities and "targeted-repair-v1" in capabilities
-    # Not announced: nothing this adapter can actually serve.
-    assert "prompt-references-v1" not in capabilities
+    # Announced only when this adapter can actually serve it: prompt
+    # references need no model, user-memory-context-v1 does.
+    assert "prompt-references-v1" in capabilities
+    assert "user-memory-context-v1" not in capabilities
     assert "protected-translation-v1" not in capabilities
     assert "knowledge-retrieval-v1" not in capabilities
 
@@ -342,6 +348,86 @@ def test_exact_dictionary_translation_needs_no_model(tmp_path: Path) -> None:
 
     assert exact.text == "Jinzhou"
     assert exact.direction == "en"
+
+
+def test_direct_translate_returns_prompt_references_only_when_requested(tmp_path: Path) -> None:
+    """Direct mode mirrors the HTTP route: references only on request."""
+    client = _dictionary_client(tmp_path)
+
+    async def exercise():
+        plain = await client.translate("今州", to="en")
+        with_refs = await client.translate("今州", to="en", include_prompt_references=True)
+        await client.aclose()
+        return plain, with_refs
+
+    plain, with_refs = asyncio.run(exercise())
+
+    assert plain.prompt_references is None
+    assert with_refs.prompt_references is not None
+    assert with_refs.text == "Jinzhou"
+
+
+def test_direct_capabilities_announce_user_memory_only_with_a_model(tmp_path: Path) -> None:
+    from wuwaterm_client.services.dictionary_bootstrap import DictionarySnapshot
+
+    terms_db = tmp_path / "data" / "revisions" / "test" / "terms.db"
+    _write_terms_db(terms_db)
+    snapshot = DictionarySnapshot(
+        state="ready_terms_only", revision="test", terms_db=terms_db
+    )
+    client = LocalCoreClient(
+        ClientConfig(
+            mode="direct",
+            llm_base_url="https://models.example.invalid/v1",
+            llm_model="test-model",
+        ),
+        bootstrap=_StaticBootstrap(snapshot),  # type: ignore[arg-type]
+        llm_key_reader=lambda *, origin: "sk-test",
+    )
+
+    async def exercise():
+        capabilities = await client.get_capabilities()
+        await client.aclose()
+        return capabilities
+
+    capabilities = asyncio.run(exercise())
+    assert "user-memory-context-v1" in capabilities
+    assert "prompt-references-v1" in capabilities
+
+
+def test_direct_translation_context_maps_the_user_memory_fields(tmp_path: Path) -> None:
+    client = _client(tmp_path)
+    context = client._translation_context(
+        {
+            "before": {"source": "前文", "target": "Before"},
+            "user_glossary_references": [
+                {
+                    "id": "term-1",
+                    "source": "今汐",
+                    "target": "Jinhsi",
+                    "direction": "en",
+                    "kind": "preferred_term",
+                    "note": "",
+                }
+            ],
+            "document_anchor": {
+                "topic": "今州",
+                "section_heading": "",
+                "active_entities": ["今汐"],
+                "established_renderings": [{"source": "岁主", "target": "Sentinel"}],
+            },
+            "memory_references": [
+                {"source": "开门", "target": "Open the door", "match_kind": "similar"}
+            ],
+        }
+    )
+    assert context is not None
+    assert context.user_glossary_references[0].source == "今汐"
+    assert context.user_glossary_references[0].target == "Jinhsi"
+    assert context.document_anchor is not None
+    assert context.document_anchor.topic == "今州"
+    assert context.document_anchor.established_renderings == (("岁主", "Sentinel"),)
+    assert context.memory_references[0].match_kind == "similar"
 
 
 def test_the_model_path_without_a_model_is_an_error_not_a_passthrough(
