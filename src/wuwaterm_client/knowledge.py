@@ -28,6 +28,10 @@ from typing import Any, Literal
 CAPABILITY_KNOWLEDGE_RETRIEVAL = "knowledge-retrieval-v1"
 CAPABILITY_PROMPT_REFERENCES = "prompt-references-v1"
 CAPABILITY_USER_MEMORY_CONTEXT = "user-memory-context-v1"
+# The wider document anchor (Core v0.25.0, ADR 0026): a heading
+# breadcrumb, graded renderings and character profiles. Advertised only by a
+# backend that understands the fields; anything older gets the legacy shape.
+CAPABILITY_LONG_DOC_LEDGER = "long-doc-ledger-v1"
 
 KNOWLEDGE_QUERY_MODE: Literal["lexical"] = "lexical"
 
@@ -94,16 +98,32 @@ USER_GLOSSARY_KINDS: tuple[str, ...] = (
     "preferred_term",
     "do_not_translate",
 )
-# document_anchor: topic/heading/entities share a 280-scalar base budget;
-# established_renderings bring the total budget to 420 scalars.
+# document_anchor: topic/heading-or-path/entities share a 280-scalar base
+# budget. Core <= 0.24 capped the whole anchor at 420 scalars and 6 rendering
+# pairs; long-doc-ledger-v1 (Core 0.25, ADR 0026) raises the total to 720 and
+# the pair cap to 12, grades each rendering with an authority, and adds a
+# heading breadcrumb plus character profiles.
 MAX_DOCUMENT_ANCHOR_TOPIC_SCALARS = 120
 MAX_DOCUMENT_ANCHOR_HEADING_SCALARS = 120
+MAX_DOCUMENT_ANCHOR_PATH_SCALARS = 120
+MAX_DOCUMENT_ANCHOR_PATH_LEVELS = 3
 MAX_DOCUMENT_ANCHOR_ENTITY_SCALARS = 60
 MAX_DOCUMENT_ANCHOR_ENTITIES = 8
-MAX_DOCUMENT_ANCHOR_RENDERINGS = 6
+MAX_DOCUMENT_ANCHOR_RENDERINGS = 12
 MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS = 60
 MAX_DOCUMENT_ANCHOR_BASE_SCALARS = 280
-MAX_DOCUMENT_ANCHOR_SCALARS = 420
+MAX_DOCUMENT_ANCHOR_SCALARS = 720
+MAX_DOCUMENT_ANCHOR_ENTITY_PROFILES = 6
+MAX_DOCUMENT_ANCHOR_ENTITY_PROFILE_SCALARS = 180
+MAX_DOCUMENT_ANCHOR_PROFILE_ADDRESS_SCALARS = 24
+RENDERING_AUTHORITIES: tuple[str, ...] = ("human", "auto")
+RENDERING_AUTHORITY_HUMAN = "human"
+RENDERING_AUTHORITY_AUTO = "auto"
+ENTITY_PROFILE_PRONOUNS: tuple[str, ...] = ("", "he", "she", "it", "they")
+# The pre-long-doc-ledger-v1 anchor shape, still spoken by Core <= 0.24 and
+# by any backend that does not advertise the capability.
+MAX_DOCUMENT_ANCHOR_RENDERINGS_LEGACY = 6
+MAX_DOCUMENT_ANCHOR_SCALARS_LEGACY = 420
 # memory_references: at most 3 confirmed pairs, <=400 scalars per side and
 # <=1200 scalars across the whole list on this client.
 MAX_MEMORY_REFERENCES = 3
@@ -196,9 +216,17 @@ _TRANSLATION_CONTEXT_KEYS = frozenset(
 _USER_GLOSSARY_KEYS = frozenset({"id", "source", "target", "direction", "kind", "note"})
 _USER_GLOSSARY_REQUIRED_KEYS = _USER_GLOSSARY_KEYS - {"note"}
 _DOCUMENT_ANCHOR_KEYS = frozenset(
-    {"topic", "section_heading", "active_entities", "established_renderings"}
+    {
+        "topic",
+        "section_heading",
+        "section_path",
+        "active_entities",
+        "established_renderings",
+        "entity_profiles",
+    }
 )
-_RENDERING_KEYS = frozenset({"source", "target"})
+_RENDERING_KEYS = frozenset({"source", "target", "authority"})
+_ENTITY_PROFILE_KEYS = frozenset({"name", "rendering", "pronoun", "address"})
 _MEMORY_REFERENCE_KEYS = frozenset({"source", "target", "match_kind"})
 
 
@@ -344,6 +372,12 @@ def _validated_user_glossary_references(value: Any) -> list[dict[str, Any]]:
 
 
 def _validated_document_anchor(value: Any) -> dict[str, Any]:
+    """Validate every field either anchor contract can carry.
+
+    The union of both shapes is accepted here, with long-doc-ledger-v1's
+    wider bounds: which shape actually goes on the wire is decided by the
+    caller (``normalize_document_anchor``), not by this local guard.
+    """
     obj = _require_mapping(value, "document_anchor")
     if not set(obj.keys()).issubset(_DOCUMENT_ANCHOR_KEYS):
         raise ValueError("document_anchor has unexpected keys")
@@ -355,6 +389,19 @@ def _validated_document_anchor(value: Any) -> dict[str, Any]:
         "document_anchor.section_heading",
         MAX_DOCUMENT_ANCHOR_HEADING_SCALARS,
     )
+    raw_path = obj.get("section_path", [])
+    if not isinstance(raw_path, list) or len(raw_path) > MAX_DOCUMENT_ANCHOR_PATH_LEVELS:
+        raise ValueError("document_anchor.section_path must be a list of at most 3 levels")
+    section_path = [
+        _require_core_text(
+            level, "document_anchor.section_path[]", MAX_DOCUMENT_ANCHOR_HEADING_SCALARS
+        )
+        for level in raw_path
+    ]
+    if any(not level.strip() for level in section_path):
+        raise ValueError("document_anchor.section_path levels must not be blank")
+    if sum(len(level) for level in section_path) > MAX_DOCUMENT_ANCHOR_PATH_SCALARS:
+        raise ValueError("document_anchor.section_path exceeds 120 scalars in total")
     raw_entities = obj.get("active_entities", [])
     if not isinstance(raw_entities, list) or len(raw_entities) > MAX_DOCUMENT_ANCHOR_ENTITIES:
         raise ValueError("document_anchor.active_entities must be a list of at most 8 entries")
@@ -369,35 +416,271 @@ def _validated_document_anchor(value: Any) -> dict[str, Any]:
         not isinstance(raw_renderings, list)
         or len(raw_renderings) > MAX_DOCUMENT_ANCHOR_RENDERINGS
     ):
-        raise ValueError("document_anchor.established_renderings must be a list of at most 6 pairs")
+        raise ValueError("document_anchor.established_renderings must be a list of at most 12 pairs")
     renderings: list[dict[str, Any]] = []
     for index, pair in enumerate(raw_renderings):
         name = f"document_anchor.established_renderings[{index}]"
-        pair_obj = _require_exact_keys(pair, _RENDERING_KEYS, name)
-        renderings.append(
+        pair_obj = _require_mapping(pair, name)
+        if not {"source", "target"} <= set(pair_obj.keys()) or not set(
+            pair_obj.keys()
+        ) <= _RENDERING_KEYS:
+            raise ValueError(f"{name} has unexpected keys")
+        entry = {
+            "source": _require_core_non_blank(
+                pair_obj["source"], f"{name}.source", MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS
+            ),
+            "target": _require_core_non_blank(
+                pair_obj["target"], f"{name}.target", MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS
+            ),
+        }
+        if "authority" in pair_obj:
+            entry["authority"] = _require_enum(
+                pair_obj["authority"], RENDERING_AUTHORITIES, f"{name}.authority"
+            )
+        renderings.append(entry)
+    raw_profiles = obj.get("entity_profiles", [])
+    if (
+        not isinstance(raw_profiles, list)
+        or len(raw_profiles) > MAX_DOCUMENT_ANCHOR_ENTITY_PROFILES
+    ):
+        raise ValueError("document_anchor.entity_profiles must be a list of at most 6 entries")
+    profile_scalars = 0
+    profiles: list[dict[str, Any]] = []
+    for index, profile in enumerate(raw_profiles):
+        name = f"document_anchor.entity_profiles[{index}]"
+        profile_obj = _require_mapping(profile, name)
+        if not set(profile_obj.keys()) <= _ENTITY_PROFILE_KEYS or "name" not in profile_obj:
+            raise ValueError(f"{name} has unexpected keys")
+        profile_name = _require_core_non_blank(
+            profile_obj["name"], f"{name}.name", MAX_DOCUMENT_ANCHOR_ENTITY_SCALARS
+        )
+        rendering = _require_core_text(
+            profile_obj.get("rendering", ""),
+            f"{name}.rendering",
+            MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS,
+        )
+        pronoun = _require_enum(
+            profile_obj.get("pronoun", ""), ENTITY_PROFILE_PRONOUNS, f"{name}.pronoun"
+        )
+        address = _require_core_text(
+            profile_obj.get("address", ""),
+            f"{name}.address",
+            MAX_DOCUMENT_ANCHOR_PROFILE_ADDRESS_SCALARS,
+        )
+        if any(
+            value != value.strip() for value in (profile_name, rendering, address)
+        ):
+            raise ValueError(f"{name} fields must not have surrounding whitespace")
+        profile_scalars += len(profile_name) + len(rendering) + len(pronoun) + len(address)
+        profiles.append(
             {
-                "source": _require_core_non_blank(
-                    pair_obj["source"], f"{name}.source", MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS
-                ),
-                "target": _require_core_non_blank(
-                    pair_obj["target"], f"{name}.target", MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS
-                ),
+                key: value
+                for key, value in (
+                    ("name", profile_name),
+                    ("rendering", rendering),
+                    ("pronoun", pronoun),
+                    ("address", address),
+                )
+                if value
             }
         )
-    base_scalars = len(topic) + len(heading) + sum(len(entity) for entity in entities)
+    if profile_scalars > MAX_DOCUMENT_ANCHOR_ENTITY_PROFILE_SCALARS:
+        raise ValueError("document_anchor entity_profiles exceed 180 scalars in total")
+    base_scalars = (
+        len(topic) + len(heading) + sum(len(level) for level in section_path)
+        + sum(len(entity) for entity in entities)
+    )
     if base_scalars > MAX_DOCUMENT_ANCHOR_BASE_SCALARS:
         raise ValueError("document_anchor base fields exceed 280 scalars in total")
-    total_scalars = base_scalars + sum(
-        len(pair["source"]) + len(pair["target"]) for pair in renderings
+    total_scalars = (
+        base_scalars
+        + profile_scalars
+        + sum(len(pair["source"]) + len(pair["target"]) for pair in renderings)
     )
     if total_scalars > MAX_DOCUMENT_ANCHOR_SCALARS:
-        raise ValueError("document_anchor exceeds 420 scalars in total")
-    return {
+        raise ValueError("document_anchor exceeds 720 scalars in total")
+    out: dict[str, Any] = {
         "topic": topic,
-        "section_heading": heading,
         "active_entities": entities,
         "established_renderings": renderings,
     }
+    if section_path:
+        # The leaf of the breadcrumb is the heading itself; Core ignores one
+        # when the other is set, so only the more specific field is sent.
+        out["section_path"] = section_path
+    else:
+        out["section_heading"] = heading
+    if profiles:
+        out["entity_profiles"] = profiles
+    return out
+
+
+def _bounded_section_path(value: Any) -> list[str]:
+    """Clamp a heading breadcrumb exactly as Core's ``_bounded_path`` does."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    levels: list[str] = []
+    for item in value:
+        if len(levels) >= MAX_DOCUMENT_ANCHOR_PATH_LEVELS:
+            break
+        if not isinstance(item, str):
+            break
+        level = item[:MAX_DOCUMENT_ANCHOR_HEADING_SCALARS].strip()
+        if not level:
+            break
+        levels.append(level)
+    while len(levels) > 1 and (
+        sum(len(level) for level in levels) > MAX_DOCUMENT_ANCHOR_PATH_SCALARS
+    ):
+        levels.pop(0)
+    if len(levels) == 1:
+        levels[0] = levels[0][:MAX_DOCUMENT_ANCHOR_PATH_SCALARS]
+    return levels
+
+
+def _graded_renderings(value: Any) -> list[tuple[str, str, str]]:
+    """Merge raw renderings by source, human first, original order otherwise."""
+    merged: dict[str, tuple[str, str, str]] = {}
+    order: list[str] = []
+    for item in value or ():
+        if isinstance(item, Mapping):
+            source, target = item.get("source"), item.get("target")
+            authority = item.get("authority")
+        elif isinstance(item, (tuple, list)) and len(item) in (2, 3):
+            source, target = item[0], item[1]
+            authority = item[2] if len(item) == 3 else None
+        else:
+            continue
+        if not isinstance(source, str) or not isinstance(target, str):
+            continue
+        src = source[:MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS].strip()
+        tgt = target[:MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS].strip()
+        if not src or not tgt or src == tgt:
+            continue
+        grade = (
+            authority if authority in RENDERING_AUTHORITIES else RENDERING_AUTHORITY_AUTO
+        )
+        key = src.casefold()
+        existing = merged.get(key)
+        if existing is None:
+            merged[key] = (src, tgt, grade)
+            order.append(key)
+        elif grade == RENDERING_AUTHORITY_HUMAN and existing[2] != RENDERING_AUTHORITY_HUMAN:
+            # One source, one rendering: a human decision replaces an auto guess.
+            merged[key] = (src, tgt, grade)
+    order.sort(key=lambda key: 0 if merged[key][2] == RENDERING_AUTHORITY_HUMAN else 1)
+    return [merged[key] for key in order]
+
+
+def normalize_document_anchor(
+    data: Mapping[str, Any], *, long_doc: bool
+) -> dict[str, Any] | None:
+    """Project an anchor mapping onto one wire shape, with Core's exact bounds.
+
+    ``long_doc=True`` is the ``long-doc-ledger-v1`` shape (12 graded
+    renderings, a heading breadcrumb, character profiles, 720 scalars).
+    ``long_doc=False`` is the pre-ledger shape every older backend speaks
+    (6 pairs, 420 scalars, no authority, no breadcrumb, no profiles, and the
+    last breadcrumb level folded back into ``section_heading``). Both orders
+    put ``human`` renderings first, so a confirmed name is never squeezed out
+    by auto harvests. Returns ``None`` when nothing would be sent.
+    """
+
+    def _text(value: Any, limit: int) -> str:
+        return value[:limit].strip() if isinstance(value, str) else ""
+
+    topic = _text(data.get("topic"), MAX_DOCUMENT_ANCHOR_TOPIC_SCALARS)
+    heading = _text(data.get("section_heading"), MAX_DOCUMENT_ANCHOR_HEADING_SCALARS)
+    raw_path = _bounded_section_path(data.get("section_path"))
+    path = raw_path if long_doc else []
+    if path:
+        # The leaf of the breadcrumb is the heading itself; sending both
+        # spends the base budget twice on one place in the document.
+        heading = ""
+    elif raw_path:
+        # Legacy shape: keep the most specific level the old field can carry.
+        heading = raw_path[-1]
+    used = len(topic) + len(heading) + sum(len(level) for level in path)
+    entities: list[str] = []
+    for raw in data.get("active_entities") or ():
+        if len(entities) >= MAX_DOCUMENT_ANCHOR_ENTITIES:
+            break
+        entity = _text(raw, MAX_DOCUMENT_ANCHOR_ENTITY_SCALARS)
+        if not entity or entity in entities:
+            continue
+        if used + len(entity) > MAX_DOCUMENT_ANCHOR_BASE_SCALARS:
+            break
+        entities.append(entity)
+        used += len(entity)
+    cap = MAX_DOCUMENT_ANCHOR_RENDERINGS if long_doc else MAX_DOCUMENT_ANCHOR_RENDERINGS_LEGACY
+    budget = MAX_DOCUMENT_ANCHOR_SCALARS if long_doc else MAX_DOCUMENT_ANCHOR_SCALARS_LEGACY
+    renderings: list[dict[str, str]] = []
+    for source, target, authority in _graded_renderings(data.get("established_renderings")):
+        if len(renderings) >= cap:
+            break
+        if used + len(source) + len(target) > budget:
+            break
+        entry = {"source": source, "target": target}
+        if long_doc:
+            entry["authority"] = authority
+        renderings.append(entry)
+        used += len(source) + len(target)
+    profiles: list[dict[str, str]] = []
+    if long_doc:
+        profile_scalars = 0
+        seen_profiles: set[str] = set()
+        for item in data.get("entity_profiles") or ():
+            if len(profiles) >= MAX_DOCUMENT_ANCHOR_ENTITY_PROFILES:
+                break
+            if not isinstance(item, Mapping):
+                continue
+            name = _text(item.get("name"), MAX_DOCUMENT_ANCHOR_ENTITY_SCALARS)
+            if not name or name.casefold() in seen_profiles:
+                continue
+            rendering = _text(
+                item.get("rendering"), MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS
+            )
+            pronoun = item.get("pronoun")
+            pronoun = pronoun if pronoun in ENTITY_PROFILE_PRONOUNS else ""
+            address = _text(
+                item.get("address"), MAX_DOCUMENT_ANCHOR_PROFILE_ADDRESS_SCALARS
+            )
+            cost = len(name) + len(rendering) + len(pronoun) + len(address)
+            if profile_scalars + cost > MAX_DOCUMENT_ANCHOR_ENTITY_PROFILE_SCALARS:
+                break
+            if used + cost > MAX_DOCUMENT_ANCHOR_SCALARS:
+                break
+            seen_profiles.add(name.casefold())
+            profile = {"name": name}
+            for key, value in (
+                ("rendering", rendering),
+                ("pronoun", pronoun),
+                ("address", address),
+            ):
+                if value:
+                    profile[key] = value
+            profiles.append(profile)
+            profile_scalars += cost
+            used += cost
+    if not topic and not heading and not path and not entities and not renderings and not profiles:
+        return None
+    out: dict[str, Any] = {
+        "topic": topic,
+        "active_entities": entities,
+        "established_renderings": renderings,
+    }
+    if path:
+        out["section_path"] = path
+    else:
+        out["section_heading"] = heading
+    if profiles:
+        out["entity_profiles"] = profiles
+    return out
+
+
+def degrade_document_anchor(data: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The pre-long-doc-ledger-v1 shape of an anchor, for an older backend."""
+    return normalize_document_anchor(data, long_doc=False)
 
 
 def _validated_memory_references(value: Any) -> list[dict[str, Any]]:

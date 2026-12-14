@@ -10,7 +10,7 @@ import asyncio
 import copy
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, NamedTuple
 
 from .. import knowledge, semantic, strings, structure
 from .. import semantic_session as sessions
@@ -42,6 +42,65 @@ from .review_coordinator import QUOTA_CODES
 # so it is kept long; each segment request projects only a small bounded
 # subset of it into ``document_anchor`` (see ``_project_established``).
 _ESTABLISHED_POOL_MAX_PAIRS = 256
+
+
+class Established(NamedTuple):
+    """One ledger entry: a rendering and who stands behind it."""
+
+    source: str
+    target: str
+    authority: str = knowledge.RENDERING_AUTHORITY_AUTO
+
+    def as_pair(self) -> tuple[str, str]:
+        return (self.source, self.target)
+
+
+def _as_established(item: Any) -> Established | None:
+    """Coerce a ledger entry from any shape the cursor may hold."""
+    if isinstance(item, Established):
+        return item
+    if isinstance(item, Mapping):
+        source, target = item.get("source"), item.get("target")
+        authority = item.get("authority")
+    elif isinstance(item, (tuple, list)) and len(item) in (2, 3):
+        source, target = item[0], item[1]
+        authority = item[2] if len(item) == 3 else None
+    else:
+        return None
+    if not isinstance(source, str) or not isinstance(target, str):
+        return None
+    if not source.strip() or not target.strip():
+        return None
+    return Established(
+        source,
+        target,
+        authority
+        if authority in knowledge.RENDERING_AUTHORITIES
+        else knowledge.RENDERING_AUTHORITY_AUTO,
+    )
+
+
+def _core_anchor_module() -> Any | None:
+    """The installed shared Core anchor module, or ``None`` when absent.
+
+    A module-level seam on purpose: the Windows CI pins an older Core, so
+    the long-document branches are tested by substituting this value rather
+    than by requiring a particular installed version.
+    """
+    try:
+        from wuwaterm import document_anchor
+    except ImportError:
+        return None
+    return document_anchor
+
+
+def _core_long_doc_anchor() -> bool:
+    """Whether the installed Core speaks the wide anchor contract."""
+    module = _core_anchor_module()
+    return (
+        getattr(module, "MAX_DOCUMENT_ANCHOR_ESTABLISHED_RENDERINGS", 0)
+        >= knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS
+    )
 
 
 TRANSLATION_RESUMABLE = ("paused", "failed")
@@ -85,7 +144,7 @@ class Translation:
     # so a paused/failed run resumed later keeps what earlier pieces
     # established; a fresh Translation (new task, or the basis changed so
     # the cursor is discarded) starts empty.
-    established: tuple[tuple[str, str], ...] = ()
+    established: tuple[Established, ...] = ()
 
 
 class TranslationRunner:
@@ -357,107 +416,168 @@ class TranslationRunner:
             return []
         return [dict(reference) for reference in references]
 
-    @staticmethod
-    def _trim_document_anchor(data: Mapping[str, Any]) -> dict[str, Any] | None:
-        """Normalize an anchor-shaped mapping to the bounded wire shape."""
-        def _text(value: Any, limit: int) -> str:
-            return value[:limit].strip() if isinstance(value, str) else ""
-
-        topic = _text(data.get("topic"), knowledge.MAX_DOCUMENT_ANCHOR_TOPIC_SCALARS)
-        heading = _text(
-            data.get("section_heading"), knowledge.MAX_DOCUMENT_ANCHOR_HEADING_SCALARS
-        )
-        entities: list[str] = []
-        used = len(topic) + len(heading)
-        for raw in data.get("active_entities") or ():
-            if len(entities) >= knowledge.MAX_DOCUMENT_ANCHOR_ENTITIES:
-                break
-            entity = _text(raw, knowledge.MAX_DOCUMENT_ANCHOR_ENTITY_SCALARS)
-            if not entity or entity in entities:
-                continue
-            if used + len(entity) > knowledge.MAX_DOCUMENT_ANCHOR_BASE_SCALARS:
-                break
-            entities.append(entity)
-            used += len(entity)
-        renderings: list[dict[str, Any]] = []
-        seen: set[tuple[str, str]] = set()
-        for raw_pair in data.get("established_renderings") or ():
-            if len(renderings) >= knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS:
-                break
-            if isinstance(raw_pair, Mapping):
-                pair = (raw_pair.get("source"), raw_pair.get("target"))
-            elif isinstance(raw_pair, (tuple, list)) and len(raw_pair) == 2:
-                pair = (raw_pair[0], raw_pair[1])
-            else:
-                continue
-            source = _text(pair[0], knowledge.MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS)
-            target = _text(pair[1], knowledge.MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS)
-            if not source or not target or source == target:
-                continue
-            key = (source.casefold(), target.casefold())
-            if key in seen:
-                continue
-            if used + len(source) + len(target) > knowledge.MAX_DOCUMENT_ANCHOR_SCALARS:
-                break
-            seen.add(key)
-            renderings.append({"source": source, "target": target})
-            used += len(source) + len(target)
-        if not topic and not heading and not entities and not renderings:
-            return None
-        return {
-            "topic": topic,
-            "section_heading": heading,
-            "active_entities": entities,
-            "established_renderings": renderings,
-        }
-
     def _document_anchor(
         self,
         *,
         segments: Sequence[str],
         index: int,
-        established: Sequence[tuple[str, str]],
+        established: Sequence[Established],
+        long_doc: bool = False,
+        section_path: Sequence[str] = (),
+        entity_profiles: Sequence[Mapping[str, Any]] = (),
     ) -> dict[str, Any] | None:
-        """The pinned Core's anchor for this segment, trimmed to the wire shape.
+        """The installed Core's anchor for this segment, in the wire shape.
 
         ``segments`` is built once per run by the caller; Core's extractor
         itself is window-bounded, so calling it per piece needs no local
-        cache. When ``wuwaterm.document_anchor`` cannot be imported there
-        is no anchor at all, never a local re-implementation.
+        cache. ``long_doc`` says the backend advertised
+        ``long-doc-ledger-v1``; the wide fields are only sent when the
+        installed Core can also build them, and everything degrades to the
+        pre-ledger shape otherwise. When ``wuwaterm.document_anchor`` cannot
+        be imported there is no anchor at all, never a local re-implementation.
         """
         if not segments or not 0 <= index < len(segments):
             return None
-        try:
-            from wuwaterm.document_anchor import extract_document_anchor
-        except ImportError:
+        module = _core_anchor_module()
+        extract = getattr(module, "extract_document_anchor", None)
+        if extract is None:
             return None
-        anchor = extract_document_anchor(
-            segments,
-            index,
-            established_renderings=self._project_established(established, segments[index]),
+        core_long_doc = _core_long_doc_anchor()
+        wide = long_doc and core_long_doc
+        renderings = self._project_established(
+            established,
+            segments[index],
+            limit=(
+                knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS
+                if wide
+                else knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS_LEGACY
+            ),
         )
-        return self._trim_document_anchor(anchor.as_prompt_dict())
+        if core_long_doc:
+            # A breadcrumb is cheap and useful even when the backend predates
+            # long-doc-ledger-v1: the legacy projection below folds its leaf
+            # back into section_heading, so the chapter still survives the
+            # extractor's eight-segment window. Profiles and grading are only
+            # sent when the backend understands them.
+            anchor = extract(
+                segments,
+                index,
+                established_renderings=tuple(renderings),
+                section_path=tuple(section_path),
+                entity_profiles=tuple(entity_profiles) if wide else (),
+            )
+        else:
+            anchor = extract(
+                segments,
+                index,
+                established_renderings=tuple(entry.as_pair() for entry in renderings),
+            )
+        return knowledge.normalize_document_anchor(anchor.as_prompt_dict(), long_doc=wide)
+
+    @staticmethod
+    def _section_paths(segments: Sequence[str]) -> list[tuple[str, ...]]:
+        """The breadcrumb that applies before each segment, one pass.
+
+        Reuses Core's ``SectionPathTracker`` when the installed Core has it
+        (the same heading stack Core's own long-text pipeline feeds), so a
+        chapter name survives past the extractor's eight-segment window. An
+        older Core returns no paths and the anchor keeps the old single
+        heading instead of a second Markdown implementation living here.
+        """
+        module = _core_anchor_module()
+        tracker_type = getattr(module, "SectionPathTracker", None)
+        if tracker_type is None:
+            return []
+        tracker = tracker_type()
+        paths: list[tuple[str, ...]] = []
+        for segment in segments:
+            paths.append(tuple(tracker.path))
+            tracker.feed(segment)
+        return paths
 
     @staticmethod
     def _project_established(
-        established: Sequence[tuple[str, str]], current_text: str
-    ) -> tuple[tuple[str, str], ...]:
+        established: Sequence[Established],
+        current_text: str,
+        *,
+        limit: int = knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS_LEGACY,
+    ) -> tuple[Established, ...]:
         """The bounded per-segment subset of the whole-run ledger.
 
-        Core clamps ``document_anchor`` to a few rendering pairs and a small
-        scalar budget, keeping whatever arrives first, so the order decides
-        what survives: sources this segment itself repeats come first, then
-        the most recently established ones. The ledger is never truncated
-        here, so a name introduced late in a long manuscript is still
-        available to the segments that need it.
+        The order decides what survives the cap: a ``human`` decision always
+        outranks an auto harvest, then sources this segment itself repeats,
+        then the most recently established ones. The ledger is never
+        truncated here, so a name introduced late in a long manuscript is
+        still available to the segments that need it.
         """
+        entries = [
+            entry for item in established if (entry := _as_established(item)) is not None
+        ]
         ranked = sorted(
-            enumerate(established),
-            key=lambda item: (0 if item[1][0] and item[1][0] in current_text else 1, -item[0]),
+            enumerate(entries),
+            key=lambda item: (
+                0 if item[1].authority == knowledge.RENDERING_AUTHORITY_HUMAN else 1,
+                0 if item[1].source and item[1].source in current_text else 1,
+                -item[0],
+            ),
         )
-        return tuple(
-            pair for _position, pair in ranked[: knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS]
-        )
+        return tuple(entry for _position, entry in ranked[:limit])
+
+    @staticmethod
+    def _merge_established(
+        already: Sequence[Any],
+        pairs: Sequence[tuple[str, str]],
+        *,
+        authority: str,
+    ) -> tuple[Established, ...]:
+        """Add renderings to the ledger, one entry per source.
+
+        A ``human`` entry replaces an earlier ``auto`` one instead of standing
+        beside it, so the prompt never carries two answers to one name.
+        """
+        accumulated: list[Established] = []
+        positions: dict[str, int] = {}
+        for item in already:
+            entry = _as_established(item)
+            if entry is None:
+                continue
+            key = entry.source.casefold()
+            if key in positions:
+                position = positions[key]
+                if (
+                    entry.authority == knowledge.RENDERING_AUTHORITY_HUMAN
+                    and accumulated[position].authority != knowledge.RENDERING_AUTHORITY_HUMAN
+                ):
+                    accumulated[position] = entry
+                continue
+            if len(accumulated) >= _ESTABLISHED_POOL_MAX_PAIRS:
+                break
+            positions[key] = len(accumulated)
+            accumulated.append(entry)
+        for source, target in pairs:
+            if len(accumulated) >= _ESTABLISHED_POOL_MAX_PAIRS:
+                break
+            src = source.strip()[: knowledge.MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS].strip()
+            tgt = target.strip()[: knowledge.MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS].strip()
+            if not src or not tgt or src == tgt:
+                continue
+            grade = (
+                authority
+                if authority in knowledge.RENDERING_AUTHORITIES
+                else knowledge.RENDERING_AUTHORITY_AUTO
+            )
+            key = src.casefold()
+            if key in positions:
+                position = positions[key]
+                if (
+                    grade == knowledge.RENDERING_AUTHORITY_HUMAN
+                    and accumulated[position].authority != knowledge.RENDERING_AUTHORITY_HUMAN
+                ):
+                    accumulated[position] = Established(src, tgt, grade)
+                continue
+            positions[key] = len(accumulated)
+            accumulated.append(Established(src, tgt, grade))
+        return tuple(accumulated)
 
     def _harvest_established(
         self,
@@ -466,37 +586,24 @@ class TranslationRunner:
         *,
         direction: str,
         references: knowledge.PromptReferences | None,
-        already: Sequence[tuple[str, str]],
-    ) -> tuple[tuple[str, str], ...]:
+        already: Sequence[Any],
+        confirmed: Sequence[tuple[str, str]] = (),
+    ) -> tuple[Established, ...]:
         """Accumulate established renderings from one finished piece.
 
-        Prompt-reference pairs verified present on both sides (locked,
-        dictionary and personal terms) come first, then Core's deterministic
-        harvest (speaker labels, book-title spans, Title Case names) from the
-        pinned ``wuwaterm.document_anchor`` — the only harvest implementation.
-        First rendering per source wins; the ledger keeps up to
-        ``_ESTABLISHED_POOL_MAX_PAIRS`` pairs, and each request projects only
-        what the current segment needs.
+        Human decisions (confirmed manuscript precedents, locked terms and
+        the personal glossary) are graded ``human``; the dictionary's own
+        pairs and Core's deterministic harvest (speaker labels, book-title
+        spans, Title Case names) are ``auto``. First rendering per source
+        wins unless a later one is human, and the ledger keeps up to
+        ``_ESTABLISHED_POOL_MAX_PAIRS`` entries while each request projects
+        only what the current segment needs.
         """
-        accumulated: list[tuple[str, str]] = list(already)[:_ESTABLISHED_POOL_MAX_PAIRS]
-        seen = {source.casefold() for source, _target in accumulated}
-
-        def add(source: object, target: object) -> None:
-            if len(accumulated) >= _ESTABLISHED_POOL_MAX_PAIRS:
-                return
-            if not isinstance(source, str) or not isinstance(target, str):
-                return
-            src = source.strip()[:knowledge.MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS].strip()
-            tgt = target.strip()[:knowledge.MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS].strip()
-            if not src or not tgt or src == tgt:
-                return
-            key = src.casefold()
-            if key in seen:
-                return
-            seen.add(key)
-            accumulated.append((src, tgt))
-
+        accumulated = self._merge_established(
+            already, confirmed, authority=knowledge.RENDERING_AUTHORITY_HUMAN
+        )
         official_pairs: list[tuple[str, str]] = []
+        human_pairs: list[tuple[str, str]] = []
         if references is not None:
             target_field = "zh" if direction == "zh" else "en"
             for item in references.items:
@@ -505,20 +612,27 @@ class TranslationRunner:
                 target_side = item.zh if target_field == "zh" else item.en
                 if item.source and item.source in source_text and target_side and target_side in target_text:
                     official_pairs.append((item.source, target_side))
-                    add(item.source, target_side)
-        try:
-            from wuwaterm.document_anchor import extract_established_renderings
-        except ImportError:
-            return tuple(accumulated)
-        harvested = extract_established_renderings(
+                    if item.kind != "dictionary_reference":
+                        human_pairs.append((item.source, target_side))
+        accumulated = self._merge_established(
+            accumulated, human_pairs, authority=knowledge.RENDERING_AUTHORITY_HUMAN
+        )
+        accumulated = self._merge_established(
+            accumulated, official_pairs, authority=knowledge.RENDERING_AUTHORITY_AUTO
+        )
+        module = _core_anchor_module()
+        extract = getattr(module, "extract_established_renderings", None)
+        if extract is None:
+            return accumulated
+        harvested = extract(
             source_text,
             target_text,
             official_pairs=tuple(official_pairs),
-            already_established=tuple(accumulated),
+            already_established=tuple(entry.as_pair() for entry in accumulated),
         )
-        for pair in harvested:
-            add(pair[0], pair[1])
-        return tuple(accumulated)
+        return self._merge_established(
+            accumulated, tuple(harvested), authority=knowledge.RENDERING_AUTHORITY_AUTO
+        )
 
     def _build_translation_context(
         self,
@@ -534,7 +648,10 @@ class TranslationRunner:
         direction: str = "",
         segments: Sequence[str] = (),
         segment_index: int | None = None,
-        established_renderings: Sequence[tuple[str, str]] = (),
+        established_renderings: Sequence[Any] = (),
+        long_doc: bool = False,
+        section_path: Sequence[str] = (),
+        entity_profiles: Sequence[Mapping[str, Any]] = (),
     ) -> dict[str, Any] | None:
         if not context_on and not memory_on:
             return None
@@ -564,6 +681,9 @@ class TranslationRunner:
                 segments=segments,
                 index=segment_index,
                 established=tuple(established_renderings),
+                long_doc=long_doc,
+                section_path=section_path,
+                entity_profiles=entity_profiles,
             )
             if anchor is not None:
                 ctx["document_anchor"] = anchor
@@ -1206,6 +1326,7 @@ class TranslationRunner:
             prompt_refs_on = knowledge.CAPABILITY_PROMPT_REFERENCES in capabilities
             want_prompt_refs = prompt_refs_on and self._include_prompt_references()
             memory_on = knowledge.CAPABILITY_USER_MEMORY_CONTEXT in capabilities
+            long_doc_on = knowledge.CAPABILITY_LONG_DOC_LEDGER in capabilities
             anchor_on = context_on and memory_on
             retrieval_mode = self._retrieval_mode()
             payload = self._edits.payload
@@ -1221,6 +1342,7 @@ class TranslationRunner:
             # per-pair rescans only repeated the same segmentation work.
             anchor_segments: list[str] = []
             anchor_index_by_start: dict[int, int] = {}
+            anchor_paths: list[tuple[str, ...]] = []
             if anchor_on:
                 initial_pairs = self._alignment.current_pairs(payload)
                 anchor_segments = [
@@ -1230,6 +1352,7 @@ class TranslationRunner:
                 anchor_index_by_start = {
                     p.source.core_start: index for index, p in enumerate(initial_pairs)
                 }
+                anchor_paths = self._section_paths(anchor_segments)
             last_request_id: str | None = None
             last_kind = "llm"
             template = strings.MANUSCRIPT_TRANSLATE_RETRYING if run.retry else strings.MANUSCRIPT_TRANSLATING
@@ -1270,6 +1393,19 @@ class TranslationRunner:
                         if context_on
                         else []
                     )
+                    if anchor_on and precedents:
+                        established = self._merge_established(
+                            established,
+                            tuple(
+                                (item["surface"], item["rendering"])
+                                for item in precedents
+                                if isinstance(item.get("surface"), str)
+                                and isinstance(item.get("rendering"), str)
+                                and item["rendering"]
+                            ),
+                            authority=knowledge.RENDERING_AUTHORITY_HUMAN,
+                        )
+                        run.established = established
                     context = self._build_translation_context(
                         context_on=context_on,
                         knowledge_on=knowledge_on,
@@ -1283,6 +1419,14 @@ class TranslationRunner:
                         segments=anchor_segments,
                         segment_index=anchor_index if anchor_on else None,
                         established_renderings=established,
+                        long_doc=long_doc_on,
+                        section_path=(
+                            anchor_paths[anchor_index]
+                            if anchor_on
+                            and anchor_index is not None
+                            and anchor_index < len(anchor_paths)
+                            else ()
+                        ),
                     )
                     run.tm_model_calls += 1
                     result = await self._call_translate(
@@ -1442,6 +1586,7 @@ class TranslationRunner:
             prompt_refs_on = knowledge.CAPABILITY_PROMPT_REFERENCES in capabilities
             want_prompt_refs = prompt_refs_on and self._include_prompt_references()
             memory_on = knowledge.CAPABILITY_USER_MEMORY_CONTEXT in capabilities
+            long_doc_on = knowledge.CAPABILITY_LONG_DOC_LEDGER in capabilities
             anchor_on = context_on and memory_on
             retrieval_mode = self._retrieval_mode()
             payload = self._edits.payload
@@ -1485,6 +1630,7 @@ class TranslationRunner:
                     if piece.core_end > piece.core_start:
                         piece_anchor_indexes[piece_position] = ordinal
                         ordinal += 1
+            anchor_paths = self._section_paths(anchor_segments) if anchor_on else []
             established = run.established
             collected_refs: list[knowledge.PromptReferences] = []
             last_request_id: str | None = None
@@ -1508,6 +1654,24 @@ class TranslationRunner:
                     if context_on
                     else []
                 )
+                anchor_position = (
+                    (anchor_index if pair is not None else piece_anchor_indexes.get(position))
+                    if anchor_on
+                    else None
+                )
+                if anchor_on and precedents:
+                    established = self._merge_established(
+                        established,
+                        tuple(
+                            (item["surface"], item["rendering"])
+                            for item in precedents
+                            if isinstance(item.get("surface"), str)
+                            and isinstance(item.get("rendering"), str)
+                            and item["rendering"]
+                        ),
+                        authority=knowledge.RENDERING_AUTHORITY_HUMAN,
+                    )
+                    run.established = established
                 context = self._build_translation_context(
                     context_on=context_on,
                     knowledge_on=knowledge_on,
@@ -1519,12 +1683,15 @@ class TranslationRunner:
                     source_text=core,
                     direction=run.direction,
                     segments=anchor_segments,
-                    segment_index=(
-                        (anchor_index if pair is not None else piece_anchor_indexes.get(position))
-                        if anchor_on
-                        else None
-                    ),
+                    segment_index=anchor_position,
                     established_renderings=established,
+                    long_doc=long_doc_on,
+                    section_path=(
+                        anchor_paths[anchor_position]
+                        if anchor_position is not None
+                        and anchor_position < len(anchor_paths)
+                        else ()
+                    ),
                 )
                 result = await self._call_translate(
                     core,

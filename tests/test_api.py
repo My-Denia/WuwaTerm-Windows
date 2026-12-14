@@ -80,6 +80,68 @@ def test_redirects_are_not_followed_with_the_device_token(target: str) -> None:
     assert seen == [("https://test/v1/meta", "Bearer wtd1.example.secret")]
 
 
+_LONG_DOC_ANCHOR = {
+    "topic": "今州",
+    "section_path": ["卷一", "第一章"],
+    "active_entities": [],
+    "established_renderings": [
+        {"source": f"角色{index}", "target": f"Hero{index}", "authority": "auto"}
+        for index in range(8)
+    ]
+    + [{"source": "岁主", "target": "Sentinel", "authority": "human"}],
+    "entity_profiles": [{"name": "今汐", "rendering": "Jinhsi", "pronoun": "she"}],
+}
+
+
+def test_document_anchor_is_degraded_for_a_pre_ledger_backend() -> None:
+    captured: dict[str, object] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json=_translation_payload())
+
+    client = _client(handler)
+    client._capabilities = frozenset({"translation-context-v1", "user-memory-context-v1"})
+
+    async def scenario() -> None:
+        await client.translate("test text", context={"document_anchor": dict(_LONG_DOC_ANCHOR)})
+        await client.aclose()
+
+    asyncio.run(scenario())
+    sent = captured["body"]["context"]["document_anchor"]  # type: ignore[index]
+    assert sent["section_heading"] == "第一章"
+    assert "section_path" not in sent and "entity_profiles" not in sent
+    assert len(sent["established_renderings"]) == 6
+    assert all("authority" not in pair for pair in sent["established_renderings"])
+    assert sent["established_renderings"][0] == {"source": "岁主", "target": "Sentinel"}
+
+
+def test_document_anchor_keeps_the_ledger_fields_for_a_capable_backend() -> None:
+    captured: dict[str, object] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json=_translation_payload())
+
+    client = _client(handler)
+    client._capabilities = frozenset(
+        {"translation-context-v1", "user-memory-context-v1", "long-doc-ledger-v1"}
+    )
+
+    async def scenario() -> None:
+        await client.translate("test text", context={"document_anchor": dict(_LONG_DOC_ANCHOR)})
+        await client.aclose()
+
+    asyncio.run(scenario())
+    sent = captured["body"]["context"]["document_anchor"]  # type: ignore[index]
+    assert sent["section_path"] == ["卷一", "第一章"]
+    assert "section_heading" not in sent
+    assert [
+        pair["authority"] for pair in sent["established_renderings"] if pair["source"] == "岁主"
+    ] == ["human"]
+    assert sent["entity_profiles"][0]["pronoun"] == "she"
+
+
 def test_to_param_sent_for_forced_direction() -> None:
     captured: dict[str, object] = {}
 

@@ -39,8 +39,10 @@ from .errors import (
 from . import structure
 from .knowledge import (
     CAPABILITY_KNOWLEDGE_RETRIEVAL,
+    CAPABILITY_LONG_DOC_LEDGER,
     CAPABILITY_PROMPT_REFERENCES,
     CAPABILITY_USER_MEMORY_CONTEXT,
+    degrade_document_anchor,
     DEFAULT_TOP_K,
     KnowledgeQueryRequest,
     KnowledgeQueryResponse,
@@ -723,6 +725,18 @@ class ApiClient:
                     "memory_references",
                 ):
                     validated_context.pop(key, None)
+            elif (
+                CAPABILITY_LONG_DOC_LEDGER not in self._capabilities
+                and validated_context.get("document_anchor") is not None
+            ):
+                # The backend speaks the pre-ledger anchor: keep the last
+                # heading level and the human-first 6-pair/420-scalar shape
+                # instead of sending fields it would reject as unknown.
+                degraded = degrade_document_anchor(validated_context["document_anchor"])
+                if degraded is None:
+                    validated_context.pop("document_anchor", None)
+                else:
+                    validated_context["document_anchor"] = degraded
             if validated_context:
                 body["context"] = validated_context
         if include_prompt_references:
