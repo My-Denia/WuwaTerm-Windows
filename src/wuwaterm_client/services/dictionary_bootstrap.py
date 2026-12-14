@@ -460,10 +460,7 @@ class DictionaryBootstrapService:
                 json.dump(payload, handle, indent=2, sort_keys=True)
                 handle.flush()
                 os.fsync(handle.fileno())
-            with self._cancel_lock:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise _UpdateCancelled
-                self._replace_active(temporary)
+            self._replace_active(temporary, cancel_event)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(temporary)
@@ -485,7 +482,9 @@ class DictionaryBootstrapService:
         self._store_snapshot(snapshot)
         return snapshot
 
-    def _replace_active(self, temporary: str) -> None:
+    def _replace_active(
+        self, temporary: str, cancel_event: threading.Event | None = None
+    ) -> None:
         """Replace ``active.json``, retrying only a transient sharing error.
 
         ``os.replace`` is still the atomic primitive: the retry repeats the
@@ -493,17 +492,24 @@ class DictionaryBootstrapService:
         sees either the old pointer or the new one, never a partial file.
         ``PermissionError`` is the NTFS sharing violation; every other error,
         and the last attempt's ``PermissionError``, propagates unchanged.
+
+        The cancel lock is held for one attempt only: the backoff between
+        attempts runs unlocked, so ``cancel_update()`` is never blocked by a
+        retry, and the next attempt re-checks cancellation before replacing.
         """
         delay = _ACTIVE_REPLACE_BACKOFF_SECONDS
         for attempt in range(_ACTIVE_REPLACE_ATTEMPTS):
-            try:
-                os.replace(temporary, self.active_path)
-                return
-            except PermissionError:
-                if attempt == _ACTIVE_REPLACE_ATTEMPTS - 1:
-                    raise
-                time.sleep(delay)
-                delay *= 2
+            with self._cancel_lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _UpdateCancelled
+                try:
+                    os.replace(temporary, self.active_path)
+                    return
+                except PermissionError:
+                    if attempt == _ACTIVE_REPLACE_ATTEMPTS - 1:
+                        raise
+            time.sleep(delay)
+            delay *= 2
 
     # -- Core delegation ---------------------------------------------------
 

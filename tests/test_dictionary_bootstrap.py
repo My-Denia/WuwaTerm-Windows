@@ -1373,3 +1373,53 @@ def test_publish_raises_after_persistent_replace_failures(
     assert sum(sleeps) <= 0.25
     assert not service.active_path.exists()
     assert list(service.data_dir.glob(f".{ACTIVE_FILE_NAME}.*")) == []
+
+
+def test_cancel_during_replace_backoff_stops_publication(
+    service: DictionaryBootstrapService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling between replace attempts aborts instead of publishing late.
+
+    The cancel lock must be free while the retry backs off; holding it for the
+    whole ladder both blocks ``cancel_update()`` and can still replace the
+    pointer after the user cancelled.
+    """
+    assert asyncio.run(service.update()).state == STATE_READY
+    old_pointer = json.dumps(
+        {"format": 1, "revision": "old-rev", "terms": True, "knowledge": False}
+    )
+    service.active_path.write_text(old_pointer, encoding="utf-8")
+
+    real_replace = os.replace
+    failures: list[int] = []
+    replacements: list[int] = []
+
+    def flaky_replace(src, dst) -> None:
+        if Path(dst) == service.active_path:
+            if not failures:
+                failures.append(1)
+                raise PermissionError(5, "sharing violation")
+            replacements.append(1)
+        real_replace(src, dst)
+
+    cancel_results: list[bool] = []
+
+    def cancelling_sleep(delay: float) -> None:
+        # The lock must be free here; the old code held it across the backoff.
+        if not service._cancel_lock.acquire(blocking=False):
+            cancel_results.append(False)
+            return
+        service._cancel_lock.release()
+        cancel_results.append(service.cancel_update())
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    monkeypatch.setattr(bootstrap.time, "sleep", cancelling_sleep)
+
+    result = asyncio.run(service.update())
+
+    assert cancel_results == [True]
+    assert len(failures) == 1
+    assert replacements == []
+    assert result.state == STATE_UNREADY
+    assert service.active_path.read_text(encoding="utf-8") == old_pointer
+    assert list(service.data_dir.glob(f".{ACTIVE_FILE_NAME}.*")) == []

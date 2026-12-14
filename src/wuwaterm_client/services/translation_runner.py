@@ -42,7 +42,6 @@ from .review_coordinator import QUOTA_CODES
 # so it is kept long; each segment request projects only a small bounded
 # subset of it into ``document_anchor`` (see ``_project_established``).
 _ESTABLISHED_POOL_MAX_PAIRS = 256
-_ESTABLISHED_SIDE_SCALARS = 60
 
 
 TRANSLATION_RESUMABLE = ("paused", "failed")
@@ -487,8 +486,8 @@ class TranslationRunner:
                 return
             if not isinstance(source, str) or not isinstance(target, str):
                 return
-            src = source.strip()[:_ESTABLISHED_SIDE_SCALARS].strip()
-            tgt = target.strip()[:_ESTABLISHED_SIDE_SCALARS].strip()
+            src = source.strip()[:knowledge.MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS].strip()
+            tgt = target.strip()[:knowledge.MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS].strip()
             if not src or not tgt or src == tgt:
                 return
             key = src.casefold()
