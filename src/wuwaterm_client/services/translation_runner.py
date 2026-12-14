@@ -1357,6 +1357,9 @@ class TranslationRunner:
             anchor_on = context_on and memory_on
             retrieval_mode = self._retrieval_mode()
             payload = self._edits.payload
+            # The profiles of the manuscript when this run started: a later edit
+            # never changes what the requests already planned were built from.
+            entity_profiles = tuple(dict(profile) for profile in payload.get("entity_profiles") or ())
             candidates = (
                 sessions.precedent_candidates(payload, self._alignment.current_pairs(payload))
                 if context_on and self.host.precedents_selected()
@@ -1454,6 +1457,7 @@ class TranslationRunner:
                             and anchor_index < len(anchor_paths)
                             else ()
                         ),
+                        entity_profiles=entity_profiles,
                     )
                     run.tm_model_calls += 1
                     result = await self._call_translate(
@@ -1617,6 +1621,8 @@ class TranslationRunner:
             anchor_on = context_on and memory_on
             retrieval_mode = self._retrieval_mode()
             payload = self._edits.payload
+            # The profiles of the manuscript when this run started.
+            entity_profiles = tuple(dict(profile) for profile in payload.get("entity_profiles") or ())
             candidates = (
                 sessions.precedent_candidates(payload, self._alignment.current_pairs(payload))
                 if context_on and self.host.precedents_selected()
@@ -1719,6 +1725,7 @@ class TranslationRunner:
                         and anchor_position < len(anchor_paths)
                         else ()
                     ),
+                    entity_profiles=entity_profiles,
                 )
                 result = await self._call_translate(
                     core,

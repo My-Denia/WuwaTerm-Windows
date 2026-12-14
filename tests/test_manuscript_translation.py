@@ -112,6 +112,47 @@ def test_the_source_is_cut_into_four_pieces() -> None:
     assert len(PIECES) == 4 and all(len(core) <= SEGMENT_LIMIT for core in CORES)
 
 
+class AnchorTransport(Transport):
+    """The same echo server, advertising the capabilities an anchor needs."""
+
+    def __init__(self, capabilities, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.capabilities = list(capabilities)
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"api_version": "v1", "capabilities": self.capabilities,
+                                             "request_id": "caps"})
+        return await super().__call__(request)
+
+
+@pytest.mark.parametrize("long_doc", [True, False])
+def test_entity_profiles_ride_the_anchor_only_for_a_long_doc_backend(qapp, long_doc) -> None:
+    """The manuscript's profiles reach a long-doc request, a legacy one sends
+    none, and the anchor projection never writes back into the manuscript."""
+
+    async def scenario():
+        capabilities = ["translation-context-v1", "user-memory-context-v1"]
+        if long_doc:
+            capabilities.append("long-doc-ledger-v1")
+        transport = AnchorTransport(capabilities)
+        view = make_view(transport)
+        view.set_send_user_memory_references(True)
+        profile = {"name": "今汐", "rendering": "Jinhsi", "pronoun": "she", "address": ""}
+        view._payload["entity_profiles"] = [dict(profile)]
+        view._translate()
+        await settle(view)
+        anchor = (transport.sent[0].get("context") or {}).get("document_anchor") or {}
+        if long_doc:
+            # Empty optional fields are omitted on the wire.
+            assert anchor["entity_profiles"] == [{"name": "今汐", "rendering": "Jinhsi", "pronoun": "she"}]
+        else:
+            assert "entity_profiles" not in anchor
+        assert view._payload["entity_profiles"] == [profile]
+
+    asyncio.run(scenario())
+
+
 def test_a_failure_at_piece_three_keeps_pieces_one_and_two_and_a_retry_resumes_there(qapp) -> None:
     async def scenario():
         reference, reference_sent = await uninterrupted()

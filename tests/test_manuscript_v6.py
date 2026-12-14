@@ -327,7 +327,7 @@ def test_the_generated_python_contract_carries_the_v6_dtos(contract_source) -> N
     sys.modules["_wuwaterm_v6_contract_check"] = module
     try:
         spec.loader.exec_module(module)
-        assert module.WORKFILE_FORMAT_VALUES[-1] == V6
+        assert V6 in module.WORKFILE_FORMAT_VALUES
         assert module.FORMAT_ENVELOPE_KIND_VALUES == manuscript.FORMAT_ENVELOPE_KINDS
         assert module.PARAGRAPH_PROTECTION_ORIGIN_VALUES == manuscript.PARAGRAPH_PROTECTION_ORIGINS
         assert module.LANGUAGE_DIRECTION_V6_VALUES == manuscript.LANGUAGE_DIRECTIONS_V6

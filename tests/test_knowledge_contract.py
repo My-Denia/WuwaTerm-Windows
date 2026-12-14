@@ -1114,6 +1114,68 @@ def test_established_ledger_keeps_harvesting_past_the_projection_cap() -> None:
 # -- long-doc-ledger-v1 wire shape -------------------------------------------
 
 
+def test_translation_runner_sends_profiles_only_to_a_long_doc_backend() -> None:
+    """The anchor carries the profiles of the wide contract only, and its own
+    projection (dedupe, caps) never changes the caller's list."""
+    from types import SimpleNamespace
+
+    from wuwaterm_client.services.translation_runner import TranslationRunner
+
+    host = SimpleNamespace(termbase_entries=lambda: [])
+    runner = TranslationRunner(
+        get_api_client=lambda: None,
+        host=host,
+        edits=None,
+        alignment=None,
+        translation_memory=None,
+        tm_provenance=lambda: (None, None),
+        refresh_identity=lambda: None,
+        set_capabilities=lambda caps: None,
+        structure_known_unavailable=lambda: False,
+        start_structure_check=lambda **kwargs: False,
+        note_structure_progress=lambda text: None,
+    )
+    # Straße and STRASSE collide only under the anchor's casefold projection.
+    profiles = (
+        {"name": "Straße", "rendering": "Strasse", "pronoun": "she", "address": ""},
+        {"name": "STRASSE", "rendering": "Street", "pronoun": "", "address": "大人"},
+    )
+    original = [dict(profile) for profile in profiles]
+    # A heading gives the legacy anchor a base field: without profiles the
+    # projection may then still be non-empty (and never carries them). The
+    # context is built at the second segment, after the tracker has fed the
+    # heading.
+    segments = ["# 今州指南\nStraße geht.", "STRASSE kommt."]
+
+    def context(long_doc: bool) -> dict:
+        value = runner._build_translation_context(
+            context_on=True,
+            knowledge_on=False,
+            retrieval_mode="auto",
+            before=None,
+            precedents=[],
+            memory_on=True,
+            authorized=True,
+            source_text=segments[1],
+            direction="en",
+            segments=segments,
+            segment_index=1,
+            long_doc=long_doc,
+            entity_profiles=profiles,
+        )
+        assert value is not None
+        return value
+
+    wide = context(True)["document_anchor"]
+    # The projection keeps the first colliding entry, drops the empty fields
+    # and never writes back into the saved list.
+    assert wide["entity_profiles"] == [{"name": "Straße", "rendering": "Strasse", "pronoun": "she"}]
+    assert [dict(profile) for profile in profiles] == original
+    legacy = context(False)["document_anchor"]
+    assert legacy.get("topic") or legacy.get("section_heading")
+    assert "entity_profiles" not in legacy
+
+
 def test_long_doc_anchor_normalization_keeps_the_wide_shape() -> None:
     anchor = {
         "topic": "今州",
