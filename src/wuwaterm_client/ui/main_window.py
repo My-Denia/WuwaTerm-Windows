@@ -394,6 +394,7 @@ class MainWindow(QMainWindow):
         self._build_shortcuts()
         self._connect_translate_bridge()
         self.terms_view.official_matches_updated.connect(self.manuscript_view.set_lookup_official_matches)
+        self.terms_view.personal_term_requested.connect(self._on_terms_personal_term_requested)
         lookup_signal = getattr(self.manuscript_view, "lookup_requested", None)
         if lookup_signal is not None:
             lookup_signal.connect(self._on_lookup_requested)
@@ -1030,6 +1031,14 @@ class MainWindow(QMainWindow):
         self.show_page(PAGE_TERMS)
         self.terms_view.query_edit.setText(query)
         self.terms_view.query_edit.setFocus()
+
+    def _on_terms_personal_term_requested(self, source: str, direction: str) -> None:
+        """Reuse the existing personal-termbase dialog for a zh/en term miss."""
+        self.manuscript_view.show_termbase_dialog(
+            source=source,
+            direction=direction,
+            kind="preferred_term",
+        )
 
     def _on_translate_requested(self, query: str) -> None:
         self.show_page(PAGE_TRANSLATE)

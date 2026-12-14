@@ -279,6 +279,7 @@ TERMS_TAB_TITLE = "术语查词"
 TERMS_QUERY_LABEL = "查询词"
 TERMS_QUERY_PLACEHOLDER = "输入中文 / 英文 / 拼音，回车或点「搜索」"
 TERMS_LOCALIZED_QUERY_PLACEHOLDER = "输入要精确匹配的术语（按所选语种）"
+TERMS_LOCALIZED_CANDIDATES_QUERY_PLACEHOLDER = "输入所选语种的官方术语或部分关键词"
 TERMS_MODE_LABEL = "查词方式"
 TERMS_MODE_SMART = "中英智能查词（模糊 / 拼音）"
 TERMS_MODE_ZH = "中文精确（四语）"
@@ -293,6 +294,11 @@ TERMS_COLUMN_KO = "한국어"
 TERMS_COLUMN_CATEGORY = "分类"
 TERMS_COLUMN_SCORE = "匹配度"
 TERMS_COLUMN_REASON = "匹配方式"
+TERMS_COLUMN_MATCH_KIND = "匹配方式"
+TERMS_MATCH_KIND_EXACT = "精确"
+TERMS_MATCH_KIND_PREFIX = "前缀"
+TERMS_MATCH_KIND_CONTAINS = "包含"
+TERMS_MATCH_KIND_OTHER = "其他"
 TERMS_MISSING_SURFACE = "—"
 TERMS_EMPTY = "没有找到匹配的术语。"
 TERMS_LOCALIZED_EMPTY = "这个语种下没有完全匹配的术语。"
@@ -315,6 +321,28 @@ TERMS_LOCALIZED_IDLE_TITLE = "在所选语种中精确查词"
 TERMS_LOCALIZED_IDLE_SUBTITLE = (
     "四语精确查词只做完全匹配（词面完全一致）。要模糊或拼音匹配，请选「中英智能查词」。"
 )
+TERMS_LOCALIZED_CANDIDATES_IDLE_SUBTITLE = (
+    "四语查词优先精确匹配，并补充前缀与包含候选。要模糊或拼音匹配，请选「中英智能查词」。"
+)
+TERMS_LOCALIZED_SUMMARY_EXACT = "已找到 {n} 条精确官方词条"
+TERMS_LOCALIZED_SUMMARY_EXACT_WITH_CANDIDATES = (
+    "已找到 {exact} 条精确官方词条，另附 {extra} 条相近候选"
+)
+TERMS_LOCALIZED_SUMMARY_CANDIDATES_ONLY = (
+    "未精确命中「{query}」，以下为 {n} 条相近官方词条"
+)
+TERMS_LOCALIZED_SUMMARY_EMPTY = "未精确命中「{query}」"
+TERMS_COPY_CONCLUSION = "复制结论"
+TERMS_ADD_PERSONAL_TERM = "添加个人术语…"
+TERMS_PENDING_REVIEW_TITLE = "待核对（{n}）"
+TERMS_PENDING_REVIEW_NOTE = "仅当前会话保留，不写盘、不自动收集；关闭应用后清空。"
+TERMS_PENDING_REVIEW_ADD = "稍后核对"
+TERMS_PENDING_REVIEW_ADDED = "已在待核对"
+TERMS_PENDING_REVIEW_RETRY = "重新查询"
+TERMS_PENDING_REVIEW_COPY = "复制"
+TERMS_PENDING_REVIEW_REMOVE = "移除"
+TERMS_PENDING_REVIEW_ADDED_NOTICE = "已加入待核对（仅当前会话保留）。"
+TERMS_PENDING_REVIEW_REMOVED_NOTICE = "已从待核对移除。"
 TERMS_LOCALIZED_UNAVAILABLE_TITLE = "四语官方术语不可用"
 TERMS_LOCALIZED_UNAVAILABLE_DIRECT = (
     "本地词库还没有日文/韩文官方词面。请更新或导入新版词库后再查。"
@@ -636,6 +664,7 @@ SETTINGS_CATEGORY_LABEL = "设置分类"
 MANUSCRIPT_NO_FINDINGS = "本次报告没有术语发现。"
 TERMS_DETAILS_META = "{category} · 匹配度 {score} · {reason}"
 TERMS_DETAILS_META_CATEGORY = "{category}"
+TERMS_DETAILS_META_CATEGORY_MATCH = "{category} · {match_kind}"
 TRANSLATE_COPY_RESULT = "复制译文"
 
 # -- Manuscript semantic review (semantic-review-v1) ----------------------
@@ -1185,6 +1214,13 @@ TERMBASE_ERROR_LOCATION = "位置：{detail}"
 TERMBASE_IMPORT_FAILED = "未导入，当前术语表保持原样。"
 TERMBASE_FIELD_REQUIRED = "请填写「{field}」。"
 TERMBASE_FIELD_TOO_LONG = "「{field}」最多 {max} 个字符。"
+TERMBASE_PREFILL_TOO_LONG = (
+    "「{field}」当前为 {current} 个字符，超过个人术语表 {max} 个字符上限；"
+    "已完整预填，请先精简再保存。"
+)
+TERMBASE_PREFILL_KEPT_DRAFT = (
+    "当前已有未保存的修改或正在编辑条目，没有覆盖现有草稿；请先保存或取消编辑后再试。"
+)
 TERMBASE_FIELD_INVALID = "「{field}」含有不能保存的字符。"
 TERMBASE_LIST_FULL = "术语表已满，最多 2,000 条。"
 TERMBASE_LIST_TOO_LARGE = "术语表已接近 1 MiB 的上限，不能再添加或加长条目。"

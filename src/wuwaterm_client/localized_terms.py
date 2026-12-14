@@ -1,5 +1,9 @@
 """Client side of Core's ``localized-terms-v1`` wire contract (Core ADR 0027).
 
+Core ADR 0028 adds an opt-in ``match=candidates`` sibling
+(``localized-terms-candidates-v1``) whose rows carry a required
+``match_kind`` tier; the exact body and its closed key set stay unchanged.
+
 Standard library only, so a pure test environment can run it and the view, the
 HTTP client and the direct-mode adapter can share one statement of the
 contract. It owns three things: the endpoint's constants, the closed-body
@@ -21,11 +25,19 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 CAPABILITY_LOCALIZED_TERMS = "localized-terms-v1"
+CAPABILITY_LOCALIZED_TERMS_CANDIDATES = "localized-terms-candidates-v1"
 
 # The four languages a query may be typed in, and the four surfaces a match
 # carries. The order is the wire enum's order and the order the table shows.
 LOCALIZED_SOURCE_LANGS: tuple[str, ...] = ("zh", "en", "ja", "ko")
 LocalizedSourceLang = Literal["zh", "en", "ja", "ko"]
+
+# Core's match mode (ADR 0028) and the tiers a candidate answer can carry,
+# strongest first. ``exact`` is the default request and the unchanged body.
+LOCALIZED_MATCH_MODES: tuple[str, ...] = ("exact", "candidates")
+LocalizedMatchMode = Literal["exact", "candidates"]
+LOCALIZED_MATCH_KINDS: tuple[str, ...] = ("exact", "prefix", "contains")
+LocalizedMatchKind = Literal["exact", "prefix", "contains"]
 
 # Core's ceiling for one lookup, shared with GET /v1/terms.
 LOCALIZED_TERM_LIMIT = 5
@@ -41,6 +53,7 @@ _MAX_REQUEST_ID_SCALARS = 256
 
 _RESPONSE_KEYS = frozenset({"query", "source_lang", "matches", "request_id"})
 _MATCH_KEYS = frozenset({"zh", "en", "ja", "ko", "category"})
+_CANDIDATE_MATCH_KEYS = frozenset({"zh", "en", "ja", "ko", "category", "match_kind"})
 
 
 @dataclass(frozen=True)
@@ -144,8 +157,124 @@ def _match(value: Any, source_lang: str) -> LocalizedTermMatch:
     return match
 
 
+@dataclass(frozen=True)
+class LocalizedTermCandidateMatch(LocalizedTermMatch):
+    """One candidate row plus the tier that produced it (Core ADR 0028)."""
+
+    match_kind: LocalizedMatchKind
+
+
+@dataclass(frozen=True)
+class LocalizedTermCandidatesResult:
+    """A validated ``LocalizedTermCandidatesResponseBody``.
+
+    Separate from :class:`LocalizedTermsResult` on purpose: the exact body is
+    closed at five match keys and must keep refusing any extra key, including
+    ``match_kind``. The candidate body requires ``match_kind`` on every row.
+    """
+
+    query: str
+    source_lang: LocalizedSourceLang
+    matches: tuple[LocalizedTermCandidateMatch, ...]
+    request_id: str
+
+    @classmethod
+    def from_json(
+        cls,
+        data: Any,
+        *,
+        expected_query: str | None = None,
+        expected_source_lang: str | None = None,
+        limit: int | None = None,
+    ) -> "LocalizedTermCandidatesResult":
+        if not isinstance(data, Mapping) or frozenset(data) != _RESPONSE_KEYS:
+            raise ValueError("localized term candidates body has the wrong keys")
+        query = data["query"]
+        if not valid_query(query):
+            raise ValueError("localized term candidates query is not a bounded non-empty string")
+        if query != query.strip():
+            raise ValueError("localized term candidates query is not stripped")
+        if expected_query is not None and query != expected_query:
+            raise ValueError("localized term candidates query does not echo the request")
+        source_lang = data["source_lang"]
+        if not is_source_lang(source_lang):
+            raise ValueError("localized term candidates source_lang is not zh/en/ja/ko")
+        if expected_source_lang is not None and source_lang != expected_source_lang:
+            raise ValueError("localized term candidates source_lang does not echo the request")
+        matches = data["matches"]
+        if not isinstance(matches, list):
+            raise ValueError("localized term candidates matches is not a list")
+        ceiling = limit if limit is not None and valid_limit(limit) else LOCALIZED_TERM_LIMIT
+        if len(matches) > ceiling:
+            raise ValueError("localized term candidates returned more matches than asked")
+        projected = tuple(_candidate_match(match, source_lang) for match in matches)
+        request_id = data["request_id"]
+        if not _bounded_text(request_id, _MAX_REQUEST_ID_SCALARS):
+            raise ValueError("localized term candidates request_id is not a bounded string")
+        return cls(
+            query=query,
+            source_lang=source_lang,
+            matches=projected,
+            request_id=request_id,
+        )
+
+
+def _candidate_match(value: Any, source_lang: str) -> LocalizedTermCandidateMatch:
+    if not isinstance(value, Mapping) or frozenset(value) != _CANDIDATE_MATCH_KEYS:
+        raise ValueError("localized term candidate match has the wrong keys")
+    zh = value["zh"]
+    en = value["en"]
+    ja = value["ja"]
+    ko = value["ko"]
+    category = value["category"]
+    if not _bounded_text(zh, _MAX_SURFACE_SCALARS):
+        raise ValueError("localized term candidate match has no usable zh surface")
+    if not _bounded_text(en, _MAX_SURFACE_SCALARS):
+        raise ValueError("localized term candidate match has no usable en surface")
+    for surface in (ja, ko):
+        if surface is not None and not _bounded_text(surface, _MAX_SURFACE_SCALARS):
+            raise ValueError("localized term candidate match has an unusable ja/ko surface")
+    if not _bounded_text(category, _MAX_CATEGORY_SCALARS):
+        raise ValueError("localized term candidate match has no usable category")
+    match_kind = value["match_kind"]
+    if not is_match_kind(match_kind):
+        raise ValueError("localized term candidate match_kind is not exact/prefix/contains")
+    match = LocalizedTermCandidateMatch(
+        zh=zh, en=en, ja=ja, ko=ko, category=category, match_kind=match_kind
+    )
+    if match.surface(source_lang) is None:
+        raise ValueError("localized term candidate match does not carry the queried language")
+    return match
+
+
+def filter_exact_localized_matches(
+    matches: Any,
+) -> tuple[LocalizedTermMatch, ...]:
+    """Only exact matches may feed the official-term collision index.
+
+    Legacy exact replies carry no ``match_kind`` at all and are exact by
+    contract; candidate replies must say ``match_kind == "exact"``. Prefix and
+    contains rows are lexical suggestions and are never exact official hits.
+    """
+    if not matches:
+        return ()
+    return tuple(
+        match
+        for match in matches
+        if getattr(match, "match_kind", "exact") == "exact"
+    )
+
+
 def is_source_lang(value: Any) -> bool:
     return isinstance(value, str) and value in LOCALIZED_SOURCE_LANGS
+
+
+def is_match_mode(value: Any) -> bool:
+    return isinstance(value, str) and value in LOCALIZED_MATCH_MODES
+
+
+def is_match_kind(value: Any) -> bool:
+    return isinstance(value, str) and value in LOCALIZED_MATCH_KINDS
 
 
 def valid_limit(value: Any) -> bool:

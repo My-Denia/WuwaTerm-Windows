@@ -26,20 +26,28 @@ import pytest
 pytest.importorskip("PySide6")
 
 from PySide6.QtCore import QPoint, QRect  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
 
 from wuwaterm_client import strings  # noqa: E402
 from wuwaterm_client.api import ApiClient  # noqa: E402
 from wuwaterm_client.errors import (  # noqa: E402
     ERROR_LOCALIZED_TERMS_UNAVAILABLE,
+    ERROR_UNKNOWN,
     ClientError,
 )
 from wuwaterm_client.localized_terms import (  # noqa: E402
     CAPABILITY_LOCALIZED_TERMS,
+    CAPABILITY_LOCALIZED_TERMS_CANDIDATES,
+    LOCALIZED_MATCH_KINDS,
+    LOCALIZED_MATCH_MODES,
     LOCALIZED_QUERY_MAX_SCALARS,
     LOCALIZED_SOURCE_LANGS,
     LOCALIZED_TERM_LIMIT,
+    LocalizedTermCandidateMatch,
+    LocalizedTermCandidatesResult,
+    LocalizedTermMatch,
     LocalizedTermsResult,
+    filter_exact_localized_matches,
 )
 from wuwaterm_client.ui.terms_view import TermsView  # noqa: E402
 
@@ -66,6 +74,36 @@ def _body(query: str, source_lang: str, matches: list[dict] | None = None) -> di
         "source_lang": source_lang,
         "matches": [_match()] if matches is None else matches,
         "request_id": "req-terms",
+    }
+
+
+def _candidate_match(
+    *,
+    zh: str = "音感仪",
+    en: str = "Sensate",
+    ja: str | None = "音感儀",
+    ko: str | None = "음",
+    category: str = "weapon",
+    match_kind: str = "prefix",
+) -> dict:
+    return {
+        "zh": zh,
+        "en": en,
+        "ja": ja,
+        "ko": ko,
+        "category": category,
+        "match_kind": match_kind,
+    }
+
+
+def _candidate_body(
+    query: str, source_lang: str, matches: list[dict] | None = None
+) -> dict:
+    return {
+        "query": query,
+        "source_lang": source_lang,
+        "matches": [_candidate_match()] if matches is None else matches,
+        "request_id": "req-candidates",
     }
 
 
@@ -151,6 +189,11 @@ def test_the_wire_shape_is_the_pinned_core_schema(contract_source) -> None:
     assert "503" in operation["responses"]
     capabilities = schemas["CapabilitiesResponseBody"]["properties"]["capabilities"]
     assert CAPABILITY_LOCALIZED_TERMS in capabilities["items"]["enum"]
+    # Core PR #538 (ADR 0028) is not in this pinned OpenAPI yet, so the new
+    # names are pinned here; the candidate body rules are exercised below.
+    assert CAPABILITY_LOCALIZED_TERMS_CANDIDATES == "localized-terms-candidates-v1"
+    assert LOCALIZED_MATCH_MODES == ("exact", "candidates")
+    assert LOCALIZED_MATCH_KINDS == ("exact", "prefix", "contains")
 
 
 def test_a_closed_body_is_required() -> None:
@@ -159,6 +202,11 @@ def test_a_closed_body_is_required() -> None:
     extra = dict(body, extra=1)
     with pytest.raises(ValueError):
         LocalizedTermsResult.from_json(extra)
+    # The exact parser stays closed: even a match_kind field is an extra key.
+    with pytest.raises(ValueError):
+        LocalizedTermsResult.from_json(
+            _body("今汐", "zh", [dict(_match(), match_kind="exact")])
+        )
     missing = {key: value for key, value in body.items() if key != "request_id"}
     with pytest.raises(ValueError):
         LocalizedTermsResult.from_json(missing)
@@ -178,6 +226,73 @@ def test_a_closed_body_is_required() -> None:
         LocalizedTermsResult.from_json(too_many)
 
 
+def test_a_candidate_body_requires_match_kind_and_stays_closed() -> None:
+    body = _candidate_body(
+        "音",
+        "zh",
+        [
+            _candidate_match(match_kind="exact"),
+            _candidate_match(match_kind="prefix"),
+            _candidate_match(zh="回音之塔", en="Tower of Adversity", ko=None, match_kind="contains"),
+        ],
+    )
+    result = LocalizedTermCandidatesResult.from_json(body)
+    assert [match.match_kind for match in result.matches] == [
+        "exact",
+        "prefix",
+        "contains",
+    ]
+    assert isinstance(result.matches[0], LocalizedTermMatch)
+    with pytest.raises(ValueError):
+        LocalizedTermCandidatesResult.from_json(dict(body, extra=1))
+    missing_kind = _candidate_body(
+        "音", "zh", [{key: value for key, value in _candidate_match().items() if key != "match_kind"}]
+    )
+    with pytest.raises(ValueError):
+        LocalizedTermCandidatesResult.from_json(missing_kind)
+    unknown_kind = _candidate_body(
+        "音", "zh", [_candidate_match(match_kind="substring")]
+    )
+    with pytest.raises(ValueError):
+        LocalizedTermCandidatesResult.from_json(unknown_kind)
+    extra_match_key = _candidate_body(
+        "音", "zh", [dict(_candidate_match(), extra="x")]
+    )
+    with pytest.raises(ValueError):
+        LocalizedTermCandidatesResult.from_json(extra_match_key)
+    null_queried = _candidate_body(
+        "音", "ja", [_candidate_match(ja=None, match_kind="prefix")]
+    )
+    with pytest.raises(ValueError):
+        LocalizedTermCandidatesResult.from_json(null_queried)
+    with pytest.raises(ValueError):
+        LocalizedTermCandidatesResult.from_json(body, expected_source_lang="ja")
+    too_many = _candidate_body(
+        "音", "zh", [_candidate_match()] * (LOCALIZED_TERM_LIMIT + 1)
+    )
+    with pytest.raises(ValueError):
+        LocalizedTermCandidatesResult.from_json(too_many)
+
+
+def test_only_exact_localized_matches_reach_the_collision_index() -> None:
+    exact = LocalizedTermMatch("今汐", "Jinhsi", "今汐", "금석", "resonator")
+    prefix = LocalizedTermCandidateMatch(
+        zh="今州", en="Jinzhou", ja="今州", ko="금주", category="location", match_kind="prefix"
+    )
+    candidate_exact = LocalizedTermCandidateMatch(
+        zh="今汐", en="Jinhsi", ja="今汐", ko="금석", category="resonator", match_kind="exact"
+    )
+    contains = LocalizedTermCandidateMatch(
+        zh="古今天", en="Ancient", ja=None, ko=None, category="item", match_kind="contains"
+    )
+    assert filter_exact_localized_matches((exact, prefix, candidate_exact, contains)) == (
+        exact,
+        candidate_exact,
+    )
+    assert filter_exact_localized_matches((prefix, contains)) == ()
+    assert filter_exact_localized_matches(()) == ()
+
+
 # -- the HTTP client -------------------------------------------------------
 
 
@@ -186,6 +301,7 @@ def test_the_client_sends_the_explicit_language_and_projects_the_reply() -> None
         assert request.url.path == "/v1/terms/localized"
         assert request.url.params["source_lang"] == "ko"
         assert request.url.params["limit"] == str(LOCALIZED_TERM_LIMIT)
+        assert "match" not in request.url.params
         return httpx.Response(200, json=_body("금석", "ko"))
 
     client = ApiClient(
@@ -201,6 +317,59 @@ def test_the_client_sends_the_explicit_language_and_projects_the_reply() -> None
         asyncio.run(client.lookup_localized_terms("今汐", "zh", limit=0))
     with pytest.raises(ValueError):
         asyncio.run(client.lookup_localized_terms("今汐", "fr"))
+    with pytest.raises(ValueError):
+        asyncio.run(client.lookup_localized_terms("今汐", "zh", match="fuzzy"))
+
+
+def test_the_client_opts_into_candidates_and_refuses_a_malformed_tier() -> None:
+    def reply(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["match"] == "candidates"
+        return httpx.Response(
+            200,
+            json=_candidate_body(
+                "音",
+                "zh",
+                [
+                    _candidate_match(match_kind="prefix"),
+                    _candidate_match(
+                        zh="回音之塔",
+                        en="Tower of Adversity",
+                        ja=None,
+                        ko="역경의 탑",
+                        category="location",
+                        match_kind="contains",
+                    ),
+                ],
+            ),
+        )
+
+    client = ApiClient(
+        "https://test",
+        _test_transport=httpx.MockTransport(_Service(reply)),
+        token_provider=lambda: "wtd1.device.secret",
+    )
+    result = asyncio.run(
+        client.lookup_localized_terms("音", "zh", match="candidates")
+    )
+    assert isinstance(result, LocalizedTermCandidatesResult)
+    assert [match.match_kind for match in result.matches] == ["prefix", "contains"]
+
+    missing_kind = ApiClient(
+        "https://test",
+        _test_transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                200, json=_candidate_body("音", "zh", [
+                    {k: v for k, v in _candidate_match().items() if k != "match_kind"}
+                ])
+            )
+        ),
+        token_provider=lambda: "wtd1.device.secret",
+    )
+    with pytest.raises(ClientError) as raised:
+        asyncio.run(
+            missing_kind.lookup_localized_terms("音", "zh", match="candidates")
+        )
+    assert raised.value.code == ERROR_UNKNOWN
 
 
 def test_a_503_becomes_the_unavailable_code() -> None:
@@ -315,6 +484,10 @@ def test_a_503_is_never_rendered_as_no_match(qapp) -> None:
     assert view.empty_card.title_text != strings.EMPTY_TERMS_NO_MATCH_TITLE
     assert view.status_label.text() != strings.TERMS_LOCALIZED_EMPTY
     assert view._request_id == "req-503"
+    # A failed request is not a miss: no conclusion, no actions, no pending.
+    assert view.localized_summary_host.isHidden() is True
+    assert view.pending_items == ()
+    assert view.review_later_button.isHidden() is True
 
 
 def test_endpoint_change_drops_capabilities_and_keeps_its_card(qapp) -> None:
@@ -415,3 +588,636 @@ def test_detail_actions_wrap_into_two_rows_and_stay_inside_the_pane(qapp) -> Non
             assert right <= viewport.width(), (button.text(), right, viewport.width())
     finally:
         view.close()
+
+
+# -- candidates, pending review and the termbase boundary -------------------
+
+
+def test_candidates_capability_requests_candidates_and_labels_tiers(qapp) -> None:
+    def reply(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["match"] == "candidates"
+        return httpx.Response(
+            200,
+            json=_candidate_body(
+                "音",
+                "zh",
+                [
+                    _candidate_match(match_kind="prefix"),
+                    _candidate_match(
+                        zh="回音之塔",
+                        en="Tower of Adversity",
+                        ja=None,
+                        ko="역경의 탑",
+                        category="location",
+                        match_kind="contains",
+                    ),
+                ],
+            ),
+        )
+
+    view, service = _view(reply)
+    view.set_capabilities(
+        frozenset({CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES})
+    )
+    _select_mode(view, "zh")
+    view.query_edit.setText("音")
+    official: list[object] = []
+    view.official_matches_updated.connect(official.append)
+    _run_search(view)
+
+    assert service.requests[-1].url.params["match"] == "candidates"
+    assert official == [()], "non-exact candidates entered the official collision index"
+    assert view.table.columnCount() == 6
+    assert view.table.horizontalHeaderItem(5).text() == strings.TERMS_COLUMN_MATCH_KIND
+    assert view.table.item(0, 5).text() == strings.TERMS_MATCH_KIND_PREFIX
+    assert view.table.item(1, 5).text() == strings.TERMS_MATCH_KIND_CONTAINS
+    cells = " ".join(
+        view.table.item(row, column).text()
+        for row in range(view.table.rowCount())
+        for column in range(view.table.columnCount())
+    )
+    assert "prefix" not in cells and "contains" not in cells
+    assert view.localized_summary_label.text() == (
+        strings.TERMS_LOCALIZED_SUMMARY_CANDIDATES_ONLY.format(query="音", n=2)
+    )
+    assert not view.review_later_button.isHidden()
+    assert not view.add_personal_term_button.isHidden()
+
+    QApplication.clipboard().clear()
+    view.copy_summary_button.click()
+    copied = QApplication.clipboard().text()
+    assert "未精确命中「音」" in copied
+    assert strings.TERMS_MATCH_KIND_PREFIX in copied
+    assert strings.TERMS_MATCH_KIND_CONTAINS in copied
+    assert "prefix" not in copied and "contains" not in copied
+
+    view.table.selectRow(0)
+    QApplication.clipboard().clear()
+    view.copy_zh_button.click()
+    assert QApplication.clipboard().text() == "音感仪"
+
+
+def test_only_exact_rows_of_a_mixed_reply_feed_the_official_index(qapp) -> None:
+    def reply(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=_candidate_body(
+                "今",
+                "zh",
+                [
+                    _candidate_match(
+                        zh="今汐",
+                        en="Jinhsi",
+                        ja="今汐",
+                        ko="금석",
+                        category="resonator",
+                        match_kind="exact",
+                    ),
+                    _candidate_match(
+                        zh="今州",
+                        en="Jinzhou",
+                        ja="今州",
+                        ko="금주",
+                        category="location",
+                        match_kind="prefix",
+                    ),
+                    _candidate_match(
+                        zh="古今天",
+                        en="Ancient",
+                        ja=None,
+                        ko=None,
+                        category="item",
+                        match_kind="contains",
+                    ),
+                ],
+            ),
+        )
+
+    view, _service = _view(reply)
+    view.set_capabilities(
+        frozenset({CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES})
+    )
+    _select_mode(view, "zh")
+    view.query_edit.setText("今")
+    official: list[object] = []
+    view.official_matches_updated.connect(official.append)
+    _run_search(view)
+
+    assert len(official) == 1
+    emitted = official[0]
+    assert len(emitted) == 1 and emitted[0].zh == "今汐"
+    assert view.localized_summary_label.text() == (
+        strings.TERMS_LOCALIZED_SUMMARY_EXACT_WITH_CANDIDATES.format(exact=1, extra=2)
+    )
+    assert view.review_later_button.isHidden() is True
+    assert view.add_personal_term_button.isHidden() is True
+
+
+def test_an_older_service_keeps_the_exact_request_without_candidates(qapp) -> None:
+    def reply(request: httpx.Request) -> httpx.Response:
+        assert "match" not in request.url.params
+        return httpx.Response(200, json=_body("今汐", "ja"))
+
+    view, service = _view(reply)
+    view.set_capabilities(frozenset({CAPABILITY_LOCALIZED_TERMS}))
+    _select_mode(view, "ja")
+    view.query_edit.setText("今汐")
+    _run_search(view)
+
+    assert len(service.requests) == 1
+    assert "match" not in service.requests[0].url.params
+    assert view.table.rowCount() == 1 and view.table.columnCount() == 5
+    assert view.localized_summary_label.text() == (
+        strings.TERMS_LOCALIZED_SUMMARY_EXACT.format(n=1)
+    )
+
+
+def test_a_stale_reply_after_language_switch_is_not_rendered_or_a_miss(qapp) -> None:
+    client = ApiClient(
+        "https://test",
+        _test_transport=httpx.MockTransport(_Service(_ok)),
+        token_provider=lambda: "wtd1.device.secret",
+    )
+    view = TermsView(client)
+    view.set_capabilities(
+        frozenset({CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES})
+    )
+
+    async def scenario() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def late_lookup(query, source_lang, limit=LOCALIZED_TERM_LIMIT, match="exact"):
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                # Simulate a reply that still lands after the task was cancelled.
+                pass
+            return LocalizedTermCandidatesResult(
+                query=query,
+                source_lang=source_lang,
+                matches=(
+                    LocalizedTermCandidateMatch(
+                        zh="今汐",
+                        en="Jinhsi",
+                        ja="今汐",
+                        ko="금석",
+                        category="resonator",
+                        match_kind="prefix",
+                    ),
+                ),
+                request_id="req-old",
+            )
+
+        client.lookup_localized_terms = late_lookup  # type: ignore[method-assign]
+        _select_mode(view, "ja")
+        view.query_edit.setText("今汐")
+        view._on_search_clicked()
+        await started.wait()
+        old_task = view._task
+
+        _select_mode(view, "zh")
+        release.set()
+        await asyncio.gather(old_task, return_exceptions=True)
+
+        assert view.table.rowCount() == 0
+        assert view.pending_items == ()
+        assert view.localized_summary_host.isHidden() is True
+
+        async def fresh_lookup(query, source_lang, limit=LOCALIZED_TERM_LIMIT, match="exact"):
+            return LocalizedTermCandidatesResult(
+                query=query, source_lang=source_lang, matches=(), request_id="req-new"
+            )
+
+        client.lookup_localized_terms = fresh_lookup  # type: ignore[method-assign]
+        view.query_edit.setText("新词")
+        view._on_search_clicked()
+        await asyncio.gather(view._task)
+        assert view.localized_summary_label.text() == (
+            strings.TERMS_LOCALIZED_SUMMARY_EMPTY.format(query="新词")
+        )
+
+    asyncio.run(scenario())
+
+
+def test_a_new_query_generation_drops_a_slower_older_reply(qapp) -> None:
+    client = ApiClient(
+        "https://test",
+        _test_transport=httpx.MockTransport(_Service(_ok)),
+        token_provider=lambda: "wtd1.device.secret",
+    )
+    view = TermsView(client)
+    view.set_capabilities(
+        frozenset({CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES})
+    )
+    _select_mode(view, "zh")
+
+    async def scenario() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def lookup(query, source_lang, limit=LOCALIZED_TERM_LIMIT, match="exact"):
+            if query == "旧":
+                started.set()
+                await release.wait()
+            return LocalizedTermCandidatesResult(
+                query=query,
+                source_lang=source_lang,
+                matches=(
+                    LocalizedTermCandidateMatch(
+                        zh=query,
+                        en="Old" if query == "旧" else "New",
+                        ja=None,
+                        ko=None,
+                        category="item",
+                        match_kind="prefix",
+                    ),
+                ),
+                request_id=f"req-{query}",
+            )
+
+        client.lookup_localized_terms = lookup  # type: ignore[method-assign]
+        view._start_localized_search("旧", "zh")
+        await started.wait()
+        old_task = view._task
+        view._start_localized_search("新", "zh")
+        new_task = view._task
+        release.set()
+        await asyncio.gather(old_task, new_task)
+
+        assert view.table.item(0, 0).text() == "新"
+        assert view.localized_summary_label.text() == (
+            strings.TERMS_LOCALIZED_SUMMARY_CANDIDATES_ONLY.format(query="新", n=1)
+        )
+        assert view._request_id == "req-新"
+
+    asyncio.run(scenario())
+
+
+def test_loading_state_is_not_a_miss_or_pending_entry(qapp) -> None:
+    client = ApiClient(
+        "https://test",
+        _test_transport=httpx.MockTransport(_Service(_ok)),
+        token_provider=lambda: "wtd1.device.secret",
+    )
+    view = TermsView(client)
+    view.set_capabilities(
+        frozenset({CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES})
+    )
+    _select_mode(view, "zh")
+
+    async def scenario() -> None:
+        started = asyncio.Event()
+
+        async def held_lookup(query, source_lang, limit=LOCALIZED_TERM_LIMIT, match="exact"):
+            started.set()
+            await asyncio.Event().wait()
+
+        client.lookup_localized_terms = held_lookup  # type: ignore[method-assign]
+        view.query_edit.setText("音")
+        view._on_search_clicked()
+        await started.wait()
+
+        assert view.localized_summary_host.isHidden() is True
+        assert view.pending_items == ()
+        assert view.review_later_button.isHidden() is True
+
+        view._task.cancel()
+        await asyncio.gather(view._task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_pending_review_dedupes_requeries_copies_and_removes(qapp) -> None:
+    def reply(request: httpx.Request) -> httpx.Response:
+        lang = request.url.params.get("source_lang", "zh")
+        query = request.url.params.get("q", "")
+        return httpx.Response(
+            200,
+            json=_candidate_body(
+                query,
+                lang,
+                [
+                    _candidate_match(
+                        zh="音感仪",
+                        en="Sensate",
+                        ja="音感儀",
+                        ko=None,
+                        category="weapon",
+                        match_kind="prefix",
+                    )
+                ],
+            ),
+        )
+
+    view, service = _view(reply)
+    view.set_capabilities(
+        frozenset({CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES})
+    )
+
+    async def scenario() -> None:
+        _select_mode(view, "zh")
+        view.query_edit.setText("音")
+        view._on_search_clicked()
+        await asyncio.gather(view._task)
+
+        assert view.review_later_button.text() == strings.TERMS_PENDING_REVIEW_ADD
+        view.review_later_button.click()
+        assert view.pending_items == (("zh", "音"),)
+        assert view.review_later_button.text() == strings.TERMS_PENDING_REVIEW_ADDED
+        assert view.review_later_button.isEnabled() is False
+        assert not view.pending_panel.isHidden()
+        assert view.pending_title_label.text() == strings.TERMS_PENDING_REVIEW_TITLE.format(n=1)
+        assert view.pending_note_label.text() == strings.TERMS_PENDING_REVIEW_NOTE
+
+        assert view.add_pending_item("zh", "音") is False
+        assert view.add_pending_item("ja", "鳴鐘") is True
+        assert view.pending_items == (("zh", "音"), ("ja", "鳴鐘"))
+
+        row0 = view.pending_rows_layout.itemAt(0).widget()
+        row1 = view.pending_rows_layout.itemAt(1).widget()
+        texts0 = [button.text() for button in row0.findChildren(QPushButton)]
+        texts1 = [button.text() for button in row1.findChildren(QPushButton)]
+        assert strings.TERMS_ADD_PERSONAL_TERM in texts0
+        assert strings.TERMS_ADD_PERSONAL_TERM not in texts1
+
+        retry = next(
+            button
+            for button in row0.findChildren(QPushButton)
+            if button.text() == strings.TERMS_PENDING_REVIEW_RETRY
+        )
+        retry.click()
+        await asyncio.gather(view._task)
+        assert service.requests[-1].url.params["q"] == "音"
+        assert service.requests[-1].url.params["source_lang"] == "zh"
+        assert service.requests[-1].url.params["match"] == "candidates"
+
+        copy_button = next(
+            button
+            for button in row0.findChildren(QPushButton)
+            if button.text() == strings.TERMS_PENDING_REVIEW_COPY
+        )
+        QApplication.clipboard().clear()
+        copy_button.click()
+        assert QApplication.clipboard().text() == "音"
+
+        remove_ja = next(
+            button
+            for button in row1.findChildren(QPushButton)
+            if button.text() == strings.TERMS_PENDING_REVIEW_REMOVE
+        )
+        remove_ja.click()
+        assert view.pending_items == (("zh", "音"),)
+        fresh_row = view.pending_rows_layout.itemAt(0).widget()
+        remove_zh = next(
+            button
+            for button in fresh_row.findChildren(QPushButton)
+            if button.text() == strings.TERMS_PENDING_REVIEW_REMOVE
+        )
+        remove_zh.click()
+        assert view.pending_items == ()
+        assert view.pending_panel.isHidden() is True
+
+    asyncio.run(scenario())
+
+
+def test_zh_en_misses_use_the_personal_term_dialog_and_ja_ko_never_do(
+    qapp, monkeypatch, tmp_path
+) -> None:
+    from wuwaterm_client.config import ClientConfig
+    from wuwaterm_client.ui.main_window import MainWindow
+    from wuwaterm_client.ui.manuscript_view import ManuscriptView
+
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    window = MainWindow(config=ClientConfig())
+    try:
+        calls: list[dict[str, object]] = []
+        monkeypatch.setattr(
+            ManuscriptView,
+            "show_termbase_dialog",
+            lambda self, _checked=False, **kwargs: calls.append(kwargs),
+        )
+        view = window.terms_view
+        view.set_capabilities(
+            frozenset(
+                {CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES}
+            )
+        )
+
+        _select_mode(view, "zh")
+        view._render_localized_result(
+            LocalizedTermCandidatesResult(
+                query="音",
+                source_lang="zh",
+                matches=(
+                    LocalizedTermCandidateMatch(
+                        zh="音感仪",
+                        en="Sensate",
+                        ja="音感儀",
+                        ko=None,
+                        category="weapon",
+                        match_kind="prefix",
+                    ),
+                ),
+                request_id="req-zh",
+            )
+        )
+        assert view.add_personal_term_button.isHidden() is False
+        view.add_personal_term_button.click()
+        assert calls[-1] == {
+            "source": "音",
+            "direction": "en",
+            "kind": "preferred_term",
+        }
+
+        _select_mode(view, "en")
+        view._render_localized_result(
+            LocalizedTermCandidatesResult(
+                query="Jinzhou",
+                source_lang="en",
+                matches=(
+                    LocalizedTermCandidateMatch(
+                        zh="今州",
+                        en="Jinzhou",
+                        ja="今州",
+                        ko="금주",
+                        category="location",
+                        match_kind="contains",
+                    ),
+                ),
+                request_id="req-en",
+            )
+        )
+        view.add_personal_term_button.click()
+        assert calls[-1] == {
+            "source": "Jinzhou",
+            "direction": "zh",
+            "kind": "preferred_term",
+        }
+
+        _select_mode(view, "ja")
+        view._render_localized_result(
+            LocalizedTermCandidatesResult(
+                query="今汐",
+                source_lang="ja",
+                matches=(
+                    LocalizedTermCandidateMatch(
+                        zh="今汐",
+                        en="Jinhsi",
+                        ja="今汐",
+                        ko="금석",
+                        category="resonator",
+                        match_kind="prefix",
+                    ),
+                ),
+                request_id="req-ja",
+            )
+        )
+        assert view.add_personal_term_button.isHidden() is True
+        before = len(calls)
+        view._request_personal_term("ja", "今汐")
+        view._request_personal_term("ko", "금석")
+        assert len(calls) == before, "ja/ko reached the personal termbase"
+        view.add_pending_item("ja", "今汐")
+        pending_row = view.pending_rows_layout.itemAt(0).widget()
+        pending_texts = [button.text() for button in pending_row.findChildren(QPushButton)]
+        assert strings.TERMS_ADD_PERSONAL_TERM not in pending_texts
+    finally:
+        window.manuscript_view.cancel_background_work(clear_recovery_draft=True)
+        window.hide()
+        window.deleteLater()
+
+
+def test_requerying_a_different_pending_word_clears_the_old_lookup_state(qapp) -> None:
+    from wuwaterm_client.api import TermMatch, TermsResult
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        lang = request.url.params.get("source_lang", "zh")
+        query = request.url.params.get("q", "")
+        return httpx.Response(
+            200,
+            json=_candidate_body(
+                query,
+                lang,
+                [
+                    _candidate_match(
+                        zh="回音之塔",
+                        en="Tower of Adversity",
+                        ja="回音の塔",
+                        ko=None,
+                        category="location",
+                        match_kind="prefix",
+                    )
+                ],
+            ),
+        )
+
+    view, _service = _view(reply)
+    view.set_capabilities(
+        frozenset({CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES})
+    )
+    _select_mode(view, "zh")
+    view.query_edit.setText("旧词")
+    view._render_result(
+        TermsResult(
+            query="旧词",
+            matches=(
+                TermMatch(
+                    zh="旧词",
+                    en="Old Word",
+                    category="item",
+                    score=100.0,
+                    reason="exact",
+                ),
+            ),
+            request_id="req-smart",
+        )
+    )
+    assert view.table.rowCount() == 1
+    view.add_pending_item("zh", "回音")
+
+    async def scenario() -> None:
+        view._requery_pending("zh", "回音")
+        assert view.table.rowCount() == 0, "the old lookup state survived the requery"
+        assert view.detail_zh.text() == "" and view.detail_en.text() == ""
+        await asyncio.gather(view._task)
+        assert view.table.rowCount() == 1
+        assert view.table.item(0, 0).text() == "回音之塔"
+        assert view.localized_summary_label.text() == (
+            strings.TERMS_LOCALIZED_SUMMARY_CANDIDATES_ONLY.format(query="回音", n=1)
+        )
+
+    asyncio.run(scenario())
+
+
+def test_termbase_prefill_does_not_overwrite_a_draft_or_editing_entry(
+    qapp, tmp_path
+) -> None:
+    from wuwaterm_client import termbase as tb
+    from wuwaterm_client.ui.termbase_dialog import TermbaseDialog
+
+    store = tb.TermbaseStore(
+        tmp_path / "termbase.json", clock=lambda: "2026-12-15T00:00:00Z"
+    )
+    dialog = TermbaseDialog(store)
+    try:
+        dialog.prefill(source="音", direction="en")
+        dialog.prefill(source="新词", direction="zh")
+        assert dialog.source_edit.text() == "音"
+        assert dialog.direction_combo.currentData() == "en"
+        assert dialog.banner.is_showing() is True
+        assert strings.TERMBASE_PREFILL_KEPT_DRAFT in dialog.banner.message_text
+        assert len(store) == 0
+    finally:
+        dialog.close()
+
+    entry = store.add(
+        source="今州", target="Jinzhou", direction="en", kind="preferred_term"
+    )
+    editing = TermbaseDialog(store)
+    try:
+        editing.table.selectRow(0)
+        editing._edit_selected()
+        assert editing._editing == entry["id"]
+        editing.prefill(source="其他", direction="zh")
+        assert editing.source_edit.text() == "今州"
+        assert editing.target_edit.text() == "Jinzhou"
+        assert editing._editing == entry["id"]
+        assert editing.banner.is_showing() is True
+        assert strings.TERMBASE_PREFILL_KEPT_DRAFT in editing.banner.message_text
+    finally:
+        editing.close()
+
+
+def test_termbase_prefill_is_never_truncated_and_writes_nothing_before_submit(
+    qapp, tmp_path
+) -> None:
+    from wuwaterm_client import termbase as tb
+    from wuwaterm_client.ui.termbase_dialog import TermbaseDialog
+
+    store = tb.TermbaseStore(
+        tmp_path / "termbase.json", clock=lambda: "2026-12-15T00:00:00Z"
+    )
+    long_source = "长" * (tb.SOURCE_SCALARS[1] + 1)
+    dialog = TermbaseDialog(store)
+    try:
+        dialog.prefill(source=long_source, direction="en")
+        assert dialog.source_edit.text() == long_source
+        assert dialog.form_error.is_showing() is True
+        assert str(tb.SOURCE_SCALARS[1]) in dialog.form_error.text()
+        assert "精简" in dialog.form_error.text()
+        assert len(store) == 0
+        dialog._submit()
+        assert len(store) == 0
+    finally:
+        dialog.close()
+
+    short = TermbaseDialog(store)
+    try:
+        short.prefill(source="音", direction="en")
+        assert short.source_edit.text() == "音"
+        assert short.direction_combo.currentData() == "en"
+        assert len(store) == 0, "prefill wrote to the termbase before confirmation"
+    finally:
+        short.close()
