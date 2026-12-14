@@ -5393,10 +5393,10 @@ class ManuscriptView(TermReportMixin, QWidget):
 
     def _import_structured(self, parsed: sf.ParsedStructured) -> bool:
         """Hold an imported structured file: its text as paragraphs, its skeleton for export."""
-        # Qt normalises a few characters; a file it would change is refused before
-        # the open draft is replaced, not after the first save.
-        if not self.source_edit.can_display(parsed.source) or not self.target_edit.can_display(parsed.target):
-            self.status_label.setText(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
+        # Checked here first so the owner is never asked to save a draft that
+        # would then be refused; the replacement entry checks again because a
+        # column switch reaches it without passing through this method.
+        if not self._structured_texts_displayable(parsed):
             return False
         if not self.confirm_discard():
             return False
@@ -5405,8 +5405,23 @@ class ManuscriptView(TermReportMixin, QWidget):
             segments=parsed.envelope.segment_count,
         ))
 
+    def _structured_texts_displayable(self, parsed: sf.ParsedStructured) -> bool:
+        """Whether both editors hold the import's texts unchanged.
+
+        Qt normalises a few characters and ``set_raw_text`` refuses a text it
+        would change, which would happen after the old draft, its skeleton and
+        its undo history were gone. Every path that replaces the draft with an
+        import asks this first.
+        """
+        if not self.source_edit.can_display(parsed.source) or not self.target_edit.can_display(parsed.target):
+            self.status_label.setText(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
+            return False
+        return True
+
     def _replace_with_structured(self, parsed: sf.ParsedStructured, notice: str) -> bool:
         """The one way an imported structured file replaces the open draft."""
+        if not self._structured_texts_displayable(parsed):
+            return False
         value = empty_workfile()
         value.update(
             source=parsed.source,
@@ -5495,6 +5510,10 @@ class ManuscriptView(TermReportMixin, QWidget):
             self.status_label.setText(
                 strings.STRUCTURED_COLUMNS_FAILED.format(reason=structured_error_text(exc.code))
             )
+            return False
+        # Refused before the question and before anything is cleared: asking to
+        # discard a draft for a switch that would fail would be a trap.
+        if not self._structured_texts_displayable(parsed):
             return False
         if self._structured_switch_loses_work(envelope) and not self._confirm_structured_switch():
             return False

@@ -21,10 +21,27 @@ from PySide6.QtWidgets import QPlainTextEdit, QTextEdit, QWidget
 
 _ASTRAL = re.compile("[\U00010000-\U0010FFFF]")
 _NEEDS_DISPLAY_MAP = re.compile("[\r\xa0\u2028\u2029]")
+# U+FEFF (dropped) and the Unicode noncharacters: U+FDD0-U+FDEF, and U+xFFFE /
+# U+xFFFF of every plane. They look ordinary, so the fast path used to pass them
+# and ``set_raw_text`` then refused the text (measured: U+FEFF is dropped,
+# U+FDD0/U+FDD1 become a newline). They now take the query-document probe below,
+# which is the authority for whatever Qt does with them.
+_QT_REWRITES = (
+    r"\ufeff\ufdd0-\ufdef"
+    + "".join(
+        f"\\U{0x10000 * plane + 0xFFFE:08x}-\\U{0x10000 * plane + 0xFFFF:08x}"
+        for plane in range(17)
+    )
+)
 # Characters that Qt's QTextDocument never strips, alters or splits beyond
 # what _display_map accounts for: everything except C0/C1 controls (other than
-# \t, \n, \r), NBSP, Unicode line/paragraph separators, surrogates, and specials.
-_FAST_SAFE_CHARS = re.compile(r"^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\xa0\u2028\u2029\ud800-\udfff\ufffc-\uffff]*$")
+# \t, \n, \r), NBSP, Unicode line/paragraph separators, surrogates, specials
+# and the characters listed above.
+_FAST_SAFE_CHARS = re.compile(
+    r"^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\xa0\u2028\u2029\ud800-\udfff\ufffc-\uffff"
+    + _QT_REWRITES
+    + r"]*$"
+)
 
 
 def _display_map(raw: str) -> tuple[str, Sequence[int]]:

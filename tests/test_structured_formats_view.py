@@ -211,18 +211,47 @@ def test_switching_columns_reports_the_new_source_and_protects_edits(
     assert view.status_label.text() == strings.STRUCTURED_COLUMNS_DONE.format(count=2)
 
 
-def test_a_text_the_editors_cannot_show_is_refused_before_the_draft_is_replaced(
-    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_importing_a_text_the_editors_cannot_show_leaves_the_draft_alone(
+    qapp, tmp_path: Path
 ) -> None:
-    path = tmp_path / "pv-ep01.srt"
-    path.write_bytes(SRT.encode("utf-8"))
+    # The adapter accepts the BOM; the real editor is what refuses it.
+    path = tmp_path / "strings.json"
+    path.write_bytes('{"hero": "\ufeff今汐"}'.encode("utf-8"))
     view = _view()
-    monkeypatch.setattr(view.source_edit, "can_display", lambda _text: False)
     assert not view.import_files([str(path)], "source")
     assert view.status_label.text() == strings.MANUSCRIPT_UNSUPPORTED_TEXT
-    # The open draft and its skeleton are untouched.
     assert view.source_edit.raw_text() == "src" and view.target_edit.raw_text() == "tgt"
     assert view._workspace.structured is None
+
+
+def test_switching_to_a_column_the_editors_cannot_show_keeps_draft_and_history(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Column 2 holds a byte-swapped BOM, which QTextDocument rewrites; the
+    # importer only reads column 1, so the switch is what meets it.
+    path = tmp_path / "cols.csv"
+    path.write_bytes('speaker,source,other\n今汐,天光已明,"\ufffe"\n'.encode("utf-8"))
+    view = _fresh()
+    assert view.import_files([str(path)], "source")
+    envelope = view._workspace.structured
+    assert view.source_edit.raw_text() == "天光已明"
+    # A translation gives the draft an undo history worth preserving.
+    assert view._replace_side("target", "Dawn has broken")
+    assert view._controller.can_undo()
+    before = json.loads(json.dumps(view._payload))
+    edits = view.target_edit.raw_text()
+
+    monkeypatch.setattr(view_module, "StructuredColumnsDialog", _FakeColumnsDialog)
+    _FakeColumnsDialog.answer = (2, -1)
+    assert not view.choose_structured_columns()
+    assert view.status_label.text() == strings.MANUSCRIPT_UNSUPPORTED_TEXT
+    # Nothing was cleared: the draft, its skeleton and its undo history stand.
+    assert view._payload == before
+    assert view.source_edit.raw_text() == "天光已明" and view.target_edit.raw_text() == edits
+    assert view._workspace.structured is envelope
+    assert view._controller.can_undo()
+    view._undo_replace()
+    assert view.target_edit.raw_text() == ""
 
 
 def test_column_switch_refuses_a_draft_that_is_not_a_table(
