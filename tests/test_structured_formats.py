@@ -136,7 +136,8 @@ def test_subtitle_qa_matches_core_golden_cases(contract_source) -> None:
             envelope = sf.parse_srt(
                 request["raw"], request.get("filename", "ep01.srt")
             ).envelope
-        expect = case["expect"]
+        expect = case.get("expect")
+        expect_error = case.get("expect_error")
         try:
             report = sf.run_srt_qa(
                 envelope,
@@ -148,9 +149,10 @@ def test_subtitle_qa_matches_core_golden_cases(contract_source) -> None:
                 report_untranslated=bool(request.get("report_untranslated", False)),
             )
         except sf.StructuredFormatError as exc:
-            assert expect == {"code": exc.code}, case["name"]
+            assert expect is None and expect_error == {"code": exc.code}, case["name"]
             checked += 1
             continue
+        assert expect is not None, case["name"]
         actual = {
             "qa_version": report.qa_version,
             "preset": report.preset,
@@ -214,7 +216,8 @@ def test_proofsheet_matches_core_golden_cases(contract_source) -> None:
         mapped_notes = (
             {int(key): value for key, value in notes.items()} if notes is not None else None
         )
-        expect = case["expect"]
+        expect = case.get("expect")
+        expect_error = case.get("expect_error")
         try:
             export = sf.export_proofsheet(
                 envelope,
@@ -230,9 +233,10 @@ def test_proofsheet_matches_core_golden_cases(contract_source) -> None:
                 qa_config=request.get("qa_config"),
             )
         except sf.StructuredFormatError as exc:
-            assert expect == {"code": exc.code}, case["name"]
+            assert expect is None and expect_error == {"code": exc.code}, case["name"]
             checked += 1
             continue
+        assert expect is not None, case["name"]
         actual = {
             "proofsheet_version": export.proofsheet_version,
             "filename": export.filename,

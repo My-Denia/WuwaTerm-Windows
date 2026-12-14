@@ -10,7 +10,7 @@ import pytest
 pytest.importorskip("PySide6")
 
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication, QFileDialog  # noqa: E402
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
 
 from wuwaterm_client import strings  # noqa: E402
 from wuwaterm_client import structured_formats as sf  # noqa: E402
@@ -24,6 +24,14 @@ from wuwaterm_client.ui.manuscript_view import ManuscriptView  # noqa: E402
 @pytest.fixture(scope="module")
 def qapp():
     return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture(autouse=True)
+def _no_unpatched_modal(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("unexpected modal dialog in headless test")
+
+    monkeypatch.setattr(QMessageBox, "exec", refuse)
 
 
 SRT_CLEAN = (
@@ -67,9 +75,9 @@ def test_non_srt_documents_strictly_hide_the_subtitle_qa_card(qapp, tmp_path: Pa
         csv_path.write_text("source,target\n今汐,Jinhsi\n", encoding="utf-8")
         assert view.import_files([str(csv_path)], "source")
         assert view.subtitle_qa_card.isHidden()
+        view.confirm_discard = lambda: True
         _import_srt(view, tmp_path, SRT_CLEAN)
         assert not view.subtitle_qa_card.isHidden()
-        view.confirm_discard = lambda: True
         assert view.new_document()
         assert view.subtitle_qa_card.isHidden()
     finally:
