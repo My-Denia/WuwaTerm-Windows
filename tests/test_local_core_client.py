@@ -501,8 +501,58 @@ def test_direct_translation_context_maps_the_user_memory_fields(tmp_path: Path) 
     assert context.user_glossary_references[0].target == "Jinhsi"
     assert context.document_anchor is not None
     assert context.document_anchor.topic == "今州"
-    assert context.document_anchor.established_renderings == (("岁主", "Sentinel"),)
+    rendering = context.document_anchor.established_renderings[0]
+    # Core <= 0.24 yields a plain pair; long-doc-ledger-v1 wraps it with an
+    # authority, so read the pair through whichever shape is installed.
+    assert (rendering.as_pair() if hasattr(rendering, "as_pair") else tuple(rendering)) == (
+        "岁主",
+        "Sentinel",
+    )
     assert context.memory_references[0].match_kind == "similar"
+
+
+def test_direct_translation_context_maps_the_long_document_anchor_when_core_offers_it(
+    tmp_path: Path,
+) -> None:
+    """The adapter follows whichever anchor dataclass the embedded Core has.
+
+    Core v0.24.0 has only the flat heading and plain pairs; long-doc-ledger-v1
+    adds a breadcrumb, graded pairs and profiles. The same wire payload must
+    work against both without a TypeError, and must not silently lose the
+    fields the installed Core can carry.
+    """
+    from wuwaterm import application
+
+    client = _client(tmp_path)
+    context = client._translation_context(
+        {
+            "document_anchor": {
+                "topic": "今州",
+                "section_path": ["卷一", "第一章"],
+                "active_entities": [],
+                "established_renderings": [
+                    {"source": "岁主", "target": "Sentinel", "authority": "human"}
+                ],
+                "entity_profiles": [
+                    {"name": "今汐", "rendering": "Jinhsi", "pronoun": "she"}
+                ],
+            }
+        }
+    )
+    assert context is not None and context.document_anchor is not None
+    anchor = context.document_anchor
+    rendering = anchor.established_renderings[0]
+    pair = rendering.as_pair() if hasattr(rendering, "as_pair") else tuple(rendering)
+    assert pair == ("岁主", "Sentinel")
+    wide = "section_path" in getattr(anchor.__class__, "__dataclass_fields__", {})
+    if wide:
+        assert anchor.section_path == ("卷一", "第一章")
+        assert rendering.authority == "human"
+        assert anchor.entity_profiles[0].pronoun == "she"
+    else:
+        # Pre-ledger Core keeps one heading field: the leaf survives there.
+        assert anchor.section_heading == "第一章"
+        assert not hasattr(anchor, "section_path")
 
 
 def test_the_model_path_without_a_model_is_an_error_not_a_passthrough(
