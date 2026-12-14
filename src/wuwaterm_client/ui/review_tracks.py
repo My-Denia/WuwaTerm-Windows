@@ -679,7 +679,7 @@ class ConsistencyLqaCard(QFrame):
         self.review_changed_host.hide()
         layout.addWidget(self.review_changed_host)
 
-        # Unified patch preview section shared by TermbaseDialog "save and preview"
+        # Unified patch preview section shared by personal-glossary save-and-preview
         # and ConsistencyLqaCard unify actions (single apply path).
         self.preview_host = QFrame(self)
         self.preview_host.setObjectName("consistencyPreview")

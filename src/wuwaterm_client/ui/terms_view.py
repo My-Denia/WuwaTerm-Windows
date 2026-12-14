@@ -1270,7 +1270,7 @@ class TermsView(QWidget):
         """Start a term lookup tied to one manuscript identity and return position."""
         self._manuscript_context = context
         direction_text = (
-            strings.TERMBASE_DIRECTION_ZH if context.direction == "zh" else strings.TERMBASE_DIRECTION_EN
+            strings.DIRECTION_TO_ZH if context.direction == "zh" else strings.DIRECTION_TO_EN
         )
         self.manuscript_context_label.setText(
             strings.TERMS_MANUSCRIPT_CONTEXT_LABEL.format(
