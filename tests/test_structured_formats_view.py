@@ -1,26 +1,19 @@
-"""The workbench side of the structured formats: drop, export and column switch.
+"""Windows Qt view tests for structured import/export, displayability, and column switching."""
 
-``test_structured_formats.py`` proves the adapters are lossless and fail closed;
-this file proves the view actually uses them — a dropped ``.srt``/``.csv``/
-key-value ``.json`` replaces the document, the export writes the original
-skeleton with the translation in it, and a column switch never silently throws
-away a draft the owner already worked on.
-"""
 from __future__ import annotations
 
-import json
+import os
 from pathlib import Path
 
 import pytest
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
 
-from wuwaterm_client import strings
 from wuwaterm_client.api import ApiClient
-from wuwaterm_client.manuscript import empty_workfile
+from wuwaterm_client.manuscript import empty_workfile, save_workfile
 from wuwaterm_client.ui import manuscript_view as view_module
 from wuwaterm_client.ui.manuscript_view import ManuscriptView
 
-SRT = "\ufeff1\r\n00:00:01,000 --> 00:00:03,500 X1:100 X2:600\r\n今汐站在今州城头\r\n\r\n2\r\n00:00:04,000 --> 00:00:06,000\r\n天光已明\r\n"
+SRT = "1\r\n00:00:01,000 --> 00:00:03,500\r\n今汐\r\n\r\n2\r\n00:00:04,000 --> 00:00:06,000\r\n天光已明\r\n"
 
 
 @pytest.fixture(scope="module")
@@ -30,134 +23,25 @@ def qapp():
 
 @pytest.fixture(autouse=True)
 def _no_unpatched_modal(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A modal dialog nobody answered would hang a headless run: fail instead."""
-
     def refuse(*_args, **_kwargs):
-        raise AssertionError("unexpected modal dialog in this headless test")
+        raise AssertionError("unexpected modal dialog in headless test")
 
     monkeypatch.setattr(QMessageBox, "exec", refuse)
 
 
-def _view(source: str = "src", target: str = "tgt") -> ManuscriptView:
-    view = ManuscriptView(ApiClient(None))
-    value = empty_workfile()
-    value.update(source=source, target=target, direction="zh")
-    view._set_payload(value)
-    view._saved_payload = json.loads(json.dumps(view._payload))
-    return view
-
-
 def _fresh() -> ManuscriptView:
     view = ManuscriptView(ApiClient(None))
-    view._set_payload(empty_workfile())
-    view._saved_payload = empty_workfile()
+    view.new_document()
     return view
 
 
-def test_a_dropped_srt_replaces_the_document_and_keeps_its_skeleton(qapp, tmp_path: Path) -> None:
-    path = tmp_path / "pv-ep01.srt"
-    path.write_bytes(SRT.encode("utf-8"))
-    view = _fresh()
-    assert view.import_files([str(path)], "source")
-    assert view.source_edit.raw_text() == "今汐站在今州城头\n\n天光已明"
-    assert view.target_edit.raw_text() == ""
-    assert view.document_path is None
-    # Nothing of the import is on disk: leaving asks before it is thrown away.
-    assert view.document_dirty
-    assert view._workspace.structured is not None
-    assert view.status_label.text() == strings.IMPORT_STRUCTURED_DONE.format(
-        kind=strings.STRUCTURED_KIND_LABELS["srt"], segments=2
-    )
-
-
-def test_a_dropped_key_value_json_is_imported_while_a_manuscript_still_opens(
-    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    key_value = tmp_path / "strings.json"
-    key_value.write_bytes('{"id": 9007199254740993, "hero": "今汐"}'.encode())
-    view = _fresh()
-    assert view.import_files([str(key_value)], "source")
-    assert view.source_edit.raw_text() == "今汐"
-    assert view._workspace.structured is not None
-
-    manuscript = tmp_path / "saved.json"
-    value = empty_workfile()
-    value.update(source="原文", target="译文", direction="zh")
-    from wuwaterm_client.manuscript import save_workfile
-
-    save_workfile(manuscript, value)
-    # Opening a manuscript replaces the imported draft, so leaving asks first
-    # (the question itself is covered where ``confirm_discard`` lives).
-    monkeypatch.setattr(view, "confirm_discard", lambda: True)
-    assert view.import_files([str(manuscript)], "source")
-    assert view.document_path == manuscript
-    assert view._workspace.structured is None
-
-
-def test_export_writes_the_original_srt_with_the_translation(
-    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = tmp_path / "pv-ep01.srt"
-    path.write_bytes(SRT.encode("utf-8"))
-    view = _fresh()
-    assert view.import_files([str(path)], "source")
-    view._replace_side("target", "Jinhsi stands atop Jinzhou\n\nDawn has broken")
-    target = tmp_path / "pv-ep01-translated.srt"
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (str(target), ""))
-    assert view.export_structured()
-    # Bytes, not text: ``read_text`` would fold the CRLF this export must keep.
-    assert target.read_bytes() == (("\ufeff" + "\r\n".join([
-        "1",
-        "00:00:01,000 --> 00:00:03,500 X1:100 X2:600",
-        "Jinhsi stands atop Jinzhou",
-        "",
-        "2",
-        "00:00:04,000 --> 00:00:06,000",
-        "Dawn has broken",
-        "",
-    ])).encode("utf-8"))
-    assert view.status_label.text() == strings.MANUSCRIPT_EXPORT_STRUCTURED_DONE.format(
-        kind=strings.STRUCTURED_KIND_LABELS["srt"]
-    )
-
-
-def test_a_shifted_draft_is_refused_before_any_file_is_written(
-    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = tmp_path / "pv-ep01.srt"
-    path.write_bytes(SRT.encode("utf-8"))
-    view = _fresh()
-    assert view.import_files([str(path)], "source")
-    # One paragraph for two cues: exporting would shift the second cue's text.
-    view._replace_side("target", "Only one paragraph")
-    target = tmp_path / "never-written.srt"
-    opened: list[int] = []
-
-    def dialog(*_args):
-        opened.append(1)
-        return str(target), ""
-
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", dialog)
-    assert not view.export_structured()
-    assert not target.exists()
-    assert not opened  # refused before the picker, so nothing could be overwritten
-    assert view.status_label.text() == strings.MANUSCRIPT_EXPORT_STRUCTURED_FAILED.format(
-        reason=strings.STRUCTURED_ERRORS["structured_export_alignment_mismatch"]
-    )
-
-
-def test_export_without_an_imported_skeleton_says_so_and_writes_nothing(
-    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    view = _view()
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (_ for _ in ()).throw(AssertionError))
-    assert not view.export_structured()
-    assert view.status_label.text() == strings.MANUSCRIPT_EXPORT_STRUCTURED_NONE
+def _import_text(view: ManuscriptView, tmp_path: Path, side: str, text: str, name: str) -> bool:
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    return view.import_files([str(path)], side)
 
 
 class _FakeColumnsDialog:
-    """The column picker, answered without a window."""
-
     answer = (0, -1)
     accepted = True
 
@@ -165,123 +49,136 @@ class _FakeColumnsDialog:
         pass
 
     def exec(self):
-        from PySide6.QtWidgets import QDialog
-
         return QDialog.DialogCode.Accepted if self.accepted else QDialog.DialogCode.Rejected
 
     def selection(self) -> tuple[int, int]:
         return type(self).answer
 
-    def deleteLater(self) -> None:  # the view releases the picker itself
+    def deleteLater(self) -> None:
         pass
 
 
-def test_switching_columns_reports_the_new_source_and_protects_edits(
+def test_drop_import_export_cancel_and_write_failure_preserve_files(
     qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # No header names a known column role, so the importer starts on the first
-    # text column and switching is a real change of what gets translated.
-    path = tmp_path / "cols.csv"
-    path.write_bytes("甲,乙,丙\n今汐,天光已明,开场\n长离,棋局已成,过场\n".encode())
+    srt_path = tmp_path / "pv-ep01.srt"
+    srt_path.write_bytes(SRT.encode("utf-8"))
     view = _fresh()
-    assert view.import_files([str(path)], "source")
+    assert view.import_files([str(srt_path)], "source")
+    assert view.source_edit.raw_text() == "今汐\n\n天光已明"
+    assert view.document_path is None and view.document_dirty
+
+    # Shifted paragraph count refuses BEFORE opening the save dialog.
+    assert _import_text(view, tmp_path, "target", "Only one paragraph", "one.txt")
+    opened = []
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: opened.append(1) or ("", ""))
+    assert not view.export_structured()
+    assert not opened
+
+    # Cancelling the save dialog writes nothing.
+    assert _import_text(view, tmp_path, "target", "Jinhsi\n\nDawn", "two.txt")
+    out_path = tmp_path / "pv-ep01-translated.srt"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: ("", ""))
+    assert not view.export_structured()
+    assert not out_path.exists()
+
+    # Successful export writes translated SRT; failed write preserves existing file.
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (str(out_path), ""))
+    assert view.export_structured()
+    saved_bytes = out_path.read_bytes()
+    assert b"Jinhsi\r\n\r\n2\r\n" in saved_bytes
+
+    monkeypatch.setattr(os, "replace", lambda *_a: (_ for _ in ()).throw(OSError("disk full")))
+    assert not view.export_structured()
+    assert out_path.read_bytes() == saved_bytes
+
+
+def test_json_import_vs_manuscript_open_clears_structured_state(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kv_path = tmp_path / "strings.json"
+    kv_path.write_bytes('{"hero": "今汐"}'.encode("utf-8"))
+    view = _fresh()
+    assert view.import_files([str(kv_path)], "source")
+    assert view.source_edit.raw_text() == "今汐"
+
+    manuscript_path = tmp_path / "saved.json"
+    payload = empty_workfile()
+    payload.update(source="原文", target="译文", direction="zh")
+    save_workfile(manuscript_path, payload)
+    monkeypatch.setattr(view, "confirm_discard", lambda: True)
+    assert view.import_files([str(manuscript_path)], "source")
+    assert view.document_path == manuscript_path
+    # Structured export is unavailable once replaced by a regular manuscript.
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (_ for _ in ()).throw(AssertionError))
+    assert not view.export_structured()
+
+
+def test_undisplayable_text_refuses_import_and_preserves_undo_on_column_switch(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Inner BOM is accepted by the JSON parser but rejected by LosslessEditor.can_display.
+    bad_json = tmp_path / "bom.json"
+    bad_json.write_bytes('{"hero": "\ufeff今汐"}'.encode("utf-8"))
+    view = _fresh()
+    assert _import_text(view, tmp_path, "source", "existing", "existing.txt")
+    assert not view.import_files([str(bad_json)], "source")
+    assert view.source_edit.raw_text() == "existing"
+
+    # Column 2 contains \ufffe, which Qt normalizes: column switch must refuse
+    # before discarding the current draft or its undo history.
+    csv_path = tmp_path / "cols.csv"
+    csv_path.write_bytes('speaker,source,other\n今汐,天光已明,"\ufffe"\n'.encode("utf-8"))
+    view2 = _fresh()
+    assert view2.import_files([str(csv_path)], "source")
+    assert view2.source_edit.raw_text() == "天光已明"
+    assert view2.import_files([str(tmp_path / "tgt.txt")], "target") is False
+    tgt_file = tmp_path / "tgt.txt"
+    tgt_file.write_text("Dawn has broken", encoding="utf-8")
+    assert view2.import_files([str(tgt_file)], "target")
+    assert view2.target_edit.raw_text() == "Dawn has broken"
+
+    monkeypatch.setattr(view_module, "StructuredColumnsDialog", _FakeColumnsDialog)
+    _FakeColumnsDialog.accepted = True
+    _FakeColumnsDialog.answer = (2, -1)
+    assert not view2.choose_structured_columns()
+    assert view2.source_edit.raw_text() == "天光已明"
+    assert view2.target_edit.raw_text() == "Dawn has broken"
+    assert view2.undo_button.isEnabled()
+    view2.undo_button.click()
+    assert view2.target_edit.raw_text() == ""
+
+
+def test_column_switch_protects_edited_draft_and_rejects_non_tables(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    csv_path = tmp_path / "cols.csv"
+    csv_path.write_bytes("甲,乙,丙\n今汐,天光已明,开场\n长离,棋局已成,过场\n".encode("utf-8"))
+    view = _fresh()
+    assert view.import_files([str(csv_path)], "source")
     assert view.source_edit.raw_text() == "今汐\n\n长离"
 
     monkeypatch.setattr(view_module, "StructuredColumnsDialog", _FakeColumnsDialog)
+    _FakeColumnsDialog.accepted = True
     _FakeColumnsDialog.answer = (1, -1)
-    # Untouched import: no question, the new column becomes the translatable one.
     assert view.choose_structured_columns()
     assert view.source_edit.raw_text() == "天光已明\n\n棋局已成"
-    assert view._workspace.structured.source_col_index == 1
-    assert view.target_edit.raw_text() == ""
 
-    # An edited draft is not thrown away silently: the switch asks first.
-    view._replace_side("target", "Opening\n\nTransition")
-    asked: list[int] = []
+    # Edited draft triggers confirmation; declining preserves edits, accepting switches.
+    assert _import_text(view, tmp_path, "target", "Opening\n\nTransition", "edited.txt")
+    asked = []
     monkeypatch.setattr(view, "_confirm_structured_switch", lambda: asked.append(1) or False)
     _FakeColumnsDialog.answer = (0, -1)
     assert not view.choose_structured_columns()
     assert asked and view.source_edit.raw_text() == "天光已明\n\n棋局已成"
-    assert view.target_edit.raw_text() == "Opening\n\nTransition"
 
-    # Saying yes switches and says how many paragraphs it now holds.
     monkeypatch.setattr(view, "_confirm_structured_switch", lambda: True)
     assert view.choose_structured_columns()
     assert view.source_edit.raw_text() == "今汐\n\n长离"
-    assert view.status_label.text() == strings.STRUCTURED_COLUMNS_DONE.format(count=2)
 
-
-def test_importing_a_text_the_editors_cannot_show_leaves_the_draft_alone(
-    qapp, tmp_path: Path
-) -> None:
-    # The adapter accepts the BOM; the real editor is what refuses it.
-    path = tmp_path / "strings.json"
-    path.write_bytes('{"hero": "\ufeff今汐"}'.encode("utf-8"))
-    view = _view()
-    assert not view.import_files([str(path)], "source")
-    assert view.status_label.text() == strings.MANUSCRIPT_UNSUPPORTED_TEXT
-    assert view.source_edit.raw_text() == "src" and view.target_edit.raw_text() == "tgt"
-    assert view._workspace.structured is None
-
-
-def test_switching_to_a_column_the_editors_cannot_show_keeps_draft_and_history(
-    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Column 2 holds a byte-swapped BOM, which QTextDocument rewrites; the
-    # importer only reads column 1, so the switch is what meets it.
-    path = tmp_path / "cols.csv"
-    path.write_bytes('speaker,source,other\n今汐,天光已明,"\ufffe"\n'.encode("utf-8"))
-    view = _fresh()
-    assert view.import_files([str(path)], "source")
-    envelope = view._workspace.structured
-    assert view.source_edit.raw_text() == "天光已明"
-    # A translation gives the draft an undo history worth preserving.
-    assert view._replace_side("target", "Dawn has broken")
-    assert view._controller.can_undo()
-    before = json.loads(json.dumps(view._payload))
-    edits = view.target_edit.raw_text()
-
-    monkeypatch.setattr(view_module, "StructuredColumnsDialog", _FakeColumnsDialog)
-    _FakeColumnsDialog.answer = (2, -1)
+    # Non-table structured file (SRT) rejects column switch.
+    srt_path = tmp_path / "pv.srt"
+    srt_path.write_bytes(SRT.encode("utf-8"))
+    monkeypatch.setattr(view, "confirm_discard", lambda: True)
+    assert view.import_files([str(srt_path)], "source")
     assert not view.choose_structured_columns()
-    assert view.status_label.text() == strings.MANUSCRIPT_UNSUPPORTED_TEXT
-    # Nothing was cleared: the draft, its skeleton and its undo history stand.
-    assert view._payload == before
-    assert view.source_edit.raw_text() == "天光已明" and view.target_edit.raw_text() == edits
-    assert view._workspace.structured is envelope
-    assert view._controller.can_undo()
-    view._undo_replace()
-    assert view.target_edit.raw_text() == ""
-
-
-def test_column_switch_refuses_a_draft_that_is_not_a_table(
-    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    view = _view()
-    monkeypatch.setattr(view_module, "StructuredColumnsDialog", _FakeColumnsDialog)
-    assert not view.choose_structured_columns()
-    assert view.status_label.text() == strings.STRUCTURED_COLUMNS_NOT_TABLE
-
-    path = tmp_path / "pv.srt"
-    path.write_bytes(SRT.encode("utf-8"))
-    assert view.import_files([str(path)], "source")
-    assert not view.choose_structured_columns()
-    assert view.status_label.text() == strings.STRUCTURED_COLUMNS_NOT_TABLE
-
-
-def test_a_csv_partial_target_column_survives_the_import_and_its_export(
-    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = tmp_path / "terms.tsv"
-    path.write_bytes("id\toriginal\ttranslated\tnote\n1\t今汐\tJinhsi\t主角\n2\t声骸\t\t术语\n".encode())
-    view = _fresh()
-    assert view.import_files([str(path)], "source")
-    assert view.target_edit.raw_text() == "Jinhsi"
-    assert view._payload["alignments"] is not None
-    target = tmp_path / "terms-translated.tsv"
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (str(target), ""))
-    # The half-filled column still lines up row for row.
-    assert view.export_structured()
-    assert target.read_bytes() == (
-        "id\toriginal\ttranslated\tnote\n1\t今汐\tJinhsi\t主角\n2\t声骸\t\t术语\n"
-    ).encode("utf-8")

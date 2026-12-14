@@ -1,11 +1,13 @@
 {
   "core": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "f48597a0a96a96c578f169b853d1f7806d42bc6a",
+    "commit": "98a0363893c6e59dcbdd97f6a6a1ba34c4f7b5d2",
     "files": {
       "src/wuwaterm_api/__init__.py": "899c04b074cc81c315c5d97c951bc26046d23abd10d0fb0f7ebb3dfed0dc47c6",
-      "docs/api/openapi.json": "48e760e5c3bdb4e25563a82ed47521d37ee8c2abd4c022d754e29cffa7653487",
+      "docs/api/openapi.json": "7f8c464d2a3b346b166c082cfdaf571a7ff4b12d3f1a01656d90eaa84d8f14d9",
       "contracts/segmentation-v1.json": "23886d22236e69ac44c2d824ac95d0c0d24a137596015fa3715b9567a425ab8a",
+      "contracts/structured-formats-v1/cases.json": "632804d84fc340dd7162e618925d288c2ce993226d53862b29d2cc188f955d16",
+      "contracts/consistency-lqa-v1/cases.json": "2d1b25e476d833c7a490aee876ce64ba50a9f62414ba122756c407da9da4dd06",
       "contracts/semantic-review-v1/byte-limit-request.json": "48c0c1b87c0bbac52a0a533b711b633beca40e06e6a8d89c85116565994a6f15",
       "contracts/semantic-review-v1/byte-limit-response.json": "5578dc7d85162e8c44d61f9a9003b89de047cceb3a929ac9f9e83f0a56db5a0b",
       "contracts/semantic-review-v1/cases.json": "7266fcfbb40b94b195b3b05ae97afbee2f545fd814cb52b07f015c98053a5a0c",

@@ -393,6 +393,7 @@ class MainWindow(QMainWindow):
         self._build_menu()
         self._build_shortcuts()
         self._connect_translate_bridge()
+        self.terms_view.official_matches_updated.connect(self.manuscript_view.set_lookup_official_matches)
         lookup_signal = getattr(self.manuscript_view, "lookup_requested", None)
         if lookup_signal is not None:
             lookup_signal.connect(self._on_lookup_requested)
