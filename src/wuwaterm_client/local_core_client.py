@@ -53,6 +53,7 @@ from .errors import (
     ERROR_INVALID_REQUEST,
     ERROR_KNOWLEDGE_UNAVAILABLE,
     ERROR_LLM_UNAVAILABLE,
+    ERROR_LOCALIZED_TERMS_UNAVAILABLE,
     ERROR_NOT_CONFIGURED,
     ERROR_UNKNOWN,
     ClientError,
@@ -65,6 +66,13 @@ from .knowledge import (
     RENDERING_AUTHORITY_AUTO,
     degrade_document_anchor,
     validate_translation_context,
+)
+from .localized_terms import (
+    LOCALIZED_TERM_LIMIT,
+    LocalizedTermMatch,
+    LocalizedTermsResult,
+    is_source_lang as is_localized_source_lang,
+    valid_limit as valid_localized_limit,
 )
 from .manuscript import ReviewReport, valid_report
 from .semantic import SemanticReviewReport, valid_semantic_report
@@ -769,6 +777,52 @@ class LocalCoreClient:
             )
 
     @_cancellation_as_error
+    async def lookup_localized_terms(
+        self,
+        query: str,
+        source_lang: str,
+        limit: int = LOCALIZED_TERM_LIMIT,
+    ) -> LocalizedTermsResult:
+        """Exact cross-language term lookup against the embedded dictionary.
+
+        The same Core entry point the HTTP route calls, so a schema-2
+        dictionary answers with the explicit unavailable error here exactly
+        as it answers 503 over HTTP - never with an empty match list.
+        """
+        if not is_localized_source_lang(source_lang):
+            raise ValueError("source_lang must be one of zh, en, ja, ko")
+        if not valid_localized_limit(limit):
+            raise ValueError(f"limit must be between 1 and {LOCALIZED_TERM_LIMIT}")
+        application = _application()
+        cleaned = query.strip()
+        async with self._slot() as runtime:
+            try:
+                matches = await asyncio.to_thread(
+                    application.lookup_localized_terms,
+                    runtime.service,
+                    cleaned,
+                    source_lang=source_lang,
+                    limit=limit,
+                )
+            except Exception as exc:
+                raise self._client_error(exc) from exc
+        return LocalizedTermsResult(
+            query=cleaned,
+            source_lang=source_lang,
+            matches=tuple(
+                LocalizedTermMatch(
+                    zh=match.zh,
+                    en=match.en,
+                    ja=match.ja,
+                    ko=match.ko,
+                    category=match.category,
+                )
+                for match in matches
+            ),
+            request_id=_request_id(),
+        )
+
+    @_cancellation_as_error
     async def lookup_official_collisions(
         self,
         queries: Sequence[tuple[str, str]],
@@ -1140,9 +1194,17 @@ class LocalCoreClient:
         application = _application()
         async with self._slot() as runtime:
             try:
+                knowledge_available = await self._knowledge_ready(runtime)
+                # The capability is data-gated (ADR 0027): a schema-2 or
+                # unlocalized dictionary must not advertise it, and the
+                # question belongs to the service's current snapshot.
+                localized_available = bool(
+                    await asyncio.to_thread(runtime.service.localized_terms_available)
+                )
                 capabilities = await asyncio.to_thread(
                     application.service_capabilities,
-                    knowledge_retrieval_available=await self._knowledge_ready(runtime),
+                    knowledge_retrieval_available=knowledge_available,
+                    localized_terms_available=localized_available,
                     llm_config=runtime.llm_config,
                 )
             except Exception as exc:
@@ -1170,6 +1232,17 @@ class LocalCoreClient:
 
         if isinstance(exc, KnowledgeUnavailableError):
             return ClientError(ERROR_KNOWLEDGE_UNAVAILABLE)
+        # Same shape for a schema-2 dictionary: Core raises this instead of
+        # answering an empty list, and the client must not turn it into
+        # "no matching term". Guarded because an older embedded Core does
+        # not define it at all.
+        try:
+            from wuwaterm.lookup import LocalizedTermsUnavailableError
+        except ImportError:
+            pass
+        else:
+            if isinstance(exc, LocalizedTermsUnavailableError):
+                return ClientError(ERROR_LOCALIZED_TERMS_UNAVAILABLE)
         code = getattr(exc, "code", None)
         if isinstance(code, str) and code in MESSAGE_BY_CODE:
             return ClientError(code)

@@ -19,6 +19,7 @@ import pytest
 from wuwaterm_client.services import dictionary_bootstrap as bootstrap
 from wuwaterm_client.services.dictionary_bootstrap import (
     ACTIVE_FILE_NAME,
+    SOURCE_MARKER_NAME,
     STATE_BUILDING_KNOWLEDGE,
     STATE_BUILDING_TERMS,
     STATE_CANCELLED,
@@ -29,6 +30,7 @@ from wuwaterm_client.services.dictionary_bootstrap import (
     STATE_UNREADY,
     DictionaryBootstrapService,
     DictionaryImportError,
+    DictionarySnapshot,
 )
 
 
@@ -49,21 +51,60 @@ class _Fetcher:
         return SimpleNamespace(game_version="9.9.9")
 
 
-def _write_minimal_terms_db(path: Path) -> None:
-    """A minimal real ``terms.db`` that Core's revision hash can read."""
+def _write_minimal_terms_db(
+    path: Path,
+    *,
+    schema_version: str | None = None,
+    localized: bool = True,
+) -> None:
+    """A minimal real ``terms.db`` that Core's reader and revision hash can read.
+
+    Built from Core's own schema rather than a hand-written table, so the
+    bootstrap sees exactly what a real build produces: the full ``terms``
+    column set, the metadata row that records the schema, and (unless a test
+    asks otherwise) one Japanese localization row. ``schema_version``
+    defaults to Core's current one; a test passes an older value to model a
+    dictionary built by an earlier Core.
+    """
     import sqlite3
 
+    from wuwaterm.db import SCHEMA, SCHEMA_VERSION
+
+    Path(path).unlink(missing_ok=True)
     conn = sqlite3.connect(path)
     try:
+        conn.executescript(SCHEMA)
         conn.execute(
-            "CREATE TABLE terms ("
-            "category TEXT, source_file TEXT, source_id TEXT, text_key TEXT, "
-            "zh TEXT, en TEXT, pinyin TEXT, pinyin_abbrev TEXT)"
+            "INSERT INTO metadata(key, value) VALUES ('schema_version', ?)",
+            (SCHEMA_VERSION if schema_version is None else schema_version,),
         )
         conn.execute(
-            "INSERT INTO terms VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            ("test", "min.json", "1", "k1", "\u6d4b\u8bd5", "test", "ce shi", "cs"),
+            "INSERT INTO terms(category, source_file, source_id, text_key, zh, en, "
+            "zh_norm, en_norm, pinyin, pinyin_abbrev, priority) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "test", "min.json", "1", "k1", "测试", "test",
+                "测试", "test", "ce shi", "cs", 0,
+            ),
         )
+        if localized:
+            conn.execute(
+                "INSERT INTO term_localizations(term_id, lang, surface, normalized) "
+                "VALUES (1, 'ja', 'テスト', 'テスト')"
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _write_schema2_terms_db(path: Path) -> None:
+    """The same term rows in a schema-2 file: no ``term_localizations`` table."""
+    import sqlite3
+
+    _write_minimal_terms_db(path, schema_version="2", localized=False)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("DROP TABLE term_localizations")
         conn.commit()
     finally:
         conn.close()
@@ -1183,6 +1224,151 @@ def test_stale_knowledge_fingerprint_rebuild_failure_preserves_active_revision(
     fresh = DictionaryBootstrapService(data_dir=service.data_dir)
     assert fresh.snapshot().state == STATE_READY
     assert fresh.snapshot().revision == first.revision
+
+
+def _upgrade_service(
+    tmp_path: Path,
+) -> tuple[DictionaryBootstrapService, _Fetcher, dict, DictionarySnapshot]:
+    """A ready revision plus counting builders, for the schema-drift tests."""
+    fetcher = _Fetcher()
+    builds, terms_builder, knowledge_builder = _counting_builders()
+    service = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        source_fetcher=fetcher,
+        terms_builder=terms_builder,
+        knowledge_builder=knowledge_builder,
+    )
+    first = asyncio.run(service.update())
+    assert first.state == STATE_READY
+    assert first.terms_db is not None and first.knowledge_db is not None
+    return service, fetcher, builds, first
+
+
+def test_schema2_terms_db_rebuilds_in_candidate_and_switches(tmp_path: Path) -> None:
+    """ADR 0027: schema 2 -> 3 keeps ``terms_db_revision`` identical.
+
+    The knowledge identity check therefore still passes on a schema-2 file and
+    the old code would call it a cache hit forever, serving a dictionary with
+    no Japanese/Korean surfaces. Only an explicit schema check can see the
+    upgrade, and the replacement has to happen in a new revision directory:
+    on Windows the active file is open by the running client.
+    """
+    from wuwaterm.db import SCHEMA_VERSION
+    from wuwaterm.knowledge_db import compute_terms_db_revision
+    from wuwaterm.lookup import TermService
+
+    service, fetcher, builds, first = _upgrade_service(tmp_path)
+    old_terms = first.terms_db
+    old_knowledge = first.knowledge_db
+    assert old_terms is not None and old_knowledge is not None
+    # Same term rows, older schema: the revision hash is deliberately unchanged.
+    old_revision = compute_terms_db_revision(old_terms)
+    _write_schema2_terms_db(old_terms)
+    assert compute_terms_db_revision(old_terms) == old_revision
+    assert DictionaryBootstrapService._validate_knowledge_db(
+        old_knowledge, expected_terms_revision=old_revision
+    ), "fixture failed: the schema-2 drift must be invisible to the knowledge check"
+
+    second = asyncio.run(service.update())
+
+    assert second.state == STATE_READY
+    assert second.revision is not None and second.revision != first.revision
+    assert second.terms_db is not None and second.knowledge_db is not None
+    assert builds == {"terms": 2, "knowledge": 2}
+    # A complete pinned source is reused, not downloaded again.
+    assert len(fetcher.calls) == 1
+    current = TermService(second.terms_db)
+    try:
+        assert current.metadata().get("schema_version") == SCHEMA_VERSION
+        assert current.localized_terms_available() is True
+    finally:
+        current.close()
+    assert DictionaryBootstrapService._validate_knowledge_db(
+        second.knowledge_db,
+        expected_terms_revision=compute_terms_db_revision(second.terms_db),
+    )
+    # The active pointer switched; the old revision's files were not rewritten.
+    pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
+    assert pointer["revision"] == second.revision
+    assert old_terms.is_file() and old_knowledge.is_file()
+
+
+def test_schema3_terms_without_localized_rows_rebuilds(tmp_path: Path) -> None:
+    """A schema-3 build of the 33-file source: right schema, empty side table."""
+    service, _fetcher, builds, first = _upgrade_service(tmp_path)
+    assert first.terms_db is not None
+    _write_minimal_terms_db(first.terms_db, localized=False)
+
+    second = asyncio.run(service.update())
+
+    assert second.state == STATE_READY
+    assert second.revision != first.revision
+    assert builds["terms"] == 2
+
+
+def test_schema_drift_terms_rebuild_failure_preserves_active_revision(
+    tmp_path: Path,
+) -> None:
+    """A failed rebuild removes the candidate and leaves the pointer alone."""
+    calls = 0
+
+    def flaky_terms(source, terms_db, *, profile_name=None, source_commit=None) -> int:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise RuntimeError("terms rebuild failed offline")
+        _write_minimal_terms_db(Path(terms_db))
+        return 1
+
+    service = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        source_fetcher=_Fetcher(),
+        terms_builder=flaky_terms,
+        knowledge_builder=_knowledge_builder,
+    )
+    first = asyncio.run(service.update())
+    assert first.state == STATE_READY and first.terms_db is not None
+    _write_schema2_terms_db(first.terms_db)
+    terms_bytes = first.terms_db.read_bytes()
+    pointer_before = service.active_path.read_bytes()
+
+    result = asyncio.run(service.update())
+
+    assert result.state == STATE_ERROR
+    assert "terms rebuild failed offline" in (result.error or "")
+    assert result.revision == first.revision
+    assert result.terms_db == first.terms_db
+    assert first.terms_db.read_bytes() == terms_bytes
+    assert service.active_path.read_bytes() == pointer_before
+    assert [entry.name for entry in service.revisions_dir.iterdir()] == [first.revision]
+
+
+def test_incomplete_pinned_source_is_refetched(tmp_path: Path) -> None:
+    """A source marker from before the 33 -> 35 manifest is not "already fetched".
+
+    The marker is still valid and every file it names is on disk; only the
+    manifest grew. Trusting the marker would rebuild the same unlocalized
+    dictionary from the same incomplete source forever.
+    """
+    from wuwaterm.constants import ARIKATSU_REQUIRED_SOURCE_FILES
+
+    service, fetcher, _builds, first = _upgrade_service(tmp_path)
+    assert first.revision is not None and first.knowledge_db is not None
+    source_dir = service.source_dir(first.revision)
+    marker_path = source_dir / SOURCE_MARKER_NAME
+    marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    # The old HTTP marker: a file map with the 33 pre-localization entries.
+    marker["files"] = {
+        relative: "0" * 64 for relative in ARIKATSU_REQUIRED_SOURCE_FILES[:-2]
+    }
+    marker_path.write_text(json.dumps(marker), encoding="utf-8")
+    # Force a stage that needs the source: the companion database is gone.
+    first.knowledge_db.unlink()
+
+    second = asyncio.run(service.update())
+
+    assert second.state == STATE_READY
+    assert len(fetcher.calls) == 2, "the incomplete source was reused"
 
 
 def test_validate_knowledge_db_rejects_internally_corrupt_kb_with_intact_metadata(

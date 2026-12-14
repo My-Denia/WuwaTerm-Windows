@@ -289,11 +289,14 @@ def test_timeouts_are_pushed_to_a_live_translator(tmp_path: Path) -> None:
 # TermService, review, structure and targeted-review entry points through this
 # adapter - no model, no network, no game data.
 
-def _write_terms_db(path: Path) -> None:
+def _write_terms_db(
+    path: Path, *, schema_version: str = "2", localized: bool = False
+) -> None:
     import contextlib
 
     from wuwaterm.db import connect, initialize, insert_records
     from wuwaterm.models import TermRecord
+    from wuwaterm.normalize import normalize_text
 
     path.parent.mkdir(parents=True, exist_ok=True)
     records = [
@@ -319,7 +322,7 @@ def _write_terms_db(path: Path) -> None:
         conn.executemany(
             "INSERT INTO metadata(key, value) VALUES (?, ?)",
             (
-                ("schema_version", "2"),
+                ("schema_version", schema_version),
                 ("source_profile", "arikatsu"),
                 ("source_commit", "commit-v1"),
                 ("source_game_version", "3.8.0"),
@@ -328,6 +331,12 @@ def _write_terms_db(path: Path) -> None:
             ),
         )
         insert_records(conn, records)
+        if localized:
+            conn.execute(
+                "INSERT INTO term_localizations(term_id, lang, surface, normalized) "
+                "VALUES (1, 'ja', '今州', ?)",
+                (normalize_text("今州"),),
+            )
         conn.commit()
 
 
@@ -339,11 +348,13 @@ class _StaticBootstrap:
         return self._snapshot
 
 
-def _dictionary_client(tmp_path: Path) -> LocalCoreClient:
+def _dictionary_client(
+    tmp_path: Path, *, schema_version: str = "2", localized: bool = False
+) -> LocalCoreClient:
     from wuwaterm_client.services.dictionary_bootstrap import DictionarySnapshot
 
     terms_db = tmp_path / "data" / "revisions" / "test" / "terms.db"
-    _write_terms_db(terms_db)
+    _write_terms_db(terms_db, schema_version=schema_version, localized=localized)
     snapshot = DictionarySnapshot(
         state="ready_terms_only", revision="test", terms_db=terms_db
     )
@@ -376,6 +387,50 @@ def test_dictionary_lookup_meta_and_identity_through_the_real_core(tmp_path: Pat
     assert "user-memory-context-v1" not in capabilities
     assert "protected-translation-v1" not in capabilities
     assert "knowledge-retrieval-v1" not in capabilities
+
+
+def test_direct_localized_capability_is_withdrawn_for_an_unlocalized_dictionary(
+    tmp_path: Path,
+) -> None:
+    """A schema-2/empty side table must not advertise four-language lookup.
+
+    And the lookup itself must fail with the explicit unavailable code, not
+    with an empty match list that would read as "no such term".
+    """
+    from wuwaterm_client.errors import ERROR_LOCALIZED_TERMS_UNAVAILABLE
+
+    client = _dictionary_client(tmp_path)
+
+    async def exercise():
+        capabilities = await client.get_capabilities()
+        with pytest.raises(ClientError) as caught:
+            await client.lookup_localized_terms("今州", "ja")
+        await client.aclose()
+        return capabilities, caught.value
+
+    capabilities, error = asyncio.run(exercise())
+
+    assert "localized-terms-v1" not in capabilities
+    assert error.code == ERROR_LOCALIZED_TERMS_UNAVAILABLE
+
+
+def test_direct_localized_capability_and_lookup_on_a_schema3_dictionary(
+    tmp_path: Path,
+) -> None:
+    client = _dictionary_client(tmp_path, schema_version="3", localized=True)
+
+    async def exercise():
+        capabilities = await client.get_capabilities()
+        result = await client.lookup_localized_terms("今州", "ja")
+        await client.aclose()
+        return capabilities, result
+
+    capabilities, result = asyncio.run(exercise())
+
+    assert "localized-terms-v1" in capabilities
+    assert result.source_lang == "ja"
+    assert result.matches and result.matches[0].ja == "今州"
+    assert result.matches[0].zh == "今州"
 
 
 def test_review_structure_and_targeted_calls_through_the_real_core(tmp_path: Path) -> None:

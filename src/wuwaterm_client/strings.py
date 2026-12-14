@@ -278,14 +278,26 @@ STATUS_CANCELLED_NOTE = (
 TERMS_TAB_TITLE = "术语查词"
 TERMS_QUERY_LABEL = "查询词"
 TERMS_QUERY_PLACEHOLDER = "输入中文 / 英文 / 拼音，回车或点「搜索」"
+TERMS_LOCALIZED_QUERY_PLACEHOLDER = "输入要精确匹配的术语（按所选语种）"
+TERMS_MODE_LABEL = "查词方式"
+TERMS_MODE_SMART = "中英智能查词（模糊 / 拼音）"
+TERMS_MODE_ZH = "中文精确（四语）"
+TERMS_MODE_EN = "English 精确（四语）"
+TERMS_MODE_JA = "日本語 精确（四语）"
+TERMS_MODE_KO = "한국어 精确（四语）"
 TERMS_SEARCH_BUTTON = "搜索"
 TERMS_COLUMN_ZH = "中文"
 TERMS_COLUMN_EN = "英文"
+TERMS_COLUMN_JA = "日本語"
+TERMS_COLUMN_KO = "한국어"
 TERMS_COLUMN_CATEGORY = "分类"
 TERMS_COLUMN_SCORE = "匹配度"
 TERMS_COLUMN_REASON = "匹配方式"
+TERMS_MISSING_SURFACE = "—"
 TERMS_EMPTY = "没有找到匹配的术语。"
+TERMS_LOCALIZED_EMPTY = "这个语种下没有完全匹配的术语。"
 TERMS_SEARCHING = "正在搜索术语…"
+TERMS_LOCALIZED_SEARCHING = "正在按所选语种精确查词…"
 
 # The fourth trigger gate: a query long enough or broken enough to be a
 # sentence is not sent to the term endpoint at all, and the panel says where
@@ -294,6 +306,26 @@ TERMS_SENTENCE_HINT_TITLE = "这更像是一句话，而不是一个术语"
 TERMS_SENTENCE_HINT_SUBTITLE = "查词只处理短术语。整句请改用文本翻译区。"
 TERMS_TOO_SHORT_HINT = "再多输入一个字就会开始查询。"
 TERMS_TRANSLATE_BRIDGE_BUTTON = "前往文本翻译「{query}」"
+
+# Four-language exact lookup: mode wording, the capability gate, and the
+# per-language copy affordances. The selector states the language explicitly
+# because a kanji query is valid Chinese AND Japanese - guessing from the
+# script is exactly what Core's ADR 0027 forbids.
+TERMS_LOCALIZED_IDLE_TITLE = "在所选语种中精确查词"
+TERMS_LOCALIZED_IDLE_SUBTITLE = (
+    "四语精确查词只做完全匹配（词面完全一致）。要模糊或拼音匹配，请选「中英智能查词」。"
+)
+TERMS_LOCALIZED_UNAVAILABLE_TITLE = "四语官方术语不可用"
+TERMS_LOCALIZED_UNAVAILABLE_DIRECT = (
+    "本地词库还没有日文/韩文官方词面。请更新或导入新版词库后再查。"
+)
+TERMS_LOCALIZED_UNAVAILABLE_REMOTE = (
+    "当前服务器没有启用四语官方词库（localized-terms-v1）。中英查词不受影响。"
+)
+TERMS_COPY_CATEGORY = "分类"
+TERMS_COPY_JA = "复制日文"
+TERMS_COPY_KO = "复制韩文"
+TERMS_COPY_HINT = "双击单元格可复制该语种。"
 
 # The match-reason vocabulary, shown as a shape plus a word so the reason is
 # readable in a grayscale screenshot and by a color-blind reader. The service
@@ -547,6 +579,10 @@ ERROR_MSG_INPUT_TOO_LONG = "文本长度超过服务允许的上限。"
 ERROR_MSG_LLM_UNAVAILABLE = "翻译模型当前不可用。"
 ERROR_MSG_LLM_BUDGET_EXHAUSTED = "翻译模型的调用额度暂时已经用尽。"
 ERROR_MSG_KNOWLEDGE_UNAVAILABLE = "知识库当前不可用（Knowledge base unavailable）。术语查词与翻译功能不受影响。"
+ERROR_MSG_LOCALIZED_TERMS_UNAVAILABLE = (
+    "四语官方术语暂不可用：当前词库没有日文/韩文官方词面。"
+    "单机模式请更新本地词库，远程模式请确认服务端词库已升级。"
+)
 ERROR_MSG_INTERNAL = "服务报告了一个内部错误。"
 ERROR_MSG_OFFLINE = "无法连接到服务器。请检查服务器地址与网络连接。"
 ERROR_MSG_TIMEOUT = "请求超时。"
@@ -600,6 +636,7 @@ SETTINGS_OPEN_DIAGNOSTICS = "放弃未保存的设置并打开服务诊断"
 SETTINGS_CATEGORY_LABEL = "设置分类"
 MANUSCRIPT_NO_FINDINGS = "本次报告没有术语发现。"
 TERMS_DETAILS_META = "{category} · 匹配度 {score} · {reason}"
+TERMS_DETAILS_META_CATEGORY = "{category}"
 TRANSLATE_COPY_RESULT = "复制译文"
 
 # -- Manuscript semantic review (semantic-review-v1) ----------------------

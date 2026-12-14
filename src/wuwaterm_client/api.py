@@ -29,12 +29,19 @@ from .errors import (
     ERROR_CANCELLED,
     ERROR_INSECURE_ENDPOINT,
     ERROR_KNOWLEDGE_UNAVAILABLE,
+    ERROR_LOCALIZED_TERMS_UNAVAILABLE,
     ERROR_NOT_CONFIGURED,
     ERROR_OFFLINE,
     ERROR_TIMEOUT,
     ERROR_UNAUTHORIZED,
     ERROR_UNKNOWN,
     ClientError,
+)
+from .localized_terms import (
+    LOCALIZED_TERM_LIMIT,
+    LocalizedTermsResult,
+    is_source_lang as is_localized_source_lang,
+    valid_limit as valid_localized_limit,
 )
 from . import structure
 from .knowledge import (
@@ -794,6 +801,49 @@ class ApiClient:
     async def lookup_terms(self, query: str) -> TermsResult:
         response = await self._request("GET", "/v1/terms", params={"q": query})
         return self._parsed(TermsResult.from_json, self._json(response))
+
+    async def lookup_localized_terms(
+        self,
+        query: str,
+        source_lang: str,
+        limit: int = LOCALIZED_TERM_LIMIT,
+    ) -> LocalizedTermsResult:
+        """Exact cross-language term lookup (``localized-terms-v1``).
+
+        ``source_lang`` is explicit - the script of the query never decides
+        it - and must be one of ``zh``/``en``/``ja``/``ko``. A 503 from the
+        endpoint means the mounted dictionary carries no usable localized
+        data; it is reported as its own code rather than as an empty match
+        list, which would read as "no such term".
+        """
+        if not is_localized_source_lang(source_lang):
+            raise ValueError("source_lang must be one of zh, en, ja, ko")
+        if not valid_localized_limit(limit):
+            raise ValueError(f"limit must be between 1 and {LOCALIZED_TERM_LIMIT}")
+        cleaned = query.strip()
+        try:
+            response = await self._request(
+                "GET",
+                "/v1/terms/localized",
+                params={"q": cleaned, "source_lang": source_lang, "limit": limit},
+            )
+        except ClientError as exc:
+            if exc.status_code == 503:
+                raise ClientError(
+                    ERROR_LOCALIZED_TERMS_UNAVAILABLE,
+                    request_id=exc.request_id,
+                    status_code=503,
+                ) from None
+            raise
+        return self._parsed(
+            lambda payload: LocalizedTermsResult.from_json(
+                payload,
+                expected_query=cleaned,
+                expected_source_lang=source_lang,
+                limit=limit,
+            ),
+            self._json(response),
+        )
 
     async def review_pair(
         self, source: str, target: str, direction: str, *,
