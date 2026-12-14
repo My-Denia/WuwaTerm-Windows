@@ -18,6 +18,7 @@ import asyncio
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
+from . import consistency_lqa as clqa
 from . import segment_records as sr
 from . import semantic
 from . import semantic_session as sessions
@@ -757,6 +758,88 @@ class DocumentRunController:
 
     def apply_parts_edit(self, parts: sr.Parts, *, view_state: dict[str, Any] | None = None) -> CommandOutcome:
         return self.edits.apply_parts_edit(parts, view_state=view_state)
+
+    def propagate_consistency_fix(
+        self,
+        request: clqa.ConsistencyPropagationRequest,
+        *,
+        personal_terms: Sequence[clqa.PersonalTermRule | Mapping[str, Any]] | None = None,
+        official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, Any]] | None = None,
+        segment_prompt_refs: Mapping[int, Any] | None = None,
+        can_display: Callable[[str], bool] | None = None,
+        view_state: dict[str, Any] | None = None,
+    ) -> tuple[clqa.ConsistencyPropagationResult, EditOutcome]:
+        """Apply a deterministic cross-segment fix as one atomic undoable edit."""
+        payload = self.edits.payload
+        direction = payload.get("direction")
+        if direction not in ("en", "zh"):
+            return clqa.ConsistencyPropagationResult(0, 0, (), ()), EditOutcome()
+        plan = clqa.plan_consistency_propagation(
+            payload["source"],
+            payload["target"],
+            direction,
+            request,
+            alignments=payload.get("alignments"),
+            personal_terms=personal_terms,
+            official_terms=official_terms,
+            segment_prompt_refs=segment_prompt_refs,
+        )
+        if not plan.patches:
+            return (
+                clqa.ConsistencyPropagationResult(
+                    applied=0,
+                    skipped=len(plan.skipped_segments),
+                    applied_segments=(),
+                    skipped_segments=plan.skipped_segments,
+                ),
+                EditOutcome(),
+            )
+        applied = clqa.apply_consistency_patches_to_draft(
+            payload["source"],
+            payload["target"],
+            payload.get("alignments"),
+            plan.patches,
+        )
+        if applied.applied_count == 0:
+            return (
+                clqa.ConsistencyPropagationResult(
+                    applied=0,
+                    skipped=len(plan.skipped_segments),
+                    applied_segments=(),
+                    skipped_segments=plan.skipped_segments,
+                ),
+                EditOutcome(),
+            )
+        if can_display is not None and not can_display(applied.target):
+            return (
+                clqa.ConsistencyPropagationResult(
+                    applied=0,
+                    skipped=len(plan.skipped_segments),
+                    applied_segments=(),
+                    skipped_segments=plan.skipped_segments,
+                    rejected=True,
+                ),
+                EditOutcome(),
+            )
+        value = self.draft_snapshot()
+        value["target"] = applied.target
+        value["alignments"] = applied.remap.alignments
+        outcome = self.apply_edit(
+            value,
+            view_state=view_state,
+            edits=applied.edits,
+            remap=applied.remap,
+        )
+        return (
+            clqa.ConsistencyPropagationResult(
+                applied=applied.applied_count,
+                skipped=len(plan.skipped_segments),
+                applied_segments=applied.applied_segments,
+                skipped_segments=plan.skipped_segments,
+                edits=tuple(applied.edits),
+            ),
+            outcome,
+        )
 
     def can_undo(self) -> bool:
         return self.edits.can_undo()

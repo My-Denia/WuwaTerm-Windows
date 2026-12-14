@@ -8,6 +8,8 @@ Splits the inspector's four visual areas out of ``manuscript_view.py``:
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from PySide6.QtCore import QEvent, QSize, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -25,6 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import consistency_lqa as clqa
 from .. import strings
 from . import review_states
 from .components import ChevronComboBox
@@ -148,6 +151,12 @@ class LayersCardWidget(QFrame):
         self.l2_overview.setWordWrap(True)
         self.l2_overview.hide()
         layout.addWidget(self.l2_overview)
+
+        self.consistency_overview = QLabel(strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_NONE, self)
+        self.consistency_overview.setObjectName("secondaryText")
+        self.consistency_overview.setTextFormat(Qt.TextFormat.PlainText)
+        self.consistency_overview.setWordWrap(True)
+        layout.addWidget(self.consistency_overview)
 
         self.l3_title = QLabel(strings.MANUSCRIPT_L3_TITLE, self)
         self.l3_title.setObjectName("statusText")
@@ -614,3 +623,244 @@ class SegmentsTrackWidget(QWidget):
         self.translate_segment_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.translate_segment_button)
         layout.addStretch(1)
+
+
+_CONSISTENCY_ISSUES_SHOWN = 40
+_CONSISTENCY_JUMPS_SHOWN = 6
+_CONSISTENCY_JUMPS_PER_ROW = 3
+
+
+class ConsistencyLqaCard(QFrame):
+    """Pure client-side 0-LLM cross-segment consistency LQA card with single-step unify."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("reviewStatus")
+        self.setProperty("tone", "neutral")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
+
+        self.title_label = QLabel(self)
+        self.title_label.setObjectName("sectionTitle")
+        self.title_label.setWordWrap(True)
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        layout.addWidget(self.title_label)
+
+        self.note_label = QLabel(strings.MANUSCRIPT_CONSISTENCY_NOTE, self)
+        self.note_label.setObjectName("secondaryText")
+        self.note_label.setWordWrap(True)
+        self.note_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        layout.addWidget(self.note_label)
+
+        self.feedback_label = QLabel(self)
+        self.feedback_label.setObjectName("noticeText")
+        self.feedback_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.feedback_label.setWordWrap(True)
+        self.feedback_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.feedback_label.hide()
+        layout.addWidget(self.feedback_label)
+
+        self.issues_host = QWidget(self)
+        self.issues_host.setObjectName("inspectorBody")
+        self._issues_layout = QVBoxLayout(self.issues_host)
+        self._issues_layout.setContentsMargins(0, 0, 0, 0)
+        self._issues_layout.setSpacing(8)
+        layout.addWidget(self.issues_host)
+
+        self.more_label = QLabel(self)
+        self.more_label.setObjectName("secondaryText")
+        self.more_label.setWordWrap(True)
+        self.more_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.more_label.hide()
+        layout.addWidget(self.more_label)
+
+        self.hide()
+
+    def _clear_issues(self) -> None:
+        while self._issues_layout.count():
+            item = self._issues_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+
+    @staticmethod
+    def _format_segments(indices: tuple[int, ...]) -> str:
+        return strings.MANUSCRIPT_CONSISTENCY_SEGMENT_JOINER.join(str(idx + 1) for idx in indices)
+
+    def _add_jump_rows(
+        self,
+        parent_layout: QVBoxLayout,
+        parent_widget: QWidget,
+        segment_spans: list[tuple[int, clqa.DocSpan | None, clqa.DocSpan | None]],
+        on_jump: Callable[[clqa.DocSpan | None, clqa.DocSpan | None], None],
+    ) -> None:
+        visible = segment_spans[:_CONSISTENCY_JUMPS_SHOWN]
+        extra = len(segment_spans) - len(visible)
+        for offset in range(0, len(visible), _CONSISTENCY_JUMPS_PER_ROW):
+            chunk = visible[offset : offset + _CONSISTENCY_JUMPS_PER_ROW]
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(4)
+            for seg_idx, src_span, tgt_span in chunk:
+                btn = _ElidingButton(strings.MANUSCRIPT_CONSISTENCY_JUMP_SEGMENT.format(n=seg_idx + 1), parent_widget)
+                btn.setObjectName("commandButton")
+                btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+                btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+                btn.clicked.connect(lambda _checked=False, s=src_span, t=tgt_span: on_jump(s, t))
+                row.addWidget(btn)
+            row.addStretch(1)
+            parent_layout.addLayout(row)
+        if extra > 0:
+            more = QLabel(strings.MANUSCRIPT_CONSISTENCY_JUMP_MORE.format(n=extra), parent_widget)
+            more.setObjectName("secondaryText")
+            more.setWordWrap(True)
+            more.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            parent_layout.addWidget(more)
+
+    def render_scan(
+        self,
+        scan: clqa.ConsistencyScanResult,
+        *,
+        on_unify: Callable[[clqa.ConsistencyPropagationRequest, str, str], None],
+        on_jump: Callable[[clqa.DocSpan | None, clqa.DocSpan | None], None],
+        feedback_text: str = "",
+        enabled: bool = True,
+    ) -> None:
+        self._clear_issues()
+        has_issues = bool(scan.issues)
+        has_feedback = bool(feedback_text)
+        if not has_issues and not has_feedback:
+            self.feedback_label.hide()
+            self.more_label.hide()
+            self.hide()
+            return
+
+        self.title_label.setText(strings.MANUSCRIPT_CONSISTENCY_TITLE.format(n=len(scan.issues)))
+        self.title_label.setVisible(has_issues)
+        self.note_label.setVisible(has_issues)
+
+        if has_feedback:
+            self.feedback_label.setText(feedback_text)
+            self.feedback_label.show()
+        else:
+            self.feedback_label.clear()
+            self.feedback_label.hide()
+
+        shown = scan.issues[:_CONSISTENCY_ISSUES_SHOWN]
+        for issue in shown:
+            card = QFrame(self.issues_host)
+            card.setObjectName("consistencyItem")
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(8, 6, 8, 6)
+            card_layout.setSpacing(4)
+
+            if isinstance(issue, clqa.SourceInconsistencyIssue):
+                is_repeat = issue.kind == "repeat_segment_inconsistency"
+                badge = (
+                    strings.MANUSCRIPT_CONSISTENCY_BADGE_REPEAT
+                    if is_repeat
+                    else strings.MANUSCRIPT_CONSISTENCY_BADGE_INCONSISTENCY
+                )
+                variants_text = strings.MANUSCRIPT_CONSISTENCY_VARIANT_JOINER.join(
+                    strings.MANUSCRIPT_CONSISTENCY_VARIANT_SUMMARY.format(
+                        target=v.display,
+                        segments=self._format_segments(v.segment_indices),
+                        count=v.count,
+                    )
+                    for v in issue.variants
+                )
+                template = (
+                    strings.MANUSCRIPT_CONSISTENCY_SUMMARY_REPEAT
+                    if is_repeat
+                    else strings.MANUSCRIPT_CONSISTENCY_SUMMARY_INCONSISTENCY
+                )
+                summary_text = f"[{badge}] " + template.format(
+                    source=issue.source,
+                    n=len(issue.variants),
+                    variants=variants_text,
+                )
+                summary_label = QLabel(summary_text, card)
+                summary_label.setTextFormat(Qt.TextFormat.PlainText)
+                summary_label.setWordWrap(True)
+                summary_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+                card_layout.addWidget(summary_label)
+
+                for variant in issue.variants:
+                    unify_btn = _ElidingButton(
+                        strings.MANUSCRIPT_CONSISTENCY_UNIFY_TO.format(target=variant.display),
+                        card,
+                    )
+                    unify_btn.setObjectName("secondaryButton")
+                    unify_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+                    unify_btn.setEnabled(enabled)
+                    unify_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+                    req = clqa.ConsistencyPropagationRequest(
+                        kind=issue.kind,
+                        source=issue.source,
+                        chosen_target=variant.display,
+                    )
+                    unify_btn.clicked.connect(
+                        lambda _checked=False, r=req, s=issue.source, t=variant.display: on_unify(r, s, t)
+                    )
+                    card_layout.addWidget(unify_btn, 0, Qt.AlignmentFlag.AlignLeft)
+                    self._add_jump_rows(
+                        card_layout,
+                        card,
+                        [(occ.segment_index, occ.source_span, occ.target_span) for occ in variant.occurrences],
+                        on_jump,
+                    )
+            else:
+                summary_text = (
+                    f"[{strings.MANUSCRIPT_CONSISTENCY_BADGE_GLOSSARY}] "
+                    + strings.MANUSCRIPT_CONSISTENCY_SUMMARY_GLOSSARY.format(
+                        source=issue.source,
+                        target=issue.expected_target,
+                        segments=self._format_segments(issue.segment_indices),
+                    )
+                )
+                summary_label = QLabel(summary_text, card)
+                summary_label.setTextFormat(Qt.TextFormat.PlainText)
+                summary_label.setWordWrap(True)
+                summary_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+                card_layout.addWidget(summary_label)
+
+                apply_btn = _ElidingButton(
+                    strings.MANUSCRIPT_CONSISTENCY_APPLY_GLOSSARY.format(target=issue.expected_target),
+                    card,
+                )
+                apply_btn.setObjectName("secondaryButton")
+                apply_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+                apply_btn.setEnabled(enabled)
+                apply_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+                req = clqa.ConsistencyPropagationRequest(
+                    kind="personal_glossary_drift",
+                    source=issue.source,
+                    entry_id=issue.entry_id,
+                    raw_target=issue.raw_target,
+                    expected_target=issue.expected_target,
+                    entry_kind=issue.entry_kind,
+                )
+                apply_btn.clicked.connect(
+                    lambda _checked=False, r=req, s=issue.source, t=issue.expected_target: on_unify(r, s, t)
+                )
+                card_layout.addWidget(apply_btn, 0, Qt.AlignmentFlag.AlignLeft)
+                self._add_jump_rows(
+                    card_layout,
+                    card,
+                    [(seg_item.segment_index, seg_item.source_span, seg_item.target_span) for seg_item in issue.segments],
+                    on_jump,
+                )
+
+            self._issues_layout.addWidget(card)
+
+        if len(scan.issues) > len(shown):
+            self.more_label.setText(
+                strings.MANUSCRIPT_CONSISTENCY_MORE_ISSUES.format(shown=len(shown), total=len(scan.issues))
+            )
+            self.more_label.show()
+        else:
+            self.more_label.hide()
+
+        self.show()

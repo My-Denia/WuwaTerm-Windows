@@ -14,7 +14,9 @@ one write a run cannot do itself, the editor's own translation edit.
 from __future__ import annotations
 
 import bisect
+import contextlib
 import copy
+import sqlite3
 from collections.abc import Hashable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -27,6 +29,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
 )
 
+from .. import consistency_lqa as clqa
 from .. import knowledge
 from .. import segment_records as sr
 from .. import semantic, strings
@@ -102,6 +105,7 @@ from .knowledge_panel import KnowledgePanel
 from .prompt_references_panel import PromptReferencesPanel, RetrievalControlBar
 from .review_models import AUX_ROLE, ModelListView, ReviewRow
 from .review_tracks import (
+    ConsistencyLqaCard,
     LayersCardWidget,
     SemanticTrackWidget,
     SegmentsTrackWidget,
@@ -351,6 +355,10 @@ class ManuscriptView(TermReportMixin, QWidget):
         # Bumped by every completed Layer 2 rebuild; _after_edit compares it so
         # one keystroke rebuilds the same rows once, not twice.
         self._semantic_refresh_seq = 0
+        self._lookup_official_matches: tuple = ()
+        self._consistency_scan: clqa.ConsistencyScanResult = clqa.EMPTY_CONSISTENCY_SCAN
+        self._consistency_feedback: str = ""
+        self._official_terms_db_cache: tuple[str, str | None, dict[tuple[str, str], clqa.KnownOfficialTerm | None]] | None = None
 
     def _build_editors(self) -> None:
         """The two texts, their scroll pairing and the caret-follow timer."""
@@ -769,6 +777,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.knowledge_panel.toggle_button.toggled.connect(self._on_knowledge_panel_toggled)
         details.addWidget(self.knowledge_panel)
         details.addWidget(self.layers_card)
+        details.addWidget(self.consistency_card)
         tracks = QHBoxLayout()
         tracks.setSpacing(4)
         for button in (self.terms_track_button, self.semantic_track_button, self.segments_track_button):
@@ -1158,6 +1167,8 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.l3_check = card.l3_check
         self.l3_check.toggled.connect(self._style_toggled)
         self.l3_note = card.l3_note
+        self.consistency_overview = card.consistency_overview
+        self.consistency_card = ConsistencyLqaCard(self)
 
     def _style_toggled(self, on: bool) -> None:
         """Layer 3 is a reserved place: switching it on sends and stores nothing."""
@@ -1652,6 +1663,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             self._refresh_segments()
         self._render_mismatch_prompt()
         self._render_structure()
+        self._refresh_consistency_lqa()
         self._update_tracks()
         self._render_semantic_progress()
         self.workbenchStatusChanged.emit()
@@ -3434,6 +3446,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         the listed report is stale, the rows and the buttons follow.
         """
         self._hide_tm_promote_bar()
+        self._consistency_feedback = ""
         if outcome.semantic_cleared:
             self.status_label.setText(strings.MANUSCRIPT_SEMANTIC_DIRECTION_CHANGED)
         if outcome.review_inputs_changed:
@@ -4000,6 +4013,8 @@ class ManuscriptView(TermReportMixin, QWidget):
                 self._restore_editor_state(outcome.entry.view)
         finally:
             self._suppress_find_refresh = False
+        self._consistency_feedback = ""
+        self._refresh_consistency_lqa()
         if hasattr(self, "find_bar") and self.find_bar.isVisible():
             self._refresh_find_matches(preserve_current=True)
 
@@ -4021,10 +4036,197 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._tm_timer.start()
         self._tm_fill_plan = []
 
+    def set_lookup_official_matches(self, matches) -> None:
+        self._lookup_official_matches = tuple(matches or ())
+        if hasattr(self, "my_terms"):
+            self._refresh_my_terms()
+
+    def _lookup_local_official_term(self, source: str, direction: str) -> clqa.KnownOfficialTerm | None:
+        clean_source = source.strip()
+        if not clean_source or direction not in ("en", "zh"):
+            return None
+        bootstrap = getattr(self._api_client, "bootstrap", None)
+        if bootstrap is None or not callable(getattr(bootstrap, "snapshot", None)):
+            return None
+        snap = bootstrap.snapshot()
+        terms_db = getattr(snap, "terms_db", None)
+        if terms_db is None or not Path(terms_db).is_file():
+            return None
+        revision = getattr(snap, "revision", None)
+        cache_key = (clean_source.lower(), direction)
+        if (
+            self._official_terms_db_cache is not None
+            and self._official_terms_db_cache[0] == str(terms_db)
+            and self._official_terms_db_cache[1] == revision
+            and cache_key in self._official_terms_db_cache[2]
+        ):
+            return self._official_terms_db_cache[2][cache_key]
+        if (
+            self._official_terms_db_cache is None
+            or self._official_terms_db_cache[0] != str(terms_db)
+            or self._official_terms_db_cache[1] != revision
+        ):
+            self._official_terms_db_cache = (str(terms_db), revision, {})
+        norm_fn = None
+        with contextlib.suppress(ImportError):
+            from wuwaterm.normalize import normalize_text as norm_fn
+        norm_query = norm_fn(clean_source) if callable(norm_fn) else clean_source.lower()
+        col = "zh_norm" if direction == "en" else "en_norm"
+        hit: clqa.KnownOfficialTerm | None = None
+        try:
+            with contextlib.closing(sqlite3.connect(f"file:{terms_db}?mode=ro", uri=True)) as conn:
+                row = conn.execute(
+                    f"SELECT zh, en FROM terms WHERE {col} = ? ORDER BY priority ASC LIMIT 1",
+                    (norm_query,),
+                ).fetchone()
+                if row is not None:
+                    hit = clqa.KnownOfficialTerm(
+                        zh=str(row[0] or ""),
+                        en=str(row[1] or ""),
+                        source=clean_source,
+                        direction=direction,
+                    )
+        except (sqlite3.Error, OSError):
+            hit = None
+        self._official_terms_db_cache[2][cache_key] = hit
+        return hit
+
+    def _collect_official_terms(self, personal_entries=None) -> clqa.OfficialTermIndex:
+        reports = list(self._payload.get("history") or ())
+        if self._report is not None:
+            reports.append({"direction": self._payload.get("direction"), "report": self._report})
+        extra_terms: list[clqa.KnownOfficialTerm] = []
+        for entry in personal_entries or ():
+            src = entry.get("source") if isinstance(entry, Mapping) else getattr(entry, "source", "")
+            direction = entry.get("direction") if isinstance(entry, Mapping) else getattr(entry, "direction", "")
+            if src and direction in ("en", "zh"):
+                local_hit = self._lookup_local_official_term(str(src), str(direction))
+                if local_hit is not None:
+                    extra_terms.append(local_hit)
+        return clqa.collect_session_official_terms(
+            reports=reports,
+            segments=self._payload.get("segments"),
+            document_prompt_ref=self._document_prompt_ref,
+            segment_prompt_refs=self._segment_prompt_refs,
+            lookup_matches=self._lookup_official_matches,
+            extra_terms=extra_terms,
+        )
+
+    def _refresh_consistency_lqa(self) -> None:
+        if not hasattr(self, "consistency_card"):
+            return
+        personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
+        official = self._collect_official_terms(personal_entries)
+        direction = self._payload.get("direction")
+        if direction not in ("en", "zh"):
+            scan = clqa.EMPTY_CONSISTENCY_SCAN
+        else:
+            scan = clqa.scan_consistency_lqa(
+                self._payload["source"],
+                self._payload["target"],
+                direction,
+                alignments=self._payload.get("alignments"),
+                personal_terms=personal_entries,
+                official_terms=official,
+                segment_prompt_refs=self._segment_prompt_refs,
+            )
+        self._consistency_scan = scan
+        if hasattr(self, "consistency_overview"):
+            self.consistency_overview.setText(
+                strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=len(scan.issues))
+                if scan.issues
+                else strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_NONE
+            )
+        self.consistency_card.render_scan(
+            scan,
+            on_unify=self._propagate_consistency,
+            on_jump=self._jump_consistency_span,
+            feedback_text=self._consistency_feedback,
+            enabled=not self._translating(),
+        )
+
+    def _jump_consistency_span(
+        self, source_span: clqa.DocSpan | None, target_span: clqa.DocSpan | None
+    ) -> None:
+        located = False
+        with self.scroll_sync.suspended():
+            if target_span is not None:
+                located = self.target_edit.select_raw_span(
+                    {"start": target_span.start, "end": target_span.end, "text": target_span.text},
+                    pulse=True,
+                )
+                if source_span is not None:
+                    self.source_edit.select_raw_span(
+                        {"start": source_span.start, "end": source_span.end, "text": source_span.text},
+                        move_cursor=False,
+                    )
+                else:
+                    self.source_edit.setExtraSelections([])
+            elif source_span is not None:
+                located = self.source_edit.select_raw_span(
+                    {"start": source_span.start, "end": source_span.end, "text": source_span.text},
+                    pulse=True,
+                )
+                self.target_edit.setExtraSelections([])
+        self.status_label.setText(strings.MANUSCRIPT_LOCATED if located else strings.MANUSCRIPT_PARTIAL_LOCATION)
+
+    def _propagate_consistency(
+        self,
+        request: clqa.ConsistencyPropagationRequest,
+        source_label: str,
+        target_label: str,
+    ) -> None:
+        if not self._input_ready() or self._translating():
+            return
+        personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
+        official = self._collect_official_terms(personal_entries)
+        result, edit_outcome = self._controller.propagate_consistency_fix(
+            request,
+            personal_terms=personal_entries,
+            official_terms=official,
+            segment_prompt_refs=self._segment_prompt_refs,
+            can_display=self.target_edit.can_display,
+            view_state=self._editor_state(),
+        )
+        if result.rejected:
+            self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
+            return
+        if result.applied == 0:
+            feedback = strings.MANUSCRIPT_CONSISTENCY_NONE_APPLIED.format(
+                source=source_label,
+                skipped=result.skipped,
+            )
+        elif result.skipped > 0:
+            feedback = strings.MANUSCRIPT_CONSISTENCY_APPLIED_SKIPPED.format(
+                source=source_label,
+                target=target_label,
+                applied=result.applied,
+                skipped=result.skipped,
+            )
+        else:
+            feedback = strings.MANUSCRIPT_CONSISTENCY_APPLIED.format(
+                source=source_label,
+                target=target_label,
+                applied=result.applied,
+            )
+        if result.applied > 0 and edit_outcome.committed:
+            written = self._tm_promote_segment_indexes_for_edits(list(result.edits))
+            self._finish(edit_outcome, editors=True)
+            self._capture_tm_promote_baselines(written)
+            self._save_recovery_snapshot()
+            self._update_controls()
+        self._consistency_feedback = feedback
+        self._refresh_consistency_lqa()
+        self.status_label.setText(feedback)
+
     def _refresh_my_terms(self) -> None:
         """The person's own terms found in the source text now on screen."""
         self._my_terms_timer.stop()
+        personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
+        official = self._collect_official_terms(personal_entries)
+        self.my_terms.set_official_terms(official, self._lookup_local_official_term)
         self.my_terms.set_context(self._payload["source"], self._payload["direction"])
+        self._refresh_consistency_lqa()
 
     def show_termbase_dialog(
         self,
@@ -4037,7 +4239,14 @@ class ManuscriptView(TermReportMixin, QWidget):
         note: str = "",
     ) -> None:
         """Manage the termbase; the list of hits follows every change."""
-        dialog = TermbaseDialog(self._termbase_store, self)
+        personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
+        official = self._collect_official_terms(personal_entries)
+        dialog = TermbaseDialog(
+            self._termbase_store,
+            self,
+            official_terms=official,
+            official_lookup=self._lookup_local_official_term,
+        )
         if source or target or direction is not None or kind is not None or note:
             dialog.prefill(
                 source=source,
@@ -4172,6 +4381,8 @@ class ManuscriptView(TermReportMixin, QWidget):
             self._document_prompt_ref = record
             self._prompt_ref_scope = "document"
         self._render_prompt_references()
+        if hasattr(self, "my_terms"):
+            self._refresh_my_terms()
 
     def _clear_prompt_references(self) -> None:
         self._document_prompt_ref = None
@@ -5161,6 +5372,8 @@ class ManuscriptView(TermReportMixin, QWidget):
         # index. Rebuilt after the cursor reset, so progress.current is the
         # row selected, never the old one.
         self._refresh_segments()
+        self._consistency_feedback = ""
+        self._refresh_consistency_lqa()
         self._capture_tm_promote_baselines()
         self.workbenchStatusChanged.emit()
 

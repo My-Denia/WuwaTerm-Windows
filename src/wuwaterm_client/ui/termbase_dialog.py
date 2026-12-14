@@ -17,6 +17,7 @@ and takes no part in machine translation, term locking or review.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, Signal
@@ -38,6 +39,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import consistency_lqa as clqa
 from .. import strings
 from .. import termbase as tb
 from .components import Banner, ChevronComboBox, FieldError
@@ -98,13 +100,24 @@ class MyTermsPanel(QFrame):
 
     manage_requested = Signal()
 
-    def __init__(self, store: tb.TermbaseStore, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        store: tb.TermbaseStore,
+        parent: QWidget | None = None,
+        *,
+        official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, object]] | None = None,
+        official_lookup: Callable[[str, str], clqa.KnownOfficialTerm | None] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("termbasePanel")
         self._store = store
         self._text = ""
         self._direction = "en"
         self._matches = tb.TermbaseMatches((), False)
+        self._official_terms = clqa.build_official_term_index(official_terms) if (
+            official_terms is not None and not isinstance(official_terms, clqa.OfficialTermIndex)
+        ) else official_terms
+        self._official_lookup = official_lookup
 
         self.title_label = QLabel(strings.TERMBASE_TITLE, self)
         self.title_label.setObjectName("sectionTitle")
@@ -202,6 +215,25 @@ class MyTermsPanel(QFrame):
         self._direction = direction if direction in tb.TERMBASE_DIRECTION_VALUES else "en"
         self.refresh()
 
+    def set_official_terms(
+        self,
+        official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, object]] | None,
+        official_lookup: Callable[[str, str], clqa.KnownOfficialTerm | None] | None = None,
+    ) -> None:
+        self._official_terms = clqa.build_official_term_index(official_terms) if (
+            official_terms is not None and not isinstance(official_terms, clqa.OfficialTermIndex)
+        ) else official_terms
+        self._official_lookup = official_lookup
+        self.refresh()
+
+    def _find_collision(self, source: str, direction: str) -> clqa.KnownOfficialTerm | None:
+        hit = clqa.find_official_term_collision(source, direction, self._official_terms)
+        if hit is not None:
+            return hit
+        if self._official_lookup is not None:
+            return self._official_lookup(source, direction)
+        return None
+
     def refresh(self) -> None:
         entries = self._store.entries
         self._matches = tb.match_termbase(entries, self._text, self._direction)
@@ -257,6 +289,19 @@ class MyTermsPanel(QFrame):
         detail.setWordWrap(True)
         lines.addWidget(main)
         lines.addWidget(detail)
+        collision = self._find_collision(entry["source"], entry["direction"])
+        if collision is not None:
+            official_target = clqa.official_target_for_direction(collision, entry["direction"])
+            collision_text = (
+                strings.TERMBASE_OFFICIAL_COLLISION_NOTE_WITH_TARGET.format(official=official_target)
+                if official_target
+                else strings.TERMBASE_OFFICIAL_COLLISION_NOTE
+            )
+            collision_label = QLabel(collision_text, card)
+            collision_label.setObjectName("noticeText")
+            collision_label.setTextFormat(Qt.TextFormat.PlainText)
+            collision_label.setWordWrap(True)
+            lines.addWidget(collision_label)
         if entry["note"]:
             note = QLabel(entry["note"], card)
             note.setObjectName("secondaryText")
@@ -273,10 +318,22 @@ class TermbaseDialog(QDialog):
 
     changed = Signal()
 
-    def __init__(self, store: tb.TermbaseStore, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        store: tb.TermbaseStore,
+        parent: QWidget | None = None,
+        *,
+        official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, object]] | None = None,
+        official_lookup: Callable[[str, str], clqa.KnownOfficialTerm | None] | None = None,
+    ) -> None:
         super().__init__(parent)
         self._store = store
         self._editing: str | None = None
+        self._official_terms = clqa.build_official_term_index(official_terms) if (
+            official_terms is not None and not isinstance(official_terms, clqa.OfficialTermIndex)
+        ) else official_terms
+        self._official_lookup = official_lookup
+        self._colliding_entries: dict[str, str] = {}
         self.setWindowTitle(strings.TERMBASE_DIALOG_TITLE)
         self.resize(QSize(720, 640))
 
@@ -344,7 +401,19 @@ class TermbaseDialog(QDialog):
         self.source_edit.setMaxLength(tb.SOURCE_SCALARS[1])
         self.target_edit.setMaxLength(tb.TARGET_SCALARS[1])
         self.note_edit.setMaxLength(tb.NOTE_SCALARS[1])
+        self.list_collision_hint = QLabel(self)
+        self.list_collision_hint.setObjectName("noticeText")
+        self.list_collision_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self.list_collision_hint.setWordWrap(True)
+        self.list_collision_hint.hide()
+        self.form_collision_hint = QLabel(self)
+        self.form_collision_hint.setObjectName("noticeText")
+        self.form_collision_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self.form_collision_hint.setWordWrap(True)
+        self.form_collision_hint.hide()
         self.form_error = FieldError(self)
+        self.source_edit.textChanged.connect(lambda _text: self._update_form_collision_hint())
+        self.direction_combo.currentIndexChanged.connect(lambda _idx: self._update_form_collision_hint())
 
         def labelled(text: str, field: QWidget) -> QWidget:
             host = QWidget(self)
@@ -418,9 +487,11 @@ class TermbaseDialog(QDialog):
         layout.addWidget(self.table, 1)
         layout.addWidget(self.empty_label)
         layout.addLayout(row_actions)
+        layout.addWidget(self.list_collision_hint)
         layout.addWidget(self.form_title)
         layout.addLayout(fields)
         layout.addLayout(options)
+        layout.addWidget(self.form_collision_hint)
         layout.addWidget(self.form_error)
         layout.addLayout(form_actions)
         layout.addWidget(self.notice_label)
@@ -442,6 +513,60 @@ class TermbaseDialog(QDialog):
     def store(self) -> tb.TermbaseStore:
         return self._store
 
+    def set_official_terms(
+        self,
+        official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, object]] | None,
+        official_lookup: Callable[[str, str], clqa.KnownOfficialTerm | None] | None = None,
+    ) -> None:
+        self._official_terms = clqa.build_official_term_index(official_terms) if (
+            official_terms is not None and not isinstance(official_terms, clqa.OfficialTermIndex)
+        ) else official_terms
+        self._official_lookup = official_lookup
+        self._reload_rows(select_id=self._selected_id())
+        self._update_form_collision_hint()
+
+    def _find_collision(self, source: str, direction: str) -> clqa.KnownOfficialTerm | None:
+        hit = clqa.find_official_term_collision(source, direction, self._official_terms)
+        if hit is not None:
+            return hit
+        if self._official_lookup is not None:
+            return self._official_lookup(source, direction)
+        return None
+
+    def _collision_message(self, source: str, direction: str) -> str:
+        collision = self._find_collision(source, direction)
+        if collision is None:
+            return ""
+        official_target = clqa.official_target_for_direction(collision, direction)
+        if official_target:
+            return strings.TERMBASE_OFFICIAL_COLLISION_NOTE_WITH_TARGET.format(official=official_target)
+        return strings.TERMBASE_OFFICIAL_COLLISION_NOTE
+
+    def _update_form_collision_hint(self) -> None:
+        source = self.source_edit.text().strip()
+        direction = self.direction_combo.currentData()
+        msg = self._collision_message(source, direction) if source and direction in tb.TERMBASE_DIRECTION_VALUES else ""
+        if msg:
+            self.form_collision_hint.setText(msg)
+            self.form_collision_hint.show()
+        else:
+            self.form_collision_hint.clear()
+            self.form_collision_hint.hide()
+
+    def _update_list_collision_hint(self) -> None:
+        selected_id = self._selected_id()
+        if selected_id and selected_id in self._colliding_entries:
+            self.list_collision_hint.setText(self._colliding_entries[selected_id])
+            self.list_collision_hint.show()
+        elif self._colliding_entries:
+            self.list_collision_hint.setText(
+                strings.TERMBASE_OFFICIAL_COLLISION_TABLE_COUNT.format(n=len(self._colliding_entries))
+            )
+            self.list_collision_hint.show()
+        else:
+            self.list_collision_hint.clear()
+            self.list_collision_hint.hide()
+
     def _show_file_state(self) -> None:
         usable = self._store.usable
         if usable:
@@ -462,12 +587,16 @@ class TermbaseDialog(QDialog):
         entries = self._store.entries
         self.table.setRowCount(len(entries))
         selected_row = -1
+        self._colliding_entries = {}
         for row, entry in enumerate(entries):
+            collision_msg = self._collision_message(entry["source"], entry["direction"])
+            if collision_msg:
+                self._colliding_entries[entry["id"]] = collision_msg
             cells = (entry["source"], entry["target"], direction_label(entry["direction"]),
                      kind_label(entry["kind"]), entry["note"])
             for column, text in enumerate(cells):
                 item = QTableWidgetItem(text)
-                item.setToolTip(text)
+                item.setToolTip(f"{text}\n{collision_msg}" if collision_msg else text)
                 if column == 0:
                     item.setData(Qt.ItemDataRole.UserRole, entry["id"])
                 self.table.setItem(row, column, item)
@@ -490,6 +619,7 @@ class TermbaseDialog(QDialog):
         has_selection = self._selected_id() is not None and self._store.usable
         self.edit_button.setEnabled(has_selection)
         self.remove_button.setEnabled(has_selection)
+        self._update_list_collision_hint()
 
     def _set_mode(self, entry_id: str | None) -> None:
         self._editing = entry_id
@@ -539,6 +669,7 @@ class TermbaseDialog(QDialog):
         for edit in (self.source_edit, self.target_edit, self.note_edit):
             edit.clear()
         self.form_error.clear()
+        self._update_form_collision_hint()
 
     def prefill(
         self,
@@ -567,6 +698,7 @@ class TermbaseDialog(QDialog):
                 self.target_edit.setFocus()
             else:
                 self.source_edit.setFocus()
+        self._update_form_collision_hint()
 
     def _submit(self) -> None:
         if not self._store.usable:
@@ -609,6 +741,7 @@ class TermbaseDialog(QDialog):
         self.kind_combo.setCurrentIndex(self.kind_combo.findData(entry["kind"]))
         self.form_error.clear()
         self._set_mode(entry["id"])
+        self._update_form_collision_hint()
         self.source_edit.setFocus()
 
     def _cancel_edit(self) -> None:
