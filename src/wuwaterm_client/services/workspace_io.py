@@ -5,6 +5,7 @@ recovery snapshot, and Markdown report projection rule can be tested headlessly.
 """
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
@@ -14,13 +15,23 @@ from typing import Any
 from .. import markdown_report as mdr
 from .. import segment_records as sr
 from .. import strings
+from .. import structured_formats as sf
 from ..document_edits import copy_payload, normalize_semantic
-from ..manuscript import empty_workfile, parse_workfile, save_workfile, serialize_workfile
+from ..manuscript import (
+    empty_workfile,
+    parse_workfile,
+    save_workfile,
+    serialize_workfile,
+)
 from ..segmentation import STATUS_READY
 from .review_coordinator import offset_span
 
 MAX_IMPORT_BYTES = 1_048_576
 TEXT_SUFFIXES = (".txt", ".md")
+# Structured sources take the whole document, not one side, and keep their
+# skeleton for the export; ``.json`` is here too, but only when the file is not
+# one of WuwaTerm's own JSON documents (see ``read_json_import``).
+STRUCTURED_SUFFIXES = sf.STRUCTURED_SUFFIXES
 
 
 class WorkspaceState:
@@ -28,6 +39,11 @@ class WorkspaceState:
 
     def __init__(self, initial_payload: Mapping[str, Any] | None = None) -> None:
         self.path: Path | None = None
+        # The imported structured file's skeleton, if the open draft came from
+        # one. It lives in memory only: a ``.wuwaterm`` manuscript keeps no
+        # foreign schema (the Web behaves the same, and the workfile formats
+        # v1-v5 stay untouched), so saving and reopening drops it.
+        self.structured: sf.StructuredEnvelope | None = None
         self.saved_payload: dict[str, Any] = copy_payload(dict(initial_payload)) if initial_payload is not None else empty_workfile()
 
     def is_dirty(self, payload: Mapping[str, Any]) -> bool:
@@ -42,14 +58,21 @@ class WorkspaceState:
 
     def mark_opened(self, path: Path, payload: Mapping[str, Any]) -> None:
         self.path = path
+        self.structured = None
         self.saved_payload = copy_payload(dict(payload))
 
     def mark_new(self, payload: Mapping[str, Any]) -> None:
         self.path = None
+        self.structured = None
         self.saved_payload = copy_payload(dict(payload))
+
+    def mark_structured(self, envelope: sf.StructuredEnvelope) -> None:
+        self.path = None
+        self.structured = envelope
 
     def mark_recovered(self, source_path: str | None) -> None:
         self.path = Path(source_path) if source_path else None
+        self.structured = None
         self.saved_payload = empty_workfile()
 
 
@@ -119,6 +142,94 @@ def build_prose_export(payload: Mapping[str, Any]) -> bytes:
     if target_text:
         sections.append(f"---\n\n{target_text}")
     return ("\n\n".join(sections)).encode("utf-8")
+
+
+def _read_import_bytes(path: Path) -> tuple[bytes, str | None]:
+    """The file's bytes, or empty bytes and the reason it could not be read."""
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(MAX_IMPORT_BYTES + 1)
+    except OSError as exc:
+        return b"", strings.IMPORT_READ_FAILED.format(reason=exc.strerror or type(exc).__name__)
+    if len(data) > MAX_IMPORT_BYTES:
+        return b"", strings.IMPORT_TOO_LARGE
+    return data, None
+
+
+def structured_error_text(code: str) -> str:
+    """What to tell the owner about one ``structured_*`` refusal."""
+    return strings.STRUCTURED_ERRORS.get(code, strings.IMPORT_UNSUPPORTED_TYPE)
+
+
+def read_structured_import(path: Path) -> tuple[sf.ParsedStructured | None, str | None]:
+    """Read a ``.srt``/``.csv``/``.tsv`` file into its envelope.
+
+    The BOM is kept: the envelope records it and writes it back, so a file that
+    came from Windows Notepad or Excel is exported with the same leading bytes.
+    """
+    data, error = _read_import_bytes(path)
+    if error is not None:
+        return None, error
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, strings.IMPORT_NOT_UTF8
+    try:
+        return sf.parse_structured_file(path.name, text), None
+    except sf.StructuredFormatError as exc:
+        return None, structured_error_text(exc.code)
+
+
+def read_json_import(
+    path: Path,
+) -> tuple[str, sf.ParsedStructured | None, str | None]:
+    """Classify a dropped ``.json`` before anything replaces the open draft.
+
+    ``"workfile"``: WuwaTerm documents are handled by their own readers, which
+    say what a file is and apply the manuscript's own size limit. ``"structured"``:
+    key-value game text. ``"error"``: it had to be key-value JSON and it was not.
+    """
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(MAX_IMPORT_BYTES + 1)
+    except OSError as exc:
+        return "error", None, strings.IMPORT_READ_FAILED.format(reason=exc.strerror or type(exc).__name__)
+    if len(data) > MAX_IMPORT_BYTES:
+        # Only key-value text has the 1 MiB cap; a v3-v5 manuscript may be 44 MiB,
+        # so a larger .json is the workfile reader's to judge, never ours to refuse.
+        return "workfile", None, None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "error", None, strings.IMPORT_NOT_UTF8
+    try:
+        parsed_json = json.loads(text.removeprefix("\ufeff"))
+    except RecursionError:
+        return "error", None, structured_error_text("structured_too_deep")
+    except ValueError:
+        # Not JSON at all: the workfile reader explains that better than we can.
+        return "workfile", None, None
+    if sf.is_reserved_wuwaterm_json(parsed_json) is not None:
+        return "workfile", None, None
+    try:
+        return "structured", sf.parse_structured_json(text, path.name), None
+    except sf.StructuredFormatError as exc:
+        return "error", None, structured_error_text(exc.code)
+
+
+def build_structured_export(payload: Mapping[str, Any], envelope: sf.StructuredEnvelope) -> tuple[bytes, str]:
+    """The imported format written back with this draft's translation.
+
+    Raises ``StructuredFormatError`` when the draft no longer maps onto the
+    imported skeleton one paragraph per slot; nothing is written in that case.
+    """
+    exported = sf.export_structured_document(
+        envelope,
+        payload["target"],
+        source_text=payload["source"],
+        alignments=payload["alignments"],
+    )
+    return exported.to_bytes(), exported.filename
 
 
 def save_manuscript_file(
