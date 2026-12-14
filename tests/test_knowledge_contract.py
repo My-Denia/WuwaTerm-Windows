@@ -1024,6 +1024,72 @@ def test_translation_runner_assembles_user_memory_context_and_harvests() -> None
     assert runner._memory_authorized() is False
 
 
+def test_established_ledger_keeps_harvesting_past_the_projection_cap() -> None:
+    """The six-pair bound belongs to one request, never to the whole run.
+
+    A long manuscript must keep collecting names after the first few pairs:
+    a name first seen in segment 8 still has to reach the request for a later
+    segment that repeats it.
+    """
+    from types import SimpleNamespace
+
+    from wuwaterm_client.services.translation_runner import TranslationRunner
+
+    host = SimpleNamespace(termbase_entries=lambda: [])
+    runner = TranslationRunner(
+        get_api_client=lambda: None,
+        host=host,
+        edits=None,
+        alignment=None,
+        translation_memory=None,
+        tm_provenance=lambda: (None, None),
+        refresh_identity=lambda: None,
+        set_capabilities=lambda caps: None,
+        structure_known_unavailable=lambda: False,
+        start_structure_check=lambda **kwargs: False,
+        note_structure_progress=lambda text: None,
+    )
+    ledger: tuple[tuple[str, str], ...] = ()
+    names = [f"角色{index}" for index in range(10)]
+    for index, name in enumerate(names):
+        ledger = runner._harvest_established(
+            f"{name}：我们走。",
+            f"Character{index}: Let's go.",
+            direction="en",
+            references=None,
+            already=ledger,
+        )
+    # Nothing past the sixth pair was dropped from the ledger.
+    assert [source for source, _target in ledger] == names
+
+    # Both hit this text, so the more recent one wins the first slot.
+    projected = runner._project_established(ledger, "角色0和角色9")
+    assert projected[0] == ("角色9", "Character9")
+    assert projected[1] == ("角色0", "Character0")
+    assert len(projected) == knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS
+
+    # Segment 10 repeats only the name first established in segment 8.
+    segments = [f"第{index}段。" for index in range(10)] + ["角色8回来了。"]
+    ctx = runner._build_translation_context(
+        context_on=True,
+        knowledge_on=False,
+        retrieval_mode="auto",
+        before=None,
+        precedents=[],
+        memory_on=True,
+        authorized=True,
+        source_text=segments[-1],
+        direction="en",
+        segments=segments,
+        segment_index=10,
+        established_renderings=ledger,
+    )
+    assert ctx is not None
+    renderings = ctx["document_anchor"]["established_renderings"]
+    assert renderings[0] == {"source": "角色8", "target": "Character8"}
+    assert len(renderings) == knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS
+
+
 # -- TranslationRunner capability-gated retrieval_mode & prompt_references -
 
 
