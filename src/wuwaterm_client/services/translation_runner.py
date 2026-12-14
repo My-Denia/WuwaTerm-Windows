@@ -431,10 +431,11 @@ class TranslationRunner:
         ``segments`` is built once per run by the caller; Core's extractor
         itself is window-bounded, so calling it per piece needs no local
         cache. ``long_doc`` says the backend advertised
-        ``long-doc-ledger-v1``; the wide fields are only sent when the
-        installed Core can also build them, and everything degrades to the
-        pre-ledger shape otherwise. When ``wuwaterm.document_anchor`` cannot
-        be imported there is no anchor at all, never a local re-implementation.
+        ``long-doc-ledger-v1`` and decides the wire shape; the installed Core
+        only decides how much of it can be extracted locally (an old Core
+        supplies the document fields and the ledger is projected here). When
+        ``wuwaterm.document_anchor`` cannot be imported there is no anchor at
+        all, never a local re-implementation.
         """
         if not segments or not 0 <= index < len(segments):
             return None
@@ -443,7 +444,10 @@ class TranslationRunner:
         if extract is None:
             return None
         core_long_doc = _core_long_doc_anchor()
-        wide = long_doc and core_long_doc
+        # The backend decides how wide the anchor is: a remote Core v0.25.0 can
+        # understand long-doc-ledger-v1 even when this build embeds v0.24.0.
+        # ``core_long_doc`` only controls how the local extractor is called.
+        wide = long_doc
         renderings = self._project_established(
             established,
             segments[index],
@@ -466,13 +470,31 @@ class TranslationRunner:
                 section_path=tuple(section_path),
                 entity_profiles=tuple(entity_profiles) if wide else (),
             )
+            payload = anchor.as_prompt_dict()
         else:
-            anchor = extract(
-                segments,
-                index,
-                established_renderings=tuple(entry.as_pair() for entry in renderings),
-            )
-        return knowledge.normalize_document_anchor(anchor.as_prompt_dict(), long_doc=wide)
+            # The embedded Core cannot grade pairs, build a breadcrumb or carry
+            # profiles, so it supplies the document-level fields only and the
+            # ledger is projected here. section_heading stays as the old Core
+            # found it: without a shared tracker there is no path to fold.
+            anchor = extract(segments, index, established_renderings=())
+            payload = dict(anchor.as_prompt_dict())
+            payload["established_renderings"] = [
+                {
+                    "source": entry.source,
+                    "target": entry.target,
+                    **(
+                        {"authority": entry.authority}
+                        if wide
+                        else {}
+                    ),
+                }
+                for entry in renderings
+            ]
+            if wide and entity_profiles:
+                payload["entity_profiles"] = [
+                    dict(profile) for profile in entity_profiles
+                ]
+        return knowledge.normalize_document_anchor(payload, long_doc=wide)
 
     @staticmethod
     def _section_paths(segments: Sequence[str]) -> list[tuple[str, ...]]:
@@ -504,8 +526,8 @@ class TranslationRunner:
     ) -> tuple[Established, ...]:
         """The bounded per-segment subset of the whole-run ledger.
 
-        The order decides what survives the cap: a ``human`` decision always
-        outranks an auto harvest, then sources this segment itself repeats,
+        The order decides what survives the cap: sources this segment itself
+        repeats come first, then a ``human`` decision over an auto harvest,
         then the most recently established ones. The ledger is never
         truncated here, so a name introduced late in a long manuscript is
         still available to the segments that need it.
@@ -516,8 +538,8 @@ class TranslationRunner:
         ranked = sorted(
             enumerate(entries),
             key=lambda item: (
-                0 if item[1].authority == knowledge.RENDERING_AUTHORITY_HUMAN else 1,
                 0 if item[1].source and item[1].source in current_text else 1,
+                0 if item[1].authority == knowledge.RENDERING_AUTHORITY_HUMAN else 1,
                 -item[0],
             ),
         )
@@ -555,8 +577,6 @@ class TranslationRunner:
             positions[key] = len(accumulated)
             accumulated.append(entry)
         for source, target in pairs:
-            if len(accumulated) >= _ESTABLISHED_POOL_MAX_PAIRS:
-                break
             src = source.strip()[: knowledge.MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS].strip()
             tgt = target.strip()[: knowledge.MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS].strip()
             if not src or not tgt or src == tgt:
@@ -575,6 +595,10 @@ class TranslationRunner:
                 ):
                     accumulated[position] = Established(src, tgt, grade)
                 continue
+            if len(accumulated) >= _ESTABLISHED_POOL_MAX_PAIRS:
+                # The pool is full: a new source is skipped, but the walk goes
+                # on so a later pair can still upgrade an existing entry.
+                continue
             positions[key] = len(accumulated)
             accumulated.append(Established(src, tgt, grade))
         return tuple(accumulated)
@@ -591,13 +615,13 @@ class TranslationRunner:
     ) -> tuple[Established, ...]:
         """Accumulate established renderings from one finished piece.
 
-        Human decisions (confirmed manuscript precedents, locked terms and
-        the personal glossary) are graded ``human``; the dictionary's own
-        pairs and Core's deterministic harvest (speaker labels, book-title
-        spans, Title Case names) are ``auto``. First rendering per source
-        wins unless a later one is human, and the ledger keeps up to
-        ``_ESTABLISHED_POOL_MAX_PAIRS`` entries while each request projects
-        only what the current segment needs.
+        Human decisions (confirmed manuscript precedents and the personal
+        glossary) are graded ``human``; the dictionary's own pairs (including
+        an official ``locked_term``) and Core's deterministic harvest (speaker
+        labels, book-title spans, Title Case names) are ``auto``. First
+        rendering per source wins unless a later one is human, and the ledger
+        keeps up to ``_ESTABLISHED_POOL_MAX_PAIRS`` entries while each request
+        projects only what the current segment needs.
         """
         accumulated = self._merge_established(
             already, confirmed, authority=knowledge.RENDERING_AUTHORITY_HUMAN
@@ -612,7 +636,9 @@ class TranslationRunner:
                 target_side = item.zh if target_field == "zh" else item.en
                 if item.source and item.source in source_text and target_side and target_side in target_text:
                     official_pairs.append((item.source, target_side))
-                    if item.kind != "dictionary_reference":
+                    if item.kind == "user_glossary":
+                        # Only the person's own glossary is a human decision;
+                        # a locked term is the dictionary's automatic lock.
                         human_pairs.append((item.source, target_side))
         accumulated = self._merge_established(
             accumulated, human_pairs, authority=knowledge.RENDERING_AUTHORITY_HUMAN
