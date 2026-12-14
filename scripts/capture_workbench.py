@@ -632,23 +632,23 @@ def _candidate_localized_result():
     )
 
     return LocalizedTermCandidatesResult(
-        query="音",
+        query="回音",
         source_lang="zh",
         matches=(
             LocalizedTermCandidateMatch(
-                zh="音感仪",
-                en="Sensate",
-                ja="音感儀",
+                zh="回音之塔",
+                en="Tower of Adversity",
+                ja="回音の塔",
                 ko=None,
-                category="weapon",
+                category="location",
                 match_kind="prefix",
             ),
             LocalizedTermCandidateMatch(
-                zh="回音之塔",
-                en="Tower of Adversity",
+                zh="潮汐回音",
+                en="Tidal Echo",
                 ja=None,
-                ko="역경의 탑",
-                category="location",
+                ko="조석의 메아리",
+                category="echo",
                 match_kind="contains",
             ),
         ),
@@ -673,7 +673,7 @@ def _terms_localized_candidates():
     view.source_lang_selector.setCurrentIndex(
         view.source_lang_selector.findData("zh")
     )
-    view.query_edit.setText("音")
+    view.query_edit.setText("回音")
     view._render_localized_result(_candidate_localized_result())
     window.show_page(main_window_module.PAGE_TERMS)
     return window
@@ -683,7 +683,7 @@ def _terms_localized_pending_review():
     """Candidate miss plus the session-only pending review list."""
     window = _terms_localized_candidates()
     view = window.terms_view
-    view.add_pending_item("zh", "音")
+    view.add_pending_item("zh", "回音")
     view.add_pending_item("ja", "鳴鐘")
     window.show_page(main_window_module.PAGE_TERMS)
     return window

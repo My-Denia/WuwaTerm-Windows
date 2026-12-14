@@ -1089,6 +1089,107 @@ def test_zh_en_misses_use_the_personal_term_dialog_and_ja_ko_never_do(
         window.deleteLater()
 
 
+def test_requerying_a_different_pending_word_clears_the_old_lookup_state(qapp) -> None:
+    from wuwaterm_client.api import TermMatch, TermsResult
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        lang = request.url.params.get("source_lang", "zh")
+        query = request.url.params.get("q", "")
+        return httpx.Response(
+            200,
+            json=_candidate_body(
+                query,
+                lang,
+                [
+                    _candidate_match(
+                        zh="回音之塔",
+                        en="Tower of Adversity",
+                        ja="回音の塔",
+                        ko=None,
+                        category="location",
+                        match_kind="prefix",
+                    )
+                ],
+            ),
+        )
+
+    view, _service = _view(reply)
+    view.set_capabilities(
+        frozenset({CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES})
+    )
+    _select_mode(view, "zh")
+    view.query_edit.setText("旧词")
+    view._render_result(
+        TermsResult(
+            query="旧词",
+            matches=(
+                TermMatch(
+                    zh="旧词",
+                    en="Old Word",
+                    category="item",
+                    score=100.0,
+                    reason="exact",
+                ),
+            ),
+            request_id="req-smart",
+        )
+    )
+    assert view.table.rowCount() == 1
+    view.add_pending_item("zh", "回音")
+
+    async def scenario() -> None:
+        view._requery_pending("zh", "回音")
+        assert view.table.rowCount() == 0, "the old lookup state survived the requery"
+        assert view.detail_zh.text() == "" and view.detail_en.text() == ""
+        await asyncio.gather(view._task)
+        assert view.table.rowCount() == 1
+        assert view.table.item(0, 0).text() == "回音之塔"
+        assert view.localized_summary_label.text() == (
+            strings.TERMS_LOCALIZED_SUMMARY_CANDIDATES_ONLY.format(query="回音", n=1)
+        )
+
+    asyncio.run(scenario())
+
+
+def test_termbase_prefill_does_not_overwrite_a_draft_or_editing_entry(
+    qapp, tmp_path
+) -> None:
+    from wuwaterm_client import termbase as tb
+    from wuwaterm_client.ui.termbase_dialog import TermbaseDialog
+
+    store = tb.TermbaseStore(
+        tmp_path / "termbase.json", clock=lambda: "2026-12-15T00:00:00Z"
+    )
+    dialog = TermbaseDialog(store)
+    try:
+        dialog.prefill(source="音", direction="en")
+        dialog.prefill(source="新词", direction="zh")
+        assert dialog.source_edit.text() == "音"
+        assert dialog.direction_combo.currentData() == "en"
+        assert dialog.banner.is_showing() is True
+        assert strings.TERMBASE_PREFILL_KEPT_DRAFT in dialog.banner.message_text
+        assert len(store) == 0
+    finally:
+        dialog.close()
+
+    entry = store.add(
+        source="今州", target="Jinzhou", direction="en", kind="preferred_term"
+    )
+    editing = TermbaseDialog(store)
+    try:
+        editing.table.selectRow(0)
+        editing._edit_selected()
+        assert editing._editing == entry["id"]
+        editing.prefill(source="其他", direction="zh")
+        assert editing.source_edit.text() == "今州"
+        assert editing.target_edit.text() == "Jinzhou"
+        assert editing._editing == entry["id"]
+        assert editing.banner.is_showing() is True
+        assert strings.TERMBASE_PREFILL_KEPT_DRAFT in editing.banner.message_text
+    finally:
+        editing.close()
+
+
 def test_termbase_prefill_is_never_truncated_and_writes_nothing_before_submit(
     qapp, tmp_path
 ) -> None:

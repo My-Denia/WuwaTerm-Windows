@@ -44,7 +44,7 @@ from .. import strings
 from .. import termbase as tb
 from .components import Banner, ChevronComboBox, FieldError
 from .icons import icon
-from .error_presentation import SEVERITY_DANGER
+from .error_presentation import SEVERITY_DANGER, SEVERITY_WARN
 
 # Hits listed in the inspector; the rest are counted, not drawn.
 MAX_LISTED_HITS = 5
@@ -416,9 +416,11 @@ class TermbaseDialog(QDialog):
         self.kind_combo = ChevronComboBox(self)
         for kind in tb.TERMBASE_KIND_VALUES:
             self.kind_combo.addItem(kind_label(kind), kind)
-        self.source_edit.setMaxLength(tb.SOURCE_SCALARS[1])
-        self.target_edit.setMaxLength(tb.TARGET_SCALARS[1])
-        self.note_edit.setMaxLength(tb.NOTE_SCALARS[1])
+        # No setMaxLength at the storage limits: silently dropping pasted
+        # characters would hide why a value is refused. `_read_form` validates
+        # the real bounds and `prefill` shows an over-limit draft in full with
+        # an explanatory message instead of truncating it.
+
         self.list_collision_hint = QLabel(self)
         self.list_collision_hint.setObjectName("noticeText")
         self.list_collision_hint.setTextFormat(Qt.TextFormat.PlainText)
@@ -693,6 +695,15 @@ class TermbaseDialog(QDialog):
         self.form_error.clear()
         self._update_form_collision_hint()
 
+    def _has_unsaved_draft(self) -> bool:
+        """Whether the form already holds a draft prefill must not replace."""
+        if self._editing is not None:
+            return True
+        return any(
+            edit.text()
+            for edit in (self.source_edit, self.target_edit, self.note_edit)
+        )
+
     def prefill(
         self,
         *,
@@ -707,7 +718,14 @@ class TermbaseDialog(QDialog):
         Values are kept in full - never silently truncated - and a value over
         the termbase limit is shown verbatim with an explanatory error, so the
         person can shorten it before saving. Nothing is written until submit.
+        Existing unsaved form text or an entry being edited is never silently
+        overwritten: prefill keeps that draft and says so instead.
         """
+        if self._has_unsaved_draft():
+            self.banner.show_message(
+                strings.TERMBASE_PREFILL_KEPT_DRAFT, SEVERITY_WARN
+            )
+            return
         self._cancel_edit()
         source_value = source.strip()
         target_value = target.strip()

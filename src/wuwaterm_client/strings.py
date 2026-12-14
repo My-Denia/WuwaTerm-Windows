@@ -1218,6 +1218,9 @@ TERMBASE_PREFILL_TOO_LONG = (
     "「{field}」当前为 {current} 个字符，超过个人术语表 {max} 个字符上限；"
     "已完整预填，请先精简再保存。"
 )
+TERMBASE_PREFILL_KEPT_DRAFT = (
+    "当前已有未保存的修改或正在编辑条目，没有覆盖现有草稿；请先保存或取消编辑后再试。"
+)
 TERMBASE_FIELD_INVALID = "「{field}」含有不能保存的字符。"
 TERMBASE_LIST_FULL = "术语表已满，最多 2,000 条。"
 TERMBASE_LIST_TOO_LARGE = "术语表已接近 1 MiB 的上限，不能再添加或加长条目。"

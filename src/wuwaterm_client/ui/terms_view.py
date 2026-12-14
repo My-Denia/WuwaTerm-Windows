@@ -1346,8 +1346,16 @@ class TermsView(QWidget):
         index = self.source_lang_selector.findData(source_lang)
         if index < 0:
             return
+        clean = str(query or "").strip()
         if self.source_lang_selector.currentIndex() != index:
             self.source_lang_selector.setCurrentIndex(index)
+        elif self.query_edit.text().strip() != clean:
+            # A different word must not keep the previous result state (for
+            # example an old smart-lookup table and detail) on screen while
+            # the queued query is loading.
+            self._clear_outcome_surfaces()
+            self._clear_localized_summary()
+            self._show_idle_state()
         self.query_edit.setText(query)
         self._on_search_clicked()
 

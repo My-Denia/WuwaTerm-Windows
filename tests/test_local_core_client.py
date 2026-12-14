@@ -22,6 +22,11 @@ from wuwaterm_client.config import ClientConfig
 from wuwaterm_client.errors import ClientError
 from wuwaterm_client.knowledge import KnowledgeQueryResponse
 from wuwaterm_client.local_core_client import LocalCoreClient
+from wuwaterm_client.localized_terms import (
+    CAPABILITY_LOCALIZED_TERMS_CANDIDATES,
+    LocalizedTermCandidatesResult,
+    LocalizedTermsResult,
+)
 from wuwaterm_client.services.dictionary_bootstrap import DictionaryBootstrapService
 
 
@@ -467,11 +472,6 @@ def test_direct_candidate_lookup_uses_the_new_core_when_it_is_served(
 ) -> None:
     import wuwaterm.lookup as core_lookup
     from wuwaterm_client import local_core_client as lcc
-    from wuwaterm_client.localized_terms import (
-        CAPABILITY_LOCALIZED_TERMS_CANDIDATES,
-        LocalizedTermCandidatesResult,
-        LocalizedTermsResult,
-    )
 
     real_application = lcc._application()
 
