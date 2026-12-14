@@ -38,8 +38,10 @@ from ..segmentation import (
 )
 from .review_coordinator import QUOTA_CODES
 
-_ESTABLISHED_MAX_PAIRS = 6
-_ESTABLISHED_SIDE_SCALARS = 60
+# The whole-run ledger of established renderings rides on the resume cursor,
+# so it is kept long; each segment request projects only a small bounded
+# subset of it into ``document_anchor`` (see ``_project_established``).
+_ESTABLISHED_POOL_MAX_PAIRS = 256
 
 
 TRANSLATION_RESUMABLE = ("paused", "failed")
@@ -430,9 +432,32 @@ class TranslationRunner:
         except ImportError:
             return None
         anchor = extract_document_anchor(
-            segments, index, established_renderings=tuple(established)
+            segments,
+            index,
+            established_renderings=self._project_established(established, segments[index]),
         )
         return self._trim_document_anchor(anchor.as_prompt_dict())
+
+    @staticmethod
+    def _project_established(
+        established: Sequence[tuple[str, str]], current_text: str
+    ) -> tuple[tuple[str, str], ...]:
+        """The bounded per-segment subset of the whole-run ledger.
+
+        Core clamps ``document_anchor`` to a few rendering pairs and a small
+        scalar budget, keeping whatever arrives first, so the order decides
+        what survives: sources this segment itself repeats come first, then
+        the most recently established ones. The ledger is never truncated
+        here, so a name introduced late in a long manuscript is still
+        available to the segments that need it.
+        """
+        ranked = sorted(
+            enumerate(established),
+            key=lambda item: (0 if item[1][0] and item[1][0] in current_text else 1, -item[0]),
+        )
+        return tuple(
+            pair for _position, pair in ranked[: knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS]
+        )
 
     def _harvest_established(
         self,
@@ -449,18 +474,20 @@ class TranslationRunner:
         dictionary and personal terms) come first, then Core's deterministic
         harvest (speaker labels, book-title spans, Title Case names) from the
         pinned ``wuwaterm.document_anchor`` — the only harvest implementation.
-        First rendering per source wins; at most six pairs are kept.
+        First rendering per source wins; the ledger keeps up to
+        ``_ESTABLISHED_POOL_MAX_PAIRS`` pairs, and each request projects only
+        what the current segment needs.
         """
-        accumulated: list[tuple[str, str]] = list(already)[:_ESTABLISHED_MAX_PAIRS]
+        accumulated: list[tuple[str, str]] = list(already)[:_ESTABLISHED_POOL_MAX_PAIRS]
         seen = {source.casefold() for source, _target in accumulated}
 
         def add(source: object, target: object) -> None:
-            if len(accumulated) >= _ESTABLISHED_MAX_PAIRS:
+            if len(accumulated) >= _ESTABLISHED_POOL_MAX_PAIRS:
                 return
             if not isinstance(source, str) or not isinstance(target, str):
                 return
-            src = source.strip()[:_ESTABLISHED_SIDE_SCALARS].strip()
-            tgt = target.strip()[:_ESTABLISHED_SIDE_SCALARS].strip()
+            src = source.strip()[:knowledge.MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS].strip()
+            tgt = target.strip()[:knowledge.MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS].strip()
             if not src or not tgt or src == tgt:
                 return
             key = src.casefold()
