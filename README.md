@@ -616,40 +616,28 @@ Windows 凭据,找到 WuwaTerm 条目并删除(每个服务器地址一条)。
 - `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：先从固定 Core 提交编译并安装 `_wuwaterm_text_kernel`，再运行固定的 Core、Web 源码下的纯稿件与契约测试文件。
 - `Windows build and contracts`（`windows-build.yml`）：由 `native-wheel` 从固定 Core 提交构建并校验 `_wuwaterm_text_kernel` wheel，随后并行运行 `test (1/2)` 与 `test (2/2)`（`windows-latest`、`uv sync --locked`、安装原生内核 wheel 与完整 `pytest` 套件）、`screenshots`（离屏工作台截图）、`package`（`uv build --no-cache` 与制品检查、`build.ps1` PyInstaller 打包、ZIP 校验与解压自检、构建残留检查），并由汇总门禁 `build and test` 确认全部通过。
 
-下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再安装匹配的共享原生文本内核 `_wuwaterm_text_kernel`（`uv sync --locked` 不会从 PyPI 安装该原生扩展，固定 Core 提交见 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `f48597a0a96a96c578f169b853d1f7806d42bc6a`）：
+下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再安装匹配的共享原生文本内核 `_wuwaterm_text_kernel` `0.3.0`（`uv sync --locked` 不会从 PyPI 安装该原生扩展，固定 Core 提交见 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `98a0363893c6e59dcbdd97f6a6a1ba34c4f7b5d2`）：
 
 ```powershell
 uv sync --locked --python 3.12 --extra dev --extra build
 ```
 
-接着二选一安装匹配的 `cp311-abi3-win_amd64` wheel 并校验 `SOURCE_COMMIT`：
-
-1. 从对应 Core Release（`My-Denia/WuwaTerm` `v0.24.0`）直接下载预编译的 `wuwaterm_text_kernel-0.1.0-cp311-abi3-win_amd64.whl`（SHA-256 `1960c5b49e5fea293111ec8007eba5999eacf629c74c5d019d8a11e729414f71`）并安装：
-
-```powershell
-uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .\wuwaterm_text_kernel-*-cp311-abi3-win_amd64.whl).FullName
-```
-
-2. 若需从 Core 源码编译（需已安装 Rust 工具链与 MSVC Build Tools）：
+接着从同一固定 Core 提交构建并安装匹配的 `cp311-abi3-win_amd64` 原生内核 wheel 与嵌入式 Core wheel，然后校验 `KERNEL_VERSION` 与 `SOURCE_COMMIT`（需已安装 Rust 工具链与 MSVC Build Tools；Core 发布后也可直接从对应 Core Release 下载预编译 wheel）：
 
 ```powershell
 git clone --no-checkout https://github.com/My-Denia/WuwaTerm .kernel-source\core
-git -C .kernel-source\core checkout f48597a0a96a96c578f169b853d1f7806d42bc6a
-$env:WUWATERM_KERNEL_SOURCE_COMMIT = "f48597a0a96a96c578f169b853d1f7806d42bc6a"
+git -C .kernel-source\core checkout 98a0363893c6e59dcbdd97f6a6a1ba34c4f7b5d2
+$env:WUWATERM_KERNEL_SOURCE_COMMIT = "98a0363893c6e59dcbdd97f6a6a1ba34c4f7b5d2"
 uv run --no-project --python 3.12 --with maturin==1.16.0 maturin build --locked --release --manifest-path .kernel-source\core\crates\wuwaterm-text-kernel-py\Cargo.toml --interpreter .venv\Scripts\python.exe --out .kernel-source\wheels
 uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .kernel-source\wheels\wuwaterm_text_kernel-*-cp311-abi3-win_amd64.whl).FullName
+uv run --no-project --python 3.12 --with build python -m build --wheel --outdir .kernel-source\core-wheels .kernel-source\core
+uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .kernel-source\core-wheels\wuwaterm-*.whl).FullName
 ```
 
 安装完成后校验版本一致性，再运行测试与打包：
 
-单机模式还内嵌同一版本的共享 Core 引擎 `wuwaterm`。CI 的 `native-wheel` 作业从同一个固定 Core 提交构建纯 Python wheel 并注入环境；手工复现时从 Core `v0.24.0` Release 下载 `wuwaterm-0.24.0-py3-none-any.whl`（SHA-256 `5184586363b6ebf0906020284b5150fbc172726d5e6c925955f1f84e4744a6d8`）后安装：
-
 ```powershell
-uv pip install --python .venv\Scripts\python.exe --no-deps (Get-Item .\wuwaterm-0.24.0-py3-none-any.whl).FullName
-```
-
-```powershell
-.venv\Scripts\python.exe -c "import _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT, (k.SOURCE_COMMIT, s.KERNEL_SOURCE_COMMIT)"
+.venv\Scripts\python.exe -c "import _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.KERNEL_VERSION == s.EXPECTED_KERNEL_VERSION and k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT, (k.KERNEL_VERSION, k.SOURCE_COMMIT, s.KERNEL_SOURCE_COMMIT)"
 .venv\Scripts\python.exe -m pytest
 pwsh -NoProfile -File .\build.ps1
 ```

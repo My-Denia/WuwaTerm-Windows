@@ -1,0 +1,839 @@
+"""Thin PyO3 adapter for 0-LLM cross-segment consistency LQA (``consistency-lqa-v1``).
+
+Delegates cross-segment variant scanning, personal-glossary drift detection,
+official-collision blocking, and deterministic patch planning to the shared
+Core Rust text kernel (``_wuwaterm_text_kernel``: ``lqa_scan_v1_json``,
+``lqa_plan_v1_json``, ``anchor_extract_v1_json``).
+
+Pure Python + native kernel: no Qt, no HTTP. All offsets are Unicode scalars.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import unicodedata
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from wuwaterm.native_kernel import require_native_module
+
+from . import manuscript as ms
+from . import segmentation as seg
+from .document_edits import AlignmentRemap, remap_splice
+
+Direction = Literal["en", "zh"]
+PersonalRuleKind = Literal["community_term", "preferred_term", "do_not_translate", "prefer", "avoid"]
+
+
+@dataclass(frozen=True)
+class KnownOfficialTerm:
+    zh: str
+    en: str
+    source: str = ""
+    direction: str | None = None
+
+
+@dataclass(frozen=True)
+class OfficialTermIndex:
+    by_direction: dict[str, dict[str, KnownOfficialTerm]]
+    terms: tuple[KnownOfficialTerm, ...]
+
+
+_EMPTY_OFFICIAL_INDEX = OfficialTermIndex(by_direction={"en": {}, "zh": {}}, terms=())
+
+
+@dataclass(frozen=True)
+class PersonalTermRule:
+    id: str
+    source: str
+    target: str
+    direction: Direction
+    kind: PersonalRuleKind
+
+
+@dataclass(frozen=True)
+class ConsistencySegment:
+    index: int
+    source: str
+    target: str
+    source_start: int
+    source_end: int
+    target_start: int
+    target_end: int
+    protected: bool = False
+    ignored: bool = False
+
+
+@dataclass(frozen=True)
+class DocSpan:
+    start: int
+    end: int
+    text: str
+
+
+@dataclass(frozen=True)
+class RenderingVariantOccurrence:
+    segment_index: int
+    source_span: DocSpan | None
+    target_span: DocSpan | None
+
+
+@dataclass(frozen=True)
+class RenderingVariant:
+    key: str
+    display: str
+    count: int
+    segment_indices: tuple[int, ...]
+    occurrences: tuple[RenderingVariantOccurrence, ...]
+
+
+@dataclass(frozen=True)
+class SourceInconsistencyIssue:
+    kind: Literal["source_rendering_inconsistency"]
+    id: str
+    source: str
+    source_key: str
+    variants: tuple[RenderingVariant, ...]
+    segment_indices: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class PersonalDriftSegment:
+    segment_index: int
+    source_span: DocSpan | None
+    target_span: DocSpan | None
+
+
+@dataclass(frozen=True)
+class PersonalDriftIssue:
+    kind: Literal["personal_glossary_drift"]
+    id: str
+    entry_id: str
+    source: str
+    raw_target: str
+    expected_target: str
+    entry_kind: PersonalRuleKind
+    segment_indices: tuple[int, ...]
+    segments: tuple[PersonalDriftSegment, ...]
+
+
+ConsistencyIssue = SourceInconsistencyIssue | PersonalDriftIssue
+
+
+@dataclass(frozen=True)
+class ConsistencyScanResult:
+    issues: tuple[ConsistencyIssue, ...]
+    inconsistencies: tuple[SourceInconsistencyIssue, ...]
+    glossary_drifts: tuple[PersonalDriftIssue, ...]
+    collisions: tuple[int, ...]
+    scanned_segments: int
+    truncated: bool = False
+
+
+EMPTY_CONSISTENCY_SCAN = ConsistencyScanResult(
+    issues=(),
+    inconsistencies=(),
+    glossary_drifts=(),
+    collisions=(),
+    scanned_segments=0,
+    truncated=False,
+)
+
+
+@dataclass(frozen=True)
+class ConsistencyDraftSnapshot:
+    """Exact draft identity bound to a rendered consistency scan and its unify actions."""
+
+    document_revision: int | None
+    direction: str
+    source_sha256: str
+    target_sha256: str
+    alignments_sha256: str
+
+
+def make_draft_snapshot(
+    source: str,
+    target: str,
+    direction: str,
+    alignments: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    document_revision: int | None = None,
+) -> ConsistencyDraftSnapshot:
+    """Build an immutable fingerprint of the draft state shown to the user."""
+    src_hash = hashlib.sha256(source.encode("utf-8", errors="surrogatepass")).hexdigest()
+    tgt_hash = hashlib.sha256(target.encode("utf-8", errors="surrogatepass")).hexdigest()
+    align_raw = json.dumps(alignments, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    align_hash = hashlib.sha256(align_raw.encode("utf-8", errors="surrogatepass")).hexdigest()
+    return ConsistencyDraftSnapshot(
+        document_revision=document_revision,
+        direction=direction,
+        source_sha256=src_hash,
+        target_sha256=tgt_hash,
+        alignments_sha256=align_hash,
+    )
+
+
+@dataclass(frozen=True)
+class ConsistencyPropagationRequest:
+    kind: Literal["source_rendering_inconsistency", "personal_glossary_drift"]
+    source: str
+    chosen_target: str = ""
+    entry_id: str = ""
+    raw_target: str = ""
+    expected_target: str = ""
+    entry_kind: PersonalRuleKind = "community_term"
+    segment_indices: tuple[int, ...] | None = None
+    expected_snapshot: ConsistencyDraftSnapshot | None = None
+
+
+@dataclass(frozen=True)
+class ConsistencySkippedSegment:
+    segment_index: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class ConsistencySegmentPatch:
+    segment_index: int
+    doc_span: DocSpan
+    replacement: str
+    old_surface: str
+
+
+@dataclass(frozen=True)
+class ConsistencyPropagationPlan:
+    patches: tuple[ConsistencySegmentPatch, ...]
+    applied_segments: tuple[int, ...]
+    skipped_segments: tuple[ConsistencySkippedSegment, ...]
+    truncated: bool = False
+
+
+@dataclass(frozen=True)
+class ConsistencyAppliedDraft:
+    target: str
+    alignments: list[dict[str, Any]] | None
+    edits: list[tuple[str, int, int, int]]
+    remap: AlignmentRemap
+    applied_count: int
+    applied_segments: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class ConsistencyPropagationResult:
+    applied: int
+    skipped: int
+    applied_segments: tuple[int, ...]
+    skipped_segments: tuple[ConsistencySkippedSegment, ...]
+    rejected: bool = False
+    truncated: bool = False
+    edits: tuple[tuple[str, int, int, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class _RuleMeta:
+    entry_id: str
+    source: str
+    raw_target: str
+    expected_target: str
+    entry_kind: PersonalRuleKind
+    kernel_kind: Literal["prefer", "avoid", "do_not_translate"]
+
+
+def _native_kernel() -> Any:
+    return require_native_module()
+
+
+def clean_control_text(text: str) -> str:
+    """Strip lone surrogates and NUL characters before crossing the PyO3 UTF-8 boundary."""
+    if not text:
+        return ""
+    if "\u0000" not in text and not any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        return text
+    return "".join(ch for ch in text if ch != "\u0000" and not (0xD800 <= ord(ch) <= 0xDFFF))
+
+
+def _source_key(text: str) -> str:
+    return " ".join(clean_control_text(text).split()).lower()
+
+
+def _target_key(text: str) -> str:
+    cleaned = clean_control_text(text)
+    stripped = "".join(" " if unicodedata.category(ch)[0] in ("P", "S") else ch for ch in cleaned)
+    return _source_key(stripped) or _source_key(cleaned)
+
+
+def _collision_key(surface: str) -> str:
+    nfkc = unicodedata.normalize("NFKC", clean_control_text(surface))
+    return "".join(nfkc.split()).casefold()
+
+
+def _attr_or_key(obj: Any, name: str, default: Any = None) -> Any:
+    return obj.get(name, default) if isinstance(obj, Mapping) else getattr(obj, name, default)
+
+
+def _has_han(text: str) -> bool:
+    return any("\u3400" <= ch <= "\u4dbf" or "\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def build_official_term_index(
+    terms: Iterable[KnownOfficialTerm | Mapping[str, Any]] | None,
+) -> OfficialTermIndex:
+    """Build an O(1) lookup index of known official terms keyed by direction and collision key."""
+    if not terms:
+        return _EMPTY_OFFICIAL_INDEX
+    en_map: dict[str, KnownOfficialTerm] = {}
+    zh_map: dict[str, KnownOfficialTerm] = {}
+    deduped: list[KnownOfficialTerm] = []
+    seen_pairs: set[tuple[str, str, str]] = set()
+    for raw in terms:
+        if isinstance(raw, KnownOfficialTerm):
+            zh_raw, en_raw, src_raw, direction = raw.zh, raw.en, raw.source, raw.direction
+        else:
+            zh_raw, en_raw = str(raw.get("zh") or ""), str(raw.get("en") or "")
+            src_raw, direction = str(raw.get("source") or ""), raw.get("direction")
+        zh, en, src = clean_control_text(zh_raw).strip(), clean_control_text(en_raw).strip(), clean_control_text(src_raw).strip()
+        if not zh and not en and not src:
+            continue
+        term = KnownOfficialTerm(zh=zh, en=en, source=src, direction=direction if direction in ("en", "zh") else None)
+        pair_key = (_collision_key(zh), _collision_key(en), _collision_key(src))
+        if pair_key not in seen_pairs:
+            seen_pairs.add(pair_key)
+            deduped.append(term)
+        if zh:
+            k = _collision_key(zh)
+            prev = en_map.get(k)
+            if prev is None or (not prev.en and en):
+                en_map[k] = term
+        if en:
+            k = _collision_key(en)
+            prev = zh_map.get(k)
+            if prev is None or (not prev.zh and zh):
+                zh_map[k] = term
+        if src and term.direction in ("en", "zh"):
+            target_map = en_map if term.direction == "en" else zh_map
+            target_map.setdefault(_collision_key(src), term)
+    return OfficialTermIndex(by_direction={"en": en_map, "zh": zh_map}, terms=tuple(deduped))
+
+
+def _coerce_official_index(
+    official_terms: OfficialTermIndex | Iterable[KnownOfficialTerm | Mapping[str, Any]] | None,
+) -> OfficialTermIndex:
+    if official_terms is None:
+        return _EMPTY_OFFICIAL_INDEX
+    return official_terms if isinstance(official_terms, OfficialTermIndex) else build_official_term_index(official_terms)
+
+
+def collect_session_official_terms(
+    *,
+    reports: Sequence[Mapping[str, Any]] | None = None,
+    segments: Sequence[Mapping[str, Any]] | None = None,
+    document_prompt_ref: Any = None,
+    segment_prompt_refs: Mapping[int, Any] | None = None,
+    lookup_matches: Iterable[Any] | None = None,
+    extra_terms: Iterable[KnownOfficialTerm | Mapping[str, Any]] | None = None,
+) -> OfficialTermIndex:
+    """Collect known official dictionary pairs already present in the current session."""
+    collected: list[KnownOfficialTerm] = []
+    for snap in reversed(reports or ()):
+        if not isinstance(snap, Mapping):
+            continue
+        direction = snap.get("direction")
+        report = snap.get("report")
+        if not isinstance(report, Mapping):
+            continue
+        for finding in report.get("findings") or ():
+            cands = finding.get("candidates") or () if isinstance(finding, Mapping) else ()
+            for cand in cands:
+                if isinstance(cand, Mapping):
+                    collected.append(KnownOfficialTerm(zh=str(cand.get("zh") or ""), en=str(cand.get("en") or "")))
+            span = finding.get("source_span") if isinstance(finding, Mapping) else None
+            span_text = str(span.get("text") or "").strip() if isinstance(span, Mapping) else ""
+            if span_text and cands and isinstance(cands[0], Mapping):
+                collected.append(KnownOfficialTerm(
+                    zh=str(cands[0].get("zh") or ""),
+                    en=str(cands[0].get("en") or ""),
+                    source=span_text,
+                    direction=direction if direction in ("en", "zh") else None,
+                ))
+    for rec in segments or ():
+        result = rec.get("result") if isinstance(rec, Mapping) else None
+        if not isinstance(result, Mapping):
+            continue
+        for finding in result.get("findings") or ():
+            for cand in (finding.get("candidates") or () if isinstance(finding, Mapping) else ()):
+                if isinstance(cand, Mapping):
+                    collected.append(KnownOfficialTerm(zh=str(cand.get("zh") or ""), en=str(cand.get("en") or "")))
+
+    def _push_ref(record: Any) -> None:
+        refs = _attr_or_key(record, "references") if record is not None else None
+        for item in (_attr_or_key(refs, "items") or () if refs is not None else ()):
+            if str(_attr_or_key(item, "kind", "") or "") not in ("locked_term", "dictionary_reference"):
+                continue
+            src = str(_attr_or_key(item, "source", "") or "").strip()
+            zh, en = str(_attr_or_key(item, "zh", "") or ""), str(_attr_or_key(item, "en", "") or "")
+            d: str | None = None
+            if src:
+                k = _collision_key(src)
+                d = "en" if (zh and k == _collision_key(zh)) else "zh" if (en and k == _collision_key(en)) else ("en" if _has_han(src) else "zh")
+            collected.append(KnownOfficialTerm(zh=zh, en=en, source=src, direction=d))
+
+    _push_ref(document_prompt_ref)
+    for key in sorted(segment_prompt_refs or ()):
+        _push_ref(segment_prompt_refs[key])  # type: ignore[index]
+    for match in lookup_matches or ():
+        zh, en = str(_attr_or_key(match, "zh", "") or ""), str(_attr_or_key(match, "en", "") or "")
+        if zh or en:
+            collected.append(KnownOfficialTerm(zh=zh, en=en))
+    for term in extra_terms or ():
+        if isinstance(term, KnownOfficialTerm):
+            collected.append(term)
+        elif isinstance(term, Mapping):
+            collected.append(KnownOfficialTerm(
+                zh=str(term.get("zh") or ""), en=str(term.get("en") or ""),
+                source=str(term.get("source") or ""), direction=term.get("direction"),
+            ))
+    return build_official_term_index(collected)
+
+
+def find_official_term_collision(
+    source: str,
+    direction: str,
+    official_terms: OfficialTermIndex | Iterable[KnownOfficialTerm | Mapping[str, Any]] | None,
+) -> KnownOfficialTerm | None:
+    if not official_terms or direction not in ("en", "zh"):
+        return None
+    key = _collision_key(source)
+    return _coerce_official_index(official_terms).by_direction[direction].get(key) if key else None
+
+
+def official_target_for_direction(term: KnownOfficialTerm, direction: str) -> str:
+    return (term.en if direction == "en" else term.zh).strip()
+
+
+def extract_consistency_segments(
+    source: str,
+    target: str,
+    *,
+    alignments: Sequence[Mapping[str, Any]] | None = None,
+    protected_segments: Collection[int] = (),
+) -> list[ConsistencySegment]:
+    """Extract translated (source, target) segments with exact Unicode scalar coordinates.
+
+    Preserves 1-to-1 paragraph granularity via the shared Rust kernel's
+    ``paragraph_ranges`` when paragraphs align (even under the 1,800-char
+    segmentation limit), honors valid explicit alignments, and falls back to
+    ``pair_segments_with_gaps`` otherwise.
+    """
+    if not source.strip() or not target.strip():
+        return []
+    protected_set = set(protected_segments)
+
+    if not alignments:
+        s_ranges = seg._paragraph_ranges(source)
+        t_ranges = seg._paragraph_ranges(target)
+        if s_ranges and len(s_ranges) == len(t_ranges):
+            out: list[ConsistencySegment] = []
+            for idx, ((s_start, s_end), (t_start, t_end)) in enumerate(zip(s_ranges, t_ranges, strict=True)):
+                cs, ce = seg._core(source, s_start, s_end)
+                ts, te = seg._core(target, t_start, t_end)
+                s_text, t_text = source[cs:ce], target[ts:te]
+                if not s_text.strip() or not t_text.strip():
+                    continue
+                out.append(ConsistencySegment(
+                    index=idx, source=s_text, target=t_text,
+                    source_start=cs, source_end=ce,
+                    target_start=ts, target_end=te,
+                    protected=idx in protected_set,
+                ))
+            return out
+    elif ms.valid_alignments(alignments, source, target):
+        pairs, _ = seg.pair_segments_with_gaps(source, target, alignments=alignments)
+        if all(p.status == seg.STATUS_READY for p in pairs):
+            out = []
+            for idx, entry in enumerate(alignments):
+                s_span, t_span = entry.get("source"), entry.get("target")
+                if not isinstance(s_span, Mapping) or not isinstance(t_span, Mapping):
+                    continue
+                s_text, t_text = str(s_span.get("text") or ""), str(t_span.get("text") or "")
+                if not s_text.strip() or not t_text.strip():
+                    continue
+                out.append(ConsistencySegment(
+                    index=idx, source=s_text, target=t_text,
+                    source_start=int(s_span["start"]), source_end=int(s_span["end"]),
+                    target_start=int(t_span["start"]), target_end=int(t_span["end"]),
+                    protected=idx in protected_set,
+                ))
+            return out
+
+    pairs, _ = seg.pair_segments_with_gaps(source, target, alignments=alignments)
+    out = []
+    for pair in pairs:
+        if pair.status != seg.STATUS_READY:
+            continue
+        s_start, s_end = pair.source.core_start, pair.source.core_end
+        t_start, t_end = pair.target.core_start, pair.target.core_end
+        s_text, t_text = source[s_start:s_end], target[t_start:t_end]
+        if not s_text.strip() or not t_text.strip():
+            continue
+        out.append(ConsistencySegment(
+            index=pair.index, source=s_text, target=t_text,
+            source_start=s_start, source_end=s_end,
+            target_start=t_start, target_end=t_end,
+            protected=pair.index in protected_set,
+        ))
+    return out
+
+
+def _prepare_snapshot(
+    segments: Sequence[ConsistencySegment],
+    direction: Direction,
+    personal_terms: Sequence[PersonalTermRule | Mapping[str, Any]] | None,
+    official_terms: OfficialTermIndex | Iterable[KnownOfficialTerm | Mapping[str, Any]] | None,
+) -> tuple[dict[str, Any], list[_RuleMeta], OfficialTermIndex]:
+    official_index = _coerce_official_index(official_terms)
+    rules_meta: list[_RuleMeta] = []
+    kernel_terms: list[dict[str, str]] = []
+    seen_sources: set[str] = set()
+    official_pairs: list[list[str]] = []
+    seen_official: set[tuple[str, str]] = set()
+
+    def _add_official_pair(src: str, tgt: str) -> None:
+        s_clean, t_clean = clean_control_text(src).strip(), clean_control_text(tgt).strip()
+        if s_clean and (s_clean, t_clean) not in seen_official:
+            seen_official.add((s_clean, t_clean))
+            official_pairs.append([s_clean, t_clean])
+
+    for term in official_index.terms:
+        if direction == "en":
+            if term.zh:
+                _add_official_pair(term.zh, term.en)
+            if term.source and term.direction == "en":
+                _add_official_pair(term.source, term.en)
+        else:
+            if term.en:
+                _add_official_pair(term.en, term.zh)
+            if term.source and term.direction == "zh":
+                _add_official_pair(term.source, term.zh)
+
+    for raw in personal_terms or ():
+        if isinstance(raw, PersonalTermRule):
+            e_dir, e_id, e_src, e_tgt, e_kind = raw.direction, raw.id, raw.source, raw.target, raw.kind
+        else:
+            e_dir, e_id = raw.get("direction"), str(raw.get("id") or "")
+            e_src, e_tgt, e_kind = str(raw.get("source") or ""), str(raw.get("target") or ""), raw.get("kind")
+        if e_dir != direction or e_kind not in ("community_term", "preferred_term", "do_not_translate", "prefer", "avoid"):
+            continue
+        source = clean_control_text(e_src).strip()
+        raw_target = clean_control_text(e_tgt).strip()
+        expected_target = source if e_kind == "do_not_translate" else raw_target
+        skey = _source_key(source)
+        if not source or not expected_target or not skey or skey in seen_sources:
+            continue
+        seen_sources.add(skey)
+        coll = find_official_term_collision(source, direction, official_index)
+        if coll is not None:
+            _add_official_pair(source, official_target_for_direction(coll, direction))
+        kernel_kind: Literal["prefer", "avoid", "do_not_translate"] = (
+            "do_not_translate" if e_kind == "do_not_translate" else "avoid" if e_kind == "avoid" else "prefer"
+        )
+        rules_meta.append(_RuleMeta(e_id, source, raw_target, expected_target, e_kind, kernel_kind))
+        kernel_terms.append({"direction": direction, "source": source, "target": raw_target, "kind": kernel_kind})
+
+    snapshot = {
+        "direction": direction,
+        "segments": [
+            {
+                "source": clean_control_text(s.source),
+                "target": clean_control_text(s.target),
+                "protected": s.protected,
+                "ignored": s.ignored,
+            }
+            for s in segments
+        ],
+        "terms": kernel_terms,
+        "official_pairs": official_pairs,
+    }
+    return snapshot, rules_meta, official_index
+
+
+def _locate_doc_span(seg_start: int, text: str, needle: str) -> DocSpan | None:
+    if not text:
+        return None
+    if needle:
+        pos = text.find(needle)
+        if pos < 0:
+            pos = text.lower().find(needle.lower())
+        if pos >= 0:
+            return DocSpan(seg_start + pos, seg_start + pos + len(needle), text[pos : pos + len(needle)])
+    return DocSpan(seg_start, seg_start + len(text), text)
+
+
+def _extract_segment_pairs(segments: Sequence[ConsistencySegment]) -> list[list[tuple[str, str]]]:
+    req = {"segments": [{"source_text": clean_control_text(s.source), "target_text": clean_control_text(s.target)} for s in segments]}
+    resp = json.loads(_native_kernel().anchor_extract_v1_json(json.dumps(req, ensure_ascii=False)))
+    if not resp.get("ok"):
+        return [[] for _ in segments]
+    return [[(str(p[0]), str(p[1])) for p in item.get("renderings") or ()] for item in resp["data"]]
+
+
+def scan_consistency_lqa(
+    source: str,
+    target: str,
+    direction: Direction,
+    *,
+    alignments: Sequence[Mapping[str, Any]] | None = None,
+    personal_terms: Sequence[PersonalTermRule | Mapping[str, Any]] | None = None,
+    official_terms: OfficialTermIndex | Iterable[KnownOfficialTerm | Mapping[str, Any]] | None = None,
+    protected_segments: Collection[int] = (),
+) -> ConsistencyScanResult:
+    """Run the 0-LLM consistency scan via the shared Rust kernel ``lqa_scan_v1_json``."""
+    segments = extract_consistency_segments(source, target, alignments=alignments, protected_segments=protected_segments)
+    if not segments:
+        return EMPTY_CONSISTENCY_SCAN
+    snapshot, rules_meta, _ = _prepare_snapshot(segments, direction, personal_terms, official_terms)
+    resp = json.loads(_native_kernel().lqa_scan_v1_json(json.dumps(snapshot, ensure_ascii=False)))
+    if not resp.get("ok"):
+        return ConsistencyScanResult((), (), (), (), len(segments), truncated=True)
+    data = resp["data"]
+    truncated = bool(data.get("truncated"))
+    collisions = tuple(int(i) for i in (data.get("collisions") or ()))
+
+    raw_variants: Mapping[str, Mapping[str, Mapping[str, Any]]] = data.get("variants") or {}
+    conflicting_keys = {sk: vm for sk, vm in raw_variants.items() if isinstance(vm, Mapping) and len(vm) >= 2}
+    per_seg_pairs = _extract_segment_pairs(segments) if conflicting_keys else []
+
+    inconsistencies: list[SourceInconsistencyIssue] = []
+    for skey, vmap in sorted(conflicting_keys.items()):
+        display_source = skey
+        occ_by_target: dict[str, list[tuple[int, str, str]]] = {}
+        for pos, pairs in enumerate(per_seg_pairs):
+            for s_surf, t_surf in pairs:
+                if _source_key(s_surf) == skey:
+                    if display_source == skey:
+                        display_source = s_surf
+                    occ_by_target.setdefault(_target_key(t_surf), []).append((pos, s_surf, t_surf))
+        variants: list[RenderingVariant] = []
+        issue_segs: set[int] = set()
+        for tkey, info in sorted(vmap.items(), key=lambda kv: (-int(kv[1]["count"]), int(kv[1]["first_segment"]), kv[0])):
+            disp = str(info["target"])
+            first_pos = int(info["first_segment"])
+            matched = occ_by_target.get(tkey) or []
+            if not any(p == first_pos for p, _, _ in matched) and 0 <= first_pos < len(segments):
+                matched = [(first_pos, display_source, disp), *matched]
+            occs: list[RenderingVariantOccurrence] = []
+            seg_ids: list[int] = []
+            seen_pos: set[int] = set()
+            for pos, s_surf, t_surf in matched:
+                if pos in seen_pos or not (0 <= pos < len(segments)):
+                    continue
+                seen_pos.add(pos)
+                seg_item = segments[pos]
+                seg_ids.append(seg_item.index)
+                issue_segs.add(seg_item.index)
+                occs.append(RenderingVariantOccurrence(
+                    segment_index=seg_item.index,
+                    source_span=_locate_doc_span(seg_item.source_start, seg_item.source, s_surf),
+                    target_span=_locate_doc_span(seg_item.target_start, seg_item.target, t_surf),
+                ))
+            variants.append(RenderingVariant(
+                key=tkey, display=disp, count=int(info["count"]),
+                segment_indices=tuple(sorted(seg_ids)), occurrences=tuple(occs),
+            ))
+        inconsistencies.append(SourceInconsistencyIssue(
+            kind="source_rendering_inconsistency",
+            id=f"inconsistency:{skey}",
+            source=display_source,
+            source_key=skey,
+            variants=tuple(variants),
+            segment_indices=tuple(sorted(issue_segs)),
+        ))
+
+    glossary_drifts: list[PersonalDriftIssue] = []
+    for idx_str, pos_list in sorted((data.get("drifts") or {}).items(), key=lambda kv: int(kv[0])):
+        idx = int(idx_str)
+        if not (0 <= idx < len(rules_meta)) or not pos_list:
+            continue
+        rule = rules_meta[idx]
+        drift_segs: list[PersonalDriftSegment] = []
+        seg_ids: list[int] = []
+        for pos in pos_list:
+            if 0 <= int(pos) < len(segments):
+                seg_item = segments[int(pos)]
+                seg_ids.append(seg_item.index)
+                drift_segs.append(PersonalDriftSegment(
+                    segment_index=seg_item.index,
+                    source_span=_locate_doc_span(seg_item.source_start, seg_item.source, rule.source),
+                    target_span=_locate_doc_span(seg_item.target_start, seg_item.target, ""),
+                ))
+        if drift_segs:
+            glossary_drifts.append(PersonalDriftIssue(
+                kind="personal_glossary_drift",
+                id=f"glossary:{rule.entry_id or idx}:{_source_key(rule.source)}",
+                entry_id=rule.entry_id,
+                source=rule.source,
+                raw_target=rule.raw_target,
+                expected_target=rule.expected_target,
+                entry_kind=rule.entry_kind,
+                segment_indices=tuple(sorted(seg_ids)),
+                segments=tuple(drift_segs),
+            ))
+
+    issues: tuple[ConsistencyIssue, ...] = (*inconsistencies, *glossary_drifts)
+    return ConsistencyScanResult(
+        issues=issues,
+        inconsistencies=tuple(inconsistencies),
+        glossary_drifts=tuple(glossary_drifts),
+        collisions=collisions,
+        scanned_segments=len(segments),
+        truncated=truncated,
+    )
+
+
+def plan_consistency_propagation(
+    source: str,
+    target: str,
+    direction: Direction,
+    request: ConsistencyPropagationRequest,
+    *,
+    alignments: Sequence[Mapping[str, Any]] | None = None,
+    personal_terms: Sequence[PersonalTermRule | Mapping[str, Any]] | None = None,
+    official_terms: OfficialTermIndex | Iterable[KnownOfficialTerm | Mapping[str, Any]] | None = None,
+    protected_segments: Collection[int] = (),
+    document_revision: int | None = None,
+) -> ConsistencyPropagationPlan:
+    """Revalidate snapshot and plan deterministic patches via ``lqa_plan_v1_json``."""
+    if request.expected_snapshot is not None:
+        current = make_draft_snapshot(
+            source,
+            target,
+            direction,
+            alignments,
+            document_revision=document_revision if request.expected_snapshot.document_revision is not None else None,
+        )
+        if current != request.expected_snapshot:
+            return ConsistencyPropagationPlan((), (), (ConsistencySkippedSegment(0, "stale_selection"),))
+    segments = extract_consistency_segments(source, target, alignments=alignments, protected_segments=protected_segments)
+    if not segments:
+        return ConsistencyPropagationPlan((), (), ())
+    snapshot, rules_meta, _ = _prepare_snapshot(segments, direction, personal_terms, official_terms)
+    req_source = clean_control_text(request.source).strip()
+    if request.kind == "personal_glossary_drift":
+        req_skey = _source_key(req_source)
+        live_rule = next(
+            (
+                r for r in rules_meta
+                if _source_key(r.source) == req_skey
+                and (not request.entry_id or r.entry_id == request.entry_id)
+                and r.expected_target == clean_control_text(request.expected_target).strip()
+                and r.entry_kind == request.entry_kind
+            ),
+            None,
+        )
+        if live_rule is None or live_rule.kernel_kind == "avoid":
+            return ConsistencyPropagationPlan((), (), (ConsistencySkippedSegment(segments[0].index, "stale_selection"),))
+        replacement = live_rule.expected_target
+    else:
+        replacement = clean_control_text(request.chosen_target).strip()
+
+    if request.segment_indices is not None:
+        wanted = set(request.segment_indices)
+        positions = [pos for pos, seg_item in enumerate(segments) if seg_item.index in wanted]
+    else:
+        positions = list(range(len(segments)))
+    if not positions:
+        return ConsistencyPropagationPlan((), (), ())
+
+    payload = {
+        "snapshot": snapshot,
+        "source": req_source,
+        "replacement": replacement,
+        "segment_indices": positions,
+    }
+    resp = json.loads(_native_kernel().lqa_plan_v1_json(json.dumps(payload, ensure_ascii=False)))
+    if not resp.get("ok"):
+        code = str((resp.get("error") or {}).get("code") or "invalid_request")
+        return ConsistencyPropagationPlan(
+            (), (), tuple(ConsistencySkippedSegment(segments[p].index, code) for p in positions),
+            truncated=(code == "request_limit"),
+        )
+    data = resp["data"]
+    truncated = bool(data.get("truncated"))
+    patches: list[ConsistencySegmentPatch] = []
+    skipped = [
+        ConsistencySkippedSegment(segments[int(item["segment_index"])].index, str(item["reason"]))
+        for item in data.get("skipped") or ()
+        if 0 <= int(item["segment_index"]) < len(segments)
+    ]
+    for item in data.get("patches") or ():
+        pos = int(item["segment_index"])
+        if not (0 <= pos < len(segments)):
+            continue
+        seg_item = segments[pos]
+        local_start, local_end = int(item["start"]), int(item["end"])
+        expected_slice = str(item["expected_slice"])
+        expected_target = str(item["expected_target"])
+        doc_start, doc_end = seg_item.target_start + local_start, seg_item.target_start + local_end
+        if (
+            seg_item.target != expected_target
+            or seg_item.target[local_start:local_end] != expected_slice
+            or target[doc_start:doc_end] != expected_slice
+        ):
+            skipped.append(ConsistencySkippedSegment(seg_item.index, "stale_selection"))
+            continue
+        patches.append(ConsistencySegmentPatch(
+            segment_index=seg_item.index,
+            doc_span=DocSpan(doc_start, doc_end, expected_slice),
+            replacement=str(item["replacement"]),
+            old_surface=expected_slice,
+        ))
+    return ConsistencyPropagationPlan(
+        patches=tuple(patches),
+        applied_segments=tuple(sorted(p.segment_index for p in patches)),
+        skipped_segments=tuple(skipped),
+        truncated=truncated,
+    )
+
+
+def apply_consistency_patches_to_draft(
+    source: str,
+    target: str,
+    alignments: list[dict[str, Any]] | None,
+    patches: Sequence[ConsistencySegmentPatch],
+) -> ConsistencyAppliedDraft:
+    """Apply non-overlapping target patches right-to-left while remapping explicit alignments."""
+    if not patches:
+        return ConsistencyAppliedDraft(target, alignments, [], AlignmentRemap(alignments), 0, ())
+    ordered = sorted(patches, key=lambda p: p.doc_span.start, reverse=True)
+    current_target, current_alignments = target, alignments
+    invalidated: list[dict[str, Any]] = []
+    emptied: list[dict[str, Any]] = []
+    applied_segments: list[int] = []
+    edits: list[tuple[str, int, int, int]] = []
+    prev_start = len(target) + 1
+    for patch in ordered:
+        start, end = patch.doc_span.start, patch.doc_span.end
+        if end > prev_start or start < 0 or end > len(current_target) or start > end:
+            continue
+        if current_target[start:end] != patch.doc_span.text:
+            continue
+        next_target = current_target[:start] + patch.replacement + current_target[end:]
+        step_remap = remap_splice(current_alignments, "target", source, next_target, start, end, len(patch.replacement))
+        current_target, current_alignments = next_target, step_remap.alignments
+        invalidated.extend(step_remap.invalidated)
+        emptied.extend(step_remap.emptied_targets)
+        edits.append(("target", start, end, len(patch.replacement)))
+        applied_segments.append(patch.segment_index)
+        prev_start = start
+    if not applied_segments:
+        return ConsistencyAppliedDraft(target, alignments, [], AlignmentRemap(alignments), 0, ())
+    applied_segments.sort()
+    return ConsistencyAppliedDraft(
+        target=current_target,
+        alignments=current_alignments,
+        edits=edits,
+        remap=AlignmentRemap(current_alignments, tuple(invalidated), tuple(emptied)),
+        applied_count=len(applied_segments),
+        applied_segments=tuple(applied_segments),
+    )

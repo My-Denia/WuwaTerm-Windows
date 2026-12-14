@@ -138,6 +138,7 @@ class TermsView(QWidget):
     # for the main window instead would import the window that imports it, and
     # the empty-result bridge is the only thing it needs from up there.
     translate_requested = Signal(str)
+    official_matches_updated = Signal(object)
 
     def __init__(
         self,
@@ -479,6 +480,7 @@ class TermsView(QWidget):
     def _render_result(self, result: TermsResult) -> None:
         self.banner.clear()
         self._matches = result.matches
+        self.official_matches_updated.emit(result.matches)
         self.category_filter.blockSignals(True)
         self.category_filter.clear()
         self.category_filter.addItem(strings.TERMS_FILTER_ALL, None)

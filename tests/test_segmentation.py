@@ -178,6 +178,7 @@ def test_segmentation_uses_pinned_native_kernel(monkeypatch: pytest.MonkeyPatch)
 
     assert seg.verify_native_kernel() == seg.KERNEL_SOURCE_COMMIT
     assert kernel.SOURCE_COMMIT == seg.KERNEL_SOURCE_COMMIT
+    assert kernel.KERNEL_VERSION == seg.EXPECTED_KERNEL_VERSION
     assert seg.segment_text("你好。")
     assert seg.pair_segments("你好。", "Hello.")
     assert seg.pair_segments_with_gaps("你好。", "Hello.")[1] == seg.SEGMENTATION_VERSION
@@ -186,4 +187,8 @@ def test_segmentation_uses_pinned_native_kernel(monkeypatch: pytest.MonkeyPatch)
         seg.verify_native_kernel("0" * 40)
     monkeypatch.setattr(seg._native_kernel, "SOURCE_COMMIT", "0" * 40)
     with pytest.raises(RuntimeError, match="SOURCE_COMMIT mismatch"):
+        seg.verify_native_kernel()
+    monkeypatch.undo()
+    monkeypatch.setattr(seg._native_kernel, "KERNEL_VERSION", "0.0.0")
+    with pytest.raises(RuntimeError, match="KERNEL_VERSION mismatch"):
         seg.verify_native_kernel()
