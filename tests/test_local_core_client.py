@@ -22,6 +22,11 @@ from wuwaterm_client.config import ClientConfig
 from wuwaterm_client.errors import ClientError
 from wuwaterm_client.knowledge import KnowledgeQueryResponse
 from wuwaterm_client.local_core_client import LocalCoreClient
+from wuwaterm_client.localized_terms import (
+    CAPABILITY_LOCALIZED_TERMS_CANDIDATES,
+    LocalizedTermCandidatesResult,
+    LocalizedTermsResult,
+)
 from wuwaterm_client.services.dictionary_bootstrap import DictionaryBootstrapService
 
 
@@ -411,6 +416,7 @@ def test_direct_localized_capability_is_withdrawn_for_an_unlocalized_dictionary(
     capabilities, error = asyncio.run(exercise())
 
     assert "localized-terms-v1" not in capabilities
+    assert "localized-terms-candidates-v1" not in capabilities
     assert error.code == ERROR_LOCALIZED_TERMS_UNAVAILABLE
 
 
@@ -428,9 +434,104 @@ def test_direct_localized_capability_and_lookup_on_a_schema3_dictionary(
     capabilities, result = asyncio.run(exercise())
 
     assert "localized-terms-v1" in capabilities
+    assert "localized-terms-candidates-v1" not in capabilities
     assert result.source_lang == "ja"
     assert result.matches and result.matches[0].ja == "今州"
     assert result.matches[0].zh == "今州"
+
+
+def test_direct_candidate_request_falls_back_to_exact_on_the_pinned_core(
+    tmp_path: Path,
+) -> None:
+    """The pinned Core predates candidates: declaring only exact and falling back cleanly."""
+    from wuwaterm_client.localized_terms import LocalizedTermCandidatesResult
+
+    client = _dictionary_client(tmp_path, schema_version="3", localized=True)
+
+    async def exercise():
+        capabilities = await client.get_capabilities()
+        result = await client.lookup_localized_terms(
+            "今州", "ja", match="candidates"
+        )
+        with pytest.raises(ValueError):
+            await client.lookup_localized_terms("今州", "ja", match="fuzzy")
+        await client.aclose()
+        return capabilities, result
+
+    capabilities, result = asyncio.run(exercise())
+
+    assert "localized-terms-v1" in capabilities
+    assert "localized-terms-candidates-v1" not in capabilities
+    assert isinstance(result, LocalizedTermCandidatesResult)
+    assert result.matches and result.matches[0].ja == "今州"
+    assert result.matches[0].match_kind == "exact"
+
+
+def test_direct_candidate_lookup_uses_the_new_core_when_it_is_served(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import wuwaterm.lookup as core_lookup
+    from wuwaterm_client import local_core_client as lcc
+
+    real_application = lcc._application()
+
+    class _CandidateApplication:
+        CAPABILITY_LOCALIZED_TERMS_CANDIDATES = (
+            CAPABILITY_LOCALIZED_TERMS_CANDIDATES
+        )
+
+        def __getattr__(self, name):
+            return getattr(real_application, name)
+
+        def service_capabilities(self, **kwargs):
+            capabilities = list(real_application.service_capabilities(**kwargs))
+            if kwargs.get("localized_terms_available"):
+                capabilities.append(CAPABILITY_LOCALIZED_TERMS_CANDIDATES)
+            return tuple(sorted(set(capabilities)))
+
+        @staticmethod
+        def lookup_localized_term_candidates(service, query, *, source_lang, limit=5):
+            return [
+                SimpleNamespace(
+                    zh="音感仪",
+                    en="Sensate",
+                    ja="音感儀",
+                    ko=None,
+                    category="weapon",
+                    match_kind="prefix",
+                )
+            ]
+
+    monkeypatch.setattr(lcc, "_application", lambda: _CandidateApplication())
+    client = _dictionary_client(tmp_path, schema_version="3", localized=True)
+
+    async def exercise():
+        # Capability is advertised only when the service really exposes the
+        # lookup entry point, not merely because the application names it.
+        caps_without = await client.get_capabilities()
+        monkeypatch.setattr(
+            core_lookup.TermService,
+            "lookup_localized_candidates",
+            lambda self, query, source_lang, limit: [],
+            raising=False,
+        )
+        caps_with = await client.get_capabilities()
+        candidates = await client.lookup_localized_terms(
+            "音", "zh", match="candidates"
+        )
+        exact = await client.lookup_localized_terms("今州", "ja")
+        await client.aclose()
+        return caps_without, caps_with, candidates, exact
+
+    caps_without, caps_with, candidates, exact = asyncio.run(exercise())
+
+    assert "localized-terms-candidates-v1" not in caps_without
+    assert "localized-terms-candidates-v1" in caps_with
+    assert isinstance(candidates, LocalizedTermCandidatesResult)
+    assert candidates.matches[0].zh == "音感仪"
+    assert candidates.matches[0].match_kind == "prefix"
+    assert isinstance(exact, LocalizedTermsResult)
+    assert exact.matches[0].ja == "今州"
 
 
 def test_review_structure_and_targeted_calls_through_the_real_core(tmp_path: Path) -> None:

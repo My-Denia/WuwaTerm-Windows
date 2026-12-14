@@ -68,9 +68,15 @@ from .knowledge import (
     validate_translation_context,
 )
 from .localized_terms import (
+    CAPABILITY_LOCALIZED_TERMS,
+    CAPABILITY_LOCALIZED_TERMS_CANDIDATES,
     LOCALIZED_TERM_LIMIT,
+    LocalizedMatchMode,
+    LocalizedTermCandidateMatch,
+    LocalizedTermCandidatesResult,
     LocalizedTermMatch,
     LocalizedTermsResult,
+    is_match_mode as is_localized_match_mode,
     is_source_lang as is_localized_source_lang,
     valid_limit as valid_localized_limit,
 )
@@ -782,42 +788,77 @@ class LocalCoreClient:
         query: str,
         source_lang: str,
         limit: int = LOCALIZED_TERM_LIMIT,
-    ) -> LocalizedTermsResult:
-        """Exact cross-language term lookup against the embedded dictionary.
+        match: LocalizedMatchMode = "exact",
+    ) -> LocalizedTermsResult | LocalizedTermCandidatesResult:
+        """Cross-language term lookup against the embedded dictionary.
 
-        The same Core entry point the HTTP route calls, so a schema-2
+        The same Core entry points the HTTP route calls, so a schema-2
         dictionary answers with the explicit unavailable error here exactly
-        as it answers 503 over HTTP - never with an empty match list.
+        as it answers 503 over HTTP - never with an empty match list. On an
+        embedded Core that predates ``localized-terms-candidates-v1`` (the
+        pinned v0.27.0 wheel) a candidate request falls back to the exact
+        lookup and labels those rows ``exact`` instead of failing.
         """
         if not is_localized_source_lang(source_lang):
             raise ValueError("source_lang must be one of zh, en, ja, ko")
         if not valid_localized_limit(limit):
             raise ValueError(f"limit must be between 1 and {LOCALIZED_TERM_LIMIT}")
+        if not is_localized_match_mode(match):
+            raise ValueError("match must be one of exact, candidates")
         application = _application()
         cleaned = query.strip()
         async with self._slot() as runtime:
+            use_candidates = match == "candidates" and _localized_candidates_supported(
+                application, runtime.service
+            )
             try:
-                matches = await asyncio.to_thread(
-                    application.lookup_localized_terms,
-                    runtime.service,
-                    cleaned,
-                    source_lang=source_lang,
-                    limit=limit,
-                )
+                if use_candidates:
+                    matches = await asyncio.to_thread(
+                        application.lookup_localized_term_candidates,
+                        runtime.service,
+                        cleaned,
+                        source_lang=source_lang,
+                        limit=limit,
+                    )
+                else:
+                    matches = await asyncio.to_thread(
+                        application.lookup_localized_terms,
+                        runtime.service,
+                        cleaned,
+                        source_lang=source_lang,
+                        limit=limit,
+                    )
             except Exception as exc:
                 raise self._client_error(exc) from exc
+        if match == "candidates":
+            return LocalizedTermCandidatesResult(
+                query=cleaned,
+                source_lang=source_lang,
+                matches=tuple(
+                    LocalizedTermCandidateMatch(
+                        zh=candidate.zh,
+                        en=candidate.en,
+                        ja=candidate.ja,
+                        ko=candidate.ko,
+                        category=candidate.category,
+                        match_kind=getattr(candidate, "match_kind", "exact"),
+                    )
+                    for candidate in matches
+                ),
+                request_id=_request_id(),
+            )
         return LocalizedTermsResult(
             query=cleaned,
             source_lang=source_lang,
             matches=tuple(
                 LocalizedTermMatch(
-                    zh=match.zh,
-                    en=match.en,
-                    ja=match.ja,
-                    ko=match.ko,
-                    category=match.category,
+                    zh=match_item.zh,
+                    en=match_item.en,
+                    ja=match_item.ja,
+                    ko=match_item.ko,
+                    category=match_item.category,
                 )
-                for match in matches
+                for match_item in matches
             ),
             request_id=_request_id(),
         )
@@ -1209,7 +1250,18 @@ class LocalCoreClient:
                 )
             except Exception as exc:
                 raise self._client_error(exc) from exc
-        return frozenset(capabilities) - _UNSERVED_CAPABILITIES
+            candidates_supported = _localized_candidates_supported(
+                application, runtime.service
+            )
+        served = frozenset(capabilities) - _UNSERVED_CAPABILITIES
+        if CAPABILITY_LOCALIZED_TERMS_CANDIDATES in served and (
+            CAPABILITY_LOCALIZED_TERMS not in served or not candidates_supported
+        ):
+            # An embedded Core that declares the capability but cannot serve
+            # it must not advertise it: the UI would send match=candidates to
+            # a service that has no candidate lookup.
+            served = served - {CAPABILITY_LOCALIZED_TERMS_CANDIDATES}
+        return served
 
     # -- Error mapping -----------------------------------------------------
 
@@ -1247,6 +1299,34 @@ class LocalCoreClient:
         if isinstance(code, str) and code in MESSAGE_BY_CODE:
             return ClientError(code)
         return ClientError(ERROR_UNKNOWN)
+
+
+def _localized_candidates_supported(application: Any, service: Any) -> bool:
+    """Whether the embedded Core actually implements candidate lookup.
+
+    Capability announcement alone is not enough: the newer application and
+    service entry points have to exist too, so the pinned v0.27.0 wheel
+    keeps advertising only ``localized-terms-v1`` and the adapter falls back
+    to exact lookup cleanly.
+    """
+    if not callable(
+        getattr(application, "lookup_localized_term_candidates", None)
+    ) or not callable(getattr(service, "lookup_localized_candidates", None)):
+        return False
+    declared = getattr(
+        application, "CAPABILITY_LOCALIZED_TERMS_CANDIDATES", None
+    )
+    if declared is not None:
+        return declared == CAPABILITY_LOCALIZED_TERMS_CANDIDATES
+    # A minimal application wrapper may not carry the constant; ask its
+    # capability list whether it declares the capability for localized data.
+    try:
+        capabilities = application.service_capabilities(
+            localized_terms_available=bool(service.localized_terms_available())
+        )
+    except Exception:
+        return False
+    return CAPABILITY_LOCALIZED_TERMS_CANDIDATES in capabilities
 
 
 def _lookup_official_collisions_sync(

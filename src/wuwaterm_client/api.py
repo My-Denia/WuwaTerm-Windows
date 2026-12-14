@@ -39,7 +39,10 @@ from .errors import (
 )
 from .localized_terms import (
     LOCALIZED_TERM_LIMIT,
+    LocalizedMatchMode,
+    LocalizedTermCandidatesResult,
     LocalizedTermsResult,
+    is_match_mode as is_localized_match_mode,
     is_source_lang as is_localized_source_lang,
     valid_limit as valid_localized_limit,
 )
@@ -807,25 +810,39 @@ class ApiClient:
         query: str,
         source_lang: str,
         limit: int = LOCALIZED_TERM_LIMIT,
-    ) -> LocalizedTermsResult:
-        """Exact cross-language term lookup (``localized-terms-v1``).
+        match: LocalizedMatchMode = "exact",
+    ) -> LocalizedTermsResult | LocalizedTermCandidatesResult:
+        """Cross-language term lookup (``localized-terms-v1`` / candidates).
 
         ``source_lang`` is explicit - the script of the query never decides
-        it - and must be one of ``zh``/``en``/``ja``/``ko``. A 503 from the
-        endpoint means the mounted dictionary carries no usable localized
-        data; it is reported as its own code rather than as an empty match
-        list, which would read as "no such term".
+        it - and must be one of ``zh``/``en``/``ja``/``ko``. The default
+        ``match="exact"`` keeps the original request (no ``match`` query
+        parameter) and the original closed five-key reply validation.
+        ``match="candidates"`` opts into ``localized-terms-candidates-v1``:
+        it sends ``match=candidates`` and requires ``match_kind`` on every
+        row. A 503 from the endpoint means the mounted dictionary carries no
+        usable localized data; it is reported as its own code rather than as
+        an empty match list, which would read as "no such term".
         """
         if not is_localized_source_lang(source_lang):
             raise ValueError("source_lang must be one of zh, en, ja, ko")
         if not valid_localized_limit(limit):
             raise ValueError(f"limit must be between 1 and {LOCALIZED_TERM_LIMIT}")
+        if not is_localized_match_mode(match):
+            raise ValueError("match must be one of exact, candidates")
         cleaned = query.strip()
+        params: dict[str, Any] = {
+            "q": cleaned,
+            "source_lang": source_lang,
+            "limit": limit,
+        }
+        if match == "candidates":
+            params["match"] = "candidates"
         try:
             response = await self._request(
                 "GET",
                 "/v1/terms/localized",
-                params={"q": cleaned, "source_lang": source_lang, "limit": limit},
+                params=params,
             )
         except ClientError as exc:
             if exc.status_code == 503:
@@ -835,6 +852,16 @@ class ApiClient:
                     status_code=503,
                 ) from None
             raise
+        if match == "candidates":
+            return self._parsed(
+                lambda payload: LocalizedTermCandidatesResult.from_json(
+                    payload,
+                    expected_query=cleaned,
+                    expected_source_lang=source_lang,
+                    limit=limit,
+                ),
+                self._json(response),
+            )
         return self._parsed(
             lambda payload: LocalizedTermsResult.from_json(
                 payload,

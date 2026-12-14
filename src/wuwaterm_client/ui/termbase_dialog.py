@@ -44,7 +44,7 @@ from .. import strings
 from .. import termbase as tb
 from .components import Banner, ChevronComboBox, FieldError
 from .icons import icon
-from .error_presentation import SEVERITY_DANGER
+from .error_presentation import SEVERITY_DANGER, SEVERITY_WARN
 
 # Hits listed in the inspector; the rest are counted, not drawn.
 MAX_LISTED_HITS = 5
@@ -416,9 +416,11 @@ class TermbaseDialog(QDialog):
         self.kind_combo = ChevronComboBox(self)
         for kind in tb.TERMBASE_KIND_VALUES:
             self.kind_combo.addItem(kind_label(kind), kind)
-        self.source_edit.setMaxLength(tb.SOURCE_SCALARS[1])
-        self.target_edit.setMaxLength(tb.TARGET_SCALARS[1])
-        self.note_edit.setMaxLength(tb.NOTE_SCALARS[1])
+        # No setMaxLength at the storage limits: silently dropping pasted
+        # characters would hide why a value is refused. `_read_form` validates
+        # the real bounds and `prefill` shows an over-limit draft in full with
+        # an explanatory message instead of truncating it.
+
         self.list_collision_hint = QLabel(self)
         self.list_collision_hint.setObjectName("noticeText")
         self.list_collision_hint.setTextFormat(Qt.TextFormat.PlainText)
@@ -693,6 +695,15 @@ class TermbaseDialog(QDialog):
         self.form_error.clear()
         self._update_form_collision_hint()
 
+    def _has_unsaved_draft(self) -> bool:
+        """Whether the form already holds a draft prefill must not replace."""
+        if self._editing is not None:
+            return True
+        return any(
+            edit.text()
+            for edit in (self.source_edit, self.target_edit, self.note_edit)
+        )
+
     def prefill(
         self,
         *,
@@ -702,11 +713,26 @@ class TermbaseDialog(QDialog):
         kind: str | None = "preferred_term",
         note: str = "",
     ) -> None:
-        """Pre-fill the add-entry form so the person can review and save it."""
+        """Pre-fill the add-entry form so the person can review and save it.
+
+        Values are kept in full - never silently truncated - and a value over
+        the termbase limit is shown verbatim with an explanatory error, so the
+        person can shorten it before saving. Nothing is written until submit.
+        Existing unsaved form text or an entry being edited is never silently
+        overwritten: prefill keeps that draft and says so instead.
+        """
+        if self._has_unsaved_draft():
+            self.banner.show_message(
+                strings.TERMBASE_PREFILL_KEPT_DRAFT, SEVERITY_WARN
+            )
+            return
         self._cancel_edit()
-        self.source_edit.setText(source.strip()[:tb.SOURCE_SCALARS[1]])
-        self.target_edit.setText(target.strip()[:tb.TARGET_SCALARS[1]])
-        self.note_edit.setText(note.strip()[:tb.NOTE_SCALARS[1]])
+        source_value = source.strip()
+        target_value = target.strip()
+        note_value = note.strip()
+        self.source_edit.setText(source_value)
+        self.target_edit.setText(target_value)
+        self.note_edit.setText(note_value)
         if direction in tb.TERMBASE_DIRECTION_VALUES:
             idx = self.direction_combo.findData(direction)
             if idx >= 0:
@@ -715,7 +741,25 @@ class TermbaseDialog(QDialog):
             idx = self.kind_combo.findData(kind)
             if idx >= 0:
                 self.kind_combo.setCurrentIndex(idx)
-        if self._store.usable:
+        too_long: tuple[str, str, int] | None = None
+        for field_name, value, (_, maximum) in (
+            (strings.TERMBASE_FIELD_SOURCE, source_value, tb.SOURCE_SCALARS),
+            (strings.TERMBASE_FIELD_TARGET, target_value, tb.TARGET_SCALARS),
+            (strings.TERMBASE_FIELD_NOTE_SHORT, note_value, tb.NOTE_SCALARS),
+        ):
+            if len(value) > maximum:
+                too_long = (field_name, value, maximum)
+                break
+        if too_long is not None:
+            field_name, value, maximum = too_long
+            self.form_error.show_error(
+                strings.TERMBASE_PREFILL_TOO_LONG.format(
+                    field=field_name, current=len(value), max=maximum
+                )
+            )
+            self.source_edit.setFocus()
+            self.source_edit.selectAll()
+        elif self._store.usable:
             if self.source_edit.text() and not self.target_edit.text():
                 self.target_edit.setFocus()
             else:
