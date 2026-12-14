@@ -1142,7 +1142,9 @@ def test_translation_runner_sends_profiles_only_to_a_long_doc_backend() -> None:
     )
     original = [dict(profile) for profile in profiles]
     # A heading gives the legacy anchor a base field: without profiles the
-    # projection may then still be non-empty (and never carries them).
+    # projection may then still be non-empty (and never carries them). The
+    # context is built at the second segment, after the tracker has fed the
+    # heading.
     segments = ["# 今州指南\nStraße geht.", "STRASSE kommt."]
 
     def context(long_doc: bool) -> dict:
@@ -1154,10 +1156,10 @@ def test_translation_runner_sends_profiles_only_to_a_long_doc_backend() -> None:
             precedents=[],
             memory_on=True,
             authorized=True,
-            source_text=segments[0],
+            source_text=segments[1],
             direction="en",
             segments=segments,
-            segment_index=0,
+            segment_index=1,
             long_doc=long_doc,
             entity_profiles=profiles,
         )
@@ -1169,7 +1171,9 @@ def test_translation_runner_sends_profiles_only_to_a_long_doc_backend() -> None:
     # and never writes back into the saved list.
     assert wide["entity_profiles"] == [{"name": "Straße", "rendering": "Strasse", "pronoun": "she"}]
     assert [dict(profile) for profile in profiles] == original
-    assert "entity_profiles" not in context(False)["document_anchor"]
+    legacy = context(False)["document_anchor"]
+    assert legacy.get("topic") or legacy.get("section_heading")
+    assert "entity_profiles" not in legacy
 
 
 def test_long_doc_anchor_normalization_keeps_the_wide_shape() -> None:

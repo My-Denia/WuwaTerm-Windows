@@ -450,7 +450,15 @@ class DocumentEditStore:
         self.restore_draft(entry.value)
         self.alignment_invalidations = [copy.deepcopy(item) for item in entry.invalidations]
         if "segments" in self.payload:
-            self.put_parts(sr.carry_results(sr.parts_of(self.payload), later))
+            # Only write the parts back when a result made after the snapshot
+            # is carried into them. Writing them unconditionally would let
+            # ``with_parts`` drop the three keys of a segmented-but-empty
+            # draft, and the undo would look like an edit (a dirty document
+            # against the baseline it was opened with).
+            restored = sr.parts_of(self.payload)
+            carried = sr.carry_results(restored, later)
+            if carried != restored:
+                self.put_parts(carried)
         self._session.restore(entry.session)
         cleared = False
         if before["direction"] != entry.value["direction"]:
