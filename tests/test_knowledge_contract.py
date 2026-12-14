@@ -1019,7 +1019,28 @@ def test_translation_runner_assembles_user_memory_context_and_harvests() -> None
         references=refs,
         already=(),
     )
-    assert ("今汐", "Jinhsi") in harvested
+    assert ("今汐", "Jinhsi") in [entry.as_pair() for entry in harvested]
+    # An official locked term is the dictionary's automatic decision, not a
+    # translator's, so it must not outrank this segment's own matches.
+    assert harvested[0].authority == knowledge.RENDERING_AUTHORITY_AUTO
+
+    glossary_payload = _prompt_references_payload()
+    glossary_payload["items"] = [
+        {
+            **glossary_payload["items"][0],
+            "kind": "user_glossary",
+            "category": "preferred_term",
+            "entity_id": "term-1",
+        }
+    ]
+    glossary = runner._harvest_established(
+        "今汐：我们走。",
+        "Jinhsi: Let's go.",
+        direction="en",
+        references=knowledge.PromptReferences.from_json(glossary_payload),
+        already=(),
+    )
+    assert glossary[0].authority == knowledge.RENDERING_AUTHORITY_HUMAN
     # A host without the authorization switch is unauthorized by default.
     assert runner._memory_authorized() is False
 
@@ -1060,13 +1081,13 @@ def test_established_ledger_keeps_harvesting_past_the_projection_cap() -> None:
             already=ledger,
         )
     # Nothing past the sixth pair was dropped from the ledger.
-    assert [source for source, _target in ledger] == names
+    assert [entry.source for entry in ledger] == names
 
     # Both hit this text, so the more recent one wins the first slot.
     projected = runner._project_established(ledger, "角色0和角色9")
-    assert projected[0] == ("角色9", "Character9")
-    assert projected[1] == ("角色0", "Character0")
-    assert len(projected) == knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS
+    assert projected[0].as_pair() == ("角色9", "Character9")
+    assert projected[1].as_pair() == ("角色0", "Character0")
+    assert len(projected) == knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS_LEGACY
 
     # Segment 10 repeats only the name first established in segment 8.
     segments = [f"第{index}段。" for index in range(10)] + ["角色8回来了。"]
@@ -1087,7 +1108,463 @@ def test_established_ledger_keeps_harvesting_past_the_projection_cap() -> None:
     assert ctx is not None
     renderings = ctx["document_anchor"]["established_renderings"]
     assert renderings[0] == {"source": "角色8", "target": "Character8"}
-    assert len(renderings) == knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS
+    assert len(renderings) == knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS_LEGACY
+
+
+# -- long-doc-ledger-v1 wire shape -------------------------------------------
+
+
+def test_long_doc_anchor_normalization_keeps_the_wide_shape() -> None:
+    anchor = {
+        "topic": "今州",
+        "section_path": ["卷一", "第一章"],
+        "active_entities": ["今汐"],
+        "established_renderings": [
+            {
+                "source": f"角色{index}来源",
+                "target": f"Hero{index}译名",
+                "authority": "auto",
+            }
+            for index in range(11)
+        ]
+        + [{"source": "岁主", "target": "Sentinel", "authority": "human"}],
+        "entity_profiles": [
+            {"name": "今汐", "rendering": "Jinhsi", "pronoun": "she", "address": "令尹"}
+        ],
+    }
+    wide = knowledge.normalize_document_anchor(anchor, long_doc=True)
+    assert wide is not None
+    assert wide["section_path"] == ["卷一", "第一章"]
+    assert "section_heading" not in wide
+    assert wide["established_renderings"][0] == {
+        "source": "岁主",
+        "target": "Sentinel",
+        "authority": "human",
+    }
+    assert len(wide["established_renderings"]) == knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS
+    assert wide["entity_profiles"][0]["pronoun"] == "she"
+
+
+def test_long_doc_anchor_normalization_stays_inside_720_scalars() -> None:
+    anchor = {
+        "topic": "题" * 20,
+        "established_renderings": [
+            {"source": f"角色{index}" + "源" * 20, "target": f"Hero{index}" + "译" * 20}
+            for index in range(12)
+        ]
+        + [{"source": "岁主", "target": "Sentinel", "authority": "human"}],
+    }
+    wide = knowledge.normalize_document_anchor(anchor, long_doc=True)
+    assert wide is not None
+    assert wide["established_renderings"][0]["source"] == "岁主"
+    total = (
+        len(wide["topic"])
+        + sum(len(level) for level in wide.get("section_path", ()))
+        + len(wide.get("section_heading", ""))
+        + sum(len(entity) for entity in wide["active_entities"])
+        + sum(
+            len(pair["source"]) + len(pair["target"])
+            for pair in wide["established_renderings"]
+        )
+    )
+    assert total <= knowledge.MAX_DOCUMENT_ANCHOR_SCALARS
+
+
+def test_legacy_anchor_normalization_folds_the_path_and_drops_the_new_fields() -> None:
+    anchor = {
+        "topic": "今州",
+        "section_path": ["卷一", "第一章"],
+        "established_renderings": [
+            {"source": f"角色{index}", "target": f"Hero{index}"} for index in range(8)
+        ]
+        + [{"source": "岁主", "target": "Sentinel", "authority": "human"}],
+        "entity_profiles": [{"name": "今汐", "rendering": "Jinhsi"}],
+    }
+    legacy = knowledge.normalize_document_anchor(anchor, long_doc=False)
+    assert legacy is not None
+    # The breadcrumb leaf is the most specific heading the old field can hold.
+    assert legacy["section_heading"] == "第一章"
+    assert "section_path" not in legacy
+    assert "entity_profiles" not in legacy
+    assert len(legacy["established_renderings"]) == (
+        knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS_LEGACY
+    )
+    assert all(set(pair) == {"source", "target"} for pair in legacy["established_renderings"])
+    assert legacy["established_renderings"][0] == {"source": "岁主", "target": "Sentinel"}
+    total = (
+        len(legacy["topic"])
+        + len(legacy["section_heading"])
+        + sum(len(entity) for entity in legacy["active_entities"])
+        + sum(
+            len(pair["source"]) + len(pair["target"])
+            for pair in legacy["established_renderings"]
+        )
+    )
+    assert total <= knowledge.MAX_DOCUMENT_ANCHOR_SCALARS_LEGACY
+
+
+def test_translation_context_accepts_the_long_document_anchor_and_its_bounds() -> None:
+    anchor = {
+        "topic": "今州",
+        "section_path": ["卷一", "第一章"],
+        "established_renderings": [
+            {"source": f"角色{index}", "target": f"Hero{index}", "authority": "auto"}
+            for index in range(12)
+        ],
+        "entity_profiles": [
+            {"name": "今汐", "rendering": "Jinhsi", "pronoun": "she", "address": "令尹"}
+        ],
+    }
+    out = knowledge.validate_translation_context({"document_anchor": anchor})
+    assert out["document_anchor"]["section_path"] == ["卷一", "第一章"]
+    assert out["document_anchor"]["established_renderings"][0]["authority"] == "auto"
+
+    with pytest.raises(ValueError, match="at most 12"):
+        knowledge.validate_translation_context(
+            {
+                "document_anchor": {
+                    "established_renderings": [
+                        {"source": f"S{index}", "target": f"T{index}"}
+                        for index in range(13)
+                    ]
+                }
+            }
+        )
+    with pytest.raises(ValueError, match="720"):
+        knowledge.validate_translation_context(
+            {
+                "document_anchor": {
+                    "established_renderings": [
+                        {"source": "源" * 60, "target": "译" * 60}
+                        for _ in range(7)
+                    ]
+                }
+            }
+        )
+    with pytest.raises(ValueError, match="pronoun"):
+        knowledge.validate_translation_context(
+            {"document_anchor": {"entity_profiles": [{"name": "今汐", "pronoun": "xe"}]}}
+        )
+
+
+class _FakeSectionPathTracker:
+    """Test double for Core's tracker: one heading level, no segment window."""
+
+    def __init__(self) -> None:
+        self._path: tuple[str, ...] = ()
+
+    @property
+    def path(self) -> tuple[str, ...]:
+        return self._path
+
+    def feed(self, segment: str) -> tuple[str, ...]:
+        for line in segment.splitlines():
+            if line.startswith("#"):
+                self._path = (line.lstrip("#").strip(),)
+        return self._path
+
+
+class _FakeAnchorModule:
+    """Stand-in for ``wuwaterm.document_anchor`` with the wide contract.
+
+    Windows CI pins Core v0.24.0, so the long-document branches are exercised
+    through this seam instead of depending on whichever Core is installed.
+    """
+
+    MAX_DOCUMENT_ANCHOR_ESTABLISHED_RENDERINGS = knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS
+    SectionPathTracker = _FakeSectionPathTracker
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def extract_document_anchor(
+        self,
+        segments,
+        index,
+        *,
+        established_renderings=(),
+        section_path=(),
+        entity_profiles=(),
+    ):
+        from types import SimpleNamespace
+
+        self.calls.append(
+            {
+                "index": index,
+                "established_renderings": tuple(established_renderings),
+                "section_path": tuple(section_path),
+                "entity_profiles": tuple(entity_profiles),
+            }
+        )
+        renderings = []
+        for item in established_renderings:
+            if isinstance(item, dict):
+                renderings.append(dict(item))
+            elif isinstance(item, (tuple, list)) and len(item) == 3:
+                renderings.append(
+                    {"source": item[0], "target": item[1], "authority": item[2]}
+                )
+            elif isinstance(item, (tuple, list)) and len(item) == 2:
+                renderings.append({"source": item[0], "target": item[1]})
+        return SimpleNamespace(
+            as_prompt_dict=lambda: {
+                "topic": "",
+                "section_heading": "第八章",
+                "active_entities": [],
+                "established_renderings": renderings,
+                "section_path": list(section_path),
+                "entity_profiles": [dict(profile) for profile in entity_profiles],
+            }
+        )
+
+
+def _anchor_runner():
+    from types import SimpleNamespace
+
+    from wuwaterm_client.services.translation_runner import TranslationRunner
+
+    return TranslationRunner(
+        get_api_client=lambda: None,
+        host=SimpleNamespace(termbase_entries=lambda: []),
+        edits=None,
+        alignment=None,
+        translation_memory=None,
+        tm_provenance=lambda: (None, None),
+        refresh_identity=lambda: None,
+        set_capabilities=lambda caps: None,
+        structure_known_unavailable=lambda: False,
+        start_structure_check=lambda **kwargs: False,
+        note_structure_progress=lambda text: None,
+    )
+
+
+def test_long_doc_anchor_keeps_the_breadcrumb_across_fifteen_segments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from wuwaterm_client.services import translation_runner as runner_module
+
+    fake = _FakeAnchorModule()
+    monkeypatch.setattr(runner_module, "_core_anchor_module", lambda: fake)
+    runner = _anchor_runner()
+    segments = ["# 卷一"] + [f"第{index}段。" for index in range(1, 15)] + ["尾段。"]
+    paths = runner._section_paths(segments)
+    # The chapter opened in segment 0 is still known at segment 15, far past
+    # the extractor's eight-segment window.
+    assert paths[0] == ()
+    assert paths[15] == ("卷一",)
+    ledger = tuple(
+        runner_module.Established(f"角色{index}", f"Hero{index}") for index in range(11)
+    ) + (
+        runner_module.Established("岁主", "Sentinel", knowledge.RENDERING_AUTHORITY_HUMAN),
+    )
+    ctx = runner._build_translation_context(
+        context_on=True,
+        knowledge_on=False,
+        retrieval_mode="auto",
+        before=None,
+        precedents=[],
+        memory_on=True,
+        authorized=False,
+        source_text=segments[15],
+        direction="en",
+        segments=segments,
+        segment_index=15,
+        established_renderings=ledger,
+        long_doc=True,
+        section_path=paths[15],
+        entity_profiles=(
+            {"name": "今汐", "rendering": "Jinhsi", "pronoun": "she"},
+        ),
+    )
+    assert ctx is not None
+    anchor = ctx["document_anchor"]
+    assert anchor["section_path"] == ["卷一"]
+    assert "section_heading" not in anchor
+    assert anchor["established_renderings"][0] == {
+        "source": "岁主",
+        "target": "Sentinel",
+        "authority": "human",
+    }
+    assert len(anchor["established_renderings"]) == knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS
+    assert anchor["entity_profiles"][0]["pronoun"] == "she"
+    assert fake.calls[-1]["section_path"] == ("卷一",)
+    assert fake.calls[-1]["entity_profiles"]
+
+
+def test_anchor_degrades_without_the_long_doc_capability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from wuwaterm_client.services import translation_runner as runner_module
+
+    fake = _FakeAnchorModule()
+    monkeypatch.setattr(runner_module, "_core_anchor_module", lambda: fake)
+    runner = _anchor_runner()
+    segments = ["# 卷一", "# 第一章", "正文。"]
+    ledger = tuple(
+        runner_module.Established(f"角色{index}", f"Hero{index}") for index in range(7)
+    ) + (
+        runner_module.Established("岁主", "Sentinel", knowledge.RENDERING_AUTHORITY_HUMAN),
+    )
+    ctx = runner._build_translation_context(
+        context_on=True,
+        knowledge_on=False,
+        retrieval_mode="auto",
+        before=None,
+        precedents=[],
+        memory_on=True,
+        authorized=False,
+        source_text=segments[2],
+        direction="en",
+        segments=segments,
+        segment_index=2,
+        established_renderings=ledger,
+        long_doc=False,
+        section_path=("卷一", "第一章"),
+        entity_profiles=(
+            {"name": "今汐", "rendering": "Jinhsi", "pronoun": "she"},
+        ),
+    )
+    assert ctx is not None
+    anchor = ctx["document_anchor"]
+    # The old single heading field keeps the breadcrumb's most specific level.
+    assert anchor["section_heading"] == "第一章"
+    assert "section_path" not in anchor
+    assert "entity_profiles" not in anchor
+    assert len(anchor["established_renderings"]) == (
+        knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS_LEGACY
+    )
+    assert all(set(pair) == {"source", "target"} for pair in anchor["established_renderings"])
+    assert anchor["established_renderings"][0] == {"source": "岁主", "target": "Sentinel"}
+
+
+class _FakeLegacyAnchorModule:
+    """Stand-in for Core v0.24.0's anchor module: no breadcrumb, no grades."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+
+    def extract_document_anchor(self, segments, index, *, established_renderings=()):
+        from types import SimpleNamespace
+
+        self.calls.append(tuple(established_renderings))
+        return SimpleNamespace(
+            as_prompt_dict=lambda: {
+                "topic": "今州",
+                "section_heading": "第八章",
+                "active_entities": ["今汐"],
+                "established_renderings": [
+                    {"source": source, "target": target}
+                    for source, target in established_renderings
+                ],
+            }
+        )
+
+
+def test_a_remote_long_doc_backend_gets_the_wide_anchor_from_an_old_local_core(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The target backend decides the wire shape, not the embedded Core.
+
+    Windows embeds Core v0.24.0 while a remote v0.25.0 server already accepts
+    long-doc-ledger-v1; the old local extractor may only supply the document
+    fields, and the ledger projection must still go out graded and wide.
+    """
+    from wuwaterm_client.services import translation_runner as runner_module
+
+    fake = _FakeLegacyAnchorModule()
+    monkeypatch.setattr(runner_module, "_core_anchor_module", lambda: fake)
+    runner = _anchor_runner()
+    segments = ["# 卷一", "# 第八章", "正文。"]
+    ledger = tuple(
+        runner_module.Established("角" * 26 + f"{index:02d}", "色" * 26 + f"{index:02d}")
+        for index in range(14)
+    )
+    ctx = runner._build_translation_context(
+        context_on=True,
+        knowledge_on=False,
+        retrieval_mode="auto",
+        before=None,
+        precedents=[],
+        memory_on=True,
+        authorized=False,
+        source_text=segments[2],
+        direction="en",
+        segments=segments,
+        segment_index=2,
+        established_renderings=ledger,
+        long_doc=True,
+        section_path=("卷一", "第八章"),
+        entity_profiles=(
+            {"name": "今汐", "rendering": "Jinhsi", "pronoun": "she"},
+        ),
+    )
+    assert ctx is not None
+    anchor = ctx["document_anchor"]
+    # The old extractor never sees pairs; the projection fills them in after.
+    assert fake.calls == [()]
+    assert "section_path" not in anchor
+    assert anchor["section_heading"] == "第八章"
+    assert anchor["entity_profiles"][0]["pronoun"] == "she"
+    assert len(anchor["established_renderings"]) == knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS
+    assert all(
+        "authority" in pair for pair in anchor["established_renderings"]
+    )
+    total = (
+        len(anchor["topic"])
+        + len(anchor["section_heading"])
+        + sum(len(entity) for entity in anchor["active_entities"])
+        + sum(
+            len(pair["source"]) + len(pair["target"])
+            for pair in anchor["established_renderings"]
+        )
+        + sum(sum(len(value) for value in profile.values()) for profile in anchor["entity_profiles"])
+    )
+    assert total <= knowledge.MAX_DOCUMENT_ANCHOR_SCALARS
+
+
+def test_projection_prefers_this_segment_over_unrelated_history() -> None:
+    from wuwaterm_client.services.translation_runner import Established
+
+    runner = _anchor_runner()
+    ledger = tuple(
+        Established(f"旧名{index}", f"Old{index}", knowledge.RENDERING_AUTHORITY_HUMAN)
+        for index in range(12)
+    ) + (Established("今汐", "Jinhsi"),)
+    projected = runner._project_established(ledger, "今汐登场。", limit=12)
+    # Twelve historical human entries must not squeeze out the name this very
+    # segment repeats.
+    assert projected[0].source == "今汐"
+
+    tied = (
+        Established("甲", "A"),
+        Established("乙", "B", knowledge.RENDERING_AUTHORITY_HUMAN),
+    )
+    assert [entry.source for entry in runner._project_established(tied, "甲和乙")] == [
+        "乙",
+        "甲",
+    ]
+
+
+def test_a_full_ledger_still_lets_a_human_override_an_existing_auto() -> None:
+    from wuwaterm_client.services.translation_runner import (
+        _ESTABLISHED_POOL_MAX_PAIRS,
+        Established,
+    )
+
+    runner = _anchor_runner()
+    pool = tuple(
+        Established(f"名{index}", f"Name{index}")
+        for index in range(_ESTABLISHED_POOL_MAX_PAIRS)
+    )
+    merged = runner._merge_established(
+        pool,
+        (("名0", "HumanName"), ("新名", "NewName")),
+        authority=knowledge.RENDERING_AUTHORITY_HUMAN,
+    )
+    assert len(merged) == _ESTABLISHED_POOL_MAX_PAIRS
+    # An existing source is still upgraded at capacity; a new one is skipped.
+    assert merged[0] == Established("名0", "HumanName", knowledge.RENDERING_AUTHORITY_HUMAN)
+    assert "新名" not in [entry.source for entry in merged]
 
 
 # -- TranslationRunner capability-gated retrieval_mode & prompt_references -

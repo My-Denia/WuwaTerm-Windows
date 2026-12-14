@@ -61,6 +61,8 @@ from .knowledge import (
     KnowledgeQueryRequest,
     KnowledgeQueryResponse,
     PromptReferences,
+    RENDERING_AUTHORITY_AUTO,
+    degrade_document_anchor,
     validate_translation_context,
 )
 from .manuscript import ReviewReport, valid_report
@@ -537,22 +539,67 @@ class LocalCoreClient:
 
     @staticmethod
     def _document_anchor(raw: Any) -> Any:
+        """Map the wire anchor onto the installed Core's dataclass.
+
+        Core <= 0.24 knows only topic/heading/entities/pairs; long-doc-ledger
+        fields are filtered by dataclass field so an older embedded Core keeps
+        working instead of raising a TypeError on an unexpected keyword.
+        """
         if not isinstance(raw, Mapping):
             return None
         application = _application()
-        renderings = tuple(
-            (str(pair.get("source", "")), str(pair.get("target", "")))
-            for pair in raw.get("established_renderings") or ()
-            if isinstance(pair, Mapping)
-        )
-        return application.DocumentAnchor(
-            topic=str(raw.get("topic", "") or ""),
-            section_heading=str(raw.get("section_heading", "") or ""),
-            active_entities=tuple(
+        anchor_fields = getattr(application.DocumentAnchor, "__dataclass_fields__", {})
+        wide = "section_path" in anchor_fields and "entity_profiles" in anchor_fields
+        if not wide:
+            # An older embedded Core rejects the wide shape (more than six
+            # pairs, 420 scalars, unknown fields); project it down first.
+            degraded = degrade_document_anchor(raw)
+            if degraded is None:
+                return None
+            raw = degraded
+        if wide:
+            renderings = tuple(
+                (
+                    str(pair.get("source", "")),
+                    str(pair.get("target", "")),
+                    str(pair.get("authority", RENDERING_AUTHORITY_AUTO)),
+                )
+                for pair in raw.get("established_renderings") or ()
+                if isinstance(pair, Mapping)
+            )
+        else:
+            renderings = tuple(
+                (str(pair.get("source", "")), str(pair.get("target", "")))
+                for pair in raw.get("established_renderings") or ()
+                if isinstance(pair, Mapping)
+            )
+        section_path = tuple(str(level) for level in raw.get("section_path") or ())
+        heading = str(raw.get("section_heading", "") or "")
+        kwargs: dict[str, Any] = {
+            "topic": str(raw.get("topic", "") or ""),
+            "section_heading": heading,
+            "active_entities": tuple(
                 str(entity) for entity in raw.get("active_entities") or ()
             ),
-            established_renderings=renderings,
-        )
+            "established_renderings": renderings,
+        }
+        if wide:
+            kwargs["section_path"] = section_path
+            kwargs["entity_profiles"] = tuple(
+                {
+                    key: value
+                    for key, value in (
+                        ("name", str(profile.get("name", "") or "")),
+                        ("rendering", str(profile.get("rendering", "") or "")),
+                        ("pronoun", str(profile.get("pronoun", "") or "")),
+                        ("address", str(profile.get("address", "") or "")),
+                    )
+                    if value
+                }
+                for profile in raw.get("entity_profiles") or ()
+                if isinstance(profile, Mapping) and profile.get("name")
+            )
+        return application.DocumentAnchor(**kwargs)
 
     @staticmethod
     def _user_glossary_references(raw: Any) -> tuple[Any, ...]:
