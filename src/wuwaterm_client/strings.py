@@ -163,6 +163,8 @@ STRUCTURED_COLUMNS_CONFIRM = ("当前正文已有未导出的改动（正文、�
                                "按新的待译列重新导入会替换它们。继续吗？")
 STRUCTURED_COLUMNS_CONFIRM_YES = "按新列重新导入"
 STRUCTURED_COLUMNS_DONE = "已按新的待译列重新导入（{count} 段）；原格式导出会用新的译文列。"
+MANUSCRIPT_SKELETON_RESTORED = "已恢复稿件的原格式导出骨架，可继续编辑并导出原格式。"
+MANUSCRIPT_SKELETON_REJECTED = "稿件的原格式骨架与内容不符，已停用原格式导出；双语稿件照常打开，译文未丢失。"
 RECOVERY_DROPPED_CONFLICTS_NOTE = "（自动恢复时已移除 {count} 条位置冲突的历史选择以保全当前正文。）"
 CREDENTIAL_NEEDS_SERVER_MESSAGE = "尚未配置服务器地址，请先在设置中填写服务器地址，再保存设备令牌。"
 MANUSCRIPT_ALIGNMENTS_CLEARED = "正文已修改，旧的段落对应已清除；撤销修订可恢复。"

@@ -164,6 +164,7 @@ class WorkbenchHost(Protocol):
         edit: tuple[Any, ...],
         *,
         remap: AlignmentRemap | None = None,
+        clear_protection: bool = False,
     ) -> bool: ...
 
 
@@ -732,9 +733,13 @@ class DocumentRunController:
         exempt: sessions.LiveIssue | None = None,
         remap: AlignmentRemap | None = None,
         alignment_reset: bool = False,
+        protect_touched: bool = False,
+        clear_protection: bool = False,
     ) -> EditOutcome:
         return self.edits.apply_edit(
-            value, view_state=view_state, edits=edits, exempt=exempt, remap=remap, alignment_reset=alignment_reset
+            value, view_state=view_state, edits=edits, exempt=exempt, remap=remap,
+            alignment_reset=alignment_reset, protect_touched=protect_touched,
+            clear_protection=clear_protection,
         )
 
     def edit_text(

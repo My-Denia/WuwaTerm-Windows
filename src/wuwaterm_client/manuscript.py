@@ -1,10 +1,10 @@
-"""Read and safely save the public Web's manuscript workfiles (v1 to v5).
+"""Read and safely save the public Web's manuscript workfiles (v1 to v6).
 
 Reports and decisions in v1/v2 files, and the document-mode choices in them, stay
 historical data (Core ADR 0015, unchanged): this module does not grant them runtime
 trust, and a presentation layer must request a new review.
 
-v3 to v5 segment records are the one exception.  A saved segment result is reused only
+v3 to v6 segment records are the one exception.  A saved segment result is reused only
 when the content hashes, the request inputs and the live basis all match (public
 Web ``contracts/manuscript-v3/SPEC.md``, "Design note").  v4 extends v3 with dense
 caps (128 findings, choices and submitted decisions, document-mode choices
@@ -12,10 +12,15 @@ included) and structured ``not_evaluated`` ``reason`` codes while keeping v1, v2
 and v3 byte-identical when their tighter caps suffice.  v5 (public Web
 ``contracts/manuscript-v5/SPEC.md``) adds three things v4 cannot hold: the
 ``review_features`` a file's results were made with, the ``ambiguous_mention``
-reason, and gap-tolerant segment records (``segmentation-v1-gaps``).  A
-manuscript that needs none of them keeps its lower format.  This module only
-parses and writes: it computes no hashes or digests, so whether a record is
-current is decided by the caller.
+reason, and gap-tolerant segment records (``segmentation-v1-gaps``).  v6 (public
+Web ``contracts/manuscript-v6/SPEC.md``) adds the structured-import
+``format_envelope`` and ``paragraph_protection``, the target paragraphs
+automatic propagation must not overwrite; a manuscript that needs neither keeps
+its lower format and its exact bytes.  This module only parses and writes: it
+checks the shape of the v6 digests but computes no content hash, so whether a
+skeleton or a protected paragraph is still current is decided by the caller
+(``restore_paragraph_protection`` is the one exception: resolving protection
+needs the paragraph hashes).
 
 Layer 1 structure checks (Core ``POST /v1/structure-checks``, ADR 0022) never
 reach this module: a manuscript of any version holds no structure finding, and
@@ -24,6 +29,8 @@ the same manuscript state is written to the same bytes with or without them.
 
 from __future__ import annotations
 
+import hashlib
+import itertools
 import json
 import math
 import os
@@ -40,9 +47,15 @@ WORKFILE_FORMAT_V2 = "wuwaterm-manuscript-v2"
 WORKFILE_FORMAT_V3 = "wuwaterm-manuscript-v3"
 WORKFILE_FORMAT_V4 = "wuwaterm-manuscript-v4"
 WORKFILE_FORMAT_V5 = "wuwaterm-manuscript-v5"
+WORKFILE_FORMAT_V6 = "wuwaterm-manuscript-v6"
 MAX_WORKFILE_BYTES = 1_048_576  # v1 and v2
-MAX_V3_BYTES = 46_137_344  # 44 MiB (v3, v4 and v5)
-MAX_V3_TEXT_SCALARS = 46_137_344  # source, target and the semantic texts of a v3 to v5 file
+MAX_V3_BYTES = 46_137_344  # 44 MiB (v3 to v6)
+MAX_V3_TEXT_SCALARS = 46_137_344  # source, target and the semantic texts of a v3 to v6 file
+MAX_ENVELOPE_RAW_BYTES = 1_048_576  # v6 format_envelope.raw (the structured import cap)
+MAX_PROTECTED_PARAGRAPHS = 512  # one v6 paragraph_protection entry per paragraph, at most
+FORMAT_ENVELOPE_KINDS = ("srt", "csv", "tsv", "json")
+PARAGRAPH_PROTECTION_ORIGINS = ("manual", "confirmed")
+LANGUAGE_DIRECTIONS_V6 = ("en-zh", "zh-en")
 MAX_CHOICES = 32
 MAX_V4_CHOICES = 128
 MAX_HISTORY = 2
@@ -50,7 +63,7 @@ MAX_SEMANTIC_DECISIONS = 128
 MAX_SEMANTIC_HISTORY = 2
 MAX_SEMANTIC_TEXTS = 16
 MAX_HISTORY_SEGMENTS = 64
-MAX_V3_ITEMS = 512  # array items, any array of a v3 to v5 file (v1/v2: 128)
+MAX_V3_ITEMS = 512  # array items, any array of a v3 to v6 file (v1/v2: 128)
 MAX_SEGMENTS = 512
 MAX_SEGMENT_CHOICE_HISTORY = 512
 MAX_SEGMENT_CHOICES = 32  # per segment record in v3
@@ -67,11 +80,11 @@ REASON_VALUES = (
     "ambiguous_repeat",
 )
 # A one-character name Core could not settle (review-v2 feature
-# ``ambiguous-mention-v1``). Only a v5 file, and only one that records that
+# ``ambiguous-mention-v1``). Only a v5 or v6 file, and only one that records that
 # feature, may hold it.
 REASON_AMBIGUOUS_MENTION = "ambiguous_mention"
 REASON_VALUES_V5 = (*REASON_VALUES, REASON_AMBIGUOUS_MENTION)
-# The review features a v5 file records: the ones that change which findings a
+# The review features a v5 or v6 file records: the ones that change which findings a
 # result holds. ``dense-128`` and ``reason-v1`` change the page size and add a
 # key, so they are not recorded.
 REVIEW_FEATURE_AMBIGUOUS_MENTION = "ambiguous-mention-v1"
@@ -79,7 +92,7 @@ REVIEW_FEATURE_VALUES = (REVIEW_FEATURE_AMBIGUOUS_MENTION,)
 MAX_REVIEW_FEATURES = 8
 SEGMENTATION_VERSION = "segmentation-v1"
 # segmentation-v1 with gap regions (``segmentation.pair_segments_with_gaps``);
-# only v5 records may carry it, and one manuscript carries one label.
+# only v5 or v6 records may carry it, and one manuscript carries one label.
 GAP_SEGMENTATION_VERSION = "segmentation-v1-gaps"
 SEGMENTATION_VERSIONS_V5 = (SEGMENTATION_VERSION, GAP_SEGMENTATION_VERSION)
 ALIGNMENT_AUTOMATIC = "automatic"
@@ -91,6 +104,15 @@ _V2_PART = ("source", "target", "direction", "alignments", "choices", "history",
             "semantic_decisions", "semantic_texts", "semantic_history")
 _TOP_V3 = _TOP_V2 | {"segments", "segment_choice_history", "progress"}
 _TOP_V5 = _TOP_V3 | {"review_features"}
+_TOP_V6 = _TOP_V5 | {"format_envelope", "paragraph_protection"}
+_ENVELOPE_KEYS = {"kind", "raw", "columns", "raw_sha256", "slot_count", "source_slots_sha256"}
+_PROTECTION_KEYS = {"target_index", "target_hash", "origin", "source_hash", "direction"}
+# The whitespace of the segmentation spec (not Python ``str.isspace``): a
+# paragraph starts after a whitespace run holding two or more line feeds.
+_WS_CHARS = frozenset(
+    "\t\n\x0b\x0c\r \xa0\u1680" + "".join(chr(c) for c in range(0x2000, 0x200B))
+    + "\u2028\u2029\u202f\u205f\u3000"
+)
 _RECORD_KEYS = {"index", "segmentation_version", "source_start", "source_end", "target_start", "target_end",
                 "source_hash", "target_hash", "status", "direction", "alignment_input", "basis", "result", "choices"}
 _RESULT_KEYS = {"truncated", "evaluated", "not_evaluated", "findings"}
@@ -177,7 +199,7 @@ class ReviewFinding(TypedDict):
     target_span: ReviewSpan | None
     candidates: list[ReviewCandidate]
     candidates_truncated: bool
-    reason: NotRequired[str]  # reason-v1 only (v4 and v5 files)
+    reason: NotRequired[str]  # reason-v1 only (v4 to v6 files)
 
 
 class ReviewReport(TypedDict):
@@ -859,10 +881,367 @@ def _check_record_content(record: dict[str, Any], source: str, target: str) -> N
 
 
 def valid_review_features(value: Any) -> bool:
-    """``review_features`` of a v5 file: known tokens, strictly ascending, at most 8."""
+    """``review_features`` of a v5 or v6 file: known tokens, strictly ascending, at most 8."""
     return (isinstance(value, list) and len(value) <= MAX_REVIEW_FEATURES
             and all(isinstance(token, str) and token in REVIEW_FEATURE_VALUES and (i == 0 or value[i - 1] < token)
                     for i, token in enumerate(value)))
+
+
+# ---- v6: the format envelope and paragraph protection (public Web
+# contracts/manuscript-v6/SPEC.md). The container checks shapes and digest
+# syntax only; the runtime resolves the skeleton and the protection below. ----
+
+def _valid_envelope_raw(raw: Any) -> bool:
+    """1 MiB of UTF-8 at most, no NUL, no lone surrogate, no rejected C0 control."""
+    if not isinstance(raw, str):
+        return False
+    try:
+        if len(raw.encode("utf-8")) > MAX_ENVELOPE_RAW_BYTES:
+            return False
+    except UnicodeEncodeError:
+        return False
+    for char in raw:
+        code = ord(char)
+        if code == 0 or 0x01 <= code <= 0x08 or code in (0x0B, 0x0C) or 0x0E <= code <= 0x1F:
+            return False
+        if 0xD800 <= code <= 0xDFFF:  # a JSON escape pair is decoded to one astral char
+            return False
+    return True
+
+
+def _valid_envelope_columns(kind: Any, columns: Any) -> bool:
+    if kind in ("srt", "json"):
+        return columns is None
+    if not _keys(columns, {"source", "target"}):
+        return False
+    source, target = columns["source"], columns["target"]
+    return (_int(source, safe=True) and source >= 0
+            and (target is None or (_int(target, safe=True) and target >= 0 and target != source)))
+
+
+def valid_format_envelope(value: Any) -> bool:
+    """The exact six fields of a non-null ``format_envelope``."""
+    return (_keys(value, _ENVELOPE_KEYS) and value["kind"] in FORMAT_ENVELOPE_KINDS
+            and _valid_envelope_raw(value["raw"])
+            and _valid_envelope_columns(value["kind"], value["columns"])
+            and _hex(value["raw_sha256"])
+            and _int(value["slot_count"], safe=True) and 1 <= value["slot_count"] <= MAX_SEGMENTS
+            and _hex(value["source_slots_sha256"]))
+
+
+def valid_paragraph_protection(value: Any) -> bool:
+    """The exact five fields of each entry, strictly ascending by index, at most 512."""
+    if not isinstance(value, list) or len(value) > MAX_PROTECTED_PARAGRAPHS:
+        return False
+    previous = -1
+    for entry in value:
+        if not _keys(entry, _PROTECTION_KEYS):
+            return False
+        index = entry["target_index"]
+        if not _int(index, safe=True) or index < 0 or index <= previous:
+            return False
+        previous = index
+        if not _hex(entry["target_hash"]) or entry["origin"] not in PARAGRAPH_PROTECTION_ORIGINS:
+            return False
+        if entry["source_hash"] is not None and not _hex(entry["source_hash"]):
+            return False
+        if entry["direction"] is not None and entry["direction"] not in LANGUAGE_DIRECTIONS_V6:
+            return False
+        if entry["origin"] == "confirmed" and (entry["source_hash"] is None or entry["direction"] is None):
+            return False
+    return True
+
+
+def _parse_json(content: str) -> Any:
+    """One parse that also sees what JSON would hide: dangerous and repeated keys.
+
+    ``object_pairs_hook`` receives every object's pairs with all ``\\uXXXX``
+    escapes already decoded, so an escaped spelling cannot slip past a text
+    scan. A dangerous name is refused at once (``workfile_forbidden_field``),
+    before any duplicate. A repeated key is remembered and, after the parse, is
+    ``workfile_invalid_content`` only when the top-level object carries the v6
+    label in any of its ``format`` pairs: lower formats have always collapsed a
+    duplicate instead of refusing it.
+    """
+    state: dict[str, Any] = {"top": None, "duplicate": False}
+
+    def hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        seen: set[str] = set()
+        for key, value in pairs:
+            if key in ("__proto__", "constructor", "prototype"):
+                raise WorkfileError("workfile_forbidden_field", "稿件文件含不支持的字段。")
+            if key in seen:
+                state["duplicate"] = True
+            seen.add(key)
+        state["top"] = pairs  # hooks run innermost first: the last one is the root object
+        return dict(pairs)
+
+    value = json.loads(content, object_pairs_hook=hook,
+                       parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+    top = state["top"]
+    if state["duplicate"] and top is not None and any(
+            key == "format" and item == WORKFILE_FORMAT_V6 for key, item in top):
+        raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
+    return value
+
+
+def _paragraphs(text: str) -> list[dict[str, Any]]:
+    """Each paragraph with its range, core range and core text.
+
+    Paragraphs are separated by a whitespace run holding two or more line
+    feeds; the core is trimmed of the segmentation whitespace, so an
+    all-whitespace region has an empty core. A text with no non-whitespace
+    scalar has no paragraph. This is ``segmentParagraphs`` of the Web.
+    """
+    length = len(text)
+    if not length:
+        return []
+    first = 0
+    while first < length and text[first] in _WS_CHARS:
+        first += 1
+    if first == length:
+        return []
+    cuts: list[int] = []
+    i = 0
+    while i < length:
+        if text[i] not in _WS_CHARS:
+            i += 1
+            continue
+        j, newlines = i, 0
+        while j < length and text[j] in _WS_CHARS:
+            if text[j] == "\n":
+                newlines += 1
+            j += 1
+        if newlines >= 2 and i > 0 and j < length:
+            cuts.append(j)
+        i = j
+    paragraphs: list[dict[str, Any]] = []
+    for index, (start, end) in enumerate(itertools.pairwise([0, *cuts, length])):
+        core_start, core_end = start, end
+        while core_start < core_end and text[core_start] in _WS_CHARS:
+            core_start += 1
+        if core_start == core_end:
+            core_end = core_start
+        else:
+            while core_end > core_start and text[core_end - 1] in _WS_CHARS:
+                core_end -= 1
+        paragraphs.append({"index": index, "start": start, "end": end,
+                           "core_start": core_start, "core_end": core_end,
+                           "text": text[core_start:core_end]})
+    return paragraphs
+
+
+def _paragraph_cores(text: str) -> list[str]:
+    """The core text of each paragraph, as ``segmentParagraphs`` splits it."""
+    return [paragraph["text"] for paragraph in _paragraphs(text)]
+
+
+def paragraph_hash(text: str) -> str:
+    """Lowercase hex SHA-256 of a paragraph core's UTF-8 bytes."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def language_direction_of(direction: str) -> str:
+    """The ``source-target`` pair of the app's Direction, which names the target language."""
+    return "zh-en" if direction == "en" else "en-zh"
+
+
+def _normalized_protection(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One entry per paragraph: the strongest origin wins, then ascending index."""
+    by_index: dict[int, dict[str, Any]] = {}
+    for entry in entries:
+        previous = by_index.get(entry["target_index"])
+        if previous is None or (previous["origin"] != "confirmed" and entry["origin"] == "confirmed"):
+            by_index[entry["target_index"]] = entry
+    return [by_index[index] for index in sorted(by_index)]
+
+
+def restore_paragraph_protection(entries: Any, target: str) -> list[dict[str, Any]]:
+    """Resolve a reopened file's protection against the current target (v6 SPEC, step 2).
+
+    An entry whose index still holds its hash stays; one whose hash is found at
+    exactly one index moves there (even from past the end); one whose hash is
+    nowhere keeps its index but drops to ``manual`` with no source or
+    direction; one that resolves nowhere and is past the end is dropped.
+    """
+    if not entries:
+        return []
+    hashes = [paragraph_hash(core) for core in _paragraph_cores(target)]
+    restored: list[dict[str, Any]] = []
+    for entry in entries:
+        index = entry["target_index"]
+        in_range = index < len(hashes)
+        if in_range and hashes[index] == entry["target_hash"]:
+            restored.append(dict(entry))
+            continue
+        matches = [position for position, value in enumerate(hashes) if value == entry["target_hash"]]
+        if len(matches) == 1:
+            restored.append({**entry, "target_index": matches[0]})
+            continue
+        if not in_range:
+            continue
+        restored.append({**entry, "target_hash": hashes[index], "origin": "manual",
+                         "source_hash": None, "direction": None})
+    return _normalized_protection(restored)
+
+
+def paragraph_protection_for_save(entries: Any, target: str) -> list[dict[str, Any]]:
+    """Re-anchor protection to the paragraphs being saved (v6 SPEC, save rules).
+
+    Each entry is anchored to the paragraph now at its index, so the next
+    session starts from current content; an entry past the end or on an empty
+    paragraph is dropped, and one whose text changed keeps its index only as a
+    ``manual`` edit. Nothing is truncated: over 512 entries the writer refuses.
+    """
+    if not entries:
+        return []
+    cores = _paragraph_cores(target)
+    kept: list[dict[str, Any]] = []
+    for entry in entries:
+        index = entry["target_index"]
+        core = cores[index] if index < len(cores) else None
+        if core is None or not any(char not in _WS_CHARS and char != "\ufeff" for char in core):
+            continue
+        value = paragraph_hash(core)
+        kept.append(entry if value == entry["target_hash"]
+                    else {**entry, "target_hash": value, "origin": "manual",
+                          "source_hash": None, "direction": None})
+    return _normalized_protection(kept)
+
+
+def protected_paragraph_indices(entries: Any, target: str) -> set[int]:
+    """The target paragraphs automatic work must not overwrite.
+
+    An entry protects the paragraph at its index while the hash still matches,
+    else the one index its hash is found at, else its original index while it
+    exists (fail-safe: never silently re-enable an overwrite of a human text).
+    """
+    protected: set[int] = set()
+    if not entries:
+        return protected
+    hashes = [paragraph_hash(core) for core in _paragraph_cores(target)]
+    for entry in entries:
+        index = entry["target_index"]
+        if index < len(hashes) and hashes[index] == entry["target_hash"]:
+            protected.add(index)
+            continue
+        matches = [position for position, value in enumerate(hashes) if value == entry["target_hash"]]
+        if len(matches) == 1:
+            protected.add(matches[0])
+        elif index < len(hashes):
+            protected.add(index)
+    return protected
+
+
+def minimal_splice(old: str, new: str) -> dict[str, int] | None:
+    """The single replacement turning ``old`` into ``new``: longest common
+    prefix and suffix, never overlapping. ``None`` when the texts are equal.
+    Offsets are Unicode scalar indices, as everywhere in this module."""
+    if old == new:
+        return None
+    prefix = 0
+    limit = min(len(old), len(new))
+    while prefix < limit and old[prefix] == new[prefix]:
+        prefix += 1
+    suffix = 0
+    while (suffix < len(old) - prefix and suffix < len(new) - prefix
+           and old[len(old) - 1 - suffix] == new[len(new) - 1 - suffix]):
+        suffix += 1
+    return {"start": prefix, "old_end": len(old) - suffix, "new_end": len(new) - suffix}
+
+
+def remap_paragraph_protection(
+    before_target: str,
+    after_target: str,
+    entries: Any,
+    *,
+    splice: Mapping[str, int] | None = None,
+    protect_touched: bool = False,
+) -> list[dict[str, Any]]:
+    """Carry protection across a target edit (the Web's ``remapParagraphProtection``).
+
+    - a paragraph outside the splice keeps its entry only through a 1-to-1
+      match of core coordinates and text, so an inserted, split or deleted
+      paragraph above never re-anchors P1's entry onto P2;
+    - a paragraph the splice touched keeps its protection, downgraded to
+      ``manual`` because its text changed, when a protected paragraph covered
+      the edit;
+    - with ``protect_touched``, each touched non-empty paragraph also becomes
+      a manual protection (a person edited it);
+    - an entry whose paragraph no longer exists is dropped.
+    """
+    entries = list(entries or ())
+    if before_target == after_target:
+        return _normalized_protection([dict(entry) for entry in entries])
+    if not entries and not protect_touched:
+        return []
+    before = _paragraphs(before_target)
+    after = _paragraphs(after_target)
+    splice = dict(splice) if splice is not None else minimal_splice(before_target, after_target)
+    if splice is None:
+        # No minimal splice between different texts: keep only entries whose
+        # paragraph is unchanged at its index.
+        return _normalized_protection([
+            dict(entry) for entry in entries
+            if entry["target_index"] < len(before) and entry["target_index"] < len(after)
+            and before[entry["target_index"]]["text"] == after[entry["target_index"]]["text"]
+            and paragraph_hash(after[entry["target_index"]]["text"]) == entry["target_hash"]
+        ])
+    by_index = {entry["target_index"]: entry for entry in entries}
+    before_by_core = {f'{paragraph["core_start"]}:{paragraph["core_end"]}': paragraph
+                       for paragraph in before}
+    delta = splice["new_end"] - splice["old_end"]
+    pure_insert = splice["old_end"] == splice["start"]
+    protected_before = [before[entry["target_index"]] for entry in entries
+                        if entry["target_index"] < len(before)]
+    out: list[dict[str, Any]] = []
+    for paragraph in after:
+        if not any(char not in _WS_CHARS and char != "\ufeff" for char in paragraph["text"]):
+            continue
+        if pure_insert:
+            strictly_before = (paragraph["core_end"] <= splice["start"]
+                               and paragraph["core_start"] < splice["start"])
+            strictly_after = (paragraph["core_start"] >= splice["new_end"]
+                              and paragraph["core_end"] > splice["new_end"])
+        else:
+            strictly_before = paragraph["core_end"] < splice["start"]
+            strictly_after = paragraph["core_start"] > splice["new_end"]
+        if strictly_before or strictly_after:
+            shift = 0 if strictly_before else delta
+            previous = before_by_core.get(f'{paragraph["core_start"] - shift}:{paragraph["core_end"] - shift}')
+            entry = by_index.get(previous["index"]) if previous is not None else None
+            if previous is not None and entry is not None and previous["text"] == paragraph["text"]:
+                out.append({**entry, "target_index": paragraph["index"],
+                            "target_hash": paragraph_hash(paragraph["text"])})
+            continue
+        # A paragraph that merely shifted may sit exactly on the splice
+        # boundary: try the exact mapping with both shifts first.
+        shifts = (delta, 0) if paragraph["start"] >= splice["start"] else (0, delta)
+        exact = None
+        for shift in shifts:
+            previous = before_by_core.get(f'{paragraph["core_start"] - shift}:{paragraph["core_end"] - shift}')
+            if (previous is not None and previous["text"] == paragraph["text"]
+                    and previous["index"] in by_index):
+                exact = previous
+                break
+        if exact is not None:
+            out.append({**by_index[exact["index"]], "target_index": paragraph["index"],
+                        "target_hash": paragraph_hash(paragraph["text"])})
+            continue
+        # Touched by the splice: a covering protected paragraph keeps
+        # protection here, downgraded to manual.
+        covered = any(
+            paragraph["end"] > (protected["start"] if protected["start"] <= splice["start"]
+                                else protected["start"] + delta)
+            and paragraph["start"] < (protected["end"] if protected["end"] <= splice["start"]
+                                      else protected["end"] + delta)
+            for protected in protected_before
+        )
+        if covered or protect_touched:
+            out.append({"target_index": paragraph["index"],
+                        "target_hash": paragraph_hash(paragraph["text"]),
+                        "origin": "manual", "source_hash": None, "direction": None})
+    return _normalized_protection(out)
 
 
 def is_ambiguous_mention(finding: Any) -> bool:
@@ -871,16 +1250,26 @@ def is_ambiguous_mention(finding: Any) -> bool:
     return isinstance(finding, Mapping) and finding.get("reason") == REASON_AMBIGUOUS_MENTION
 
 
-def _parse_v3(value: dict[str, Any], *, v4: bool = False, v5: bool = False) -> dict[str, Any]:
-    """The v3, v4 and v5 reader (v3 SPEC "Reading", steps 3 to 10): v3 and v4
+def _parse_v3(value: dict[str, Any], *, v4: bool = False, v5: bool = False,
+              v6: bool = False) -> dict[str, Any]:
+    """The v3 to v6 reader (v3 SPEC "Reading", steps 3 to 10): v3 and v4
     differ only in their limits; v5 adds ``review_features``, the
     ``ambiguous_mention`` reason (only with ``ambiguous-mention-v1`` recorded)
-    and the gap-tolerant segmentation label (v5 SPEC "Reading")."""
+    and the gap-tolerant segmentation label (v5 SPEC "Reading"); v6 adds the
+    ``format_envelope`` and ``paragraph_protection`` shape checks."""
     _safe_tree(value, items=MAX_V3_ITEMS)  # step 3
-    if not _keys(value, _TOP_V5 if v5 else _TOP_V3):  # step 4
+    if not _keys(value, _TOP_V6 if v6 else _TOP_V5 if v5 else _TOP_V3):  # step 4
         raise WorkfileError("workfile_unsupported_format", "不支持此稿件格式或版本。")
     if v5 and not valid_review_features(value["review_features"]):
         raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
+    if v6:
+        if value["format_envelope"] is not None and not valid_format_envelope(value["format_envelope"]):
+            raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
+        protection = value["paragraph_protection"]
+        if not valid_paragraph_protection(protection):
+            if isinstance(protection, list) and len(protection) > MAX_PROTECTED_PARAGRAPHS:
+                raise _too_many()
+            raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
     # Step 5: what lib parseWorkfile does to the v1/v2 part, including the 128-item array cap.
     _safe_tree({"format": WORKFILE_FORMAT_V2, **{key: value[key] for key in _V2_PART}})
     _check_legacy_parts(value, True, MAX_V3_TEXT_SCALARS, v4=v4, v5=v5)
@@ -925,8 +1314,9 @@ def _parse_v3(value: dict[str, Any], *, v4: bool = False, v5: bool = False) -> d
 
 
 def parse_workfile(content: str) -> dict[str, Any]:
-    """Read a v1, v2, v3, v4 or v5 workfile. A v5 file keeps its
-    ``review_features``; a lower format has no such key (no features)."""
+    """Read a v1 to v6 workfile. A v5 or v6 file keeps its
+    ``review_features``; a v6 file also keeps its ``format_envelope`` and
+    ``paragraph_protection``. A lower format has no such keys."""
     try:
         size = len(content.encode("utf-8"))
     except (AttributeError, UnicodeEncodeError) as exc:
@@ -934,14 +1324,18 @@ def parse_workfile(content: str) -> dict[str, Any]:
     if size > MAX_V3_BYTES:
         raise _too_large()
     try:
-        value = json.loads(content, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+        value = _parse_json(content)
         parsed = True
+    except WorkfileError:
+        raise
     except (ValueError, RecursionError):
         value, parsed = None, False
     if parsed and isinstance(value, dict) and value.get("format") in (
-            WORKFILE_FORMAT_V3, WORKFILE_FORMAT_V4, WORKFILE_FORMAT_V5):
-        return _parse_v3(value, v4=value.get("format") == WORKFILE_FORMAT_V4,
-                         v5=value.get("format") == WORKFILE_FORMAT_V5)
+            WORKFILE_FORMAT_V3, WORKFILE_FORMAT_V4, WORKFILE_FORMAT_V5, WORKFILE_FORMAT_V6):
+        fmt = value.get("format")
+        return _parse_v3(value, v4=fmt == WORKFILE_FORMAT_V4,
+                         v5=fmt in (WORKFILE_FORMAT_V5, WORKFILE_FORMAT_V6),
+                         v6=fmt == WORKFILE_FORMAT_V6)
     # Every other input gets the v2 reader's result, starting with its own 1 MiB check.
     if size > MAX_WORKFILE_BYTES:
         raise _too_large()
@@ -1056,6 +1450,23 @@ def _order_record(record: Mapping[str, Any]) -> dict[str, Any]:
             "choices": choices}
 
 
+def _order_format_envelope(value: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Rebuild a v6 envelope from its whitelist, so no runtime field reaches the file."""
+    if value is None:
+        return None
+    columns = value["columns"]
+    return {"kind": value["kind"], "raw": value["raw"],
+            "columns": None if columns is None else {"source": columns["source"], "target": columns["target"]},
+            "raw_sha256": value["raw_sha256"], "slot_count": value["slot_count"],
+            "source_slots_sha256": value["source_slots_sha256"]}
+
+
+def _order_paragraph_protection(entries: Any) -> list[dict[str, Any]]:
+    return [{"target_index": entry["target_index"], "target_hash": entry["target_hash"],
+             "origin": entry["origin"], "source_hash": entry["source_hash"],
+             "direction": entry["direction"]} for entry in entries or ()]
+
+
 def _v1_v2_content(payload: Mapping[str, Any], value: dict[str, Any]) -> str:
     """v1 bytes without semantic data; otherwise v2, dropping the oldest semantic
     history snapshot until the file fits 1 MiB. Decisions are never dropped."""
@@ -1099,9 +1510,11 @@ def _v1v2_legacy_fits(value: Mapping[str, Any]) -> bool:
     )
 
 
-def _v3_content(payload: Mapping[str, Any], value: dict[str, Any], *, v5: bool = False) -> str:
-    """Minified canonical v3, v4 or v5 bytes. Without ``v5``, the lowest of v3
-    and v4 that holds the payload; v5 appends ``review_features`` last. Only the
+def _v3_content(payload: Mapping[str, Any], value: dict[str, Any], *, v5: bool = False,
+                v6: bool = False) -> str:
+    """Minified canonical v3 to v6 bytes. Without ``v5``/``v6``, the lowest of
+    v3 and v4 that holds the payload; v5 appends ``review_features`` last; v6
+    appends ``format_envelope`` and ``paragraph_protection`` after it. Only the
     oldest semantic history snapshots are dropped, and only while the file is
     over 44 MiB; a file still too large fails."""
     decisions = list(payload.get("semantic_decisions") or [])
@@ -1134,10 +1547,14 @@ def _v3_content(payload: Mapping[str, Any], value: dict[str, Any], *, v5: bool =
         )
         for r in records
     )
-    fmt = WORKFILE_FORMAT_V5 if v5 else WORKFILE_FORMAT_V3 if v3_compatible else WORKFILE_FORMAT_V4
+    fmt = (WORKFILE_FORMAT_V6 if v6 else WORKFILE_FORMAT_V5 if v5
+           else WORKFILE_FORMAT_V3 if v3_compatible else WORKFILE_FORMAT_V4)
     if fmt != WORKFILE_FORMAT_V3 and isinstance(value.get("history"), list):
         value = {**value, "history": _order_document_history(value["history"])}
-    tail = {"review_features": list(payload.get("review_features") or [])} if v5 else {}
+    tail = {"review_features": list(payload.get("review_features") or [])} if v5 or v6 else {}
+    if v6:
+        tail["format_envelope"] = _order_format_envelope(payload.get("format_envelope"))
+        tail["paragraph_protection"] = _order_paragraph_protection(payload.get("paragraph_protection"))
 
     def write(history: list) -> str:
         return _minify({"format": fmt, **value, "semantic_decisions": decisions,
@@ -1197,6 +1614,11 @@ def with_file_features(payload: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _needs_v6(payload: Mapping[str, Any]) -> bool:
+    """A format envelope or at least one protected paragraph: what only v6 holds."""
+    return payload.get("format_envelope") is not None or bool(payload.get("paragraph_protection"))
+
+
 def _needs_v5(payload: Mapping[str, Any]) -> bool:
     """Recorded review features, or gap-tolerant records: what only v5 holds."""
     try:
@@ -1207,14 +1629,16 @@ def _needs_v5(payload: Mapping[str, Any]) -> bool:
 
 
 def serialize_workfile(payload: Mapping[str, Any]) -> str:
-    """The lowest format that holds the payload (v5, then v1/v2 -> v3 -> v4).
+    """The lowest format that holds the payload (v6, v5, then v1/v2 -> v3 -> v4).
 
-    0) The file's ``review_features`` is set first (``with_file_features``);
-       v5 when it is not empty or a record carries ``segmentation-v1-gaps``.
-    1) ``v1v2_compatible`` (no segment records/history, <= 32 choices/findings/
+    0) The file's ``review_features`` is set first (``with_file_features``).
+    1) A format envelope or protected paragraphs -> v6.
+    2) v5 when the features are not empty or a record carries
+       ``segmentation-v1-gaps``.
+    3) ``v1v2_compatible`` (no segment records/history, <= 32 choices/findings/
        resolutions, no ``reason``) and UTF-8 bytes <= 1 MiB -> pretty v1 or v2;
-    2) ``v3_compatible`` (all counts <= 32, no ``reason``) -> minified v3;
-    3) Otherwise -> minified v4 (up to 44 MiB).
+    4) ``v3_compatible`` (all counts <= 32, no ``reason``) -> minified v3;
+    5) Otherwise -> minified v4 (up to 44 MiB).
     The output is validated through ``parse_workfile``."""
     if not isinstance(payload, Mapping):
         raise WorkfileError("workfile_invalid_content", "稿件内容无效。")
@@ -1222,6 +1646,10 @@ def serialize_workfile(payload: Mapping[str, Any]) -> str:
         payload = with_file_features(payload)
         value = {key: payload[key] for key in ("source", "target", "direction", "alignments", "choices")}
         value["history"] = list(payload["history"])[-MAX_HISTORY:]
+        if _needs_v6(payload):
+            content = _v3_content(payload, value, v5=True, v6=True)
+            parse_workfile(content)
+            return content
         if _needs_v5(payload):
             content = _v3_content(payload, value, v5=True)
             parse_workfile(content)
@@ -1242,7 +1670,7 @@ def serialize_workfile(payload: Mapping[str, Any]) -> str:
 
 
 def semantic_payload_fits(payload: Mapping[str, Any]) -> bool:
-    """Whether the payload can be saved: valid and within the file limit (44 MiB in v3 to v5)."""
+    """Whether the payload can be saved: valid and within the file limit (44 MiB in v3 to v6)."""
     try:
         serialize_workfile(payload)
     except WorkfileError:

@@ -186,3 +186,23 @@ def test_collect_session_official_terms_merges_reports_lookup_and_whitespace_fol
     assert hit is not None and clqa.official_target_for_direction(hit, "zh") == "共鸣回路"
     assert clqa.find_official_term_collision("ForteCircuit", "zh", index) is hit
     assert clqa.find_official_term_collision("星声", "en", index) is not None
+
+
+def test_protected_segments_are_skipped_by_propagation() -> None:
+    """A v6-protected paragraph is never overwritten by a one-click unification."""
+    src = "秧秧：请看这里。\n\n秧秧：快跟我来。\n\n秧秧：等等我。"
+    tgt = "Yangyang: Look over here.\n\nYanyang: Follow me.\n\nYanyang: Wait for me."
+    ctrl = _controller(src, tgt, "en")
+    req = clqa.ConsistencyPropagationRequest(
+        kind="source_rendering_inconsistency",
+        source="秧秧",
+        chosen_target="Yangyang",
+    )
+    res, outcome = ctrl.propagate_consistency_fix(req, protected_segments={1})
+    assert 1 not in res.applied_segments
+    assert any(item.segment_index == 1 for item in res.skipped_segments)
+    assert res.applied_segments == (2,)
+    assert outcome.committed
+    assert ctrl.edits.payload["target"] == (
+        "Yangyang: Look over here.\n\nYanyang: Follow me.\n\nYangyang: Wait for me."
+    )
