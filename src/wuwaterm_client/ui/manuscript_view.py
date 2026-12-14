@@ -364,6 +364,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._official_collision_pending: set[tuple[str, str]] = set()
         self._official_collision_failed: set[tuple[str, str]] = set()
         self._official_collision_extra_queries: dict[tuple[str, str], str] = {}
+        self._last_form_collision_query: tuple[str, str] | None = None
         self._official_collision_task: asyncio.Task[Any] | None = None
         self._official_collision_generation: int = 0
         self._active_termbase_dialog: TermbaseDialog | None = None
@@ -4063,25 +4064,54 @@ class ManuscriptView(TermReportMixin, QWidget):
             return True, revision
         return True, getattr(self._api_client, "dictionary_revision", None)
 
-    def _cancel_official_collision_work(self) -> None:
+    def _reset_official_collision_state(self, *, clear_cache: bool, clear_extra: bool) -> None:
         self._official_collision_generation += 1
         self._official_collision_pending.clear()
         self._official_collision_failed.clear()
+        if clear_cache:
+            self._official_collision_cache.clear()
+        if clear_extra:
+            self._official_collision_extra_queries.clear()
+            self._last_form_collision_query = None
         task = self._official_collision_task
         self._official_collision_task = None
         if task is not None and not task.done():
             task.cancel()
 
-    def _sync_official_collision_revision(self) -> tuple[bool, str | None]:
+    def _cancel_official_collision_work(self) -> None:
+        self._reset_official_collision_state(clear_cache=False, clear_extra=True)
+
+    def _sync_official_collision_state(self) -> tuple[bool, str | None]:
         ready, revision = self._current_official_revision()
-        if revision != self._official_collision_revision:
+        revision_changed = revision != self._official_collision_revision
+        became_unready = (not ready) and bool(
+            self._official_collision_cache
+            or self._official_collision_failed
+            or self._official_collision_pending
+        )
+        if revision_changed or became_unready:
             self._official_collision_revision = revision
-            self._official_collision_cache.clear()
-            self._cancel_official_collision_work()
+            self._reset_official_collision_state(clear_cache=True, clear_extra=False)
         return ready, revision
 
+    def _collision_entry_state(self, source: str, direction: str) -> str:
+        ready, _ = self._sync_official_collision_state()
+        if not ready or direction not in ("en", "zh"):
+            return "checked"
+        key = clqa._collision_key(source)
+        if not key:
+            return "checked"
+        cache_key = (key, direction)
+        if cache_key in self._official_collision_cache:
+            return "checked"
+        if cache_key in self._official_collision_pending:
+            return "checking"
+        if cache_key in self._official_collision_failed:
+            return "failed"
+        return "unscheduled"
+
     def _cached_official_collision(self, source: str, direction: str) -> clqa.KnownOfficialTerm | None:
-        ready, _ = self._sync_official_collision_revision()
+        ready, _ = self._sync_official_collision_state()
         if not ready or direction not in ("en", "zh"):
             return None
         key = clqa._collision_key(source)
@@ -4089,7 +4119,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             return None
         return self._official_collision_cache.get((key, direction))
 
-    def _collect_pending_collision_queries(self, personal_entries=None) -> list[tuple[str, str]]:
+    def _collect_unscheduled_collision_queries(self, personal_entries=None) -> list[tuple[str, str]]:
         seen: set[tuple[str, str]] = set()
         pending: list[tuple[str, str]] = []
         for entry in personal_entries or ():
@@ -4121,17 +4151,36 @@ class ManuscriptView(TermReportMixin, QWidget):
             pending.append((clean_source, direction))
         return pending
 
+    def _schedule_pending_official_collisions(
+        self,
+        expected_revision: str | None,
+        personal_entries=None,
+    ) -> bool:
+        queries = self._collect_unscheduled_collision_queries(personal_entries)
+        if not queries:
+            return False
+        return self._schedule_official_collision_batch(expected_revision, queries)
+
     def _request_official_collision(self, source: str, direction: str) -> None:
         clean_source = source.strip()
         key = clqa._collision_key(clean_source)
         if not key or direction not in ("en", "zh"):
+            self._last_form_collision_query = None
             return
-        ready, revision = self._sync_official_collision_revision()
+        ready, revision = self._sync_official_collision_state()
         if not ready:
             return
         cache_key = (key, direction)
-        self._official_collision_failed.discard(cache_key)
-        if cache_key in self._official_collision_cache or cache_key in self._official_collision_pending:
+        changed_query = cache_key != self._last_form_collision_query
+        self._last_form_collision_query = cache_key
+        # Passive same-term refills never clear failed state; only genuine form changes do.
+        if changed_query:
+            self._official_collision_failed.discard(cache_key)
+        if (
+            cache_key in self._official_collision_cache
+            or cache_key in self._official_collision_pending
+            or cache_key in self._official_collision_failed
+        ):
             return
         self._official_collision_extra_queries[cache_key] = clean_source
         self._schedule_official_collision_batch(revision, ((clean_source, direction),))
@@ -4140,12 +4189,12 @@ class ManuscriptView(TermReportMixin, QWidget):
         self,
         expected_revision: str | None,
         candidate_queries: Sequence[tuple[str, str]],
-    ) -> None:
+    ) -> bool:
         lookup_fn = getattr(self._api_client, "lookup_official_collisions", None)
         if not callable(lookup_fn) or not candidate_queries:
-            return
+            return False
         if self._official_collision_task is not None and not self._official_collision_task.done():
-            return
+            return False
         missing: list[tuple[str, str]] = []
         pending_keys: set[tuple[str, str]] = set()
         for raw_source, direction in candidate_queries:
@@ -4158,21 +4207,24 @@ class ManuscriptView(TermReportMixin, QWidget):
                 cache_key in pending_keys
                 or cache_key in self._official_collision_cache
                 or cache_key in self._official_collision_pending
+                or cache_key in self._official_collision_failed
             ):
                 continue
             pending_keys.add(cache_key)
             missing.append((clean_source, direction))
         if not missing:
-            return
+            return False
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            return
+            return False
         self._official_collision_pending.update(pending_keys)
         expected_generation = self._official_collision_generation
 
         async def _run() -> None:
             failed = False
+            returned_revision: str | None = None
+            hits: Mapping[tuple[str, str], Any] = {}
             try:
                 returned_revision, hits = await lookup_fn(tuple(missing))
             except asyncio.CancelledError:
@@ -4184,30 +4236,30 @@ class ManuscriptView(TermReportMixin, QWidget):
                     self._official_collision_pending.difference_update(pending_keys)
                     if self._official_collision_task is task:
                         self._official_collision_task = None
+
+            # Check generation and dictionary revision uniformly BEFORE committing either failure or success.
             if self._official_collision_generation != expected_generation:
                 return
+            now_ready, now_revision = self._sync_official_collision_state()
+            if not now_ready:
+                self._on_official_collision_state_changed()
+                return
+            revision_changed = now_revision != expected_revision
+            stale_returned_rev = (not failed) and (returned_revision is not None and returned_revision != now_revision)
+            if revision_changed or stale_returned_rev:
+                if revision_changed:
+                    personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
+                    self._schedule_pending_official_collisions(now_revision, personal_entries)
+                    self._on_official_collision_state_changed()
+                return
+
             if failed:
                 self._official_collision_failed.update(pending_keys)
                 personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
-                follow_up = self._collect_pending_collision_queries(personal_entries)
-                if follow_up:
-                    self._schedule_official_collision_batch(expected_revision, follow_up)
-                self._on_official_collision_cache_updated()
+                self._schedule_pending_official_collisions(now_revision, personal_entries)
+                self._on_official_collision_state_changed()
                 return
-            now_ready, now_revision = self._sync_official_collision_revision()
-            if not now_ready:
-                self._on_official_collision_cache_updated()
-                return
-            if now_revision != expected_revision:
-                personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
-                follow_up = self._collect_pending_collision_queries(personal_entries)
-                if follow_up:
-                    self._schedule_official_collision_batch(now_revision, follow_up)
-                else:
-                    self._on_official_collision_cache_updated()
-                return
-            if returned_revision is not None and returned_revision != expected_revision:
-                return
+
             changed = False
             for clean_source, direction in missing:
                 key = clqa._collision_key(clean_source)
@@ -4234,32 +4286,21 @@ class ManuscriptView(TermReportMixin, QWidget):
                 ):
                     self._official_collision_cache[cache_key] = cached_hit
                     changed = True
-            if changed:
-                self._on_official_collision_cache_updated()
+
             personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
-            follow_up = self._collect_pending_collision_queries(personal_entries)
-            if follow_up:
-                self._schedule_official_collision_batch(expected_revision, follow_up)
+            scheduled_more = self._schedule_pending_official_collisions(now_revision, personal_entries)
+            if changed or scheduled_more:
+                self._on_official_collision_state_changed()
 
         task = loop.create_task(_run())
         self._official_collision_task = task
+        return True
 
     def _official_collision_state(self, source: str, direction: str) -> str:
-        ready, _ = self._sync_official_collision_revision()
-        if not ready or direction not in ("en", "zh"):
-            return "checked"
-        key = clqa._collision_key(source)
-        if not key:
-            return "checked"
-        cache_key = (key, direction)
-        if cache_key in self._official_collision_cache:
-            return "checked"
-        if cache_key in self._official_collision_failed:
-            return "failed"
-        return "checking"
+        return self._collision_entry_state(source, direction)
 
     def _collision_status_keys(self, personal_entries=None) -> tuple[frozenset[str], frozenset[str]]:
-        ready, _ = self._sync_official_collision_revision()
+        ready, _ = self._sync_official_collision_state()
         direction = self._payload.get("direction")
         if not ready or direction not in ("en", "zh"):
             return frozenset(), frozenset()
@@ -4294,7 +4335,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             self._consistency_feedback = ""
 
     def retry_official_collision_check(self, source: str | None = None) -> None:
-        ready, _ = self._sync_official_collision_revision()
+        ready, _ = self._sync_official_collision_state()
         if not ready:
             return
         if source is None:
@@ -4310,7 +4351,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._clear_collision_status_feedback()
         self._refresh_my_terms()
 
-    def _on_official_collision_cache_updated(self) -> None:
+    def _on_official_collision_state_changed(self) -> None:
         personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
         official = self._collect_official_terms(personal_entries, schedule=False)
         self._clear_collision_status_feedback()
@@ -4334,16 +4375,14 @@ class ManuscriptView(TermReportMixin, QWidget):
         reports = list(self._payload.get("history") or ())
         if self._report is not None:
             reports.append({"direction": self._payload.get("direction"), "report": self._report})
-        ready, revision = self._sync_official_collision_revision()
+        ready, revision = self._sync_official_collision_state()
         extra_terms: list[clqa.KnownOfficialTerm] = []
         if ready:
             for cached_hit in self._official_collision_cache.values():
                 if cached_hit is not None:
                     extra_terms.append(cached_hit)
             if schedule:
-                pending = self._collect_pending_collision_queries(personal_entries)
-                if pending:
-                    self._schedule_official_collision_batch(revision, pending)
+                self._schedule_pending_official_collisions(revision, personal_entries)
         return clqa.collect_session_official_terms(
             reports=reports,
             segments=self._payload.get("segments"),
@@ -4536,6 +4575,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             if self._active_termbase_dialog is dialog:
                 self._active_termbase_dialog = None
             self._official_collision_extra_queries.clear()
+            self._last_form_collision_query = None
         self._refresh_my_terms()
 
     # -- translation memory (confirmed pairs, a reference) --------------------

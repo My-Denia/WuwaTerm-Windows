@@ -461,3 +461,118 @@ def test_async_official_collision_failure_shows_retry_keeps_guard_and_unlocks_on
             view.close()
 
     asyncio.run(_run())
+
+
+def test_official_collision_state_machine_dialog_error_and_stale_revision_failure(qapp, tmp_path) -> None:
+    store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-14T00:00:00Z")
+    store.add(source="Astral", target="星海", direction="zh", kind="preferred_term")
+
+    class _ControlledBatchClient:
+        def __init__(self) -> None:
+            self.is_configured = True
+            self.dictionary_revision = "rev-1"
+            self.fail_on_revs: set[str] = {"rev-1"}
+            self.gate: asyncio.Event | None = None
+            self.calls: list[tuple[str, tuple[tuple[str, str], ...]]] = []
+
+        async def lookup_official_collisions(self, queries):
+            rev = self.dictionary_revision
+            self.calls.append((rev, tuple(queries)))
+            if self.gate is not None:
+                await self.gate.wait()
+            if rev in self.fail_on_revs:
+                raise OSError("disk read error")
+            return rev, {}
+
+    client = _ControlledBatchClient()
+    view = ManuscriptView(client, termbase_store=store)
+
+    async def _run() -> None:
+        dialog: TermbaseDialog | None = None
+        try:
+            payload = empty_workfile()
+            payload.update(source="Astral: Look.", target="星界：看。", direction="zh")
+            view._replace_document(payload, None)
+            if view._official_collision_task is not None:
+                await view._official_collision_task
+            assert len(client.calls) == 1
+            assert view._official_collision_state("Astral", "zh") == "failed"
+
+            # 1. Open dialog under persistent OSError: querying a form term fails once and settles cleanly
+            dialog = TermbaseDialog(
+                store,
+                view,
+                official_terms=view._collect_official_terms(store.entries, schedule=False),
+                official_lookup=view._cached_official_collision,
+                official_query_requester=view._request_official_collision,
+            )
+            view._active_termbase_dialog = dialog
+            idx_zh = dialog.direction_combo.findData("zh")
+            dialog.direction_combo.setCurrentIndex(idx_zh)
+            dialog.source_edit.setText("Nova")
+            form_task = view._official_collision_task
+            assert form_task is not None
+            await form_task
+            assert len(client.calls) == 2
+            assert view._official_collision_state("Nova", "zh") == "failed"
+
+            # Passive refreshes, dialog reloads, and re-filling the exact same word must NOT retry
+            dialog.source_edit.setText("Nova ")
+            view._on_official_collision_state_changed()
+            view._refresh_my_terms()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert view._official_collision_task is None
+            assert len(client.calls) == 2
+
+            # 4a. Typing a genuinely different word in the dialog clears only that word and runs once
+            dialog.source_edit.setText("Forte")
+            forte_task = view._official_collision_task
+            assert forte_task is not None
+            await forte_task
+            assert len(client.calls) == 3
+            assert view._official_collision_state("Forte", "zh") == "failed"
+
+            # 2. Old-revision task FAILS after revision changed rev-1 -> rev-2: must discard old failure & reschedule rev-2
+            gate_v1 = asyncio.Event()
+            client.gate = gate_v1
+            # Retry Astral explicitly while still on rev-1 so rev-1 task is in flight
+            retry_btns = [
+                btn for btn in view.consistency_card.findChildren(QPushButton)
+                if btn.text() == strings.MANUSCRIPT_CONSISTENCY_RETRY_COLLISION
+            ]
+            assert len(retry_btns) == 1
+            retry_btns[0].click()
+            old_rev_task = view._official_collision_task
+            assert old_rev_task is not None
+            await asyncio.sleep(0)
+
+            # Dictionary swaps to rev-2 (which succeeds), then rev-1 raises OSError
+            client.dictionary_revision = "rev-2"
+            client.fail_on_revs.clear()
+            gate_v2 = asyncio.Event()
+            client.gate = gate_v2
+            gate_v1.set()
+            await old_rev_task
+            new_rev_task = view._official_collision_task
+            assert new_rev_task is not None and new_rev_task is not old_rev_task
+            assert view._official_collision_revision == "rev-2"
+            assert not view._official_collision_failed
+
+            # 3. Replacing document while rev-2 is in flight cancels it without polluting next state
+            payload2 = empty_workfile()
+            payload2.update(source="Other manuscript.", target="另一篇稿件。", direction="zh")
+            client.gate = None
+            view._replace_document(payload2, None)
+            await new_rev_task
+            if view._official_collision_task is not None:
+                await view._official_collision_task
+            assert view._official_collision_state("Astral", "zh") == "checked"
+        finally:
+            if dialog is not None:
+                dialog.close()
+            view._active_termbase_dialog = None
+            view.cancel_background_work(clear_recovery_draft=True)
+            view.close()
+
+    asyncio.run(_run())

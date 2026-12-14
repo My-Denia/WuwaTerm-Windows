@@ -430,8 +430,10 @@ class TermbaseDialog(QDialog):
         self.form_collision_hint.setWordWrap(True)
         self.form_collision_hint.hide()
         self.form_error = FieldError(self)
-        self.source_edit.textChanged.connect(lambda _text: self._update_form_collision_hint())
-        self.direction_combo.currentIndexChanged.connect(lambda _idx: self._update_form_collision_hint())
+        self.source_edit.textChanged.connect(lambda _text: self._update_form_collision_hint(trigger_query=True))
+        self.direction_combo.currentIndexChanged.connect(
+            lambda _idx: self._update_form_collision_hint(trigger_query=True)
+        )
 
         def labelled(text: str, field: QWidget) -> QWidget:
             host = QWidget(self)
@@ -541,7 +543,7 @@ class TermbaseDialog(QDialog):
         ) else official_terms
         self._official_lookup = official_lookup
         self._reload_rows(select_id=self._selected_id())
-        self._update_form_collision_hint()
+        self._update_form_collision_hint(trigger_query=False)
 
     def _find_collision(self, source: str, direction: str) -> clqa.KnownOfficialTerm | None:
         hit = clqa.find_official_term_collision(source, direction, self._official_terms)
@@ -560,7 +562,7 @@ class TermbaseDialog(QDialog):
             return strings.TERMBASE_OFFICIAL_COLLISION_NOTE_WITH_TARGET.format(official=official_target)
         return strings.TERMBASE_OFFICIAL_COLLISION_NOTE
 
-    def _update_form_collision_hint(self) -> None:
+    def _update_form_collision_hint(self, *, trigger_query: bool = False) -> None:
         source = self.source_edit.text().strip()
         direction = self.direction_combo.currentData()
         msg = self._collision_message(source, direction) if source and direction in tb.TERMBASE_DIRECTION_VALUES else ""
@@ -568,7 +570,7 @@ class TermbaseDialog(QDialog):
             self.form_collision_hint.setText(msg)
             self.form_collision_hint.show()
         else:
-            if source and direction in tb.TERMBASE_DIRECTION_VALUES and self._official_query_requester is not None:
+            if trigger_query and source and direction in tb.TERMBASE_DIRECTION_VALUES and self._official_query_requester is not None:
                 self._official_query_requester(source, direction)
             self.form_collision_hint.clear()
             self.form_collision_hint.hide()
