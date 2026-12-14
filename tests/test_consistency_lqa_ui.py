@@ -474,6 +474,7 @@ def test_official_collision_state_machine_dialog_error_and_stale_revision_failur
             self.fail_on_revs: set[str] = {"rev-1"}
             self.gate: asyncio.Event | None = None
             self.calls: list[tuple[str, tuple[tuple[str, str], ...]]] = []
+            self.failed_calls: list[str] = []
 
         async def lookup_official_collisions(self, queries):
             rev = self.dictionary_revision
@@ -481,6 +482,7 @@ def test_official_collision_state_machine_dialog_error_and_stale_revision_failur
             if self.gate is not None:
                 await self.gate.wait()
             if rev in self.fail_on_revs:
+                self.failed_calls.append(rev)
                 raise OSError("disk read error")
             return rev, {}
 
@@ -548,23 +550,36 @@ def test_official_collision_state_machine_dialog_error_and_stale_revision_failur
             await asyncio.sleep(0)
 
             # Dictionary swaps to rev-2 (which succeeds), then rev-1 raises OSError
+            failed_before = len(client.failed_calls)
             client.dictionary_revision = "rev-2"
-            client.fail_on_revs.clear()
             gate_v2 = asyncio.Event()
             client.gate = gate_v2
             gate_v1.set()
             await old_rev_task
+            assert len(client.failed_calls) == failed_before + 1
+            assert client.failed_calls[-1] == "rev-1"
             new_rev_task = view._official_collision_task
             assert new_rev_task is not None and new_rev_task is not old_rev_task
             assert view._official_collision_revision == "rev-2"
             assert not view._official_collision_failed
+            gate_v2.set()
+            await new_rev_task
+            assert view._official_collision_state("Astral", "zh") == "checked"
+            assert view._official_collision_state("Nova", "zh") == "checked"
 
-            # 3. Replacing document while rev-2 is in flight cancels it without polluting next state
+            # 3. Replacing document while a new batch is in flight cancels it without polluting next state
+            client.dictionary_revision = "rev-3"
+            gate_v3 = asyncio.Event()
+            client.gate = gate_v3
+            view._refresh_my_terms()
+            cancel_task = view._official_collision_task
+            assert cancel_task is not None
+            await asyncio.sleep(0)
             payload2 = empty_workfile()
             payload2.update(source="Other manuscript.", target="另一篇稿件。", direction="zh")
-            client.gate = None
             view._replace_document(payload2, None)
-            await new_rev_task
+            gate_v3.set()
+            await cancel_task
             if view._official_collision_task is not None:
                 await view._official_collision_task
             assert view._official_collision_state("Astral", "zh") == "checked"
