@@ -15,8 +15,11 @@ from wuwaterm_client.services.workspace_io import (
     MAX_IMPORT_BYTES,
     STRUCTURED_SUFFIXES,
     WorkspaceState,
+    _bounded_segment_notes,
     atomic_write_bytes,
+    build_proofsheet_export,
     build_structured_export,
+    proofsheet_destination_settings,
     read_json_import,
     read_structured_import,
     structured_error_text,
@@ -110,4 +113,57 @@ def test_workspace_state_structured_lifecycle_and_atomic_write_failure_preserves
     payload.update(source="今汐", target="A\n\nB", direction="zh", alignments=None)
     with pytest.raises(sf.StructuredFormatError) as raised:
         build_structured_export(payload, envelope)
+    assert raised.value.code == "structured_export_alignment_mismatch"
+
+
+def test_build_proofsheet_export_picks_csv_or_tsv_by_extension_and_bounds_notes(tmp_path: Path) -> None:
+    srt = "1\n00:00:01,000 --> 00:00:03,000\n今汐\n"
+    envelope = sf.parse_srt(srt, "ep01.srt").envelope
+    payload = empty_workfile()
+    payload.update(source="今汐", target="Jinhsi", direction="en")
+    assert proofsheet_destination_settings("episode.csv") == (",", True)
+    assert proofsheet_destination_settings("episode.TSV") == ("\t", False)
+    assert proofsheet_destination_settings("episode") == (",", True)
+
+    csv_bytes, csv_name = build_proofsheet_export(
+        payload, envelope, destination=tmp_path / "out.csv",
+        segment_notes={0: "确认术语", 5: "越界备注忽略"},
+        header_locale="zh",
+        qa_config={"preset": "cjk_standard"},
+    )
+    assert csv_name == "ep01-proofsheet.csv"
+    assert csv_bytes.startswith(b"\xef\xbb\xbf")
+    csv_text = csv_bytes.decode("utf-8-sig")
+    assert csv_text.splitlines()[0].startswith("序号,开始,结束,时长(秒),原文,译文,状态,CPS")
+    assert "确认术语" in csv_text and "越界备注忽略" not in csv_text
+    assert ",2.000,今汐,Jinhsi,translated,3.000,6,1,," in csv_text
+
+    tsv_bytes, tsv_name = build_proofsheet_export(
+        payload, envelope, destination=tmp_path / "out.TSV"
+    )
+    assert tsv_name == "ep01-proofsheet.tsv"
+    assert not tsv_bytes.startswith(b"\xef\xbb\xbf")
+    tsv_text = tsv_bytes.decode("utf-8")
+    assert tsv_text.splitlines()[0].startswith("index\tstart\tend\tduration_s\t")
+    assert "\tJinhsi\ttranslated\t" in tsv_text
+
+    # Local notes are bounded instead of failing the export. Controls before
+    # the cut are really cleaned (TAB/LF/CR kept), and over-long notes are cut
+    # at a UTF-8 scalar boundary at 1,024 bytes.
+    cleaned = _bounded_segment_notes(
+        {0: "a\x00b\x01c\x1fd\te\nf\r", 1: "ignored"}, envelope.slot_count
+    )
+    assert list(cleaned) == [0]
+    assert cleaned[0] == "abcd\te\nf\r"
+    long_ascii = _bounded_segment_notes({0: "a" * 1200}, envelope.slot_count)
+    assert len(long_ascii[0].encode("utf-8")) == sf.MAX_SEGMENT_NOTE_BYTES == 1024
+    wide = _bounded_segment_notes({0: "字" * 400}, envelope.slot_count)
+    assert wide[0] == "字" * 341
+    assert len(wide[0].encode("utf-8")) == 1023
+    assert len(_bounded_segment_notes({i: "n" for i in range(600)}, 1000)) == 512
+
+    # A draft that no longer maps onto the skeleton fails closed.
+    payload["target"] = "A\n\nB"
+    with pytest.raises(sf.StructuredFormatError) as raised:
+        build_proofsheet_export(payload, envelope, destination="out.csv")
     assert raised.value.code == "structured_export_alignment_mismatch"

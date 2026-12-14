@@ -485,6 +485,7 @@ class MainWindow(QMainWindow):
         add(file_menu, strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY, None, view.save_compatible_copy)
         add(file_menu, strings.MANUSCRIPT_EXPORT_REPORT, None, view.export_report)
         add(file_menu, strings.MANUSCRIPT_EXPORT_STRUCTURED, None, view.export_structured)
+        add(file_menu, strings.MANUSCRIPT_EXPORT_PROOFSHEET, None, view.export_proofsheet)
         add(file_menu, strings.STRUCTURED_COLUMNS, None, view.choose_structured_columns)
         file_menu.addSeparator()
         add(file_menu, strings.MANUSCRIPT_NEW_FROM_CLIPBOARD, None, view.new_from_clipboard)
