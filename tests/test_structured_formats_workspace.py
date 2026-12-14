@@ -118,7 +118,7 @@ def test_workspace_state_structured_lifecycle_and_atomic_write_failure_preserves
 
 def test_build_proofsheet_export_picks_csv_or_tsv_by_extension_and_bounds_notes(tmp_path: Path) -> None:
     srt = "1\n00:00:01,000 --> 00:00:03,000\n今汐\n"
-    envelope = sf.parse_srt(srt, "ep01.srt")
+    envelope = sf.parse_srt(srt, "ep01.srt").envelope
     payload = empty_workfile()
     payload.update(source="今汐", target="Jinhsi", direction="en")
     assert proofsheet_destination_settings("episode.csv") == (",", True)

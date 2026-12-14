@@ -131,9 +131,11 @@ def test_subtitle_qa_matches_core_golden_cases(contract_source) -> None:
             continue
         request = case["request"]
         if request.get("kind") == "csv":
-            envelope = sf.parse_csv(request["raw"], "table.csv")
+            envelope = sf.parse_csv(request["raw"], "table.csv").envelope
         else:
-            envelope = sf.parse_srt(request["raw"], request.get("filename", "ep01.srt"))
+            envelope = sf.parse_srt(
+                request["raw"], request.get("filename", "ep01.srt")
+            ).envelope
         expect = case["expect"]
         try:
             report = sf.run_srt_qa(
@@ -164,7 +166,7 @@ def test_subtitle_qa_matches_core_golden_cases(contract_source) -> None:
 
 
 def test_subtitle_qa_refuses_non_finite_thresholds_before_json(tmp_path) -> None:
-    envelope = sf.parse_srt("1\n00:00:01,000 --> 00:00:03,000\n今汐\n")
+    envelope = sf.parse_srt("1\n00:00:01,000 --> 00:00:03,000\n今汐\n").envelope
     for bad in (float("nan"), float("inf"), float("-inf"), True, "15"):
         assert _error_code(
             lambda bad=bad: sf.run_srt_qa(
@@ -199,15 +201,15 @@ def test_proofsheet_matches_core_golden_cases(contract_source) -> None:
                     request["raw"], filename,
                     source_col_index=columns["source"],
                     target_col_index=columns.get("target"),
-                )
+                ).envelope
             else:
-                envelope = sf.parse_structured_file(filename, request["raw"])
+                envelope = sf.parse_structured_file(filename, request["raw"]).envelope
         elif filename.lower().endswith(".tsv"):
-            envelope = sf.parse_structured_file(filename, request["raw"])
+            envelope = sf.parse_structured_file(filename, request["raw"]).envelope
         elif filename.lower().endswith(".json"):
-            envelope = sf.parse_structured_json(request["raw"], filename)
+            envelope = sf.parse_structured_json(request["raw"], filename).envelope
         else:
-            envelope = sf.parse_srt(request["raw"], filename)
+            envelope = sf.parse_srt(request["raw"], filename).envelope
         notes = request.get("segment_notes")
         mapped_notes = (
             {int(key): value for key, value in notes.items()} if notes is not None else None
@@ -254,7 +256,7 @@ def test_proofsheet_matches_core_golden_cases(contract_source) -> None:
 
 def test_proofsheet_csv_tsv_defaults_and_bom() -> None:
     srt = "1\n00:00:01,000 --> 00:00:03,000\n今汐\n"
-    envelope = sf.parse_srt(srt, "ep01.srt")
+    envelope = sf.parse_srt(srt, "ep01.srt").envelope
     csv_export = sf.export_proofsheet(envelope, "Jinhsi")
     assert csv_export.delimiter == "," and csv_export.include_bom is True
     assert csv_export.filename == "ep01-proofsheet.csv"
