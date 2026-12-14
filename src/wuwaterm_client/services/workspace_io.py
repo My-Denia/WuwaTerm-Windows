@@ -98,7 +98,7 @@ def atomic_write_bytes(destination: Path, content: bytes) -> None:
 def has_recovery_content(payload: Mapping[str, Any]) -> bool:
     return (payload.get("format_envelope") is not None
             or any(bool(payload.get(k)) for k in ("source", "target", "choices", "history", "semantic_decisions",
-                                                 "paragraph_protection")))
+                                                 "paragraph_protection", "entity_profiles")))
 
 
 def prepare_recovery_snapshot(
@@ -221,6 +221,28 @@ def read_json_import(
         return "structured", sf.parse_structured_json(text, path.name), None
     except sf.StructuredFormatError as exc:
         return "error", None, structured_error_text(exc.code)
+
+
+# The two compatible copies the Web offers: v6 keeps the skeleton and the
+# protection while dropping v7 profiles; v5 drops the v6 fields as well.
+COMPATIBLE_COPY_V6 = "v6"
+COMPATIBLE_COPY_V5 = "v5"
+
+
+def compatible_copy_payload(payload: Mapping[str, Any], target: str = COMPATIBLE_COPY_V6) -> dict[str, Any]:
+    """A copy for older clients; the open manuscript and its save state are untouched.
+
+    ``entity_profiles`` is always dropped (only v7 holds it). The v5 target also
+    drops the v6 ``format_envelope`` and ``paragraph_protection``; the v6 target
+    keeps them, and the writer still picks the lowest format that holds what is
+    left, so a payload without v6 fields becomes a v5 or lower file.
+    """
+    copy = copy_payload(dict(payload))
+    copy.pop("entity_profiles", None)
+    if target == COMPATIBLE_COPY_V5:
+        for key in ("format_envelope", "paragraph_protection"):
+            copy.pop(key, None)
+    return copy
 
 
 def format_envelope_payload(envelope: sf.StructuredEnvelope) -> dict[str, Any]:

@@ -1,10 +1,10 @@
-"""Read and safely save the public Web's manuscript workfiles (v1 to v6).
+"""Read and safely save the public Web's manuscript workfiles (v1 to v7).
 
 Reports and decisions in v1/v2 files, and the document-mode choices in them, stay
 historical data (Core ADR 0015, unchanged): this module does not grant them runtime
 trust, and a presentation layer must request a new review.
 
-v3 to v6 segment records are the one exception.  A saved segment result is reused only
+v3 to v7 segment records are the one exception.  A saved segment result is reused only
 when the content hashes, the request inputs and the live basis all match (public
 Web ``contracts/manuscript-v3/SPEC.md``, "Design note").  v4 extends v3 with dense
 caps (128 findings, choices and submitted decisions, document-mode choices
@@ -20,7 +20,10 @@ its lower format and its exact bytes.  This module only parses and writes: it
 checks the shape of the v6 digests but computes no content hash, so whether a
 skeleton or a protected paragraph is still current is decided by the caller
 (``restore_paragraph_protection`` is the one exception: resolving protection
-needs the paragraph hashes).
+needs the paragraph hashes).  v7 (public Web ``contracts/manuscript-v7/SPEC.md``)
+adds ``entity_profiles``, the character profiles a translation keeps names,
+renderings, pronouns and forms of address consistent with; a manuscript without
+profiles keeps its v6 or lower bytes.
 
 Layer 1 structure checks (Core ``POST /v1/structure-checks``, ADR 0022) never
 reach this module: a manuscript of any version holds no structure finding, and
@@ -48,11 +51,18 @@ WORKFILE_FORMAT_V3 = "wuwaterm-manuscript-v3"
 WORKFILE_FORMAT_V4 = "wuwaterm-manuscript-v4"
 WORKFILE_FORMAT_V5 = "wuwaterm-manuscript-v5"
 WORKFILE_FORMAT_V6 = "wuwaterm-manuscript-v6"
+WORKFILE_FORMAT_V7 = "wuwaterm-manuscript-v7"
 MAX_WORKFILE_BYTES = 1_048_576  # v1 and v2
-MAX_V3_BYTES = 46_137_344  # 44 MiB (v3 to v6)
-MAX_V3_TEXT_SCALARS = 46_137_344  # source, target and the semantic texts of a v3 to v6 file
+MAX_V3_BYTES = 46_137_344  # 44 MiB (v3 to v7)
+MAX_V3_TEXT_SCALARS = 46_137_344  # source, target and the semantic texts of a v3 to v7 file
 MAX_ENVELOPE_RAW_BYTES = 1_048_576  # v6 format_envelope.raw (the structured import cap)
 MAX_PROTECTED_PARAGRAPHS = 512  # one v6 paragraph_protection entry per paragraph, at most
+MAX_ENTITY_PROFILES = 6  # v7 entity_profiles entries, at most
+MAX_ENTITY_PROFILE_SCALARS = 180  # the four fields of all v7 profiles together
+MAX_PROFILE_NAME_SCALARS = 60
+MAX_PROFILE_RENDERING_SCALARS = 60
+MAX_PROFILE_ADDRESS_SCALARS = 24
+ENTITY_PROFILE_PRONOUNS = ("", "he", "she", "it", "they")
 FORMAT_ENVELOPE_KINDS = ("srt", "csv", "tsv", "json")
 PARAGRAPH_PROTECTION_ORIGINS = ("manual", "confirmed")
 LANGUAGE_DIRECTIONS_V6 = ("en-zh", "zh-en")
@@ -63,7 +73,7 @@ MAX_SEMANTIC_DECISIONS = 128
 MAX_SEMANTIC_HISTORY = 2
 MAX_SEMANTIC_TEXTS = 16
 MAX_HISTORY_SEGMENTS = 64
-MAX_V3_ITEMS = 512  # array items, any array of a v3 to v6 file (v1/v2: 128)
+MAX_V3_ITEMS = 512  # array items, any array of a v3 to v7 file (v1/v2: 128)
 MAX_SEGMENTS = 512
 MAX_SEGMENT_CHOICE_HISTORY = 512
 MAX_SEGMENT_CHOICES = 32  # per segment record in v3
@@ -105,6 +115,8 @@ _V2_PART = ("source", "target", "direction", "alignments", "choices", "history",
 _TOP_V3 = _TOP_V2 | {"segments", "segment_choice_history", "progress"}
 _TOP_V5 = _TOP_V3 | {"review_features"}
 _TOP_V6 = _TOP_V5 | {"format_envelope", "paragraph_protection"}
+_TOP_V7 = _TOP_V6 | {"entity_profiles"}
+_ENTITY_PROFILE_KEYS = {"name", "rendering", "pronoun", "address"}
 _ENVELOPE_KEYS = {"kind", "raw", "columns", "raw_sha256", "slot_count", "source_slots_sha256"}
 _PROTECTION_KEYS = {"target_index", "target_hash", "origin", "source_hash", "direction"}
 # The whitespace of the segmentation spec (not Python ``str.isspace``): a
@@ -952,6 +964,91 @@ def valid_paragraph_protection(value: Any) -> bool:
     return True
 
 
+# ---- v7: entity profiles (public Web contracts/manuscript-v7/SPEC.md) ----
+#
+# The edge blanks are enumerated by the SPEC so that no runtime's Unicode table
+# decides the contract: the same set is used for trimming and for the name key.
+EDGE_BLANKS = frozenset(
+    "\t\n\x0b\x0c\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
+    + "".join(chr(code) for code in range(0x2000, 0x200B))
+    + "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+
+def trim_edge_blanks(text: str) -> str:
+    """``text`` without the SPEC's edge blanks at either end."""
+    start, end = 0, len(text)
+    while start < end and text[start] in EDGE_BLANKS:
+        start += 1
+    while end > start and text[end - 1] in EDGE_BLANKS:
+        end -= 1
+    return text[start:end]
+
+
+def entity_profile_name_key(name: str) -> str:
+    """The frozen name identity of a profile (v7 SPEC "Name identity").
+
+    Trim the edge blanks, fold every remaining run of them to one space, then
+    map ASCII ``A-Z`` to ``a-z`` only. Deliberately not ``casefold`` or
+    ``lower``: those differ between the runtimes on non-ASCII pairs.
+    """
+    out: list[str] = []
+    in_blank = False
+    for char in trim_edge_blanks(name):
+        if char in EDGE_BLANKS:
+            if not in_blank:
+                out.append(" ")
+            in_blank = True
+        else:
+            out.append(chr(ord(char) + 32) if "A" <= char <= "Z" else char)
+            in_blank = False
+    return "".join(out)
+
+
+def _valid_profile_text(value: Any, maximum: int, *, name: bool = False) -> bool:
+    """A v7 profile field: a trimmed string within its scalar cap, no NUL,
+    no lone surrogate. A name is non-empty (blank-only is empty after trimming)."""
+    return (isinstance(value, str) and len(value) <= maximum
+            and (not name or bool(value))
+            and _LONE_SURROGATE.search(value) is None and "\x00" not in value
+            and trim_edge_blanks(value) == value)
+
+
+def entity_profile_scalars(profiles: Any) -> int:
+    """The scalar count of the four fields of every given profile."""
+    total = 0
+    for entry in profiles if isinstance(profiles, (list, tuple)) else ():
+        if isinstance(entry, Mapping):
+            total += sum(len(entry[key]) for key in ("name", "rendering", "pronoun", "address")
+                         if isinstance(entry.get(key), str))
+    return total
+
+
+def valid_entity_profiles(value: Any) -> bool:
+    """0 to 6 profiles: four string fields each, trimmed, within the caps,
+    distinct name keys, 180 scalars in total. The entry count is checked by
+    the caller, which reports it as ``workfile_too_many_entries``."""
+    if not isinstance(value, list):
+        return False
+    keys: set[str] = set()
+    for entry in value:
+        if not isinstance(entry, dict) or entry.keys() != _ENTITY_PROFILE_KEYS:
+            return False
+        if not _valid_profile_text(entry["name"], MAX_PROFILE_NAME_SCALARS, name=True):
+            return False
+        if not _valid_profile_text(entry["rendering"], MAX_PROFILE_RENDERING_SCALARS):
+            return False
+        if entry["pronoun"] not in ENTITY_PROFILE_PRONOUNS:
+            return False
+        if not _valid_profile_text(entry["address"], MAX_PROFILE_ADDRESS_SCALARS):
+            return False
+        key = entity_profile_name_key(entry["name"])
+        if key in keys:
+            return False
+        keys.add(key)
+    return entity_profile_scalars(value) <= MAX_ENTITY_PROFILE_SCALARS
+
+
 def _parse_json(content: str) -> Any:
     """One parse that also sees what JSON would hide: dangerous and repeated keys.
 
@@ -960,8 +1057,8 @@ def _parse_json(content: str) -> Any:
     scan. A dangerous name is refused at once (``workfile_forbidden_field``),
     before any duplicate. A repeated key is remembered and, after the parse, is
     ``workfile_invalid_content`` only when the top-level object carries the v6
-    label in any of its ``format`` pairs: lower formats have always collapsed a
-    duplicate instead of refusing it.
+    or v7 label in any of its ``format`` pairs: lower formats have always
+    collapsed a duplicate instead of refusing it.
     """
     state: dict[str, Any] = {"top": None, "duplicate": False}
 
@@ -980,7 +1077,7 @@ def _parse_json(content: str) -> Any:
                        parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
     top = state["top"]
     if state["duplicate"] and top is not None and any(
-            key == "format" and item == WORKFILE_FORMAT_V6 for key, item in top):
+            key == "format" and item in (WORKFILE_FORMAT_V6, WORKFILE_FORMAT_V7) for key, item in top):
         raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
     return value
 
@@ -1251,14 +1348,15 @@ def is_ambiguous_mention(finding: Any) -> bool:
 
 
 def _parse_v3(value: dict[str, Any], *, v4: bool = False, v5: bool = False,
-              v6: bool = False) -> dict[str, Any]:
-    """The v3 to v6 reader (v3 SPEC "Reading", steps 3 to 10): v3 and v4
+              v6: bool = False, v7: bool = False) -> dict[str, Any]:
+    """The v3 to v7 reader (v3 SPEC "Reading", steps 3 to 10): v3 and v4
     differ only in their limits; v5 adds ``review_features``, the
     ``ambiguous_mention`` reason (only with ``ambiguous-mention-v1`` recorded)
     and the gap-tolerant segmentation label (v5 SPEC "Reading"); v6 adds the
-    ``format_envelope`` and ``paragraph_protection`` shape checks."""
+    ``format_envelope`` and ``paragraph_protection`` shape checks; v7 adds
+    ``entity_profiles``."""
     _safe_tree(value, items=MAX_V3_ITEMS)  # step 3
-    if not _keys(value, _TOP_V6 if v6 else _TOP_V5 if v5 else _TOP_V3):  # step 4
+    if not _keys(value, _TOP_V7 if v7 else _TOP_V6 if v6 else _TOP_V5 if v5 else _TOP_V3):  # step 4
         raise WorkfileError("workfile_unsupported_format", "不支持此稿件格式或版本。")
     if v5 and not valid_review_features(value["review_features"]):
         raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
@@ -1269,6 +1367,12 @@ def _parse_v3(value: dict[str, Any], *, v4: bool = False, v5: bool = False,
         if not valid_paragraph_protection(protection):
             if isinstance(protection, list) and len(protection) > MAX_PROTECTED_PARAGRAPHS:
                 raise _too_many()
+            raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
+    if v7:
+        profiles = value["entity_profiles"]
+        if isinstance(profiles, list) and len(profiles) > MAX_ENTITY_PROFILES:
+            raise _too_many()
+        if not valid_entity_profiles(profiles):
             raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
     # Step 5: what lib parseWorkfile does to the v1/v2 part, including the 128-item array cap.
     _safe_tree({"format": WORKFILE_FORMAT_V2, **{key: value[key] for key in _V2_PART}})
@@ -1314,9 +1418,10 @@ def _parse_v3(value: dict[str, Any], *, v4: bool = False, v5: bool = False,
 
 
 def parse_workfile(content: str) -> dict[str, Any]:
-    """Read a v1 to v6 workfile. A v5 or v6 file keeps its
-    ``review_features``; a v6 file also keeps its ``format_envelope`` and
-    ``paragraph_protection``. A lower format has no such keys."""
+    """Read a v1 to v7 workfile. A v5, v6 or v7 file keeps its
+    ``review_features``; a v6 or v7 file also keeps its ``format_envelope``
+    and ``paragraph_protection``; a v7 file keeps its ``entity_profiles``.
+    A lower format has no such keys."""
     try:
         size = len(content.encode("utf-8"))
     except (AttributeError, UnicodeEncodeError) as exc:
@@ -1331,11 +1436,13 @@ def parse_workfile(content: str) -> dict[str, Any]:
     except (ValueError, RecursionError):
         value, parsed = None, False
     if parsed and isinstance(value, dict) and value.get("format") in (
-            WORKFILE_FORMAT_V3, WORKFILE_FORMAT_V4, WORKFILE_FORMAT_V5, WORKFILE_FORMAT_V6):
+            WORKFILE_FORMAT_V3, WORKFILE_FORMAT_V4, WORKFILE_FORMAT_V5,
+            WORKFILE_FORMAT_V6, WORKFILE_FORMAT_V7):
         fmt = value.get("format")
         return _parse_v3(value, v4=fmt == WORKFILE_FORMAT_V4,
-                         v5=fmt in (WORKFILE_FORMAT_V5, WORKFILE_FORMAT_V6),
-                         v6=fmt == WORKFILE_FORMAT_V6)
+                         v5=fmt in (WORKFILE_FORMAT_V5, WORKFILE_FORMAT_V6, WORKFILE_FORMAT_V7),
+                         v6=fmt in (WORKFILE_FORMAT_V6, WORKFILE_FORMAT_V7),
+                         v7=fmt == WORKFILE_FORMAT_V7)
     # Every other input gets the v2 reader's result, starting with its own 1 MiB check.
     if size > MAX_WORKFILE_BYTES:
         raise _too_large()
@@ -1467,6 +1574,22 @@ def _order_paragraph_protection(entries: Any) -> list[dict[str, Any]]:
              "direction": entry["direction"]} for entry in entries or ()]
 
 
+def _order_entity_profiles(entries: Any) -> list[dict[str, Any]]:
+    """Rebuild v7 profiles from their whitelist, in the SPEC's key order."""
+    if not isinstance(entries, (list, tuple)):
+        raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
+    ordered: list[dict[str, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
+        try:
+            ordered.append({"name": entry["name"], "rendering": entry["rendering"],
+                            "pronoun": entry["pronoun"], "address": entry["address"]})
+        except KeyError as exc:
+            raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT) from exc
+    return ordered
+
+
 def _v1_v2_content(payload: Mapping[str, Any], value: dict[str, Any]) -> str:
     """v1 bytes without semantic data; otherwise v2, dropping the oldest semantic
     history snapshot until the file fits 1 MiB. Decisions are never dropped."""
@@ -1511,12 +1634,13 @@ def _v1v2_legacy_fits(value: Mapping[str, Any]) -> bool:
 
 
 def _v3_content(payload: Mapping[str, Any], value: dict[str, Any], *, v5: bool = False,
-                v6: bool = False) -> str:
-    """Minified canonical v3 to v6 bytes. Without ``v5``/``v6``, the lowest of
-    v3 and v4 that holds the payload; v5 appends ``review_features`` last; v6
-    appends ``format_envelope`` and ``paragraph_protection`` after it. Only the
-    oldest semantic history snapshots are dropped, and only while the file is
-    over 44 MiB; a file still too large fails."""
+                v6: bool = False, v7: bool = False) -> str:
+    """Minified canonical v3 to v7 bytes. Without ``v5``/``v6``/``v7``, the
+    lowest of v3 and v4 that holds the payload; v5 appends ``review_features``
+    last; v6 appends ``format_envelope`` and ``paragraph_protection`` after it;
+    v7 appends ``entity_profiles`` last. Only the oldest semantic history
+    snapshots are dropped, and only while the file is over 44 MiB; a file still
+    too large fails."""
     decisions = list(payload.get("semantic_decisions") or [])
     snapshots = list(payload.get("semantic_history") or [])[-MAX_SEMANTIC_HISTORY:]
     texts = _semantic_texts_needed(payload)
@@ -1547,7 +1671,7 @@ def _v3_content(payload: Mapping[str, Any], value: dict[str, Any], *, v5: bool =
         )
         for r in records
     )
-    fmt = (WORKFILE_FORMAT_V6 if v6 else WORKFILE_FORMAT_V5 if v5
+    fmt = (WORKFILE_FORMAT_V7 if v7 else WORKFILE_FORMAT_V6 if v6 else WORKFILE_FORMAT_V5 if v5
            else WORKFILE_FORMAT_V3 if v3_compatible else WORKFILE_FORMAT_V4)
     if fmt != WORKFILE_FORMAT_V3 and isinstance(value.get("history"), list):
         value = {**value, "history": _order_document_history(value["history"])}
@@ -1555,6 +1679,8 @@ def _v3_content(payload: Mapping[str, Any], value: dict[str, Any], *, v5: bool =
     if v6:
         tail["format_envelope"] = _order_format_envelope(payload.get("format_envelope"))
         tail["paragraph_protection"] = _order_paragraph_protection(payload.get("paragraph_protection"))
+    if v7:
+        tail["entity_profiles"] = _order_entity_profiles(payload.get("entity_profiles"))
 
     def write(history: list) -> str:
         return _minify({"format": fmt, **value, "semantic_decisions": decisions,
@@ -1614,6 +1740,20 @@ def with_file_features(payload: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _needs_v7(payload: Mapping[str, Any]) -> bool:
+    """At least one entity profile: what only v7 holds.
+
+    An absent key and ``[]`` take the lower path. Any other value - an explicit
+    ``None`` included - is refused, never dropped (v7 SPEC "Writing" 2).
+    """
+    if "entity_profiles" not in payload:
+        return False
+    profiles = payload["entity_profiles"]
+    if not isinstance(profiles, (list, tuple)):
+        raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
+    return bool(profiles)
+
+
 def _needs_v6(payload: Mapping[str, Any]) -> bool:
     """A format envelope or at least one protected paragraph: what only v6 holds."""
     return payload.get("format_envelope") is not None or bool(payload.get("paragraph_protection"))
@@ -1629,10 +1769,11 @@ def _needs_v5(payload: Mapping[str, Any]) -> bool:
 
 
 def serialize_workfile(payload: Mapping[str, Any]) -> str:
-    """The lowest format that holds the payload (v6, v5, then v1/v2 -> v3 -> v4).
+    """The lowest format that holds the payload (v7, v6, v5, then v1/v2 -> v3 -> v4).
 
     0) The file's ``review_features`` is set first (``with_file_features``).
-    1) A format envelope or protected paragraphs -> v6.
+    1) Non-empty entity profiles -> v7.
+    2) A format envelope or protected paragraphs -> v6.
     2) v5 when the features are not empty or a record carries
        ``segmentation-v1-gaps``.
     3) ``v1v2_compatible`` (no segment records/history, <= 32 choices/findings/
@@ -1646,6 +1787,10 @@ def serialize_workfile(payload: Mapping[str, Any]) -> str:
         payload = with_file_features(payload)
         value = {key: payload[key] for key in ("source", "target", "direction", "alignments", "choices")}
         value["history"] = list(payload["history"])[-MAX_HISTORY:]
+        if _needs_v7(payload):
+            content = _v3_content(payload, value, v5=True, v6=True, v7=True)
+            parse_workfile(content)
+            return content
         if _needs_v6(payload):
             content = _v3_content(payload, value, v5=True, v6=True)
             parse_workfile(content)
@@ -1670,7 +1815,7 @@ def serialize_workfile(payload: Mapping[str, Any]) -> str:
 
 
 def semantic_payload_fits(payload: Mapping[str, Any]) -> bool:
-    """Whether the payload can be saved: valid and within the file limit (44 MiB in v3 to v6)."""
+    """Whether the payload can be saved: valid and within the file limit (44 MiB in v3 to v7)."""
     try:
         serialize_workfile(payload)
     except WorkfileError:

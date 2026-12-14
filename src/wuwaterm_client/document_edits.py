@@ -6,7 +6,8 @@ themselves are methods there, because an edit must commit through the same
 payload and the same semantic session a run does.
 
 A *draft* is what undo and redo restore: the editable keys of the manuscript,
-the semantic decisions, the v6 paragraph protection, and - by reference, as
+the semantic decisions, the v6 paragraph protection, the v7 entity
+profiles, and - by reference, as
 the payload holds them - the long-mode parts (``segment_records``). Reports,
 the saved baseline and the path are deliberately not part of it: undoing an
 edit must never erase a report added afterwards or undo a save.
@@ -86,11 +87,14 @@ def normalize_semantic(payload: dict) -> dict:
 
 def draft_of(payload: Mapping[str, Any]) -> dict[str, Any]:
     """The undoable draft of ``payload``: editable keys and decisions copied,
-    the long-mode parts shared by reference. Paragraph protection is carried
-    too (it is document state v6 changes), while review keys stay without it."""
+    the long-mode parts shared by reference. Paragraph protection and entity
+    profiles are carried too (document state v6 and v7 change), while review
+    keys stay without them."""
     value = {key: payload[key] for key in DRAFT_KEYS}
     if payload.get("paragraph_protection"):
         value["paragraph_protection"] = payload["paragraph_protection"]
+    if payload.get("entity_profiles"):
+        value["entity_profiles"] = payload["entity_profiles"]
     # Decisions are part of the draft, so undo and redo take them back too.
     value["semantic_decisions"] = payload.get("semantic_decisions", [])
     value = copy.deepcopy(value)
@@ -110,6 +114,10 @@ def restore_draft_into(payload: dict[str, Any], value: Mapping[str, Any]) -> Non
     payload.update(value)
     if "paragraph_protection" not in value:
         payload.pop("paragraph_protection", None)
+    if not value.get("entity_profiles"):
+        # An empty list and an absent key are the same file state: only a
+        # non-empty list is kept, so clearing profiles is never a phantom edit.
+        payload.pop("entity_profiles", None)
     payload["semantic_decisions"] = decisions
     payload.setdefault("semantic_history", [])
     payload.setdefault("semantic_texts", [])
