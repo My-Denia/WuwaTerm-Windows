@@ -239,7 +239,8 @@ _EMPTY_OFFICIAL_INDEX = OfficialTermIndex(by_direction={"en": {}, "zh": {}}, ter
 
 
 def _collision_key(surface: str) -> str:
-    return clean_control_text(surface).strip().lower()
+    nfkc = unicodedata.normalize("NFKC", clean_control_text(surface))
+    return _WHITESPACE_RUN_RE.sub(" ", nfkc).strip().casefold()
 
 
 def build_official_term_index(
@@ -272,23 +273,23 @@ def build_official_term_index(
             source=source,
             direction=direction if direction in ("en", "zh") else None,
         )
-        pair_key = (zh.lower(), en.lower(), source.lower())
+        pair_key = (_collision_key(zh), _collision_key(en), _collision_key(source))
         if pair_key not in seen_pairs:
             seen_pairs.add(pair_key)
             deduped.append(term)
         if zh:
-            k = zh.lower()
+            k = _collision_key(zh)
             prev = en_map.get(k)
             if prev is None or (not prev.en and en):
                 en_map[k] = term
         if en:
-            k = en.lower()
+            k = _collision_key(en)
             prev = zh_map.get(k)
             if prev is None or (not prev.zh and zh):
                 zh_map[k] = term
         if source and term.direction in ("en", "zh"):
             target_map = en_map if term.direction == "en" else zh_map
-            k = source.lower()
+            k = _collision_key(source)
             if k not in target_map:
                 target_map[k] = term
 
@@ -387,10 +388,10 @@ def collect_session_official_terms(
             en = str(_attr_or_key(item, "en", "") or "")
             direction: str | None = None
             if src:
-                lower = src.lower()
-                if zh and lower == zh.strip().lower():
+                lower = _collision_key(src)
+                if zh and lower == _collision_key(zh):
                     direction = "en"
-                elif en and lower == en.strip().lower():
+                elif en and lower == _collision_key(en):
                     direction = "zh"
                 else:
                     direction = "en" if _has_han(src) else "zh"
@@ -1593,9 +1594,6 @@ def _evaluate_personal_rule_segment(
         return "not_applicable"
     if has_surface_match(seg_item.target, rule.expected_target):
         return "satisfied"
-    if rule.entry_kind == "do_not_translate" and rule.raw_target != rule.source:
-        if has_surface_match(seg_item.target, rule.raw_target):
-            return "satisfied"
     return "drifted"
 
 
@@ -1889,10 +1887,6 @@ def plan_consistency_propagation(
 
     corpus = _collect_extracted_corpus(segments, direction)
     replacement = live_rule.expected_target
-    doc_observed = [
-        cand for cand in corpus.doc_observed_renderings.get(live_rule.source_key, ())
-        if normalize_target_key(cand) != live_rule.expected_key
-    ]
 
     for seg_item in segments:
         if allowed_segs is not None and seg_item.index not in allowed_segs:
@@ -1918,13 +1912,6 @@ def plan_consistency_propagation(
             old_surface = seg_observed[0]
         elif live_rule.source_key != live_rule.expected_key and has_surface_match(seg_item.target, live_rule.source):
             old_surface = live_rule.source
-        elif doc_observed:
-            matching_doc = [c for c in doc_observed if has_surface_match(seg_item.target, c)]
-            if len(matching_doc) > 1:
-                skipped_segments.append(ConsistencySkippedSegment(seg_item.index, "ambiguous"))
-                continue
-            if len(matching_doc) == 1:
-                old_surface = matching_doc[0]
 
         if not old_surface:
             skipped_segments.append(ConsistencySkippedSegment(seg_item.index, "not_found"))

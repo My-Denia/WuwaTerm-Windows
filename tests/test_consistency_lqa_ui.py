@@ -1,6 +1,8 @@
 """Qt UI integration tests for consistency LQA card and official-term collision hints."""
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 
@@ -9,6 +11,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
 
 from wuwaterm_client import consistency_lqa as clqa  # noqa: E402
+from wuwaterm_client import local_core_client as lcc  # noqa: E402
 from wuwaterm_client import strings  # noqa: E402
 from wuwaterm_client import termbase as tb  # noqa: E402
 from wuwaterm_client.api import ApiClient, TermMatch  # noqa: E402
@@ -104,9 +107,6 @@ def test_terms_view_lookup_matches_feed_manuscript_official_collision_hints(qapp
     monkeypatch.setenv("APPDATA", str(tmp_path))
     win = MainWindow(config=ClientConfig())
     try:
-        win.terms_view.official_matches_updated.emit(
-            (TermMatch(zh="共鸣回路", en="Forte Circuit", category="core_term", score=1.0, reason="exact"),)
-        )
         win.manuscript_view._termbase_store.add(
             source="共鸣回路",
             target="共鸣回路（测试）",
@@ -117,11 +117,189 @@ def test_terms_view_lookup_matches_feed_manuscript_official_collision_hints(qapp
         payload = empty_workfile()
         payload.update(source=src, target="Forte Circuit", direction="en")
         win.manuscript_view._replace_document(payload, None)
-        win.manuscript_view._refresh_my_terms()
+        win.terms_view.official_matches_updated.emit(
+            (TermMatch(zh="共鸣回路", en="Forte Circuit", category="core_term", score=1.0, reason="exact"),)
+        )
         hit_texts = "\n".join(win.manuscript_view.my_terms.hit_texts())
         assert "Forte Circuit" in hit_texts
         assert strings.TERMBASE_OFFICIAL_COLLISION_BADGE in hit_texts
+
+        # Switching or clearing the manuscript must clear stale lookup_official_matches.
+        payload2 = empty_workfile()
+        payload2.update(source=src, target="Other", direction="en")
+        win.manuscript_view._replace_document(payload2, None)
+        assert win.manuscript_view._lookup_official_matches == ()
+        win.manuscript_view._refresh_my_terms()
+        cleared_hits = "\n".join(win.manuscript_view.my_terms.hit_texts())
+        assert strings.TERMBASE_OFFICIAL_COLLISION_BADGE not in cleared_hits
     finally:
         win.manuscript_view.cancel_background_work(clear_recovery_draft=True)
         win.hide()
         win.deleteLater()
+
+
+def test_my_terms_refresh_coalesces_into_single_panel_rebuild(qapp, tmp_path, monkeypatch) -> None:
+    store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-14T00:00:00Z")
+    store.add(source="星声", target="Astrite", direction="en", kind="preferred_term")
+    view = ManuscriptView(_dummy_client(), termbase_store=store)
+    try:
+        payload = empty_workfile()
+        payload.update(source="星声", target="Astrite", direction="en")
+        view._replace_document(payload, None)
+        calls = 0
+        original = view.my_terms.refresh
+
+        def counted_refresh() -> None:
+            nonlocal calls
+            calls += 1
+            original()
+
+        monkeypatch.setattr(view.my_terms, "refresh", counted_refresh)
+        view._refresh_my_terms()
+        assert calls == 1
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+def test_local_core_lookup_official_collisions_prefers_established_and_folds_whitespace() -> None:
+    from wuwaterm.lookup import LookupCandidate, LookupResult, TermEntry
+
+    class _FakeService:
+        def lookup_exact(self, query: str, limit: int = 5) -> LookupResult:
+            assert limit > 100
+            if query.replace(" ", "").casefold() == "fortecircuit":
+                return LookupResult(
+                    query=query,
+                    exact=True,
+                    candidates=(
+                        LookupCandidate(
+                            entry=TermEntry(
+                                id=1,
+                                category="proper_noun",
+                                source_file="derived.json",
+                                source_id="tier-base:1",
+                                text_key="tier_base_1",
+                                zh="派生回路",
+                                en="Forte Circuit",
+                                pinyin="paishenghuilu",
+                                pinyin_abbrev="pshl",
+                            ),
+                            score=100.0,
+                            reason="exact",
+                        ),
+                        LookupCandidate(
+                            entry=TermEntry(
+                                id=2,
+                                category="proper_noun",
+                                source_file="RoleInfo.json",
+                                source_id="row:2",
+                                text_key="role_2",
+                                zh="共鸣回路",
+                                en="Forte Circuit",
+                                pinyin="gongminghuilu",
+                                pinyin_abbrev="gmhl",
+                            ),
+                            score=100.0,
+                            reason="exact",
+                        ),
+                    ),
+                )
+            return LookupResult(query=query, exact=False, candidates=())
+
+    hits = lcc._lookup_official_collisions_sync(
+        _FakeService(),
+        (("Forte  Circuit", "zh"), ("Unknown Term", "zh")),
+    )
+    assert hits == {
+        ("Forte  Circuit", "zh"): {
+            "zh": "共鸣回路",
+            "en": "Forte Circuit",
+            "source": "Forte  Circuit",
+            "direction": "zh",
+        }
+    }
+
+
+def test_manuscript_view_async_official_collision_cache_and_stale_guard(qapp, tmp_path) -> None:
+    store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-14T00:00:00Z")
+    store.add(source="Forte  Circuit", target="强力回路", direction="zh", kind="preferred_term")
+
+    class _FakeBatchClient:
+        def __init__(self) -> None:
+            self.is_configured = True
+            self.dictionary_revision = "rev-1"
+            self.calls: list[tuple[tuple[str, str], ...]] = []
+            self.gate: asyncio.Event | None = None
+            self.zh_label = "共鸣回路"
+
+        async def lookup_official_collisions(self, queries):
+            self.calls.append(tuple(queries))
+            rev = self.dictionary_revision
+            zh_val = self.zh_label
+            if self.gate is not None:
+                await self.gate.wait()
+            hits = {
+                (src, d): {"zh": zh_val, "en": "Forte Circuit", "source": src, "direction": d}
+                for src, d in queries
+                if "forte" in src.lower() and d == "zh"
+            }
+            return rev, hits
+
+    client = _FakeBatchClient()
+    view = ManuscriptView(client, termbase_store=store)
+
+    async def _run() -> None:
+        try:
+            payload = empty_workfile()
+            payload.update(source="Forte  Circuit", target="共鸣回路", direction="zh")
+            view._replace_document(payload, None)
+            view._refresh_my_terms()
+            if view._official_collision_task is not None:
+                await view._official_collision_task
+            assert len(client.calls) == 1
+            hit_texts = "\n".join(view.my_terms.hit_texts())
+            assert "共鸣回路" in hit_texts
+            assert strings.TERMBASE_OFFICIAL_COLLISION_BADGE in hit_texts
+
+            # Folded whitespace variant hits the same cached revision without a new batch call
+            store.add(source="Forte Circuit", target="另一译法", direction="zh", kind="preferred_term")
+            view._refresh_my_terms()
+            assert view._official_collision_task is None
+            assert len(client.calls) == 1
+
+            # Revision change clears cache and rejects stale in-flight response
+            client.gate = asyncio.Event()
+            client.dictionary_revision = "rev-2"
+            client.zh_label = "STALE-REV"
+            view._refresh_my_terms()
+            in_flight = view._official_collision_task
+            assert in_flight is not None
+            client.dictionary_revision = "rev-3"
+            client.zh_label = "共鸣回路-v3"
+            client.gate.set()
+            await in_flight
+            assert ("forte circuit", "zh") not in view._official_collision_cache
+
+            # Switching manuscript while an async batch is in flight cancels/ignores stale completion
+            client.gate = asyncio.Event()
+            client.zh_label = "STALE-DOC"
+            view._refresh_my_terms()
+            in_flight_doc = view._official_collision_task
+            assert in_flight_doc is not None
+            await asyncio.sleep(0)
+            client.zh_label = "共鸣回路-fresh"
+            payload2 = empty_workfile()
+            payload2.update(source="Other text", target="其他文本", direction="zh")
+            view._replace_document(payload2, None)
+            client.gate.set()
+            await in_flight_doc
+            if view._official_collision_task is not None:
+                await view._official_collision_task
+            cached = view._official_collision_cache.get(("forte circuit", "zh"))
+            assert cached is None or cached.zh != "STALE-DOC"
+        finally:
+            view.cancel_background_work(clear_recovery_draft=True)
+            view.close()
+
+    asyncio.run(_run())

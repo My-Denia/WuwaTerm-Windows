@@ -13,10 +13,10 @@ one write a run cannot do itself, the editor's own translation edit.
 """
 from __future__ import annotations
 
+import asyncio
 import bisect
 import contextlib
 import copy
-import sqlite3
 from collections.abc import Hashable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -38,6 +38,7 @@ from .. import structured_formats as sf
 from .. import translation_memory as tm
 from ..api import DictionaryIdentityResult, MetaResult
 from ..config import MAX_PANEL_WIDTH, MIN_PANEL_WIDTH
+from ..errors import ClientError
 from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
 from ..document_controller import (
@@ -358,7 +359,13 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._lookup_official_matches: tuple = ()
         self._consistency_scan: clqa.ConsistencyScanResult = clqa.EMPTY_CONSISTENCY_SCAN
         self._consistency_feedback: str = ""
-        self._official_terms_db_cache: tuple[str, str | None, dict[tuple[str, str], clqa.KnownOfficialTerm | None]] | None = None
+        self._official_collision_revision: str | None = None
+        self._official_collision_cache: dict[tuple[str, str], clqa.KnownOfficialTerm | None] = {}
+        self._official_collision_pending: set[tuple[str, str]] = set()
+        self._official_collision_extra_queries: dict[tuple[str, str], str] = {}
+        self._official_collision_task: asyncio.Task[Any] | None = None
+        self._official_collision_generation: int = 0
+        self._active_termbase_dialog: TermbaseDialog | None = None
 
     def _build_editors(self) -> None:
         """The two texts, their scroll pairing and the caret-follow timer."""
@@ -3554,6 +3561,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._cancel_pending()
         self._stop_semantic()
         self._stop_translation()
+        self._cancel_official_collision_work()
         # A Layer 1 check or repair preview in flight would otherwise answer into a closed view.
         self._controller.cancel_structure_check()
         self._controller.cancel_repair_preview()
@@ -4041,68 +4049,208 @@ class ManuscriptView(TermReportMixin, QWidget):
         if hasattr(self, "my_terms"):
             self._refresh_my_terms()
 
-    def _lookup_local_official_term(self, source: str, direction: str) -> clqa.KnownOfficialTerm | None:
-        clean_source = source.strip()
-        if not clean_source or direction not in ("en", "zh"):
-            return None
+    def _current_official_revision(self) -> tuple[bool, str | None]:
+        lookup_fn = getattr(self._api_client, "lookup_official_collisions", None)
+        if not callable(lookup_fn):
+            return False, None
         bootstrap = getattr(self._api_client, "bootstrap", None)
-        if bootstrap is None or not callable(getattr(bootstrap, "snapshot", None)):
-            return None
-        snap = bootstrap.snapshot()
-        terms_db = getattr(snap, "terms_db", None)
-        if terms_db is None or not Path(terms_db).is_file():
-            return None
-        revision = getattr(snap, "revision", None)
-        cache_key = (clean_source.lower(), direction)
-        if (
-            self._official_terms_db_cache is not None
-            and self._official_terms_db_cache[0] == str(terms_db)
-            and self._official_terms_db_cache[1] == revision
-            and cache_key in self._official_terms_db_cache[2]
-        ):
-            return self._official_terms_db_cache[2][cache_key]
-        if (
-            self._official_terms_db_cache is None
-            or self._official_terms_db_cache[0] != str(terms_db)
-            or self._official_terms_db_cache[1] != revision
-        ):
-            self._official_terms_db_cache = (str(terms_db), revision, {})
-        norm_fn = None
-        with contextlib.suppress(ImportError):
-            from wuwaterm.normalize import normalize_text as norm_fn
-        norm_query = norm_fn(clean_source) if callable(norm_fn) else clean_source.lower()
-        col = "zh_norm" if direction == "en" else "en_norm"
-        hit: clqa.KnownOfficialTerm | None = None
-        try:
-            with contextlib.closing(sqlite3.connect(f"file:{terms_db}?mode=ro", uri=True)) as conn:
-                row = conn.execute(
-                    f"SELECT zh, en FROM terms WHERE {col} = ? ORDER BY priority ASC LIMIT 1",
-                    (norm_query,),
-                ).fetchone()
-                if row is not None:
-                    hit = clqa.KnownOfficialTerm(
-                        zh=str(row[0] or ""),
-                        en=str(row[1] or ""),
-                        source=clean_source,
-                        direction=direction,
-                    )
-        except (sqlite3.Error, OSError):
-            hit = None
-        self._official_terms_db_cache[2][cache_key] = hit
-        return hit
+        if bootstrap is not None and callable(getattr(bootstrap, "snapshot", None)):
+            snap = bootstrap.snapshot()
+            revision = getattr(snap, "revision", None)
+            if not getattr(snap, "terms_ready", True):
+                return False, revision
+            return True, revision
+        return True, getattr(self._api_client, "dictionary_revision", None)
 
-    def _collect_official_terms(self, personal_entries=None) -> clqa.OfficialTermIndex:
-        reports = list(self._payload.get("history") or ())
-        if self._report is not None:
-            reports.append({"direction": self._payload.get("direction"), "report": self._report})
-        extra_terms: list[clqa.KnownOfficialTerm] = []
+    def _cancel_official_collision_work(self) -> None:
+        self._official_collision_generation += 1
+        self._official_collision_pending.clear()
+        task = self._official_collision_task
+        self._official_collision_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _sync_official_collision_revision(self) -> tuple[bool, str | None]:
+        ready, revision = self._current_official_revision()
+        if revision != self._official_collision_revision:
+            self._official_collision_revision = revision
+            self._official_collision_cache.clear()
+            self._cancel_official_collision_work()
+        return ready, revision
+
+    def _cached_official_collision(self, source: str, direction: str) -> clqa.KnownOfficialTerm | None:
+        ready, _ = self._sync_official_collision_revision()
+        if not ready or direction not in ("en", "zh"):
+            return None
+        key = clqa._collision_key(source)
+        if not key:
+            return None
+        return self._official_collision_cache.get((key, direction))
+
+    def _collect_pending_collision_queries(self, personal_entries=None) -> list[tuple[str, str]]:
+        seen: set[tuple[str, str]] = set()
+        pending: list[tuple[str, str]] = []
         for entry in personal_entries or ():
             src = entry.get("source") if isinstance(entry, Mapping) else getattr(entry, "source", "")
             direction = entry.get("direction") if isinstance(entry, Mapping) else getattr(entry, "direction", "")
-            if src and direction in ("en", "zh"):
-                local_hit = self._lookup_local_official_term(str(src), str(direction))
-                if local_hit is not None:
-                    extra_terms.append(local_hit)
+            clean_source = str(src or "").strip()
+            key = clqa._collision_key(clean_source)
+            if not key or direction not in ("en", "zh"):
+                continue
+            cache_key = (key, str(direction))
+            if (
+                cache_key in seen
+                or cache_key in self._official_collision_cache
+                or cache_key in self._official_collision_pending
+            ):
+                continue
+            seen.add(cache_key)
+            pending.append((clean_source, str(direction)))
+        for (key, direction), clean_source in self._official_collision_extra_queries.items():
+            if (
+                (key, direction) in seen
+                or (key, direction) in self._official_collision_cache
+                or (key, direction) in self._official_collision_pending
+            ):
+                continue
+            seen.add((key, direction))
+            pending.append((clean_source, direction))
+        return pending
+
+    def _request_official_collision(self, source: str, direction: str) -> None:
+        clean_source = source.strip()
+        key = clqa._collision_key(clean_source)
+        if not key or direction not in ("en", "zh"):
+            return
+        ready, revision = self._sync_official_collision_revision()
+        if not ready:
+            return
+        cache_key = (key, direction)
+        if cache_key in self._official_collision_cache or cache_key in self._official_collision_pending:
+            return
+        self._official_collision_extra_queries[cache_key] = clean_source
+        self._schedule_official_collision_batch(revision, ((clean_source, direction),))
+
+    def _schedule_official_collision_batch(
+        self,
+        expected_revision: str | None,
+        candidate_queries: Sequence[tuple[str, str]],
+    ) -> None:
+        lookup_fn = getattr(self._api_client, "lookup_official_collisions", None)
+        if not callable(lookup_fn) or not candidate_queries:
+            return
+        if self._official_collision_task is not None and not self._official_collision_task.done():
+            return
+        missing: list[tuple[str, str]] = []
+        pending_keys: set[tuple[str, str]] = set()
+        for raw_source, direction in candidate_queries:
+            clean_source = str(raw_source or "").strip()
+            key = clqa._collision_key(clean_source)
+            if not key or direction not in ("en", "zh"):
+                continue
+            cache_key = (key, direction)
+            if (
+                cache_key in pending_keys
+                or cache_key in self._official_collision_cache
+                or cache_key in self._official_collision_pending
+            ):
+                continue
+            pending_keys.add(cache_key)
+            missing.append((clean_source, direction))
+        if not missing:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._official_collision_pending.update(pending_keys)
+        expected_generation = self._official_collision_generation
+
+        async def _run() -> None:
+            try:
+                returned_revision, hits = await lookup_fn(tuple(missing))
+            except (asyncio.CancelledError, ClientError, OSError):
+                return
+            finally:
+                if self._official_collision_generation == expected_generation:
+                    self._official_collision_pending.difference_update(pending_keys)
+                    if self._official_collision_task is task:
+                        self._official_collision_task = None
+            if self._official_collision_generation != expected_generation:
+                return
+            now_ready, now_revision = self._current_official_revision()
+            if not now_ready or now_revision != expected_revision:
+                return
+            if returned_revision is not None and returned_revision != expected_revision:
+                return
+            changed = False
+            for clean_source, direction in missing:
+                key = clqa._collision_key(clean_source)
+                if not key:
+                    continue
+                cache_key = (key, direction)
+                self._official_collision_extra_queries.pop(cache_key, None)
+                raw_hit = hits.get((clean_source, direction))
+                if isinstance(raw_hit, clqa.KnownOfficialTerm):
+                    cached_hit: clqa.KnownOfficialTerm | None = raw_hit
+                elif isinstance(raw_hit, Mapping):
+                    cached_hit = clqa.KnownOfficialTerm(
+                        zh=str(raw_hit.get("zh") or ""),
+                        en=str(raw_hit.get("en") or ""),
+                        source=str(raw_hit.get("source") or clean_source),
+                        direction=direction,
+                    )
+                else:
+                    cached_hit = None
+                if (
+                    cache_key not in self._official_collision_cache
+                    or self._official_collision_cache.get(cache_key) != cached_hit
+                ):
+                    self._official_collision_cache[cache_key] = cached_hit
+                    changed = True
+            if changed:
+                self._on_official_collision_cache_updated()
+            personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
+            follow_up = self._collect_pending_collision_queries(personal_entries)
+            if follow_up:
+                self._schedule_official_collision_batch(expected_revision, follow_up)
+
+        task = loop.create_task(_run())
+        self._official_collision_task = task
+
+    def _on_official_collision_cache_updated(self) -> None:
+        personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
+        official = self._collect_official_terms(personal_entries, schedule=False)
+        if hasattr(self, "my_terms"):
+            self.my_terms.set_context_and_official_terms(
+                self._payload["source"],
+                self._payload["direction"],
+                official,
+                self._cached_official_collision,
+            )
+        self._refresh_consistency_lqa(official=official, schedule_lookup=False)
+        if self._active_termbase_dialog is not None:
+            self._active_termbase_dialog.set_official_terms(official, self._cached_official_collision)
+
+    def _collect_official_terms(
+        self,
+        personal_entries=None,
+        *,
+        schedule: bool = True,
+    ) -> clqa.OfficialTermIndex:
+        reports = list(self._payload.get("history") or ())
+        if self._report is not None:
+            reports.append({"direction": self._payload.get("direction"), "report": self._report})
+        ready, revision = self._sync_official_collision_revision()
+        extra_terms: list[clqa.KnownOfficialTerm] = []
+        if ready:
+            for cached_hit in self._official_collision_cache.values():
+                if cached_hit is not None:
+                    extra_terms.append(cached_hit)
+            if schedule:
+                pending = self._collect_pending_collision_queries(personal_entries)
+                if pending:
+                    self._schedule_official_collision_batch(revision, pending)
         return clqa.collect_session_official_terms(
             reports=reports,
             segments=self._payload.get("segments"),
@@ -4112,11 +4260,17 @@ class ManuscriptView(TermReportMixin, QWidget):
             extra_terms=extra_terms,
         )
 
-    def _refresh_consistency_lqa(self) -> None:
+    def _refresh_consistency_lqa(
+        self,
+        *,
+        official: clqa.OfficialTermIndex | None = None,
+        schedule_lookup: bool = True,
+    ) -> None:
         if not hasattr(self, "consistency_card"):
             return
         personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
-        official = self._collect_official_terms(personal_entries)
+        if official is None:
+            official = self._collect_official_terms(personal_entries, schedule=schedule_lookup)
         direction = self._payload.get("direction")
         if direction not in ("en", "zh"):
             scan = clqa.EMPTY_CONSISTENCY_SCAN
@@ -4186,6 +4340,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             official_terms=official,
             segment_prompt_refs=self._segment_prompt_refs,
             can_display=self.target_edit.can_display,
+            structured_envelope=self._workspace.structured,
             view_state=self._editor_state(),
         )
         if result.rejected:
@@ -4224,9 +4379,13 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._my_terms_timer.stop()
         personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
         official = self._collect_official_terms(personal_entries)
-        self.my_terms.set_official_terms(official, self._lookup_local_official_term)
-        self.my_terms.set_context(self._payload["source"], self._payload["direction"])
-        self._refresh_consistency_lqa()
+        self.my_terms.set_context_and_official_terms(
+            self._payload["source"],
+            self._payload["direction"],
+            official,
+            self._cached_official_collision,
+        )
+        self._refresh_consistency_lqa(official=official, schedule_lookup=False)
 
     def show_termbase_dialog(
         self,
@@ -4245,7 +4404,8 @@ class ManuscriptView(TermReportMixin, QWidget):
             self._termbase_store,
             self,
             official_terms=official,
-            official_lookup=self._lookup_local_official_term,
+            official_lookup=self._cached_official_collision,
+            official_query_requester=self._request_official_collision,
         )
         if source or target or direction is not None or kind is not None or note:
             dialog.prefill(
@@ -4259,7 +4419,13 @@ class ManuscriptView(TermReportMixin, QWidget):
         # (its target entry may have moved); drop the bar before refreshing.
         dialog.changed.connect(self._hide_tm_promote_bar)
         dialog.changed.connect(self._refresh_my_terms)
-        dialog.exec()
+        self._active_termbase_dialog = dialog
+        try:
+            dialog.exec()
+        finally:
+            if self._active_termbase_dialog is dialog:
+                self._active_termbase_dialog = None
+            self._official_collision_extra_queries.clear()
         self._refresh_my_terms()
 
     # -- translation memory (confirmed pairs, a reference) --------------------
@@ -5358,6 +5524,9 @@ class ManuscriptView(TermReportMixin, QWidget):
         else:
             self._search_controller.clear()
         self._refresh_conflicts()
+        self._lookup_official_matches = ()
+        self._official_collision_extra_queries.clear()
+        self._cancel_official_collision_work()
         self._set_payload(value)
         # Opening or clearing a document has not moved the caret: cancel the
         # follow timer started by _set_payload so a restored progress.current

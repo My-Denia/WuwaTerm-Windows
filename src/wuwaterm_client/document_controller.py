@@ -23,6 +23,7 @@ from . import segment_records as sr
 from . import semantic
 from . import semantic_session as sessions
 from . import structure
+from . import structured_formats as sf
 from . import targeted_review as tr
 from . import translation_memory as tm
 from .document.alignment_state import AlignmentState
@@ -767,6 +768,7 @@ class DocumentRunController:
         official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, Any]] | None = None,
         segment_prompt_refs: Mapping[int, Any] | None = None,
         can_display: Callable[[str], bool] | None = None,
+        structured_envelope: sf.StructuredEnvelope | None = None,
         view_state: dict[str, Any] | None = None,
     ) -> tuple[clqa.ConsistencyPropagationResult, EditOutcome]:
         """Apply a deterministic cross-segment fix as one atomic undoable edit."""
@@ -810,7 +812,18 @@ class DocumentRunController:
                 ),
                 EditOutcome(),
             )
-        if can_display is not None and not can_display(applied.target):
+        if (
+            (can_display is not None and not can_display(applied.target))
+            or (
+                structured_envelope is not None
+                and not sf.validate_structured_target_slots(
+                    structured_envelope,
+                    applied.target,
+                    source_text=payload["source"],
+                    alignments=applied.remap.alignments,
+                )
+            )
+        ):
             return (
                 clqa.ConsistencyPropagationResult(
                     applied=0,

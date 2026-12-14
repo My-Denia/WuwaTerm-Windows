@@ -12,6 +12,7 @@ import pytest
 from wuwaterm_client import consistency_lqa as clqa
 from wuwaterm_client import document_controller as dc
 from wuwaterm_client import segment_records as sr
+from wuwaterm_client import structured_formats as sf
 from wuwaterm_client.manuscript import empty_workfile
 
 SRC = Path(clqa.__file__).parent
@@ -166,13 +167,13 @@ def test_personal_glossary_drift_word_boundaries_dnt_and_official_exclusion() ->
 def test_safe_propagation_skips_overlap_and_undoes_in_single_step_and_marks_dirty() -> None:
     source = "\n\n".join([
         "Yangyang: Hello.",
-        "Yangyang arrived.",
-        "Yangyang left.",
+        "Yangyang: Hurry.",
+        "Yangyang: Goodbye.",
     ])
     target = "\n\n".join([
         "秧秧：你好。",
-        "秧秧秧来了。",
-        "秧秧离开了。",
+        "秧秧：快点，秧秧。",
+        "秧秧：再见。",
     ])
     src_s = 0
     tgt_s = 0
@@ -200,8 +201,8 @@ def test_safe_propagation_skips_overlap_and_undoes_in_single_step_and_marks_dirt
     rules = [_entry("tb-yy", "Yangyang", "杨杨", direction="zh", kind="preferred_term")]
     history_before = len(controller.history.undo)
 
-    # Segment 0 (`秧秧：你好。`) and segment 2 (`秧秧离开了。`) update to `杨杨`;
-    # Segment 1 (`秧秧秧来了。`) has overlapping `秧秧` matches and is safely skipped as `ambiguous`.
+    # Segment 0 (`秧秧：你好。`) and segment 2 (`秧秧：再见。`) update to `杨杨`;
+    # Segment 1 (`秧秧：快点，秧秧。`) has multiple `秧秧` matches and is safely skipped as `ambiguous`.
     res, edit_outcome = controller.propagate_consistency_fix(
         clqa.ConsistencyPropagationRequest(
             kind="personal_glossary_drift",
@@ -218,7 +219,7 @@ def test_safe_propagation_skips_overlap_and_undoes_in_single_step_and_marks_dirt
     assert res.skipped == 1
     assert res.applied_segments == (0, 2)
     assert res.skipped_segments == (clqa.ConsistencySkippedSegment(1, "ambiguous"),)
-    assert controller.payload["target"] == "\n\n".join(["杨杨：你好。", "秧秧秧来了。", "杨杨离开了。"])
+    assert controller.payload["target"] == "\n\n".join(["杨杨：你好。", "秧秧：快点，秧秧。", "杨杨：再见。"])
     assert len(controller.history.undo) == history_before + 1
     # Touched segments 0 and 2 marked pending and removed from completed; untouched segment 1 remains done
     assert controller.payload["segments"][0]["status"] == "pending"
@@ -358,3 +359,115 @@ def test_session_official_terms_excludes_personal_memory_and_detects_collisions(
     assert hit_rev is not None and clqa.official_target_for_direction(hit_rev, "zh") == "星声"
     assert clqa.find_official_term_collision("Jinhsi", "zh", index) is not None
     assert clqa.find_official_term_collision("大保底", "en", index) is None
+
+
+def test_personal_glossary_propagation_skips_unanchored_segments_safely() -> None:
+    source = "Rose: Hello.\n\nRose picked a flower."
+    target = "玫瑰：你好。\n\n罗丝摘了一朵玫瑰。"
+    rules = [_entry("tb-rose", "Rose", "罗莎", direction="zh", kind="preferred_term")]
+
+    scan = clqa.scan_consistency_lqa(source, target, "zh", personal_terms=rules)
+    assert [(d.entry_id, d.segment_indices) for d in scan.glossary_drifts] == [("tb-rose", (0, 1))]
+
+    plan = clqa.plan_consistency_propagation(
+        source,
+        target,
+        "zh",
+        clqa.ConsistencyPropagationRequest(
+            kind="personal_glossary_drift",
+            source="Rose",
+            entry_id="tb-rose",
+            raw_target="罗莎",
+            expected_target="罗莎",
+            entry_kind="preferred_term",
+        ),
+        personal_terms=rules,
+    )
+    assert len(plan.patches) == 1
+    assert plan.applied_segments == (0,)
+    assert plan.skipped_segments == (clqa.ConsistencySkippedSegment(1, "not_found"),)
+
+    applied = clqa.apply_consistency_patches_to_draft(source, target, None, plan.patches)
+    assert applied.target == "罗莎：你好。\n\n罗丝摘了一朵玫瑰。"
+
+
+def test_dnt_rule_reports_drift_even_when_old_raw_target_appears() -> None:
+    source = "Rose: Hello."
+    target = "玫瑰：你好。"
+    rules = [_entry("tb-rose-dnt", "Rose", "玫瑰", direction="zh", kind="do_not_translate")]
+
+    scan = clqa.scan_consistency_lqa(source, target, "zh", personal_terms=rules)
+    assert [(d.entry_id, d.expected_target, d.segment_indices) for d in scan.glossary_drifts] == [
+        ("tb-rose-dnt", "Rose", (0,))
+    ]
+
+
+def test_official_collision_normalizes_nfkc_and_folded_whitespace() -> None:
+    index = clqa.build_official_term_index([clqa.KnownOfficialTerm(zh="共鸣回路", en="Forte Circuit")])
+    hit = clqa.find_official_term_collision("  Ｆｏｒｔｅ   Ｃｉｒｃｕｉｔ ", "zh", index)
+    assert hit is not None
+    assert clqa.official_target_for_direction(hit, "zh") == "共鸣回路"
+
+
+def test_structured_envelope_guards_slot_count_and_srt_blank_lines() -> None:
+    srt_parsed = sf.parse_srt("1\n00:00:01,000 --> 00:00:02,000\n秧秧：你好。\n\n2\n00:00:03,000 --> 00:00:04,000\n秧秧：再见。\n", "demo.srt")
+    csv_parsed = sf.parse_csv("source\n秧秧：你好。\n秧秧：再见。\n", "demo.csv")
+    json_parsed = sf.parse_structured_json('{"a": "秧秧：你好。", "b": "秧秧：再见。"}', "demo.json")
+
+    bad_target = "Line1\n\nLine2"
+    tgt = "Yanyang: Hello.\n\nYangyang: Goodbye."
+    bad_rules = [_entry("tb-bad-nl", "秧秧", bad_target, direction="en", kind="preferred_term")]
+    req = clqa.ConsistencyPropagationRequest(
+        kind="personal_glossary_drift",
+        source="秧秧",
+        entry_id="tb-bad-nl",
+        raw_target=bad_target,
+        expected_target=bad_target,
+        entry_kind="preferred_term",
+    )
+
+    for parsed in (srt_parsed, csv_parsed, json_parsed):
+        controller = _loaded_controller(parsed.source, tgt, "en")
+        res, edit_outcome = controller.propagate_consistency_fix(
+            req,
+            personal_terms=bad_rules,
+            structured_envelope=parsed.envelope,
+        )
+        assert res.rejected is True
+        assert edit_outcome.committed is False
+        assert controller.payload["target"] == tgt
+        assert len(controller.history.undo) == 0
+
+    # Explicit alignments keep segment count at 2, yet a blank line inside an SRT cue must still be rejected.
+    src_a, src_b = "秧秧：你好。", "秧秧：再见。"
+    tgt_a, tgt_b = "Yanyang: Hello.", "Yangyang: Goodbye."
+    alignments = [
+        {"source": {"start": 0, "end": len(src_a), "text": src_a}, "target": {"start": 0, "end": len(tgt_a), "text": tgt_a}},
+        {"source": {"start": len(src_a) + 2, "end": len(src_a) + 2 + len(src_b), "text": src_b}, "target": {"start": len(tgt_a) + 2, "end": len(tgt_a) + 2 + len(tgt_b), "text": tgt_b}},
+    ]
+    aligned_ctrl = _loaded_controller(srt_parsed.source, tgt, "en", alignments=alignments)
+    rej_aligned, edit_aligned = aligned_ctrl.propagate_consistency_fix(
+        req,
+        personal_terms=bad_rules,
+        structured_envelope=srt_parsed.envelope,
+    )
+    assert rej_aligned.rejected is True
+    assert edit_aligned.committed is False
+
+    # Single-newline replacement in SRT does not break subtitle cue blocks and commits cleanly.
+    ok_rules = [_entry("tb-ok-nl", "秧秧", "Line1\nLine2", direction="en", kind="preferred_term")]
+    ok_res, ok_edit = aligned_ctrl.propagate_consistency_fix(
+        clqa.ConsistencyPropagationRequest(
+            kind="personal_glossary_drift",
+            source="秧秧",
+            entry_id="tb-ok-nl",
+            raw_target="Line1\nLine2",
+            expected_target="Line1\nLine2",
+            entry_kind="preferred_term",
+        ),
+        personal_terms=ok_rules,
+        structured_envelope=srt_parsed.envelope,
+    )
+    assert ok_res.rejected is False
+    assert ok_edit.committed is True
+    assert ok_res.applied == 2

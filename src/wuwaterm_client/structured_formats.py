@@ -1254,6 +1254,33 @@ def _resolve_slots(
     return slots
 
 
+def validate_structured_target_slots(
+    envelope: StructuredEnvelope,
+    target_text: str,
+    *,
+    source_text: str | None = None,
+    alignments: list[Any] | None = None,
+) -> bool:
+    """Return True when ``target_text`` preserves ``envelope`` slots and SRT block boundaries."""
+    try:
+        resolved = _resolve_slots(
+            envelope,
+            target_text,
+            source_text=source_text,
+            alignments=alignments,
+        )
+    except StructuredFormatError:
+        return False
+    if isinstance(envelope, SrtEnvelope):
+        for slot in resolved:
+            if slot is None:
+                continue
+            normalized, _ = _normalize_newlines(slot)
+            if any(not line.strip() for line in normalized.split("\n")):
+                return False
+    return True
+
+
 def _take_slots(resolved: list[str | None], cursor: int, needed: int) -> tuple[list[str], int]:
     """``needed`` resolved slots from ``cursor``, and how many were untranslated."""
     taken: list[str] = []

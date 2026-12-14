@@ -226,6 +226,22 @@ class MyTermsPanel(QFrame):
         self._official_lookup = official_lookup
         self.refresh()
 
+    def set_context_and_official_terms(
+        self,
+        text: str,
+        direction: str,
+        official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, object]] | None,
+        official_lookup: Callable[[str, str], clqa.KnownOfficialTerm | None] | None = None,
+    ) -> None:
+        """Update context and official collision state together with a single panel rebuild."""
+        self._text = text
+        self._direction = direction if direction in tb.TERMBASE_DIRECTION_VALUES else "en"
+        self._official_terms = clqa.build_official_term_index(official_terms) if (
+            official_terms is not None and not isinstance(official_terms, clqa.OfficialTermIndex)
+        ) else official_terms
+        self._official_lookup = official_lookup
+        self.refresh()
+
     def _find_collision(self, source: str, direction: str) -> clqa.KnownOfficialTerm | None:
         hit = clqa.find_official_term_collision(source, direction, self._official_terms)
         if hit is not None:
@@ -325,6 +341,7 @@ class TermbaseDialog(QDialog):
         *,
         official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, object]] | None = None,
         official_lookup: Callable[[str, str], clqa.KnownOfficialTerm | None] | None = None,
+        official_query_requester: Callable[[str, str], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._store = store
@@ -333,6 +350,7 @@ class TermbaseDialog(QDialog):
             official_terms is not None and not isinstance(official_terms, clqa.OfficialTermIndex)
         ) else official_terms
         self._official_lookup = official_lookup
+        self._official_query_requester = official_query_requester
         self._colliding_entries: dict[str, str] = {}
         self.setWindowTitle(strings.TERMBASE_DIALOG_TITLE)
         self.resize(QSize(720, 640))
@@ -550,6 +568,8 @@ class TermbaseDialog(QDialog):
             self.form_collision_hint.setText(msg)
             self.form_collision_hint.show()
         else:
+            if source and direction in tb.TERMBASE_DIRECTION_VALUES and self._official_query_requester is not None:
+                self._official_query_requester(source, direction)
             self.form_collision_hint.clear()
             self.form_collision_hint.hide()
 
