@@ -42,6 +42,7 @@ from ..manuscript import (
     MAX_V4_CHOICES,
     WorkfileError,
     empty_workfile,
+    minimal_splice,
     recover_span,
     remap_paragraph_protection,
     sanitize_duplicate_choices,
@@ -181,39 +182,72 @@ class DocumentEditStore:
         after_target: str,
         edits: list[tuple[Any, ...]] | None,
         entries: list[dict[str, Any]],
+        *,
+        protect_touched: bool,
+        clear_protection: bool,
     ) -> None:
         """Carry v6 paragraph protection across a target edit.
 
-        A whole-document machine translation (the target replaced at once)
-        clears the list, as the v6 SPEC says. Any other edit remaps each
-        entry by paragraph content, never by a bare index, and protects a
-        touched paragraph only when the document needs protection at all
-        (it has a skeleton or an entry already).
+        ``clear_protection`` is set only by a whole-document machine
+        retranslation, which replaces the target: the v6 SPEC clears the list
+        then. Every other edit remaps each entry by paragraph content, never by
+        a bare index. ``protect_touched`` is set only by a person's edit, so a
+        touched paragraph becomes a manual protection; an automatic write
+        keeps only entries that were already protected.
         """
+        if clear_protection:
+            self.payload.pop("paragraph_protection", None)
+            return
         envelope = self.payload.get("format_envelope")
         if not entries and envelope is None:
             self.payload.pop("paragraph_protection", None)
             return
-        splice = None
-        whole = edits is None
-        if edits is not None:
-            target_edits = [item for item in edits if item[0] == "target"]
-            if len(target_edits) == 1:
-                _, start, old_end, new_length = target_edits[0]
-                splice = {"start": start, "old_end": old_end, "new_end": start + new_length}
-                whole = (start == 0 and old_end == len(before_target)
-                         and start + new_length == len(after_target))
-        if whole:
-            self.payload.pop("paragraph_protection", None)
-            return
-        protection = remap_paragraph_protection(
-            before_target, after_target, entries,
-            splice=splice, protect_touched=envelope is not None or bool(entries),
-        )
+        steps = self._protection_steps(before_target, after_target, edits)
+        if steps is None:
+            splice = minimal_splice(before_target, after_target)
+            if splice is None:
+                return
+            steps = [(before_target, after_target, splice)]
+        protection = entries
+        for current, following, splice in steps:
+            protection = remap_paragraph_protection(
+                current, following, protection, splice=splice, protect_touched=protect_touched)
         if protection:
             self.payload["paragraph_protection"] = protection
         else:
             self.payload.pop("paragraph_protection", None)
+
+    @staticmethod
+    def _protection_steps(
+        before_target: str,
+        after_target: str,
+        edits: list[tuple[Any, ...]] | None,
+    ) -> list[tuple[str, str, dict[str, int]]] | None:
+        """Each target edit with the text before and after it, in applied order.
+
+        The edits are non-overlapping and in the order the editor applied
+        them, so each one's offsets are in the text the previous ones left.
+        The inserted text is read from the final text, shifted by the edits
+        still to come (the ones earlier in the document). ``None`` when there
+        is no edit list, or when it does not reproduce the final text exactly;
+        the caller then falls back to one minimal splice.
+        """
+        if edits is None:
+            return None
+        target = [(item[1], item[2], item[3]) for item in edits if item[0] == "target"]
+        if not target:
+            return None
+        remaining = sum(new - (old_end - start) for start, old_end, new in target)
+        steps: list[tuple[str, str, dict[str, int]]] = []
+        current = before_target
+        for start, old_end, new_length in target:
+            remaining -= new_length - (old_end - start)
+            inserted = after_target[start + remaining:start + remaining + new_length]
+            following_text = current[:start] + inserted + current[old_end:]
+            steps.append((current, following_text,
+                          {"start": start, "old_end": old_end, "new_end": start + new_length}))
+            current = following_text
+        return steps if current == after_target else None
 
     def _commit_edit(
         self,
@@ -224,6 +258,9 @@ class DocumentEditStore:
         remap: AlignmentRemap | None,
         reset: bool,
         base_invalidations: list[dict[str, Any]],
+        *,
+        protect_touched: bool = False,
+        clear_protection: bool = False,
     ) -> EditOutcome:
         protection_before = list(before.get("paragraph_protection") or ())
         target_changed = before["target"] != merged["target"]
@@ -235,7 +272,8 @@ class DocumentEditStore:
         elif edits is not None or before["source"] != merged["source"] or before["target"] != merged["target"]:
             self._apply_text_edits(before, merged, edits, exempt)
         if target_changed:
-            self._remap_protection(before["target"], merged["target"], edits, protection_before)
+            self._remap_protection(before["target"], merged["target"], edits, protection_before,
+                                   protect_touched=protect_touched, clear_protection=clear_protection)
         if reset:
             self.alignment_invalidations = []
         else:
@@ -265,6 +303,8 @@ class DocumentEditStore:
         exempt: sessions.LiveIssue | None = None,
         remap: AlignmentRemap | None = None,
         alignment_reset: bool = False,
+        protect_touched: bool = False,
+        clear_protection: bool = False,
     ) -> EditOutcome:
         before = self.draft_snapshot()
         merged = merge_draft(before, value)
@@ -281,6 +321,8 @@ class DocumentEditStore:
             remap,
             alignment_reset or before["direction"] != merged["direction"],
             self.alignment_invalidations,
+            protect_touched=protect_touched,
+            clear_protection=clear_protection,
         )
 
     def edit_text(
@@ -356,7 +398,8 @@ class DocumentEditStore:
             self._composition = None
         edits = [(side, *edit)] if edit is not None else [(side, start, old_end, new_length)]
         merged = merge_draft(before, value)
-        return self._commit_edit(before, merged, edits, exempt, remap, False, base_invalidations)
+        return self._commit_edit(before, merged, edits, exempt, remap, False, base_invalidations,
+                                 protect_touched=True)
 
     def set_direction(self, direction: str, *, view_state: dict[str, Any] | None = None) -> EditOutcome:
         value = self.draft_snapshot()

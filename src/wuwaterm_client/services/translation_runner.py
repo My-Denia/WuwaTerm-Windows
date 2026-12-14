@@ -889,7 +889,8 @@ class TranslationRunner:
                     if len(matched) == len(para_cores):
                         changed = "\n\n".join(classes[i].match.entry.target_text for i in matched)  # type: ignore[union-attr]
                         ok = self.host.apply_target_write(
-                            changed, ("target", 0, 0, len(changed)), remap=AlignmentRemap(None)
+                            changed, ("target", 0, 0, len(changed)), remap=AlignmentRemap(None),
+                            clear_protection=True,
                         )
                         return (not ok), (len(matched) if ok else 0)
                     return False, 0

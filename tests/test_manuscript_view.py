@@ -2996,7 +2996,7 @@ def test_target_edit_remaps_protection_and_undo_redo_carry_it(qapp) -> None:
 
     inserted = "New\n\n"
     view._apply_edit({**view._draft_snapshot(), "target": inserted + "P0\n\nP1\n\nP2"},
-                     edits=[("target", 0, 0, len(inserted))])
+                     edits=[("target", 0, 0, len(inserted))], protect_touched=True)
     moved = view._payload["paragraph_protection"]
     assert [(item["target_index"], item["origin"]) for item in moved] == [(0, "manual"), (2, "confirmed")]
     assert next(item for item in moved if item["origin"] == "confirmed")["source_hash"] == "a" * 64
@@ -3074,12 +3074,41 @@ def test_consistency_propagation_receives_protected_paragraphs(qapp, monkeypatch
     assert captured["protected_segments"] == {1}
 
 
-def test_a_whole_target_replacement_clears_protection(qapp) -> None:
-    """A whole-document machine translation replaces the target: v6 clears the list."""
+def test_a_whole_single_paragraph_replacement_keeps_protection_as_manual(qapp) -> None:
+    """Selecting all of one paragraph and rewriting it is a human edit: it
+    downgrades the entry, it does not clear the list."""
+    view = ManuscriptView(ApiClient(None))
+    install(view, "S0", "Jinhsi")
+    original = _protection(0, "Jinhsi", origin="confirmed", source_hash="c" * 64, direction="en-zh")
+    view._payload["paragraph_protection"] = [original]
+    view._apply_edit({**view._draft_snapshot(), "target": "Rover"},
+                     edits=[("target", 0, len("Jinhsi"), len("Rover"))], protect_touched=True)
+    assert view._payload["paragraph_protection"] == [_protection(0, "Rover")]
+    view._undo_replace()
+    assert view._payload["paragraph_protection"] == [original]
+
+
+def test_only_an_explicit_whole_document_retranslation_clears_protection(qapp) -> None:
     view = ManuscriptView(ApiClient(None))
     install(view, "S0", "P0\n\nP1")
     view._payload["paragraph_protection"] = [_protection(0, "P0")]
-    view._apply_edit({**view._draft_snapshot(), "target": "Whole new text"})
+    view._apply_edit({**view._draft_snapshot(), "target": "Whole new text"}, clear_protection=True)
     assert "paragraph_protection" not in view._payload
     view._undo_replace()
     assert view._payload["paragraph_protection"] == [_protection(0, "P0")]
+
+
+def test_a_multi_edit_machine_write_keeps_the_untouched_confirmed_paragraph(qapp) -> None:
+    """Two automatic rewrites around an untouched confirmed paragraph keep it
+    confirmed, and the rewritten paragraphs are not marked manual."""
+    view = ManuscriptView(ApiClient(None))
+    before = "Yanyang: A\n\nConfirmed: B\n\nYanyang: C"
+    after = "Yangyang: A\n\nConfirmed: B\n\nYangyang: C"
+    install(view, "S0\n\nS1\n\nS2", before)
+    entry = _protection(1, "Confirmed: B", origin="confirmed", source_hash="a" * 64, direction="en-zh")
+    view._payload["paragraph_protection"] = [entry]
+    first = len(before) - len("Yanyang: C")
+    edits = [("target", first, len(before), len("Yangyang: C")),
+             ("target", 0, len("Yanyang: A"), len("Yangyang: A"))]
+    view._apply_edit({**view._draft_snapshot(), "target": after}, edits=edits)
+    assert view._payload["paragraph_protection"] == [entry]

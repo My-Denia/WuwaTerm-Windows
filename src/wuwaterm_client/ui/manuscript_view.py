@@ -3515,7 +3515,8 @@ class ManuscriptView(TermReportMixin, QWidget):
 
     def _apply_edit(self, value: dict, *, editors_already_updated: bool = False, edits: list | None = None,
                     exempt: sessions.LiveIssue | None = None, remap: AlignmentRemap | None = None,
-                    alignment_reset: bool = False) -> None:
+                    alignment_reset: bool = False, protect_touched: bool = False,
+                    clear_protection: bool = False) -> None:
         editor_state = self._editor_state()
         if editors_already_updated:
             for side, *_range in edits or []:
@@ -3523,7 +3524,9 @@ class ManuscriptView(TermReportMixin, QWidget):
                 if editor.last_edit_view is not None:
                     editor_state[side] = editor.last_edit_view
         outcome = self._controller.apply_edit(value, view_state=editor_state, edits=edits, exempt=exempt,
-                                              remap=remap, alignment_reset=alignment_reset)
+                                              remap=remap, alignment_reset=alignment_reset,
+                                              protect_touched=protect_touched,
+                                              clear_protection=clear_protection)
         self._finish(outcome, editors=not editors_already_updated)
         # No baseline recapture here: this path is shared with the person's
         # own replacements (find/replace), whose edits must stay visible as
@@ -4000,7 +4003,8 @@ class ManuscriptView(TermReportMixin, QWidget):
                              span["start"], span["end"], len(replacement))
         value["alignments"] = remap.alignments
         written = self._tm_promote_segment_indexes_for_edits([("target", span["start"], span["end"], len(replacement))])
-        self._apply_edit(value, edits=[("target", span["start"], span["end"], len(replacement))], remap=remap)
+        self._apply_edit(value, edits=[("target", span["start"], span["end"], len(replacement))], remap=remap,
+                         protect_touched=True)
         self._capture_tm_promote_baselines(written)
         self.status_label.setText(strings.MANUSCRIPT_REPLACED)
         self._update_controls()
