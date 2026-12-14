@@ -481,6 +481,8 @@ class MainWindow(QMainWindow):
         add(file_menu, strings.MANUSCRIPT_SAVE, "Ctrl+S", view.save_document)
         add(file_menu, strings.MANUSCRIPT_SAVE_AS, "Ctrl+Shift+S", lambda: view.save_document(save_as=True))
         add(file_menu, strings.MANUSCRIPT_EXPORT_REPORT, None, view.export_report)
+        add(file_menu, strings.MANUSCRIPT_EXPORT_STRUCTURED, None, view.export_structured)
+        add(file_menu, strings.STRUCTURED_COLUMNS, None, view.choose_structured_columns)
         file_menu.addSeparator()
         add(file_menu, strings.MANUSCRIPT_NEW_FROM_CLIPBOARD, None, view.new_from_clipboard)
         self.recent_menu = file_menu.addMenu(strings.RECENT_MENU)

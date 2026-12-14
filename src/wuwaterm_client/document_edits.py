@@ -421,7 +421,7 @@ def _settle(alignments: list, kept: list[tuple[int, dict]], invalidated: list[di
             survivors.append((index, entry))
     every.sort(key=lambda item: item["original_index"])
     result = [entry for _index, entry in survivors]
-    if not manuscript._alignments(result, next_source, next_target):
+    if not manuscript.valid_alignments(result, next_source, next_target):
         return _fallback_all(tuple(every))
     live = {index for index, _entry in survivors}
     return AlignmentRemap(result, tuple(every), tuple(item for item in emptied if item["original_index"] in live))

@@ -228,7 +228,13 @@ def _span(span: Any, content: str) -> bool:
             and content[int(start):int(end)] == span["text"])
 
 
-def _alignments(items: Any, source: str, target: str) -> bool:
+def valid_alignments(items: Any, source: str, target: str) -> bool:
+    """Whether an alignment list is this schema's shape over these two texts.
+
+    The one rule the workfile reader, the edit transactions and the
+    structured-format importer share: an importer that builds alignments for a
+    half-filled table column must not hand the workbench a list this refuses.
+    """
     if items is None:
         return True
     if not isinstance(items, list) or len(items) > 64:
@@ -388,7 +394,7 @@ def _snapshot(value: Any, *, v4: bool = False, v5: bool = False) -> bool:
         fields.add("resolutions")
     max_choices = MAX_V4_CHOICES if v4 or v5 else MAX_CHOICES
     return (_keys(value, fields) and _text(value["source"]) and _text(value["target"])
-            and _direction(value["direction"]) and _alignments(value["alignments"], value["source"], value["target"])
+            and _direction(value["direction"]) and valid_alignments(value["alignments"], value["source"], value["target"])
             and valid_report(value["report"], value["source"], value["target"], v4=v4, v5=v5)
             and ("resolutions" not in value or _resolutions(value["resolutions"], max_choices=max_choices)))
 
@@ -556,7 +562,7 @@ def _check_legacy_parts(value: dict[str, Any], v2: bool, text_limit: int, *, v4:
     source, target, choices, history = value["source"], value["target"], value["choices"], value["history"]
     max_choices = MAX_V4_CHOICES if v4 or v5 else MAX_CHOICES
     if (not _text(source, text_limit) or not _text(target, text_limit)
-            or not _direction(value["direction"]) or not _alignments(value["alignments"], source, target)
+            or not _direction(value["direction"]) or not valid_alignments(value["alignments"], source, target)
             or not isinstance(choices, list) or len(choices) > max_choices or not all(_choice(c) for c in choices)
             or not isinstance(history, list) or len(history) > MAX_HISTORY
             or not all(_snapshot(h, v4=v4, v5=v5) for h in history)):
