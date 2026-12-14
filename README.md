@@ -15,7 +15,9 @@ Core 提交构建并打进发布包；客户端自身不安装服务端翻译规
 
 ## 版本与接口兼容
 
-当前版本 **0.18.0**（下载步骤以它为例；历次已发布版本的发布日期与资产见下文「发布」一节的发布记录）。客户端有自己的版本号，与服务端的版本号分开走。自 `0.7.0` 以来新增：
+当前版本 **0.19.0**（下载步骤以它为例；历次已发布版本的发布日期与资产见下文「发布」一节的发布记录）。客户端有自己的版本号，与服务端的版本号分开走。自 `0.7.0` 以来新增：
+
+- **0.19.0**（#116、#117）：四语官方术语查词在服务端同时声明 `localized-terms-candidates-v1` 时按需返回候选（`GET /v1/terms/localized?match=candidates`，按精确 → 前缀 → 包含三档给出带 `match_kind` 的候选项；服务未声明该能力或内嵌 Core 不支持候选查询时自动回退原精确查询），并在未精确命中时提供只留当前会话内存的「稍后核对」清单（不写盘、不自动收集，关闭应用即清空）；中文 / 英文未命中可预填个人术语表，查询词按原样完整带入、超长时提示先精简而不截断，当前已有未保存草稿或正在编辑条目时不会覆盖，日文 / 韩文严格不进入个人术语表；只有精确命中（及旧版无 `match_kind` 的精确回执）进入稿件官方词冲突索引，前缀与包含候选只作词面建议（#116）。导入的 `.srt` 字幕新增纯本地、不调用模型的「字幕质量检查（0-LLM）」卡片：可显式选择中文标准 / 西文标准 / 中文严格 / 西文严格预设（预设只留当前会话，不写入稿件），检查时间轴无效、时间重叠、时长过短 / 过长、阅读速度（CPS）超限、单行过长、行数过多、SRT 空行、空译文、标签与占位符缺失 / 多出 / 未闭合 / 不一致以及未翻译等规则；摘要直接消费 `cue_metrics` 的峰值 CPS，支持仅看错误与点击条目按段高亮跳转（#117）。新增双语校对表导出（`proofsheet-export-v1`，CSV / TSV）：SRT 为 12 列字幕表（含逐条 CPS、行宽、行数与按当前预设生成的 `qa_flags`），表格与键值 JSON 为 5 列段表；CSV 默认带 UTF-8 BOM、TSV 用制表符且不带 BOM，默认启用电子表格公式中和，携带当前跨段一致性与结构核查的逐段备注，不改变稿件保存状态，也拒绝覆盖当前打开的稿件文件（#117）。内嵌 Core 升级至 `v0.28.0`（`a8588cc5`），共享 Rust 文本内核为 `0.4.0`（`subtitle-qa-v1`、`proofsheet-export-v1`）；`terms.db` 保持 schema 3，`a8588cc5` 相对上一 pin `6b47a701` 只变更 Core 版本元数据（`0.27.0` → `0.28.0`）与 `docs/api/openapi.json` 的 `info.version`，升级不会再次触发 `.wuwaterm` v3–v7 分段审校缓存重审，个人翻译记忆继续只绑定 `terms_db_revision`。
 
 - **0.18.0**（#113、#114）：稿件新增 `wuwaterm-manuscript-v7`：在 v6 容器上加一组人物档案（`entity_profiles`，最多 6 张卡，每张含名称、译名、代词与称呼，全部卡片四栏合计最多 180 字符），在「人物档案」对话框里编辑时作为一次可撤销的文档编辑进入撤销历史，也随崩溃恢复草稿保留；重开 v7 稿件时一并恢复档案，新建、打开与结构化导入时重置，空档案仍按 v6 或更低一档写出、字节不变，另存 v6/v5 兼容副本不改变保存状态；档案只在目标后端声明 `long-doc-ledger-v1` 时随文档锚点加入翻译提示（#113）。官方术语查词新增四语精确查询（`localized-terms-v1`）：在原有的中英智能查词之外，可显式选择中文 / English / 日本語 / 한국어，结果表按语种分列，源数据没有的词面显示「—」且不可复制；服务端未声明该能力时直接说明，绝不回落到 `/v1/terms`，日韩查询也不会静默回退到中英结果（#114）。内嵌 Core 升级至 `v0.27.0`（`3663d926`）：`terms.db` 升到 schema 3，新增 `term_localizations` 侧表，`dictionary_revision` / `terms_db_revision` 保持不变、另设 `localized_terms_revision`；词库引导按 35 项源清单校验，schema 与内嵌 Core 不一致或源数据含日韩词面而本地化表不可用时原子重建修订目录（手动导入同 `terms_db_revision` 词库时若 schema 或本地化修订不同亦写入新修订）；`.wuwaterm` v3–v7 的分段审校缓存把字典 `schema_version` 计入审校依据，2→3 会让它一次性失效并重审（稿件不丢、不拒收，只重跑缓存的分段结果），个人翻译记忆只绑定 `terms_db_revision`，不受影响（#114，见 Core ADR 0027）。
 
@@ -36,7 +38,7 @@ Core 提交构建并打进发布包；客户端自身不安装服务端翻译规
 - **0.7.1**（#58、#59）：修复打开稿件后无改动保存丢失 `progress.current` 的问题。
 - **0.7.0**（#51–#55）：编辑正文时只让被改动波及的段落对应失效，撤销保留最近 50 步；两侧编辑器同步滚动、键盘导航、光标跟随、五种审校状态图标与底部状态栏；本机术语表「我的术语(参考)」（`wuwaterm-termbase-v1`）；稿件格式 `wuwaterm-manuscript-v5`、缺口配对 `segmentation-v1-gaps`、按需运行的格式与数字核查（`structure-check-v1`）以及单独列出的「可能是角色名的单字」（`ambiguous-mention-v1`）。
 
-`contracts/sources.json` 固定的契约源码现为 Core `6b47a701`（`v0.27.0` 之后的主线提交）与 Web `37a5640`（`package.json` 记为 `v0.14.0`）。Core 这一跳在固定契约文件里改动 `docs/api/openapi.json`：在 `GET /v1/terms/localized` 上增加 `match=candidates`（`localized-terms-candidates-v1`，按精确、前缀、包含三档返回带 `match_kind` 的候选项），并在 `CapabilitiesResponseBody` 的能力枚举里加入 `localized-terms-candidates-v1`；`/v1/*` 这组路径和下述 `api_version` 不变，也没有删除或改动在用的响应结构。共享 Rust 文本内核同时升到 `0.4.0`，新增字幕质量检查（`subtitle-qa-v1`）与双语校对表导出（`proofsheet-export-v1`）；`contracts/structured-formats-v1/qa_cases.json` 记录了这两项契约的黄金向量。内嵌 Core 引擎同时具备四语精确/候选查词、日文/韩文官方词面（`terms.db` schema 3）与 `long-doc-ledger-v1` 文档锚点。客户端仅在用户显式开启个人记忆发送（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考（这是客户端的发送预算：记忆参考至多 3 条、各侧至多 400 标量、合计至多 1200 标量）；文档锚点由当前稿件自身构成，随语境传输与能力开关发送；服务端未列出能力时自动剥离这三个字段。
+`contracts/sources.json` 固定的契约源码现为 Core `a8588cc5`（`v0.28.0` 正式发布提交）与 Web `37a5640`（`package.json` 记为 `v0.14.0`）。`a8588cc5` 相对上一 pin `6b47a701` 只变更 Core 版本元数据（`0.27.0` → `0.28.0`）与 `docs/api/openapi.json` 的 `info.version`，`crates/` 与其余固定契约文件逐字节不变；`docs/api/openapi.json` 在 `6b47a701` 已为 `GET /v1/terms/localized` 增加 `match=candidates`（`localized-terms-candidates-v1`，按精确、前缀、包含三档返回带 `match_kind` 的候选项），并在 `CapabilitiesResponseBody` 的能力枚举里加入 `localized-terms-candidates-v1`；`/v1/*` 这组路径和下述 `api_version` 不变，也没有删除或改动在用的响应结构。共享 Rust 文本内核升到 `0.4.0`，新增字幕质量检查（`subtitle-qa-v1`）与双语校对表导出（`proofsheet-export-v1`）；`contracts/structured-formats-v1/qa_cases.json` 记录了这两项契约的黄金向量。内嵌 Core 引擎同时具备四语精确/候选查词、日文/韩文官方词面（`terms.db` schema 3）与 `long-doc-ledger-v1` 文档锚点。客户端仅在用户显式开启个人记忆发送（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考（这是客户端的发送预算：记忆参考至多 3 条、各侧至多 400 标量、合计至多 1200 标量）；文档锚点由当前稿件自身构成，随语境传输与能力开关发送；服务端未列出能力时自动剥离这三个字段。
 
 单机直连模式不经过这组 HTTP 接口：查词、翻译与审校由内嵌的共享 Core 引擎在本机完成，只有需要模型的步骤会请求你在引导或设置里填写的 LLM 端点。远程模式下，这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
 `GET /v1/meta` 回复里的 `api_version` 字段。稿件审校还需要服务端支持 `review-v2`;语义审校和翻译
@@ -70,11 +72,11 @@ Web 的 `contracts/manuscript-v6/SPEC.md` 定义),Windows 0.16.0、Web 0.13.0 �
 
 可从 [WuwaTerm Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载便携压缩包及同次发布的 `SHA256SUMS`；也可按下文自行构建。
 
-1. 下载对应版本的便携压缩包（例如 `WuwaTerm-0.18.0-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
+1. 下载对应版本的便携压缩包（例如 `WuwaTerm-0.19.0-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
 2. 核对校验和，再解压：
 
 ```powershell
-Get-FileHash .\WuwaTerm-0.18.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\WuwaTerm-0.19.0-windows-x64.zip -Algorithm SHA256
 ```
 
    将输出与 `SHA256SUMS` 中该文件的哈希比对，不一致时不要解压。
@@ -109,13 +111,14 @@ Get-FileHash .\WuwaTerm-0.18.0-windows-x64.zip -Algorithm SHA256
 
 ## 它能做什么
 
-以下为 0.18.0 的能力;0.3.0 及更早的客户端包不含稿件内语义审校、翻译上下文与分段审校,请以对应发布说明为准。
+以下为 0.19.0 的能力;0.3.0 及更早的客户端包不含稿件内语义审校、翻译上下文与分段审校,请以对应发布说明为准。
 
 - **两种运行模式**：单机直连模式（默认）用内嵌的共享 Core 引擎和 `%APPDATA%\WuwaTerm\data\` 下的本地词库在本机查词、翻译与审校，只把需要模型的步骤发往你自己填写的 LLM API；远程模式通过 HTTP API 连接自托管的 Core 服务器（下述 `POST /v1/*`、`GET /v1/*` 条目即远程模式的接口）。两种模式可在工作台内热切换，本地稿件与本机数据不随切换丢失。
 
 - 通过共享的「词典优先」流水线翻译文本(`POST /v1/translations`),方向可自动判定,
   也可强制指定。
-- 查询官方词典术语(`GET /v1/terms`),按「搜索」或回车发起;服务声明 `localized-terms-v1` 时还可显式按 `zh|en|ja|ko` 四语精确查词(`GET /v1/terms/localized`),缺语种显示「—」且不可复制,日韩查询不回落中英结果。
+- 查询官方词典术语(`GET /v1/terms`),按「搜索」或回车发起;服务声明 `localized-terms-v1` 时还可显式按 `zh|en|ja|ko` 四语查词(`GET /v1/terms/localized`),缺语种显示「—」且不可复制,日韩查询不回落中英结果;服务同时声明 `localized-terms-candidates-v1` 时按精确、前缀、包含三档返回候选(旧服务或内嵌 Core 不支持时自动回退精确),只有精确命中进入官方词冲突索引,未命中词可显式加入仅当前会话内存保留的「稍后核对」清单,中英未命中可按原样预填个人术语表(超长不截断、已有草稿不覆盖,日韩不进入)。
+- 导入 `.srt` 字幕、`.csv`/`.tsv` 表格与键值 `.json` 时编辑器只显示可译文本,原格式按导入字节写回;导入的 SRT 另提供纯本地「字幕质量检查（0-LLM）」卡片(中文 / 西文标准与严格预设,检查时间轴、重叠、时长、CPS、行宽行数、标签与占位符及未翻译条目,摘要给出 `cue_metrics` 峰值 CPS,点击条目跳段高亮,预设不写入稿件),并可从「文件 → 导出校对表…」导出 CSV / TSV 双语校对表(CSV 默认带 UTF-8 BOM、TSV 不带 BOM,默认公式中和,携带当前跨段一致性与结构核查的逐段备注)。
 - 「知识查证」:向服务端知识库提交一段检索(最多 500 字符),结果只作只读背景参考,不自动锁词,也不写入稿件或术语库(`POST /v1/knowledge/query`,`knowledge-retrieval-v1`);翻译时可切换知识检索模式,并可查看本次翻译实际写入模型提示词的参考条目(`prompt-references-v1`,仅存内存)。
 - 本地保存和重开双语稿件,按需调用术语审校(`POST /v1/reviews`),定位并修订一处结果,并支持编辑器内查找与段内范围替换(`Ctrl+F` / `Ctrl+H`)。
 - 展示服务状态:版本、数据剖面、数据提交号、术语条数,以及是否配置了翻译模型
@@ -185,11 +188,20 @@ Get-FileHash .\WuwaTerm-0.18.0-windows-x64.zip -Algorithm SHA256
 查不到时,空结果卡上同样会给一个按钮,把刚才那个词送到文本翻译区并填好,不必重新输入。
 
 「查词方式」默认是「中英智能查词」(精确、拼音、模糊),与旧版行为完全一致;选「中文精确 /
-English / 日本語 / 한국어」则改走四语官方术语精确查词(`localized-terms-v1`),只做词面完全
-匹配,结果表列出 中文 / English / 日本語 / 한국어 / 分类。语种必须自己选,客户端不会按字形
+English / 日本語 / 한국어」则改走四语官方术语查词(`localized-terms-v1`):服务端同时声明
+`localized-terms-candidates-v1` 时请求带 `match=candidates`,按精确、前缀、包含三档返回候选并
+多出「匹配方式」列,否则仍只做词面完全匹配(`match` 缺省),结果表列出 中文 / English / 日本語 /
+한국어 / 分类(候选模式下另加匹配方式)。语种必须自己选,客户端不会按字形
 猜测(一个汉字词既可能是中文也可能是日文)。源数据没有日文或韩文词面时显示「—」且不可复制;
 双击单元格,或点详情里的「复制中文 / 英文 / 日文 / 韩文」,可按语种复制。词库或服务端没有
 四语数据时,界面会直接说明(单机模式提供词库设置入口),不会悄悄退回中英查词。
+
+没有精确命中时,上方结论会给出动作:「稍后核对」把这条未命中显式放进仅当前会话内存保留的待核对
+清单(每条可重新查询、复制、移除,中英条目还可再次预填个人术语;不写盘、不自动收集,关闭应用即清空);
+「添加个人术语…」只对中文 / 英文未命中出现,把查询词按原样完整预填进个人术语表,超过字段上限时
+照常显示并提示先精简而不是截断,当前表单已有未保存草稿或正在编辑条目时不会覆盖并给出提示;
+日文 / 韩文查询不会进入个人术语表,也不会回落中英结果。前缀与包含候选只作词面建议,只有精确命中
+(以及旧版没有 `match_kind` 的精确回执)会进入稿件的官方词冲突索引。
 
 查询失败时,上一次的结果行会被清空——留在原地会被读成这次查询的结果。失败的原因显示在
 上方,请求 ID 留在下方,可以复制去问运营方。
@@ -422,7 +434,18 @@ v6 或更低一档、字节不变;档案只在后端声明 `long-doc-ledger-v1` 
   写回 `.srt`/`.csv`/`.tsv`/`.json`;
   当前译文与导入时的段落不再一一对应(段数变了、段落内容变了)时,导出会拒绝并说明原因,
   不会写出一个错位的时间轴或错行的表格。「文件 → 切换表格待译列」可以换一列当原文;当前稿件
-  已有改动时先询问,不会静默丢掉。
+  已有改动时先询问,不会静默丢掉。导入 `.srt` 字幕时还会出现「字幕质量检查（0-LLM）」卡片:
+  纯本地确定性检查,不调用模型,可显式选择中文标准、西文标准、中文严格、西文严格四档预设
+  (预设只留当前会话,不写入稿件),逐条列出时间轴无效、时间重叠、时长过短 / 过长、阅读速度(CPS)
+  超限、单行过长、行数过多、SRT 空行、译文为空、标签与占位符缺失 / 多出 / 未闭合 / 不一致以及
+  未翻译等错误与警告;摘要显示字幕条数、错误与警告数以及来自 `cue_metrics` 的峰值 CPS,可勾选
+  「仅看错误」,点击一条结果即跳转到对应字幕并高亮;编辑译文后旧结论立即失效并重新检查。
+  「文件 → 导出校对表…」把当前结构化稿件写成双语 LQA 校对表:`.csv` 用逗号并默认带 UTF-8 BOM,
+  `.tsv` 用制表符且不带 BOM,默认开启电子表格公式中和;SRT 为 12 列字幕表(含逐条 CPS、行宽、
+  行数与按当前预设生成的 `qa_flags`),表格与键值 JSON 为 5 列段表;备注列携带当前跨段一致性
+  (同一原文异译、个人词表偏离)与结构核查(版式差异、格式规则)的逐段结论,过期的旧结构结果不会
+  随导出;导出不改变稿件保存状态,拒绝覆盖当前打开的稿件文件,译文与导入骨架对不上时在打开保存框
+  前就拒绝。
 - **剪贴板。**「编辑」菜单里的「粘贴为原文」「粘贴为译文」用剪贴板文本整段替换对应一侧
   (可撤销,剪贴板为空则不改动);「复制译文」(Ctrl+Shift+C)把译文原样复制出去,保留换行
   符;「文件」菜单的「从剪贴板新建」新建稿件并把剪贴板文本放进原文。
@@ -640,7 +663,7 @@ Windows 凭据,找到 WuwaTerm 条目并删除(每个服务器地址一条)。
 - `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：先从固定 Core 提交编译并安装 `_wuwaterm_text_kernel`，再运行固定的 Core、Web 源码下的纯稿件与契约测试文件。
 - `Windows build and contracts`（`windows-build.yml`）：由 `native-wheel` 从固定 Core 提交构建并校验 `_wuwaterm_text_kernel` wheel，随后并行运行 `test (1/2)` 与 `test (2/2)`（`windows-latest`、`uv sync --locked`、安装原生内核 wheel 与完整 `pytest` 套件）、`screenshots`（离屏工作台截图）、`package`（`uv build --no-cache` 与制品检查、`build.ps1` PyInstaller 打包、ZIP 校验与解压自检、构建残留检查），并由汇总门禁 `build and test` 确认全部通过。
 
-下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再安装匹配的共享原生文本内核 `_wuwaterm_text_kernel` `0.4.0`（`uv sync --locked` 不会从 PyPI 安装该原生扩展，固定 Core 提交见 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `6b47a701a9128b426dbd86dcd7409ba7bb244903`）：
+下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再安装匹配的共享原生文本内核 `_wuwaterm_text_kernel` `0.4.0`（`uv sync --locked` 不会从 PyPI 安装该原生扩展，固定 Core 提交见 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `a8588cc54e2b0411b01f44ebfe9f4035765e65f3`）：
 
 ```powershell
 uv sync --locked --python 3.12 --extra dev --extra build
@@ -650,8 +673,8 @@ uv sync --locked --python 3.12 --extra dev --extra build
 
 ```powershell
 git clone --no-checkout https://github.com/My-Denia/WuwaTerm .kernel-source\core
-git -C .kernel-source\core checkout 6b47a701a9128b426dbd86dcd7409ba7bb244903
-$env:WUWATERM_KERNEL_SOURCE_COMMIT = "6b47a701a9128b426dbd86dcd7409ba7bb244903"
+git -C .kernel-source\core checkout a8588cc54e2b0411b01f44ebfe9f4035765e65f3
+$env:WUWATERM_KERNEL_SOURCE_COMMIT = "a8588cc54e2b0411b01f44ebfe9f4035765e65f3"
 uv run --no-project --python 3.12 --with maturin==1.16.0 maturin build --locked --release --manifest-path .kernel-source\core\crates\wuwaterm-text-kernel-py\Cargo.toml --interpreter .venv\Scripts\python.exe --out .kernel-source\wheels
 uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .kernel-source\wheels\wuwaterm_text_kernel-*-cp311-abi3-win_amd64.whl).FullName
 uv run --no-project --python 3.12 --with build python -m build --wheel --outdir .kernel-source\core-wheels .kernel-source\core
