@@ -1023,6 +1023,7 @@ MANUSCRIPT_CONSISTENCY_MORE_ISSUES = "仅显示前 {shown} 项，共 {total} 项
 SUBTITLE_QA_TITLE = "字幕质量检查（0-LLM）"
 SUBTITLE_QA_NOTE = ("纯本地确定性检查，不调用模型；按所选预设检查时间轴、阅读速度（CPS）、行宽与结构，"
                     "点击条目可跳转。")
+SUBTITLE_QA_CHECKING = "正在检查当前字幕…"
 SUBTITLE_QA_PRESET_LABEL = "预设"
 SUBTITLE_QA_PRESET_CJK_STANDARD = "中文标准"
 SUBTITLE_QA_PRESET_LATIN_STANDARD = "西文标准"

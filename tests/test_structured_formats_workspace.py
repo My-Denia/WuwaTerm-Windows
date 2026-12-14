@@ -147,13 +147,19 @@ def test_build_proofsheet_export_picks_csv_or_tsv_by_extension_and_bounds_notes(
     assert tsv_text.splitlines()[0].startswith("index\tstart\tend\tduration_s\t")
     assert "\tJinhsi\ttranslated\t" in tsv_text
 
-    # Local notes are bounded instead of failing the export: C0 controls are
-    # dropped and over-long notes are cut at a UTF-8 scalar boundary.
-    note = "字" * 400 + "\x00tail"
-    bounded = _bounded_segment_notes({0: note, 1: "ignored"}, envelope.slot_count)
-    assert list(bounded) == [0]
-    assert len(bounded[0].encode("utf-8")) <= sf.MAX_SEGMENT_NOTE_BYTES
-    assert "\x00" not in bounded[0]
+    # Local notes are bounded instead of failing the export. Controls before
+    # the cut are really cleaned (TAB/LF/CR kept), and over-long notes are cut
+    # at a UTF-8 scalar boundary at 1,024 bytes.
+    cleaned = _bounded_segment_notes(
+        {0: "a\x00b\x01c\x1fd\te\nf\r", 1: "ignored"}, envelope.slot_count
+    )
+    assert list(cleaned) == [0]
+    assert cleaned[0] == "abcd\te\nf\r"
+    long_ascii = _bounded_segment_notes({0: "a" * 1200}, envelope.slot_count)
+    assert len(long_ascii[0].encode("utf-8")) == sf.MAX_SEGMENT_NOTE_BYTES == 1024
+    wide = _bounded_segment_notes({0: "字" * 400}, envelope.slot_count)
+    assert wide[0] == "字" * 341
+    assert len(wide[0].encode("utf-8")) == 1023
     assert len(_bounded_segment_notes({i: "n" for i in range(600)}, 1000)) == 512
 
     # A draft that no longer maps onto the skeleton fails closed.

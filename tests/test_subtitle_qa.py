@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -78,6 +79,9 @@ def test_non_srt_documents_strictly_hide_the_subtitle_qa_card(qapp, tmp_path: Pa
         view.confirm_discard = lambda: True
         _import_srt(view, tmp_path, SRT_CLEAN)
         assert not view.subtitle_qa_card.isHidden()
+        assert "尚未翻译" in view.subtitle_qa_card.summary_label.text()
+        assert view.subtitle_qa_card.property("tone") == "neutral"
+        assert view.subtitle_qa_card.summary_label.property("pass") is False
         assert view.new_document()
         assert view.subtitle_qa_card.isHidden()
     finally:
@@ -241,39 +245,99 @@ def test_proofsheet_export_csv_tsv_notes_and_overwrite_guard(
         view.close()
 
 
-def test_proofsheet_notes_include_structure_check_views(qapp, tmp_path: Path) -> None:
+def test_proofsheet_notes_include_current_structure_check_and_drop_stale_ones(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    view = _fresh_view()
+    try:
+        srt = (
+            "1\n00:00:01,000 --> 00:00:03,000\n价格是 100 元。\n\n"
+            "2\n00:00:04,000 --> 00:00:06,000\n今汐\n"
+        )
+        _import_srt(view, tmp_path, srt)
+        _set_target(view, "The price is 10 yuan.\n\nJinhsi")
+
+        async def run_structure() -> None:
+            assert view._controller.start_structure_check()
+            for _ in range(200):
+                task = view._controller.structure_task
+                if task is None or task.done():
+                    break
+                await asyncio.sleep(0.01)
+            assert view._controller.structure.phase == "done"
+
+        asyncio.run(run_structure())
+        assert view._controller.structure_views(view._current_pairs())[0].flagged
+
+        first = tmp_path / "structure.csv"
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (str(first), ""))
+        assert view.export_proofsheet()
+        first_text = first.read_bytes().decode("utf-8-sig")
+        assert "格式核查" in first_text
+        assert "译文缺少数字" in first_text
+
+        # Editing the target invalidates that segment's structure result, so
+        # its old note must not travel into the next sheet.
+        _set_target(view, "The price is 100 yuan.\n\nJinhsi")
+        assert view._controller.structure_views(view._current_pairs())[0].result is None
+        second = tmp_path / "structure-edited.csv"
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (str(second), ""))
+        assert view.export_proofsheet()
+        second_text = second.read_bytes().decode("utf-8-sig")
+        assert "格式核查" not in second_text
+    finally:
+        view.close()
+
+
+def test_subtitle_qa_jump_does_not_highlight_another_cue_when_aligned_target_is_empty(
+    qapp, tmp_path: Path
+) -> None:
     view = _fresh_view()
     try:
         _import_srt(view, tmp_path, SRT_CLEAN)
-        envelope = view._workspace.structured
-        assert envelope is not None
+        _set_target(view, "Jinhsi\n\nChangli")
+        view._payload["alignments"] = [
+            {"source": {"start": 0, "end": 2, "text": "今汐"}, "target": None},
+            {
+                "source": {"start": 4, "end": 6, "text": "长离"},
+                "target": {"start": 8, "end": 15, "text": "Changli"},
+            },
+        ]
+        finding = sf.SubtitleQaFinding(
+            cue_index=0, slot_start=0, start_ms=1000, end_ms=3000,
+            code="untranslated_cue", severity="warning",
+        )
+        view._jump_to_subtitle_finding(finding)
+        assert view.target_edit.selected_raw_text() == ""
+        assert view.source_edit.selected_raw_text() == "今汐"
+        assert view.status_label.text() == strings.MANUSCRIPT_LOCATED
+    finally:
+        view.close()
 
-        class _View:
-            index = 1
-            result = {
-                "findings": [{"rule_id": "placeholder_missing", "source_span": None, "target_span": None}],
-                "omitted": 0,
-                "layout": {
-                    "source_paragraphs": 1, "target_paragraphs": 1,
-                    "source_lines": 2, "target_lines": 1,
-                },
-            }
 
-            @property
-            def layout_differs(self) -> bool:
-                return True
+def test_subtitle_qa_invalidates_stale_alerts_and_jumps_before_debounced_refresh(
+    qapp, tmp_path: Path
+) -> None:
+    view = _fresh_view()
+    try:
+        _import_srt(view, tmp_path, SRT_ONE_CUE)
+        _set_target(view, "Welcome to the Black Shores")
+        card = view.subtitle_qa_card
+        assert "全部通过" in card.summary_label.text()
+        assert card.summary_label.property("pass") is True
 
-        monkeypatch_cached = view._cached_pairs
-        view._cached_pairs = lambda: None  # type: ignore[method-assign]
-        try:
-            view._l1_views = [_View()]
-            notes = view._proofsheet_segment_notes(envelope)
-        finally:
-            view._cached_pairs = monkeypatch_cached  # type: ignore[method-assign]
-        assert 1 in notes
-        assert "格式核查" in notes[1]
-        assert "段落 1→1，行数 2→1" in notes[1]
-        assert "译文缺少占位符或标签" in notes[1]
+        assert view._replace_side("target", "Short")
+        assert view._subtitle_qa_report is None
+        assert card._report is None and card._findings == ()
+        assert card.findings_list.count() == 0 and card.findings_list.isHidden()
+        assert card.summary_label.text() == strings.SUBTITLE_QA_CHECKING
+        assert card.summary_label.property("pass") is False
+        assert card._on_jump is None
+
+        QTest.qWait(400)
+        assert view._subtitle_qa_report is not None
+        assert "全部通过" in card.summary_label.text()
+        assert card.summary_label.property("pass") is True
     finally:
         view.close()
 

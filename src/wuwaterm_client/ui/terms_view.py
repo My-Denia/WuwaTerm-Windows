@@ -1339,7 +1339,6 @@ class TermsView(QWidget):
         index = self.source_lang_selector.findData(source_lang)
         if index < 0:
             return
-        clean = str(query or "").strip()
         if self.source_lang_selector.currentIndex() != index:
             self.source_lang_selector.setCurrentIndex(index)
         else:

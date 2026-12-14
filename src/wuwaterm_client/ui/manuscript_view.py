@@ -1243,6 +1243,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             # may describe text that is gone, so the list empties now and the
             # results still valid come back with the pairing.
             self._derived_timer.start()
+            self._l1_views = []
             if self._l1_rows or self.l1_list.count():
                 self._l1_rows = []
                 self.l1_list.clear()
@@ -3499,6 +3500,13 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._consistency_feedback = ""
         if hasattr(self, "consistency_card"):
             self.consistency_card.invalidate_actions()
+        srt_draft = (
+            self._workspace.structured is not None
+            and self._workspace.structured.kind == "srt"
+        )
+        if srt_draft and hasattr(self, "subtitle_qa_card"):
+            self._subtitle_qa_report = None
+            self.subtitle_qa_card.invalidate()
         if outcome.semantic_cleared:
             self.status_label.setText(strings.MANUSCRIPT_SEMANTIC_DIRECTION_CHANGED)
         if outcome.review_inputs_changed:
@@ -3517,9 +3525,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._render_structure()
         if self._semantic_refresh_seq == refreshes:
             self._refresh_semantic()
-        if self.track_stack.currentIndex() == TRACK_SEGMENTS:
-            self._derived_timer.start()
-        if self._workspace.structured is not None and self._workspace.structured.kind == "srt":
+        if self.track_stack.currentIndex() == TRACK_SEGMENTS or srt_draft:
             self._derived_timer.start()
         self._update_controls()
         if hasattr(self, "find_bar") and self.find_bar.isVisible() and not self._suppress_find_refresh:
@@ -4570,10 +4576,12 @@ class ManuscriptView(TermReportMixin, QWidget):
         slot = finding.slot_start
         source_span = target_span = None
         if slot is not None:
+            alignment_hit = False
             alignments = self._payload.get("alignments")
             if isinstance(alignments, list) and 0 <= slot < len(alignments):
                 entry = alignments[slot]
                 if isinstance(entry, Mapping):
+                    alignment_hit = True
                     for side, key in ((entry.get("source"), "source"), (entry.get("target"), "target")):
                         if not isinstance(side, Mapping):
                             continue
@@ -4586,16 +4594,17 @@ class ManuscriptView(TermReportMixin, QWidget):
                             source_span = span
                         else:
                             target_span = span
-            spans_by_side = (
-                ("source", self._paragraph_core_spans(self._payload["source"])),
-                ("target", self._paragraph_core_spans(self._payload["target"])),
-            )
-            for name, spans in spans_by_side:
-                if 0 <= slot < len(spans):
-                    if name == "source" and source_span is None:
-                        source_span = spans[slot]
-                    elif name == "target" and target_span is None:
-                        target_span = spans[slot]
+            if not alignment_hit:
+                spans_by_side = (
+                    ("source", self._paragraph_core_spans(self._payload["source"])),
+                    ("target", self._paragraph_core_spans(self._payload["target"])),
+                )
+                for name, spans in spans_by_side:
+                    if 0 <= slot < len(spans):
+                        if name == "source" and source_span is None:
+                            source_span = spans[slot]
+                        elif name == "target" and target_span is None:
+                            target_span = spans[slot]
         if source_span is None and target_span is None:
             self.status_label.setText(strings.MANUSCRIPT_PARTIAL_LOCATION)
             return
@@ -4659,6 +4668,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             if text not in bucket:
                 bucket.append(text)
 
+        self._refresh_consistency_lqa(schedule_lookup=False)
         scan = self._consistency_scan
         for issue in scan.issues:
             if isinstance(issue, clqa.SourceInconsistencyIssue):
@@ -4679,9 +4689,9 @@ class ManuscriptView(TermReportMixin, QWidget):
             for index in indices:
                 add(index, message)
 
-        pairs = self._cached_pairs()
-        views = self._controller.structure_views(pairs) if pairs is not None else self._l1_views
-        for view in views or ():
+        pairs = self._current_pairs()
+        views = self._controller.structure_views(pairs)
+        for view in views:
             if not view.result:
                 continue
             messages: list[str] = []
@@ -6095,6 +6105,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._caret_timer.stop()
         self._caret_side = "source"
         self._reset_term_session(cursor)
+        self._l1_views = []
         self._session_snapshots = []
         # Clearing the runs above listed the outgoing manuscript's segments,
         # and an open caches the new pairing, so no refresh would follow: a
@@ -6104,7 +6115,9 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._refresh_segments()
         self._consistency_feedback = ""
         self._refresh_consistency_lqa()
-        self._refresh_subtitle_qa()
+        self._subtitle_qa_report = None
+        if hasattr(self, "subtitle_qa_card"):
+            self.subtitle_qa_card.reset()
         self._capture_tm_promote_baselines()
         self.workbenchStatusChanged.emit()
 

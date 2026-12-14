@@ -1156,22 +1156,33 @@ class SubtitleQaCard(QFrame):
             ChevronComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
         self.preset_combo.setMinimumContentsLength(4)
-        self.preset_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        preset_width = max(
+            self.preset_combo.fontMetrics().horizontalAdvance(label)
+            for _value, label in _SUBTITLE_QA_PRESETS
+        )
+        self.preset_combo.setMinimumWidth(preset_width + 48)
+        self.preset_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.preset_combo.currentIndexChanged.connect(self._on_preset_index_changed)
         controls.addWidget(self.preset_combo, 1)
 
         self.errors_only_check = QCheckBox(strings.SUBTITLE_QA_ERRORS_ONLY, self)
         self.errors_only_check.setAccessibleName(strings.SUBTITLE_QA_ERRORS_ONLY)
+        self.errors_only_check.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.errors_only_check.toggled.connect(self._render_findings)
         controls.addWidget(self.errors_only_check)
+        layout.addLayout(controls)
 
+        actions = QHBoxLayout()
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(6)
+        actions.addStretch(1)
         self.export_button = _ElidingButton(strings.MANUSCRIPT_EXPORT_PROOFSHEET, self)
         self.export_button.setObjectName("secondaryButton")
         self.export_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.export_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         self.export_button.clicked.connect(lambda _checked=False: self.exportRequested.emit())
-        controls.addWidget(self.export_button)
-        layout.addLayout(controls)
+        actions.addWidget(self.export_button)
+        layout.addLayout(actions)
 
         self.findings_list = ModelListView(self, fit_rows=3)
         self.findings_list.setMinimumHeight(52)
@@ -1296,11 +1307,29 @@ class SubtitleQaCard(QFrame):
         self.findings_list.hide()
         self.show()
 
-    def clear(self) -> None:
+    def invalidate(self) -> None:
+        """Drop the old report/findings/jump state while a new scan is pending."""
         self._report = None
         self._findings = ()
         self._on_jump = None
+        self.summary_label.setText(strings.SUBTITLE_QA_CHECKING)
+        set_dynamic_property(self.summary_label, "pass", False)
+        set_dynamic_property(self, "tone", "neutral")
+        self.findings_list.set_rows(())
+        self.findings_list.hide()
+
+    def reset(self) -> None:
+        """Forget this document's card state, including the errors-only filter."""
+        self._report = None
+        self._findings = ()
+        self._on_jump = None
+        self.errors_only_check.blockSignals(True)
+        self.errors_only_check.setChecked(False)
+        self.errors_only_check.blockSignals(False)
         self.summary_label.clear()
         self.findings_list.set_rows(())
         self.findings_list.hide()
         self.hide()
+
+    def clear(self) -> None:
+        self.reset()
