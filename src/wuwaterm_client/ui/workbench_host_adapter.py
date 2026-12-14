@@ -44,9 +44,11 @@ class _WorkbenchHostAdapter(WorkbenchHost):
 
     def show_segment_term_report(self) -> None:
         self._view._show_segment_term_report()
+        self._view._refresh_my_terms()
 
     def show_term_report(self, report: dict) -> None:
         self._view._show_term_report(report)
+        self._view._refresh_my_terms()
 
     def editor_state(self) -> dict:
         return self._view._editor_state()

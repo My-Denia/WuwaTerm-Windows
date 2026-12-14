@@ -18,10 +18,12 @@ import asyncio
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
+from . import consistency_lqa as clqa
 from . import segment_records as sr
 from . import semantic
 from . import semantic_session as sessions
 from . import structure
+from . import structured_formats as sf
 from . import targeted_review as tr
 from . import translation_memory as tm
 from .document.alignment_state import AlignmentState
@@ -757,6 +759,106 @@ class DocumentRunController:
 
     def apply_parts_edit(self, parts: sr.Parts, *, view_state: dict[str, Any] | None = None) -> CommandOutcome:
         return self.edits.apply_parts_edit(parts, view_state=view_state)
+
+    def propagate_consistency_fix(
+        self,
+        request: clqa.ConsistencyPropagationRequest,
+        *,
+        personal_terms: Sequence[clqa.PersonalTermRule | Mapping[str, Any]] | None = None,
+        official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, Any]] | None = None,
+        protected_segments: Collection[int] = (),
+        can_display: Callable[[str], bool] | None = None,
+        structured_envelope: sf.StructuredEnvelope | None = None,
+        view_state: dict[str, Any] | None = None,
+    ) -> tuple[clqa.ConsistencyPropagationResult, EditOutcome]:
+        """Apply a deterministic cross-segment fix as one atomic undoable edit."""
+        payload = self.edits.payload
+        direction = payload.get("direction")
+        if direction not in ("en", "zh"):
+            return clqa.ConsistencyPropagationResult(0, 0, (), ()), EditOutcome()
+        plan = clqa.plan_consistency_propagation(
+            payload["source"],
+            payload["target"],
+            direction,
+            request,
+            alignments=payload.get("alignments"),
+            personal_terms=personal_terms,
+            official_terms=official_terms,
+            protected_segments=protected_segments,
+        )
+        actionable_skipped = tuple(s for s in plan.skipped_segments if s.reason != "already_matches")
+        reported_skipped = actionable_skipped if (plan.patches or actionable_skipped) else plan.skipped_segments
+        if not plan.patches:
+            return (
+                clqa.ConsistencyPropagationResult(
+                    applied=0,
+                    skipped=len(reported_skipped),
+                    applied_segments=(),
+                    skipped_segments=reported_skipped,
+                    truncated=plan.truncated,
+                ),
+                EditOutcome(),
+            )
+        applied = clqa.apply_consistency_patches_to_draft(
+            payload["source"],
+            payload["target"],
+            payload.get("alignments"),
+            plan.patches,
+        )
+        if applied.applied_count == 0:
+            return (
+                clqa.ConsistencyPropagationResult(
+                    applied=0,
+                    skipped=len(reported_skipped),
+                    applied_segments=(),
+                    skipped_segments=reported_skipped,
+                    truncated=plan.truncated,
+                ),
+                EditOutcome(),
+            )
+        if (
+            (can_display is not None and not can_display(applied.target))
+            or (
+                structured_envelope is not None
+                and not sf.validate_structured_target_slots(
+                    structured_envelope,
+                    applied.target,
+                    source_text=payload["source"],
+                    alignments=applied.remap.alignments,
+                )
+            )
+        ):
+            return (
+                clqa.ConsistencyPropagationResult(
+                    applied=0,
+                    skipped=len(reported_skipped),
+                    applied_segments=(),
+                    skipped_segments=reported_skipped,
+                    rejected=True,
+                    truncated=plan.truncated,
+                ),
+                EditOutcome(),
+            )
+        value = self.draft_snapshot()
+        value["target"] = applied.target
+        value["alignments"] = applied.remap.alignments
+        outcome = self.apply_edit(
+            value,
+            view_state=view_state,
+            edits=applied.edits,
+            remap=applied.remap,
+        )
+        return (
+            clqa.ConsistencyPropagationResult(
+                applied=applied.applied_count,
+                skipped=len(actionable_skipped),
+                applied_segments=applied.applied_segments,
+                skipped_segments=actionable_skipped,
+                truncated=plan.truncated,
+                edits=tuple(applied.edits),
+            ),
+            outcome,
+        )
 
     def can_undo(self) -> bool:
         return self.edits.can_undo()

@@ -2,7 +2,7 @@
 
 Delegates segmentation, bilingual pairing, gap-tolerant pairing, text span
 primitives, and UTF-16 coordinate conversion to the shared Core Rust PyO3
-extension built from pinned commit ``f48597a0a96a96c578f169b853d1f7806d42bc6a``.
+extension built from pinned commit ``98a0363893c6e59dcbdd97f6a6a1ba34c4f7b5d2``.
 The extension is loaded, and its frozen ``isdigit()`` table aligned with the
 running Python, by the embedded shared Core (``wuwaterm.native_kernel``);
 this module only pins which build it must be. All offsets are Unicode scalar
@@ -17,7 +17,8 @@ from dataclasses import dataclass
 
 from wuwaterm.native_kernel import require_native_module
 
-KERNEL_SOURCE_COMMIT = "f48597a0a96a96c578f169b853d1f7806d42bc6a"
+KERNEL_SOURCE_COMMIT = "98a0363893c6e59dcbdd97f6a6a1ba34c4f7b5d2"
+EXPECTED_KERNEL_VERSION = "0.3.0"
 
 SEGMENTATION_VERSION = "segmentation-v1"
 GAP_SEGMENTATION_VERSION = "segmentation-v1-gaps"
@@ -93,12 +94,27 @@ class SegmentPair:
 
 
 def verify_native_kernel(expected_commit: str = KERNEL_SOURCE_COMMIT) -> str:
-    """Assert the loaded ``_wuwaterm_text_kernel`` matches ``expected_commit`` and runtime digits."""
+    """Assert the loaded ``_wuwaterm_text_kernel`` matches ``expected_commit``, version, and runtime digits."""
     commit = getattr(_native_kernel, "SOURCE_COMMIT", None)
     if commit != expected_commit:
         raise RuntimeError(
             f"_wuwaterm_text_kernel SOURCE_COMMIT mismatch: expected {expected_commit!r}, got {commit!r}"
         )
+    version = getattr(_native_kernel, "KERNEL_VERSION", None)
+    if version != EXPECTED_KERNEL_VERSION:
+        raise RuntimeError(
+            f"_wuwaterm_text_kernel KERNEL_VERSION mismatch: expected {EXPECTED_KERNEL_VERSION!r}, got {version!r}"
+        )
+    for fn_name in (
+        "formats_parse_v1",
+        "formats_export_v1",
+        "formats_validate_slots_v1",
+        "anchor_extract_v1_json",
+        "lqa_scan_v1_json",
+        "lqa_plan_v1_json",
+    ):
+        if not callable(getattr(_native_kernel, fn_name, None)):
+            raise RuntimeError(f"_wuwaterm_text_kernel missing required export {fn_name!r}")
     for ch in _DIGIT_PARITY_PROBES:
         if ch.isdigit() != bool(_native_kernel.is_py_isdigit(ch)):
             raise RuntimeError(f"_wuwaterm_text_kernel digit parity failed for {ch!r}")
