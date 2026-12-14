@@ -10,6 +10,7 @@ Pure Python + native kernel: no Qt, no HTTP. All offsets are Unicode scalars.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import unicodedata
 from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -142,6 +143,39 @@ EMPTY_CONSISTENCY_SCAN = ConsistencyScanResult(
 
 
 @dataclass(frozen=True)
+class ConsistencyDraftSnapshot:
+    """Exact draft identity bound to a rendered consistency scan and its unify actions."""
+
+    document_revision: int | None
+    direction: str
+    source_sha256: str
+    target_sha256: str
+    alignments_sha256: str
+
+
+def make_draft_snapshot(
+    source: str,
+    target: str,
+    direction: str,
+    alignments: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    document_revision: int | None = None,
+) -> ConsistencyDraftSnapshot:
+    """Build an immutable fingerprint of the draft state shown to the user."""
+    src_hash = hashlib.sha256(source.encode("utf-8", errors="surrogatepass")).hexdigest()
+    tgt_hash = hashlib.sha256(target.encode("utf-8", errors="surrogatepass")).hexdigest()
+    align_raw = json.dumps(alignments, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    align_hash = hashlib.sha256(align_raw.encode("utf-8", errors="surrogatepass")).hexdigest()
+    return ConsistencyDraftSnapshot(
+        document_revision=document_revision,
+        direction=direction,
+        source_sha256=src_hash,
+        target_sha256=tgt_hash,
+        alignments_sha256=align_hash,
+    )
+
+
+@dataclass(frozen=True)
 class ConsistencyPropagationRequest:
     kind: Literal["source_rendering_inconsistency", "personal_glossary_drift"]
     source: str
@@ -151,6 +185,7 @@ class ConsistencyPropagationRequest:
     expected_target: str = ""
     entry_kind: PersonalRuleKind = "community_term"
     segment_indices: tuple[int, ...] | None = None
+    expected_snapshot: ConsistencyDraftSnapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -666,8 +701,19 @@ def plan_consistency_propagation(
     personal_terms: Sequence[PersonalTermRule | Mapping[str, Any]] | None = None,
     official_terms: OfficialTermIndex | Iterable[KnownOfficialTerm | Mapping[str, Any]] | None = None,
     protected_segments: Collection[int] = (),
+    document_revision: int | None = None,
 ) -> ConsistencyPropagationPlan:
     """Revalidate snapshot and plan deterministic patches via ``lqa_plan_v1_json``."""
+    if request.expected_snapshot is not None:
+        current = make_draft_snapshot(
+            source,
+            target,
+            direction,
+            alignments,
+            document_revision=document_revision if request.expected_snapshot.document_revision is not None else None,
+        )
+        if current != request.expected_snapshot:
+            return ConsistencyPropagationPlan((), (), (ConsistencySkippedSegment(0, "stale_selection"),))
     segments = extract_consistency_segments(source, target, alignments=alignments, protected_segments=protected_segments)
     if not segments:
         return ConsistencyPropagationPlan((), (), ())

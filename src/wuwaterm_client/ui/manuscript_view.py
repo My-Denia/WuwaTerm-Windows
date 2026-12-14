@@ -357,6 +357,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._semantic_refresh_seq = 0
         self._lookup_official_matches: tuple = ()
         self._consistency_scan: clqa.ConsistencyScanResult = clqa.EMPTY_CONSISTENCY_SCAN
+        self._consistency_snapshot: clqa.ConsistencyDraftSnapshot | None = None
         self._consistency_feedback: str = ""
         self._official_collision_revision: str | None = None
         self._official_collision_cache: dict[tuple[str, str], clqa.KnownOfficialTerm | None] = {}
@@ -3455,6 +3456,9 @@ class ManuscriptView(TermReportMixin, QWidget):
         """
         self._hide_tm_promote_bar()
         self._consistency_feedback = ""
+        self._consistency_snapshot = None
+        if hasattr(self, "consistency_card"):
+            self.consistency_card.invalidate_actions()
         if outcome.semantic_cleared:
             self.status_label.setText(strings.MANUSCRIPT_SEMANTIC_DIRECTION_CHANGED)
         if outcome.review_inputs_changed:
@@ -4298,29 +4302,70 @@ class ManuscriptView(TermReportMixin, QWidget):
     def _official_collision_state(self, source: str, direction: str) -> str:
         return self._collision_entry_state(source, direction)
 
-    def _collision_status_keys(self, personal_entries=None) -> tuple[frozenset[str], frozenset[str]]:
-        ready, _ = self._sync_official_collision_state()
-        direction = self._payload.get("direction")
-        if not ready or direction not in ("en", "zh"):
-            return frozenset(), frozenset()
-        pending: set[str] = set()
-        failed: set[str] = set()
+    def _current_consistency_snapshot(self) -> clqa.ConsistencyDraftSnapshot:
+        return clqa.make_draft_snapshot(
+            self._payload["source"],
+            self._payload["target"],
+            str(self._payload.get("direction") or ""),
+            self._payload.get("alignments"),
+            document_revision=self._controller.document_revision,
+        )
+
+    def _has_personal_rule_for_source(self, source: str, direction: str, personal_entries) -> bool:
+        target_key = clqa._collision_key(source)
+        if not target_key or direction not in ("en", "zh"):
+            return False
         for entry in personal_entries or ():
             e_dir = entry.get("direction") if isinstance(entry, Mapping) else getattr(entry, "direction", "")
             if e_dir != direction:
                 continue
             src = entry.get("source") if isinstance(entry, Mapping) else getattr(entry, "source", "")
-            key = clqa._collision_key(str(src or ""))
+            if clqa._collision_key(str(src or "")) == target_key:
+                return True
+        return False
+
+    def _collision_status_keys(
+        self,
+        personal_entries=None,
+        *,
+        scan: clqa.ConsistencyScanResult | None = None,
+        official: clqa.OfficialTermIndex | None = None,
+    ) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+        ready, _ = self._sync_official_collision_state()
+        direction = self._payload.get("direction")
+        if direction not in ("en", "zh"):
+            return frozenset(), frozenset(), frozenset()
+        pending: set[str] = set()
+        failed: set[str] = set()
+        blocked: set[str] = set()
+        for entry in personal_entries or ():
+            e_dir = entry.get("direction") if isinstance(entry, Mapping) else getattr(entry, "direction", "")
+            if e_dir != direction:
+                continue
+            src = str((entry.get("source") if isinstance(entry, Mapping) else getattr(entry, "source", "")) or "")
+            key = clqa._collision_key(src)
             if not key:
+                continue
+            if official is not None and clqa.find_official_term_collision(src, direction, official) is not None:
+                blocked.add(key)
+                continue
+            if not ready:
                 continue
             cache_key = (key, direction)
             if cache_key in self._official_collision_cache:
+                if self._official_collision_cache[cache_key] is not None:
+                    blocked.add(key)
                 continue
             if cache_key in self._official_collision_failed:
                 failed.add(key)
             else:
                 pending.add(key)
-        return frozenset(pending), frozenset(failed)
+        if scan is not None and official is not None:
+            for issue in scan.issues:
+                key = clqa._collision_key(issue.source)
+                if key and clqa.find_official_term_collision(issue.source, direction, official) is not None:
+                    blocked.add(key)
+        return frozenset(pending), frozenset(failed), frozenset(blocked)
 
     def _clear_collision_status_feedback(self) -> None:
         if not self._consistency_feedback:
@@ -4415,13 +4460,19 @@ class ManuscriptView(TermReportMixin, QWidget):
                 official_terms=official,
             )
         self._consistency_scan = scan
+        snapshot = self._current_consistency_snapshot()
+        self._consistency_snapshot = snapshot
         if hasattr(self, "consistency_overview"):
             self.consistency_overview.setText(
                 strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=len(scan.issues))
                 if scan.issues
                 else strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_NONE
             )
-        pending_collision_keys, failed_collision_keys = self._collision_status_keys(personal_entries)
+        pending_collision_keys, failed_collision_keys, blocked_collision_keys = self._collision_status_keys(
+            personal_entries,
+            scan=scan,
+            official=official,
+        )
         self.consistency_card.render_scan(
             scan,
             on_unify=self._propagate_consistency,
@@ -4430,7 +4481,9 @@ class ManuscriptView(TermReportMixin, QWidget):
             enabled=not self._translating(),
             pending_collision_keys=pending_collision_keys,
             failed_collision_keys=failed_collision_keys,
+            blocked_collision_keys=blocked_collision_keys,
             on_retry_collision=self.retry_official_collision_check,
+            draft_snapshot=snapshot,
         )
 
     def _jump_consistency_span(
@@ -4466,21 +4519,39 @@ class ManuscriptView(TermReportMixin, QWidget):
     ) -> None:
         if not self._input_ready() or self._translating():
             return
+        current_snapshot = self._current_consistency_snapshot()
+        if request.expected_snapshot is not None and request.expected_snapshot != current_snapshot:
+            feedback = strings.MANUSCRIPT_CONSISTENCY_STALE
+            self._consistency_feedback = feedback
+            self._refresh_consistency_lqa(schedule_lookup=False)
+            self.status_label.setText(feedback)
+            return
         personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
         official = self._collect_official_terms(personal_entries)
         direction = self._payload.get("direction")
-        if request.kind == "personal_glossary_drift" and direction in ("en", "zh"):
-            state = self._official_collision_state(request.source, direction)
-            if state != "checked":
-                if state in ("unscheduled", "checking"):
-                    self._collect_official_terms(personal_entries)
-                    feedback = strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.format(source=source_label)
-                else:
-                    feedback = strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=source_label)
+        if direction in ("en", "zh"):
+            if clqa.find_official_term_collision(request.source, direction, official) is not None:
+                feedback = strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=source_label)
                 self._consistency_feedback = feedback
                 self._refresh_consistency_lqa(official=official, schedule_lookup=False)
                 self.status_label.setText(feedback)
                 return
+            needs_collision_gate = (
+                request.kind == "personal_glossary_drift"
+                or self._has_personal_rule_for_source(request.source, direction, personal_entries)
+            )
+            if needs_collision_gate:
+                state = self._official_collision_state(request.source, direction)
+                if state != "checked":
+                    if state in ("unscheduled", "checking"):
+                        self._collect_official_terms(personal_entries)
+                        feedback = strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.format(source=source_label)
+                    else:
+                        feedback = strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=source_label)
+                    self._consistency_feedback = feedback
+                    self._refresh_consistency_lqa(official=official, schedule_lookup=False)
+                    self.status_label.setText(feedback)
+                    return
         result, edit_outcome = self._controller.propagate_consistency_fix(
             request,
             personal_terms=personal_entries,

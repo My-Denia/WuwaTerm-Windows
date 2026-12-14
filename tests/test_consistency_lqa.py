@@ -140,6 +140,40 @@ def test_stale_rule_protected_segment_and_structured_guard_never_push_undo() -> 
     assert res_ok.applied == 1 and out_ok.committed and ctrl.edits.payload["target"] == "天际：小心。"
 
 
+def test_stale_expected_snapshot_is_rejected_without_touching_draft_or_undo() -> None:
+    src = "秧秧：请看这里。\n\n秧秧：快跟我来。"
+    tgt = "Yangyang: Look.\n\nYanyang: Follow."
+    ctrl = _controller(src, tgt, "en")
+    old_snap = clqa.make_draft_snapshot(
+        src, tgt, "en", None, document_revision=ctrl.document_revision
+    )
+
+    # Simulate an edit adding a new inconsistent segment after the card rendered.
+    new_src = src + "\n\n秧秧：等等我。"
+    new_tgt = tgt + "\n\nYanyang: Wait."
+    edited = dict(ctrl.payload, source=new_src, target=new_tgt)
+    ctrl.payload = edited
+    ctrl.document_revision += 1
+
+    stale_req = clqa.ConsistencyPropagationRequest(
+        kind="source_rendering_inconsistency",
+        source="秧秧",
+        chosen_target="Yangyang",
+        segment_indices=(0, 1),
+        expected_snapshot=old_snap,
+    )
+    plan = clqa.plan_consistency_propagation(
+        new_src, new_tgt, "en", stale_req, document_revision=ctrl.document_revision
+    )
+    assert plan.patches == ()
+    assert any(s.reason == "stale_selection" for s in plan.skipped_segments)
+
+    res, outcome = ctrl.propagate_consistency_fix(stale_req)
+    assert res.applied == 0 and not outcome.committed
+    assert ctrl.payload["target"] == new_tgt
+    assert not ctrl.can_undo()
+
+
 def test_collect_session_official_terms_merges_reports_lookup_and_whitespace_folds() -> None:
     index = clqa.collect_session_official_terms(
         reports=[{

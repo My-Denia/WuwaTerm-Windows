@@ -776,6 +776,19 @@ class DocumentRunController:
         direction = payload.get("direction")
         if direction not in ("en", "zh"):
             return clqa.ConsistencyPropagationResult(0, 0, (), ()), EditOutcome()
+        if request.expected_snapshot is not None:
+            current_snapshot = clqa.make_draft_snapshot(
+                payload["source"],
+                payload["target"],
+                direction,
+                payload.get("alignments"),
+                document_revision=(
+                    self.document_revision if request.expected_snapshot.document_revision is not None else None
+                ),
+            )
+            if current_snapshot != request.expected_snapshot:
+                stale = (clqa.ConsistencySkippedSegment(0, "stale_selection"),)
+                return clqa.ConsistencyPropagationResult(0, 1, (), stale), EditOutcome()
         plan = clqa.plan_consistency_propagation(
             payload["source"],
             payload["target"],
@@ -785,6 +798,7 @@ class DocumentRunController:
             personal_terms=personal_terms,
             official_terms=official_terms,
             protected_segments=protected_segments,
+            document_revision=self.document_revision,
         )
         actionable_skipped = tuple(s for s in plan.skipped_segments if s.reason != "already_matches")
         reported_skipped = actionable_skipped if (plan.patches or actionable_skipped) else plan.skipped_segments

@@ -902,6 +902,7 @@ MANUSCRIPT_CONSISTENCY_APPLIED = "已将「{source}」统一为「{target}」：
 MANUSCRIPT_CONSISTENCY_APPLIED_SKIPPED = "已将「{source}」统一为「{target}」：更新 {applied} 段，跳过 {skipped} 段无法安全唯一定位的段落（按「撤销」可单步恢复）。"
 MANUSCRIPT_CONSISTENCY_NONE_APPLIED = "「{source}」未能自动替换：跳过 {skipped} 段无法安全唯一定位的段落，请点击段号手动核对。"
 MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL = "「{source}」与官方词库冲突（官方词优先），已阻止自动替换，不会覆盖官方译名。"
+MANUSCRIPT_CONSISTENCY_STALE = "稿件刚刚发生改动，旧的一致性建议已失效，请等待刷新后再操作。"
 MANUSCRIPT_CONSISTENCY_TRUNCATED = "当前稿件超出本地扫描上限，已暂停自动替换，请手动核对。"
 MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING = "正在核对「{source}」的官方词库冲突，请稍候完成后再应用。"
 MANUSCRIPT_CONSISTENCY_APPLY_CHECKING = "正在检查官方词冲突…"

@@ -310,3 +310,164 @@ def test_async_collision_four_state_machine_revision_swap_and_cancel(qapp, tmp_p
             view.close()
 
     asyncio.run(_run())
+
+
+def test_coexisting_variant_and_personal_rule_share_collision_gate_across_checking_failed_and_blocked(
+    qapp, tmp_path
+) -> None:
+    store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-14T00:00:00Z")
+    entry_id = store.add(source="秧秧", target="Yanyang", direction="en", kind="preferred_term")["id"]
+
+    class _CoexistClient:
+        def __init__(self) -> None:
+            self.is_configured = True
+            self.dictionary_revision = "rev-1"
+            self.gate: asyncio.Event | None = None
+            self.should_fail = False
+            self.official_hit: dict[str, str] | None = None
+
+        async def lookup_official_collisions(self, queries):
+            rev = self.dictionary_revision
+            if self.gate is not None:
+                await self.gate.wait()
+            if self.should_fail:
+                raise ClientError("offline_lookup_failed")
+            hits = {}
+            if self.official_hit is not None:
+                for src, d in queries:
+                    if src == "秧秧" and d == "en":
+                        hits[(src, d)] = dict(self.official_hit, source=src, direction=d)
+            return rev, hits
+
+    client = _CoexistClient()
+    view = ManuscriptView(client, termbase_store=store)
+    src = "秧秧：请看这里。\n\n秧秧：快跟我来。"
+    tgt = "Yangyang: Look over here.\n\nYanyang: Follow me."
+    variant_req = clqa.ConsistencyPropagationRequest(
+        kind="source_rendering_inconsistency",
+        source="秧秧",
+        chosen_target="Yanyang",
+    )
+    glossary_req = clqa.ConsistencyPropagationRequest(
+        kind="personal_glossary_drift",
+        source="秧秧",
+        entry_id=entry_id,
+        raw_target="Yanyang",
+        expected_target="Yanyang",
+        entry_kind="preferred_term",
+    )
+
+    async def _run() -> None:
+        try:
+            payload = empty_workfile()
+            payload.update(source=src, target=tgt, direction="en")
+
+            # 1. checking state: BOTH variant unify and personal glossary buttons disabled; direct calls blocked.
+            client.gate = asyncio.Event()
+            view._replace_document(payload, None)
+            in_flight = view._official_collision_task
+            assert in_flight is not None
+            await asyncio.sleep(0)
+            assert view._official_collision_state("秧秧", "en") == "checking"
+            action_btns = [
+                b for b in view.consistency_card.findChildren(QPushButton)
+                if b.objectName() == "secondaryButton"
+            ]
+            assert len(action_btns) >= 3  # 2 variant buttons + 1 personal glossary button
+            assert all(not b.isEnabled() for b in action_btns)
+
+            view._propagate_consistency(variant_req, "秧秧", "Yanyang")
+            view._propagate_consistency(glossary_req, "秧秧", "Yanyang")
+            assert view.target_edit.raw_text() == tgt
+            assert not view.undo_button.isEnabled()
+
+            # 2. failed state: BOTH entries stay disabled, retry button is offered, direct calls blocked.
+            client.should_fail = True
+            client.gate.set()
+            await in_flight
+            client.gate = None
+            assert view._official_collision_state("秧秧", "en") == "failed"
+            unify_btns = [
+                b for b in view.consistency_card.findChildren(QPushButton)
+                if b.objectName() == "secondaryButton" and b.text() != strings.MANUSCRIPT_CONSISTENCY_RETRY_COLLISION
+            ]
+            retry_btns = [
+                b for b in view.consistency_card.findChildren(QPushButton)
+                if b.text() == strings.MANUSCRIPT_CONSISTENCY_RETRY_COLLISION
+            ]
+            assert unify_btns and all(not b.isEnabled() for b in unify_btns)
+            assert retry_btns and all(b.isEnabled() for b in retry_btns)
+
+            view._propagate_consistency(variant_req, "秧秧", "Yanyang")
+            view._propagate_consistency(glossary_req, "秧秧", "Yanyang")
+            assert view.target_edit.raw_text() == tgt
+            assert not view.undo_button.isEnabled()
+
+            # 3. confirmed official collision: retry confirms official term -> BOTH entries blocked.
+            client.should_fail = False
+            client.official_hit = {"zh": "秧秧", "en": "Yangyang"}
+            retry_btns[0].click()
+            retry_task = view._official_collision_task
+            assert retry_task is not None
+            await retry_task
+            assert view._official_collision_state("秧秧", "en") == "checked"
+            blocked_btns = [
+                b for b in view.consistency_card.findChildren(QPushButton)
+                if b.objectName() == "secondaryButton"
+            ]
+            assert blocked_btns and all(not b.isEnabled() for b in blocked_btns)
+            assert any(
+                strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source="秧秧") in lbl.text()
+                for lbl in view.consistency_card.findChildren(QLabel)
+            )
+
+            view._propagate_consistency(variant_req, "秧秧", "Yanyang")
+            view._propagate_consistency(glossary_req, "秧秧", "Yanyang")
+            assert view.target_edit.raw_text() == tgt
+            assert not view.undo_button.isEnabled()
+            assert strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source="秧秧") in view.status_label.text()
+        finally:
+            view.cancel_background_work(clear_recovery_draft=True)
+            view.close()
+
+    asyncio.run(_run())
+
+
+def test_stale_button_in_debounce_window_cannot_modify_newly_added_segment(qapp, tmp_path) -> None:
+    store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-14T00:00:00Z")
+    view = ManuscriptView(_dummy_client(), termbase_store=store)
+    try:
+        src = "秧秧：请看这里。\n\n秧秧：快跟我来。"
+        tgt = "Yangyang: Look over here.\n\nYanyang: Follow me."
+        payload = empty_workfile()
+        payload.update(source=src, target=tgt, direction="en")
+        view._replace_document(payload, None)
+
+        old_btn = next(
+            b for b in view.consistency_card.findChildren(QPushButton)
+            if b.text() == strings.MANUSCRIPT_CONSISTENCY_UNIFY_TO.format(target="Yangyang")
+        )
+        assert old_btn.isEnabled()
+
+        # Edit draft to append a new inconsistent segment; do NOT let the 300 ms debounce timer fire yet.
+        new_src = src + "\n\n秧秧：等等我。"
+        new_tgt = tgt + "\n\nYanyang: Wait for me."
+        src_file = tmp_path / "src_new.txt"
+        tgt_file = tmp_path / "tgt_new.txt"
+        src_file.write_text(new_src, encoding="utf-8")
+        tgt_file.write_text(new_tgt, encoding="utf-8")
+        assert view.import_files([str(src_file)], "source")
+        assert view.import_files([str(tgt_file)], "target")
+        undo_depth_before = len(view._undo_history)
+
+        # Old button must be disabled immediately on edit.
+        assert not old_btn.isEnabled()
+        # Even if clicked or force-emitted before debounce refresh, newly added segment and undo stack stay untouched.
+        old_btn.click()
+        old_btn.clicked.emit()
+        assert view.target_edit.raw_text() == new_tgt
+        assert "Yanyang: Wait for me." in view.target_edit.raw_text()
+        assert len(view._undo_history) == undo_depth_before
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
