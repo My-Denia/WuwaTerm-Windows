@@ -2,14 +2,14 @@
 
 Message text lives in strings.py; this module only maps codes to it.
 
-The first nine codes below mirror the server's stable error taxonomy
+The codes in the first block below mirror the server's stable error taxonomy
 (docs/api/openapi.json, ErrorDetailBody.code) so the client can branch on the
 same enumerated values the API returns; matching an external wire contract's
 constant names is not translation logic, it is just naming this client's
-side of the same envelope. The last five codes are produced entirely locally
-by this client (transport failures, user-initiated cancellation, and a
-refusal to send the credential through an address or a transport this client
-will not use) and are never sent by the server.
+side of the same envelope. The codes in the second block are produced
+entirely locally by this client (transport failures, user-initiated
+cancellation, and a refusal to send the credential through an address or a
+transport this client will not use) and are never sent by the server.
 """
 
 from __future__ import annotations
@@ -27,6 +27,9 @@ ERROR_INPUT_TOO_LONG = "input_too_long"
 ERROR_LLM_UNAVAILABLE = "llm_unavailable"
 ERROR_LLM_BUDGET_EXHAUSTED = "llm_budget_exhausted"
 ERROR_KNOWLEDGE_UNAVAILABLE = "knowledge_unavailable"
+# GET /v1/terms/localized answers 503 with this code when the mounted
+# dictionary has no readable Japanese/Korean surfaces (Core ADR 0027).
+ERROR_LOCALIZED_TERMS_UNAVAILABLE = "localized_terms_unavailable"
 ERROR_INTERNAL = "internal"
 
 # -- Codes produced only by this client -----------------------------------
@@ -68,6 +71,7 @@ MESSAGE_BY_CODE: dict[str, str] = {
     ERROR_LLM_UNAVAILABLE: strings.ERROR_MSG_LLM_UNAVAILABLE,
     ERROR_LLM_BUDGET_EXHAUSTED: strings.ERROR_MSG_LLM_BUDGET_EXHAUSTED,
     ERROR_KNOWLEDGE_UNAVAILABLE: strings.ERROR_MSG_KNOWLEDGE_UNAVAILABLE,
+    ERROR_LOCALIZED_TERMS_UNAVAILABLE: strings.ERROR_MSG_LOCALIZED_TERMS_UNAVAILABLE,
     ERROR_INTERNAL: strings.ERROR_MSG_INTERNAL,
     ERROR_OFFLINE: strings.ERROR_MSG_OFFLINE,
     ERROR_TIMEOUT: strings.ERROR_MSG_TIMEOUT,

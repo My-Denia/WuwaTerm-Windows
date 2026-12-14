@@ -57,6 +57,9 @@ SEVERITY_BY_CODE: dict[str, str] = {
     errors.ERROR_LLM_UNAVAILABLE: SEVERITY_DANGER,
     errors.ERROR_LLM_BUDGET_EXHAUSTED: SEVERITY_DANGER,
     errors.ERROR_KNOWLEDGE_UNAVAILABLE: SEVERITY_WARN,
+    # The dictionary on the other side is older than the capability, not a
+    # broken request: the same warn as a missing knowledge base.
+    errors.ERROR_LOCALIZED_TERMS_UNAVAILABLE: SEVERITY_WARN,
     # Not a failure of the client or the service - a pace the caller has to
     # keep to. Red would say something broke.
     errors.ERROR_RATE_LIMITED: SEVERITY_WARN,
@@ -79,6 +82,7 @@ SURFACE_BY_CODE: dict[str, str] = {
     errors.ERROR_LLM_UNAVAILABLE: SURFACE_BANNER,
     errors.ERROR_LLM_BUDGET_EXHAUSTED: SURFACE_BANNER,
     errors.ERROR_KNOWLEDGE_UNAVAILABLE: SURFACE_BANNER,
+    errors.ERROR_LOCALIZED_TERMS_UNAVAILABLE: SURFACE_BANNER,
     errors.ERROR_RATE_LIMITED: SURFACE_BANNER,
     errors.ERROR_UNAUTHORIZED: SURFACE_BANNER,
     errors.ERROR_FORBIDDEN: SURFACE_BANNER,
@@ -102,6 +106,10 @@ ACTION_BY_CODE: dict[str, str | None] = {
     errors.ERROR_LLM_UNAVAILABLE: ACTION_RETRY,
     errors.ERROR_LLM_BUDGET_EXHAUSTED: ACTION_RETRY,
     errors.ERROR_KNOWLEDGE_UNAVAILABLE: ACTION_RETRY,
+    # No retry: the answer cannot change until the dictionary does. The
+    # lookup area offers "prepare or import a local dictionary" itself from
+    # its empty state, which is the only action that can help here.
+    errors.ERROR_LOCALIZED_TERMS_UNAVAILABLE: None,
     errors.ERROR_RATE_LIMITED: ACTION_RETRY,
     # Straight to the token field: "open settings" would be one more hop to
     # the same place, and the credential is the only thing to change here.

@@ -14,7 +14,7 @@ translation-memory files)::
     data/
       active.json                 # which revision the client should use
       revisions/<source-commit>/
-        source/                   # pinned WutheringData TextMaps (33 files)
+        source/                   # pinned WutheringData TextMaps (35 files)
         terms.db
         knowledge.db
 
@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import filecmp
 import inspect
 import json
 import os
@@ -796,6 +797,25 @@ class DictionaryBootstrapService:
 
         try:
             self._check_cancelled(cancel_event)
+            if not force and terms_db.is_file() and not self._terms_db_is_current(terms_db):
+                # A Core upgrade can keep the same upstream commit while the
+                # dictionary schema moves. ADR 0027 is the case that matters:
+                # schema 3 adds the Japanese/Korean side table and
+                # deliberately leaves ``terms_db_revision`` unchanged, so the
+                # knowledge identity check below cannot see the drift and
+                # would keep serving a dictionary without localized surfaces.
+                # The 33 -> 35 source manifest has the same shape. Rebuild in
+                # a candidate revision; never overwrite the files a running
+                # client has open (WinError 32 on Windows).
+                return self._rebuild_drifted_terms(
+                    active=active,
+                    pinned=pinned,
+                    terms_db=terms_db,
+                    source_dir=source_dir,
+                    game_version=game_version,
+                    cancel_event=cancel_event,
+                    base_url_prefix=base_url_prefix,
+                )
             if not force and terms_db.is_file() and knowledge_db.is_file():
                 # Cache hit requires identity, not just presence: a client
                 # upgrade can keep the same upstream commit while the
@@ -957,18 +977,66 @@ class DictionaryBootstrapService:
         self._cleanup(published.revision)
         return published
 
+    def _source_is_complete(self, source_dir: Path) -> bool:
+        """Whether the pinned source on disk is the whole Core manifest.
+
+        A marker alone is not enough. The Arikatsu manifest grew from 33 to
+        35 files (ADR 0027 added the Japanese and Korean MultiText), and a
+        source fetched before that still carries a perfectly valid marker
+        with two files missing - a build from it would silently produce a
+        dictionary with no localized surfaces.
+
+        The HTTP marker records the files it fetched, so comparing that set
+        with Core's manifest is cheap. A marker without a file map is not an
+        HTTP manifest (a test fixture or a hand-made directory) and is left
+        to Core's own provenance gate at build time; a marker that cannot be
+        read or parsed proves nothing and is refetched. Hashing every file
+        here would mean re-reading four ~220 MiB MultiText files on every
+        update.
+        """
+        marker = source_dir / SOURCE_MARKER_NAME
+        if not marker.is_file():
+            return False
+        from wuwaterm.constants import (
+            ARIKATSU_REQUIRED_SOURCE_FILES,
+            get_source_profile,
+        )
+
+        if get_source_profile(self._profile_name).layout != "arikatsu_textmaps":
+            return True
+        try:
+            raw = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            # A marker that cannot be read or parsed cannot prove the source is
+            # complete; refetch instead of trusting it.
+            return False
+        files = raw.get("files") if isinstance(raw, dict) else None
+        if not isinstance(files, dict) or not files:
+            return True
+        required = ARIKATSU_REQUIRED_SOURCE_FILES
+        if any(relative not in files for relative in required):
+            return False
+        return all(
+            (source_dir / relative).is_file()
+            and not (source_dir / relative).is_symlink()
+            for relative in required
+        )
+
     def _existing_pinned_source_dir(self, pinned: str, preferred: Path) -> Path:
         """A retained source directory for ``pinned``, if one is on disk.
 
         Drift candidates are published without a source copy, so a second
         drift would otherwise download the same pinned TextMaps again.
         Prefers ``preferred``, then the exact pinned revision, then any
-        ``<pinned>-r*`` rebuild revision still retained.
+        ``<pinned>-r*`` rebuild revision still retained. A directory only
+        counts when it holds the complete manifest: reusing a 33-file source
+        for a schema-3 build would rebuild the same unlocalized dictionary
+        forever.
         """
-        if (preferred / SOURCE_MARKER_NAME).is_file():
+        if self._source_is_complete(preferred):
             return preferred
         exact = self.source_dir(pinned)
-        if (exact / SOURCE_MARKER_NAME).is_file():
+        if self._source_is_complete(exact):
             return exact
         try:
             entries = sorted(self.revisions_dir.iterdir())
@@ -977,7 +1045,7 @@ class DictionaryBootstrapService:
         for entry in entries:
             if entry.is_dir() and entry.name.startswith(f"{pinned}-r"):
                 candidate = entry / SOURCE_DIR_NAME
-                if (candidate / SOURCE_MARKER_NAME).is_file():
+                if self._source_is_complete(candidate):
                     return candidate
         return preferred
 
@@ -1073,6 +1141,158 @@ class DictionaryBootstrapService:
         self._cleanup(published.revision)
         return published
 
+    def _rebuild_drifted_terms(
+        self,
+        *,
+        active: DictionarySnapshot,
+        pinned: str,
+        terms_db: Path,
+        source_dir: Path,
+        game_version: str | None,
+        cancel_event: threading.Event,
+        base_url_prefix: str | None = _UNSET,
+    ) -> DictionarySnapshot:
+        """Rebuild a stale ``terms.db`` (and its companion) beside the active revision.
+
+        ADR 0027's schema 2 -> 3 upgrade deliberately leaves
+        ``terms_db_revision`` unchanged, so nothing downstream of the term rows
+        can notice it - the only visible difference is the Japanese/Korean side
+        table. The source manifest's 33 -> 35 growth is invisible for the same
+        reason: the old marker is still valid.
+
+        Mirrors :meth:`_rebuild_drifted_knowledge`. The replacement is built in
+        a fresh ``<pinned>-r*`` candidate from a COMPLETE pinned source, the
+        rebuilt terms must pass the same schema check that detected the drift,
+        and the companion knowledge database must validate against the rebuilt
+        terms. ``active.json`` switches only after all of that; any failure
+        (offline, cancelled, build error) removes the candidate and leaves the
+        active pointer and its files untouched.
+
+        Progress snapshots keep describing the *active* revision for the whole
+        rebuild: the candidate paths are unverified until ``_publish``
+        succeeds, and exposing them early would make runtime consumers switch
+        to a revision a failure then has to roll back.
+        """
+        candidate_revision = _unique_revision(pinned)
+        candidate_terms = self.terms_db_path(candidate_revision)
+        candidate_knowledge = self.knowledge_db_path(candidate_revision)
+        candidate_game_version = game_version or self._terms_game_version(terms_db)
+        build_source_dir = self._existing_pinned_source_dir(pinned, source_dir)
+        try:
+            candidate_terms.parent.mkdir(parents=True, exist_ok=True)
+            fetched_game_version = self._ensure_source(
+                build_source_dir,
+                revision=active.revision,
+                terms_db=active.terms_db,
+                knowledge_db=active.knowledge_db,
+                game_version=active.source_game_version,
+                pinned_commit=active.pinned_commit,
+                cancel_event=cancel_event,
+                base_url_prefix=base_url_prefix,
+            )
+            self._check_cancelled(cancel_event)
+            self._report(
+                STATE_BUILDING_TERMS,
+                message="building term dictionary",
+                revision=active.revision,
+                terms_db=active.terms_db,
+                knowledge_db=active.knowledge_db,
+                source_game_version=active.source_game_version,
+                pinned_commit=active.pinned_commit,
+            )
+            self._build_terms(
+                build_source_dir, candidate_terms, pinned, cancel_event=cancel_event
+            )
+            self._check_cancelled(cancel_event)
+            if not self._terms_db_is_current(candidate_terms):
+                raise DictionaryBootstrapError(
+                    "the rebuilt term dictionary does not match the embedded Core"
+                )
+            expected_terms_revision = self._terms_db_revision(candidate_terms)
+            if expected_terms_revision is None:
+                raise DictionaryBootstrapError(
+                    "cannot verify the rebuilt dictionary against the embedded Core"
+                )
+            self._report(
+                STATE_BUILDING_KNOWLEDGE,
+                message="building knowledge database",
+                revision=active.revision,
+                terms_db=active.terms_db,
+                knowledge_db=active.knowledge_db,
+                source_game_version=active.source_game_version,
+                pinned_commit=active.pinned_commit,
+            )
+            self._build_knowledge(
+                build_source_dir,
+                candidate_knowledge,
+                candidate_terms,
+                cancel_event=cancel_event,
+            )
+            self._check_cancelled(cancel_event)
+            if not self._validate_knowledge_db(
+                candidate_knowledge, expected_terms_revision=expected_terms_revision
+            ):
+                raise DictionaryBootstrapError(
+                    "the rebuilt knowledge database does not match the embedded Core"
+                )
+            published = self._publish(
+                candidate_revision,
+                terms=True,
+                knowledge=True,
+                source_game_version=candidate_game_version
+                or fetched_game_version
+                or self._terms_game_version(candidate_terms),
+                pinned_commit=pinned,
+                cancel_event=cancel_event,
+            )
+        except BaseException:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(candidate_terms.parent, ignore_errors=True)
+            raise
+        self._emit_progress(
+            BootstrapProgress(state=STATE_READY, message="dictionary ready", fraction=1.0)
+        )
+        self._cleanup(published.revision)
+        return published
+
+    def _terms_db_is_current(self, terms_db: Path) -> bool:
+        """Whether the embedded Core can serve ``terms_db`` as its own build.
+
+        Two independent statements, both required:
+
+        * ``metadata.schema_version`` equals Core's ``SCHEMA_VERSION``. A
+          schema-2 file has no ``term_localizations`` table at all.
+        * when the pinned source carries Japanese/Korean MultiText, that table
+          is readable and non-empty. A schema-3 build of the old 33-file
+          source has the table and no rows, which is exactly the state that
+          would make the capability silently absent.
+
+        An unreadable or unverifiable file is drift, not a hard failure: the
+        caller rebuilds in a candidate revision and keeps the active one on
+        any failure.
+        """
+        try:
+            from wuwaterm.constants import get_source_profile
+            from wuwaterm.db import SCHEMA_VERSION
+            from wuwaterm.lookup import TermService
+
+            service = TermService(terms_db)
+            try:
+                schema_version = service.metadata().get("schema_version")
+                localized = bool(service.localized_terms_available())
+            finally:
+                service.close()
+        except Exception:  # noqa: BLE001 - unverifiable is drift
+            return False
+        if schema_version != SCHEMA_VERSION:
+            return False
+        if (
+            get_source_profile(self._profile_name).layout == "arikatsu_textmaps"
+            and not localized
+        ):
+            return False
+        return True
+
     def _ensure_source(
         self,
         source_dir: Path,
@@ -1088,7 +1308,7 @@ class DictionaryBootstrapService:
         """Fetch the pinned TextMaps when they are not on disk yet."""
         if cancel_event is not None:
             self._check_cancelled(cancel_event)
-        if (source_dir / SOURCE_MARKER_NAME).is_file():
+        if self._source_is_complete(source_dir):
             return game_version
         self._report(
             STATE_DOWNLOADING,
@@ -1309,11 +1529,28 @@ class DictionaryBootstrapService:
 
     def _import_locked(self, source: Path) -> DictionarySnapshot:
         identity = self._validate_terms_db(source)
-        revision = identity.revision
+        # The term-row revision is the identity the companion knowledge database
+        # is bound to, and ADR 0027 deliberately keeps it unchanged when the
+        # schema gains Japanese/Korean surfaces. The DIRECTORY may therefore
+        # have to move while the expected revision stays this one.
+        identity_revision = identity.revision
+        revision = identity_revision
         target_dir = self.revisions_dir / revision
         target_dir.mkdir(parents=True, exist_ok=True)
         target = target_dir / TERMS_DB_NAME
         readable = target.is_file() and os.access(target, os.R_OK)
+        if readable and not self._same_dictionary_content(source, target):
+            # The previously imported dictionary has the same term rows but an
+            # older schema (or no/other JA/KO surfaces). Reusing it would
+            # publish the OLD file under the new import's name, and rewriting
+            # it in place would hit WinError 32 on Windows while the running
+            # client has it open. A fresh ``<revision>-r*`` directory gets the
+            # new file, and ``active.json`` switches atomically afterwards.
+            revision = _unique_revision(identity_revision)
+            target_dir = self.revisions_dir / revision
+            target_dir.mkdir(parents=True, exist_ok=True)
+            target = target_dir / TERMS_DB_NAME
+            readable = False
         if not readable:
             _copy_readonly_atomic(source, target, prefix=f".{TERMS_DB_NAME}.")
 
@@ -1321,14 +1558,20 @@ class DictionaryBootstrapService:
         knowledge_ready = (
             knowledge.is_file()
             and os.access(knowledge, os.R_OK)
-            and self._validate_knowledge_db(knowledge, expected_terms_revision=revision)
+            and self._validate_knowledge_db(
+                knowledge, expected_terms_revision=identity_revision
+            )
         )
         if not knowledge_ready:
             sibling_knowledge = source.parent / KNOWLEDGE_DB_NAME
             if sibling_knowledge.is_file() and not _same_file_path(sibling_knowledge, knowledge):
-                if self._validate_knowledge_db(sibling_knowledge, expected_terms_revision=revision):
+                if self._validate_knowledge_db(
+                    sibling_knowledge, expected_terms_revision=identity_revision
+                ):
                     knowledge_ready = self._copy_companion_knowledge(
-                        sibling_knowledge, knowledge, expected_terms_revision=revision
+                        sibling_knowledge,
+                        knowledge,
+                        expected_terms_revision=identity_revision,
                     )
 
         published = self._publish(
@@ -1346,6 +1589,42 @@ class DictionaryBootstrapService:
         )
         self._cleanup(revision)
         return published
+
+    @staticmethod
+    def _same_dictionary_content(left: Path, right: Path) -> bool:
+        """Whether two ``terms.db`` files carry the same schema and JA/KO data.
+
+        Called only when both files already share ``terms_db_revision``, so
+        their Chinese/English rows are identical by construction. What is
+        left to compare is exactly what ADR 0027 moves without touching that
+        revision: the schema version and the localized surfaces' own
+        revision, both recorded in ``metadata`` by the builder. When no
+        localized revision is recorded (schema 2), fall back to comparing the
+        bytes rather than assuming equality.
+        """
+        try:
+            from wuwaterm.lookup import TermService
+
+            def identity(path: Path) -> tuple[str | None, str | None]:
+                service = TermService(path)
+                try:
+                    metadata = service.metadata()
+                finally:
+                    service.close()
+                return (
+                    metadata.get("schema_version"),
+                    metadata.get("localized_terms_revision"),
+                )
+
+            left_identity = identity(left)
+            right_identity = identity(right)
+            if left_identity != right_identity:
+                return False
+            if left_identity[1] is not None:
+                return True
+            return filecmp.cmp(left, right, shallow=False)
+        except Exception:  # noqa: BLE001 - unreadable is "not the same"; the caller writes a new revision
+            return False
 
     def _copy_companion_knowledge(
         self,
