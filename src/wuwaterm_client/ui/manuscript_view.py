@@ -52,7 +52,8 @@ from ..document_edits import (
 )
 from ..manuscript import (
     MAX_SEGMENT_CHOICE_HISTORY, WorkfileError, choice_conflict_groups, empty_workfile, is_ambiguous_mention,
-    load_workfile, sanitize_duplicate_choices, save_workfile,
+    load_workfile, paragraph_protection_for_save, restore_paragraph_protection, sanitize_duplicate_choices,
+    save_workfile,
 )
 from ..recovery import RecoveryState, clear_recovery, load_recovery, save_recovery
 from ..search_replace import SearchReplaceController
@@ -77,6 +78,7 @@ from ..services.workspace_io import (
     build_prose_export,
     build_report_input,
     build_structured_export,
+    format_envelope_payload,
     has_recovery_content,
     is_report_file,
     prepare_recovery_snapshot,
@@ -84,6 +86,7 @@ from ..services.workspace_io import (
     read_json_import,
     read_structured_import,
     render_report_markdown,
+    restore_structured_envelope,
     save_manuscript_file,
     structured_error_text,
 )
@@ -3620,11 +3623,13 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._replace_document(payload, (payload.get("progress") or {}).get("current"))
         self._controller.reset_known_texts(payload)
         self._controller.restore_invalidations(state.alignment_invalidations)
+        structured, v6_notice = self._adopt_v6_state(payload)
         self._workspace.mark_recovered(state.source_path)
+        self._workspace.structured = structured
         self._records()
         self._set_review_state("history" if payload["history"] else "none")
         self._show_segment_term_report()
-        self.status_label.setText(strings.RECOVERY_RESTORED_STATUS)
+        self.status_label.setText(v6_notice or strings.RECOVERY_RESTORED_STATUS)
         self._update_controls()
         self._save_recovery_snapshot()
 
@@ -5598,6 +5603,16 @@ class ManuscriptView(TermReportMixin, QWidget):
             path = Path(name)
         if "semantic_decisions" in self._payload:
             self._payload["semantic_texts"] = self._semantic_texts(self._payload)
+        # v6: the protection is re-anchored to the paragraphs being saved, and the
+        # skeleton (kept from the import or restored from a file) becomes the
+        # envelope. Over the caps the writer refuses and the previous file stays.
+        protection = paragraph_protection_for_save(self._payload.get("paragraph_protection"), self._payload["target"])
+        if protection:
+            self._payload["paragraph_protection"] = protection
+        else:
+            self._payload.pop("paragraph_protection", None)
+        if self._workspace.structured is not None:
+            self._payload["format_envelope"] = format_envelope_payload(self._workspace.structured)
         # Records follow the text being saved; the selected segment becomes
         # progress.current only now, so navigating alone never looked edited.
         self._records()
@@ -5624,7 +5639,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             return False
         if parts.segments and cursor is not None and 0 <= cursor < len(parts.segments):
             self._put_parts(sr.set_current(parts, cursor))
-        for key in ("semantic_decisions", "semantic_texts", "semantic_history"):
+        for key in ("semantic_decisions", "semantic_texts", "semantic_history", "format_envelope", "paragraph_protection"):
             if key in written:
                 self._payload[key] = written[key]
             else:
@@ -5688,7 +5703,8 @@ class ManuscriptView(TermReportMixin, QWidget):
         # A file this client wrote normalizes to itself; anything else is
         # mapped now, before the baseline, so opening never looks edited.
         self._records()
-        self._workspace.mark_opened(Path(name), self._payload)
+        structured, v6_notice = self._adopt_v6_state(value)
+        self._workspace.mark_opened(Path(name), self._payload, structured)
         self._recovery_pending = False
         self._recovery_timer.stop()
         self._clear_recovery_draft()
@@ -5696,10 +5712,40 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._set_review_state("history" if value["history"] else "none")
         # Saved segment results show as saved: nothing is sent until a review.
         self._show_segment_term_report()
-        self.status_label.setText(strings.MANUSCRIPT_OPENED)
+        self.status_label.setText(v6_notice or strings.MANUSCRIPT_OPENED)
         self._update_controls()
         self.documentOpened.emit(name)
         return True
+
+    def _adopt_v6_state(self, value: dict) -> tuple[sf.StructuredEnvelope | None, str | None]:
+        """Resolve a v6 file's protection and skeleton against this draft.
+
+        Protection is carried over losslessly (exact index, then a unique hash
+        relocation, then a downgrade to manual). The skeleton is activated only
+        when it re-parses to exactly the stored digests, slot count and columns
+        and both texts are displayable; otherwise it stays rejected with a
+        notice, and the bilingual source and target open as usual.
+        """
+        if "format_envelope" not in value and "paragraph_protection" not in value:
+            return None, None
+        protection = restore_paragraph_protection(value.get("paragraph_protection"), value["target"])
+        if protection:
+            self._payload["paragraph_protection"] = protection
+        else:
+            self._payload.pop("paragraph_protection", None)
+        stored = value.get("format_envelope")
+        if stored is None:
+            return None, None
+        parsed, _reason = restore_structured_envelope(stored)
+        if parsed is None or not self._structured_texts_displayable(parsed):
+            # The raw text is user data, but a skeleton that does not reproduce
+            # cannot be trusted, so it leaves the draft instead of riding along
+            # in every later save (the Web does the same). The original file on
+            # disk still holds it, and the bilingual source and target stay
+            # untouched.
+            self._payload["format_envelope"] = None
+            return None, strings.MANUSCRIPT_SKELETON_REJECTED
+        return parsed.envelope, strings.MANUSCRIPT_SKELETON_RESTORED
 
     def new_document(self, _checked: bool = False) -> bool:
         if not self.confirm_discard():
@@ -6037,6 +6083,9 @@ class ManuscriptView(TermReportMixin, QWidget):
         # leaving the workbench asks before it is thrown away.
         self._saved_payload = empty_workfile()
         self._workspace.mark_structured(parsed.envelope)
+        # The skeleton is part of the unsaved draft now: a recovery snapshot and
+        # the next save both carry it, and switching columns replaces it.
+        self._payload["format_envelope"] = format_envelope_payload(parsed.envelope)
         self._recovery_pending = False
         self._recovery_timer.stop()
         self._clear_recovery_draft()

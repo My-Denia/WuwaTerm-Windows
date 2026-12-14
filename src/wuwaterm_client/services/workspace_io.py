@@ -5,6 +5,7 @@ recovery snapshot, and Markdown report projection rule can be tested headlessly.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -22,6 +23,7 @@ from ..manuscript import (
     parse_workfile,
     save_workfile,
     serialize_workfile,
+    valid_format_envelope,
 )
 from ..segmentation import STATUS_READY
 from .review_coordinator import offset_span
@@ -40,9 +42,9 @@ class WorkspaceState:
     def __init__(self, initial_payload: Mapping[str, Any] | None = None) -> None:
         self.path: Path | None = None
         # The imported structured file's skeleton, if the open draft came from
-        # one. It lives in memory only: a ``.wuwaterm`` manuscript keeps no
-        # foreign schema (the Web behaves the same, and the workfile formats
-        # v1-v5 stay untouched), so saving and reopening drops it.
+        # one (imported now, or restored from a v6 ``format_envelope``). It is
+        # saved back as that envelope, so reopening keeps the original-format
+        # export; a plain manuscript has none.
         self.structured: sf.StructuredEnvelope | None = None
         self.saved_payload: dict[str, Any] = copy_payload(dict(initial_payload)) if initial_payload is not None else empty_workfile()
 
@@ -56,9 +58,10 @@ class WorkspaceState:
         self.path = path
         self.saved_payload = copy_payload(dict(payload))
 
-    def mark_opened(self, path: Path, payload: Mapping[str, Any]) -> None:
+    def mark_opened(self, path: Path, payload: Mapping[str, Any],
+                    structured: sf.StructuredEnvelope | None = None) -> None:
         self.path = path
-        self.structured = None
+        self.structured = structured
         self.saved_payload = copy_payload(dict(payload))
 
     def mark_new(self, payload: Mapping[str, Any]) -> None:
@@ -92,7 +95,9 @@ def atomic_write_bytes(destination: Path, content: bytes) -> None:
 
 
 def has_recovery_content(payload: Mapping[str, Any]) -> bool:
-    return any(bool(payload.get(k)) for k in ("source", "target", "choices", "history", "semantic_decisions"))
+    return (payload.get("format_envelope") is not None
+            or any(bool(payload.get(k)) for k in ("source", "target", "choices", "history", "semantic_decisions",
+                                                 "paragraph_protection")))
 
 
 def prepare_recovery_snapshot(
@@ -215,6 +220,61 @@ def read_json_import(
         return "structured", sf.parse_structured_json(text, path.name), None
     except sf.StructuredFormatError as exc:
         return "error", None, structured_error_text(exc.code)
+
+
+def format_envelope_payload(envelope: sf.StructuredEnvelope) -> dict[str, Any]:
+    """The v6 ``format_envelope`` of an imported structured skeleton.
+
+    ``raw`` is the exact imported text (a leading BOM included), and the two
+    digests and the slot count are the ones the kernel computed over it.
+    """
+    return {
+        "kind": envelope.kind,
+        "raw": envelope.raw,
+        "columns": envelope.columns_payload,
+        "raw_sha256": envelope.raw_sha256,
+        "slot_count": envelope.slot_count,
+        "source_slots_sha256": envelope.source_slots_sha256,
+    }
+
+
+def restore_structured_envelope(stored: Mapping[str, Any]) -> tuple[sf.ParsedStructured | None, str | None]:
+    """Re-parse a stored v6 envelope and verify it reproduces exactly.
+
+    Returns ``(parsed, None)`` when every digest, the slot count and the stored
+    columns match the parse; otherwise ``(None, reason)``. The shape was already
+    checked by the container reader. A refusal costs the skeleton, never the
+    bilingual manuscript: the caller opens the text and disables the export.
+    """
+    if not valid_format_envelope(stored):
+        return None, "shape"
+    raw = stored["raw"]
+    if hashlib.sha256(raw.encode("utf-8")).hexdigest() != stored["raw_sha256"]:
+        return None, "raw_sha256"
+    try:
+        if stored["kind"] == "srt":
+            parsed = sf.parse_srt(raw)
+        elif stored["kind"] == "json":
+            parsed = sf.parse_structured_json(raw)
+        else:
+            columns = stored["columns"]
+            if columns is None:
+                return None, "columns"
+            target = -1 if columns["target"] is None else columns["target"]
+            parse = sf.parse_csv if stored["kind"] == "csv" else sf.parse_tsv
+            parsed = parse(raw, f"table.{stored['kind']}", source_col_index=columns["source"],
+                           target_col_index=target)
+    except sf.StructuredFormatError:
+        return None, "parse"
+    envelope = parsed.envelope
+    if envelope.slot_count != stored["slot_count"]:
+        return None, "slot_count"
+    # The parser clamps a column outside the table; the envelope must name the ones really used.
+    if envelope.columns_payload != stored["columns"]:
+        return None, "columns"
+    if envelope.source_slots_sha256 != stored["source_slots_sha256"]:
+        return None, "source_slots_sha256"
+    return parsed, None
 
 
 def build_structured_export(payload: Mapping[str, Any], envelope: sf.StructuredEnvelope) -> tuple[bytes, str]:

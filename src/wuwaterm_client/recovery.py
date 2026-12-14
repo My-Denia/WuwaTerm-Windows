@@ -1,6 +1,6 @@
 """Atomic local crash-recovery draft storage for the Windows desktop workbench.
 
-Saves and reloads an in-progress manuscript workfile in the existing v1-v5
+Saves and reloads an in-progress manuscript workfile in the existing v1-v6
 JSON representation wrapped in a ``wuwaterm-recovery-v1`` envelope under
 ``%APPDATA%/WuwaTerm/recovery/draft.json`` (or an injected path).
 
