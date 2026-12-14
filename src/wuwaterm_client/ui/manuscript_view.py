@@ -54,6 +54,7 @@ from ..manuscript import (
     MAX_SEGMENT_CHOICE_HISTORY, WorkfileError, choice_conflict_groups, empty_workfile, is_ambiguous_mention,
     load_workfile, paragraph_protection_for_save, parse_workfile, protected_paragraph_indices,
     restore_paragraph_protection, sanitize_duplicate_choices, save_workfile, serialize_workfile,
+    _paragraphs as _manuscript_paragraphs,
 )
 from ..recovery import RecoveryState, clear_recovery, load_recovery, save_recovery
 from ..search_replace import SearchReplaceController
@@ -77,6 +78,7 @@ from ..services.workspace_io import (
     TEXT_SUFFIXES as _TEXT_SUFFIXES,
     WorkspaceState,
     atomic_write_bytes,
+    build_proofsheet_export,
     build_prose_export,
     build_report_input,
     build_structured_export,
@@ -116,6 +118,7 @@ from .review_tracks import (
     LayersCardWidget,
     SemanticTrackWidget,
     SegmentsTrackWidget,
+    SubtitleQaCard,
     TermsTrackWidget,
     _ElidedDocumentLabel,
     _ElidingButton,
@@ -141,6 +144,12 @@ TRACK_TERMS, TRACK_SEMANTIC, TRACK_SEGMENTS = 0, 1, 2
 def _structured_kind_label(kind: str) -> str:
     """What an imported structured file is, for a status line."""
     return strings.STRUCTURED_KIND_LABELS.get(kind, kind)
+
+
+def _span_mapping(span: clqa.DocSpan | Mapping[str, Any]) -> dict[str, Any]:
+    if isinstance(span, Mapping):
+        return {"start": span["start"], "end": span["end"], "text": span["text"]}
+    return {"start": span.start, "end": span.end, "text": span.text}
 
 
 # The status filter a new document starts on; the keys it lists against are
@@ -343,6 +352,10 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._l1_rows: list[tuple[int, dict]] = []
         self._l1_sendable = False
         self._l1_views: list = []
+        # Subtitle QA is session-only: the selected preset is never written to
+        # the manuscript, and the last report is just this render's result.
+        self._subtitle_qa_preset: str | None = None
+        self._subtitle_qa_report: sf.SubtitleQaReport | None = None
         # Layer 2: issues left out because Layer 1 covers them, folded
         # low-confidence ones, and hidden handled issues.
         self._covered_count = 0
@@ -807,6 +820,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         details.addWidget(self.knowledge_panel)
         details.addWidget(self.layers_card)
         details.addWidget(self.consistency_card)
+        details.addWidget(self.subtitle_qa_card)
         tracks = QHBoxLayout()
         tracks.setSpacing(4)
         for button in (self.terms_track_button, self.semantic_track_button, self.segments_track_button):
@@ -1198,6 +1212,9 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.l3_note = card.l3_note
         self.consistency_overview = card.consistency_overview
         self.consistency_card = ConsistencyLqaCard(self)
+        self.subtitle_qa_card = SubtitleQaCard(self)
+        self.subtitle_qa_card.presetChanged.connect(self._on_subtitle_qa_preset_changed)
+        self.subtitle_qa_card.exportRequested.connect(lambda: self.export_proofsheet())
 
     def _style_toggled(self, on: bool) -> None:
         """Layer 3 is a reserved place: switching it on sends and stores nothing."""
@@ -1226,6 +1243,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             # may describe text that is gone, so the list empties now and the
             # results still valid come back with the pairing.
             self._derived_timer.start()
+            self._l1_views = []
             if self._l1_rows or self.l1_list.count():
                 self._l1_rows = []
                 self.l1_list.clear()
@@ -1693,6 +1711,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._render_mismatch_prompt()
         self._render_structure()
         self._refresh_consistency_lqa()
+        self._refresh_subtitle_qa()
         self._update_tracks()
         self._render_semantic_progress()
         self.workbenchStatusChanged.emit()
@@ -3481,6 +3500,13 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._consistency_feedback = ""
         if hasattr(self, "consistency_card"):
             self.consistency_card.invalidate_actions()
+        srt_draft = (
+            self._workspace.structured is not None
+            and self._workspace.structured.kind == "srt"
+        )
+        if srt_draft and hasattr(self, "subtitle_qa_card"):
+            self._subtitle_qa_report = None
+            self.subtitle_qa_card.invalidate()
         if outcome.semantic_cleared:
             self.status_label.setText(strings.MANUSCRIPT_SEMANTIC_DIRECTION_CHANGED)
         if outcome.review_inputs_changed:
@@ -3499,7 +3525,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._render_structure()
         if self._semantic_refresh_seq == refreshes:
             self._refresh_semantic()
-        if self.track_stack.currentIndex() == TRACK_SEGMENTS:
+        if self.track_stack.currentIndex() == TRACK_SEGMENTS or srt_draft:
             self._derived_timer.start()
         self._update_controls()
         if hasattr(self, "find_bar") and self.find_bar.isVisible() and not self._suppress_find_refresh:
@@ -3650,6 +3676,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         structured, v6_notice = self._adopt_v6_state(payload)
         self._workspace.mark_recovered(state.source_path, structured)
         self._records()
+        self._refresh_subtitle_qa()
         self._set_review_state("history" if payload["history"] else "none")
         self._show_segment_term_report()
         self.status_label.setText(v6_notice or strings.RECOVERY_RESTORED_STATUS)
@@ -4502,7 +4529,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.consistency_card.render_scan(
             scan,
             on_unify=self._propagate_consistency,
-            on_jump=self._jump_consistency_span,
+            on_jump=self._jump_to_span,
             feedback_text=self._consistency_feedback,
             enabled=not self._translating(),
             pending_collision_keys=pending_collision_keys,
@@ -4512,30 +4539,182 @@ class ManuscriptView(TermReportMixin, QWidget):
             draft_snapshot=snapshot,
         )
 
-    def _jump_consistency_span(
-        self, source_span: clqa.DocSpan | None, target_span: clqa.DocSpan | None
+    def _jump_to_span(
+        self, source_span: clqa.DocSpan | Mapping[str, Any] | None,
+        target_span: clqa.DocSpan | Mapping[str, Any] | None
     ) -> None:
         located = False
         with self.scroll_sync.suspended():
             if target_span is not None:
                 located = self.target_edit.select_raw_span(
-                    {"start": target_span.start, "end": target_span.end, "text": target_span.text},
-                    pulse=True,
+                    _span_mapping(target_span), pulse=True
                 )
                 if source_span is not None:
                     self.source_edit.select_raw_span(
-                        {"start": source_span.start, "end": source_span.end, "text": source_span.text},
-                        move_cursor=False,
+                        _span_mapping(source_span), move_cursor=False
                     )
                 else:
                     self.source_edit.setExtraSelections([])
             elif source_span is not None:
                 located = self.source_edit.select_raw_span(
-                    {"start": source_span.start, "end": source_span.end, "text": source_span.text},
-                    pulse=True,
+                    _span_mapping(source_span), pulse=True
                 )
                 self.target_edit.setExtraSelections([])
         self.status_label.setText(strings.MANUSCRIPT_LOCATED if located else strings.MANUSCRIPT_PARTIAL_LOCATION)
+
+    @staticmethod
+    def _paragraph_core_spans(text: str) -> list[dict[str, Any]]:
+        return [
+            {"start": int(paragraph["core_start"]), "end": int(paragraph["core_end"]),
+             "text": str(paragraph["text"])}
+            for paragraph in _manuscript_paragraphs(text)
+            if paragraph["core_end"] > paragraph["core_start"]
+        ]
+
+    def _jump_to_subtitle_finding(self, finding: sf.SubtitleQaFinding) -> None:
+        """Jump to the cue a subtitle QA finding describes through the shared span highlight."""
+        slot = finding.slot_start
+        source_span = target_span = None
+        if slot is not None:
+            alignment_hit = False
+            alignments = self._payload.get("alignments")
+            if isinstance(alignments, list) and 0 <= slot < len(alignments):
+                entry = alignments[slot]
+                if isinstance(entry, Mapping):
+                    alignment_hit = True
+                    for side, key in ((entry.get("source"), "source"), (entry.get("target"), "target")):
+                        if not isinstance(side, Mapping):
+                            continue
+                        try:
+                            span = {"start": int(side["start"]), "end": int(side["end"]),
+                                    "text": str(side["text"])}
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                        if key == "source":
+                            source_span = span
+                        else:
+                            target_span = span
+            if not alignment_hit:
+                spans_by_side = (
+                    ("source", self._paragraph_core_spans(self._payload["source"])),
+                    ("target", self._paragraph_core_spans(self._payload["target"])),
+                )
+                for name, spans in spans_by_side:
+                    if 0 <= slot < len(spans):
+                        if name == "source" and source_span is None:
+                            source_span = spans[slot]
+                        elif name == "target" and target_span is None:
+                            target_span = spans[slot]
+        if source_span is None and target_span is None:
+            self.status_label.setText(strings.MANUSCRIPT_PARTIAL_LOCATION)
+            return
+        self._jump_to_span(source_span, target_span)
+
+    def _effective_subtitle_qa_preset(self) -> str:
+        if self._subtitle_qa_preset in (
+            "cjk_standard", "latin_standard", "cjk_strict", "latin_strict"
+        ):
+            return self._subtitle_qa_preset
+        return "cjk_standard" if self._payload.get("direction") == "zh" else "latin_standard"
+
+    def _on_subtitle_qa_preset_changed(self, preset: str) -> None:
+        if preset not in ("cjk_standard", "latin_standard", "cjk_strict", "latin_strict"):
+            return
+        self._subtitle_qa_preset = preset
+        self._refresh_subtitle_qa()
+
+    def _refresh_subtitle_qa(self) -> None:
+        """Run the deterministic subtitle QA for an SRT draft and render the card."""
+        if not hasattr(self, "subtitle_qa_card"):
+            return
+        envelope = self._workspace.structured
+        if envelope is None or envelope.kind != "srt":
+            self._subtitle_qa_report = None
+            self.subtitle_qa_card.clear()
+            return
+        preset = self._effective_subtitle_qa_preset()
+        try:
+            report = sf.run_srt_qa(
+                envelope,
+                self._payload["target"],
+                preset=preset,
+                source_text=self._payload["source"],
+                alignments=self._payload.get("alignments"),
+                report_untranslated=True,
+            )
+        except sf.StructuredFormatError as exc:
+            self._subtitle_qa_report = None
+            self.subtitle_qa_card.render_error(
+                strings.SUBTITLE_QA_ERROR.format(reason=structured_error_text(exc.code)),
+                on_jump=self._jump_to_subtitle_finding,
+            )
+            return
+        self._subtitle_qa_report = report
+        self.subtitle_qa_card.render_report(
+            report, preset=preset, on_jump=self._jump_to_subtitle_finding
+        )
+
+    def _proofsheet_segment_notes(self, envelope: sf.StructuredEnvelope) -> dict[int, str]:
+        """Current consistency-LQA and structure-check notes, keyed by slot index."""
+        slot_count = envelope.slot_count
+        notes: dict[int, list[str]] = {}
+
+        def add(index: int, text: str) -> None:
+            if isinstance(index, bool) or not isinstance(index, int):
+                return
+            if not 0 <= index < slot_count or not text:
+                return
+            bucket = notes.setdefault(index, [])
+            if text not in bucket:
+                bucket.append(text)
+
+        self._refresh_consistency_lqa(schedule_lookup=False)
+        scan = self._consistency_scan
+        for issue in scan.issues:
+            if isinstance(issue, clqa.SourceInconsistencyIssue):
+                message = strings.PROOFSHEET_NOTE_INCONSISTENCY.format(
+                    source=issue.source, n=len(issue.variants)
+                )
+                indices = issue.segment_indices
+            else:
+                template = (
+                    strings.PROOFSHEET_NOTE_GLOSSARY_AVOID
+                    if issue.entry_kind == "avoid"
+                    else strings.PROOFSHEET_NOTE_GLOSSARY
+                )
+                message = template.format(
+                    source=issue.source, target=issue.expected_target
+                )
+                indices = issue.segment_indices
+            for index in indices:
+                add(index, message)
+
+        pairs = self._current_pairs()
+        views = self._controller.structure_views(pairs)
+        for view in views:
+            if not view.result:
+                continue
+            messages: list[str] = []
+            if view.layout_differs:
+                layout = view.result["layout"]
+                messages.append(strings.PROOFSHEET_NOTE_LAYOUT.format(
+                    sp=layout["source_paragraphs"], tp=layout["target_paragraphs"],
+                    sl=layout["source_lines"], tl=layout["target_lines"],
+                ))
+            labels: list[str] = []
+            for finding in view.result["findings"]:
+                label = strings.MANUSCRIPT_L1_RULES.get(finding["rule_id"])
+                if label and label not in labels:
+                    labels.append(label)
+            if labels:
+                messages.append(strings.PROOFSHEET_NOTE_STRUCTURE.format(rules="、".join(labels)))
+            if messages:
+                add(view.index, strings.PROOFSHEET_NOTE_JOINER.join(messages))
+
+        return {
+            index: strings.PROOFSHEET_NOTE_JOINER.join(parts)
+            for index, parts in sorted(notes.items())
+        }
 
     def _propagate_consistency(
         self,
@@ -5822,6 +6001,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._records()
         structured, v6_notice = self._adopt_v6_state(value)
         self._workspace.mark_opened(Path(name), self._payload, structured)
+        self._refresh_subtitle_qa()
         self._recovery_pending = False
         self._recovery_timer.stop()
         self._clear_recovery_draft()
@@ -5878,6 +6058,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._replace_document(value, None)
         self._controller.reset_known_texts()
         self._workspace.mark_new(_copy_payload(value))
+        self._refresh_subtitle_qa()
         self._recovery_pending = False
         self._recovery_timer.stop()
         self._clear_recovery_draft()
@@ -5924,6 +6105,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._caret_timer.stop()
         self._caret_side = "source"
         self._reset_term_session(cursor)
+        self._l1_views = []
         self._session_snapshots = []
         # Clearing the runs above listed the outgoing manuscript's segments,
         # and an open caches the new pairing, so no refresh would follow: a
@@ -5933,6 +6115,9 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._refresh_segments()
         self._consistency_feedback = ""
         self._refresh_consistency_lqa()
+        self._subtitle_qa_report = None
+        if hasattr(self, "subtitle_qa_card"):
+            self.subtitle_qa_card.reset()
         self._capture_tm_promote_baselines()
         self.workbenchStatusChanged.emit()
 
@@ -6210,6 +6395,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         # The skeleton is part of the unsaved draft now: a recovery snapshot and
         # the next save both carry it, and switching columns replaces it.
         self._payload["format_envelope"] = format_envelope_payload(parsed.envelope)
+        self._refresh_subtitle_qa()
         self._recovery_pending = False
         self._recovery_timer.stop()
         self._clear_recovery_draft()
@@ -6257,6 +6443,78 @@ class ManuscriptView(TermReportMixin, QWidget):
             )
             return False
         self.status_label.setText(strings.MANUSCRIPT_EXPORT_STRUCTURED_DONE.format(
+            kind=_structured_kind_label(envelope.kind)))
+        return True
+
+    def export_proofsheet(self, _checked: bool = False) -> bool:
+        """Write the bilingual LQA proofsheet for the imported structured draft.
+
+        The destination extension selects comma+BOM (``.csv``) or tab without
+        BOM (``.tsv``). SRT sheets carry the current preset's QA flags and the
+        draft's current consistency/structure notes travel as per-segment
+        notes. The sheet is built once before the dialog so a draft that no
+        longer maps onto its skeleton is refused without asking for a file.
+        """
+        if not self._input_ready():
+            return False
+        envelope = self._workspace.structured
+        if envelope is None:
+            self.status_label.setText(strings.MANUSCRIPT_PROOFSHEET_NONE)
+            return False
+        qa_config = (
+            {"preset": self._effective_subtitle_qa_preset()}
+            if envelope.kind == "srt"
+            else None
+        )
+        notes = self._proofsheet_segment_notes(envelope)
+        try:
+            default_content, suggested = build_proofsheet_export(
+                self._payload,
+                envelope,
+                destination="proofsheet.csv",
+                segment_notes=notes,
+                header_locale="zh",
+                qa_config=qa_config,
+            )
+        except sf.StructuredFormatError as exc:
+            self.status_label.setText(
+                strings.MANUSCRIPT_PROOFSHEET_FAILED.format(reason=structured_error_text(exc.code))
+            )
+            return False
+        name, _ = QFileDialog.getSaveFileName(
+            self, strings.MANUSCRIPT_EXPORT_PROOFSHEET, suggested,
+            strings.MANUSCRIPT_PROOFSHEET_FILTER,
+        )
+        if not name:
+            return False
+        destination = Path(name)
+        if self._path is not None and destination.resolve() == self._path.resolve():
+            self.status_label.setText(strings.MANUSCRIPT_PROOFSHEET_OVER_MANUSCRIPT)
+            return False
+        try:
+            if destination.suffix.lower() == ".tsv":
+                content, _ = build_proofsheet_export(
+                    self._payload,
+                    envelope,
+                    destination=destination,
+                    segment_notes=notes,
+                    header_locale="zh",
+                    qa_config=qa_config,
+                )
+            else:
+                content = default_content
+            atomic_write_bytes(destination, content)
+        except sf.StructuredFormatError as exc:
+            self.status_label.setText(
+                strings.MANUSCRIPT_PROOFSHEET_FAILED.format(reason=structured_error_text(exc.code))
+            )
+            return False
+        except OSError as exc:
+            self.status_label.setText(
+                strings.MANUSCRIPT_PROOFSHEET_FAILED.format(reason=str(exc))
+            )
+            return False
+        self.status_label.setText(strings.MANUSCRIPT_PROOFSHEET_DONE.format(
             kind=_structured_kind_label(envelope.kind)))
         return True
 

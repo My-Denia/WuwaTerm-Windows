@@ -315,6 +315,97 @@ def build_structured_export(payload: Mapping[str, Any], envelope: sf.StructuredE
     return exported.to_bytes(), exported.filename
 
 
+def proofsheet_destination_settings(destination: str | Path) -> tuple[str, bool]:
+    """Delimiter and BOM for a proofsheet destination filename.
+
+    ``.tsv`` gets tabs and no BOM; ``.csv`` (and an extension-less name from
+    the CSV-first save dialog) gets commas and a UTF-8 BOM so Excel reads the
+    Chinese text correctly.
+    """
+    suffix = Path(str(destination)).suffix.lower()
+    if suffix == ".tsv":
+        return "\t", False
+    return ",", True
+
+
+def _clean_segment_note(note: str) -> str:
+    """One reviewer note within the kernel's text and UTF-8 byte limits.
+
+    Notes come from local UI state and must never fail a proofsheet export:
+    NUL/C0 controls other than TAB/CR/LF and lone surrogates are dropped, and
+    an over-long note is cut at a UTF-8 scalar boundary at 1,024 bytes.
+    """
+    chars = "".join(
+        ch
+        for ch in note
+        if ch in "\t\n\r" or (ord(ch) >= 0x20 and not 0xD800 <= ord(ch) <= 0xDFFF)
+    )
+    encoded = chars.encode("utf-8")
+    if len(encoded) > sf.MAX_SEGMENT_NOTE_BYTES:
+        chars = encoded[: sf.MAX_SEGMENT_NOTE_BYTES].decode("utf-8", "ignore")
+    return chars
+
+
+def _bounded_segment_notes(
+    notes: Mapping[int, str] | None, slot_count: int
+) -> dict[int, str] | None:
+    if not notes:
+        return None
+    keys = sorted(
+        key
+        for key in notes
+        if not isinstance(key, bool)
+        and isinstance(key, int)
+        and 0 <= key < slot_count
+    )
+    bounded: dict[int, str] = {}
+    for key in keys:
+        value = notes[key]
+        if value is None:
+            continue
+        note = _clean_segment_note(str(value))
+        if not note.strip():
+            continue
+        bounded[key] = note
+        if len(bounded) >= sf.MAX_SEGMENT_NOTES:
+            break
+    return bounded or None
+
+
+def build_proofsheet_export(
+    payload: Mapping[str, Any],
+    envelope: sf.StructuredEnvelope,
+    *,
+    destination: str | Path | None = None,
+    segment_notes: Mapping[int, str] | None = None,
+    header_locale: str = "en",
+    qa_config: Mapping[str, Any] | None = None,
+) -> tuple[bytes, str]:
+    """Write the bilingual LQA proofsheet for this draft's structured skeleton.
+
+    The destination extension selects delimiter and BOM (``.tsv`` tabs without
+    BOM, otherwise commas with BOM). Optional per-segment notes (from the
+    current consistency LQA and structure check) are bounded to at most 512
+    entries of at most 1,024 UTF-8 bytes each before reaching the kernel.
+    Raises ``StructuredFormatError`` when the draft cannot be mapped onto the
+    imported skeleton; nothing is written in that case.
+    """
+    delimiter, include_bom = proofsheet_destination_settings(destination or "export.csv")
+    notes = _bounded_segment_notes(segment_notes, envelope.slot_count)
+    exported = sf.export_proofsheet(
+        envelope,
+        payload["target"],
+        source_text=payload["source"],
+        alignments=payload.get("alignments"),
+        segment_notes=notes,
+        delimiter=delimiter,
+        include_bom=include_bom,
+        header_locale=header_locale,
+        qa_config=qa_config,
+    )
+    return exported.to_bytes(), exported.filename
+
+
 def save_manuscript_file(
     path: Path,
     payload: dict[str, Any],

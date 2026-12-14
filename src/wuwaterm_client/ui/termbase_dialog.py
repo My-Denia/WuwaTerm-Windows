@@ -674,6 +674,7 @@ class TermbaseDialog(QDialog):
             if len(text) > high:
                 self.form_error.show_error(strings.TERMBASE_FIELD_TOO_LONG.format(field=name, max=high))
                 edit.setFocus()
+                edit.selectAll()
                 return None
             if "\u0000" in text or any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
                 self.form_error.show_error(strings.TERMBASE_FIELD_INVALID.format(field=name))
@@ -741,24 +742,24 @@ class TermbaseDialog(QDialog):
             idx = self.kind_combo.findData(kind)
             if idx >= 0:
                 self.kind_combo.setCurrentIndex(idx)
-        too_long: tuple[str, str, int] | None = None
-        for field_name, value, (_, maximum) in (
-            (strings.TERMBASE_FIELD_SOURCE, source_value, tb.SOURCE_SCALARS),
-            (strings.TERMBASE_FIELD_TARGET, target_value, tb.TARGET_SCALARS),
-            (strings.TERMBASE_FIELD_NOTE_SHORT, note_value, tb.NOTE_SCALARS),
+        too_long: tuple[QLineEdit, str, str, int] | None = None
+        for edit, field_name, value, (_, maximum) in (
+            (self.source_edit, strings.TERMBASE_FIELD_SOURCE, source_value, tb.SOURCE_SCALARS),
+            (self.target_edit, strings.TERMBASE_FIELD_TARGET, target_value, tb.TARGET_SCALARS),
+            (self.note_edit, strings.TERMBASE_FIELD_NOTE_SHORT, note_value, tb.NOTE_SCALARS),
         ):
             if len(value) > maximum:
-                too_long = (field_name, value, maximum)
+                too_long = (edit, field_name, value, maximum)
                 break
         if too_long is not None:
-            field_name, value, maximum = too_long
+            edit, field_name, value, maximum = too_long
             self.form_error.show_error(
                 strings.TERMBASE_PREFILL_TOO_LONG.format(
                     field=field_name, current=len(value), max=maximum
                 )
             )
-            self.source_edit.setFocus()
-            self.source_edit.selectAll()
+            edit.setFocus()
+            edit.selectAll()
         elif self._store.usable:
             if self.source_edit.text() and not self.target_edit.text():
                 self.target_edit.setFocus()

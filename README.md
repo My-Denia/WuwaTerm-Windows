@@ -36,7 +36,7 @@ Core 提交构建并打进发布包；客户端自身不安装服务端翻译规
 - **0.7.1**（#58、#59）：修复打开稿件后无改动保存丢失 `progress.current` 的问题。
 - **0.7.0**（#51–#55）：编辑正文时只让被改动波及的段落对应失效，撤销保留最近 50 步；两侧编辑器同步滚动、键盘导航、光标跟随、五种审校状态图标与底部状态栏；本机术语表「我的术语(参考)」（`wuwaterm-termbase-v1`）；稿件格式 `wuwaterm-manuscript-v5`、缺口配对 `segmentation-v1-gaps`、按需运行的格式与数字核查（`structure-check-v1`）以及单独列出的「可能是角色名的单字」（`ambiguous-mention-v1`）。
 
-`contracts/sources.json` 固定的契约源码现为 Core `v0.27.0`（`3663d92`）与 Web `37a5640`（`package.json` 记为 `v0.14.0`）。Core 这一跳在固定契约文件里改动 `docs/api/openapi.json`：新增 `GET /v1/terms/localized`（`localized-terms-v1`，显式 `source_lang=zh|en|ja|ko` 的精确查词，每条命中带 `{zh, en, ja, ko, category}`）与 `localized_terms_unavailable` 503 响应，并在 `CapabilitiesResponseBody` 的能力枚举里加入 `localized-terms-v1`；`/v1/*` 这组路径和下述 `api_version` 不变，也没有删除或改动在用的响应结构。内嵌 Core 引擎同时带入日文/韩文官方词面（`terms.db` schema 3）、四语查词实现与 `long-doc-ledger-v1` 文档锚点。客户端仅在用户显式开启个人记忆发送（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考（这是客户端的发送预算：记忆参考至多 3 条、各侧至多 400 标量、合计至多 1200 标量）；文档锚点由当前稿件自身构成，随语境传输与能力开关发送；服务端未列出能力时自动剥离这三个字段。
+`contracts/sources.json` 固定的契约源码现为 Core `6b47a701`（`v0.27.0` 之后的主线提交）与 Web `37a5640`（`package.json` 记为 `v0.14.0`）。Core 这一跳在固定契约文件里改动 `docs/api/openapi.json`：在 `GET /v1/terms/localized` 上增加 `match=candidates`（`localized-terms-candidates-v1`，按精确、前缀、包含三档返回带 `match_kind` 的候选项），并在 `CapabilitiesResponseBody` 的能力枚举里加入 `localized-terms-candidates-v1`；`/v1/*` 这组路径和下述 `api_version` 不变，也没有删除或改动在用的响应结构。共享 Rust 文本内核同时升到 `0.4.0`，新增字幕质量检查（`subtitle-qa-v1`）与双语校对表导出（`proofsheet-export-v1`）；`contracts/structured-formats-v1/qa_cases.json` 记录了这两项契约的黄金向量。内嵌 Core 引擎同时具备四语精确/候选查词、日文/韩文官方词面（`terms.db` schema 3）与 `long-doc-ledger-v1` 文档锚点。客户端仅在用户显式开启个人记忆发送（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考（这是客户端的发送预算：记忆参考至多 3 条、各侧至多 400 标量、合计至多 1200 标量）；文档锚点由当前稿件自身构成，随语境传输与能力开关发送；服务端未列出能力时自动剥离这三个字段。
 
 单机直连模式不经过这组 HTTP 接口：查词、翻译与审校由内嵌的共享 Core 引擎在本机完成，只有需要模型的步骤会请求你在引导或设置里填写的 LLM 端点。远程模式下，这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
 `GET /v1/meta` 回复里的 `api_version` 字段。稿件审校还需要服务端支持 `review-v2`;语义审校和翻译
@@ -640,7 +640,7 @@ Windows 凭据,找到 WuwaTerm 条目并删除(每个服务器地址一条)。
 - `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：先从固定 Core 提交编译并安装 `_wuwaterm_text_kernel`，再运行固定的 Core、Web 源码下的纯稿件与契约测试文件。
 - `Windows build and contracts`（`windows-build.yml`）：由 `native-wheel` 从固定 Core 提交构建并校验 `_wuwaterm_text_kernel` wheel，随后并行运行 `test (1/2)` 与 `test (2/2)`（`windows-latest`、`uv sync --locked`、安装原生内核 wheel 与完整 `pytest` 套件）、`screenshots`（离屏工作台截图）、`package`（`uv build --no-cache` 与制品检查、`build.ps1` PyInstaller 打包、ZIP 校验与解压自检、构建残留检查），并由汇总门禁 `build and test` 确认全部通过。
 
-下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再安装匹配的共享原生文本内核 `_wuwaterm_text_kernel` `0.3.0`（`uv sync --locked` 不会从 PyPI 安装该原生扩展，固定 Core 提交见 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `3663d926b76ccd6a62d82415710725342d63cf2e`）：
+下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再安装匹配的共享原生文本内核 `_wuwaterm_text_kernel` `0.4.0`（`uv sync --locked` 不会从 PyPI 安装该原生扩展，固定 Core 提交见 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `6b47a701a9128b426dbd86dcd7409ba7bb244903`）：
 
 ```powershell
 uv sync --locked --python 3.12 --extra dev --extra build
@@ -650,8 +650,8 @@ uv sync --locked --python 3.12 --extra dev --extra build
 
 ```powershell
 git clone --no-checkout https://github.com/My-Denia/WuwaTerm .kernel-source\core
-git -C .kernel-source\core checkout 3663d926b76ccd6a62d82415710725342d63cf2e
-$env:WUWATERM_KERNEL_SOURCE_COMMIT = "3663d926b76ccd6a62d82415710725342d63cf2e"
+git -C .kernel-source\core checkout 6b47a701a9128b426dbd86dcd7409ba7bb244903
+$env:WUWATERM_KERNEL_SOURCE_COMMIT = "6b47a701a9128b426dbd86dcd7409ba7bb244903"
 uv run --no-project --python 3.12 --with maturin==1.16.0 maturin build --locked --release --manifest-path .kernel-source\core\crates\wuwaterm-text-kernel-py\Cargo.toml --interpreter .venv\Scripts\python.exe --out .kernel-source\wheels
 uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .kernel-source\wheels\wuwaterm_text_kernel-*-cp311-abi3-win_amd64.whl).FullName
 uv run --no-project --python 3.12 --with build python -m build --wheel --outdir .kernel-source\core-wheels .kernel-source\core

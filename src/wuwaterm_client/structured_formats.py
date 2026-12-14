@@ -16,6 +16,7 @@ Pure Python + native kernel: no Qt, no HTTP.
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -29,6 +30,10 @@ MAX_JSON_DEPTH = 64
 MAX_AUTO_ALIGNMENTS = 64
 
 STRUCTURED_SUFFIXES = (".srt", ".csv", ".tsv")
+SUBTITLE_QA_PRESETS = ("cjk_standard", "latin_standard", "cjk_strict", "latin_strict", "custom")
+PROOFSHEET_DELIMITERS = (",", "\t")
+MAX_SEGMENT_NOTES = 512
+MAX_SEGMENT_NOTE_BYTES = 1024
 
 _RESERVED_FORMAT = re.compile(r"wuwaterm-", re.IGNORECASE)
 
@@ -113,6 +118,65 @@ class StructuredExport:
         return self.content.encode("utf-8")
 
 
+@dataclass(frozen=True)
+class SubtitleQaFinding:
+    """One ``subtitle-qa-v1`` finding, in the kernel's report order."""
+
+    cue_index: int
+    slot_start: int | None
+    start_ms: int
+    end_ms: int
+    code: str
+    severity: str
+    observed: float | None = None
+    threshold: float | None = None
+    detail: str | None = None
+
+
+@dataclass(frozen=True)
+class SubtitleQaReport:
+    """One deterministic ``subtitle-qa-v1`` report for an SRT draft."""
+
+    qa_version: str
+    preset: str
+    thresholds: dict[str, Any]
+    summary: dict[str, Any]
+    cue_metrics: tuple[dict[str, Any], ...]
+    findings: tuple[SubtitleQaFinding, ...]
+
+    @property
+    def peak_cps(self) -> float | None:
+        """Highest measured CPS across cue metrics; untranslated cues stay None."""
+        values = [
+            float(metric["cps"])
+            for metric in self.cue_metrics
+            if metric.get("cps") is not None
+        ]
+        return max(values) if values else None
+
+
+@dataclass(frozen=True)
+class ProofsheetExport:
+    """One bilingual LQA proofsheet ready to be written as UTF-8 bytes."""
+
+    proofsheet_version: str
+    filename: str
+    content: str
+    mime_type: str
+    delimiter: str
+    header_locale: str
+    include_bom: bool
+    eol: str
+    column_count: int
+    row_count: int
+    translated_count: int
+    untranslated_count: int
+    non_translatable_count: int
+
+    def to_bytes(self) -> bytes:
+        return self.content.encode("utf-8")
+
+
 def _native_kernel() -> Any:
     return require_native_module()
 
@@ -122,6 +186,41 @@ def _assert_valid_utf8(text: str) -> None:
         text.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise StructuredFormatError("structured_binary_content") from exc
+
+
+def _validate_thresholds(thresholds: Any) -> dict[str, Any] | None:
+    """Copy QA threshold overrides after refusing non-finite numbers.
+
+    Python's ``json.dumps`` would otherwise write ``NaN``/``Infinity`` (which
+    the Rust parser rejects at best, and which JavaScript would read as
+    ``null`` and silently turn into a disabled check).
+    """
+    if thresholds is None:
+        return None
+    if not isinstance(thresholds, Mapping):
+        raise StructuredFormatError("structured_invalid_request")
+    cleaned: dict[str, Any] = {}
+    for key, value in thresholds.items():
+        if not isinstance(key, str):
+            raise StructuredFormatError("structured_invalid_request")
+        if value is not None:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise StructuredFormatError("structured_invalid_request")
+            if isinstance(value, float) and not math.isfinite(value):
+                raise StructuredFormatError("structured_invalid_request")
+        cleaned[key] = value
+    return cleaned
+
+
+def _validate_qa_config(qa_config: Any) -> dict[str, Any] | None:
+    if qa_config is None:
+        return None
+    if not isinstance(qa_config, Mapping):
+        raise StructuredFormatError("structured_invalid_request")
+    config = dict(qa_config)
+    if "thresholds" in config:
+        config["thresholds"] = _validate_thresholds(config["thresholds"])
+    return config
 
 
 def _call_formats(fn_name: str, request: dict[str, Any]) -> dict[str, Any]:
@@ -368,3 +467,147 @@ def validate_structured_target_slots(
         return bool(data.get("valid"))
     except StructuredFormatError:
         return False
+
+
+def run_srt_qa(
+    envelope: StructuredFormatEnvelope,
+    target_text: str,
+    *,
+    preset: str,
+    source_text: str | None = None,
+    alignments: Sequence[Mapping[str, Any]] | None = None,
+    thresholds: Mapping[str, Any] | None = None,
+    report_untranslated: bool = False,
+) -> SubtitleQaReport:
+    """Run ``subtitle-qa-v1`` against an SRT envelope and the current target.
+
+    The preset is explicit; per-field threshold overrides may disable a check
+    with ``None``. Non-finite numeric thresholds are refused before they reach
+    JSON serialization. Findings never echo raw user text.
+    """
+    if envelope.kind != "srt":
+        raise StructuredFormatError("structured_unsupported_type")
+    if not isinstance(preset, str) or not preset:
+        raise StructuredFormatError("structured_invalid_request")
+    _assert_valid_utf8(envelope.raw)
+    _assert_valid_utf8(target_text)
+    if source_text is not None:
+        _assert_valid_utf8(source_text)
+    request: dict[str, Any] = {
+        "raw": envelope.raw,
+        "kind": envelope.kind,
+        "filename": envelope.filename,
+        "target": target_text,
+        "preset": preset,
+        "report_untranslated": bool(report_untranslated),
+    }
+    if source_text is not None:
+        request["source"] = source_text
+    if alignments is not None:
+        request["alignments"] = list(alignments)
+    if thresholds is not None:
+        request["thresholds"] = _validate_thresholds(thresholds)
+    data = _call_formats("formats_srt_qa_v1", request)
+    findings = tuple(
+        SubtitleQaFinding(
+            cue_index=int(item["cue_index"]),
+            slot_start=None if item.get("slot_start") is None else int(item["slot_start"]),
+            start_ms=int(item["start_ms"]),
+            end_ms=int(item["end_ms"]),
+            code=str(item["code"]),
+            severity=str(item["severity"]),
+            observed=None if item.get("observed") is None else float(item["observed"]),
+            threshold=None if item.get("threshold") is None else float(item["threshold"]),
+            detail=None if item.get("detail") is None else str(item["detail"]),
+        )
+        for item in (data.get("findings") or ())
+    )
+    return SubtitleQaReport(
+        qa_version=str(data["qa_version"]),
+        preset=str(data["preset"]),
+        thresholds=dict(data.get("thresholds") or {}),
+        summary=dict(data.get("summary") or {}),
+        cue_metrics=tuple(dict(metric) for metric in (data.get("cue_metrics") or ())),
+        findings=findings,
+    )
+
+
+def export_proofsheet(
+    envelope: StructuredFormatEnvelope,
+    target_text: str,
+    *,
+    source_text: str | None = None,
+    alignments: Sequence[Mapping[str, Any]] | None = None,
+    segment_notes: Mapping[int, str] | None = None,
+    delimiter: str = ",",
+    include_bom: bool | None = None,
+    eol: str | None = None,
+    header_locale: str | None = None,
+    neutralize_formulas: bool = True,
+    qa_config: Mapping[str, Any] | None = None,
+) -> ProofsheetExport:
+    """Build the bilingual LQA proofsheet (``proofsheet-export-v1``).
+
+    SRT documents produce the 12-column cue sheet (with inline ``qa_flags``
+    when ``qa_config`` is given); CSV/TSV/JSON documents produce the 5-column
+    slot sheet, which rejects ``qa_config``. Reviewer notes are keyed by the
+    0-based slot index.
+    """
+    _assert_valid_utf8(envelope.raw)
+    _assert_valid_utf8(target_text)
+    if source_text is not None:
+        _assert_valid_utf8(source_text)
+    if delimiter not in PROOFSHEET_DELIMITERS:
+        raise StructuredFormatError("structured_invalid_request")
+    if include_bom is not None and not isinstance(include_bom, bool):
+        raise StructuredFormatError("structured_invalid_request")
+    request: dict[str, Any] = {
+        "raw": envelope.raw,
+        "kind": envelope.kind,
+        "filename": envelope.filename,
+        "target": target_text,
+        "delimiter": delimiter,
+        "neutralize_formulas": bool(neutralize_formulas),
+    }
+    if envelope.columns_payload is not None:
+        request["columns"] = envelope.columns_payload
+    if source_text is not None:
+        request["source"] = source_text
+    if alignments is not None:
+        request["alignments"] = list(alignments)
+    if segment_notes is not None:
+        if not isinstance(segment_notes, Mapping):
+            raise StructuredFormatError("structured_invalid_request")
+        notes: dict[str, str] = {}
+        for key, note in segment_notes.items():
+            if isinstance(key, bool) or not isinstance(key, int):
+                raise StructuredFormatError("structured_invalid_request")
+            if not isinstance(note, str):
+                raise StructuredFormatError("structured_invalid_request")
+            _assert_valid_utf8(note)
+            notes[str(key)] = note
+        request["segment_notes"] = notes
+    if include_bom is not None:
+        request["include_bom"] = include_bom
+    if eol is not None:
+        request["eol"] = eol
+    if header_locale is not None:
+        request["header_locale"] = header_locale
+    if qa_config is not None:
+        request["qa_config"] = _validate_qa_config(qa_config)
+    data = _call_formats("formats_export_proofsheet_v1", request)
+    return ProofsheetExport(
+        proofsheet_version=str(data["proofsheet_version"]),
+        filename=str(data["filename"]),
+        content=str(data["content"]),
+        mime_type=str(data["mime_type"]),
+        delimiter=str(data["delimiter"]),
+        header_locale=str(data["header_locale"]),
+        include_bom=bool(data["include_bom"]),
+        eol=str(data["eol"]),
+        column_count=int(data["column_count"]),
+        row_count=int(data["row_count"]),
+        translated_count=int(data["translated_count"]),
+        untranslated_count=int(data["untranslated_count"]),
+        non_translatable_count=int(data["non_translatable_count"]),
+    )

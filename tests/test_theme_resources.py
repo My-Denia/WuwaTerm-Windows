@@ -91,7 +91,7 @@ PROPERTY_VALUES = (
     ("invalid", ("true", "false")),
     ("done", ("true", "false")),
     ("reviewState", ("verified", "conflict", "needs_check", "stale", "unevaluated")),
-    ("tone", ("neutral", "busy", "paused", "warn", "danger")),
+    ("tone", ("neutral", "busy", "paused", "warn", "danger", "success")),
 )
 
 # Widget classes that appear in this application and would otherwise render in

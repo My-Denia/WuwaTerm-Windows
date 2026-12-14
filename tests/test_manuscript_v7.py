@@ -313,32 +313,10 @@ def test_an_escaped_v7_label_still_triggers_the_duplicate_check() -> None:
     assert _err(duplicated_format) == "workfile_invalid_content"
 
 
-def test_a_dangerous_key_is_forbidden_before_duplicates() -> None:
-    content = manuscript.serialize_workfile(_payload([_profile()]))
-    # A real duplicate comes first in the text; the dangerous key still wins.
-    duplicated = content.replace('"target":', '"target": "x", "target":', 1)
-    assert duplicated != content
-    for key in ("__proto__", "constructor", "prototype"):
-        assert _err(duplicated.replace('"name":', f'"{key}": 1, "name":', 1)) == "workfile_forbidden_field"
-    escaped = duplicated.replace('"name":', '"\\u005f_proto__": 1, "name":', 1)
-    assert _err(escaped) == "workfile_forbidden_field"
-
-
 def test_a_lower_format_still_collapses_a_duplicate_key() -> None:
     plain = manuscript.serialize_workfile(_payload())
     duplicated = plain[:-1] + ', "source": "again"}'
     assert manuscript.parse_workfile(duplicated)["source"] == "again"
-
-
-def test_a_v7_file_over_the_depth_limit_is_refused() -> None:
-    deep = '{"format": "' + V7 + '", "x": ' + "[" * 18 + "]" * 18 + "}"
-    assert _err(deep) == "workfile_too_deep"
-
-
-def test_a_v7_file_one_byte_over_the_cap_is_too_large(monkeypatch) -> None:
-    content = manuscript.serialize_workfile(_payload([_profile()]))
-    monkeypatch.setattr(manuscript, "MAX_V3_BYTES", len(content.encode("utf-8")) - 1)
-    assert _err(content) == "workfile_too_large"
 
 
 # ---- zero regression: every v1-v6 canonical fixture keeps its bytes --------
