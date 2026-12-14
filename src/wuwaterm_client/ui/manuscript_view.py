@@ -22,7 +22,7 @@ from typing import Any
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QButtonGroup, QCheckBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QProgressBar, QPushButton, QScrollArea,
     QSizePolicy, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
 )
@@ -31,6 +31,7 @@ from .. import knowledge
 from .. import segment_records as sr
 from .. import semantic, strings
 from .. import structure as l1
+from .. import structured_formats as sf
 from .. import translation_memory as tm
 from ..api import DictionaryIdentityResult, MetaResult
 from ..config import MAX_PANEL_WIDTH, MIN_PANEL_WIDTH
@@ -66,17 +67,22 @@ from ..services.review_coordinator import (
 )
 from ..services.workspace_io import (
     MAX_IMPORT_BYTES,
+    STRUCTURED_SUFFIXES as _STRUCTURED_SUFFIXES,
     TEXT_SUFFIXES as _TEXT_SUFFIXES,
     WorkspaceState,
     atomic_write_bytes,
     build_prose_export,
     build_report_input,
+    build_structured_export,
     has_recovery_content,
     is_report_file,
     prepare_recovery_snapshot,
     read_import_text,
+    read_json_import,
+    read_structured_import,
     render_report_markdown,
     save_manuscript_file,
+    structured_error_text,
 )
 from .. import targeted_review as tr
 from ..termbase import TermPromotionCandidate, TermbaseError, TermbaseStore, extract_term_promotion_candidate
@@ -104,6 +110,7 @@ from .review_tracks import (
     _ElidingButton,
 )
 from .scroll_sync import ScrollSync
+from .structured_columns_dialog import StructuredColumnsDialog
 from .term_report_view import TermReportMixin
 from .termbase_dialog import MyTermsPanel, TermbaseDialog, refusal_text as termbase_refusal_text
 from .tm_dialog import TranslationMemoryDialog, refusal_text as tm_refusal_text
@@ -118,6 +125,13 @@ from .workbench_host_adapter import _WorkbenchHostAdapter
 # them (C2 receipt, round 1). Re-read the receipt when the Core pin moves.
 PRECEDENTS_DEFAULT_ON = True
 TRACK_TERMS, TRACK_SEMANTIC, TRACK_SEGMENTS = 0, 1, 2
+
+
+def _structured_kind_label(kind: str) -> str:
+    """What an imported structured file is, for a status line."""
+    return strings.STRUCTURED_KIND_LABELS.get(kind, kind)
+
+
 # The status filter a new document starts on; the keys it lists against are
 # ``term_report_view.TERM_FILTER_KEYS``, beside the code that reads them.
 _DEFAULT_TERM_FILTER = "unhandled"
@@ -3582,9 +3596,8 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._replace_document(payload, (payload.get("progress") or {}).get("current"))
         self._controller.reset_known_texts(payload)
         self._controller.restore_invalidations(state.alignment_invalidations)
-        self._path = Path(state.source_path) if state.source_path else None
+        self._workspace.mark_recovered(state.source_path)
         self._records()
-        self._saved_payload = empty_workfile()
         self._set_review_state("history" if payload["history"] else "none")
         self._show_segment_term_report()
         self.status_label.setText(strings.RECOVERY_RESTORED_STATUS)
@@ -5075,11 +5088,10 @@ class ManuscriptView(TermReportMixin, QWidget):
         # The loaded texts are the versions on-file decisions usually refer to;
         # keep them so an edit before the next review does not lose them.
         self._controller.reset_known_texts(value)
-        self._path = Path(name)
         # A file this client wrote normalizes to itself; anything else is
         # mapped now, before the baseline, so opening never looks edited.
         self._records()
-        self._saved_payload = _copy_payload(self._payload)
+        self._workspace.mark_opened(Path(name), self._payload)
         self._recovery_pending = False
         self._recovery_timer.stop()
         self._clear_recovery_draft()
@@ -5098,8 +5110,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         value = empty_workfile()
         self._replace_document(value, None)
         self._controller.reset_known_texts()
-        self._saved_payload = _copy_payload(value)
-        self._path = None
+        self._workspace.mark_new(_copy_payload(value))
         self._recovery_pending = False
         self._recovery_timer.stop()
         self._clear_recovery_draft()
@@ -5348,7 +5359,9 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._files_dropped(files, "source")
 
     def import_files(self, paths: list[str], side: str = "source") -> bool:
-        """What dropped files mean: .json opens, .txt/.md replace one side."""
+        """What dropped files mean: a WuwaTerm document opens, text replaces one
+        side, and a structured source (SRT/CSV/TSV/key-value JSON) replaces the
+        whole document while keeping its skeleton for the export."""
         if not self._input_ready():
             return False
         if len(paths) != 1:
@@ -5357,12 +5370,155 @@ class ManuscriptView(TermReportMixin, QWidget):
         path = Path(paths[0])
         suffix = path.suffix.lower()
         if suffix == ".json":
+            kind, parsed, error = read_json_import(path)
+            if error is not None:
+                self.status_label.setText(error)
+                return False
+            if kind == "structured" and parsed is not None:
+                return self._import_structured(parsed)
+            # A manuscript opens as itself; a report, termbase or memory file
+            # is refused there with its own message.
             return bool(self.open_path(path))
+        if suffix in _STRUCTURED_SUFFIXES:
+            parsed, error = read_structured_import(path)
+            if parsed is None:
+                self.status_label.setText(error or strings.IMPORT_UNSUPPORTED_TYPE)
+                return False
+            return self._import_structured(parsed)
         if suffix in _TEXT_SUFFIXES:
             text = self._read_import_text(path)
             return text is not None and self._replace_side(side, text)
         self.status_label.setText(strings.IMPORT_UNSUPPORTED_TYPE)
         return False
+
+    def _import_structured(self, parsed: sf.ParsedStructured) -> bool:
+        """Hold an imported structured file: its text as paragraphs, its skeleton for export."""
+        if not self.confirm_discard():
+            return False
+        return self._replace_with_structured(parsed, strings.IMPORT_STRUCTURED_DONE.format(
+            kind=_structured_kind_label(parsed.envelope.kind),
+            segments=parsed.envelope.segment_count,
+        ))
+
+    def _replace_with_structured(self, parsed: sf.ParsedStructured, notice: str) -> bool:
+        """The one way an imported structured file replaces the open draft."""
+        value = empty_workfile()
+        value.update(
+            source=parsed.source,
+            target=parsed.target,
+            direction=self._payload["direction"],
+            alignments=parsed.alignments,
+        )
+        self._replace_document(value, None)
+        self._controller.reset_known_texts(value)
+        # Nothing of this import is on disk yet, so the draft counts as unsaved:
+        # leaving the workbench asks before it is thrown away.
+        self._saved_payload = empty_workfile()
+        self._workspace.mark_structured(parsed.envelope)
+        self._recovery_pending = False
+        self._recovery_timer.stop()
+        self._clear_recovery_draft()
+        self.recovery_banner.clear()
+        self._set_review_state("none")
+        self.status_label.setText(notice)
+        self._update_controls()
+        return True
+
+    def export_structured(self, _checked: bool = False) -> bool:
+        """Write the imported format back with this draft's translation.
+
+        The envelope is built first and the file dialog opens only after it
+        succeeded: a draft that no longer lines up with the imported skeleton is
+        refused instead of writing a shifted subtitle or an off-by-one row.
+        """
+        if not self._input_ready():
+            return False
+        envelope = self._workspace.structured
+        if envelope is None:
+            self.status_label.setText(strings.MANUSCRIPT_EXPORT_STRUCTURED_NONE)
+            return False
+        try:
+            content, suggested = build_structured_export(self._payload, envelope)
+        except sf.StructuredFormatError as exc:
+            self.status_label.setText(
+                strings.MANUSCRIPT_EXPORT_STRUCTURED_FAILED.format(reason=structured_error_text(exc.code))
+            )
+            return False
+        name, _ = QFileDialog.getSaveFileName(
+            self, strings.MANUSCRIPT_EXPORT_STRUCTURED, suggested,
+            strings.MANUSCRIPT_STRUCTURED_FILTERS.get(envelope.kind, strings.MANUSCRIPT_PROSE_FILTER),
+        )
+        if not name:
+            return False
+        destination = Path(name)
+        if self._path is not None and destination.resolve() == self._path.resolve():
+            self.status_label.setText(strings.MANUSCRIPT_EXPORT_STRUCTURED_OVER_MANUSCRIPT)
+            return False
+        try:
+            atomic_write_bytes(destination, content)
+        except OSError as exc:
+            self.status_label.setText(
+                strings.MANUSCRIPT_EXPORT_STRUCTURED_FAILED.format(reason=str(exc))
+            )
+            return False
+        self.status_label.setText(strings.MANUSCRIPT_EXPORT_STRUCTURED_DONE.format(
+            kind=_structured_kind_label(envelope.kind)))
+        return True
+
+    def choose_structured_columns(self, _checked: bool = False) -> bool:
+        """Re-read the imported table under another source/target column pair."""
+        if not self._input_ready():
+            return False
+        envelope = self._workspace.structured
+        if not isinstance(envelope, sf.CsvEnvelope):
+            self.status_label.setText(strings.STRUCTURED_COLUMNS_NOT_TABLE)
+            return False
+        dialog = StructuredColumnsDialog(
+            envelope.headers, envelope.source_col_index, envelope.target_col_index, self
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return False
+        source_col, target_col = dialog.selection()
+        if (source_col, target_col) == (envelope.source_col_index, envelope.target_col_index):
+            self.status_label.setText(strings.STRUCTURED_COLUMNS_UNCHANGED)
+            return False
+        try:
+            parsed = sf.reconfigure_csv_columns(envelope, source_col, target_col)
+        except sf.StructuredFormatError as exc:
+            self.status_label.setText(
+                strings.STRUCTURED_COLUMNS_FAILED.format(reason=structured_error_text(exc.code))
+            )
+            return False
+        if self._structured_switch_loses_work(envelope) and not self._confirm_structured_switch():
+            return False
+        return self._replace_with_structured(parsed, strings.STRUCTURED_COLUMNS_DONE.format(
+            count=parsed.envelope.segment_count))
+
+    def _structured_switch_loses_work(self, envelope: sf.CsvEnvelope) -> bool:
+        """Whether this draft holds work a column switch would replace.
+
+        The same test the Web applies: any text or review state that differs from
+        what the import put there. Untouched imports switch without a question.
+        """
+        records = self._payload.get("segments") or ()
+        return bool(
+            self._payload["source"] != envelope.initial_source
+            or self._payload["target"] != envelope.initial_target
+            or self._payload["choices"]
+            or self._payload["history"]
+            or self._decisions()
+            or any(record.get("result") is not None for record in records)
+        )
+
+    def _confirm_structured_switch(self) -> bool:
+        box = QMessageBox(self)
+        box.setWindowTitle(strings.STRUCTURED_COLUMNS_CONFIRM_TITLE)
+        box.setText(strings.STRUCTURED_COLUMNS_CONFIRM)
+        box.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+        box.button(QMessageBox.StandardButton.Ok).setText(strings.STRUCTURED_COLUMNS_CONFIRM_YES)
+        box.button(QMessageBox.StandardButton.Cancel).setText(strings.CANCEL_BUTTON)
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        return box.exec() == QMessageBox.StandardButton.Ok
 
     def _read_import_text(self, path: Path) -> str | None:
         text, error = read_import_text(path)

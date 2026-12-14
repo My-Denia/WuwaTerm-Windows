@@ -137,6 +137,32 @@ MANUSCRIPT_PROSE_FILTER = "纯文本 (*.txt);;所有文件 (*)"
 MANUSCRIPT_EXPORT_PROSE_DONE = "已导出当前原文与译文（.txt）：未包含术语选择与审校历史，未改变稿件保存状态。"
 MANUSCRIPT_EXPORT_PROSE_OVER_MANUSCRIPT = "不能把纯文本正文覆盖保存到当前打开的稿件文件，请换一个文件名。"
 MANUSCRIPT_EXPORT_PROSE_FAILED = "无法导出正文：{reason}"
+MANUSCRIPT_EXPORT_STRUCTURED = "导出为原格式"
+MANUSCRIPT_EXPORT_STRUCTURED_NONE = ("当前稿件不是从 .srt/.csv/.tsv/键值 .json 导入的，没有可写回的原格式；"
+                                    "请用「仅导出当前正文」或保存稿件。")
+MANUSCRIPT_EXPORT_STRUCTURED_DONE = ("已导出原格式（{kind}）：编号与时间码、表格其他列、JSON 键与非翻译字段"
+                                    "均按导入时原样写回，未改变稿件保存状态。")
+MANUSCRIPT_EXPORT_STRUCTURED_OVER_MANUSCRIPT = "不能把原格式导出到当前打开的稿件文件，请换一个文件名。"
+MANUSCRIPT_EXPORT_STRUCTURED_FAILED = "无法导出原格式：{reason}"
+MANUSCRIPT_STRUCTURED_FILTERS = {
+    "srt": "SRT 字幕 (*.srt);;所有文件 (*)",
+    "csv": "CSV 表格 (*.csv);;所有文件 (*)",
+    "tsv": "TSV 表格 (*.tsv);;所有文件 (*)",
+    "json": "键值 JSON (*.json);;所有文件 (*)",
+}
+STRUCTURED_KIND_LABELS = {"srt": "SRT 字幕", "csv": "CSV 表格", "tsv": "TSV 表格", "json": "键值 JSON"}
+STRUCTURED_COLUMNS = "切换表格待译列"
+STRUCTURED_COLUMNS_SOURCE = "待译列（原文）"
+STRUCTURED_COLUMNS_TARGET = "译文列"
+STRUCTURED_COLUMNS_TARGET_NONE = "（没有：另外追加一列）"
+STRUCTURED_COLUMNS_NOT_TABLE = "当前稿件不是从 .csv/.tsv 表格导入的，没有可切换的列。"
+STRUCTURED_COLUMNS_UNCHANGED = "待译列与译文列没有变化，没有改动。"
+STRUCTURED_COLUMNS_FAILED = "无法按所选列导入这张表：{reason}"
+STRUCTURED_COLUMNS_CONFIRM_TITLE = "切换到另一列会替换当前正文"
+STRUCTURED_COLUMNS_CONFIRM = ("当前正文已有未导出的改动（正文、术语选择或审校结果）。"
+                               "按新的待译列重新导入会替换它们。继续吗？")
+STRUCTURED_COLUMNS_CONFIRM_YES = "按新列重新导入"
+STRUCTURED_COLUMNS_DONE = "已按新的待译列重新导入（{count} 段）；原格式导出会用新的译文列。"
 RECOVERY_DROPPED_CONFLICTS_NOTE = "（自动恢复时已移除 {count} 条位置冲突的历史选择以保全当前正文。）"
 CREDENTIAL_NEEDS_SERVER_MESSAGE = "尚未配置服务器地址，请先在设置中填写服务器地址，再保存设备令牌。"
 MANUSCRIPT_ALIGNMENTS_CLEARED = "正文已修改，旧的段落对应已清除；撤销修订可恢复。"
@@ -692,7 +718,7 @@ CLIPBOARD_EMPTY = "剪贴板里没有文本，没有改动。"
 COPY_TARGET_DONE = "已复制译文。"
 COPY_TARGET_EMPTY = "译文是空的，没有复制。"
 IMPORT_ONE_FILE_ONLY = "一次只能拖入一个文件，没有改动。"
-IMPORT_UNSUPPORTED_TYPE = "只能拖入 .txt、.md 文本或 .json 稿件文件，没有改动。"
+IMPORT_UNSUPPORTED_TYPE = ("只能拖入 .txt、.md 文本，.srt 字幕，.csv/.tsv 表格，或 .json 稿件/键值文件，没有改动。")
 IMPORT_TOO_LARGE = "文件超过 1 MiB，没有导入。"
 IMPORT_NOT_UTF8 = "文件不是 UTF-8 文本，没有导入。"
 IMPORT_READ_FAILED = "无法读取文件，没有导入：{reason}"
@@ -700,6 +726,28 @@ IMPORT_UNCHANGED = "内容与当前相同，没有改动。"
 IMPORT_REPLACED = {
     "source": "已替换原文。可以撤销。",
     "target": "已替换译文。可以撤销。",
+}
+IMPORT_STRUCTURED_DONE = ("已按 {kind} 原格式导入 {segments} 段：编辑器里只有可译文本，"
+                          "导出时会按导入时的编号、时间码、表格列与 JSON 键原样写回。")
+# One message per ``structured_*`` code the adapter raises, so a refused import
+# and a refused export always say what to do next.
+STRUCTURED_ERRORS = {
+    "structured_empty_file": "文件里没有可翻译的文本，没有导入。",
+    "structured_binary_content": "文件不是纯文本（含二进制控制字符），没有导入。",
+    "structured_too_large": "文件超过 1 MiB，没有导入。",
+    "structured_too_many_segments": "文件的可译段超过 512 段，没有导入。",
+    "structured_too_deep": "JSON 嵌套超过 64 层，没有导入。",
+    "structured_invalid_srt": "这不是有效的 SRT 字幕：块之间缺少空行，或时间码行格式不对，没有导入。",
+    "structured_invalid_csv": "这不是有效的 CSV/TSV：引号未闭合或行列结构损坏，没有导入。",
+    "structured_invalid_json": "这不是有效的键值 JSON 对象，没有导入。",
+    "structured_no_segments": "文件里没有可翻译的文本，没有导入。",
+    "structured_reserved_wuwaterm_json": ("这是 WuwaTerm 自己的稿件、词库、翻译记忆或审校报告文件，"
+                                          "不能当作键值 JSON 导入。"),
+    "structured_forbidden_key": "JSON 含保留键名（__proto__、constructor、prototype），没有导入。",
+    "structured_unsupported_type": "只能导入 .srt、.csv、.tsv 与键值 .json 文件，没有改动。",
+    "structured_export_alignment_mismatch": ("导出已取消，没有写入任何文件：当前译文与导入时的段落结构不再一一对应"
+                                              "（段数或段落内容变了）。请按原段落逐段翻译、段与段之间留一个空行，"
+                                              "或撤销这次改动后再导出。"),
 }
 RECENT_MENU = "最近打开(&R)"
 RECENT_NONE = "无最近文件"

@@ -23,17 +23,22 @@ from .translation_runner import (
 )
 from .workspace_io import (
     MAX_IMPORT_BYTES,
+    STRUCTURED_SUFFIXES,
     TEXT_SUFFIXES,
     WorkspaceState,
     atomic_write_bytes,
     build_prose_export,
     build_report_input,
+    build_structured_export,
     has_recovery_content,
     is_report_file,
     prepare_recovery_snapshot,
     read_import_text,
+    read_json_import,
+    read_structured_import,
     render_report_markdown,
     save_manuscript_file,
+    structured_error_text,
 )
 
 __all__ = [
@@ -48,6 +53,7 @@ __all__ = [
     "MetaUpdateOutcome",
     "ReviewCoordinator",
     "ReviewDictionaryOutcome",
+    "STRUCTURED_SUFFIXES",
     "TEXT_SUFFIXES",
     "TRANSLATION_IDLE",
     "TRANSLATION_PROBING",
@@ -58,10 +64,14 @@ __all__ = [
     "atomic_write_bytes",
     "build_prose_export",
     "build_report_input",
+    "build_structured_export",
     "has_recovery_content",
     "is_report_file",
     "prepare_recovery_snapshot",
     "read_import_text",
+    "read_json_import",
+    "read_structured_import",
     "render_report_markdown",
     "save_manuscript_file",
+    "structured_error_text",
 ]
