@@ -17,7 +17,7 @@ Core 提交构建并打进发布包；客户端自身不安装服务端翻译规
 
 当前版本 **0.18.0**（下载步骤以它为例；历次已发布版本的发布日期与资产见下文「发布」一节的发布记录）。客户端有自己的版本号，与服务端的版本号分开走。自 `0.7.0` 以来新增：
 
-- **0.18.0**（#113、#114）：稿件新增 `wuwaterm-manuscript-v7`：在 v6 容器上加一组人物档案（`entity_profiles`，最多 6 张卡，每张含名称、译名、代词与称呼，四栏合计最多 180 字符），在「人物档案」对话框里编辑时作为一次可撤销的文档编辑进入撤销历史，也随崩溃恢复草稿保留；重开 v7 稿件时一并恢复档案，新建、打开与结构化导入时重置，空档案仍按 v6 或更低一档写出、字节不变，另存 v6/v5 兼容副本不改变保存状态；档案只在目标后端声明 `long-doc-ledger-v1` 时随文档锚点加入翻译提示（#113）。官方术语查词新增四语精确查询（`localized-terms-v1`）：在原有的中英智能查词之外，可显式选择中文 / English / 日本語 / 한국어，结果表按语种分列，源数据没有的词面显示「—」且不可复制；服务端未声明该能力时直接说明，绝不回落到 `/v1/terms`，日韩查询也不会静默回退到中英结果（#114）。内嵌 Core 升级至 `v0.27.0`（`3663d926`）：`terms.db` 升到 schema 3，新增 `term_localizations` 侧表，`dictionary_revision` / `terms_db_revision` 保持不变、另设 `localized_terms_revision`；词库引导按 35 项源清单校验，schema 或本地化修订不一致时原子重建修订目录；`.wuwaterm` v3–v5 的分段审校缓存把字典 `schema_version` 计入审校依据，2→3 会让它一次性失效并重审（稿件不丢、不拒收，只重跑缓存的分段结果），个人翻译记忆只绑定 `terms_db_revision`，不受影响（#114，见 Core ADR 0027）。
+- **0.18.0**（#113、#114）：稿件新增 `wuwaterm-manuscript-v7`：在 v6 容器上加一组人物档案（`entity_profiles`，最多 6 张卡，每张含名称、译名、代词与称呼，全部卡片四栏合计最多 180 字符），在「人物档案」对话框里编辑时作为一次可撤销的文档编辑进入撤销历史，也随崩溃恢复草稿保留；重开 v7 稿件时一并恢复档案，新建、打开与结构化导入时重置，空档案仍按 v6 或更低一档写出、字节不变，另存 v6/v5 兼容副本不改变保存状态；档案只在目标后端声明 `long-doc-ledger-v1` 时随文档锚点加入翻译提示（#113）。官方术语查词新增四语精确查询（`localized-terms-v1`）：在原有的中英智能查词之外，可显式选择中文 / English / 日本語 / 한국어，结果表按语种分列，源数据没有的词面显示「—」且不可复制；服务端未声明该能力时直接说明，绝不回落到 `/v1/terms`，日韩查询也不会静默回退到中英结果（#114）。内嵌 Core 升级至 `v0.27.0`（`3663d926`）：`terms.db` 升到 schema 3，新增 `term_localizations` 侧表，`dictionary_revision` / `terms_db_revision` 保持不变、另设 `localized_terms_revision`；词库引导按 35 项源清单校验，schema 与内嵌 Core 不一致或源数据含日韩词面而本地化表不可用时原子重建修订目录（手动导入同 `terms_db_revision` 词库时若 schema 或本地化修订不同亦写入新修订）；`.wuwaterm` v3–v7 的分段审校缓存把字典 `schema_version` 计入审校依据，2→3 会让它一次性失效并重审（稿件不丢、不拒收，只重跑缓存的分段结果），个人翻译记忆只绑定 `terms_db_revision`，不受影响（#114，见 Core ADR 0027）。
 
 - **0.17.0**（#105、#106、#107、#109、#110、#111）：稿件工作台可直接拖入 `.srt` 字幕、`.csv`/`.tsv` 表格与键值 `.json`：编辑器里只有可译文本，编号、时间码、其他列、键与非字符串值都留在会话骨架里，「文件 → 导出为原格式」按导入时的字节写回（UTF-8 BOM 与 CRLF/LF 照原样保留），「切换表格待译列」可换一列当原文，原文槽位或译文段数对不上时导出拒绝（#107）。翻译请求的长文档锚点按 `long-doc-ledger-v1` 协商：目标后端（单机模式为内嵌 Core `v0.26.0`，远程模式为声明该能力的服务端）支持时发送最多 12 对分级译法（人工决定与自动猜测分开）、最多三级标题 `section_path`、角色档案与 720 标量预算，旧后端退回 6 对 / 420 标量（#109）。结构化格式适配下沉到共享 Rust 文本内核 `_wuwaterm_text_kernel` `0.3.0` 的 PyO3 外壳，并新增纯本地、不调用模型的「跨段一致性（0-LLM）」检查：同一原文的多种译法与偏离个人词表的译法可一键统一（单步可撤销），与官方词库冲突时以官方词优先并阻止自动替换（#110）。稿件新增 `wuwaterm-manuscript-v6`：结构化导入骨架（`format_envelope`）与受保护段落（`paragraph_protection`）随稿保存、与公共 Web 双向互通；没有这两项时仍按能装下内容的最低一档 v1–v5 写出，字节不变（#111）。Core 升级后本地知识库指纹漂移时自动重建 `knowledge.db`（#105）；长稿续译保留 256 对已确立译法账本，Windows 上 `active.json` 原子替换遇到占用会在 0.15 秒内退避重试（#106）。内嵌 Core 与契约 pin 更新至 Core `v0.26.0`（`98a0363893c6e59dcbdd97f6a6a1ba34c4f7b5d2`）。
 
@@ -51,7 +51,9 @@ Core 提交构建并打进发布包；客户端自身不安装服务端翻译规
 记录按 `segmentation-v1-gaps` 配对时,改用 `wuwaterm-manuscript-v5`(格式由公共 Web 的
 `contracts/manuscript-v5/SPEC.md` 定义),Windows 0.6.6、Web 0.4.5 及更早版本打不开。稿件带结构化导入骨架
 (`format_envelope`)或受保护段落(`paragraph_protection`)时写为 `wuwaterm-manuscript-v6`(格式由公共
-Web 的 `contracts/manuscript-v6/SPEC.md` 定义),Windows 0.16.0、Web 0.13.0 及更早版本打不开。第一层结构
+Web 的 `contracts/manuscript-v6/SPEC.md` 定义),Windows 0.16.0、Web 0.13.0 及更早版本打不开。带人物档案
+(`entity_profiles`)时写为 `wuwaterm-manuscript-v7`(格式由公共 Web 的 `contracts/manuscript-v7/SPEC.md`
+定义),Windows 0.17.0、Web 0.14.0 及更早版本打不开。第一层结构
 核查(`POST /v1/structure-checks`)的结果不写进任何版本的稿件。
 
 两边对不对得上,由「服务状态」区那一次「刷新」顺带查出来:那次请求本来就要发,客户端
