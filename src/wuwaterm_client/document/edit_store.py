@@ -43,6 +43,7 @@ from ..manuscript import (
     WorkfileError,
     empty_workfile,
     recover_span,
+    remap_paragraph_protection,
     sanitize_duplicate_choices,
 )
 from ..segmentation import SEGMENTATION_VERSION
@@ -174,6 +175,46 @@ class DocumentEditStore:
         if parts is not None:
             self.put_parts(parts)
 
+    def _remap_protection(
+        self,
+        before_target: str,
+        after_target: str,
+        edits: list[tuple[Any, ...]] | None,
+        entries: list[dict[str, Any]],
+    ) -> None:
+        """Carry v6 paragraph protection across a target edit.
+
+        A whole-document machine translation (the target replaced at once)
+        clears the list, as the v6 SPEC says. Any other edit remaps each
+        entry by paragraph content, never by a bare index, and protects a
+        touched paragraph only when the document needs protection at all
+        (it has a skeleton or an entry already).
+        """
+        envelope = self.payload.get("format_envelope")
+        if not entries and envelope is None:
+            self.payload.pop("paragraph_protection", None)
+            return
+        splice = None
+        whole = edits is None
+        if edits is not None:
+            target_edits = [item for item in edits if item[0] == "target"]
+            if len(target_edits) == 1:
+                _, start, old_end, new_length = target_edits[0]
+                splice = {"start": start, "old_end": old_end, "new_end": start + new_length}
+                whole = (start == 0 and old_end == len(before_target)
+                         and start + new_length == len(after_target))
+        if whole:
+            self.payload.pop("paragraph_protection", None)
+            return
+        protection = remap_paragraph_protection(
+            before_target, after_target, entries,
+            splice=splice, protect_touched=envelope is not None or bool(entries),
+        )
+        if protection:
+            self.payload["paragraph_protection"] = protection
+        else:
+            self.payload.pop("paragraph_protection", None)
+
     def _commit_edit(
         self,
         before: dict[str, Any],
@@ -184,6 +225,8 @@ class DocumentEditStore:
         reset: bool,
         base_invalidations: list[dict[str, Any]],
     ) -> EditOutcome:
+        protection_before = list(before.get("paragraph_protection") or ())
+        target_changed = before["target"] != merged["target"]
         self.restore_draft(merged)
         self.document_revision += 1
         cleared = False
@@ -191,6 +234,8 @@ class DocumentEditStore:
             cleared = bool(self._on_direction_changed())
         elif edits is not None or before["source"] != merged["source"] or before["target"] != merged["target"]:
             self._apply_text_edits(before, merged, edits, exempt)
+        if target_changed:
+            self._remap_protection(before["target"], merged["target"], edits, protection_before)
         if reset:
             self.alignment_invalidations = []
         else:

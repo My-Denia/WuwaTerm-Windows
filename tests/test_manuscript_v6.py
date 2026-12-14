@@ -181,6 +181,16 @@ def test_a_repeated_key_is_rejected_before_json_can_hide_it() -> None:
     assert _err(nested) == "workfile_invalid_content"
 
 
+def test_an_escaped_v6_label_still_triggers_the_duplicate_check() -> None:
+    content = manuscript.serialize_workfile(_payload(envelope=_envelope()))
+    escaped = content.replace('"wuwaterm-manuscript-v6"', '"wuwaterm-manuscript-v\\u0036"', 1)
+    assert escaped != content
+    duplicated_target = escaped.replace('"target":', '"target": "x", "target":', 1)
+    assert _err(duplicated_target) == "workfile_invalid_content"
+    duplicated_format = escaped[:-1] + ', "format": "wuwaterm-manuscript-v5"}'
+    assert _err(duplicated_format) == "workfile_invalid_content"
+
+
 def test_a_dangerous_key_is_forbidden_before_duplicates() -> None:
     content = manuscript.serialize_workfile(_payload(envelope=_envelope()))
     for key in ("__proto__", "constructor", "prototype"):
@@ -328,3 +338,44 @@ def test_the_generated_python_contract_carries_the_v6_dtos(contract_source) -> N
         assert len(annotations) == 16
     finally:
         sys.modules.pop("_wuwaterm_v6_contract_check", None)
+
+
+# ---- the runtime: remapping across a target edit -----------------------------
+
+def test_minimal_splice_is_the_longest_common_prefix_and_suffix() -> None:
+    assert manuscript.minimal_splice("same", "same") is None
+    assert manuscript.minimal_splice("abcd", "abXcd") == {"start": 2, "old_end": 2, "new_end": 3}
+    assert manuscript.minimal_splice("aXbc", "aYbc") == {"start": 1, "old_end": 2, "new_end": 2}
+
+
+def test_remap_moves_protection_with_an_inserted_paragraph() -> None:
+    entry = _protection(1, "P1")
+    remapped = manuscript.remap_paragraph_protection(
+        "P0\n\nP1", "New\n\nP0\n\nP1", [entry], splice={"start": 0, "old_end": 0, "new_end": 5})
+    assert [(item["target_index"], item["target_hash"]) for item in remapped] == [
+        (2, _sha("P1"))]
+    assert manuscript.remap_paragraph_protection(
+        "P0\n\nP1", "New\n\nP0\n\nP1", [entry],
+        splice={"start": 0, "old_end": 0, "new_end": 5}, protect_touched=True,
+    )[0]["target_hash"] == _sha("New")
+
+
+def test_remap_downgrades_a_changed_paragraph_but_keeps_protecting_it() -> None:
+    entry = _protection(1, "P1", origin="confirmed", source_hash=_sha("S"), direction="en-zh")
+    remapped = manuscript.remap_paragraph_protection(
+        "P0\n\nP1", "P0\n\nEdited", [entry], splice={"start": 4, "old_end": 6, "new_end": 10},
+        protect_touched=True)
+    assert remapped == [_protection(1, "Edited")]
+
+
+def test_remap_of_an_unchanged_target_keeps_every_entry() -> None:
+    entries = [_protection(0, "P0"), _protection(1, "P1")]
+    assert manuscript.remap_paragraph_protection("P0\n\nP1", "P0\n\nP1", entries) == entries
+
+
+def test_protected_paragraph_indices_resolve_like_restore() -> None:
+    target = "P0\n\nP1"
+    assert manuscript.protected_paragraph_indices([], target) == set()
+    assert manuscript.protected_paragraph_indices([_protection(0, "P0")], target) == {0}
+    assert manuscript.protected_paragraph_indices([_protection(0, "P1")], target) == {1}
+    assert manuscript.protected_paragraph_indices([_protection(1, "gone")], target) == {1}

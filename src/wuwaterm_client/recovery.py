@@ -51,7 +51,7 @@ def save_recovery(
     source_path: Path | str | None = None,
     alignment_invalidations: Sequence[Mapping[str, Any]] = (),
 ) -> None:
-    """Atomically write ``payload`` (serialized as v1-v5 workfile) to ``path``,
+    """Atomically write ``payload`` (serialized as v1-v6 workfile) to ``path``,
     with the session list of invalidated alignments beside it."""
     dropped_conflicts = 0
     try:

@@ -2979,3 +2979,107 @@ def test_order_mode_filter_switch_from_top_keeps_selected_finding_in_viewport(qa
         assert rect.top() >= 0 and rect.bottom() <= vp.bottom()
     finally:
         view.close()
+
+
+# ---- v6: paragraph protection through edits, undo and save ------------------
+
+def _protection(index: int, text: str, *, origin: str = "manual", source_hash=None, direction=None) -> dict:
+    return {"target_index": index, "target_hash": hashlib.sha256(text.encode()).hexdigest(),
+            "origin": origin, "source_hash": source_hash, "direction": direction}
+
+
+def test_target_edit_remaps_protection_and_undo_redo_carry_it(qapp) -> None:
+    view = ManuscriptView(ApiClient(None))
+    install(view, "S0\n\nS1\n\nS2", "P0\n\nP1\n\nP2")
+    entry = _protection(1, "P1", origin="confirmed", source_hash="a" * 64, direction="en-zh")
+    view._payload["paragraph_protection"] = [entry]
+
+    inserted = "New\n\n"
+    view._apply_edit({**view._draft_snapshot(), "target": inserted + "P0\n\nP1\n\nP2"},
+                     edits=[("target", 0, 0, len(inserted))])
+    moved = view._payload["paragraph_protection"]
+    assert [(item["target_index"], item["origin"]) for item in moved] == [(0, "manual"), (2, "confirmed")]
+    assert next(item for item in moved if item["origin"] == "confirmed")["source_hash"] == "a" * 64
+
+    view._undo_replace()
+    assert view._payload["paragraph_protection"] == [entry]
+    view._redo_edit()
+    assert view._payload["paragraph_protection"] == moved
+
+
+def test_deleting_a_paragraph_above_moves_protection_back(qapp) -> None:
+    view = ManuscriptView(ApiClient(None))
+    install(view, "S0\n\nS1", "P0\n\nP1")
+    entry = _protection(1, "P1")
+    view._payload["paragraph_protection"] = [entry]
+    view._apply_edit({**view._draft_snapshot(), "target": "P1"},
+                     edits=[("target", 0, len("P0\n\n"), 0)])
+    assert view._payload["paragraph_protection"][0]["target_index"] == 0
+    assert view._payload["paragraph_protection"][0]["target_hash"] == entry["target_hash"]
+    view._undo_replace()
+    assert view._payload["paragraph_protection"] == [entry]
+
+
+def test_a_failed_save_keeps_the_open_protection(qapp, tmp_path: Path, monkeypatch) -> None:
+    from wuwaterm_client.manuscript import WorkfileError
+
+    view = ManuscriptView(ApiClient(None))
+    install(view, "S0", "P0")
+    stale = _protection(0, "old", origin="confirmed", source_hash="c" * 64, direction="en-zh")
+    view._payload["paragraph_protection"] = [stale]
+    view._path = tmp_path / "draft.json"
+
+    def refuse(*_args, **_kwargs):
+        raise WorkfileError("workfile_too_large", "too large")
+
+    monkeypatch.setattr("wuwaterm_client.ui.manuscript_view.save_workfile", refuse)
+    assert not view.save_document()
+    assert view._payload["paragraph_protection"] == [stale]
+    assert not (tmp_path / "draft.json").exists()
+
+
+def test_a_successful_save_anchors_protection_and_updates_memory(qapp, tmp_path: Path) -> None:
+    view = ManuscriptView(ApiClient(None))
+    install(view, "S0", "P0")
+    view._payload["paragraph_protection"] = [
+        _protection(0, "old", origin="confirmed", source_hash="c" * 64, direction="en-zh")]
+    view._path = tmp_path / "draft.json"
+    assert view.save_document()
+    written = load_workfile(view._path)
+    assert written["paragraph_protection"][0]["target_hash"] == hashlib.sha256(b"P0").hexdigest()
+    assert written["paragraph_protection"][0]["origin"] == "manual"
+    assert written["paragraph_protection"][0]["source_hash"] is None
+    assert view._payload["paragraph_protection"] == written["paragraph_protection"]
+
+
+def test_consistency_propagation_receives_protected_paragraphs(qapp, monkeypatch) -> None:
+    from wuwaterm_client import consistency_lqa as clqa
+    from wuwaterm_client.document_edits import EditOutcome
+
+    view = ManuscriptView(ApiClient(None))
+    install(view, "S0\n\nS1", "T0\n\nT1")
+    view._payload["paragraph_protection"] = [_protection(1, "T1")]
+    captured: dict = {}
+
+    def fake(request, **kwargs):
+        captured.update(kwargs)
+        return clqa.ConsistencyPropagationResult(0, 0, (), ()), EditOutcome()
+
+    monkeypatch.setattr(view._controller, "propagate_consistency_fix", fake)
+    monkeypatch.setattr(view, "_collect_official_terms", lambda *args, **kwargs: ())
+    monkeypatch.setattr(view, "_refresh_consistency_lqa", lambda *args, **kwargs: None)
+    request = clqa.ConsistencyPropagationRequest(
+        kind="source_rendering_inconsistency", source="秧秧", chosen_target="Yangyang")
+    view._propagate_consistency(request, "秧秧", "Yangyang")
+    assert captured["protected_segments"] == {1}
+
+
+def test_a_whole_target_replacement_clears_protection(qapp) -> None:
+    """A whole-document machine translation replaces the target: v6 clears the list."""
+    view = ManuscriptView(ApiClient(None))
+    install(view, "S0", "P0\n\nP1")
+    view._payload["paragraph_protection"] = [_protection(0, "P0")]
+    view._apply_edit({**view._draft_snapshot(), "target": "Whole new text"})
+    assert "paragraph_protection" not in view._payload
+    view._undo_replace()
+    assert view._payload["paragraph_protection"] == [_protection(0, "P0")]

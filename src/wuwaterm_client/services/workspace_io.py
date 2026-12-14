@@ -73,9 +73,10 @@ class WorkspaceState:
         self.path = None
         self.structured = envelope
 
-    def mark_recovered(self, source_path: str | None) -> None:
+    def mark_recovered(self, source_path: str | None,
+                       structured: sf.StructuredEnvelope | None = None) -> None:
         self.path = Path(source_path) if source_path else None
-        self.structured = None
+        self.structured = structured
         self.saved_payload = empty_workfile()
 
 

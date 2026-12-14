@@ -63,7 +63,7 @@ MAX_SEMANTIC_DECISIONS = 128
 MAX_SEMANTIC_HISTORY = 2
 MAX_SEMANTIC_TEXTS = 16
 MAX_HISTORY_SEGMENTS = 64
-MAX_V3_ITEMS = 512  # array items, any array of a v3 to v5 file (v1/v2: 128)
+MAX_V3_ITEMS = 512  # array items, any array of a v3 to v6 file (v1/v2: 128)
 MAX_SEGMENTS = 512
 MAX_SEGMENT_CHOICE_HISTORY = 512
 MAX_SEGMENT_CHOICES = 32  # per segment record in v3
@@ -80,11 +80,11 @@ REASON_VALUES = (
     "ambiguous_repeat",
 )
 # A one-character name Core could not settle (review-v2 feature
-# ``ambiguous-mention-v1``). Only a v5 file, and only one that records that
+# ``ambiguous-mention-v1``). Only a v5 or v6 file, and only one that records that
 # feature, may hold it.
 REASON_AMBIGUOUS_MENTION = "ambiguous_mention"
 REASON_VALUES_V5 = (*REASON_VALUES, REASON_AMBIGUOUS_MENTION)
-# The review features a v5 file records: the ones that change which findings a
+# The review features a v5 or v6 file records: the ones that change which findings a
 # result holds. ``dense-128`` and ``reason-v1`` change the page size and add a
 # key, so they are not recorded.
 REVIEW_FEATURE_AMBIGUOUS_MENTION = "ambiguous-mention-v1"
@@ -92,7 +92,7 @@ REVIEW_FEATURE_VALUES = (REVIEW_FEATURE_AMBIGUOUS_MENTION,)
 MAX_REVIEW_FEATURES = 8
 SEGMENTATION_VERSION = "segmentation-v1"
 # segmentation-v1 with gap regions (``segmentation.pair_segments_with_gaps``);
-# only v5 records may carry it, and one manuscript carries one label.
+# only v5 or v6 records may carry it, and one manuscript carries one label.
 GAP_SEGMENTATION_VERSION = "segmentation-v1-gaps"
 SEGMENTATION_VERSIONS_V5 = (SEGMENTATION_VERSION, GAP_SEGMENTATION_VERSION)
 ALIGNMENT_AUTOMATIC = "automatic"
@@ -199,7 +199,7 @@ class ReviewFinding(TypedDict):
     target_span: ReviewSpan | None
     candidates: list[ReviewCandidate]
     candidates_truncated: bool
-    reason: NotRequired[str]  # reason-v1 only (v4 and v5 files)
+    reason: NotRequired[str]  # reason-v1 only (v4 to v6 files)
 
 
 class ReviewReport(TypedDict):
@@ -881,7 +881,7 @@ def _check_record_content(record: dict[str, Any], source: str, target: str) -> N
 
 
 def valid_review_features(value: Any) -> bool:
-    """``review_features`` of a v5 file: known tokens, strictly ascending, at most 8."""
+    """``review_features`` of a v5 or v6 file: known tokens, strictly ascending, at most 8."""
     return (isinstance(value, list) and len(value) <= MAX_REVIEW_FEATURES
             and all(isinstance(token, str) and token in REVIEW_FEATURE_VALUES and (i == 0 or value[i - 1] < token)
                     for i, token in enumerate(value)))
@@ -952,67 +952,54 @@ def valid_paragraph_protection(value: Any) -> bool:
     return True
 
 
-def _reject_duplicate_v6_keys(content: str) -> None:
-    """Reject a repeated object key, or a dangerous name, before JSON parse hides it.
+def _parse_json(content: str) -> Any:
+    """One parse that also sees what JSON would hide: dangerous and repeated keys.
 
-    A bounded token pass over a text that already parsed as JSON: a string
-    followed by ``:`` is a key. ``__proto__``, ``constructor`` and
-    ``prototype`` are refused exactly as ``_safe_tree`` refuses them in the
-    parsed value, and a repeated key is invalid content.
+    ``object_pairs_hook`` receives every object's pairs with all ``\\uXXXX``
+    escapes already decoded, so an escaped spelling cannot slip past a text
+    scan. A dangerous name is refused at once (``workfile_forbidden_field``),
+    before any duplicate. A repeated key is remembered and, after the parse, is
+    ``workfile_invalid_content`` only when the top-level object carries the v6
+    label in any of its ``format`` pairs: lower formats have always collapsed a
+    duplicate instead of refusing it.
     """
-    stack: list[set[str] | None] = []
-    i, length = 0, len(content)
-    while i < length:
-        char = content[i]
-        if char in "[{":
-            stack.append(set() if char == "{" else None)
-            if len(stack) > 17:
-                raise WorkfileError("workfile_too_deep", "稿件文件嵌套过深。")
-            i += 1
-            continue
-        if char in "]}":
-            stack.pop()
-            i += 1
-            continue
-        if char != '"':
-            i += 1
-            continue
-        end = i + 1
-        while end < length:
-            if content[end] == "\\":
-                end += 2
-                continue
-            if content[end] == '"':
-                break
-            end += 1
-        after = end + 1
-        while after < length and content[after] in " \t\n\r":
-            after += 1
-        if after < length and content[after] == ":" and stack and stack[-1] is not None:
-            key = json.loads(content[i:end + 1])
+    state: dict[str, Any] = {"top": None, "duplicate": False}
+
+    def hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        seen: set[str] = set()
+        for key, value in pairs:
             if key in ("__proto__", "constructor", "prototype"):
                 raise WorkfileError("workfile_forbidden_field", "稿件文件含不支持的字段。")
-            seen = stack[-1]
             if key in seen:
-                raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
+                state["duplicate"] = True
             seen.add(key)
-        i = end + 1
+        state["top"] = pairs  # hooks run innermost first: the last one is the root object
+        return dict(pairs)
+
+    value = json.loads(content, object_pairs_hook=hook,
+                       parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+    top = state["top"]
+    if state["duplicate"] and top is not None and any(
+            key == "format" and item == WORKFILE_FORMAT_V6 for key, item in top):
+        raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
+    return value
 
 
-def _paragraph_cores(text: str) -> list[str]:
-    """The core text of each paragraph, as ``segmentParagraphs`` splits it.
+def _paragraphs(text: str) -> list[dict[str, Any]]:
+    """Each paragraph with its range, core range and core text.
 
     Paragraphs are separated by a whitespace run holding two or more line
-    feeds, and each is trimmed of the segmentation whitespace; a text with no
-    non-whitespace scalar has no paragraph.
+    feeds; the core is trimmed of the segmentation whitespace, so an
+    all-whitespace region has an empty core. A text with no non-whitespace
+    scalar has no paragraph. This is ``segmentParagraphs`` of the Web.
     """
-    if not text:
-        return []
     length = len(text)
-    first, last = 0, length
-    while first < last and text[first] in _WS_CHARS:
+    if not length:
+        return []
+    first = 0
+    while first < length and text[first] in _WS_CHARS:
         first += 1
-    if first == last:
+    if first == length:
         return []
     cuts: list[int] = []
     i = 0
@@ -1028,18 +1015,25 @@ def _paragraph_cores(text: str) -> list[str]:
         if newlines >= 2 and i > 0 and j < length:
             cuts.append(j)
         i = j
-    bounds = [0, *cuts, length]
-    cores: list[str] = []
-    for start, end in itertools.pairwise(bounds):
-        while start < end and text[start] in _WS_CHARS:
-            start += 1
-        if start == end:
-            cores.append("")
-            continue
-        while end > start and text[end - 1] in _WS_CHARS:
-            end -= 1
-        cores.append(text[start:end])
-    return cores
+    paragraphs: list[dict[str, Any]] = []
+    for index, (start, end) in enumerate(itertools.pairwise([0, *cuts, length])):
+        core_start, core_end = start, end
+        while core_start < core_end and text[core_start] in _WS_CHARS:
+            core_start += 1
+        if core_start == core_end:
+            core_end = core_start
+        else:
+            while core_end > core_start and text[core_end - 1] in _WS_CHARS:
+                core_end -= 1
+        paragraphs.append({"index": index, "start": start, "end": end,
+                           "core_start": core_start, "core_end": core_end,
+                           "text": text[core_start:core_end]})
+    return paragraphs
+
+
+def _paragraph_cores(text: str) -> list[str]:
+    """The core text of each paragraph, as ``segmentParagraphs`` splits it."""
+    return [paragraph["text"] for paragraph in _paragraphs(text)]
 
 
 def paragraph_hash(text: str) -> str:
@@ -1115,6 +1109,141 @@ def paragraph_protection_for_save(entries: Any, target: str) -> list[dict[str, A
     return _normalized_protection(kept)
 
 
+def protected_paragraph_indices(entries: Any, target: str) -> set[int]:
+    """The target paragraphs automatic work must not overwrite.
+
+    An entry protects the paragraph at its index while the hash still matches,
+    else the one index its hash is found at, else its original index while it
+    exists (fail-safe: never silently re-enable an overwrite of a human text).
+    """
+    protected: set[int] = set()
+    if not entries:
+        return protected
+    hashes = [paragraph_hash(core) for core in _paragraph_cores(target)]
+    for entry in entries:
+        index = entry["target_index"]
+        if index < len(hashes) and hashes[index] == entry["target_hash"]:
+            protected.add(index)
+            continue
+        matches = [position for position, value in enumerate(hashes) if value == entry["target_hash"]]
+        if len(matches) == 1:
+            protected.add(matches[0])
+        elif index < len(hashes):
+            protected.add(index)
+    return protected
+
+
+def minimal_splice(old: str, new: str) -> dict[str, int] | None:
+    """The single replacement turning ``old`` into ``new``: longest common
+    prefix and suffix, never overlapping. ``None`` when the texts are equal.
+    Offsets are Unicode scalar indices, as everywhere in this module."""
+    if old == new:
+        return None
+    prefix = 0
+    limit = min(len(old), len(new))
+    while prefix < limit and old[prefix] == new[prefix]:
+        prefix += 1
+    suffix = 0
+    while (suffix < len(old) - prefix and suffix < len(new) - prefix
+           and old[len(old) - 1 - suffix] == new[len(new) - 1 - suffix]):
+        suffix += 1
+    return {"start": prefix, "old_end": len(old) - suffix, "new_end": len(new) - suffix}
+
+
+def remap_paragraph_protection(
+    before_target: str,
+    after_target: str,
+    entries: Any,
+    *,
+    splice: Mapping[str, int] | None = None,
+    protect_touched: bool = False,
+) -> list[dict[str, Any]]:
+    """Carry protection across a target edit (the Web's ``remapParagraphProtection``).
+
+    - a paragraph outside the splice keeps its entry only through a 1-to-1
+      match of core coordinates and text, so an inserted, split or deleted
+      paragraph above never re-anchors P1's entry onto P2;
+    - a paragraph the splice touched keeps its protection, downgraded to
+      ``manual`` because its text changed, when a protected paragraph covered
+      the edit;
+    - with ``protect_touched``, each touched non-empty paragraph also becomes
+      a manual protection (a person edited it);
+    - an entry whose paragraph no longer exists is dropped.
+    """
+    entries = list(entries or ())
+    if before_target == after_target:
+        return _normalized_protection([dict(entry) for entry in entries])
+    if not entries and not protect_touched:
+        return []
+    before = _paragraphs(before_target)
+    after = _paragraphs(after_target)
+    splice = dict(splice) if splice is not None else minimal_splice(before_target, after_target)
+    if splice is None:
+        # No minimal splice between different texts: keep only entries whose
+        # paragraph is unchanged at its index.
+        return _normalized_protection([
+            dict(entry) for entry in entries
+            if entry["target_index"] < len(before) and entry["target_index"] < len(after)
+            and before[entry["target_index"]]["text"] == after[entry["target_index"]]["text"]
+            and paragraph_hash(after[entry["target_index"]]["text"]) == entry["target_hash"]
+        ])
+    by_index = {entry["target_index"]: entry for entry in entries}
+    before_by_core = {f'{paragraph["core_start"]}:{paragraph["core_end"]}': paragraph
+                       for paragraph in before}
+    delta = splice["new_end"] - splice["old_end"]
+    pure_insert = splice["old_end"] == splice["start"]
+    protected_before = [before[entry["target_index"]] for entry in entries
+                        if entry["target_index"] < len(before)]
+    out: list[dict[str, Any]] = []
+    for paragraph in after:
+        if not any(char not in _WS_CHARS and char != "\ufeff" for char in paragraph["text"]):
+            continue
+        if pure_insert:
+            strictly_before = (paragraph["core_end"] <= splice["start"]
+                               and paragraph["core_start"] < splice["start"])
+            strictly_after = (paragraph["core_start"] >= splice["new_end"]
+                              and paragraph["core_end"] > splice["new_end"])
+        else:
+            strictly_before = paragraph["core_end"] < splice["start"]
+            strictly_after = paragraph["core_start"] > splice["new_end"]
+        if strictly_before or strictly_after:
+            shift = 0 if strictly_before else delta
+            previous = before_by_core.get(f'{paragraph["core_start"] - shift}:{paragraph["core_end"] - shift}')
+            entry = by_index.get(previous["index"]) if previous is not None else None
+            if previous is not None and entry is not None and previous["text"] == paragraph["text"]:
+                out.append({**entry, "target_index": paragraph["index"],
+                            "target_hash": paragraph_hash(paragraph["text"])})
+            continue
+        # A paragraph that merely shifted may sit exactly on the splice
+        # boundary: try the exact mapping with both shifts first.
+        shifts = (delta, 0) if paragraph["start"] >= splice["start"] else (0, delta)
+        exact = None
+        for shift in shifts:
+            previous = before_by_core.get(f'{paragraph["core_start"] - shift}:{paragraph["core_end"] - shift}')
+            if (previous is not None and previous["text"] == paragraph["text"]
+                    and previous["index"] in by_index):
+                exact = previous
+                break
+        if exact is not None:
+            out.append({**by_index[exact["index"]], "target_index": paragraph["index"],
+                        "target_hash": paragraph_hash(paragraph["text"])})
+            continue
+        # Touched by the splice: a covering protected paragraph keeps
+        # protection here, downgraded to manual.
+        covered = any(
+            paragraph["end"] > (protected["start"] if protected["start"] <= splice["start"]
+                                else protected["start"] + delta)
+            and paragraph["start"] < (protected["end"] if protected["end"] <= splice["start"]
+                                      else protected["end"] + delta)
+            for protected in protected_before
+        )
+        if covered or protect_touched:
+            out.append({"target_index": paragraph["index"],
+                        "target_hash": paragraph_hash(paragraph["text"]),
+                        "origin": "manual", "source_hash": None, "direction": None})
+    return _normalized_protection(out)
+
+
 def is_ambiguous_mention(finding: Any) -> bool:
     """A finding Core reported under ``ambiguous-mention-v1``: an unsettled
     one-character name, judged only once the user resolves it."""
@@ -1185,8 +1314,9 @@ def _parse_v3(value: dict[str, Any], *, v4: bool = False, v5: bool = False,
 
 
 def parse_workfile(content: str) -> dict[str, Any]:
-    """Read a v1, v2, v3, v4 or v5 workfile. A v5 file keeps its
-    ``review_features``; a lower format has no such key (no features)."""
+    """Read a v1 to v6 workfile. A v5 or v6 file keeps its
+    ``review_features``; a v6 file also keeps its ``format_envelope`` and
+    ``paragraph_protection``. A lower format has no such keys."""
     try:
         size = len(content.encode("utf-8"))
     except (AttributeError, UnicodeEncodeError) as exc:
@@ -1194,14 +1324,12 @@ def parse_workfile(content: str) -> dict[str, Any]:
     if size > MAX_V3_BYTES:
         raise _too_large()
     try:
-        value = json.loads(content, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+        value = _parse_json(content)
         parsed = True
+    except WorkfileError:
+        raise
     except (ValueError, RecursionError):
         value, parsed = None, False
-    # A text naming the v6 label is scanned for repeated keys before the parsed
-    # value can hide one (a later duplicate "format" would skip every check).
-    if parsed and WORKFILE_FORMAT_V6 in content:
-        _reject_duplicate_v6_keys(content)
     if parsed and isinstance(value, dict) and value.get("format") in (
             WORKFILE_FORMAT_V3, WORKFILE_FORMAT_V4, WORKFILE_FORMAT_V5, WORKFILE_FORMAT_V6):
         fmt = value.get("format")
@@ -1542,7 +1670,7 @@ def serialize_workfile(payload: Mapping[str, Any]) -> str:
 
 
 def semantic_payload_fits(payload: Mapping[str, Any]) -> bool:
-    """Whether the payload can be saved: valid and within the file limit (44 MiB in v3 to v5)."""
+    """Whether the payload can be saved: valid and within the file limit (44 MiB in v3 to v6)."""
     try:
         serialize_workfile(payload)
     except WorkfileError:

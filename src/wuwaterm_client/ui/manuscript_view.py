@@ -52,8 +52,8 @@ from ..document_edits import (
 )
 from ..manuscript import (
     MAX_SEGMENT_CHOICE_HISTORY, WorkfileError, choice_conflict_groups, empty_workfile, is_ambiguous_mention,
-    load_workfile, paragraph_protection_for_save, restore_paragraph_protection, sanitize_duplicate_choices,
-    save_workfile,
+    load_workfile, paragraph_protection_for_save, protected_paragraph_indices, restore_paragraph_protection,
+    sanitize_duplicate_choices, save_workfile,
 )
 from ..recovery import RecoveryState, clear_recovery, load_recovery, save_recovery
 from ..search_replace import SearchReplaceController
@@ -3624,8 +3624,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._controller.reset_known_texts(payload)
         self._controller.restore_invalidations(state.alignment_invalidations)
         structured, v6_notice = self._adopt_v6_state(payload)
-        self._workspace.mark_recovered(state.source_path)
-        self._workspace.structured = structured
+        self._workspace.mark_recovered(state.source_path, structured)
         self._records()
         self._set_review_state("history" if payload["history"] else "none")
         self._show_segment_term_report()
@@ -4558,6 +4557,8 @@ class ManuscriptView(TermReportMixin, QWidget):
             request,
             personal_terms=personal_entries,
             official_terms=official,
+            protected_segments=protected_paragraph_indices(
+                self._payload.get("paragraph_protection"), self._payload["target"]),
             can_display=self.target_edit.can_display,
             structured_envelope=self._workspace.structured,
             view_state=self._editor_state(),
@@ -5603,25 +5604,26 @@ class ManuscriptView(TermReportMixin, QWidget):
             path = Path(name)
         if "semantic_decisions" in self._payload:
             self._payload["semantic_texts"] = self._semantic_texts(self._payload)
-        # v6: the protection is re-anchored to the paragraphs being saved, and the
-        # skeleton (kept from the import or restored from a file) becomes the
-        # envelope. Over the caps the writer refuses and the previous file stays.
-        protection = paragraph_protection_for_save(self._payload.get("paragraph_protection"), self._payload["target"])
-        if protection:
-            self._payload["paragraph_protection"] = protection
-        else:
-            self._payload.pop("paragraph_protection", None)
-        if self._workspace.structured is not None:
-            self._payload["format_envelope"] = format_envelope_payload(self._workspace.structured)
         # Records follow the text being saved; the selected segment becomes
         # progress.current only now, so navigating alone never looked edited.
         self._records()
         payload = self._payload
         parts = sr.parts_of(payload)
         cursor = self._segment_cursor
+        # v6: anchor the protection and the skeleton on a copy, so a failed save
+        # (over a cap, a duplicate choice) leaves the open draft exactly as it
+        # was. The memory state changes only after the file is written.
+        to_write = _copy_payload(payload)
+        protection = paragraph_protection_for_save(to_write.get("paragraph_protection"), to_write["target"])
+        if protection:
+            to_write["paragraph_protection"] = protection
+        else:
+            to_write.pop("paragraph_protection", None)
+        if self._workspace.structured is not None:
+            to_write["format_envelope"] = format_envelope_payload(self._workspace.structured)
         try:
             written, adopted_parts, features = save_manuscript_file(
-                path, payload, segment_cursor=cursor, writer=save_workfile
+                path, to_write, segment_cursor=cursor, writer=save_workfile
             )
         except WorkfileError as exc:
             if exc.code == "workfile_duplicate_choices":
@@ -5737,7 +5739,8 @@ class ManuscriptView(TermReportMixin, QWidget):
         if stored is None:
             return None, None
         parsed, _reason = restore_structured_envelope(stored)
-        if parsed is None or not self._structured_texts_displayable(parsed):
+        if parsed is None or not (self.source_edit.can_display(parsed.source)
+                                  and self.target_edit.can_display(parsed.target)):
             # The raw text is user data, but a skeleton that does not reproduce
             # cannot be trusted, so it leaves the draft instead of riding along
             # in every later save (the Web does the same). The original file on
@@ -6187,6 +6190,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             or self._payload["choices"]
             or self._payload["history"]
             or self._decisions()
+            or self._payload.get("paragraph_protection")
             or any(record.get("result") is not None for record in records)
         )
 

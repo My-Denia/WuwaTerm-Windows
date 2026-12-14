@@ -6,10 +6,10 @@ themselves are methods there, because an edit must commit through the same
 payload and the same semantic session a run does.
 
 A *draft* is what undo and redo restore: the editable keys of the manuscript,
-the semantic decisions, and - by reference, as the payload holds them - the
-long-mode parts (``segment_records``). Reports, the saved baseline and the
-path are deliberately not part of it: undoing an edit must never erase a
-report added afterwards or undo a save.
+the semantic decisions, the v6 paragraph protection, and - by reference, as
+the payload holds them - the long-mode parts (``segment_records``). Reports,
+the saved baseline and the path are deliberately not part of it: undoing an
+edit must never erase a report added afterwards or undo a save.
 
 The Qt half keeps nothing of this: it hands its own view state (caret, focus,
 scroll) in as an opaque value, gets it back on undo or redo, and renders what
@@ -86,8 +86,11 @@ def normalize_semantic(payload: dict) -> dict:
 
 def draft_of(payload: Mapping[str, Any]) -> dict[str, Any]:
     """The undoable draft of ``payload``: editable keys and decisions copied,
-    the long-mode parts shared by reference."""
+    the long-mode parts shared by reference. Paragraph protection is carried
+    too (it is document state v6 changes), while review keys stay without it."""
     value = {key: payload[key] for key in DRAFT_KEYS}
+    if payload.get("paragraph_protection"):
+        value["paragraph_protection"] = payload["paragraph_protection"]
     # Decisions are part of the draft, so undo and redo take them back too.
     value["semantic_decisions"] = payload.get("semantic_decisions", [])
     value = copy.deepcopy(value)
@@ -105,6 +108,8 @@ def restore_draft_into(payload: dict[str, Any], value: Mapping[str, Any]) -> Non
     for key in PART_KEYS:
         payload.pop(key, None)
     payload.update(value)
+    if "paragraph_protection" not in value:
+        payload.pop("paragraph_protection", None)
     payload["semantic_decisions"] = decisions
     payload.setdefault("semantic_history", [])
     payload.setdefault("semantic_texts", [])

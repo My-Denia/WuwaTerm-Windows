@@ -36,7 +36,8 @@ def _imported() -> sf.ParsedStructured:
 def _payload() -> dict:
     parsed = _imported()
     payload = manuscript.empty_workfile()
-    payload.update(source=parsed.source, target="Jinhsi\n\n9007199254740993", direction="zh")
+    # One string slot: the JSON number is not a source slot, so the target is one paragraph.
+    payload.update(source=parsed.source, target="Jinhsi", direction="zh")
     payload["format_envelope"] = format_envelope_payload(parsed.envelope)
     payload["paragraph_protection"] = [{
         "target_index": 0,
@@ -82,8 +83,10 @@ def test_the_reopened_skeleton_exports_the_original_format(tmp_path: Path) -> No
     exported, _name = build_structured_export(loaded, restored.envelope)
     # The exact splice semantics belong to the kernel's structured-format
     # contract tests; here the reopened skeleton must still export a document
-    # that parses back to the same slots.
-    again = sf.parse_structured_json(exported.decode("utf-8"))
+    # that parses back to the same slots, and the 64-bit number is kept verbatim.
+    text = exported.decode("utf-8")
+    assert "9007199254740993" in text
+    again = sf.parse_structured_json(text)
     assert again.envelope.slot_count == restored.envelope.slot_count
 
 
