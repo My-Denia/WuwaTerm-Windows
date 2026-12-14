@@ -728,6 +728,8 @@ class ConsistencyLqaCard(QFrame):
         feedback_text: str = "",
         enabled: bool = True,
         pending_collision_keys: Collection[str] = (),
+        failed_collision_keys: Collection[str] = (),
+        on_retry_collision: Callable[[str], None] | None = None,
     ) -> None:
         self._clear_issues()
         has_issues = bool(scan.issues)
@@ -827,7 +829,19 @@ class ConsistencyLqaCard(QFrame):
                 summary_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
                 card_layout.addWidget(summary_label)
 
-                collision_pending = clqa._collision_key(issue.source) in pending_collision_keys
+                ckey = clqa._collision_key(issue.source)
+                collision_failed = ckey in failed_collision_keys
+                collision_pending = (not collision_failed) and (ckey in pending_collision_keys)
+                if collision_failed:
+                    fail_label = QLabel(
+                        strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=issue.source),
+                        card,
+                    )
+                    fail_label.setObjectName("noticeText")
+                    fail_label.setTextFormat(Qt.TextFormat.PlainText)
+                    fail_label.setWordWrap(True)
+                    fail_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+                    card_layout.addWidget(fail_label)
                 apply_btn = _ElidingButton(
                     strings.MANUSCRIPT_CONSISTENCY_APPLY_CHECKING
                     if collision_pending
@@ -836,10 +850,14 @@ class ConsistencyLqaCard(QFrame):
                 )
                 apply_btn.setObjectName("secondaryButton")
                 apply_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-                apply_btn.setEnabled(enabled and not collision_pending)
+                apply_btn.setEnabled(enabled and not collision_pending and not collision_failed)
                 if collision_pending:
                     apply_btn.setToolTip(
                         strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.format(source=issue.source)
+                    )
+                elif collision_failed:
+                    apply_btn.setToolTip(
+                        strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=issue.source)
                     )
                 apply_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
                 req = clqa.ConsistencyPropagationRequest(
@@ -853,7 +871,25 @@ class ConsistencyLqaCard(QFrame):
                 apply_btn.clicked.connect(
                     lambda _checked=False, r=req, s=issue.source, t=issue.expected_target: on_unify(r, s, t)
                 )
-                card_layout.addWidget(apply_btn, 0, Qt.AlignmentFlag.AlignLeft)
+                if collision_failed:
+                    action_row = QHBoxLayout()
+                    action_row.setContentsMargins(0, 0, 0, 0)
+                    action_row.setSpacing(6)
+                    action_row.addWidget(apply_btn)
+                    retry_btn = _ElidingButton(strings.MANUSCRIPT_CONSISTENCY_RETRY_COLLISION, card)
+                    retry_btn.setObjectName("secondaryButton")
+                    retry_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+                    retry_btn.setEnabled(enabled and on_retry_collision is not None)
+                    retry_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+                    if on_retry_collision is not None:
+                        retry_btn.clicked.connect(
+                            lambda _checked=False, s=issue.source: on_retry_collision(s)
+                        )
+                    action_row.addWidget(retry_btn)
+                    action_row.addStretch(1)
+                    card_layout.addLayout(action_row)
+                else:
+                    card_layout.addWidget(apply_btn, 0, Qt.AlignmentFlag.AlignLeft)
                 self._add_jump_rows(
                     card_layout,
                     card,

@@ -8,7 +8,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton  # noqa: E402
 
 from wuwaterm_client import consistency_lqa as clqa  # noqa: E402
 from wuwaterm_client import local_core_client as lcc  # noqa: E402
@@ -16,6 +16,7 @@ from wuwaterm_client import strings  # noqa: E402
 from wuwaterm_client import termbase as tb  # noqa: E402
 from wuwaterm_client.api import ApiClient, TermMatch  # noqa: E402
 from wuwaterm_client.config import ClientConfig  # noqa: E402
+from wuwaterm_client.errors import ClientError  # noqa: E402
 from wuwaterm_client.manuscript import empty_workfile  # noqa: E402
 from wuwaterm_client.ui.main_window import MainWindow  # noqa: E402
 from wuwaterm_client.ui.manuscript_view import ManuscriptView  # noqa: E402
@@ -353,6 +354,108 @@ def test_manuscript_view_async_official_collision_cache_and_stale_guard(qapp, tm
                 await view._official_collision_task
             cached = view._official_collision_cache.get(("fortecircuit", "zh"))
             assert cached is None or cached.zh != "STALE-DOC"
+        finally:
+            view.cancel_background_work(clear_recovery_draft=True)
+            view.close()
+
+    asyncio.run(_run())
+
+
+def test_async_official_collision_failure_shows_retry_keeps_guard_and_unlocks_on_retry(qapp, tmp_path) -> None:
+    store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-14T00:00:00Z")
+    entry_id = store.add(source="Skyward", target="天际", direction="zh", kind="preferred_term")["id"]
+
+    class _FlakyBatchClient:
+        def __init__(self) -> None:
+            self.is_configured = True
+            self.dictionary_revision = "rev-1"
+            self.should_fail = True
+            self.calls = 0
+
+        async def lookup_official_collisions(self, queries):
+            self.calls += 1
+            if self.should_fail:
+                raise ClientError("offline_lookup_failed")
+            return self.dictionary_revision, {}
+
+    client = _FlakyBatchClient()
+    view = ManuscriptView(client, termbase_store=store)
+
+    async def _run() -> None:
+        try:
+            payload = empty_workfile()
+            payload.update(source="Skyward: Watch out.", target="苍穹：小心。", direction="zh")
+            view._replace_document(payload, None)
+            in_flight = view._official_collision_task
+            assert in_flight is not None
+            await in_flight
+
+            assert client.calls == 1
+            assert ("skyward", "zh") in view._official_collision_failed
+            assert view._official_collision_state("Skyward", "zh") == "failed"
+
+            # UI must leave "checking..." state, show failure + retry button, and keep apply disabled
+            checking_btns = [
+                btn for btn in view.consistency_card.findChildren(QPushButton)
+                if btn.text() == strings.MANUSCRIPT_CONSISTENCY_APPLY_CHECKING
+            ]
+            assert not checking_btns
+            fail_labels = [
+                lbl.text() for lbl in view.consistency_card.findChildren(QLabel)
+                if strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source="Skyward") in lbl.text()
+            ]
+            assert fail_labels
+            apply_btns = [
+                btn for btn in view.consistency_card.findChildren(QPushButton)
+                if btn.text() == strings.MANUSCRIPT_CONSISTENCY_APPLY_GLOSSARY.format(target="天际")
+            ]
+            assert len(apply_btns) == 1 and not apply_btns[0].isEnabled()
+            retry_btns = [
+                btn for btn in view.consistency_card.findChildren(QPushButton)
+                if btn.text() == strings.MANUSCRIPT_CONSISTENCY_RETRY_COLLISION
+            ]
+            assert len(retry_btns) == 1 and retry_btns[0].isEnabled()
+
+            # Direct propagation must still refuse while failed
+            view._propagate_consistency(
+                clqa.ConsistencyPropagationRequest(
+                    kind="personal_glossary_drift",
+                    source="Skyward",
+                    entry_id=entry_id,
+                    raw_target="天际",
+                    expected_target="天际",
+                    entry_kind="preferred_term",
+                ),
+                "Skyward",
+                "天际",
+            )
+            assert view._payload["target"] == "苍穹：小心。"
+            assert len(view._undo_history) == 0
+
+            # Passive refresh does not spin failing queries automatically
+            view._refresh_my_terms()
+            assert client.calls == 1
+
+            # Clicking retry recovers cleanly and unlocks propagation once verified
+            client.should_fail = False
+            retry_btns[0].click()
+            retry_task = view._official_collision_task
+            assert retry_task is not None
+            await retry_task
+            assert client.calls == 2
+            assert view._official_collision_state("Skyward", "zh") == "checked"
+            assert not any(
+                btn.text() == strings.MANUSCRIPT_CONSISTENCY_RETRY_COLLISION
+                for btn in view.consistency_card.findChildren(QPushButton)
+            )
+            ready_btns = [
+                btn for btn in view.consistency_card.findChildren(QPushButton)
+                if btn.text() == strings.MANUSCRIPT_CONSISTENCY_APPLY_GLOSSARY.format(target="天际")
+            ]
+            assert len(ready_btns) == 1 and ready_btns[0].isEnabled()
+            ready_btns[0].click()
+            assert view._payload["target"] == "天际：小心。"
+            assert len(view._undo_history) == 1
         finally:
             view.cancel_background_work(clear_recovery_draft=True)
             view.close()
