@@ -8,6 +8,7 @@ overwrite anything.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -98,6 +99,32 @@ def test_a_json_file_is_classified_before_it_can_replace_the_draft(tmp_path: Pat
     kind, parsed, error = read_json_import(empty)
     assert (kind, parsed) == ("error", None)
     assert error == strings.STRUCTURED_ERRORS["structured_no_segments"]
+
+
+def test_a_json_larger_than_the_structured_cap_is_left_to_the_manuscript_reader(
+    tmp_path: Path,
+) -> None:
+    # The manuscript schema holds a v3-v5 file of up to 44 MiB; the 1 MiB cap is
+    # the key-value adapter's, so a bigger .json must reach the manuscript reader.
+    payload = empty_workfile()
+    payload.update(source="a" * (MAX_IMPORT_BYTES + 10), target="b", direction="zh")
+    text = serialize_workfile(payload)
+    assert len(text.encode("utf-8")) > MAX_IMPORT_BYTES
+    assert read_json_import(_write(tmp_path, "big.json", text)) == ("workfile", None, None)
+
+
+def test_a_json_deeper_than_the_interpreter_can_parse_is_classified_as_too_deep(
+    tmp_path: Path,
+) -> None:
+    path = _write(tmp_path, "deep.json", "[" * 400 + '"a"' + "]" * 400)
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(160)
+    try:
+        kind, parsed, error = read_json_import(path)
+    finally:
+        sys.setrecursionlimit(limit)
+    assert (kind, parsed) == ("error", None)
+    assert error == strings.STRUCTURED_ERRORS["structured_too_deep"]
 
 
 def test_export_writes_the_imported_bytes_with_the_translation_spliced_in(tmp_path: Path) -> None:

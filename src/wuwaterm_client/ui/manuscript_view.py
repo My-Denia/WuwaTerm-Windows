@@ -5393,6 +5393,11 @@ class ManuscriptView(TermReportMixin, QWidget):
 
     def _import_structured(self, parsed: sf.ParsedStructured) -> bool:
         """Hold an imported structured file: its text as paragraphs, its skeleton for export."""
+        # Qt normalises a few characters; a file it would change is refused before
+        # the open draft is replaced, not after the first save.
+        if not self.source_edit.can_display(parsed.source) or not self.target_edit.can_display(parsed.target):
+            self.status_label.setText(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
+            return False
         if not self.confirm_discard():
             return False
         return self._replace_with_structured(parsed, strings.IMPORT_STRUCTURED_DONE.format(
@@ -5476,9 +5481,11 @@ class ManuscriptView(TermReportMixin, QWidget):
         dialog = StructuredColumnsDialog(
             envelope.headers, envelope.source_col_index, envelope.target_col_index, self
         )
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return False
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
         source_col, target_col = dialog.selection()
+        dialog.deleteLater()
+        if not accepted:
+            return False
         if (source_col, target_col) == (envelope.source_col_index, envelope.target_col_index):
             self.status_label.setText(strings.STRUCTURED_COLUMNS_UNCHANGED)
             return False

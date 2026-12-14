@@ -9,6 +9,7 @@ the text.
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
@@ -107,6 +108,22 @@ def test_srt_lf_without_trailing_newline() -> None:
     )
 
 
+def test_srt_with_mixed_line_endings_round_trips_byte_for_byte() -> None:
+    mixed = (
+        "1\r\n00:00:01,000 --> 00:00:02,000\n今汐\r\n"
+        "\r\n"
+        "2\n00:00:03,000 --> 00:00:04,000\r\n天光已明\n"
+    )
+    parsed = parse_srt(mixed, "mixed.srt")
+    assert export_structured_document(parsed.envelope, parsed.source).content == mixed
+    # Each cue's lines keep their own terminators, not the file's dominant one.
+    assert export_structured_document(parsed.envelope, "Jinhsi\n\nDawn").content == (
+        "1\r\n00:00:01,000 --> 00:00:02,000\nJinhsi\r\n"
+        "\r\n"
+        "2\n00:00:03,000 --> 00:00:04,000\r\nDawn\n"
+    )
+
+
 def test_a_cue_without_text_stays_verbatim_and_is_not_a_segment() -> None:
     srt = "1\n00:00:01,000 --> 00:00:02,000\n\n\n2\n00:00:03,000 --> 00:00:04,000\n有词\n"
     parsed = parse_srt(srt, "gap.srt")
@@ -193,6 +210,34 @@ def test_tsv_partial_translations_use_alignments_and_never_shift_rows() -> None:
     )
 
 
+def test_untouched_cells_keep_their_own_bytes_including_padding_and_missing_cells() -> None:
+    samples = [
+        'source,target\nA," B "\n',              # quoted padding around the translation
+        "source,target\nA\nB,b\n\nC",          # rows with no target cell at all
+        'source,target\r\n"a ""quoted"", cell",  \r\n',  # unquoted, whitespace-only cell
+        "source\nA,metadata\n\nB",              # extra metadata cell, no target column
+    ]
+    for text in samples:
+        parsed = parse_csv(text, "t.csv")
+        exported = export_structured_document(
+            parsed.envelope, parsed.target, source_text=parsed.source, alignments=parsed.alignments
+        )
+        assert exported.content == text, text
+
+
+def test_a_translated_cell_keeps_its_padding_and_gains_no_delimiters() -> None:
+    parsed = parse_csv('source,target\nA," B "\n', "pad.csv")
+    assert export_structured_document(parsed.envelope, " See ").content == "source,target\nA, See \n"
+
+    # A row that has no target cell at all gains one only when it is translated;
+    # here only B is, so A and C keep exactly the cells they came with.
+    sparse = parse_csv("source,target\nA\nB,b\n\nC", "ragged.csv")
+    out = export_structured_document(
+        sparse.envelope, sparse.target, source_text=sparse.source, alignments=sparse.alignments
+    )
+    assert out.content == "source,target\nA\nB,b\n\nC"
+
+
 def test_ragged_csv_rows_and_blank_lines_survive_a_translated_export() -> None:
     # Header names one column, a data row carries extra metadata, a blank line
     # separates rows: the appended target column must not eat the metadata.
@@ -268,6 +313,25 @@ def test_wuwaterm_schemas_are_never_read_as_key_value_json(declared: str) -> Non
 
 
 # -- fail-safe reading ------------------------------------------------------
+
+
+@pytest.mark.parametrize("body", [
+    '{"k": "a\\u0000b"}',   # NUL: the editor cannot display it
+    '{"k": "\\ud800"}',     # a lone surrogate: the manuscript schema refuses it
+    '{"k": "\\u0001"}',     # a control character the raw-text check cannot see
+])
+def test_json_escapes_that_decode_to_binary_are_refused(body: str) -> None:
+    assert error_code(lambda: parse_structured_json(body)) == "structured_binary_content"
+
+
+def test_a_json_deeper_than_the_interpreter_can_parse_is_refused_as_too_deep() -> None:
+    deep = "[" * 400 + '"a"' + "]" * 400
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(160)
+    try:
+        assert error_code(lambda: parse_structured_json(deep)) == "structured_too_deep"
+    finally:
+        sys.setrecursionlimit(limit)
 
 
 def test_corrupt_empty_binary_oversized_and_too_deep_inputs_are_refused() -> None:
@@ -352,6 +416,21 @@ def test_export_refuses_a_shifted_or_truncated_translation_instead_of_writing() 
              "target": {"start": 4, "end": 6, "text": "CC"}},
         ]
     )) == "structured_export_alignment_mismatch"
+
+
+def test_a_half_filled_table_the_workfile_cannot_hold_is_refused_before_import() -> None:
+    long_row = "x" * 2001
+    assert error_code(lambda: parse_csv(f"source,target\n{long_row},A\ny,\n")) == (
+        "structured_alignments_unrepresentable"
+    )
+    # 65 half-filled rows exceed the manuscript's 64-alignment cap as well.
+    rows = "\n".join(f"r{index},t{index}" for index in range(64))
+    assert error_code(lambda: parse_csv(f"source,target\n{rows}\ny,\n")) == (
+        "structured_alignments_unrepresentable"
+    )
+    # A *complete* column needs no alignments, so a long row is fine there.
+    complete = parse_csv(f"source,target\n{long_row},A\n")
+    assert complete.target == "A" and complete.alignments is None
 
 
 def test_export_refuses_a_source_that_no_longer_matches_the_imported_slots() -> None:

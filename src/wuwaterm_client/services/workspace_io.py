@@ -185,20 +185,27 @@ def read_json_import(
 ) -> tuple[str, sf.ParsedStructured | None, str | None]:
     """Classify a dropped ``.json`` before anything replaces the open draft.
 
-    ``"workfile"``: a WuwaTerm document (manuscript, termbase, translation
-    memory or report) — the caller opens it with its own reader, which says
-    what it is. ``"structured"``: key-value game text. ``"error"``: it had to
-    be key-value JSON and it was not.
+    ``"workfile"``: WuwaTerm documents are handled by their own readers, which
+    say what a file is and apply the manuscript's own size limit. ``"structured"``:
+    key-value game text. ``"error"``: it had to be key-value JSON and it was not.
     """
-    data, error = _read_import_bytes(path)
-    if error is not None:
-        return "error", None, error
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(MAX_IMPORT_BYTES + 1)
+    except OSError as exc:
+        return "error", None, strings.IMPORT_READ_FAILED.format(reason=exc.strerror or type(exc).__name__)
+    if len(data) > MAX_IMPORT_BYTES:
+        # Only key-value text has the 1 MiB cap; a v3-v5 manuscript may be 44 MiB,
+        # so a larger .json is the workfile reader's to judge, never ours to refuse.
+        return "workfile", None, None
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return "error", None, strings.IMPORT_NOT_UTF8
     try:
         parsed_json = json.loads(text.removeprefix("\ufeff"))
+    except RecursionError:
+        return "error", None, structured_error_text("structured_too_deep")
     except ValueError:
         # Not JSON at all: the workfile reader explains that better than we can.
         return "workfile", None, None

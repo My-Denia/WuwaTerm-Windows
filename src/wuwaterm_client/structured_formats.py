@@ -28,6 +28,8 @@ from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Any
 
+from .manuscript import valid_alignments
+
 # The same ceilings the Web uses, and the workbench's own limits: 1 MiB matches
 # ``services/workspace_io.MAX_IMPORT_BYTES`` and 512 the manuscript's segment cap.
 MAX_STRUCTURED_FILE_BYTES = 1_048_576
@@ -95,9 +97,21 @@ class SlotMeta:
 
 @dataclass(frozen=True)
 class SrtCue:
+    """One cue: its skeleton lines with their own terminators, and its text.
+
+    ``original_body`` is the body exactly as read (inner terminators included,
+    the cue's final terminator lives in the next block's ``leading_gap``), so an
+    untouched cue is written back byte for byte even in a file that mixes CRLF
+    and LF lines.
+    """
+
     index_line: str | None
+    index_term: str
     timing_line: str
+    timing_term: str
     original_text: str
+    original_body: str
+    body_terms: tuple[str, ...]
     translatable: bool
     slot_meta: SlotMeta | None
     leading_gap: str
@@ -125,9 +139,19 @@ class CsvRow:
 
 @dataclass(frozen=True)
 class CsvEntry:
+    """One translatable cell, and the original target cell it maps to.
+
+    ``original_target_slots``/``original_target_meta`` describe the target cell
+    as it was read (empty for a missing or blank cell), so the export can keep
+    that cell's own bytes when its text did not change and reassemble a changed
+    one with the cell's own padding and separators.
+    """
+
     row_index: int
     original_source: str
     existing_target: str
+    original_target_slots: tuple[str, ...]
+    original_target_meta: SlotMeta | None
     slot_meta: SlotMeta
 
 
@@ -227,6 +251,21 @@ def _restore_newlines(text: str, eol: str) -> str:
     return lf_only.replace("\n", "\r\n") if eol == "\r\n" else lf_only
 
 
+def _join_lines(text: str, terms: tuple[str, ...], eol: str) -> str:
+    """Join ``text``'s lines with the terminators the file's own lines had.
+
+    A cue whose inner lines mix CRLF and LF keeps them: line ``i`` gets
+    ``terms[i]`` when the original had that many lines, else the file's ``eol``.
+    """
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: list[str] = []
+    for index, line in enumerate(lines):
+        if index:
+            out.append(terms[index - 1] if index - 1 < len(terms) else eol)
+        out.append(line)
+    return "".join(out)
+
+
 def _core(text: str, start: int, end: int) -> tuple[int, int]:
     """Core of ``[start, end)``: surrounding whitespace trimmed, all-WS is empty."""
     first = start
@@ -313,6 +352,20 @@ def _reassemble_slots(slot_values: tuple[str, ...], meta: SlotMeta) -> str:
     return _restore_newlines(out, meta.internal_eol)
 
 
+def _assert_translatable_text(text: str) -> None:
+    """Refuse a decoded value the workbench could not hold or write back.
+
+    The raw-text check sees ``\\u0000`` as six ordinary characters, so a JSON
+    escape can smuggle in a NUL or a lone surrogate (``"\\ud800"``) that the
+    editor cannot display and the manuscript schema refuses to save.
+    """
+    for character in text:
+        code = ord(character)
+        if (code == 0 or 0x01 <= code <= 0x08 or 0x0E <= code <= 0x1F
+                or 0xD800 <= code <= 0xDFFF):
+            raise StructuredFormatError("structured_binary_content")
+
+
 def _assert_valid_raw_text(text: str) -> None:
     """Refuse binary, empty and oversized input before anything is parsed."""
     if len(text.encode("utf-8")) > MAX_STRUCTURED_FILE_BYTES:
@@ -390,17 +443,25 @@ def parse_srt(text: str, filename: str = "subtitles.srt") -> ParsedStructured:
             index += 1
         block = lines[block_start:index]
         index_line: str | None = None
+        index_term = ""
         if _SRT_TIMING.match(block[0][0]):
             timing_index = 0
         elif len(block) >= 2 and _SRT_TIMING.match(block[1][0]):
             if not _SRT_INDEX.match(block[0][0]):
                 raise StructuredFormatError("structured_invalid_srt")
-            index_line = block[0][0]
+            index_line, index_term = block[0]
             timing_index = 1
         else:
             raise StructuredFormatError("structured_invalid_srt")
-        timing_line = block[timing_index][0]
-        raw_cue_text = "\n".join(line for line, _term in block[timing_index + 1:])
+        timing_line, timing_term = block[timing_index]
+        body_lines = block[timing_index + 1:]
+        raw_cue_text = "\n".join(line for line, _term in body_lines)
+        # The body as written, minus the final terminator: that one belongs to
+        # the gap that follows this block and is restored from it.
+        original_body = "".join(line + term for line, term in body_lines[:-1])
+        if body_lines:
+            original_body += body_lines[-1][0]
+        body_terms = tuple(term for _line, term in body_lines[:-1])
         translatable = bool(raw_cue_text.strip())
         slot_meta: SlotMeta | None = None
         if translatable:
@@ -411,7 +472,18 @@ def parse_srt(text: str, filename: str = "subtitles.srt") -> ParsedStructured:
             if len(source_slots) + len(slots) > MAX_STRUCTURED_SEGMENTS:
                 raise StructuredFormatError("structured_too_many_segments")
             source_slots.extend(slots)
-        cues.append(SrtCue(index_line, timing_line, raw_cue_text, translatable, slot_meta, pending_gap))
+        cues.append(SrtCue(
+            index_line=index_line,
+            index_term=index_term,
+            timing_line=timing_line,
+            timing_term=timing_term,
+            original_text=raw_cue_text,
+            original_body=original_body,
+            body_terms=body_terms,
+            translatable=translatable,
+            slot_meta=slot_meta,
+            leading_gap=pending_gap,
+        ))
         pending_gap = block[-1][1]
     if not cues:
         raise StructuredFormatError("structured_invalid_srt")
@@ -445,7 +517,7 @@ def _export_srt(
     for cue in envelope.cues:
         block = cue.leading_gap
         if cue.index_line is not None:
-            block += cue.index_line + envelope.eol
+            block += cue.index_line + cue.index_term
         block += cue.timing_line
         if not cue.translatable or cue.slot_meta is None:
             chunks.append(block)
@@ -456,15 +528,16 @@ def _export_srt(
         else:
             exported += 1
         cursor += cue.slot_meta.slot_count
-        original = _restore_newlines(cue.original_text, envelope.eol)
         if translated is None:
-            body = original
-        elif bilingual and translated.strip() != original.strip():
-            body = (f"{original}{envelope.eol}{translated}" if bilingual_order == "source-first"
-                    else f"{translated}{envelope.eol}{original}")
+            # Untouched: the body is the bytes we read, not a rebuilt copy.
+            body = cue.original_body
+        elif bilingual and translated.strip() != cue.original_text.strip():
+            body = (f"{cue.original_body}{envelope.eol}{translated}" if bilingual_order == "source-first"
+                    else f"{translated}{envelope.eol}{cue.original_body}")
+            body = _join_lines(body, cue.body_terms, envelope.eol)
         else:
-            body = translated
-        chunks.append(block + envelope.eol + body)
+            body = _join_lines(translated, cue.body_terms, envelope.eol)
+        chunks.append(block + cue.timing_term + body)
     content = ("\ufeff" if envelope.has_bom else "") + "".join(chunks) + envelope.trailing_gap
     return StructuredExport(
         filename=_output_name(envelope.filename, ".srt", "-bilingual" if bilingual else "-translated"),
@@ -632,6 +705,50 @@ def _span(text: str, start: int, end: int) -> dict[str, Any]:
     return {"start": start, "end": end, "text": text[start:end]}
 
 
+def _partial_target_alignments(
+    entries: list[CsvEntry], source_slots: list[str]
+) -> tuple[str, list[dict[str, Any]]]:
+    """The draft target and its explicit alignments for a half-filled column.
+
+    Raises ``structured_alignments_unrepresentable`` when one alignment would be
+    outside the workfile's shape (> 64 entries, a span over 2,000 scalars) or a
+    translated cell holds more than one paragraph: dropping those translations
+    silently would be worse than saying the table cannot be imported.
+    """
+    if len(entries) > MAX_AUTO_ALIGNMENTS or any(
+        entry.slot_meta.slot_count != 1 or len(entry.original_target_slots) > 1
+        for entry in entries
+    ):
+        raise StructuredFormatError("structured_alignments_unrepresentable")
+    initial_source = "\n\n".join(source_slots)
+    target_chunks: list[str] = []
+    built: list[dict[str, Any]] = []
+    source_cursor = 0
+    target_cursor = 0
+    for position, entry in enumerate(entries):
+        slot = source_slots[position]
+        length = len(slot)
+        source_span = _span(initial_source, source_cursor, source_cursor + length)
+        source_cursor += length + 2
+        target_slot = entry.original_target_slots[0] if entry.original_target_slots else ""
+        if not target_slot:
+            built.append({"source": source_span, "target": None})
+            continue
+        slot_length = len(target_slot)
+        if target_chunks:
+            target_cursor += 2
+        built.append({
+            "source": source_span,
+            "target": {"start": target_cursor, "end": target_cursor + slot_length, "text": target_slot},
+        })
+        target_cursor += slot_length
+        target_chunks.append(target_slot)
+    initial_target = "\n\n".join(target_chunks)
+    if not valid_alignments(built, initial_source, initial_target):
+        raise StructuredFormatError("structured_alignments_unrepresentable")
+    return initial_target, built
+
+
 def _build_csv_result(
     *,
     kind: str,
@@ -666,7 +783,12 @@ def _build_csv_result(
             raise StructuredFormatError("structured_too_many_segments")
         source_slots.extend(slots)
         existing_target = row.values[target_col] if 0 <= target_col < len(row.values) else ""
-        entries.append(CsvEntry(row_index, source_value, existing_target, meta))
+        target_slots: tuple[str, ...] = ()
+        target_meta: SlotMeta | None = None
+        if existing_target.strip():
+            split_slots, split_meta = _split_slots(existing_target)
+            target_slots, target_meta = tuple(split_slots), split_meta
+        entries.append(CsvEntry(row_index, source_value, existing_target, target_slots, target_meta, meta))
     if not entries:
         raise StructuredFormatError("structured_no_segments")
     initial_source = "\n\n".join(source_slots)
@@ -675,53 +797,22 @@ def _build_csv_result(
     if target_col >= 0:
         filled = sum(1 for entry in entries if entry.existing_target.strip())
         if filled == len(entries):
-            target_slots: list[str] = []
+            joined: list[str] = []
             aligned_by_slots = True
             for entry in entries:
-                target_split, _meta = _split_slots(entry.existing_target)
-                if len(target_split) != entry.slot_meta.slot_count:
+                if len(entry.original_target_slots) != entry.slot_meta.slot_count:
                     aligned_by_slots = False
                     break
-                target_slots.extend(target_split)
+                joined.extend(entry.original_target_slots)
             if aligned_by_slots:
-                initial_target = "\n\n".join(target_slots)
-        elif filled and len(entries) <= MAX_AUTO_ALIGNMENTS and all(
-            entry.slot_meta.slot_count == 1 for entry in entries
-        ):
-            # A half-filled target column: keep every existing translation on its
-            # own row through explicit alignments instead of shifting the rest up.
-            target_chunks: list[str] = []
-            built: list[dict[str, Any]] = []
-            source_cursor = 0
-            target_cursor = 0
-            can_align = True
-            for position, entry in enumerate(entries):
-                slot = source_slots[position]
-                length = len(slot)
-                source_span = _span(initial_source, source_cursor, source_cursor + length)
-                source_cursor += length + 2
-                raw_target = entry.existing_target
-                if raw_target.strip():
-                    target_split, _meta = _split_slots(raw_target)
-                    if len(target_split) != 1:
-                        can_align = False
-                        break
-                    target_slot = target_split[0]
-                    slot_length = len(target_slot)
-                    if target_chunks:
-                        target_cursor += 2
-                    built.append({
-                        "source": source_span,
-                        "target": {"start": target_cursor, "end": target_cursor + slot_length,
-                                   "text": target_slot},
-                    })
-                    target_cursor += slot_length
-                    target_chunks.append(target_slot)
-                else:
-                    built.append({"source": source_span, "target": None})
-            if can_align:
-                initial_target = "\n\n".join(target_chunks)
-                alignments = built
+                initial_target = "\n\n".join(joined)
+        elif filled:
+            # A half-filled target column: keep every existing translation on
+            # its own row through explicit alignments instead of shifting the
+            # rest up. The workfile holds at most 64 alignments of at most 2,000
+            # scalars per span, so a column it cannot describe is refused here,
+            # before the open draft is replaced, rather than failing at save.
+            initial_target, alignments = _partial_target_alignments(entries, source_slots)
     envelope = CsvEnvelope(
         kind=kind,
         filename=filename,
@@ -836,15 +927,22 @@ def _export_csv(envelope: CsvEnvelope, resolved: list[str | None]) -> Structured
     exported = 0
     untranslated = 0
     for entry in envelope.entries:
-        translated = _consume_slots(resolved, cursor, entry.slot_meta)
-        if translated is None:
-            updated[entry.row_index] = entry.existing_target
-            untranslated += 1
-        else:
-            updated[entry.row_index] = translated
-            exported += 1
+        taken, missing = _take_slots(resolved, cursor, entry.slot_meta.slot_count)
         cursor += entry.slot_meta.slot_count
-    should_append = append_mode and exported > 0
+        if missing == entry.slot_meta.slot_count:
+            # No translation for this cell: leave the row exactly as it was
+            # read, including a cell that the table simply does not have.
+            untranslated += 1
+            continue
+        if missing:
+            raise StructuredFormatError("structured_export_alignment_mismatch")
+        exported += 1
+        if tuple(taken) == entry.original_target_slots:
+            # Same text as the imported cell: keep its own quoting and padding.
+            continue
+        meta = entry.original_target_meta or entry.slot_meta
+        updated[entry.row_index] = _reassemble_slots(tuple(taken), meta)
+    should_append = append_mode and bool(updated)
     lines: list[str] = []
     for row_index, row in enumerate(envelope.rows):
         row_eol = row.row_eol or (
@@ -859,20 +957,11 @@ def _export_csv(envelope: CsvEnvelope, resolved: list[str | None]) -> Structured
                 while len(cells) < write_col:
                     cells.append("")
                 cells.append(_format_csv_cell(envelope.appended_target_header, envelope.delimiter))
-        elif row_index in updated and (not append_mode or should_append):
-            value = updated[row_index]
+        elif row_index in updated:
+            # Only a row that actually has a new translation gains a cell.
             while len(cells) <= write_col:
                 cells.append("")
-            original = (row.values[write_col]
-                        if not append_mode and write_col < len(row.values) else None)
-            if original is not None and value == original:
-                cells[write_col] = row.raw_cells[write_col] if write_col < len(row.raw_cells) else ""
-            else:
-                cells[write_col] = _format_csv_cell(value, envelope.delimiter)
-        elif should_append:
-            while len(cells) < write_col:
-                cells.append("")
-            cells.append("")
+            cells[write_col] = _format_csv_cell(updated[row_index], envelope.delimiter)
         lines.append(envelope.delimiter.join(cells) + row_eol)
     content = ("\ufeff" if envelope.has_bom else "") + "".join(lines)
     extension = ".tsv" if envelope.kind == "tsv" else ".csv"
@@ -956,6 +1045,7 @@ class _JsonScan:
         character = body[self.pos]
         if character == '"':
             start, end, value = self.scan_string()
+            _assert_translatable_text(value)
             if not value.strip():
                 return
             slots, meta = _split_slots(value)
@@ -1021,13 +1111,15 @@ def parse_structured_json(text: str, filename: str = "strings.json") -> ParsedSt
     has_bom, body = _stripped_bom(text)
     try:
         parsed = json.loads(body)
+    except RecursionError as exc:
+        # Deeper than the interpreter can parse: too deep for this adapter too.
+        raise StructuredFormatError("structured_too_deep") from exc
     except ValueError as exc:
         raise StructuredFormatError("structured_invalid_json") from exc
     if not isinstance(parsed, (dict, list)):
         raise StructuredFormatError("structured_invalid_json")
     if is_reserved_wuwaterm_json(parsed) is not None:
-        # A WuwaTerm manuscript, termbase, translation memory or report is not
-        # dialogue: the workbench opens those through their own reader.
+        # WuwaTerm documents are handled by their own readers.
         raise StructuredFormatError("structured_reserved_wuwaterm_json")
     scan = _JsonScan(body)
     scan.scan_value(0)
@@ -1098,36 +1190,6 @@ def _export_json(envelope: JsonEnvelope, resolved: list[str | None]) -> Structur
 # -- export: mapping the draft's translation back onto the skeleton ---------
 
 
-def _valid_span(span: Any, text: str, minimum: int) -> bool:
-    return (
-        isinstance(span, dict) and set(span) == {"start", "end", "text"}
-        and isinstance(span["start"], int) and not isinstance(span["start"], bool)
-        and isinstance(span["end"], int) and not isinstance(span["end"], bool)
-        and isinstance(span["text"], str) and bool(span["text"])
-        and minimum <= span["start"] < span["end"] <= len(text)
-        and text[span["start"]:span["end"]] == span["text"]
-    )
-
-
-def _valid_alignments(items: list[Any], source: str, target: str) -> bool:
-    """Whether an alignment list is the manuscript's shape over these two texts."""
-    if not isinstance(items, list) or len(items) > MAX_AUTO_ALIGNMENTS:
-        return False
-    source_end = target_end = 0
-    for item in items:
-        if not isinstance(item, dict) or set(item) != {"source", "target"}:
-            return False
-        if not _valid_span(item["source"], source, source_end):
-            return False
-        source_end = item["source"]["end"]
-        if item["target"] is None:
-            continue
-        if not _valid_span(item["target"], target, target_end):
-            return False
-        target_end = item["target"]["end"]
-    return True
-
-
 def _resolve_slots(
     envelope: StructuredEnvelope,
     target_text: str,
@@ -1155,7 +1217,7 @@ def _resolve_slots(
         if len(alignments) != expected:
             raise StructuredFormatError("structured_export_alignment_mismatch")
         check_source = source_text if source_text is not None else "\n\n".join(envelope.source_slots)
-        if not _valid_alignments(alignments, check_source, target_text):
+        if not valid_alignments(alignments, check_source, target_text):
             raise StructuredFormatError("structured_export_alignment_mismatch")
         ranges = _paragraph_ranges(check_source)
         if len(ranges) != expected:
@@ -1192,20 +1254,26 @@ def _resolve_slots(
     return slots
 
 
-def _consume_slots(
-    resolved: list[str | None], cursor: int, meta: SlotMeta
-) -> str | None:
-    """One structured value's translation from ``meta.slot_count`` resolved slots."""
-    needed = meta.slot_count
+def _take_slots(resolved: list[str | None], cursor: int, needed: int) -> tuple[list[str], int]:
+    """``needed`` resolved slots from ``cursor``, and how many were untranslated."""
     taken: list[str] = []
     missing = 0
     for offset in range(needed):
-        value = resolved[cursor + offset] if cursor + offset < len(resolved) else None
+        index = cursor + offset
+        value = resolved[index] if index < len(resolved) else None
         if value is None:
             missing += 1
         else:
             taken.append(value)
-    if missing == needed:
+    return taken, missing
+
+
+def _consume_slots(
+    resolved: list[str | None], cursor: int, meta: SlotMeta
+) -> str | None:
+    """One structured value's translation from ``meta.slot_count`` resolved slots."""
+    taken, missing = _take_slots(resolved, cursor, meta.slot_count)
+    if missing == meta.slot_count:
         return None
     if missing:
         # Half a multi-paragraph value is not a translation of it.

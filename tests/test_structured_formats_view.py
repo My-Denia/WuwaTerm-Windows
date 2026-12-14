@@ -172,6 +172,9 @@ class _FakeColumnsDialog:
     def selection(self) -> tuple[int, int]:
         return type(self).answer
 
+    def deleteLater(self) -> None:  # the view releases the picker itself
+        pass
+
 
 def test_switching_columns_reports_the_new_source_and_protects_edits(
     qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -206,6 +209,20 @@ def test_switching_columns_reports_the_new_source_and_protects_edits(
     assert view.choose_structured_columns()
     assert view.source_edit.raw_text() == "今汐\n\n长离"
     assert view.status_label.text() == strings.STRUCTURED_COLUMNS_DONE.format(count=2)
+
+
+def test_a_text_the_editors_cannot_show_is_refused_before_the_draft_is_replaced(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "pv-ep01.srt"
+    path.write_bytes(SRT.encode("utf-8"))
+    view = _view()
+    monkeypatch.setattr(view.source_edit, "can_display", lambda _text: False)
+    assert not view.import_files([str(path)], "source")
+    assert view.status_label.text() == strings.MANUSCRIPT_UNSUPPORTED_TEXT
+    # The open draft and its skeleton are untouched.
+    assert view.source_edit.raw_text() == "src" and view.target_edit.raw_text() == "tgt"
+    assert view._workspace.structured is None
 
 
 def test_column_switch_refuses_a_draft_that_is_not_a_table(
