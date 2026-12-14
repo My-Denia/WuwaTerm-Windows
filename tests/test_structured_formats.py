@@ -97,3 +97,180 @@ def test_error_code_mapping_and_lone_surrogate_guard() -> None:
     assert _error_code(lambda: sf.parse_csv("a,b\n1,2\n", source_col_index=-1)) == "structured_invalid_csv"
     non_table = sf.parse_structured_json('{"a": "hi"}').envelope
     assert _error_code(lambda: sf.reconfigure_csv_columns(non_table, 0, -1)) == "structured_invalid_csv"
+
+
+def _qa_cases(contract_source):
+    path = contract_source("core") / "contracts" / "structured-formats-v1" / "qa_cases.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _finding_dict(finding: sf.SubtitleQaFinding) -> dict:
+    item = {
+        "cue_index": finding.cue_index,
+        "slot_start": finding.slot_start,
+        "start_ms": finding.start_ms,
+        "end_ms": finding.end_ms,
+        "code": finding.code,
+        "severity": finding.severity,
+    }
+    for key in ("observed", "threshold", "detail"):
+        value = getattr(finding, key)
+        if value is not None:
+            item[key] = value
+    return item
+
+
+def test_subtitle_qa_matches_core_golden_cases(contract_source) -> None:
+    """Every golden ``subtitle-qa-v1`` vector passes through the PyO3 adapter."""
+    cases = _qa_cases(contract_source)
+    assert cases["version"] == "subtitle-qa-v1"
+    checked = 0
+    for case in cases["qa_cases"]:
+        if case["name"] == "unknown_request_field_is_rejected":
+            # The adapter has a closed signature and cannot send unknown fields.
+            continue
+        request = case["request"]
+        if request.get("kind") == "csv":
+            envelope = sf.parse_csv(request["raw"], "table.csv")
+        else:
+            envelope = sf.parse_srt(request["raw"], request.get("filename", "ep01.srt"))
+        expect = case["expect"]
+        try:
+            report = sf.run_srt_qa(
+                envelope,
+                request["target"],
+                preset=request.get("preset"),
+                source_text=request.get("source"),
+                alignments=request.get("alignments"),
+                thresholds=request.get("thresholds"),
+                report_untranslated=bool(request.get("report_untranslated", False)),
+            )
+        except sf.StructuredFormatError as exc:
+            assert expect == {"code": exc.code}, case["name"]
+            checked += 1
+            continue
+        actual = {
+            "qa_version": report.qa_version,
+            "preset": report.preset,
+            "thresholds": report.thresholds,
+            "summary": report.summary,
+            "cue_metrics": list(report.cue_metrics),
+            "findings": [_finding_dict(finding) for finding in report.findings],
+        }
+        for key, value in expect.items():
+            assert actual[key] == value, f"{case['name']}: {key}"
+        checked += 1
+    assert checked >= len(cases["qa_cases"]) - 1
+
+
+def test_subtitle_qa_refuses_non_finite_thresholds_before_json(tmp_path) -> None:
+    envelope = sf.parse_srt("1\n00:00:01,000 --> 00:00:03,000\n今汐\n")
+    for bad in (float("nan"), float("inf"), float("-inf"), True, "15"):
+        assert _error_code(
+            lambda bad=bad: sf.run_srt_qa(
+                envelope, "Jinhsi", preset="cjk_standard", thresholds={"max_cps": bad}
+            )
+        ) == "structured_invalid_request"
+    assert _error_code(
+        lambda: sf.run_srt_qa(envelope, "Jinhsi", preset="cjk_standard", thresholds=["bad"])
+    ) == "structured_invalid_request"
+    assert _error_code(
+        lambda: sf.export_proofsheet(
+            envelope, "Jinhsi", qa_config={"preset": "cjk_standard", "thresholds": {"max_cps": float("nan")}}
+        )
+    ) == "structured_invalid_request"
+    assert _error_code(
+        lambda: sf.export_proofsheet(envelope, "Jinhsi", delimiter=";")
+    ) == "structured_invalid_request"
+
+
+def test_proofsheet_matches_core_golden_cases(contract_source) -> None:
+    """Every golden ``proofsheet-export-v1`` vector passes through the PyO3 adapter."""
+    cases = _qa_cases(contract_source)
+    assert cases["proofsheet_version"] == "proofsheet-export-v1"
+    checked = 0
+    for case in cases["proofsheet_cases"]:
+        request = case["request"]
+        filename = request.get("filename", "ep01.srt")
+        columns = request.get("columns")
+        if filename.lower().endswith(".csv"):
+            if columns is not None:
+                envelope = sf.parse_csv(
+                    request["raw"], filename,
+                    source_col_index=columns["source"],
+                    target_col_index=columns.get("target"),
+                )
+            else:
+                envelope = sf.parse_structured_file(filename, request["raw"])
+        elif filename.lower().endswith(".tsv"):
+            envelope = sf.parse_structured_file(filename, request["raw"])
+        elif filename.lower().endswith(".json"):
+            envelope = sf.parse_structured_json(request["raw"], filename)
+        else:
+            envelope = sf.parse_srt(request["raw"], filename)
+        notes = request.get("segment_notes")
+        mapped_notes = (
+            {int(key): value for key, value in notes.items()} if notes is not None else None
+        )
+        expect = case["expect"]
+        try:
+            export = sf.export_proofsheet(
+                envelope,
+                request["target"],
+                source_text=request.get("source"),
+                alignments=request.get("alignments"),
+                segment_notes=mapped_notes,
+                delimiter=request.get("delimiter", ","),
+                include_bom=request.get("include_bom"),
+                eol=request.get("eol"),
+                header_locale=request.get("header_locale"),
+                neutralize_formulas=request.get("neutralize_formulas", True),
+                qa_config=request.get("qa_config"),
+            )
+        except sf.StructuredFormatError as exc:
+            assert expect == {"code": exc.code}, case["name"]
+            checked += 1
+            continue
+        actual = {
+            "proofsheet_version": export.proofsheet_version,
+            "filename": export.filename,
+            "content": export.content,
+            "mime_type": export.mime_type,
+            "delimiter": export.delimiter,
+            "header_locale": export.header_locale,
+            "include_bom": export.include_bom,
+            "eol": export.eol,
+            "column_count": export.column_count,
+            "row_count": export.row_count,
+            "translated_count": export.translated_count,
+            "untranslated_count": export.untranslated_count,
+            "non_translatable_count": export.non_translatable_count,
+        }
+        for key, value in expect.items():
+            assert actual[key] == value, f"{case['name']}: {key}"
+        checked += 1
+    assert checked == len(cases["proofsheet_cases"])
+
+
+def test_proofsheet_csv_tsv_defaults_and_bom() -> None:
+    srt = "1\n00:00:01,000 --> 00:00:03,000\n今汐\n"
+    envelope = sf.parse_srt(srt, "ep01.srt")
+    csv_export = sf.export_proofsheet(envelope, "Jinhsi")
+    assert csv_export.delimiter == "," and csv_export.include_bom is True
+    assert csv_export.filename == "ep01-proofsheet.csv"
+    assert csv_export.to_bytes().startswith(b"\xef\xbb\xbf")
+    assert csv_export.mime_type == "text/csv;charset=utf-8"
+    tsv_export = sf.export_proofsheet(envelope, "Jinhsi", delimiter="\t")
+    assert tsv_export.delimiter == "\t" and tsv_export.include_bom is False
+    assert tsv_export.filename == "ep01-proofsheet.tsv"
+    assert not tsv_export.to_bytes().startswith(b"\xef\xbb\xbf")
+    assert tsv_export.mime_type == "text/tab-separated-values;charset=utf-8"
+    assert tsv_export.content.split("\r\n", 1)[0] == "index\tstart\tend\tduration_s\tsource\ttarget\tstatus\tcps\tmax_line_chars\tline_count\tqa_flags\tlqa_notes"
+    assert "cps_exceeded" not in csv_export.content
+    # The QA pass is opt-in for sheets and includes the rule code in qa_flags.
+    flagged = sf.export_proofsheet(
+        envelope, "Jinhsi", eol="\n", include_bom=False,
+        qa_config={"preset": "cjk_standard"},
+    )
+    assert ",2.000,今汐,Jinhsi,translated,3.000,6,1,," in flagged.content
+    assert flagged.column_count == 12

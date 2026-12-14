@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection
 
-from PySide6.QtCore import QEvent, QSize, Qt
+from PySide6.QtCore import QEvent, QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -29,10 +29,11 @@ from PySide6.QtWidgets import (
 
 from .. import consistency_lqa as clqa
 from .. import strings
+from .. import structured_formats as sf
 from . import review_states
-from .components import ChevronComboBox
+from .components import ChevronComboBox, set_dynamic_property
 from .icons import icon
-from .review_models import ModelListView
+from .review_models import ModelListView, ReviewRow
 from .term_report_view import TERM_FILTER_LABELS
 
 
@@ -993,3 +994,313 @@ class ConsistencyLqaCard(QFrame):
             self.more_label.hide()
 
         self.show()
+
+
+_SUBTITLE_QA_PRESETS = (
+    ("cjk_standard", strings.SUBTITLE_QA_PRESET_CJK_STANDARD),
+    ("latin_standard", strings.SUBTITLE_QA_PRESET_LATIN_STANDARD),
+    ("cjk_strict", strings.SUBTITLE_QA_PRESET_CJK_STRICT),
+    ("latin_strict", strings.SUBTITLE_QA_PRESET_LATIN_STRICT),
+)
+
+
+def _subtitle_timecode(total_ms: int) -> str:
+    millis = total_ms % 1000
+    total_seconds = total_ms // 1000
+    seconds = total_seconds % 60
+    total_minutes = total_seconds // 60
+    minutes = total_minutes % 60
+    hours = total_minutes // 60
+    return f"{hours:02}:{minutes:02}:{seconds:02},{millis:03}"
+
+
+def _plain_number(value: float | None) -> str:
+    if value is None:
+        return "—"
+    rounded = round(value)
+    if abs(value - rounded) < 1e-9:
+        return str(int(rounded))
+    return f"{value:.1f}"
+
+
+def _subtitle_finding_message(finding: sf.SubtitleQaFinding) -> str:
+    """A natural-language Chinese conclusion; never the internal rule code."""
+    code = finding.code
+    observed = finding.observed
+    threshold = finding.threshold
+    if code == "invalid_duration":
+        return strings.SUBTITLE_QA_RULE_INVALID_DURATION.format(
+            duration=_plain_number(observed)
+        )
+    if code == "timing_overlap":
+        previous = "前一条"
+        if finding.detail and finding.detail.startswith("prev_cue:"):
+            raw = finding.detail.split(":", 1)[1]
+            if raw.isdigit():
+                previous = str(int(raw) + 1)
+        return strings.SUBTITLE_QA_RULE_TIMING_OVERLAP.format(
+            previous=previous, overlap=_plain_number(observed)
+        )
+    if code == "duration_too_short":
+        return strings.SUBTITLE_QA_RULE_DURATION_TOO_SHORT.format(
+            duration=_plain_number(observed),
+            threshold=_plain_number(threshold),
+        )
+    if code == "duration_too_long":
+        return strings.SUBTITLE_QA_RULE_DURATION_TOO_LONG.format(
+            duration=_plain_number(observed),
+            threshold=_plain_number(threshold),
+        )
+    if code == "cps_exceeded":
+        return strings.SUBTITLE_QA_RULE_CPS_EXCEEDED.format(
+            cps="—" if observed is None else f"{observed:.1f}",
+            threshold="—" if threshold is None else f"{threshold:.1f}",
+        )
+    if code == "line_too_long":
+        return strings.SUBTITLE_QA_RULE_LINE_TOO_LONG.format(
+            chars=_plain_number(observed),
+            threshold=_plain_number(threshold),
+        )
+    if code == "too_many_lines":
+        return strings.SUBTITLE_QA_RULE_TOO_MANY_LINES.format(
+            lines=_plain_number(observed),
+            threshold=_plain_number(threshold),
+        )
+    if code == "blank_line_in_target":
+        return strings.SUBTITLE_QA_RULE_BLANK_LINE
+    if code == "empty_target":
+        return strings.SUBTITLE_QA_RULE_EMPTY_TARGET
+    if code in ("tag_mismatch", "placeholder_mismatch"):
+        tag = code == "tag_mismatch"
+        detail = finding.detail or ""
+        prefix, _, token = detail.partition(":")
+        if prefix == "missing" and token:
+            template = (
+                strings.SUBTITLE_QA_RULE_TAG_MISSING
+                if tag
+                else strings.SUBTITLE_QA_RULE_PLACEHOLDER_MISSING
+            )
+            return template.format(token=token)
+        if prefix == "unexpected" and token:
+            template = (
+                strings.SUBTITLE_QA_RULE_TAG_UNEXPECTED
+                if tag
+                else strings.SUBTITLE_QA_RULE_PLACEHOLDER_UNEXPECTED
+            )
+            return template.format(token=token)
+        if prefix == "unbalanced" and token:
+            template = (
+                strings.SUBTITLE_QA_RULE_TAG_UNBALANCED
+                if tag
+                else strings.SUBTITLE_QA_RULE_PLACEHOLDER_UNBALANCED
+            )
+            return template.format(token=token)
+        return (
+            strings.SUBTITLE_QA_RULE_TAG_MISMATCH
+            if tag
+            else strings.SUBTITLE_QA_RULE_PLACEHOLDER_MISMATCH
+        )
+    if code == "untranslated_cue":
+        return strings.SUBTITLE_QA_RULE_UNTRANSLATED_CUE
+    return strings.SUBTITLE_QA_RULE_UNKNOWN
+
+
+class SubtitleQaCard(QFrame):
+    """Deterministic ``subtitle-qa-v1`` card for an imported SRT draft.
+
+    Shows the conclusion first (cue count, error/warning counts and peak CPS
+    from ``cue_metrics``), lets the owner pick an explicit preset (session
+    only, never written to the manuscript), filter to errors, jump to a cue
+    through the existing span highlight, or open the proofsheet export.
+    """
+
+    presetChanged = Signal(str)
+    exportRequested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("reviewStatus")
+        self.setProperty("tone", "neutral")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
+
+        self.title_label = QLabel(strings.SUBTITLE_QA_TITLE, self)
+        self.title_label.setObjectName("sectionTitle")
+        self.title_label.setWordWrap(True)
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        layout.addWidget(self.title_label)
+
+        self.note_label = QLabel(strings.SUBTITLE_QA_NOTE, self)
+        self.note_label.setObjectName("secondaryText")
+        self.note_label.setWordWrap(True)
+        self.note_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        layout.addWidget(self.note_label)
+
+        self.summary_label = QLabel(self)
+        self.summary_label.setObjectName("statusText")
+        self.summary_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.summary_label.setWordWrap(True)
+        self.summary_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        layout.addWidget(self.summary_label)
+
+        controls = QHBoxLayout()
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setSpacing(6)
+        self.preset_combo = ChevronComboBox(self)
+        for value, label in _SUBTITLE_QA_PRESETS:
+            self.preset_combo.addItem(label, value)
+        self.preset_combo.setAccessibleName(strings.SUBTITLE_QA_PRESET_LABEL)
+        self.preset_combo.setToolTip(strings.SUBTITLE_QA_PRESET_LABEL)
+        self.preset_combo.setSizeAdjustPolicy(
+            ChevronComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.preset_combo.setMinimumContentsLength(4)
+        self.preset_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.preset_combo.currentIndexChanged.connect(self._on_preset_index_changed)
+        controls.addWidget(self.preset_combo, 1)
+
+        self.errors_only_check = QCheckBox(strings.SUBTITLE_QA_ERRORS_ONLY, self)
+        self.errors_only_check.setAccessibleName(strings.SUBTITLE_QA_ERRORS_ONLY)
+        self.errors_only_check.toggled.connect(self._render_findings)
+        controls.addWidget(self.errors_only_check)
+
+        self.export_button = _ElidingButton(strings.MANUSCRIPT_EXPORT_PROOFSHEET, self)
+        self.export_button.setObjectName("secondaryButton")
+        self.export_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.export_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.export_button.clicked.connect(lambda _checked=False: self.exportRequested.emit())
+        controls.addWidget(self.export_button)
+        layout.addLayout(controls)
+
+        self.findings_list = ModelListView(self, fit_rows=3)
+        self.findings_list.setMinimumHeight(52)
+        self.findings_list.setAccessibleName(strings.SUBTITLE_QA_TITLE)
+        self.findings_list.currentRowChanged.connect(lambda _row: self._jump_current())
+        self.findings_list.itemClicked.connect(lambda _item: self._jump_current())
+        self.findings_list.hide()
+        layout.addWidget(self.findings_list)
+
+        self._report: sf.SubtitleQaReport | None = None
+        self._findings: tuple[sf.SubtitleQaFinding, ...] = ()
+        self._on_jump: Callable[[sf.SubtitleQaFinding], None] | None = None
+        self.hide()
+
+    def current_preset(self) -> str:
+        return str(self.preset_combo.currentData() or "cjk_standard")
+
+    def set_preset(self, preset: str) -> None:
+        index = self.preset_combo.findData(preset)
+        if index < 0:
+            return
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.setCurrentIndex(index)
+        self.preset_combo.blockSignals(False)
+
+    def _on_preset_index_changed(self, _index: int) -> None:
+        preset = self.preset_combo.currentData()
+        if isinstance(preset, str) and preset:
+            self.presetChanged.emit(preset)
+
+    @staticmethod
+    def _finding_text(finding: sf.SubtitleQaFinding) -> str:
+        return strings.SUBTITLE_QA_FINDING.format(
+            cue=finding.cue_index + 1,
+            start=_subtitle_timecode(finding.start_ms),
+            end=_subtitle_timecode(finding.end_ms),
+            message=_subtitle_finding_message(finding),
+        )
+
+    def _render_findings(self, *_args) -> None:
+        errors_only = self.errors_only_check.isChecked()
+        rows: list[ReviewRow] = []
+        for finding in self._findings:
+            if errors_only and finding.severity != "error":
+                continue
+            text = self._finding_text(finding)
+            is_error = finding.severity == "error"
+            rows.append(
+                ReviewRow(
+                    text=text,
+                    state=review_states.CONFLICT if is_error else review_states.NEEDS_CHECK,
+                    state_label=strings.MANUSCRIPT_VERDICT_CONFLICT if is_error else strings.MANUSCRIPT_VERDICT_NEEDS_REVIEW,
+                    tooltip=text,
+                    user_data=finding,
+                )
+            )
+        self.findings_list.set_rows(rows)
+        self.findings_list.setVisible(bool(rows))
+
+    def _jump_current(self) -> None:
+        if self._on_jump is None:
+            return
+        row = self.findings_list.current_row_data()
+        if row is not None and isinstance(row.user_data, sf.SubtitleQaFinding):
+            self._on_jump(row.user_data)
+
+    def render_report(
+        self,
+        report: sf.SubtitleQaReport,
+        *,
+        preset: str,
+        on_jump: Callable[[sf.SubtitleQaFinding], None] | None = None,
+    ) -> None:
+        self._report = report
+        self._findings = report.findings
+        self._on_jump = on_jump
+        self.set_preset(preset)
+        summary = report.summary
+        cues = int(summary.get("cue_count", 0))
+        errors = int(summary.get("error_count", 0))
+        warnings = int(summary.get("warning_count", 0))
+        translated = int(summary.get("translated_count", 0))
+        peak = report.peak_cps
+        peak_text = (
+            strings.SUBTITLE_QA_PEAK.format(value=peak)
+            if peak is not None
+            else strings.SUBTITLE_QA_PEAK_NONE
+        )
+        if errors or warnings:
+            passed = False
+            tone = "danger" if errors else "warn"
+            text = strings.SUBTITLE_QA_SUMMARY_COUNTS.format(
+                cues=cues, errors=errors, warnings=warnings, peak=peak_text
+            )
+        elif translated:
+            passed = True
+            tone = "success"
+            text = strings.SUBTITLE_QA_SUMMARY_PASS.format(cues=cues, peak=peak_text)
+        else:
+            passed = False
+            tone = "neutral"
+            text = strings.SUBTITLE_QA_SUMMARY_UNTRANSLATED.format(cues=cues, peak=peak_text)
+        self.summary_label.setText(text)
+        set_dynamic_property(self.summary_label, "pass", passed)
+        set_dynamic_property(self, "tone", tone)
+        self._render_findings()
+        self.show()
+
+    def render_error(
+        self,
+        message: str,
+        *,
+        on_jump: Callable[[sf.SubtitleQaFinding], None] | None = None,
+    ) -> None:
+        self._report = None
+        self._findings = ()
+        self._on_jump = on_jump
+        self.summary_label.setText(message)
+        set_dynamic_property(self.summary_label, "pass", False)
+        set_dynamic_property(self, "tone", "warn")
+        self.findings_list.set_rows(())
+        self.findings_list.hide()
+        self.show()
+
+    def clear(self) -> None:
+        self._report = None
+        self._findings = ()
+        self._on_jump = None
+        self.summary_label.clear()
+        self.findings_list.set_rows(())
+        self.findings_list.hide()
+        self.hide()

@@ -247,9 +247,6 @@ class TermsView(QWidget):
         # Session-only pending review list, deduplicated by (source_lang, query).
         # Never persisted, never auto-filled; only an explicit click adds one.
         self._pending_items: list[tuple[str, str]] = []
-        self._summary_query = ""
-        self._summary_source_lang = ""
-        self._summary_has_exact = False
         self._last_localized_result: LocalizedTermCandidatesResult | LocalizedTermsResult | None = None
         self._last_localized_has_exact = False
 
@@ -653,9 +650,6 @@ class TermsView(QWidget):
         return self._request_generation
 
     def _clear_localized_summary(self) -> None:
-        self._summary_query = ""
-        self._summary_source_lang = ""
-        self._summary_has_exact = False
         self._last_localized_result = None
         self._last_localized_has_exact = False
         self.localized_summary_label.clear()
@@ -1019,9 +1013,6 @@ class TermsView(QWidget):
         """Put the conclusion first and offer only the actions it supports."""
         self._last_localized_result = result
         self._last_localized_has_exact = has_exact
-        self._summary_query = result.query
-        self._summary_source_lang = result.source_lang
-        self._summary_has_exact = has_exact
         total = len(result.matches)
         if has_exact:
             exact_count = len(filter_exact_localized_matches(result.matches))
@@ -1247,7 +1238,9 @@ class TermsView(QWidget):
         self.add_pending_item(result.source_lang, result.query)
 
     def _on_add_personal_term_clicked(self) -> None:
-        self._request_personal_term(self._summary_source_lang, self._summary_query)
+        result = self._last_localized_result
+        if result is not None:
+            self._request_personal_term(result.source_lang, result.query)
 
     @property
     def pending_items(self) -> tuple[tuple[str, str], ...]:
@@ -1349,10 +1342,11 @@ class TermsView(QWidget):
         clean = str(query or "").strip()
         if self.source_lang_selector.currentIndex() != index:
             self.source_lang_selector.setCurrentIndex(index)
-        elif self.query_edit.text().strip() != clean:
-            # A different word must not keep the previous result state (for
-            # example an old smart-lookup table and detail) on screen while
-            # the queued query is loading.
+        else:
+            # An old result state (for example an old smart-lookup table and
+            # detail, or the previous word's result) must not stay on screen
+            # while the queued query is loading, even when the query edit was
+            # already changed to the pending word before this click.
             self._clear_outcome_surfaces()
             self._clear_localized_summary()
             self._show_idle_state()

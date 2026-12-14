@@ -92,7 +92,7 @@ jobs:
           python -m pip install --force-reinstall "${wheels[0]}"
           # segmentation loads the kernel through the pinned Core checkout
           # (wuwaterm.native_kernel), which is not installed yet in this job.
-          PYTHONPATH="src;.kernel-source/core/src" python -c 'import os, _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.KERNEL_VERSION == s.EXPECTED_KERNEL_VERSION == "0.3.0", k.KERNEL_VERSION; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT == os.environ["WUWATERM_KERNEL_SOURCE_COMMIT"], k.SOURCE_COMMIT'
+          PYTHONPATH="src;.kernel-source/core/src" python -c 'import os, _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.KERNEL_VERSION == s.EXPECTED_KERNEL_VERSION == "0.4.0", k.KERNEL_VERSION; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT == os.environ["WUWATERM_KERNEL_SOURCE_COMMIT"], k.SOURCE_COMMIT'
       # The shared Core engine is embedded, not fetched from an index: build
       # the pure-Python wheel from the SAME pinned checkout the kernel comes
       # from, so the two can never disagree about what Core is.

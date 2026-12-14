@@ -66,9 +66,11 @@ from keyring.backend import KeyringBackend
 from PySide6.QtWidgets import QApplication
 
 from wuwaterm_client import semantic, theme
+from wuwaterm_client import structured_formats as sf
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.config import ClientConfig
 from wuwaterm_client.manuscript import empty_workfile, save_workfile
+from wuwaterm_client.services.workspace_io import format_envelope_payload
 from wuwaterm_client.ui import main_window as main_window_module
 from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, TRACK_SEMANTIC, TRACK_TERMS
 
@@ -689,6 +691,60 @@ def _terms_localized_pending_review():
     return window
 
 
+SRT_QA_WARN_SOURCE = (
+    "1\n00:00:01,000 --> 00:00:03,500\n今汐站在今州城头。\n\n"
+    "2\n00:00:03,000 --> 00:00:04,000\n天光已明。\n"
+)
+SRT_QA_WARN_TARGET = (
+    "Jinhsi stood silently upon the ancient walls of Jinzhou and watched the distant lanterns fade\n\n"
+    "Dawn has broken."
+)
+SRT_QA_CLEAN_SOURCE = (
+    "1\n00:00:01,000 --> 00:00:03,000\n今汐\n\n"
+    "2\n00:00:04,000 --> 00:00:06,000\n长离\n"
+)
+SRT_QA_CLEAN_TARGET = "Jinhsi\n\nChangli"
+
+
+def _srt_qa_window(source_srt: str, target: str):
+    """An imported SRT draft with the subtitle QA card scrolled into view."""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QScrollArea
+
+    window = _window(_Server(False))
+    view = window.manuscript_view
+    parsed = sf.parse_srt(source_srt, "pv-ep03.srt")
+    value = empty_workfile()
+    value.update(
+        source=parsed.source,
+        target=target,
+        direction="en",
+        alignments=parsed.alignments,
+    )
+    view._replace_document(value, None)
+    view._workspace.mark_structured(parsed.envelope)
+    view._payload["format_envelope"] = format_envelope_payload(parsed.envelope)
+    view._set_review_state("none")
+    view._refresh_derived()
+    view._saved_payload = dict(view._payload)
+    view._update_controls()
+    QApplication.processEvents()
+    scroll = view.inspector.findChild(QScrollArea)
+    if scroll is not None:
+        top = view.subtitle_qa_card.mapTo(scroll.widget(), QPoint(0, 0)).y()
+        scroll.verticalScrollBar().setValue(max(0, top - 12))
+        QApplication.processEvents()
+    return window
+
+
+def _srt_subtitle_qa_warnings():
+    return _srt_qa_window(SRT_QA_WARN_SOURCE, SRT_QA_WARN_TARGET)
+
+
+def _srt_subtitle_qa_clean():
+    return _srt_qa_window(SRT_QA_CLEAN_SOURCE, SRT_QA_CLEAN_TARGET)
+
+
 def _states(semantic: bool):
     """(name, builder) pairs; each builder returns a window ready to grab."""
     long_source = "\n\n".join([SOURCE] * 24)
@@ -899,7 +955,9 @@ def _states(semantic: bool):
                 ("14-terms-localized", _terms_localized),
                 ("15-terms-localized-unavailable", _terms_localized_unavailable),
                 ("16-terms-localized-candidates", _terms_localized_candidates),
-                ("17-terms-localized-pending-review", _terms_localized_pending_review)]
+                ("17-terms-localized-pending-review", _terms_localized_pending_review),
+                ("18-srt-subtitle-qa-warnings", _srt_subtitle_qa_warnings),
+                ("19-srt-subtitle-qa-clean", _srt_subtitle_qa_clean)]
     else:
         states = [("04-terms", terms), ("05-semantic-issue", semantic_issue),
                   ("06-quota-paused", quota), ("07-segments", segments),

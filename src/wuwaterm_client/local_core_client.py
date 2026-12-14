@@ -795,9 +795,9 @@ class LocalCoreClient:
         The same Core entry points the HTTP route calls, so a schema-2
         dictionary answers with the explicit unavailable error here exactly
         as it answers 503 over HTTP - never with an empty match list. On an
-        embedded Core that predates ``localized-terms-candidates-v1`` (the
-        pinned v0.27.0 wheel) a candidate request falls back to the exact
-        lookup and labels those rows ``exact`` instead of failing.
+        embedded Core that predates ``localized-terms-candidates-v1`` a
+        candidate request falls back to the exact lookup and labels those
+        rows ``exact`` instead of failing.
         """
         if not is_localized_source_lang(source_lang):
             raise ValueError("source_lang must be one of zh, en, ja, ko")
@@ -1305,7 +1305,7 @@ def _localized_candidates_supported(application: Any, service: Any) -> bool:
     """Whether the embedded Core actually implements candidate lookup.
 
     Capability announcement alone is not enough: the newer application and
-    service entry points have to exist too, so the pinned v0.27.0 wheel
+    service entry points have to exist too, so an older embedded Core wheel
     keeps advertising only ``localized-terms-v1`` and the adapter falls back
     to exact lookup cleanly.
     """

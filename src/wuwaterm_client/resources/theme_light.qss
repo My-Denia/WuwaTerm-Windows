@@ -1296,10 +1296,20 @@ QSplitter::handle:hover {
     border: 1px solid @danger@;
 }
 
+#reviewStatus[tone="success"] {
+    background-color: @success-soft@;
+    border: 1px solid @success@;
+}
+
 #statusText {
     background-color: transparent;
     color: @text-primary@;
     font-size: @font-size-secondary@;
+}
+
+#statusText[pass="true"] {
+    color: @success@;
+    font-weight: 600;
 }
 
 #reviewStatus #progressLine {

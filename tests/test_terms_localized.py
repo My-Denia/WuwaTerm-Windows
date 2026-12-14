@@ -180,17 +180,34 @@ def test_the_wire_shape_is_the_pinned_core_schema(contract_source) -> None:
     assert match["properties"]["en"]["type"] == "string"
     operation = document["paths"]["/v1/terms/localized"]["get"]
     parameters = {parameter["name"]: parameter for parameter in operation["parameters"]}
-    assert set(parameters) == {"q", "source_lang", "limit"}
+    assert set(parameters) == {"q", "source_lang", "limit", "match"}
     assert parameters["source_lang"]["required"] is True
     assert parameters["source_lang"]["schema"]["enum"] == list(LOCALIZED_SOURCE_LANGS)
     assert parameters["limit"]["schema"]["minimum"] == 1
     assert parameters["limit"]["schema"]["maximum"] == LOCALIZED_TERM_LIMIT
     assert parameters["q"]["schema"]["maxLength"] == LOCALIZED_QUERY_MAX_SCALARS
+    assert parameters["match"]["required"] is False
+    assert parameters["match"]["schema"]["default"] == "exact"
+    assert parameters["match"]["schema"]["enum"] == list(LOCALIZED_MATCH_MODES)
     assert "503" in operation["responses"]
+    ok_schema = operation["responses"]["200"]["content"]["application/json"]["schema"]
+    assert {"$ref": "#/components/schemas/LocalizedTermsResponseBody"} in ok_schema["anyOf"]
+    assert {"$ref": "#/components/schemas/LocalizedTermCandidatesResponseBody"} in ok_schema["anyOf"]
+    candidate_response = schemas["LocalizedTermCandidatesResponseBody"]
+    assert set(candidate_response["required"]) == {"query", "source_lang", "matches", "request_id"}
+    assert candidate_response["additionalProperties"] is False
+    assert candidate_response["properties"]["source_lang"]["enum"] == list(LOCALIZED_SOURCE_LANGS)
+    candidate_match = schemas["LocalizedTermCandidateMatchBody"]
+    assert set(candidate_match["required"]) == {
+        "zh", "en", "ja", "ko", "category", "match_kind"
+    }
+    assert candidate_match["additionalProperties"] is False
+    assert candidate_match["properties"]["match_kind"]["enum"] == list(LOCALIZED_MATCH_KINDS)
+    assert candidate_match["properties"]["ja"]["anyOf"][1]["type"] == "null"
+    assert candidate_match["properties"]["ko"]["anyOf"][1]["type"] == "null"
     capabilities = schemas["CapabilitiesResponseBody"]["properties"]["capabilities"]
     assert CAPABILITY_LOCALIZED_TERMS in capabilities["items"]["enum"]
-    # Core PR #538 (ADR 0028) is not in this pinned OpenAPI yet, so the new
-    # names are pinned here; the candidate body rules are exercised below.
+    assert CAPABILITY_LOCALIZED_TERMS_CANDIDATES in capabilities["items"]["enum"]
     assert CAPABILITY_LOCALIZED_TERMS_CANDIDATES == "localized-terms-candidates-v1"
     assert LOCALIZED_MATCH_MODES == ("exact", "candidates")
     assert LOCALIZED_MATCH_KINDS == ("exact", "prefix", "contains")
@@ -1188,6 +1205,39 @@ def test_termbase_prefill_does_not_overwrite_a_draft_or_editing_entry(
         assert strings.TERMBASE_PREFILL_KEPT_DRAFT in editing.banner.message_text
     finally:
         editing.close()
+
+
+def test_termbase_prefill_focuses_and_selects_the_over_long_field(qapp, tmp_path) -> None:
+    from wuwaterm_client import termbase as tb
+    from wuwaterm_client.ui.termbase_dialog import TermbaseDialog
+
+    cases = (
+        ({"source": "长" * (tb.SOURCE_SCALARS[1] + 1)}, "source_edit",
+         strings.TERMBASE_FIELD_SOURCE),
+        ({"source": "音", "target": "长" * (tb.TARGET_SCALARS[1] + 1)}, "target_edit",
+         strings.TERMBASE_FIELD_TARGET),
+        ({"source": "音", "target": "音感仪", "note": "长" * (tb.NOTE_SCALARS[1] + 1)},
+         "note_edit", strings.TERMBASE_FIELD_NOTE_SHORT),
+    )
+    for values, attr, field in cases:
+        store = tb.TermbaseStore(
+            tmp_path / f"termbase-{attr}.json", clock=lambda: "2026-12-15T00:00:00Z"
+        )
+        dialog = TermbaseDialog(store)
+        dialog.show()
+        dialog.activateWindow()
+        qapp.processEvents()
+        try:
+            dialog.prefill(**values)
+            qapp.processEvents()
+            edit = getattr(dialog, attr)
+            assert dialog.form_error.is_showing()
+            assert field in dialog.form_error.text()
+            assert dialog.focusWidget() is edit
+            assert edit.selectedText() == edit.text()
+            assert len(store) == 0
+        finally:
+            dialog.close()
 
 
 def test_termbase_prefill_is_never_truncated_and_writes_nothing_before_submit(
