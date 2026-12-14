@@ -454,8 +454,8 @@ def test_stale_button_in_debounce_window_cannot_modify_newly_added_segment(qapp,
         new_tgt = tgt + "\n\nYanyang: Wait for me."
         src_file = tmp_path / "src_new.txt"
         tgt_file = tmp_path / "tgt_new.txt"
-        src_file.write_text(new_src, encoding="utf-8")
-        tgt_file.write_text(new_tgt, encoding="utf-8")
+        src_file.write_text(new_src, encoding="utf-8", newline="\n")
+        tgt_file.write_text(new_tgt, encoding="utf-8", newline="\n")
         assert view.import_files([str(src_file)], "source")
         assert view.import_files([str(tgt_file)], "target")
         undo_depth_before = len(view._undo_history)

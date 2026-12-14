@@ -357,7 +357,6 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._semantic_refresh_seq = 0
         self._lookup_official_matches: tuple = ()
         self._consistency_scan: clqa.ConsistencyScanResult = clqa.EMPTY_CONSISTENCY_SCAN
-        self._consistency_snapshot: clqa.ConsistencyDraftSnapshot | None = None
         self._consistency_feedback: str = ""
         self._official_collision_revision: str | None = None
         self._official_collision_cache: dict[tuple[str, str], clqa.KnownOfficialTerm | None] = {}
@@ -3456,7 +3455,6 @@ class ManuscriptView(TermReportMixin, QWidget):
         """
         self._hide_tm_promote_bar()
         self._consistency_feedback = ""
-        self._consistency_snapshot = None
         if hasattr(self, "consistency_card"):
             self.consistency_card.invalidate_actions()
         if outcome.semantic_cleared:
@@ -4461,7 +4459,6 @@ class ManuscriptView(TermReportMixin, QWidget):
             )
         self._consistency_scan = scan
         snapshot = self._current_consistency_snapshot()
-        self._consistency_snapshot = snapshot
         if hasattr(self, "consistency_overview"):
             self.consistency_overview.setText(
                 strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=len(scan.issues))
