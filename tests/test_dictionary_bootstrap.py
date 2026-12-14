@@ -1320,3 +1320,56 @@ def test_drift_rebuild_progress_keeps_original_active_until_failure(tmp_path: Pa
     assert sorted(entry.name for entry in service.revisions_dir.iterdir()) == sorted(
         ["importedrev", pinned]
     )
+
+
+def test_publish_retries_a_transient_replace_sharing_error(
+    service: DictionaryBootstrapService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A momentary NTFS sharing violation on ``active.json`` is retried."""
+    real_replace = os.replace
+    failures = 2
+    attempts: list[int] = []
+    sleeps: list[float] = []
+
+    def flaky_replace(src, dst) -> None:
+        if Path(dst) == service.active_path and len(attempts) < failures:
+            attempts.append(1)
+            raise PermissionError(5, "sharing violation")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    monkeypatch.setattr(bootstrap.time, "sleep", sleeps.append)
+
+    snapshot = service._publish(
+        "rev-retry", terms=True, knowledge=False, source_game_version=None
+    )
+
+    assert len(attempts) == failures
+    assert len(sleeps) == failures
+    assert sum(sleeps) <= 0.25
+    assert snapshot.revision == "rev-retry"
+    pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
+    assert pointer["revision"] == "rev-retry"
+
+
+def test_publish_raises_after_persistent_replace_failures(
+    service: DictionaryBootstrapService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pointer that never becomes replaceable still fails loudly."""
+    attempts: list[int] = []
+    sleeps: list[float] = []
+
+    def blocked_replace(src, dst) -> None:
+        attempts.append(1)
+        raise PermissionError(5, "sharing violation")
+
+    monkeypatch.setattr(os, "replace", blocked_replace)
+    monkeypatch.setattr(bootstrap.time, "sleep", sleeps.append)
+
+    with pytest.raises(PermissionError):
+        service._publish("rev-blocked", terms=True, knowledge=False, source_game_version=None)
+
+    assert len(attempts) == bootstrap._ACTIVE_REPLACE_ATTEMPTS
+    assert sum(sleeps) <= 0.25
+    assert not service.active_path.exists()
+    assert list(service.data_dir.glob(f".{ACTIVE_FILE_NAME}.*")) == []

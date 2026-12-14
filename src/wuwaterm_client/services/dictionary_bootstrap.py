@@ -80,6 +80,13 @@ KEEP_INACTIVE_REVISIONS = 1
 # explicit per-update override of ``None`` (no mirror).
 _UNSET: Any = object()
 
+# On Windows, replacing ``active.json`` can raise ``PermissionError``
+# (WinError 5) while another reader or a scanner holds the file open for an
+# instant. Five attempts with a short doubling backoff stay well under a
+# quarter second and never turn a persistent failure into a silent one.
+_ACTIVE_REPLACE_ATTEMPTS = 5
+_ACTIVE_REPLACE_BACKOFF_SECONDS = 0.01
+
 
 class DictionaryBootstrapError(RuntimeError):
     """A dictionary update or import failed in a way the caller can report."""
@@ -456,7 +463,7 @@ class DictionaryBootstrapService:
             with self._cancel_lock:
                 if cancel_event is not None and cancel_event.is_set():
                     raise _UpdateCancelled
-                os.replace(temporary, self.active_path)
+                self._replace_active(temporary)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(temporary)
@@ -477,6 +484,26 @@ class DictionaryBootstrapService:
         )
         self._store_snapshot(snapshot)
         return snapshot
+
+    def _replace_active(self, temporary: str) -> None:
+        """Replace ``active.json``, retrying only a transient sharing error.
+
+        ``os.replace`` is still the atomic primitive: the retry repeats the
+        same replace of the same fully written temporary file, so a reader
+        sees either the old pointer or the new one, never a partial file.
+        ``PermissionError`` is the NTFS sharing violation; every other error,
+        and the last attempt's ``PermissionError``, propagates unchanged.
+        """
+        delay = _ACTIVE_REPLACE_BACKOFF_SECONDS
+        for attempt in range(_ACTIVE_REPLACE_ATTEMPTS):
+            try:
+                os.replace(temporary, self.active_path)
+                return
+            except PermissionError:
+                if attempt == _ACTIVE_REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(delay)
+                delay *= 2
 
     # -- Core delegation ---------------------------------------------------
 
