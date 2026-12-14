@@ -151,6 +151,8 @@ class ConsistencyDraftSnapshot:
     source_sha256: str
     target_sha256: str
     alignments_sha256: str
+    document_token: int | None = None
+    protected_segments: tuple[int, ...] | None = None
 
 
 def make_draft_snapshot(
@@ -160,18 +162,27 @@ def make_draft_snapshot(
     alignments: Sequence[Mapping[str, Any]] | None = None,
     *,
     document_revision: int | None = None,
+    document_token: int | None = None,
+    protected_segments: Collection[int] | None = None,
 ) -> ConsistencyDraftSnapshot:
     """Build an immutable fingerprint of the draft state shown to the user."""
     src_hash = hashlib.sha256(source.encode("utf-8", errors="surrogatepass")).hexdigest()
     tgt_hash = hashlib.sha256(target.encode("utf-8", errors="surrogatepass")).hexdigest()
     align_raw = json.dumps(alignments, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     align_hash = hashlib.sha256(align_raw.encode("utf-8", errors="surrogatepass")).hexdigest()
+    normalized_protected = (
+        tuple(sorted({int(i) for i in protected_segments if not isinstance(i, bool)}))
+        if protected_segments is not None
+        else None
+    )
     return ConsistencyDraftSnapshot(
         document_revision=document_revision,
         direction=direction,
         source_sha256=src_hash,
         target_sha256=tgt_hash,
         alignments_sha256=align_hash,
+        document_token=document_token,
+        protected_segments=normalized_protected,
     )
 
 
@@ -211,6 +222,32 @@ class ConsistencyPropagationPlan:
 
 
 @dataclass(frozen=True)
+class ConsistencyPreviewItem:
+    patch: ConsistencySegmentPatch
+    source_span: DocSpan | None
+    target_context: str
+    source_context: str
+
+
+@dataclass(frozen=True)
+class ConsistencyPropagationPreview:
+    """Immutable preview of deterministic cross-segment patches bound to one draft snapshot."""
+
+    request: ConsistencyPropagationRequest
+    source_label: str
+    target_label: str
+    snapshot: ConsistencyDraftSnapshot
+    items: tuple[ConsistencyPreviewItem, ...]
+    skipped_segments: tuple[ConsistencySkippedSegment, ...]
+    already_matching_count: int = 0
+    truncated: bool = False
+    official_collision: KnownOfficialTerm | None = None
+    collision_state: Literal["checked", "checking", "failed", "unscheduled"] = "checked"
+    stale: bool = False
+    entry_id: str = ""
+
+
+@dataclass(frozen=True)
 class ConsistencyAppliedDraft:
     target: str
     alignments: list[dict[str, Any]] | None
@@ -218,6 +255,7 @@ class ConsistencyAppliedDraft:
     remap: AlignmentRemap
     applied_count: int
     applied_segments: tuple[int, ...]
+    post_target_spans: tuple[tuple[int, int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -229,6 +267,7 @@ class ConsistencyPropagationResult:
     rejected: bool = False
     truncated: bool = False
     edits: tuple[tuple[str, int, int, int], ...] = ()
+    post_target_spans: tuple[tuple[int, int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -412,6 +451,24 @@ def official_target_for_direction(term: KnownOfficialTerm, direction: str) -> st
     return (term.en if direction == "en" else term.zh).strip()
 
 
+def _protected_target_spans(target: str, protected_paragraphs: Collection[int]) -> list[tuple[int, int]]:
+    """Resolve 0-based target paragraph indices to exact Unicode scalar core spans."""
+    if not protected_paragraphs or not target:
+        return []
+    t_ranges = seg._paragraph_ranges(target)
+    spans: list[tuple[int, int]] = []
+    for p_idx in protected_paragraphs:
+        if isinstance(p_idx, int) and not isinstance(p_idx, bool) and 0 <= p_idx < len(t_ranges):
+            cs, ce = seg._core(target, t_ranges[p_idx][0], t_ranges[p_idx][1])
+            if cs < ce:
+                spans.append((cs, ce))
+    return spans
+
+
+def _overlaps_any(start: int, end: int, spans: Sequence[tuple[int, int]]) -> bool:
+    return any(start < span_end and span_start < end for span_start, span_end in spans)
+
+
 def extract_consistency_segments(
     source: str,
     target: str,
@@ -424,11 +481,13 @@ def extract_consistency_segments(
     Preserves 1-to-1 paragraph granularity via the shared Rust kernel's
     ``paragraph_ranges`` when paragraphs align (even under the 1,800-char
     segmentation limit), honors valid explicit alignments, and falls back to
-    ``pair_segments_with_gaps`` otherwise.
+    ``pair_segments_with_gaps`` otherwise. ``protected_segments`` holds 0-based
+    target paragraph indices and is mapped by target scalar overlap so explicit
+    cross-paragraph or reordered alignments protect every overlapping segment.
     """
     if not source.strip() or not target.strip():
         return []
-    protected_set = set(protected_segments)
+    protected_spans = _protected_target_spans(target, protected_segments)
 
     if not alignments:
         s_ranges = seg._paragraph_ranges(source)
@@ -445,7 +504,7 @@ def extract_consistency_segments(
                     index=idx, source=s_text, target=t_text,
                     source_start=cs, source_end=ce,
                     target_start=ts, target_end=te,
-                    protected=idx in protected_set,
+                    protected=_overlaps_any(ts, te, protected_spans),
                 ))
             return out
     elif ms.valid_alignments(alignments, source, target):
@@ -459,11 +518,12 @@ def extract_consistency_segments(
                 s_text, t_text = str(s_span.get("text") or ""), str(t_span.get("text") or "")
                 if not s_text.strip() or not t_text.strip():
                     continue
+                ts, te = int(t_span["start"]), int(t_span["end"])
                 out.append(ConsistencySegment(
                     index=idx, source=s_text, target=t_text,
                     source_start=int(s_span["start"]), source_end=int(s_span["end"]),
-                    target_start=int(t_span["start"]), target_end=int(t_span["end"]),
-                    protected=idx in protected_set,
+                    target_start=ts, target_end=te,
+                    protected=_overlaps_any(ts, te, protected_spans),
                 ))
             return out
 
@@ -481,7 +541,7 @@ def extract_consistency_segments(
             index=pair.index, source=s_text, target=t_text,
             source_start=s_start, source_end=s_end,
             target_start=t_start, target_end=t_end,
-            protected=pair.index in protected_set,
+            protected=_overlaps_any(t_start, t_end, protected_spans),
         ))
     return out
 
@@ -491,6 +551,8 @@ def _prepare_snapshot(
     direction: Direction,
     personal_terms: Sequence[PersonalTermRule | Mapping[str, Any]] | None,
     official_terms: OfficialTermIndex | Iterable[KnownOfficialTerm | Mapping[str, Any]] | None,
+    *,
+    preferred_entry_id: str = "",
 ) -> tuple[dict[str, Any], list[_RuleMeta], OfficialTermIndex]:
     official_index = _coerce_official_index(official_terms)
     rules_meta: list[_RuleMeta] = []
@@ -517,7 +579,14 @@ def _prepare_snapshot(
             if term.source and term.direction == "zh":
                 _add_official_pair(term.source, term.zh)
 
-    for raw in personal_terms or ():
+    ordered_terms = list(personal_terms or ())
+    if preferred_entry_id:
+        ordered_terms.sort(
+            key=lambda raw: 0
+            if (raw.id if isinstance(raw, PersonalTermRule) else str(raw.get("id") or "")) == preferred_entry_id
+            else 1
+        )
+    for raw in ordered_terms:
         if isinstance(raw, PersonalTermRule):
             e_dir, e_id, e_src, e_tgt, e_kind = raw.direction, raw.id, raw.source, raw.target, raw.kind
         else:
@@ -702,6 +771,7 @@ def plan_consistency_propagation(
     official_terms: OfficialTermIndex | Iterable[KnownOfficialTerm | Mapping[str, Any]] | None = None,
     protected_segments: Collection[int] = (),
     document_revision: int | None = None,
+    document_token: int | None = None,
 ) -> ConsistencyPropagationPlan:
     """Revalidate snapshot and plan deterministic patches via ``lqa_plan_v1_json``."""
     if request.expected_snapshot is not None:
@@ -711,13 +781,21 @@ def plan_consistency_propagation(
             direction,
             alignments,
             document_revision=document_revision if request.expected_snapshot.document_revision is not None else None,
+            document_token=document_token if request.expected_snapshot.document_token is not None else None,
+            protected_segments=protected_segments if request.expected_snapshot.protected_segments is not None else None,
         )
         if current != request.expected_snapshot:
             return ConsistencyPropagationPlan((), (), (ConsistencySkippedSegment(0, "stale_selection"),))
     segments = extract_consistency_segments(source, target, alignments=alignments, protected_segments=protected_segments)
     if not segments:
         return ConsistencyPropagationPlan((), (), ())
-    snapshot, rules_meta, _ = _prepare_snapshot(segments, direction, personal_terms, official_terms)
+    snapshot, rules_meta, _ = _prepare_snapshot(
+        segments,
+        direction,
+        personal_terms,
+        official_terms,
+        preferred_entry_id=request.entry_id if request.kind == "personal_glossary_drift" else "",
+    )
     req_source = clean_control_text(request.source).strip()
     if request.kind == "personal_glossary_drift":
         req_skey = _source_key(req_source)
@@ -744,6 +822,13 @@ def plan_consistency_propagation(
         positions = list(range(len(segments)))
     if not positions:
         return ConsistencyPropagationPlan((), (), ())
+    if len(segments) > 512:
+        return ConsistencyPropagationPlan(
+            (),
+            (),
+            tuple(ConsistencySkippedSegment(segments[p].index, "truncated") for p in positions),
+            truncated=True,
+        )
 
     payload = {
         "snapshot": snapshot,
@@ -796,6 +881,201 @@ def plan_consistency_propagation(
     )
 
 
+def _context_excerpt(text: str, start: int, end: int, radius: int = 24) -> str:
+    if not text:
+        return ""
+    s = max(0, min(start, len(text)))
+    e = max(s, min(end, len(text)))
+    left = max(0, s - radius)
+    right = min(len(text), e + radius)
+    excerpt = text[left:right].replace("\r\n", " ↵ ").replace("\n", " ↵ ").replace("\r", " ↵ ")
+    prefix = "…" if left > 0 else ""
+    suffix = "…" if right < len(text) else ""
+    return f"{prefix}{excerpt}{suffix}"
+
+
+def build_consistency_preview(
+    source: str,
+    target: str,
+    direction: Direction,
+    request: ConsistencyPropagationRequest,
+    *,
+    source_label: str = "",
+    target_label: str = "",
+    alignments: Sequence[Mapping[str, Any]] | None = None,
+    personal_terms: Sequence[PersonalTermRule | Mapping[str, Any]] | None = None,
+    official_terms: OfficialTermIndex | Iterable[KnownOfficialTerm | Mapping[str, Any]] | None = None,
+    protected_segments: Collection[int] = (),
+    document_revision: int | None = None,
+    document_token: int | None = None,
+    collision_state: Literal["checked", "checking", "failed", "unscheduled"] = "checked",
+) -> ConsistencyPropagationPreview:
+    """Build an immutable preview over the exact same deterministic planner used at apply time."""
+    snapshot = make_draft_snapshot(
+        source,
+        target,
+        direction,
+        alignments,
+        document_revision=document_revision,
+        document_token=document_token,
+        protected_segments=protected_segments,
+    )
+    resolved_source = source_label or request.source
+    resolved_target = target_label or (
+        request.expected_target if request.kind == "personal_glossary_drift" else request.chosen_target
+    )
+    official_index = _coerce_official_index(official_terms)
+    official_collision = find_official_term_collision(request.source, direction, official_index)
+    stale = request.expected_snapshot is not None and request.expected_snapshot != snapshot
+    if stale:
+        return ConsistencyPropagationPreview(
+            request=request,
+            source_label=resolved_source,
+            target_label=resolved_target,
+            snapshot=snapshot,
+            items=(),
+            skipped_segments=(ConsistencySkippedSegment(0, "stale_selection"),),
+            official_collision=official_collision,
+            collision_state=collision_state,
+            stale=True,
+            entry_id=request.entry_id,
+        )
+
+    bound_request = ConsistencyPropagationRequest(
+        kind=request.kind,
+        source=request.source,
+        chosen_target=request.chosen_target,
+        entry_id=request.entry_id,
+        raw_target=request.raw_target,
+        expected_target=request.expected_target,
+        entry_kind=request.entry_kind,
+        segment_indices=request.segment_indices,
+        expected_snapshot=snapshot,
+    )
+    segments = extract_consistency_segments(
+        source, target, alignments=alignments, protected_segments=protected_segments
+    )
+    seg_by_index = {seg_item.index: seg_item for seg_item in segments}
+    plan = plan_consistency_propagation(
+        source,
+        target,
+        direction,
+        bound_request,
+        alignments=alignments,
+        personal_terms=personal_terms,
+        official_terms=official_index,
+        protected_segments=protected_segments,
+        document_revision=document_revision,
+        document_token=document_token,
+    )
+    already_matching = sum(1 for item in plan.skipped_segments if item.reason == "already_matches")
+    actionable_skipped = tuple(
+        item
+        for item in plan.skipped_segments
+        if item.reason not in ("already_matches", "not_applicable")
+    )
+    preview_items: list[ConsistencyPreviewItem] = []
+    if official_collision is None and collision_state == "checked" and not plan.truncated:
+        for patch in plan.patches:
+            seg_item = seg_by_index.get(patch.segment_index)
+            if seg_item is not None:
+                local_start = patch.doc_span.start - seg_item.target_start
+                local_end = patch.doc_span.end - seg_item.target_start
+                target_ctx = _context_excerpt(seg_item.target, local_start, local_end)
+                source_span = _locate_doc_span(seg_item.source_start, seg_item.source, request.source)
+                source_ctx = (
+                    _context_excerpt(
+                        seg_item.source,
+                        source_span.start - seg_item.source_start,
+                        source_span.end - seg_item.source_start,
+                    )
+                    if source_span is not None
+                    else _context_excerpt(seg_item.source, 0, len(seg_item.source))
+                )
+            else:
+                target_ctx = _context_excerpt(target, patch.doc_span.start, patch.doc_span.end)
+                source_span = None
+                source_ctx = ""
+            preview_items.append(ConsistencyPreviewItem(
+                patch=patch,
+                source_span=source_span,
+                target_context=target_ctx,
+                source_context=source_ctx,
+            ))
+    return ConsistencyPropagationPreview(
+        request=bound_request,
+        source_label=resolved_source,
+        target_label=resolved_target,
+        snapshot=snapshot,
+        items=tuple(preview_items),
+        skipped_segments=actionable_skipped,
+        already_matching_count=already_matching,
+        truncated=plan.truncated,
+        official_collision=official_collision,
+        collision_state=collision_state,
+        stale=False,
+        entry_id=request.entry_id,
+    )
+
+
+def post_apply_target_spans(
+    patches: Sequence[ConsistencySegmentPatch],
+) -> tuple[tuple[int, int, int], ...]:
+    """Return ``(segment_index, post_start, post_end)`` in the post-apply target."""
+    ordered = sorted(patches, key=lambda p: p.doc_span.start)
+    delta = 0
+    out: list[tuple[int, int, int]] = []
+    for patch in ordered:
+        post_start = patch.doc_span.start + delta
+        post_end = post_start + len(patch.replacement)
+        out.append((patch.segment_index, post_start, post_end))
+        delta += len(patch.replacement) - (patch.doc_span.end - patch.doc_span.start)
+    return tuple(out)
+
+
+def map_lqa_segments_to_review_pairs(
+    source: str,
+    target: str,
+    *,
+    applied_lqa_segments: Collection[int] = (),
+    applied_target_spans: Sequence[tuple[int, int]] = (),
+    alignments: Sequence[Mapping[str, Any]] | None = None,
+    pairs: Sequence[Any] | None = None,
+) -> tuple[int, ...]:
+    """Map changed LQA segment indices or post-apply target spans onto review pair indices."""
+    resolved_pairs = (
+        list(pairs)
+        if pairs is not None
+        else seg.pair_segments_with_gaps(source, target, alignments=alignments)[0]
+    )
+    if not resolved_pairs:
+        return ()
+    target_spans: list[tuple[int, int]] = [
+        (int(start), int(end)) for start, end in applied_target_spans
+    ]
+    if not target_spans and applied_lqa_segments:
+        wanted = set(applied_lqa_segments)
+        for seg_item in extract_consistency_segments(source, target, alignments=alignments):
+            if seg_item.index in wanted:
+                target_spans.append((seg_item.target_start, seg_item.target_end))
+    if not target_spans:
+        return ()
+    matched: set[int] = set()
+    for pair in resolved_pairs:
+        if pair.status != seg.STATUS_READY:
+            continue
+        p_start, p_end = pair.target.core_start, pair.target.core_end
+        for t_start, t_end in target_spans:
+            if t_start < t_end:
+                overlaps = t_start < p_end and p_start < t_end
+            else:
+                overlaps = p_start <= t_start <= p_end
+            if overlaps:
+                matched.add(int(pair.index))
+                break
+    return tuple(sorted(matched))
+
+
 def apply_consistency_patches_to_draft(
     source: str,
     target: str,
@@ -804,12 +1084,12 @@ def apply_consistency_patches_to_draft(
 ) -> ConsistencyAppliedDraft:
     """Apply non-overlapping target patches right-to-left while remapping explicit alignments."""
     if not patches:
-        return ConsistencyAppliedDraft(target, alignments, [], AlignmentRemap(alignments), 0, ())
+        return ConsistencyAppliedDraft(target, alignments, [], AlignmentRemap(alignments), 0, (), ())
     ordered = sorted(patches, key=lambda p: p.doc_span.start, reverse=True)
     current_target, current_alignments = target, alignments
     invalidated: list[dict[str, Any]] = []
     emptied: list[dict[str, Any]] = []
-    applied_segments: list[int] = []
+    applied_patches: list[ConsistencySegmentPatch] = []
     edits: list[tuple[str, int, int, int]] = []
     prev_start = len(target) + 1
     for patch in ordered:
@@ -824,11 +1104,11 @@ def apply_consistency_patches_to_draft(
         invalidated.extend(step_remap.invalidated)
         emptied.extend(step_remap.emptied_targets)
         edits.append(("target", start, end, len(patch.replacement)))
-        applied_segments.append(patch.segment_index)
+        applied_patches.append(patch)
         prev_start = start
-    if not applied_segments:
-        return ConsistencyAppliedDraft(target, alignments, [], AlignmentRemap(alignments), 0, ())
-    applied_segments.sort()
+    if not applied_patches:
+        return ConsistencyAppliedDraft(target, alignments, [], AlignmentRemap(alignments), 0, (), ())
+    applied_segments = sorted(p.segment_index for p in applied_patches)
     return ConsistencyAppliedDraft(
         target=current_target,
         alignments=current_alignments,
@@ -836,4 +1116,5 @@ def apply_consistency_patches_to_draft(
         remap=AlignmentRemap(current_alignments, tuple(invalidated), tuple(emptied)),
         applied_count=len(applied_segments),
         applied_segments=tuple(applied_segments),
+        post_target_spans=post_apply_target_spans(applied_patches),
     )

@@ -39,6 +39,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication
@@ -203,6 +205,30 @@ def _category_label(category: str) -> str:
     return _CATEGORY_LABELS.get(category, category)
 
 
+@dataclass(frozen=True)
+class ManuscriptLookupContext:
+    """Identity and return position captured when looking up a manuscript selection."""
+
+    document_token: int
+    document_path: str | None
+    document_revision: int
+    document_title: str
+    direction: str
+    side: str
+    query: str
+    source_lang: str | None = None
+    editor_view_state: dict[str, Any] | None = None
+
+
+def pair_for_direction(zh: str, en: str, direction: str) -> tuple[str, str]:
+    """Order an official ``(zh, en)`` pair into ``(source, target)`` for ``direction``."""
+    clean_zh = zh.strip()
+    clean_en = en.strip()
+    if direction == "zh":
+        return clean_en, clean_zh
+    return clean_zh, clean_en
+
+
 class TermsView(QWidget):
     """The term lookup area: one field, one button, one table."""
 
@@ -214,6 +240,11 @@ class TermsView(QWidget):
     # (source, direction) for the existing personal glossary dialog. Only
     # zh/en misses emit this; ja/ko never reach the glossary.
     personal_term_requested = Signal(str, str)
+    # Explicit adoption of one official row's complete (zh, en) pair plus its
+    # match_kind and optional ManuscriptLookupContext. Never carries ja/ko query.
+    candidate_pair_selected = Signal(str, str, str, object)
+    manuscript_return_requested = Signal(object)
+    manuscript_context_invalidated = Signal()
 
     def __init__(
         self,
@@ -249,8 +280,32 @@ class TermsView(QWidget):
         self._pending_items: list[tuple[str, str]] = []
         self._last_localized_result: LocalizedTermCandidatesResult | LocalizedTermsResult | None = None
         self._last_localized_has_exact = False
+        self._manuscript_context: ManuscriptLookupContext | None = None
 
         self.banner = Banner(self)
+
+        self.manuscript_context_bar = QFrame(self)
+        self.manuscript_context_bar.setObjectName("editorSurface")
+        ctx_layout = QHBoxLayout(self.manuscript_context_bar)
+        ctx_layout.setContentsMargins(10, 6, 10, 6)
+        ctx_layout.setSpacing(8)
+        self.manuscript_context_label = QLabel(self.manuscript_context_bar)
+        self.manuscript_context_label.setObjectName("secondaryText")
+        self.manuscript_context_label.setWordWrap(True)
+        self.manuscript_context_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        self.return_to_manuscript_button = QPushButton(
+            strings.TERMS_MANUSCRIPT_RETURN_BUTTON, self.manuscript_context_bar
+        )
+        self.return_to_manuscript_button.setObjectName("secondaryButton")
+        self.return_to_manuscript_button.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred
+        )
+        self.return_to_manuscript_button.clicked.connect(self._on_return_to_manuscript_clicked)
+        ctx_layout.addWidget(self.manuscript_context_label, 1)
+        ctx_layout.addWidget(self.return_to_manuscript_button)
+        self.manuscript_context_bar.setVisible(False)
 
         self.query_edit = QLineEdit(self)
         self.query_edit.setObjectName("searchField")
@@ -396,6 +451,11 @@ class TermsView(QWidget):
         self.detail_metadata = QLabel(self.detail_panel)
         self.detail_metadata.setObjectName("secondaryText")
         self.detail_metadata.setWordWrap(True)
+        self.detail_candidate_note = QLabel(strings.TERMS_ADOPT_PAIR_CANDIDATE_NOTE, self.detail_panel)
+        self.detail_candidate_note.setObjectName("noticeText")
+        self.detail_candidate_note.setWordWrap(True)
+        self.detail_candidate_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.detail_candidate_note.hide()
         self.copy_zh_button = QPushButton(strings.TERMS_COPY_ZH, self.detail_panel)
         self.copy_en_button = QPushButton(strings.TERMS_COPY_EN, self.detail_panel)
         self.copy_ja_button = QPushButton(strings.TERMS_COPY_JA, self.detail_panel)
@@ -419,11 +479,14 @@ class TermsView(QWidget):
         self.lookup_knowledge_button.setToolTip(strings.KNOWLEDGE_LOOKUP_FROM_TERM_TOOLTIP)
         self.lookup_knowledge_button.setEnabled(False)
         self.lookup_knowledge_button.clicked.connect(self._on_lookup_knowledge_for_selection)
-        # Two rows of two, and the knowledge lookup on its own row: five link
-        # buttons in one line did not fit the detail pane at 1.5x DPI or in a
-        # narrow window, and the pane scrolls vertically only. QFrame hosts (not
-        # bare QWidgets) because the stylesheet's base QWidget rule paints the
-        # canvas colour behind them.
+        self.adopt_pair_button = QPushButton(strings.TERMS_ADOPT_PAIR_BUTTON, self.detail_panel)
+        self.adopt_pair_button.setObjectName("secondaryButton")
+        self.adopt_pair_button.setToolTip(strings.TERMS_ADOPT_PAIR_TOOLTIP)
+        self.adopt_pair_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.adopt_pair_button.setEnabled(False)
+        self.adopt_pair_button.clicked.connect(self._on_adopt_pair_clicked)
+        # Two rows of two, and the knowledge/adopt actions on their own rows:
+        # packing buttons into one line does not fit at 1.5x DPI.
         self.copy_actions_host = QFrame(self.detail_panel)
         self.copy_actions_host.setObjectName("termCopyActions")
         copy_grid = QGridLayout(self.copy_actions_host)
@@ -435,6 +498,12 @@ class TermsView(QWidget):
         copy_grid.addWidget(self.copy_ja_button, 1, 0)
         copy_grid.addWidget(self.copy_ko_button, 1, 1)
         copy_grid.setColumnStretch(2, 1)
+        self.adopt_actions_host = QFrame(self.detail_panel)
+        self.adopt_actions_host.setObjectName("termAdoptActions")
+        adopt_row = QHBoxLayout(self.adopt_actions_host)
+        adopt_row.setContentsMargins(0, 0, 0, 0)
+        adopt_row.addWidget(self.adopt_pair_button)
+        adopt_row.addStretch(1)
         self.knowledge_actions_host = QFrame(self.detail_panel)
         self.knowledge_actions_host.setObjectName("termKnowledgeActions")
         knowledge_row = QHBoxLayout(self.knowledge_actions_host)
@@ -457,7 +526,9 @@ class TermsView(QWidget):
         detail_layout.addWidget(self.detail_ko)
         detail_layout.addSpacing(10)
         detail_layout.addWidget(self.detail_metadata)
+        detail_layout.addWidget(self.detail_candidate_note)
         detail_layout.addWidget(self.copy_actions_host)
+        detail_layout.addWidget(self.adopt_actions_host)
         detail_layout.addWidget(self.knowledge_actions_host)
         detail_layout.addWidget(self.knowledge_panel)
         detail_layout.addStretch(1)
@@ -580,6 +651,7 @@ class TermsView(QWidget):
         layout.setSpacing(8)
         layout.addWidget(title)
         layout.addWidget(self.banner)
+        layout.addWidget(self.manuscript_context_bar)
         layout.addLayout(search_row)
         layout.addWidget(self.field_error)
         layout.addWidget(self.progress)
@@ -1140,6 +1212,13 @@ class TermsView(QWidget):
         ko_surface = match.surface("ko") if isinstance(match, LocalizedTermMatch) else None
         self.copy_ja_button.setEnabled(ja_surface is not None)
         self.copy_ko_button.setEnabled(ko_surface is not None)
+        has_zh_en = match is not None and bool(str(match.zh or "").strip()) and bool(str(match.en or "").strip())
+        self.adopt_pair_button.setEnabled(has_zh_en)
+        show_candidate_note = (
+            isinstance(match, LocalizedTermCandidateMatch)
+            and _localized_match_kind(match) != "exact"
+        )
+        self.detail_candidate_note.setVisible(show_candidate_note)
         self.lookup_knowledge_button.setEnabled(
             match is not None
             and self._api_client.is_configured
@@ -1182,6 +1261,72 @@ class TermsView(QWidget):
         if not query:
             return
         self.knowledge_panel.prefill(query, expand=True, submit=True)
+
+    @property
+    def manuscript_context(self) -> ManuscriptLookupContext | None:
+        return self._manuscript_context
+
+    def begin_manuscript_lookup(self, context: ManuscriptLookupContext, *, auto_search: bool = True) -> None:
+        """Start a term lookup tied to one manuscript identity and return position."""
+        self._manuscript_context = context
+        direction_text = (
+            strings.TERMBASE_DIRECTION_ZH if context.direction == "zh" else strings.TERMBASE_DIRECTION_EN
+        )
+        self.manuscript_context_label.setText(
+            strings.TERMS_MANUSCRIPT_CONTEXT_LABEL.format(
+                title=context.document_title,
+                direction=direction_text,
+            )
+        )
+        self.manuscript_context_bar.setVisible(True)
+        index = self.source_lang_selector.findData(context.source_lang)
+        if index >= 0 and self.source_lang_selector.currentIndex() != index:
+            self.source_lang_selector.setCurrentIndex(index)
+        self.query_edit.setText(context.query)
+        self.query_edit.setFocus()
+        if auto_search and context.query.strip():
+            self._on_search_clicked()
+
+    def clear_manuscript_context(self) -> None:
+        """Drop active manuscript lookup context without emitting invalidation."""
+        self._manuscript_context = None
+        self.manuscript_context_bar.setVisible(False)
+        self.manuscript_context_label.clear()
+
+    def invalidate_manuscript_context(self) -> None:
+        """Drop active manuscript return callback after error, cancellation or document switch."""
+        if self._manuscript_context is None:
+            return
+        self._manuscript_context = None
+        self.manuscript_context_bar.setVisible(False)
+        self.manuscript_context_label.clear()
+        self.manuscript_context_invalidated.emit()
+
+    def _on_return_to_manuscript_clicked(self) -> None:
+        ctx = self._manuscript_context
+        self.clear_manuscript_context()
+        if ctx is not None:
+            self.manuscript_return_requested.emit(ctx)
+
+    def _on_adopt_pair_clicked(self) -> None:
+        """Explicitly adopt the selected row's complete zh/en pair (never ja/ko query)."""
+        selected = self.table.selectionModel().selectedRows()
+        row = selected[0].row() if selected else -1
+        if not 0 <= row < len(self._matches):
+            return
+        match = self._matches[row]
+        zh = str(getattr(match, "zh", "") or "").strip()
+        en = str(getattr(match, "en", "") or "").strip()
+        if not zh or not en:
+            return
+        match_kind = (
+            _localized_match_kind(match)
+            if isinstance(match, LocalizedTermMatch)
+            else str(getattr(match, "reason", "exact") or "exact")
+        )
+        ctx = self._manuscript_context
+        self.clear_manuscript_context()
+        self.candidate_pair_selected.emit(zh, en, match_kind, ctx)
 
     def set_capabilities(self, capabilities: frozenset[str] | None) -> None:
         self._capabilities = capabilities
@@ -1370,6 +1515,7 @@ class TermsView(QWidget):
 
     def _render_error(self, exc: ClientError) -> None:
         """Put a failed search where its own error code says it belongs."""
+        self.invalidate_manuscript_context()
         presentation = presentation_for(exc.code)
         # The rows on screen answered the PREVIOUS query and this one has no
         # answer at all, so they are taken down before anything else is drawn.
@@ -1656,6 +1802,7 @@ class TermsView(QWidget):
         # longer has any machinery to defend against. Leaving it set means the
         # in-flight guard refuses that submit, which is what main did too.
         self._bump_request_generation()
+        self.invalidate_manuscript_context()
         if self._task is not None and not self._task.done():
             self._task.cancel()
         self.progress.stop()

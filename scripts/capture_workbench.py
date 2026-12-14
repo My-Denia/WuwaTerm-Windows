@@ -745,6 +745,105 @@ def _srt_subtitle_qa_clean():
     return _srt_qa_window(SRT_QA_CLEAN_SOURCE, SRT_QA_CLEAN_TARGET)
 
 
+def _term_correction_preview():
+    """Unified patch preview in ConsistencyLqaCard with checked rows and skipped reasons."""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QScrollArea
+    from wuwaterm_client.manuscript import paragraph_hash
+
+    window = _window(_Server(False))
+    view = window.manuscript_view
+    src = "\n\n".join([
+        "主C：第一段爆发轴起手，注意切人时机。",
+        "主C：第二段衔接协奏技能，保持输出覆盖。",
+        "主C：第三段受保护人工定稿，禁止自动覆盖。",
+        "另外需要注意主C在长轴里的能量循环。",
+    ])
+    tgt = "\n\n".join([
+        "Carry: Open the first burst window and watch the swap timing.",
+        "Carry: Chain the Outro Skill to keep damage uptime.",
+        "Carry: Locked human final wording in paragraph three.",
+        "Also watch energy cycling across the longer rotation.",
+    ])
+    value = empty_workfile()
+    value.update(source=src, target=tgt, direction="en")
+    value["paragraph_protection"] = [{
+        "target_index": 2,
+        "target_hash": paragraph_hash("Carry: Locked human final wording in paragraph three."),
+        "origin": "manual",
+        "source_hash": None,
+        "direction": None,
+    }]
+    view._replace_document(value, None)
+    view._termbase_store.reset()
+    entry = view._termbase_store.add(
+        source="主C", target="main DPS", direction="en", kind="preferred_term"
+    )
+    view._open_termbase_entry_preview(entry, expected_document_token=view.document_token)
+    view._saved_payload = dict(view._payload)
+    QApplication.processEvents()
+    scroll = view.inspector.findChild(QScrollArea)
+    if scroll is not None:
+        top = view.consistency_card.mapTo(scroll.widget(), QPoint(0, 0)).y()
+        scroll.verticalScrollBar().setValue(max(0, top - 12))
+        QApplication.processEvents()
+    return window
+
+
+def _term_correction_applied_review():
+    """Post-apply state: applied summary, remaining LQA item, and on-demand scoped review button."""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QScrollArea
+
+    window = _term_correction_preview()
+    view = window.manuscript_view
+    # Uncheck paragraph 2 (index 1) so one remaining drift item stays visible alongside the review CTA.
+    if 1 in view.consistency_card._preview_checkboxes:
+        view.consistency_card._preview_checkboxes[1].setChecked(False)
+    view.consistency_card.preview_apply_button.click()
+    view._saved_payload = dict(view._payload)
+    QApplication.processEvents()
+    scroll = view.inspector.findChild(QScrollArea)
+    if scroll is not None:
+        top = view.consistency_card.mapTo(scroll.widget(), QPoint(0, 0)).y()
+        scroll.verticalScrollBar().setValue(max(0, top - 12))
+        QApplication.processEvents()
+    return window
+
+
+def _terms_localized_manuscript_adopt():
+    """Four-language lookup started from a manuscript selection with return bar and pair adoption."""
+    from wuwaterm_client.localized_terms import (
+        CAPABILITY_LOCALIZED_TERMS,
+        CAPABILITY_LOCALIZED_TERMS_CANDIDATES,
+    )
+    from wuwaterm_client.ui.terms_view import ManuscriptLookupContext
+
+    window = _window(_Server(False))
+    window._setup_dismissed = True
+    window._refresh_setup_card()
+    view = window.terms_view
+    view.set_capabilities(
+        frozenset({CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES})
+    )
+    ctx = ManuscriptLookupContext(
+        document_token=window.manuscript_view.document_token,
+        document_path=None,
+        document_revision=0,
+        document_title="未命名稿件",
+        direction="en",
+        side="source",
+        query="回音",
+        source_lang="zh",
+    )
+    view.begin_manuscript_lookup(ctx, auto_search=False)
+    view._render_localized_result(_candidate_localized_result())
+    window.show_page(main_window_module.PAGE_TERMS)
+    QApplication.processEvents()
+    view.detail_scroll.verticalScrollBar().setValue(view.detail_scroll.verticalScrollBar().maximum())
+    return window
+
+
 def _states(semantic: bool):
     """(name, builder) pairs; each builder returns a window ready to grab."""
     long_source = "\n\n".join([SOURCE] * 24)
@@ -957,7 +1056,10 @@ def _states(semantic: bool):
                 ("16-terms-localized-candidates", _terms_localized_candidates),
                 ("17-terms-localized-pending-review", _terms_localized_pending_review),
                 ("18-srt-subtitle-qa-warnings", _srt_subtitle_qa_warnings),
-                ("19-srt-subtitle-qa-clean", _srt_subtitle_qa_clean)]
+                ("19-srt-subtitle-qa-clean", _srt_subtitle_qa_clean),
+                ("20-term-correction-preview", _term_correction_preview),
+                ("21-term-correction-applied-review", _term_correction_applied_review),
+                ("22-terms-localized-manuscript-adopt", _terms_localized_manuscript_adopt)]
     else:
         states = [("04-terms", terms), ("05-semantic-issue", semantic_issue),
                   ("06-quota-paused", quota), ("07-segments", segments),

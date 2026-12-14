@@ -206,3 +206,106 @@ def test_protected_segments_are_skipped_by_propagation() -> None:
     assert ctrl.edits.payload["target"] == (
         "Yangyang: Look over here.\n\nYanyang: Follow me.\n\nYangyang: Wait for me."
     )
+
+
+def test_explicit_cross_paragraph_alignment_maps_protected_target_paragraphs_accurately() -> None:
+    """When explicit alignment 0 spans target P0+P1 and P1 is protected, alignment 0 is protected
+    while alignment 1 (mapped to unprotected P2) stays applicable."""
+    src = "主C：第一段。\n\n主C：第二段。"
+    tgt = "Carry: Line zero.\n\nProtected line one.\n\nCarry: Line two."
+    p0_end = len("Carry: Line zero.")
+    p1_end = tgt.index("\n\nCarry: Line two.")
+    p2_start = tgt.index("Carry: Line two.")
+    alignments = [
+        {
+            "source": {"start": 0, "end": len("主C：第一段。"), "text": "主C：第一段。"},
+            "target": {"start": 0, "end": p1_end, "text": tgt[0:p1_end]},
+        },
+        {
+            "source": {"start": src.index("主C：第二段。"), "end": len(src), "text": "主C：第二段。"},
+            "target": {"start": p2_start, "end": len(tgt), "text": tgt[p2_start:]},
+        },
+    ]
+    assert p0_end < p1_end < p2_start
+
+    rule = clqa.PersonalTermRule(
+        id="tb-1", source="主C", target="main DPS", direction="en", kind="preferred_term"
+    )
+    segments = clqa.extract_consistency_segments(
+        src, tgt, alignments=alignments, protected_segments={1}
+    )
+    assert [(s.index, s.protected) for s in segments] == [(0, True), (1, False)]
+
+    ctrl = _controller(src, tgt, "en")
+    ctrl.payload["alignments"] = alignments
+    req = clqa.ConsistencyPropagationRequest(
+        kind="personal_glossary_drift",
+        source="主C",
+        entry_id="tb-1",
+        raw_target="main DPS",
+        expected_target="main DPS",
+        entry_kind="preferred_term",
+    )
+    preview = ctrl.preview_consistency_fix(
+        req, personal_terms=[rule], protected_segments={1}, document_token=1
+    )
+    assert preview is not None
+    assert [item.patch.segment_index for item in preview.items] == [1]
+    assert any(s.segment_index == 0 and s.reason == "protected" for s in preview.skipped_segments)
+    assert not any(s.reason == "ignored" for s in preview.skipped_segments)
+
+    # Attempting to expand selection to protected segment 0 is rejected without touching draft.
+    res_bad, out_bad = ctrl.apply_consistency_preview(
+        preview, (0, 1), personal_terms=[rule], protected_segments={1}, document_token=1
+    )
+    assert res_bad.applied == 0 and not out_bad.committed and not ctrl.can_undo()
+
+    # Applying only the checked applicable segment 1 updates P2 and preserves P0+P1.
+    res_ok, out_ok = ctrl.apply_consistency_preview(
+        preview, (1,), personal_terms=[rule], protected_segments={1}, document_token=1
+    )
+    assert res_ok.applied == 1 and res_ok.applied_segments == (1,) and out_ok.committed
+    assert "Carry: Line zero.\n\nProtected line one." in ctrl.payload["target"]
+    assert "main DPS: Line two." in ctrl.payload["target"]
+
+
+def test_map_lqa_segments_to_review_pairs_and_truncated_preview_blocks_apply() -> None:
+    """Short paragraphs that collapse into fewer segmentation pairs map accurately, and >512 segments truncate."""
+    # 12 short paragraphs fit into 1 segmentation pair in short mode.
+    src_12 = "\n\n".join(f"主C：段落 {i}。" for i in range(12))
+    tgt_12 = "\n\n".join(f"Carry: Para {i}." for i in range(12))
+    mapped = clqa.map_lqa_segments_to_review_pairs(
+        src_12, tgt_12, applied_lqa_segments=(1, 4, 9)
+    )
+    assert mapped == (0,)
+
+    # Long paragraphs (>1800 chars total across chunks) map only the touched review pairs.
+    filler_s = "这是一段用于测试分段映射的较长正文内容，保证该段落独立成段。" * 40
+    filler_t = "This is a long paragraph body used to force separate review segments. " * 25
+    long_src = "\n\n".join(f"主C：{i} {filler_s}" for i in range(4))
+    long_tgt = "\n\n".join(f"Carry: {i} {filler_t}" for i in range(4))
+    long_mapped = clqa.map_lqa_segments_to_review_pairs(
+        long_src, long_tgt, applied_lqa_segments=(1, 3)
+    )
+    assert len(long_mapped) == 2
+    assert 0 not in long_mapped
+
+    # >512 segments triggers truncation and disables apply cleanly.
+    src_515 = "\n\n".join(f"主C：第{i}句。" for i in range(515))
+    tgt_515 = "\n\n".join(f"Carry: Line {i}." for i in range(515))
+    rule = clqa.PersonalTermRule(
+        id="tb-1", source="主C", target="main DPS", direction="en", kind="preferred_term"
+    )
+    ctrl = _controller(src_515, tgt_515, "en")
+    req = clqa.ConsistencyPropagationRequest(
+        kind="personal_glossary_drift",
+        source="主C",
+        entry_id="tb-1",
+        raw_target="main DPS",
+        expected_target="main DPS",
+        entry_kind="preferred_term",
+    )
+    preview = ctrl.preview_consistency_fix(req, personal_terms=[rule], document_token=1)
+    assert preview is not None and preview.truncated is True and preview.items == ()
+    res, outcome = ctrl.apply_consistency_preview(preview, (0,), personal_terms=[rule], document_token=1)
+    assert res.applied == 0 and res.truncated is True and not outcome.committed and not ctrl.can_undo()

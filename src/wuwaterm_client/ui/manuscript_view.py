@@ -96,7 +96,13 @@ from ..services.workspace_io import (
     structured_error_text,
 )
 from .. import targeted_review as tr
-from ..termbase import TermPromotionCandidate, TermbaseError, TermbaseStore, extract_term_promotion_candidate
+from ..termbase import (
+    TermPromotionCandidate,
+    TermbaseEntry,
+    TermbaseError,
+    TermbaseStore,
+    extract_term_promotion_candidate,
+)
 from . import review_states
 from .components import Banner, ChevronComboBox
 from .entity_profiles_dialog import EntityProfilesDialog
@@ -127,6 +133,7 @@ from .scroll_sync import ScrollSync
 from .structured_columns_dialog import StructuredColumnsDialog
 from .term_report_view import TermReportMixin
 from .termbase_dialog import MyTermsPanel, TermbaseDialog, refusal_text as termbase_refusal_text
+from .terms_view import ManuscriptLookupContext
 from .tm_dialog import TranslationMemoryDialog, refusal_text as tm_refusal_text
 from .tm_panel import ActiveSegment, ReuseSummary, TranslationMemoryPanel, stale_labels
 # Re-exported: the adapter is the view's ``document_controller.WorkbenchHost``,
@@ -172,6 +179,7 @@ class ManuscriptView(TermReportMixin, QWidget):
 
     documentChanged = Signal()
     lookup_requested = Signal(str)
+    manuscript_lookup_requested = Signal(object)
     # File continuity: the owner of the config (MainWindow) keeps the recent
     # list; the view only reports. `documentLeaving` fires after the discard
     # was settled and before the old document is replaced, so work_position()
@@ -376,8 +384,13 @@ class ManuscriptView(TermReportMixin, QWidget):
         # one keystroke rebuilds the same rows once, not twice.
         self._semantic_refresh_seq = 0
         self._lookup_official_matches: tuple = ()
+        self._document_token: int = 1
         self._consistency_scan: clqa.ConsistencyScanResult = clqa.EMPTY_CONSISTENCY_SCAN
         self._consistency_feedback: str = ""
+        self._active_consistency_preview: clqa.ConsistencyPropagationPreview | None = None
+        self._last_applied_review_segments: tuple[int, ...] = ()
+        self._last_applied_revision: int | None = None
+        self._last_applied_doc_token: int | None = None
         self._official_collision_revision: str | None = None
         self._official_collision_cache: dict[tuple[str, str], clqa.KnownOfficialTerm | None] = {}
         self._official_collision_pending: set[tuple[str, str]] = set()
@@ -390,8 +403,25 @@ class ManuscriptView(TermReportMixin, QWidget):
 
     def _build_editors(self) -> None:
         """The two texts, their scroll pairing and the caret-follow timer."""
-        self.source_edit = LosslessEditor(self, promote_label=strings.TERMBASE_PROMOTE_BUTTON)
-        self.target_edit = LosslessEditor(self, promote_label=strings.TERMBASE_PROMOTE_BUTTON)
+        lookup_options = (
+            (strings.MANUSCRIPT_LOOKUP_OFFICIAL_SMART, None),
+            (strings.MANUSCRIPT_LOOKUP_OFFICIAL_LANG.format(lang=strings.TERMS_COLUMN_ZH), "zh"),
+            (strings.MANUSCRIPT_LOOKUP_OFFICIAL_LANG.format(lang=strings.TERMS_COLUMN_EN), "en"),
+            (strings.MANUSCRIPT_LOOKUP_OFFICIAL_LANG.format(lang=strings.TERMS_COLUMN_JA), "ja"),
+            (strings.MANUSCRIPT_LOOKUP_OFFICIAL_LANG.format(lang=strings.TERMS_COLUMN_KO), "ko"),
+        )
+        self.source_edit = LosslessEditor(
+            self,
+            promote_label=strings.TERMBASE_PROMOTE_BUTTON,
+            lookup_label=strings.MANUSCRIPT_LOOKUP_OFFICIAL,
+            lookup_options=lookup_options,
+        )
+        self.target_edit = LosslessEditor(
+            self,
+            promote_label=strings.TERMBASE_PROMOTE_BUTTON,
+            lookup_label=strings.MANUSCRIPT_LOOKUP_OFFICIAL,
+            lookup_options=lookup_options,
+        )
         self.source_edit.setPlaceholderText(strings.MANUSCRIPT_SOURCE_PLACEHOLDER)
         self.target_edit.setPlaceholderText(strings.MANUSCRIPT_TARGET_PLACEHOLDER)
         self.target_edit.side = "target"
@@ -420,6 +450,9 @@ class ManuscriptView(TermReportMixin, QWidget):
             editor.filesDropped.connect(self._files_dropped)
             editor.focused.connect(lambda e=editor: setattr(self, "_last_side", e.side))
             editor.promoteRequested.connect(lambda e=editor: self._promote_from_editor(e.side))
+            editor.lookupRequested.connect(
+                lambda lang, e=editor: self.lookup_selection_in_terms(side=e.side, source_lang=lang)
+            )
             editor.rawChanged.connect(lambda side="source" if editor is self.source_edit else "target",
                                       e=editor: self._on_edit(edit=(side, *e.last_edit)))
             editor.undoRequested.connect(self._undo_replace)
@@ -3424,6 +3457,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._update_tracks()
         self._update_semantic_actions()
         self._render_semantic_progress()
+        self._sync_review_changed_button()
         self._schedule_recovery_save()
 
     def _render_review_state(self) -> None:
@@ -3498,8 +3532,13 @@ class ManuscriptView(TermReportMixin, QWidget):
         """
         self._hide_tm_promote_bar()
         self._consistency_feedback = ""
+        self._last_applied_review_segments = ()
+        self._last_applied_revision = None
+        self._last_applied_doc_token = None
         if hasattr(self, "consistency_card"):
             self.consistency_card.invalidate_actions()
+            self._active_consistency_preview = self.consistency_card._active_preview
+            self.consistency_card.set_review_changed_action(0, enabled=False, on_click=None)
         srt_draft = (
             self._workspace.structured is not None
             and self._workspace.structured.kind == "srt"
@@ -4356,6 +4395,59 @@ class ManuscriptView(TermReportMixin, QWidget):
     def _official_collision_state(self, source: str, direction: str) -> str:
         return self._collision_entry_state(source, direction)
 
+    @property
+    def document_token(self) -> int:
+        return self._document_token
+
+    def lookup_selection_in_terms(self, *, side: str | None = None, source_lang: str | None = None) -> bool:
+        """Open official term lookup for the current editor selection with return context."""
+        if not self._input_ready():
+            return False
+        resolved_side = side if side in ("source", "target") else (
+            self._last_side if self._last_side in ("source", "target") else "source"
+        )
+        primary = self.source_edit if resolved_side == "source" else self.target_edit
+        other_side = "target" if resolved_side == "source" else "source"
+        secondary = self.target_edit if resolved_side == "source" else self.source_edit
+        selected = primary.selected_raw_text().strip()
+        if not selected:
+            selected = secondary.selected_raw_text().strip()
+            if selected:
+                resolved_side = other_side
+        if not selected:
+            self.status_label.setText(strings.MANUSCRIPT_LOOKUP_NO_SELECTION)
+            return False
+        context = ManuscriptLookupContext(
+            document_token=self._document_token,
+            document_path=str(self.document_path) if self.document_path is not None else None,
+            document_revision=self._controller.document_revision,
+            document_title=self.document_title,
+            direction=str(self._payload.get("direction") or "en"),
+            side=resolved_side,
+            query=selected,
+            source_lang=source_lang,
+            editor_view_state=self._editor_state(),
+        )
+        self.manuscript_lookup_requested.emit(context)
+        return True
+
+    def matches_lookup_context(self, context: ManuscriptLookupContext) -> bool:
+        current_path = str(self.document_path) if self.document_path is not None else None
+        return (
+            context.document_token == self._document_token
+            and context.document_path == current_path
+        )
+
+    def restore_lookup_view_state(self, context: ManuscriptLookupContext) -> None:
+        if self.matches_lookup_context(context) and context.editor_view_state is not None:
+            self._restore_editor_state(context.editor_view_state)
+
+    def _current_protected_segments(self) -> set[int]:
+        return protected_paragraph_indices(
+            self._payload.get("paragraph_protection"),
+            self._payload["target"],
+        )
+
     def _current_consistency_snapshot(self) -> clqa.ConsistencyDraftSnapshot:
         return clqa.make_draft_snapshot(
             self._payload["source"],
@@ -4363,6 +4455,8 @@ class ManuscriptView(TermReportMixin, QWidget):
             str(self._payload.get("direction") or ""),
             self._payload.get("alignments"),
             document_revision=self._controller.document_revision,
+            document_token=self._document_token,
+            protected_segments=self._current_protected_segments(),
         )
 
     def _has_personal_rule_for_source(self, source: str, direction: str, personal_entries) -> bool:
@@ -4502,6 +4596,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         if official is None:
             official = self._collect_official_terms(personal_entries, schedule=schedule_lookup)
         direction = self._payload.get("direction")
+        protected = self._current_protected_segments()
         if direction not in ("en", "zh"):
             scan = clqa.EMPTY_CONSISTENCY_SCAN
         else:
@@ -4512,6 +4607,7 @@ class ManuscriptView(TermReportMixin, QWidget):
                 alignments=self._payload.get("alignments"),
                 personal_terms=personal_entries,
                 official_terms=official,
+                protected_segments=protected,
             )
         self._consistency_scan = scan
         snapshot = self._current_consistency_snapshot()
@@ -4528,7 +4624,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         )
         self.consistency_card.render_scan(
             scan,
-            on_unify=self._propagate_consistency,
+            on_unify=self._open_consistency_preview,
             on_jump=self._jump_to_span,
             feedback_text=self._consistency_feedback,
             enabled=not self._translating(),
@@ -4538,6 +4634,8 @@ class ManuscriptView(TermReportMixin, QWidget):
             on_retry_collision=self.retry_official_collision_check,
             draft_snapshot=snapshot,
         )
+        self._sync_review_changed_button()
+        self._sync_active_consistency_preview(personal_entries=personal_entries, official=official)
 
     def _jump_to_span(
         self, source_span: clqa.DocSpan | Mapping[str, Any] | None,
@@ -4716,6 +4814,408 @@ class ManuscriptView(TermReportMixin, QWidget):
             for index, parts in sorted(notes.items())
         }
 
+    def _collision_gate_state_for_request(
+        self,
+        request: clqa.ConsistencyPropagationRequest,
+        direction: str,
+        personal_entries,
+        official: clqa.OfficialTermIndex,
+    ) -> str:
+        if direction not in ("en", "zh"):
+            return "checked"
+        if clqa.find_official_term_collision(request.source, direction, official) is not None:
+            return "checked"
+        needs_collision_gate = (
+            request.kind == "personal_glossary_drift"
+            or self._has_personal_rule_for_source(request.source, direction, personal_entries)
+        )
+        if not needs_collision_gate:
+            return "checked"
+        state = self._official_collision_state(request.source, direction)
+        if state == "unscheduled":
+            self._collect_official_terms(personal_entries, schedule=True)
+            state = self._official_collision_state(request.source, direction)
+        return state
+
+    def _entry_still_matches_preview(
+        self,
+        preview: clqa.ConsistencyPropagationPreview,
+        personal_entries,
+    ) -> bool:
+        req = preview.request
+        if req.kind != "personal_glossary_drift":
+            return True
+        req_skey = clqa._source_key(req.source)
+        for entry in personal_entries or ():
+            if entry.get("direction") != preview.snapshot.direction:
+                continue
+            if req.entry_id and entry.get("id") != req.entry_id:
+                continue
+            if clqa._source_key(str(entry.get("source") or "")) != req_skey:
+                continue
+            kind = entry.get("kind")
+            raw_target = str(entry.get("target") or "").strip()
+            expected = str(entry.get("source") or "").strip() if kind == "do_not_translate" else raw_target
+            if kind == req.entry_kind and expected == req.expected_target:
+                return True
+        return False
+
+    def _sync_review_changed_button(self) -> None:
+        if not hasattr(self, "consistency_card"):
+            return
+        valid = (
+            bool(self._last_applied_review_segments)
+            and self._last_applied_doc_token == self._document_token
+            and self._last_applied_revision == self._controller.document_revision
+        )
+        if not valid:
+            self._last_applied_review_segments = ()
+            self._last_applied_revision = None
+            self._last_applied_doc_token = None
+            self.consistency_card.set_review_changed_action(0, enabled=False, on_click=None)
+            return
+        can_review = bool(self._api_client.is_configured and not self._busy())
+        tooltip = (
+            strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_TOOLTIP.format(n=len(self._last_applied_review_segments))
+            if self._api_client.is_configured
+            else strings.TOOLTIP_NEEDS_ENDPOINT
+        )
+        self.consistency_card.set_review_changed_action(
+            len(self._last_applied_review_segments),
+            enabled=can_review,
+            on_click=self._review_last_applied_consistency_segments,
+            tooltip=tooltip,
+        )
+
+    def _sync_active_consistency_preview(
+        self,
+        *,
+        personal_entries,
+        official: clqa.OfficialTermIndex,
+    ) -> None:
+        preview = self._active_consistency_preview
+        if preview is None or not hasattr(self, "consistency_card"):
+            return
+        current_snapshot = self._current_consistency_snapshot()
+        if preview.stale or current_snapshot != preview.snapshot or not self._entry_still_matches_preview(
+            preview, personal_entries
+        ):
+            self.consistency_card.mark_preview_stale()
+            self._active_consistency_preview = self.consistency_card._active_preview
+            return
+        unchecked = self.consistency_card.unchecked_preview_segments()
+        direction = self._payload.get("direction")
+        if direction not in ("en", "zh"):
+            return
+        collision_state = self._collision_gate_state_for_request(
+            preview.request, direction, personal_entries, official
+        )
+        refreshed = self._controller.preview_consistency_fix(
+            preview.request,
+            source_label=preview.source_label,
+            target_label=preview.target_label,
+            personal_terms=personal_entries,
+            official_terms=official,
+            protected_segments=self._current_protected_segments(),
+            document_token=self._document_token,
+            collision_state=collision_state,
+        )
+        if refreshed is not None:
+            self._active_consistency_preview = refreshed
+            self.consistency_card.render_preview(
+                refreshed,
+                enabled=not self._translating(),
+                on_apply=self._apply_active_consistency_preview,
+                on_recheck=self._recheck_active_consistency_preview,
+                on_cancel=self._cancel_active_consistency_preview,
+                on_jump=self._jump_to_span,
+                on_goto_official=lambda s=refreshed.source_label: self._goto_official_term_finding(s),
+                unchecked_segments=unchecked,
+            )
+
+    def _open_consistency_preview(
+        self,
+        request: clqa.ConsistencyPropagationRequest,
+        source_label: str,
+        target_label: str,
+        *,
+        unchecked_segments: Collection[int] = (),
+    ) -> clqa.ConsistencyPropagationPreview | None:
+        if not self._input_ready() or self._translating():
+            return None
+        current_snapshot = self._current_consistency_snapshot()
+        if request.expected_snapshot is not None and request.expected_snapshot != current_snapshot:
+            feedback = strings.MANUSCRIPT_CONSISTENCY_STALE
+            self._consistency_feedback = feedback
+            self._refresh_consistency_lqa(schedule_lookup=False)
+            self.status_label.setText(feedback)
+            return None
+        personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
+        official = self._collect_official_terms(personal_entries)
+        direction = self._payload.get("direction")
+        if direction not in ("en", "zh"):
+            return None
+        collision_state = self._collision_gate_state_for_request(
+            request, direction, personal_entries, official
+        )
+        protected = self._current_protected_segments()
+        preview = self._controller.preview_consistency_fix(
+            request,
+            source_label=source_label,
+            target_label=target_label,
+            personal_terms=personal_entries,
+            official_terms=official,
+            protected_segments=protected,
+            document_token=self._document_token,
+            collision_state=collision_state,
+        )
+        if preview is None:
+            return None
+        notice_override = ""
+        if request.kind == "personal_glossary_drift" and request.entry_kind == "avoid":
+            notice_override = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_AVOID_BLOCK.format(source=source_label)
+        self._active_consistency_preview = preview
+        self._inspector_requested = True
+        self.inspector.show()
+        self._update_inspector_button()
+        self.consistency_card.render_preview(
+            preview,
+            enabled=not self._translating(),
+            on_apply=self._apply_active_consistency_preview,
+            on_recheck=self._recheck_active_consistency_preview,
+            on_cancel=self._cancel_active_consistency_preview,
+            on_jump=self._jump_to_span,
+            on_goto_official=lambda s=preview.source_label: self._goto_official_term_finding(s),
+            unchecked_segments=unchecked_segments,
+            notice_override=notice_override,
+        )
+        if preview.official_collision is not None:
+            self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=source_label))
+        elif preview.truncated:
+            self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_TRUNCATED)
+        elif preview.collision_state in ("checking", "unscheduled"):
+            self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.format(source=source_label))
+        elif preview.collision_state == "failed":
+            self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=source_label))
+        return preview
+
+    def _open_termbase_entry_preview(
+        self,
+        entry: TermbaseEntry,
+        *,
+        expected_document_token: int | None = None,
+    ) -> clqa.ConsistencyPropagationPreview | None:
+        if expected_document_token is not None and expected_document_token != self._document_token:
+            return None
+        direction = self._payload.get("direction")
+        if entry.get("direction") != direction or direction not in ("en", "zh"):
+            feedback = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_DIRECTION_MISMATCH
+            self._consistency_feedback = feedback
+            self._refresh_consistency_lqa(schedule_lookup=False)
+            self.status_label.setText(feedback)
+            return None
+        source = str(entry.get("source") or "").strip()
+        raw_target = str(entry.get("target") or "").strip()
+        kind = entry.get("kind") or "preferred_term"
+        expected_target = source if kind == "do_not_translate" else raw_target
+        request = clqa.ConsistencyPropagationRequest(
+            kind="personal_glossary_drift",
+            source=source,
+            entry_id=str(entry.get("id") or ""),
+            raw_target=raw_target,
+            expected_target=expected_target,
+            entry_kind=kind,  # type: ignore[arg-type]
+            segment_indices=None,
+            expected_snapshot=self._current_consistency_snapshot(),
+        )
+        return self._open_consistency_preview(request, source, expected_target)
+
+    def _recheck_active_consistency_preview(self) -> None:
+        preview = self._active_consistency_preview
+        if preview is None or not self._input_ready() or self._translating():
+            return
+        direction = self._payload.get("direction")
+        if direction in ("en", "zh"):
+            state = self._official_collision_state(preview.request.source, direction)
+            if state == "failed":
+                self.retry_official_collision_check(preview.request.source)
+        fresh_request = clqa.ConsistencyPropagationRequest(
+            kind=preview.request.kind,
+            source=preview.request.source,
+            chosen_target=preview.request.chosen_target,
+            entry_id=preview.request.entry_id,
+            raw_target=preview.request.raw_target,
+            expected_target=preview.request.expected_target,
+            entry_kind=preview.request.entry_kind,
+            segment_indices=preview.request.segment_indices,
+            expected_snapshot=self._current_consistency_snapshot(),
+        )
+        self._open_consistency_preview(fresh_request, preview.source_label, preview.target_label)
+
+    def _cancel_active_consistency_preview(self) -> None:
+        self._active_consistency_preview = None
+        if hasattr(self, "consistency_card"):
+            self.consistency_card.clear_preview()
+
+    def _goto_official_term_finding(self, source_term: str) -> None:
+        self._inspector_requested = True
+        self.inspector.show()
+        self._update_inspector_button()
+        self._show_track(TRACK_TERMS)
+        target_key = clqa._collision_key(source_term)
+        if not target_key or self._report is None:
+            return
+        for row_idx, finding in enumerate(self._report.get("findings") or ()):
+            span = finding.get("source_span") if isinstance(finding, Mapping) else None
+            text = str(span.get("text") or "") if isinstance(span, Mapping) else ""
+            if text and clqa._collision_key(text) == target_key:
+                if row_idx < self.findings.count():
+                    self.findings.setCurrentRow(row_idx)
+                break
+
+    def _apply_active_consistency_preview(self, selected_segments: tuple[int, ...]) -> None:
+        preview = self._active_consistency_preview
+        if preview is None or not self._input_ready() or self._translating():
+            return
+        if preview.snapshot.document_token is not None and preview.snapshot.document_token != self._document_token:
+            self._cancel_active_consistency_preview()
+            return
+        personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
+        official = self._collect_official_terms(personal_entries)
+        direction = self._payload.get("direction")
+        if direction not in ("en", "zh"):
+            return
+        current_snapshot = self._current_consistency_snapshot()
+        if (
+            preview.stale
+            or current_snapshot != preview.snapshot
+            or not self._entry_still_matches_preview(preview, personal_entries)
+        ):
+            self.consistency_card.mark_preview_stale()
+            self._active_consistency_preview = self.consistency_card._active_preview
+            self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_PREVIEW_STALE)
+            return
+        if clqa.find_official_term_collision(preview.request.source, direction, official) is not None:
+            feedback = strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=preview.source_label)
+            self._consistency_feedback = feedback
+            self._sync_active_consistency_preview(personal_entries=personal_entries, official=official)
+            self.status_label.setText(feedback)
+            return
+        collision_state = self._collision_gate_state_for_request(
+            preview.request, direction, personal_entries, official
+        )
+        if collision_state != "checked":
+            feedback = (
+                strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.format(source=preview.source_label)
+                if collision_state in ("unscheduled", "checking")
+                else strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=preview.source_label)
+            )
+            self._consistency_feedback = feedback
+            self._sync_active_consistency_preview(personal_entries=personal_entries, official=official)
+            self.status_label.setText(feedback)
+            return
+
+        result, edit_outcome = self._controller.apply_consistency_preview(
+            preview,
+            selected_segments,
+            personal_terms=personal_entries,
+            official_terms=official,
+            protected_segments=self._current_protected_segments(),
+            document_token=self._document_token,
+            can_display=self.target_edit.can_display,
+            structured_envelope=self._workspace.structured,
+            view_state=self._editor_state(),
+        )
+        if result.rejected:
+            self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
+            return
+        if result.applied == 0:
+            if any(s.reason == "stale_selection" for s in result.skipped_segments):
+                self.consistency_card.mark_preview_stale()
+                self._active_consistency_preview = self.consistency_card._active_preview
+                self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_PREVIEW_STALE)
+                return
+            if result.truncated:
+                feedback = strings.MANUSCRIPT_CONSISTENCY_TRUNCATED
+            elif any(s.reason == "official_collision" for s in result.skipped_segments):
+                feedback = strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=preview.source_label)
+            else:
+                feedback = strings.MANUSCRIPT_CONSISTENCY_NONE_APPLIED.format(
+                    source=preview.source_label,
+                    skipped=result.skipped,
+                )
+            self._consistency_feedback = feedback
+            self._refresh_consistency_lqa(official=official, schedule_lookup=False)
+            self.status_label.setText(feedback)
+            return
+
+        unchecked_count = max(0, len(preview.items) - result.applied)
+        skipped_count = len(preview.skipped_segments)
+        if unchecked_count > 0 or skipped_count > 0:
+            parts = [strings.MANUSCRIPT_CONSISTENCY_PREVIEW_PART_APPLIED.format(n=result.applied)]
+            if unchecked_count > 0:
+                parts.append(strings.MANUSCRIPT_CONSISTENCY_PREVIEW_PART_UNCHECKED.format(n=unchecked_count))
+            if skipped_count > 0:
+                parts.append(strings.MANUSCRIPT_CONSISTENCY_PREVIEW_PART_SKIPPED.format(n=skipped_count))
+            feedback = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_APPLIED_PARTS.format(
+                source=preview.source_label,
+                target=preview.target_label,
+                parts="，".join(parts),
+            )
+        else:
+            feedback = strings.MANUSCRIPT_CONSISTENCY_APPLIED.format(
+                source=preview.source_label,
+                target=preview.target_label,
+                applied=result.applied,
+            )
+
+        self._active_consistency_preview = None
+        self.consistency_card.clear_preview()
+        if edit_outcome.committed:
+            written = self._tm_promote_segment_indexes_for_edits(list(result.edits))
+            self._finish(edit_outcome, editors=True)
+            self._capture_tm_promote_baselines(written)
+            self._save_recovery_snapshot()
+            self._update_controls()
+        mapped_review_pairs = clqa.map_lqa_segments_to_review_pairs(
+            self._payload["source"],
+            self._payload["target"],
+            applied_lqa_segments=result.applied_segments,
+            applied_target_spans=tuple((start, end) for _seg, start, end in result.post_target_spans),
+            alignments=self._payload.get("alignments"),
+            pairs=self._current_pairs(),
+        )
+        self._last_applied_review_segments = mapped_review_pairs
+        self._last_applied_revision = self._controller.document_revision
+        self._last_applied_doc_token = self._document_token
+        self._consistency_feedback = feedback
+        self._refresh_consistency_lqa()
+        self.status_label.setText(feedback)
+
+    def _review_last_applied_consistency_segments(self) -> bool:
+        """Explicit on-demand scoped re-review for segments changed by the last batch apply."""
+        if not self._input_ready() or self._busy() or not self._api_client.is_configured:
+            return False
+        if (
+            not self._last_applied_review_segments
+            or self._last_applied_doc_token != self._document_token
+            or self._last_applied_revision != self._controller.document_revision
+        ):
+            self._sync_review_changed_button()
+            return False
+        targets = self._last_applied_review_segments
+        started = self._controller.start_scoped_review(targets)
+        if not started:
+            return False
+        self._last_applied_review_segments = ()
+        self._last_applied_revision = None
+        self._last_applied_doc_token = None
+        self._sync_review_changed_button()
+        self.status_label.setText(
+            strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_STARTED.format(n=len(targets))
+        )
+        return True
+
     def _propagate_consistency(
         self,
         request: clqa.ConsistencyPropagationRequest,
@@ -4761,8 +5261,8 @@ class ManuscriptView(TermReportMixin, QWidget):
             request,
             personal_terms=personal_entries,
             official_terms=official,
-            protected_segments=protected_paragraph_indices(
-                self._payload.get("paragraph_protection"), self._payload["target"]),
+            protected_segments=self._current_protected_segments(),
+            document_token=self._document_token,
             can_display=self.target_edit.can_display,
             structured_envelope=self._workspace.structured,
             view_state=self._editor_state(),
@@ -4829,12 +5329,22 @@ class ManuscriptView(TermReportMixin, QWidget):
         """Manage the termbase; the list of hits follows every change."""
         personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
         official = self._collect_official_terms(personal_entries)
+        origin_token = self._document_token
+        origin_path = self.document_path
+        preview_entry: list[TermbaseEntry] = []
+
+        def _capture_preview_entry(entry: TermbaseEntry) -> None:
+            if self._document_token != origin_token or self.document_path != origin_path:
+                return
+            preview_entry.append(entry)
+
         dialog = TermbaseDialog(
             self._termbase_store,
             self,
             official_terms=official,
             official_lookup=self._cached_official_collision,
             official_query_requester=self._request_official_collision,
+            on_save_and_preview=_capture_preview_entry,
         )
         if source or target or direction is not None or kind is not None or note:
             dialog.prefill(
@@ -4857,6 +5367,8 @@ class ManuscriptView(TermReportMixin, QWidget):
             self._official_collision_extra_queries.clear()
             self._last_form_collision_query = None
         self._refresh_my_terms()
+        if preview_entry and self._document_token == origin_token and self.document_path == origin_path:
+            self._open_termbase_entry_preview(preview_entry[-1], expected_document_token=origin_token)
 
     # -- translation memory (confirmed pairs, a reference) --------------------
     def show_tm_dialog(self, _checked: bool = False) -> None:
@@ -6071,6 +6583,14 @@ class ManuscriptView(TermReportMixin, QWidget):
         """Leave the open manuscript and hold ``value`` in its place: the one
         way opening and New replace the whole document."""
         self.documentLeaving.emit()
+        self._document_token += 1
+        self._active_consistency_preview = None
+        self._last_applied_review_segments = ()
+        self._last_applied_revision = None
+        self._last_applied_doc_token = None
+        if hasattr(self, "consistency_card"):
+            self.consistency_card.clear_preview()
+            self.consistency_card.set_review_changed_action(0, enabled=False, on_click=None)
         self._pending_issue_id = None
         self._restore_serial += 1
         self._invalidate_report()

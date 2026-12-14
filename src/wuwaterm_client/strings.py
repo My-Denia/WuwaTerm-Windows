@@ -342,6 +342,12 @@ TERMS_LOCALIZED_SUMMARY_CANDIDATES_ONLY = (
 TERMS_LOCALIZED_SUMMARY_EMPTY = "未精确命中「{query}」"
 TERMS_COPY_CONCLUSION = "复制结论"
 TERMS_ADD_PERSONAL_TERM = "添加个人术语…"
+TERMS_MANUSCRIPT_CONTEXT_LABEL = "正在为稿件「{title}」（{direction}）查官方术语"
+TERMS_MANUSCRIPT_RETURN_BUTTON = "返回稿件"
+TERMS_MANUSCRIPT_CONTEXT_INVALIDATED = "稿件查词返回已作废（查词失败、取消或稿件已切换），不会写入术语或改稿。"
+TERMS_ADOPT_PAIR_BUTTON = "选用此中英词对…"
+TERMS_ADOPT_PAIR_TOOLTIP = "将所选官方候选的完整中文/英文词对按当前稿件方向预填到个人术语表（不带入日文或韩文查询词）"
+TERMS_ADOPT_PAIR_CANDIDATE_NOTE = "该行为词面候选（非精确命中）；仅带入你显式选中的完整中英词对。"
 TERMS_PENDING_REVIEW_TITLE = "待核对（{n}）"
 TERMS_PENDING_REVIEW_NOTE = "仅当前会话保留，不写盘、不自动收集；关闭应用后清空。"
 TERMS_PENDING_REVIEW_ADD = "稍后核对"
@@ -1011,6 +1017,10 @@ MANUSCRIPT_CONSISTENCY_UNIFY_TO = "统一为「{target}」"
 MANUSCRIPT_CONSISTENCY_APPLY_GLOSSARY = "统一应用「{target}」"
 MANUSCRIPT_CONSISTENCY_APPLIED = "已将「{source}」统一为「{target}」：更新 {applied} 段（按「撤销」可单步恢复）。"
 MANUSCRIPT_CONSISTENCY_APPLIED_SKIPPED = "已将「{source}」统一为「{target}」：更新 {applied} 段，跳过 {skipped} 段无法安全唯一定位的段落（按「撤销」可单步恢复）。"
+MANUSCRIPT_CONSISTENCY_PREVIEW_APPLIED_PARTS = "已将「{source}」统一为「{target}」：{parts}（按「撤销」可单步恢复）。"
+MANUSCRIPT_CONSISTENCY_PREVIEW_PART_APPLIED = "更新 {n} 段"
+MANUSCRIPT_CONSISTENCY_PREVIEW_PART_UNCHECKED = "未勾选 {n} 段"
+MANUSCRIPT_CONSISTENCY_PREVIEW_PART_SKIPPED = "跳过 {n} 段"
 MANUSCRIPT_CONSISTENCY_NONE_APPLIED = "「{source}」未能自动替换：跳过 {skipped} 段无法安全唯一定位的段落，请点击段号手动核对。"
 MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL = "「{source}」与官方词库冲突（官方词优先），已阻止自动替换，不会覆盖官方译名。"
 MANUSCRIPT_CONSISTENCY_STALE = "稿件刚刚发生改动，旧的一致性建议已失效，请等待刷新后再操作。"
@@ -1020,6 +1030,56 @@ MANUSCRIPT_CONSISTENCY_APPLY_CHECKING = "正在检查官方词冲突…"
 MANUSCRIPT_CONSISTENCY_COLLISION_FAILED = "「{source}」的官方词库冲突检查失败，已暂停自动应用以防误改。"
 MANUSCRIPT_CONSISTENCY_RETRY_COLLISION = "重试检查"
 MANUSCRIPT_CONSISTENCY_MORE_ISSUES = "仅显示前 {shown} 项，共 {total} 项。"
+MANUSCRIPT_LOOKUP_OFFICIAL = "查官方术语"
+MANUSCRIPT_LOOKUP_OFFICIAL_SMART = "智能查词（中/英）"
+MANUSCRIPT_LOOKUP_OFFICIAL_LANG = "按{lang}查官方术语"
+MANUSCRIPT_LOOKUP_NO_SELECTION = "请先在原文或译文中选中需要查询的词。"
+MANUSCRIPT_CONSISTENCY_PREVIEW_TITLE = "全稿补丁预览：「{source}」→「{target}」"
+MANUSCRIPT_CONSISTENCY_PREVIEW_SUMMARY = "可应用 {applicable} 段（已选 {selected} 段）· 跳过 {skipped} 段"
+MANUSCRIPT_CONSISTENCY_PREVIEW_ALREADY_MATCHING = " · 已有 {matching} 段符合"
+MANUSCRIPT_CONSISTENCY_PREVIEW_ITEM_SEGMENT = "第 {n} 段"
+MANUSCRIPT_CONSISTENCY_PREVIEW_ITEM_CHANGE = "旧译「{old}」→ 新译「{new}」"
+MANUSCRIPT_CONSISTENCY_PREVIEW_ITEM_CONTEXT = "上下文：{context}"
+MANUSCRIPT_CONSISTENCY_PREVIEW_LOCATE = "定位"
+MANUSCRIPT_CONSISTENCY_PREVIEW_SELECT_ALL = "全选"
+MANUSCRIPT_CONSISTENCY_PREVIEW_SELECT_NONE = "全不选"
+MANUSCRIPT_CONSISTENCY_PREVIEW_APPLY = "应用所选（{n} 段）"
+MANUSCRIPT_CONSISTENCY_PREVIEW_RECHECK = "重新检查"
+MANUSCRIPT_CONSISTENCY_PREVIEW_CANCEL = "取消预览"
+MANUSCRIPT_CONSISTENCY_PREVIEW_EMPTY = "当前稿件没有可安全自动应用的段落。"
+MANUSCRIPT_CONSISTENCY_PREVIEW_STALE = "稿件或个人词表已发生变化，当前预览已作废，请点「重新检查」后再应用。"
+MANUSCRIPT_CONSISTENCY_PREVIEW_TRUNCATED = "稿件超出本地扫描上限（超过 512 段或 4096 条观察），已禁用批量应用，请分段核对或点「重新检查」。"
+MANUSCRIPT_CONSISTENCY_PREVIEW_COLLISION_PENDING = "正在核对「{source}」是否属于官方术语，完成后再开放应用。"
+MANUSCRIPT_CONSISTENCY_PREVIEW_COLLISION_FAILED = "「{source}」的官方术语冲突检查未完成，已禁用应用，请点「重新检查」。"
+MANUSCRIPT_CONSISTENCY_PREVIEW_OFFICIAL_BLOCK_WITH_TARGET = (
+    "已知官方词优先：「{source}」对应官方译名「{official}」。"
+    "禁止通过个人术语或跨段统一绕过官方词库，请前往官方术语审校入口核对修复。"
+)
+MANUSCRIPT_CONSISTENCY_PREVIEW_OFFICIAL_BLOCK = (
+    "已知官方词优先：「{source}」属于官方词库条目。"
+    "禁止通过个人术语或跨段统一绕过官方词库，请前往官方术语审校入口核对修复。"
+)
+MANUSCRIPT_CONSISTENCY_PREVIEW_GOTO_OFFICIAL = "前往官方术语核对"
+MANUSCRIPT_CONSISTENCY_PREVIEW_SKIPPED_HEADING = "跳过明细（{n} 段）：{details}"
+MANUSCRIPT_CONSISTENCY_PREVIEW_SKIPPED_GROUP = "{reason}（第 {segments} 段，{count} 段）"
+MANUSCRIPT_CONSISTENCY_SKIP_REASONS = {
+    "official_collision": "官方词冲突",
+    "not_found": "未定位旧译",
+    "protected": "受保护段",
+    "ignored": "已忽略段",
+    "ambiguous": "同段多处或歧义",
+    "overlap": "与其他术语重叠",
+    "stale_selection": "草稿或条目已变化",
+    "truncated": "超出扫描上限",
+    "request_limit": "超出单次规划上限",
+    "empty_replacement": "替换译法为空",
+    "not_applicable": "未命中原文",
+}
+MANUSCRIPT_CONSISTENCY_PREVIEW_AVOID_BLOCK = "「{source}」被标记为避用词，不支持自动批量替换，请按段号手动核对。"
+MANUSCRIPT_CONSISTENCY_PREVIEW_DIRECTION_MISMATCH = "该术语条目方向与当前稿件方向不一致，未生成全稿补丁。"
+MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED = "复核改动的 {n} 段"
+MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_TOOLTIP = "仅对本次实际改动所涉及的 {n} 个审校分段发起审校（按需触发，不自动调用模型）"
+MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_STARTED = "已开始局部复核改动的 {n} 个审校分段。"
 SUBTITLE_QA_TITLE = "字幕质量检查（0-LLM）"
 SUBTITLE_QA_NOTE = ("纯本地确定性检查，不调用模型；按所选预设检查时间轴、阅读速度（CPS）、行宽与结构，"
                     "点击条目可跳转。")
@@ -1231,6 +1291,8 @@ TERMBASE_KIND_PREFERRED = "偏好译法"
 TERMBASE_KIND_DO_NOT_TRANSLATE = "保留不译"
 TERMBASE_ADD = "添加条目"
 TERMBASE_UPDATE = "更新条目"
+TERMBASE_SAVE_AND_PREVIEW = "保存并预览全稿"
+TERMBASE_SAVE_AND_PREVIEW_TOOLTIP = "保存当前个人术语条目，并预览可在当前稿件中安全统一的段落（不会立即改稿）"
 TERMBASE_CANCEL_EDIT = "取消编辑"
 TERMBASE_EDIT = "编辑"
 TERMBASE_REMOVE = "删除"

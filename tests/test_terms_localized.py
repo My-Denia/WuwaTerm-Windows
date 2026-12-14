@@ -1271,3 +1271,149 @@ def test_termbase_prefill_is_never_truncated_and_writes_nothing_before_submit(
         assert len(store) == 0, "prefill wrote to the termbase before confirmation"
     finally:
         short.close()
+
+
+def test_manuscript_selection_lookup_candidate_adoption_and_ja_ko_isolation(
+    qapp, monkeypatch, tmp_path
+) -> None:
+    from wuwaterm_client.config import ClientConfig
+    from wuwaterm_client.manuscript import empty_workfile
+    from wuwaterm_client.ui.main_window import MainWindow, PAGE_MANUSCRIPT, PAGE_TERMS
+    from wuwaterm_client.ui.manuscript_view import ManuscriptView
+
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    window = MainWindow(config=ClientConfig())
+    try:
+        calls: list[dict[str, object]] = []
+        monkeypatch.setattr(
+            ManuscriptView,
+            "show_termbase_dialog",
+            lambda self, _checked=False, **kwargs: calls.append(kwargs),
+        )
+        # Load an en->zh manuscript and select text to launch a Korean lookup.
+        payload = empty_workfile()
+        payload.update(source="Resonator waits in Jinzhou.", target="共鸣者在今州等候。", direction="zh")
+        window.manuscript_view._replace_document(payload, None)
+        cursor = window.manuscript_view.source_edit.textCursor()
+        cursor.setPosition(0)
+        cursor.setPosition(9, cursor.MoveMode.KeepAnchor)
+        window.manuscript_view.source_edit.setTextCursor(cursor)
+
+        assert window.manuscript_view.lookup_selection_in_terms(side="source", source_lang="ko") is True
+        assert window.stack.currentIndex() == PAGE_TERMS
+        assert window.terms_view.manuscript_context is not None
+        assert window.terms_view.manuscript_context.document_token == window.manuscript_view.document_token
+        assert window.terms_view.source_lang_selector.currentData() == "ko"
+        assert not window.terms_view.manuscript_context_bar.isHidden()
+
+        # Render a Korean prefix candidate: never treated as exact hit; explicit adoption
+        # passes ONLY official (zh, en) ordered for manuscript direction="zh" -> (en, zh), empty note.
+        emitted_official: list[tuple] = []
+        window.terms_view.official_matches_updated.connect(emitted_official.append)
+        window.terms_view._render_localized_result(
+            LocalizedTermCandidatesResult(
+                query="음파",
+                source_lang="ko",
+                matches=(
+                    LocalizedTermCandidateMatch(
+                        zh="音感仪",
+                        en="Rectifier",
+                        ja="増幅器",
+                        ko="음파 증폭기",
+                        category="weapon",
+                        match_kind="prefix",
+                    ),
+                ),
+                request_id="req-ko-cand",
+            )
+        )
+        assert emitted_official[-1] == ()
+        assert not window.terms_view.detail_candidate_note.isHidden()
+        assert window.terms_view.add_personal_term_button.isHidden()
+        assert window.terms_view.adopt_pair_button.isEnabled()
+
+        window.terms_view.adopt_pair_button.click()
+        assert window.stack.currentIndex() == PAGE_MANUSCRIPT
+        assert len(calls) == 1
+        assert calls[-1] == {
+            "source": "Rectifier",
+            "target": "音感仪",
+            "direction": "zh",
+            "kind": "preferred_term",
+            "note": "",
+        }
+        # Hard boundary: no Japanese or Korean query/surface ever enters any termbase field.
+        for val in calls[-1].values():
+            assert "음파" not in str(val)
+            assert "増幅器" not in str(val)
+    finally:
+        window.manuscript_view.cancel_background_work(clear_recovery_draft=True)
+        window.hide()
+        window.deleteLater()
+
+
+def test_manuscript_lookup_return_callback_invalidates_on_cancel_error_and_doc_switch(
+    qapp, monkeypatch, tmp_path
+) -> None:
+    from wuwaterm_client.config import ClientConfig
+    from wuwaterm_client.manuscript import empty_workfile
+    from wuwaterm_client.ui.main_window import MainWindow, PAGE_MANUSCRIPT, PAGE_TERMS
+    from wuwaterm_client.ui.manuscript_view import ManuscriptView
+
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    window = MainWindow(config=ClientConfig())
+    try:
+        calls: list[dict[str, object]] = []
+        monkeypatch.setattr(
+            ManuscriptView,
+            "show_termbase_dialog",
+            lambda self, _checked=False, **kwargs: calls.append(kwargs),
+        )
+        p1 = empty_workfile()
+        p1.update(source="主C：准备爆发。", target="Carry: Ready.", direction="en")
+        window.manuscript_view._replace_document(p1, None)
+        c = window.manuscript_view.source_edit.textCursor()
+        c.setPosition(0)
+        c.setPosition(2, c.MoveMode.KeepAnchor)
+        window.manuscript_view.source_edit.setTextCursor(c)
+
+        # 1. Explicit cancel/return restores manuscript page and writes nothing.
+        assert window.manuscript_view.lookup_selection_in_terms(side="source", source_lang="zh") is True
+        assert window.stack.currentIndex() == PAGE_TERMS
+        window.terms_view.return_to_manuscript_button.click()
+        assert window.stack.currentIndex() == PAGE_MANUSCRIPT
+        assert window.terms_view.manuscript_context is None
+        assert window._manuscript_lookup_context is None
+        assert calls == []
+
+        # 2. Lookup error auto-invalidates return context without writing.
+        assert window.manuscript_view.lookup_selection_in_terms(side="source", source_lang="zh") is True
+        window.terms_view._render_error(ClientError(ERROR_UNKNOWN))
+        assert window.terms_view.manuscript_context is None
+        assert window._manuscript_lookup_context is None
+        assert calls == []
+
+        # 3. Switching to another document invalidates the old lookup context and blocks stale callbacks.
+        window.show_page(PAGE_MANUSCRIPT)
+        c = window.manuscript_view.source_edit.textCursor()
+        c.setPosition(0)
+        c.setPosition(2, c.MoveMode.KeepAnchor)
+        window.manuscript_view.source_edit.setTextCursor(c)
+        assert window.manuscript_view.lookup_selection_in_terms(side="source", source_lang="zh") is True
+        stale_ctx = window.terms_view.manuscript_context
+        assert stale_ctx is not None
+
+        p2 = empty_workfile()
+        p2.update(source="另一份稿件。", target="Another draft.", direction="en")
+        window.manuscript_view._replace_document(p2, None)
+        assert window.terms_view.manuscript_context is None
+        assert window._manuscript_lookup_context is None
+
+        # Even if a stale candidate callback arrives later with stale_ctx, it is ignored.
+        window.terms_view.candidate_pair_selected.emit("今州", "Jinzhou", "exact", stale_ctx)
+        assert calls == []
+        assert window.manuscript_view.target_edit.raw_text() == "Another draft."
+    finally:
+        window.manuscript_view.cancel_background_work(clear_recovery_draft=True)
+        window.hide()
+        window.deleteLater()

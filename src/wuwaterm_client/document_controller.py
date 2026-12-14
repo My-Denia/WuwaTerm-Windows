@@ -765,47 +765,19 @@ class DocumentRunController:
     def apply_parts_edit(self, parts: sr.Parts, *, view_state: dict[str, Any] | None = None) -> CommandOutcome:
         return self.edits.apply_parts_edit(parts, view_state=view_state)
 
-    def propagate_consistency_fix(
+    def _commit_consistency_plan(
         self,
-        request: clqa.ConsistencyPropagationRequest,
+        plan: clqa.ConsistencyPropagationPlan,
         *,
-        personal_terms: Sequence[clqa.PersonalTermRule | Mapping[str, Any]] | None = None,
-        official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, Any]] | None = None,
-        protected_segments: Collection[int] = (),
         can_display: Callable[[str], bool] | None = None,
         structured_envelope: sf.StructuredEnvelope | None = None,
         view_state: dict[str, Any] | None = None,
     ) -> tuple[clqa.ConsistencyPropagationResult, EditOutcome]:
-        """Apply a deterministic cross-segment fix as one atomic undoable edit."""
+        """Single commit path for all consistency patch applications (one undoable transaction)."""
         payload = self.edits.payload
-        direction = payload.get("direction")
-        if direction not in ("en", "zh"):
-            return clqa.ConsistencyPropagationResult(0, 0, (), ()), EditOutcome()
-        if request.expected_snapshot is not None:
-            current_snapshot = clqa.make_draft_snapshot(
-                payload["source"],
-                payload["target"],
-                direction,
-                payload.get("alignments"),
-                document_revision=(
-                    self.document_revision if request.expected_snapshot.document_revision is not None else None
-                ),
-            )
-            if current_snapshot != request.expected_snapshot:
-                stale = (clqa.ConsistencySkippedSegment(0, "stale_selection"),)
-                return clqa.ConsistencyPropagationResult(0, 1, (), stale), EditOutcome()
-        plan = clqa.plan_consistency_propagation(
-            payload["source"],
-            payload["target"],
-            direction,
-            request,
-            alignments=payload.get("alignments"),
-            personal_terms=personal_terms,
-            official_terms=official_terms,
-            protected_segments=protected_segments,
-            document_revision=self.document_revision,
+        actionable_skipped = tuple(
+            s for s in plan.skipped_segments if s.reason not in ("already_matches", "not_applicable")
         )
-        actionable_skipped = tuple(s for s in plan.skipped_segments if s.reason != "already_matches")
         reported_skipped = actionable_skipped if (plan.patches or actionable_skipped) else plan.skipped_segments
         if not plan.patches:
             return (
@@ -875,8 +847,201 @@ class DocumentRunController:
                 skipped_segments=actionable_skipped,
                 truncated=plan.truncated,
                 edits=tuple(applied.edits),
+                post_target_spans=applied.post_target_spans,
             ),
             outcome,
+        )
+
+    def preview_consistency_fix(
+        self,
+        request: clqa.ConsistencyPropagationRequest,
+        *,
+        source_label: str = "",
+        target_label: str = "",
+        personal_terms: Sequence[clqa.PersonalTermRule | Mapping[str, Any]] | None = None,
+        official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, Any]] | None = None,
+        protected_segments: Collection[int] = (),
+        document_token: int | None = None,
+        collision_state: str = "checked",
+    ) -> clqa.ConsistencyPropagationPreview | None:
+        """Build an immutable preview bound to the exact live draft snapshot."""
+        payload = self.edits.payload
+        direction = payload.get("direction")
+        if direction not in ("en", "zh"):
+            return None
+        return clqa.build_consistency_preview(
+            payload["source"],
+            payload["target"],
+            direction,
+            request,
+            source_label=source_label,
+            target_label=target_label,
+            alignments=payload.get("alignments"),
+            personal_terms=personal_terms,
+            official_terms=official_terms,
+            protected_segments=protected_segments,
+            document_revision=self.document_revision,
+            document_token=document_token,
+            collision_state=collision_state,  # type: ignore[arg-type]
+        )
+
+    def apply_consistency_preview(
+        self,
+        preview: clqa.ConsistencyPropagationPreview,
+        selected_segment_indices: Collection[int],
+        *,
+        personal_terms: Sequence[clqa.PersonalTermRule | Mapping[str, Any]] | None = None,
+        official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, Any]] | None = None,
+        protected_segments: Collection[int] = (),
+        document_token: int | None = None,
+        can_display: Callable[[str], bool] | None = None,
+        structured_envelope: sf.StructuredEnvelope | None = None,
+        view_state: dict[str, Any] | None = None,
+    ) -> tuple[clqa.ConsistencyPropagationResult, EditOutcome]:
+        """Re-verify every preview invariant and commit checked patches in one atomic edit."""
+        stale_res = (
+            clqa.ConsistencyPropagationResult(0, 1, (), (clqa.ConsistencySkippedSegment(0, "stale_selection"),)),
+            EditOutcome(),
+        )
+        payload = self.edits.payload
+        direction = payload.get("direction")
+        if direction not in ("en", "zh"):
+            return clqa.ConsistencyPropagationResult(0, 0, (), ()), EditOutcome()
+        if preview.stale or preview.truncated or preview.collision_state != "checked":
+            return (
+                clqa.ConsistencyPropagationResult(
+                    0,
+                    len(preview.skipped_segments) or 1,
+                    (),
+                    preview.skipped_segments or (clqa.ConsistencySkippedSegment(0, "stale_selection"),),
+                    truncated=preview.truncated,
+                ),
+                EditOutcome(),
+            )
+        if preview.official_collision is not None or (
+            clqa.find_official_term_collision(preview.request.source, direction, official_terms) is not None
+        ):
+            blocked = (clqa.ConsistencySkippedSegment(0, "official_collision"),)
+            return clqa.ConsistencyPropagationResult(0, 1, (), blocked), EditOutcome()
+        expected_snap = preview.snapshot
+        current_snap = clqa.make_draft_snapshot(
+            payload["source"],
+            payload["target"],
+            direction,
+            payload.get("alignments"),
+            document_revision=self.document_revision if expected_snap.document_revision is not None else None,
+            document_token=document_token if expected_snap.document_token is not None else None,
+            protected_segments=protected_segments if expected_snap.protected_segments is not None else None,
+        )
+        if current_snap != expected_snap:
+            return stale_res
+
+        preview_by_seg = {item.patch.segment_index: item.patch for item in preview.items}
+        selected_sorted = tuple(sorted({int(i) for i in selected_segment_indices if not isinstance(i, bool)}))
+        if not selected_sorted:
+            return clqa.ConsistencyPropagationResult(0, 0, (), ()), EditOutcome()
+        # Never expand scope beyond what was explicitly shown in the preview.
+        if any(idx not in preview_by_seg for idx in selected_sorted):
+            return stale_res
+
+        scoped_request = clqa.ConsistencyPropagationRequest(
+            kind=preview.request.kind,
+            source=preview.request.source,
+            chosen_target=preview.request.chosen_target,
+            entry_id=preview.request.entry_id,
+            raw_target=preview.request.raw_target,
+            expected_target=preview.request.expected_target,
+            entry_kind=preview.request.entry_kind,
+            segment_indices=selected_sorted,
+            expected_snapshot=expected_snap,
+        )
+        live_plan = clqa.plan_consistency_propagation(
+            payload["source"],
+            payload["target"],
+            direction,
+            scoped_request,
+            alignments=payload.get("alignments"),
+            personal_terms=personal_terms,
+            official_terms=official_terms,
+            protected_segments=protected_segments,
+            document_revision=self.document_revision,
+            document_token=document_token,
+        )
+        if live_plan.truncated:
+            return (
+                clqa.ConsistencyPropagationResult(
+                    0, len(live_plan.skipped_segments), (), live_plan.skipped_segments, truncated=True
+                ),
+                EditOutcome(),
+            )
+        live_by_seg = {patch.segment_index: patch for patch in live_plan.patches}
+        if len(live_by_seg) != len(selected_sorted):
+            return stale_res
+        for idx in selected_sorted:
+            expected_patch = preview_by_seg[idx]
+            live_patch = live_by_seg.get(idx)
+            if live_patch != expected_patch:
+                return stale_res
+        return self._commit_consistency_plan(
+            live_plan,
+            can_display=can_display,
+            structured_envelope=structured_envelope,
+            view_state=view_state,
+        )
+
+    def propagate_consistency_fix(
+        self,
+        request: clqa.ConsistencyPropagationRequest,
+        *,
+        personal_terms: Sequence[clqa.PersonalTermRule | Mapping[str, Any]] | None = None,
+        official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, Any]] | None = None,
+        protected_segments: Collection[int] = (),
+        document_token: int | None = None,
+        can_display: Callable[[str], bool] | None = None,
+        structured_envelope: sf.StructuredEnvelope | None = None,
+        view_state: dict[str, Any] | None = None,
+    ) -> tuple[clqa.ConsistencyPropagationResult, EditOutcome]:
+        """Apply a deterministic cross-segment fix as one atomic undoable edit."""
+        payload = self.edits.payload
+        direction = payload.get("direction")
+        if direction not in ("en", "zh"):
+            return clqa.ConsistencyPropagationResult(0, 0, (), ()), EditOutcome()
+        if request.expected_snapshot is not None:
+            current_snapshot = clqa.make_draft_snapshot(
+                payload["source"],
+                payload["target"],
+                direction,
+                payload.get("alignments"),
+                document_revision=(
+                    self.document_revision if request.expected_snapshot.document_revision is not None else None
+                ),
+                document_token=(
+                    document_token if request.expected_snapshot.document_token is not None else None
+                ),
+                protected_segments=(
+                    protected_segments if request.expected_snapshot.protected_segments is not None else None
+                ),
+            )
+            if current_snapshot != request.expected_snapshot:
+                stale = (clqa.ConsistencySkippedSegment(0, "stale_selection"),)
+                return clqa.ConsistencyPropagationResult(0, 1, (), stale), EditOutcome()
+        plan = clqa.plan_consistency_propagation(
+            payload["source"],
+            payload["target"],
+            direction,
+            request,
+            alignments=payload.get("alignments"),
+            personal_terms=personal_terms,
+            official_terms=official_terms,
+            protected_segments=protected_segments,
+            document_revision=self.document_revision,
+            document_token=document_token,
+        )
+        return self._commit_consistency_plan(
+            plan,
+            can_display=can_display,
+            structured_envelope=structured_envelope,
+            view_state=view_state,
         )
 
     def can_undo(self) -> bool:
@@ -1061,6 +1226,9 @@ class DocumentRunController:
 
     def start_review(self) -> None:
         self.reviews.start_review()
+
+    def start_scoped_review(self, pair_indices: Collection[int]) -> bool:
+        return self.reviews.start_scoped_review(pair_indices)
 
     async def run_review(
         self, generation: int, source: str, target: str, direction: str, alignments: list[dict[str, Any]] | None
