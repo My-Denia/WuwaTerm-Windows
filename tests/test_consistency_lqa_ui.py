@@ -262,27 +262,82 @@ def test_manuscript_view_async_official_collision_cache_and_stale_guard(qapp, tm
             assert "共鸣回路" in hit_texts
             assert strings.TERMBASE_OFFICIAL_COLLISION_BADGE in hit_texts
 
-            # Folded whitespace variant hits the same cached revision without a new batch call
-            store.add(source="Forte Circuit", target="另一译法", direction="zh", kind="preferred_term")
+            # Wait: verify initial cache & whitespace-stripped key match ("ForteCircuit" -> cached hit)
+            store.add(source="ForteCircuit", target="另一译法", direction="zh", kind="preferred_term")
             view._refresh_my_terms()
             assert view._official_collision_task is None
             assert len(client.calls) == 1
 
-            # Revision change clears cache and rejects stale in-flight response
+            # Pending offline collision gate blocks premature propagation for personal glossary drift
+            entry_id = store.add(source="Skyward", target="天际", direction="zh", kind="preferred_term")["id"]
+            payload_gate = empty_workfile()
+            payload_gate.update(source="Skyward: Watch out.", target="苍穹：小心。", direction="zh")
             client.gate = asyncio.Event()
+            view._replace_document(payload_gate, None)
+            in_flight_gate = view._official_collision_task
+            assert in_flight_gate is not None
+            await asyncio.sleep(0)
+
+            checking_btns = [
+                btn for btn in view.consistency_card.findChildren(QPushButton)
+                if btn.text() == strings.MANUSCRIPT_CONSISTENCY_APPLY_CHECKING
+            ]
+            assert len(checking_btns) == 1
+            assert not checking_btns[0].isEnabled()
+
+            view._propagate_consistency(
+                clqa.ConsistencyPropagationRequest(
+                    kind="personal_glossary_drift",
+                    source="Skyward",
+                    entry_id=entry_id,
+                    raw_target="天际",
+                    expected_target="天际",
+                    entry_kind="preferred_term",
+                ),
+                "Skyward",
+                "天际",
+            )
+            assert view._payload["target"] == "苍穹：小心。"
+            assert len(view._undo_history) == 0
+
+            # Once async lookup confirms no collision for Skyward, button enables and propagation succeeds
+            client.gate.set()
+            await in_flight_gate
+            client.gate = None
+            ready_btns = [
+                btn for btn in view.consistency_card.findChildren(QPushButton)
+                if btn.text() == strings.MANUSCRIPT_CONSISTENCY_APPLY_GLOSSARY.format(target="天际")
+            ]
+            assert len(ready_btns) == 1 and ready_btns[0].isEnabled()
+            ready_btns[0].click()
+            assert view._payload["target"] == "天际：小心。"
+            assert len(view._undo_history) == 1
+
+            # Revision change clears cache, drops stale rev-2, and auto-reschedules rev-3 without _refresh_my_terms()
+            store.remove(entry_id)
+            old_gate = asyncio.Event()
+            client.gate = old_gate
             client.dictionary_revision = "rev-2"
             client.zh_label = "STALE-REV"
             view._refresh_my_terms()
             in_flight = view._official_collision_task
             assert in_flight is not None
+            await asyncio.sleep(0)
             client.dictionary_revision = "rev-3"
             client.zh_label = "共鸣回路-v3"
-            client.gate.set()
+            new_gate = asyncio.Event()
+            client.gate = new_gate
+            old_gate.set()
             await in_flight
-            assert ("forte circuit", "zh") not in view._official_collision_cache
+            rescheduled = view._official_collision_task
+            assert rescheduled is not None and rescheduled is not in_flight
+            new_gate.set()
+            await rescheduled
+            assert view._official_collision_cache[("fortecircuit", "zh")].zh == "共鸣回路-v3"
 
             # Switching manuscript while an async batch is in flight cancels/ignores stale completion
             client.gate = asyncio.Event()
+            client.dictionary_revision = "rev-4"
             client.zh_label = "STALE-DOC"
             view._refresh_my_terms()
             in_flight_doc = view._official_collision_task
@@ -296,7 +351,7 @@ def test_manuscript_view_async_official_collision_cache_and_stale_guard(qapp, tm
             await in_flight_doc
             if view._official_collision_task is not None:
                 await view._official_collision_task
-            cached = view._official_collision_cache.get(("forte circuit", "zh"))
+            cached = view._official_collision_cache.get(("fortecircuit", "zh"))
             assert cached is None or cached.zh != "STALE-DOC"
         finally:
             view.cancel_background_work(clear_recovery_draft=True)

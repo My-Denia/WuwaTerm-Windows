@@ -240,7 +240,7 @@ _EMPTY_OFFICIAL_INDEX = OfficialTermIndex(by_direction={"en": {}, "zh": {}}, ter
 
 def _collision_key(surface: str) -> str:
     nfkc = unicodedata.normalize("NFKC", clean_control_text(surface))
-    return _WHITESPACE_RUN_RE.sub(" ", nfkc).strip().casefold()
+    return _WHITESPACE_RUN_RE.sub("", nfkc).casefold()
 
 
 def build_official_term_index(
@@ -1315,7 +1315,6 @@ def _best_display_form(counts: Mapping[str, tuple[int, int]]) -> str:
 class _ExtractedCorpus:
     source_buckets: dict[str, _SourceBucket]
     segment_observed_renderings: dict[tuple[int, str], list[str]]
-    doc_observed_renderings: dict[str, list[str]]
     pure_heading_segments: set[int]
 
 
@@ -1325,7 +1324,6 @@ def _collect_extracted_corpus(
 ) -> _ExtractedCorpus:
     source_buckets: dict[str, _SourceBucket] = {}
     segment_observed_renderings: dict[tuple[int, str], list[str]] = {}
-    doc_observed_renderings: dict[str, list[str]] = {}
     pure_heading_segments: set[int] = set()
     seen_sources: dict[str, str] = {}
     seq = 0
@@ -1370,10 +1368,6 @@ def _collect_extracted_corpus(
                 if not any(existing.lower() == tgt.lower() for existing in seg_list):
                     seg_list.append(tgt)
 
-                doc_list = doc_observed_renderings.setdefault(src_key, [])
-                if not any(existing.lower() == tgt.lower() for existing in doc_list):
-                    doc_list.append(tgt)
-
             seq += 1
             bucket = source_buckets.get(src_key)
             if bucket is None:
@@ -1408,7 +1402,6 @@ def _collect_extracted_corpus(
     return _ExtractedCorpus(
         source_buckets=source_buckets,
         segment_observed_renderings=segment_observed_renderings,
-        doc_observed_renderings=doc_observed_renderings,
         pure_heading_segments=pure_heading_segments,
     )
 

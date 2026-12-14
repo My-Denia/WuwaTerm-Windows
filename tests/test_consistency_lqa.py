@@ -404,9 +404,10 @@ def test_dnt_rule_reports_drift_even_when_old_raw_target_appears() -> None:
 
 def test_official_collision_normalizes_nfkc_and_folded_whitespace() -> None:
     index = clqa.build_official_term_index([clqa.KnownOfficialTerm(zh="共鸣回路", en="Forte Circuit")])
-    hit = clqa.find_official_term_collision("  Ｆｏｒｔｅ   Ｃｉｒｃｕｉｔ ", "zh", index)
-    assert hit is not None
-    assert clqa.official_target_for_direction(hit, "zh") == "共鸣回路"
+    for probe in ("  Ｆｏｒｔｅ   Ｃｉｒｃｕｉｔ ", "ForteCircuit", "forte  circuit"):
+        hit = clqa.find_official_term_collision(probe, "zh", index)
+        assert hit is not None
+        assert clqa.official_target_for_direction(hit, "zh") == "共鸣回路"
 
 
 def test_structured_envelope_guards_slot_count_and_srt_blank_lines() -> None:

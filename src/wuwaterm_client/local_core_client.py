@@ -891,38 +891,6 @@ class LocalCoreClient:
             raise ClientError(ERROR_UNKNOWN)
         return payload
 
-
-def _lookup_official_collisions_sync(
-    service: Any,
-    queries: tuple[tuple[str, str], ...],
-) -> dict[tuple[str, str], dict[str, str]]:
-    from wuwaterm.normalize import normalize_text
-    from wuwaterm.term_classification import select_preferred_exact_entry
-
-    hits: dict[tuple[str, str], dict[str, str]] = {}
-    for clean_source, direction in queries:
-        q_norm = normalize_text(clean_source)
-        if not q_norm:
-            continue
-        result = service.lookup_exact(clean_source, limit=sys.maxsize)
-        if not result.exact or not result.candidates:
-            continue
-        directional = tuple(
-            cand
-            for cand in result.candidates
-            if (normalize_text(cand.entry.zh) if direction == "en" else normalize_text(cand.entry.en)) == q_norm
-        )
-        entry = select_preferred_exact_entry(directional)
-        if entry is None:
-            continue
-        hits[(clean_source, direction)] = {
-            "zh": str(entry.zh or ""),
-            "en": str(entry.en or ""),
-            "source": clean_source,
-            "direction": direction,
-        }
-    return hits
-
     @_cancellation_as_error
     async def semantic_review(
         self,
@@ -1159,6 +1127,38 @@ def _lookup_official_collisions_sync(
         if isinstance(code, str) and code in MESSAGE_BY_CODE:
             return ClientError(code)
         return ClientError(ERROR_UNKNOWN)
+
+
+def _lookup_official_collisions_sync(
+    service: Any,
+    queries: tuple[tuple[str, str], ...],
+) -> dict[tuple[str, str], dict[str, str]]:
+    from wuwaterm.normalize import normalize_text
+    from wuwaterm.term_classification import select_preferred_exact_entry
+
+    hits: dict[tuple[str, str], dict[str, str]] = {}
+    for clean_source, direction in queries:
+        q_norm = normalize_text(clean_source)
+        if not q_norm:
+            continue
+        result = service.lookup_exact(clean_source, limit=sys.maxsize)
+        if not result.exact or not result.candidates:
+            continue
+        directional = tuple(
+            cand
+            for cand in result.candidates
+            if (normalize_text(cand.entry.zh) if direction == "en" else normalize_text(cand.entry.en)) == q_norm
+        )
+        entry = select_preferred_exact_entry(directional)
+        if entry is None:
+            continue
+        hits[(clean_source, direction)] = {
+            "zh": str(entry.zh or ""),
+            "en": str(entry.en or ""),
+            "source": clean_source,
+            "direction": direction,
+        }
+    return hits
 
 
 def _span(span: Any) -> dict[str, Any] | None:

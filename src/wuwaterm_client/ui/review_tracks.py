@@ -8,7 +8,7 @@ Splits the inspector's four visual areas out of ``manuscript_view.py``:
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 
 from PySide6.QtCore import QEvent, QSize, Qt
 from PySide6.QtWidgets import (
@@ -727,6 +727,7 @@ class ConsistencyLqaCard(QFrame):
         on_jump: Callable[[clqa.DocSpan | None, clqa.DocSpan | None], None],
         feedback_text: str = "",
         enabled: bool = True,
+        pending_collision_keys: Collection[str] = (),
     ) -> None:
         self._clear_issues()
         has_issues = bool(scan.issues)
@@ -826,13 +827,20 @@ class ConsistencyLqaCard(QFrame):
                 summary_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
                 card_layout.addWidget(summary_label)
 
+                collision_pending = clqa._collision_key(issue.source) in pending_collision_keys
                 apply_btn = _ElidingButton(
-                    strings.MANUSCRIPT_CONSISTENCY_APPLY_GLOSSARY.format(target=issue.expected_target),
+                    strings.MANUSCRIPT_CONSISTENCY_APPLY_CHECKING
+                    if collision_pending
+                    else strings.MANUSCRIPT_CONSISTENCY_APPLY_GLOSSARY.format(target=issue.expected_target),
                     card,
                 )
                 apply_btn.setObjectName("secondaryButton")
                 apply_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-                apply_btn.setEnabled(enabled)
+                apply_btn.setEnabled(enabled and not collision_pending)
+                if collision_pending:
+                    apply_btn.setToolTip(
+                        strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.format(source=issue.source)
+                    )
                 apply_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
                 req = clqa.ConsistencyPropagationRequest(
                     kind="personal_glossary_drift",
