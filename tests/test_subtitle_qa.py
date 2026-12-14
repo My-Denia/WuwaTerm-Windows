@@ -106,7 +106,7 @@ def test_subtitle_qa_summary_filter_findings_and_jump(qapp, tmp_path: Path) -> N
         assert card.summary_label.property("pass") is False
 
         rows = [
-            card.findings_list.row_at_proxy(i).text()
+            card.findings_list.row_at_proxy(i).text
             for i in range(card.findings_list.count())
         ]
         assert len(rows) == 3
@@ -121,7 +121,7 @@ def test_subtitle_qa_summary_filter_findings_and_jump(qapp, tmp_path: Path) -> N
 
         card.errors_only_check.setChecked(True)
         filtered = [
-            card.findings_list.row_at_proxy(i).text()
+            card.findings_list.row_at_proxy(i).text
             for i in range(card.findings_list.count())
         ]
         assert len(filtered) == 1 and "时间重叠" in filtered[0]
@@ -158,7 +158,7 @@ def test_subtitle_qa_clean_pass_summary_preset_switch_and_session_state(
         assert card.property("tone") == "warn"
         assert card.summary_label.property("pass") is False
         rows = [
-            card.findings_list.row_at_proxy(i).text()
+            card.findings_list.row_at_proxy(i).text
             for i in range(card.findings_list.count())
         ]
         assert len(rows) == 1 and "单行过长" in rows[0]
