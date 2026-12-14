@@ -702,11 +702,19 @@ class TermbaseDialog(QDialog):
         kind: str | None = "preferred_term",
         note: str = "",
     ) -> None:
-        """Pre-fill the add-entry form so the person can review and save it."""
+        """Pre-fill the add-entry form so the person can review and save it.
+
+        Values are kept in full - never silently truncated - and a value over
+        the termbase limit is shown verbatim with an explanatory error, so the
+        person can shorten it before saving. Nothing is written until submit.
+        """
         self._cancel_edit()
-        self.source_edit.setText(source.strip()[:tb.SOURCE_SCALARS[1]])
-        self.target_edit.setText(target.strip()[:tb.TARGET_SCALARS[1]])
-        self.note_edit.setText(note.strip()[:tb.NOTE_SCALARS[1]])
+        source_value = source.strip()
+        target_value = target.strip()
+        note_value = note.strip()
+        self.source_edit.setText(source_value)
+        self.target_edit.setText(target_value)
+        self.note_edit.setText(note_value)
         if direction in tb.TERMBASE_DIRECTION_VALUES:
             idx = self.direction_combo.findData(direction)
             if idx >= 0:
@@ -715,7 +723,25 @@ class TermbaseDialog(QDialog):
             idx = self.kind_combo.findData(kind)
             if idx >= 0:
                 self.kind_combo.setCurrentIndex(idx)
-        if self._store.usable:
+        too_long: tuple[str, str, int] | None = None
+        for field_name, value, (_, maximum) in (
+            (strings.TERMBASE_FIELD_SOURCE, source_value, tb.SOURCE_SCALARS),
+            (strings.TERMBASE_FIELD_TARGET, target_value, tb.TARGET_SCALARS),
+            (strings.TERMBASE_FIELD_NOTE_SHORT, note_value, tb.NOTE_SCALARS),
+        ):
+            if len(value) > maximum:
+                too_long = (field_name, value, maximum)
+                break
+        if too_long is not None:
+            field_name, value, maximum = too_long
+            self.form_error.show_error(
+                strings.TERMBASE_PREFILL_TOO_LONG.format(
+                    field=field_name, current=len(value), max=maximum
+                )
+            )
+            self.source_edit.setFocus()
+            self.source_edit.selectAll()
+        elif self._store.usable:
             if self.source_edit.text() and not self.target_edit.text():
                 self.target_edit.setFocus()
             else:

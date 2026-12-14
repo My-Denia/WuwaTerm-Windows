@@ -625,6 +625,70 @@ def _terms_localized_unavailable():
     return window
 
 
+def _candidate_localized_result():
+    from wuwaterm_client.localized_terms import (
+        LocalizedTermCandidateMatch,
+        LocalizedTermCandidatesResult,
+    )
+
+    return LocalizedTermCandidatesResult(
+        query="音",
+        source_lang="zh",
+        matches=(
+            LocalizedTermCandidateMatch(
+                zh="音感仪",
+                en="Sensate",
+                ja="音感儀",
+                ko=None,
+                category="weapon",
+                match_kind="prefix",
+            ),
+            LocalizedTermCandidateMatch(
+                zh="回音之塔",
+                en="Tower of Adversity",
+                ja=None,
+                ko="역경의 탑",
+                category="location",
+                match_kind="contains",
+            ),
+        ),
+        request_id="req-terms-candidates-0001",
+    )
+
+
+def _terms_localized_candidates():
+    """Candidate-only result: no exact hit, labeled prefix/contains tiers."""
+    from wuwaterm_client.localized_terms import (
+        CAPABILITY_LOCALIZED_TERMS,
+        CAPABILITY_LOCALIZED_TERMS_CANDIDATES,
+    )
+
+    window = _window(_Server(False))
+    view = window.terms_view
+    view.set_capabilities(
+        frozenset(
+            {CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES}
+        )
+    )
+    view.source_lang_selector.setCurrentIndex(
+        view.source_lang_selector.findData("zh")
+    )
+    view.query_edit.setText("音")
+    view._render_localized_result(_candidate_localized_result())
+    window.show_page(main_window_module.PAGE_TERMS)
+    return window
+
+
+def _terms_localized_pending_review():
+    """Candidate miss plus the session-only pending review list."""
+    window = _terms_localized_candidates()
+    view = window.terms_view
+    view.add_pending_item("zh", "音")
+    view.add_pending_item("ja", "鳴鐘")
+    window.show_page(main_window_module.PAGE_TERMS)
+    return window
+
+
 def _states(semantic: bool):
     """(name, builder) pairs; each builder returns a window ready to grab."""
     long_source = "\n\n".join([SOURCE] * 24)
@@ -833,7 +897,9 @@ def _states(semantic: bool):
                 ("10-term-groups-tuner-reason", tuner_and_reason_groups),
                 ("11-translation-mismatch", translation_mismatch),
                 ("14-terms-localized", _terms_localized),
-                ("15-terms-localized-unavailable", _terms_localized_unavailable)]
+                ("15-terms-localized-unavailable", _terms_localized_unavailable),
+                ("16-terms-localized-candidates", _terms_localized_candidates),
+                ("17-terms-localized-pending-review", _terms_localized_pending_review)]
     else:
         states = [("04-terms", terms), ("05-semantic-issue", semantic_issue),
                   ("06-quota-paused", quota), ("07-segments", segments),
