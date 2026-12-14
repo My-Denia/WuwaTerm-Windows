@@ -532,7 +532,8 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.resolve_conflicts_save_button.clicked.connect(self._resolve_conflicting_choices_and_save)
         self.export_prose_button = QPushButton(strings.MANUSCRIPT_EXPORT_PROSE, self)
         self.export_prose_button.clicked.connect(self.export_prose)
-        # v7 entity profiles and the compatible copy for older clients.
+        # The document's character profiles (v7): one button, so the inspector
+        # never widens. The compatible copy is a file action, in the File menu.
         self.entity_profiles_bar = QFrame(self)
         profiles_row = QHBoxLayout(self.entity_profiles_bar)
         profiles_row.setContentsMargins(0, 0, 0, 0)
@@ -541,13 +542,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.entity_profiles_button.setObjectName("secondaryButton")
         self.entity_profiles_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.entity_profiles_button.clicked.connect(self.edit_entity_profiles)
-        self.compatible_copy_button = QPushButton(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY, self.entity_profiles_bar)
-        self.compatible_copy_button.setObjectName("secondaryButton")
-        self.compatible_copy_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.compatible_copy_button.setToolTip(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_QUESTION)
-        self.compatible_copy_button.clicked.connect(self.save_compatible_copy)
-        profiles_row.addWidget(self.entity_profiles_button, 1)
-        profiles_row.addWidget(self.compatible_copy_button)
+        profiles_row.addWidget(self.entity_profiles_button)
         for widget in (
             self.conflict_label,
             self.conflict_list,
@@ -3386,7 +3381,6 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.entity_profiles_button.setText(
             strings.ENTITY_PROFILES_EDIT.format(count=len(self._payload.get("entity_profiles") or ())))
         self.entity_profiles_button.setEnabled(not composing and not self._translating())
-        self.compatible_copy_button.setEnabled(not composing and not self._translating())
         self._update_choice_actions()
         self._update_segment_actions()
         self.l1_run_button.setEnabled(bool(
@@ -5627,7 +5621,11 @@ class ManuscriptView(TermReportMixin, QWidget):
         profiles = dialog.profiles()
         if profiles == before:
             return
-        self._apply_edit({"entity_profiles": profiles})
+        # The whole draft, not just the profiles: merge_draft drops every
+        # long-mode part a partial value does not carry.
+        value = self._draft_snapshot()
+        value["entity_profiles"] = profiles
+        self._apply_edit(value, editors_already_updated=True)
         self.status_label.setText(strings.ENTITY_PROFILES_SAVED.format(count=len(profiles))
                                   if profiles else strings.ENTITY_PROFILES_CLEARED)
 
@@ -5669,9 +5667,22 @@ class ManuscriptView(TermReportMixin, QWidget):
             self.status_label.setText(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_OVER_MANUSCRIPT)
             return False
         copy = compatible_copy_payload(self._payload, target)
+        # The copy follows the saved text: its semantic texts and, for the v6
+        # target, its protection are the ones the open document would write.
+        if "semantic_decisions" in copy:
+            copy["semantic_texts"] = self._semantic_texts(copy)
+        if target == COMPATIBLE_COPY_V6:
+            protection = paragraph_protection_for_save(copy.get("paragraph_protection"), copy["target"])
+            if protection:
+                copy["paragraph_protection"] = protection
+            else:
+                copy.pop("paragraph_protection", None)
         try:
-            written_format = parse_workfile(serialize_workfile(copy))["format"]
-            save_workfile(destination, copy)
+            # One serialization: it is also what the format is read from, and
+            # the bytes written are exactly those (up to 44 MiB of manuscript).
+            content = serialize_workfile(copy)
+            written_format = parse_workfile(content)["format"]
+            atomic_write_bytes(destination, content.encode("utf-8"))
         except (WorkfileError, OSError) as exc:
             self.status_label.setText(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_FAILED.format(reason=str(exc)))
             return False
@@ -5832,6 +5843,12 @@ class ManuscriptView(TermReportMixin, QWidget):
         and both texts are displayable; otherwise it stays rejected with a
         notice, and the bilingual source and target open as usual.
         """
+        if not self._payload.get("entity_profiles"):
+            # An empty v7 list and an absent key are the same file state; the
+            # draft keeps only the non-empty one, so an undo never leaves the
+            # document looking edited against a baseline that held [] (the v6
+            # protection below is normalized the same way).
+            self._payload.pop("entity_profiles", None)
         if "format_envelope" not in value and "paragraph_protection" not in value:
             return None, None
         protection = restore_paragraph_protection(value.get("paragraph_protection"), value["target"])
@@ -6295,6 +6312,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             or self._payload["history"]
             or self._decisions()
             or self._payload.get("paragraph_protection")
+            or self._payload.get("entity_profiles")
             or any(record.get("result") is not None for record in records)
         )
 

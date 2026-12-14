@@ -168,9 +168,7 @@ def test_no_profiles_keeps_the_lower_format_and_its_bytes() -> None:
     plain = manuscript.empty_workfile()
     plain.update(source="今汐", target="Jinhsi", direction="zh")
     with_empty = {**plain, "entity_profiles": []}
-    with_none = {**plain, "entity_profiles": None}
     assert manuscript.serialize_workfile(with_empty) == manuscript.serialize_workfile(plain)
-    assert manuscript.serialize_workfile(with_none) == manuscript.serialize_workfile(plain)
     assert "entity_profiles" not in manuscript.parse_workfile(manuscript.serialize_workfile(with_empty))
 
 
@@ -216,10 +214,13 @@ def test_the_writer_rebuilds_profiles_from_their_whitelist() -> None:
     assert set(json.loads(content)["entity_profiles"][0]) == {"name", "rendering", "pronoun", "address"}
 
 
-@pytest.mark.parametrize("profiles", ["今汐", {"name": "今汐"}, 3, True])
+@pytest.mark.parametrize("profiles", ["今汐", {"name": "今汐"}, 3, True, None])
 def test_a_non_array_entity_profiles_is_refused_never_dropped(profiles) -> None:
+    # An explicit value, None included: only an absent key or [] takes the lower path.
+    payload = _payload()
+    payload["entity_profiles"] = profiles
     with pytest.raises(manuscript.WorkfileError) as exc_info:
-        manuscript.serialize_workfile(_payload(profiles))
+        manuscript.serialize_workfile(payload)
     assert exc_info.value.code == "workfile_invalid_content"
 
 
@@ -314,9 +315,12 @@ def test_an_escaped_v7_label_still_triggers_the_duplicate_check() -> None:
 
 def test_a_dangerous_key_is_forbidden_before_duplicates() -> None:
     content = manuscript.serialize_workfile(_payload([_profile()]))
+    # A real duplicate comes first in the text; the dangerous key still wins.
+    duplicated = content.replace('"target":', '"target": "x", "target":', 1)
+    assert duplicated != content
     for key in ("__proto__", "constructor", "prototype"):
-        assert _err(content.replace('"name":', f'"{key}": 1, "name":', 1)) == "workfile_forbidden_field"
-    escaped = content.replace('"name":', '"\\u005f_proto__": 1, "name":', 1)
+        assert _err(duplicated.replace('"name":', f'"{key}": 1, "name":', 1)) == "workfile_forbidden_field"
+    escaped = duplicated.replace('"name":', '"\\u005f_proto__": 1, "name":', 1)
     assert _err(escaped) == "workfile_forbidden_field"
 
 

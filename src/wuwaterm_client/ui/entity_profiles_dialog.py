@@ -104,6 +104,11 @@ class EntityProfileCard(QFrame):
         }
 
 
+def _unsafe(text: str) -> bool:
+    """A NUL or an unpaired surrogate: what the container refuses to store."""
+    return "\x00" in text or any("\ud800" <= char <= "\udfff" for char in text)
+
+
 def _caption(text: str, parent: QWidget) -> QLabel:
     label = QLabel(text, parent)
     label.setObjectName("secondaryText")
@@ -177,6 +182,9 @@ class EntityProfilesDialog(QDialog):
         layout.addWidget(self.buttons)
         for profile in list(profiles)[:manuscript.MAX_ENTITY_PROFILES]:
             self.add_profile(profile)
+        # No cards is a real state too: set the empty budget and the disabled
+        # clear button now, not only after the first change.
+        self._refresh()
 
     # -- cards ---------------------------------------------------------------
 
@@ -232,6 +240,8 @@ class EntityProfilesDialog(QDialog):
             profile = {key: manuscript.trim_edge_blanks(value) for key, value in card.values().items()}
             if not profile["name"]:
                 raise ValueError(strings.ENTITY_PROFILES_EMPTY_NAME.format(index=index))
+            if any(_unsafe(profile[key]) for key in ("name", "rendering", "address")):
+                raise ValueError(strings.ENTITY_PROFILES_UNSAFE_TEXT.format(index=index))
             for key, cap, label in _FIELD_CAPS:
                 if len(profile[key]) > cap:
                     raise ValueError(strings.ENTITY_PROFILES_FIELD_TOO_LONG.format(

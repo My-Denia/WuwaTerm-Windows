@@ -1741,11 +1741,14 @@ def with_file_features(payload: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _needs_v7(payload: Mapping[str, Any]) -> bool:
-    """At least one entity profile: what only v7 holds. ``None`` and ``[]``
-    take the lower path; any other non-array value is refused, never dropped."""
-    profiles = payload.get("entity_profiles")
-    if profiles is None:
+    """At least one entity profile: what only v7 holds.
+
+    An absent key and ``[]`` take the lower path. Any other value - an explicit
+    ``None`` included - is refused, never dropped (v7 SPEC "Writing" 2).
+    """
+    if "entity_profiles" not in payload:
         return False
+    profiles = payload["entity_profiles"]
     if not isinstance(profiles, (list, tuple)):
         raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
     return bool(profiles)

@@ -182,6 +182,7 @@ ENTITY_PROFILES_PRONOUNS = (("", "未指定"), ("he", "he（他）"), ("she", "s
                            ("it", "it（它）"), ("they", "they（TA）"))
 ENTITY_PROFILES_EMPTY_NAME = "第 {index} 张人物档案缺少名称。"
 ENTITY_PROFILES_FIELD_TOO_LONG = "第 {index} 张的{field}超过 {limit} 字符。"
+ENTITY_PROFILES_UNSAFE_TEXT = "第 {index} 张含无法保存的字符（U+0000 或孤立代理项）。"
 ENTITY_PROFILES_DUPLICATE_NAME = "第 {index} 张与前面的人物同名（按忽略 ASCII 大小写的名称判定）。"
 ENTITY_PROFILES_OVER_BUDGET = "人物档案合计 {used} 字符，超过上限 {limit}；请精简后再保存。"
 ENTITY_PROFILES_BACKEND_LEGACY = ("当前后端未启用人物档案背景（long-doc-ledger-v1）：档案仍随稿保存与恢复，"

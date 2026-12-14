@@ -1141,7 +1141,9 @@ def test_translation_runner_sends_profiles_only_to_a_long_doc_backend() -> None:
         {"name": "STRASSE", "rendering": "Street", "pronoun": "", "address": "大人"},
     )
     original = [dict(profile) for profile in profiles]
-    segments = ["Straße geht.", "STRASSE kommt."]
+    # A heading gives the legacy anchor a base field: without profiles the
+    # projection may then still be non-empty (and never carries them).
+    segments = ["# 今州指南\nStraße geht.", "STRASSE kommt."]
 
     def context(long_doc: bool) -> dict:
         value = runner._build_translation_context(

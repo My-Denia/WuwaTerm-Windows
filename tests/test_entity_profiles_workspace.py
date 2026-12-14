@@ -185,3 +185,82 @@ def test_the_recovery_snapshot_of_a_profile_only_edit_holds_them(qapp, tmp_path:
     state = load_recovery(recovery)
     assert state.status == "valid" and state.payload is not None
     assert state.payload["entity_profiles"] == [dict(PROFILE)]
+
+
+# ---- regressions the review found --------------------------------------------
+
+
+def test_a_profile_edit_in_long_mode_keeps_the_parts_and_is_undoable(qapp, monkeypatch) -> None:
+    """A profile-only edit must not drop segments, choice history or progress."""
+    view = ManuscriptView(ApiClient(None))
+    install(view, segments=[], segment_choice_history=[], progress={"current": None, "completed": []})
+    parts = {key: view._payload[key] for key in ("segments", "segment_choice_history", "progress")}
+    _accept_with(monkeypatch, PROFILE)
+    view.edit_entity_profiles()
+    assert view._payload["entity_profiles"] == [dict(PROFILE)]
+    for key, value in parts.items():
+        assert key in view._payload and view._payload[key] == value
+    view._undo_replace()
+    assert "entity_profiles" not in view._payload
+    for key, value in parts.items():
+        assert key in view._payload and view._payload[key] == value
+    view._redo_edit()
+    assert view._payload["entity_profiles"] == [dict(PROFILE)]
+    for key, value in parts.items():
+        assert key in view._payload and view._payload[key] == value
+
+
+def test_an_opened_v7_file_with_empty_profiles_is_not_dirty_after_edit_and_undo(
+        qapp, tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "empty-profiles.wuwaterm"
+    value = json.loads(serialize_workfile({**empty_workfile(), "source": "今汐", "target": "Jinhsi",
+                                          "direction": "zh", "entity_profiles": [dict(PROFILE)]}))
+    assert value["format"] == manuscript.WORKFILE_FORMAT_V7
+    value["entity_profiles"] = []
+    path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8", newline="\n")
+    view = ManuscriptView(ApiClient(None))
+    assert view.open_path(path)
+    # An empty list and an absent key are one file state.
+    assert "entity_profiles" not in view._payload
+    assert not view.document_dirty
+    _accept_with(monkeypatch, PROFILE)
+    view.edit_entity_profiles()
+    assert view.document_dirty
+    view._undo_replace()
+    assert not view.document_dirty
+
+
+def test_clearing_the_last_profile_of_an_opened_v7_file_is_dirty_and_asked_about(
+        qapp, tmp_path: Path, monkeypatch) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    path = tmp_path / "one-profile.wuwaterm"
+    save_workfile(path, {**empty_workfile(), "source": "今汐", "target": "Jinhsi", "direction": "zh",
+                         "entity_profiles": [dict(PROFILE)]})
+    view = ManuscriptView(ApiClient(None))
+    assert view.open_path(path)
+    assert not view.document_dirty
+
+    def clear_and_accept(dialog: EntityProfilesDialog) -> int:
+        dialog.clear_profiles()
+        dialog.accept()
+        return dialog.result()
+    monkeypatch.setattr(EntityProfilesDialog, "exec", clear_and_accept)
+    view.edit_entity_profiles()
+    assert "entity_profiles" not in view._payload
+    assert view.document_dirty
+    # The unsaved question is asked, and Cancel keeps the document.
+    monkeypatch.setattr(QMessageBox, "exec", lambda box: QMessageBox.StandardButton.Cancel)
+    assert not view.confirm_discard()
+
+
+def test_a_structured_switch_sees_entity_profiles_as_work(qapp) -> None:
+    from types import SimpleNamespace
+
+    view = ManuscriptView(ApiClient(None))
+    install(view)
+    envelope = SimpleNamespace(initial_source=view._payload["source"],
+                               initial_target=view._payload["target"])
+    assert not view._structured_switch_loses_work(envelope)
+    view._payload["entity_profiles"] = [dict(PROFILE)]
+    assert view._structured_switch_loses_work(envelope)
