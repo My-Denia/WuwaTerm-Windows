@@ -21,6 +21,14 @@ changes - is not an event the owner caused, so its outcome is not rendered.
 ``ClientError(ERROR_CANCELLED)`` instead, so the cancelled task returns
 normally and arrives here looking like an outcome; drawing it would put a
 failure on top of the empty state the address change just produced.
+
+Two lookup modes share the one request slot. The default keeps the historical
+Chinese/English smart lookup (``GET /v1/terms``: exact, pinyin and fuzzy);
+naming a language in the mode selector switches to four-language EXACT lookup
+(``GET /v1/terms/localized``). The language is always explicit and never
+guessed from the query's script, and a Japanese or Korean query is never
+answered by the smart endpoint - when the capability is absent the area says
+so and offers the dictionary settings instead of searching anyway.
 """
 
 from __future__ import annotations
@@ -32,6 +40,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -48,8 +57,14 @@ from PySide6.QtWidgets import (
 
 from .. import strings
 from ..api import ApiClient, TermsResult
-from ..errors import ERROR_CANCELLED, ClientError
+from ..errors import ERROR_CANCELLED, ERROR_LOCALIZED_TERMS_UNAVAILABLE, ClientError
 from ..local_core_client import LocalCoreClient
+from ..localized_terms import (
+    CAPABILITY_LOCALIZED_TERMS,
+    LOCALIZED_TERM_LIMIT,
+    LocalizedTermMatch,
+    LocalizedTermsResult,
+)
 from .components import (
     NO_REQUEST,
     Banner,
@@ -75,6 +90,21 @@ _COLUMNS = (
     strings.TERMS_COLUMN_SCORE,
     strings.TERMS_COLUMN_REASON,
 )
+
+# The same five columns in four-language mode: the two extra official
+# surfaces replace the match score and reason, which the exact endpoint does
+# not rank. The order is the one a reader compares in - Chinese first, since
+# it is the pivot every other surface is paired with.
+_LOCALIZED_COLUMNS = (
+    strings.TERMS_COLUMN_ZH,
+    strings.TERMS_COLUMN_EN,
+    strings.TERMS_COLUMN_JA,
+    strings.TERMS_COLUMN_KO,
+    strings.TERMS_COLUMN_CATEGORY,
+)
+
+# Which language a localized table column carries, for per-language copy.
+_LOCALIZED_COLUMN_LANGS = {0: "zh", 1: "en", 2: "ja", 3: "ko"}
 
 # Past this many characters, or with a line break anywhere in it, the text is
 # a sentence rather than a term. `GET /v1/terms` would answer it with an empty
@@ -158,7 +188,13 @@ class TermsView(QWidget):
         self._api_client = api_client
         self._task: asyncio.Task | None = None
         self._request_id: str | None = None
-        self._matches = ()
+        self._matches: tuple = ()
+        # ``None`` means "not known yet": before the first capability
+        # broadcast the four-language mode is attempted, and a server that
+        # cannot serve it answers with its explicit 503 instead of an empty
+        # table. A known set without the capability blocks the request.
+        self._capabilities: frozenset[str] | None = None
+        self._localized_blocked = False
 
         self.banner = Banner(self)
 
@@ -174,6 +210,25 @@ class TermsView(QWidget):
         # which exist any more. The same handler, doing the same one thing,
         # is on the translation area's editor.
         self.query_edit.textChanged.connect(self._on_query_changed)
+
+        # One control, not two: the mode IS the language the query is typed
+        # in. "Smart" keeps the historical Chinese/English fuzzy + pinyin
+        # endpoint; naming a language switches to exact four-language lookup.
+        self.mode_label = QLabel(strings.TERMS_MODE_LABEL, self)
+        self.source_lang_selector = ChevronComboBox(self)
+        self.source_lang_selector.setAccessibleName(strings.TERMS_MODE_LABEL)
+        self.source_lang_selector.addItem(strings.TERMS_MODE_SMART, None)
+        for lang, label in (
+            ("zh", strings.TERMS_MODE_ZH),
+            ("en", strings.TERMS_MODE_EN),
+            ("ja", strings.TERMS_MODE_JA),
+            ("ko", strings.TERMS_MODE_KO),
+        ):
+            self.source_lang_selector.addItem(label, lang)
+        self.source_lang_selector.currentIndexChanged.connect(
+            self._on_lookup_mode_changed
+        )
+        self.mode_label.setBuddy(self.source_lang_selector)
 
         # Disabled while a search runs and while the client has no address.
         # Both are the same statement - a press right now cannot produce an
@@ -206,6 +261,7 @@ class TermsView(QWidget):
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
+        self.table.cellDoubleClicked.connect(self._on_cell_double_clicked)
         # One line per term. With wrapping left on, `resizeRowsToContents`
         # below measures the longest cell against whatever width the column
         # happens to have at that moment and gives that ONE row two or three
@@ -266,6 +322,13 @@ class TermsView(QWidget):
         self.detail_zh.setObjectName("findingPair")
         self.detail_en = QLabel(self.detail_panel)
         self.detail_en.setObjectName("findingTitle")
+        # Japanese and Korean surfaces exist only in four-language mode; the
+        # widgets stay built and are hidden elsewhere, so the normal lookup's
+        # detail panel is exactly what it was.
+        self.detail_ja = QLabel(self.detail_panel)
+        self.detail_ja.setObjectName("findingPair")
+        self.detail_ko = QLabel(self.detail_panel)
+        self.detail_ko.setObjectName("findingPair")
         self.detail_category = QLabel(self.detail_panel)
         self.detail_score = QLabel(self.detail_panel)
         self.detail_reason = QLabel(self.detail_panel)
@@ -273,7 +336,7 @@ class TermsView(QWidget):
         # single quiet metadata line below the actual English/Chinese pair.
         for value in (self.detail_category, self.detail_score, self.detail_reason):
             value.hide()
-        for value in (self.detail_zh, self.detail_en):
+        for value in (self.detail_zh, self.detail_en, self.detail_ja, self.detail_ko):
             value.setWordWrap(True)
             value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.detail_metadata = QLabel(self.detail_panel)
@@ -281,20 +344,49 @@ class TermsView(QWidget):
         self.detail_metadata.setWordWrap(True)
         self.copy_zh_button = QPushButton(strings.TERMS_COPY_ZH, self.detail_panel)
         self.copy_en_button = QPushButton(strings.TERMS_COPY_EN, self.detail_panel)
-        for button in (self.copy_zh_button, self.copy_en_button):
+        self.copy_ja_button = QPushButton(strings.TERMS_COPY_JA, self.detail_panel)
+        self.copy_ko_button = QPushButton(strings.TERMS_COPY_KO, self.detail_panel)
+        for button in (
+            self.copy_zh_button,
+            self.copy_en_button,
+            self.copy_ja_button,
+            self.copy_ko_button,
+        ):
             button.setObjectName("linkButton")
         self.copy_zh_button.clicked.connect(lambda: self._copy_detail(self.detail_zh.text()))
         self.copy_en_button.clicked.connect(lambda: self._copy_detail(self.detail_en.text()))
+        # The extra languages copy the MATCH, not the label: a missing surface
+        # renders as an em dash and its button is disabled, so the dash can
+        # never be copied as if it were a term.
+        self.copy_ja_button.clicked.connect(lambda: self._copy_detail(self._selected_surface("ja")))
+        self.copy_ko_button.clicked.connect(lambda: self._copy_detail(self._selected_surface("ko")))
         self.lookup_knowledge_button = QPushButton(strings.KNOWLEDGE_LOOKUP_FROM_TERM, self.detail_panel)
         self.lookup_knowledge_button.setObjectName("linkButton")
         self.lookup_knowledge_button.setToolTip(strings.KNOWLEDGE_LOOKUP_FROM_TERM_TOOLTIP)
         self.lookup_knowledge_button.setEnabled(False)
         self.lookup_knowledge_button.clicked.connect(self._on_lookup_knowledge_for_selection)
-        copy_row = QHBoxLayout()
-        copy_row.addWidget(self.copy_zh_button)
-        copy_row.addWidget(self.copy_en_button)
-        copy_row.addWidget(self.lookup_knowledge_button)
-        copy_row.addStretch(1)
+        # Two rows of two, and the knowledge lookup on its own row: five link
+        # buttons in one line did not fit the detail pane at 1.5x DPI or in a
+        # narrow window, and the pane scrolls vertically only. QFrame hosts (not
+        # bare QWidgets) because the stylesheet's base QWidget rule paints the
+        # canvas colour behind them.
+        self.copy_actions_host = QFrame(self.detail_panel)
+        self.copy_actions_host.setObjectName("termCopyActions")
+        copy_grid = QGridLayout(self.copy_actions_host)
+        copy_grid.setContentsMargins(0, 0, 0, 0)
+        copy_grid.setHorizontalSpacing(8)
+        copy_grid.setVerticalSpacing(4)
+        copy_grid.addWidget(self.copy_zh_button, 0, 0)
+        copy_grid.addWidget(self.copy_en_button, 0, 1)
+        copy_grid.addWidget(self.copy_ja_button, 1, 0)
+        copy_grid.addWidget(self.copy_ko_button, 1, 1)
+        copy_grid.setColumnStretch(2, 1)
+        self.knowledge_actions_host = QFrame(self.detail_panel)
+        self.knowledge_actions_host.setObjectName("termKnowledgeActions")
+        knowledge_row = QHBoxLayout(self.knowledge_actions_host)
+        knowledge_row.setContentsMargins(0, 0, 0, 0)
+        knowledge_row.addWidget(self.lookup_knowledge_button)
+        knowledge_row.addStretch(1)
         self.knowledge_panel = KnowledgePanel(
             api_client,
             self.detail_panel,
@@ -307,9 +399,12 @@ class TermsView(QWidget):
         detail_layout.addWidget(self.detail_prompt)
         detail_layout.addWidget(self.detail_en)
         detail_layout.addWidget(self.detail_zh)
+        detail_layout.addWidget(self.detail_ja)
+        detail_layout.addWidget(self.detail_ko)
         detail_layout.addSpacing(10)
         detail_layout.addWidget(self.detail_metadata)
-        detail_layout.addLayout(copy_row)
+        detail_layout.addWidget(self.copy_actions_host)
+        detail_layout.addWidget(self.knowledge_actions_host)
         detail_layout.addWidget(self.knowledge_panel)
         detail_layout.addStretch(1)
         self._on_selection_changed()
@@ -332,14 +427,17 @@ class TermsView(QWidget):
         self.category_filter.setAccessibleName(strings.TERMS_FILTER_LABEL)
         self.category_filter.addItem(strings.TERMS_FILTER_ALL, None)
         self.category_filter.currentIndexChanged.connect(self._filter_results)
-        # Keyboard order follows the visual row: query, category, search.
-        QWidget.setTabOrder(self.query_edit, self.category_filter)
+        # Keyboard order follows the visual row: query, mode, category, search.
+        QWidget.setTabOrder(self.query_edit, self.source_lang_selector)
+        QWidget.setTabOrder(self.source_lang_selector, self.category_filter)
         QWidget.setTabOrder(self.category_filter, self.search_button)
 
         search_row = QHBoxLayout()
         search_row.setSpacing(8)
         search_row.addWidget(query_label)
         search_row.addWidget(self.query_edit, 1)
+        search_row.addWidget(self.mode_label)
+        search_row.addWidget(self.source_lang_selector)
         search_row.addWidget(self.category_filter)
         search_row.addWidget(self.search_button)
 
@@ -365,6 +463,7 @@ class TermsView(QWidget):
 
         self._apply_request_id()
         self._apply_endpoint_state()
+        self._apply_lookup_mode()
         self._show_idle_state()
 
     # -- typing ------------------------------------------------------------
@@ -384,6 +483,101 @@ class TermsView(QWidget):
         if self.field_error.is_showing():
             self.field_error.clear()
             mark_field_invalid(self.query_edit, False)
+
+    # -- lookup mode -------------------------------------------------------
+
+    def _selected_source_lang(self) -> str | None:
+        """The explicitly selected query language, or ``None`` for smart lookup."""
+        value = self.source_lang_selector.currentData()
+        return value if isinstance(value, str) else None
+
+    def _localized_unavailable(self) -> bool:
+        """Whether the known capability set says four-language lookup is absent.
+
+        Unknown (``None``) is not absent: the request is attempted and the
+        server's own 503 is rendered, which is the only honest answer while
+        the capability list has not arrived.
+        """
+        return (
+            self._capabilities is not None
+            and CAPABILITY_LOCALIZED_TERMS not in self._capabilities
+        )
+
+    def _on_lookup_mode_changed(self) -> None:
+        """Switch the table's shape and drop results from the other mode.
+
+        A row from smart lookup has a score and no Japanese/Korean surfaces;
+        showing it under four-language headers would relabel it as something
+        it is not. The query text is kept - the owner is refining the same
+        lookup - but the answer is not.
+        """
+        self._apply_lookup_mode()
+        self._clear_outcome_surfaces()
+        # A reply that is already on its way belongs to the previous mode: its
+        # rows have the other table's shape. Cancel it the way an address
+        # change does; `_run_*` drops the resulting `cancelled` silently.
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        self.progress.stop()
+        self._matches = ()
+        self.table.setRowCount(0)
+        self._rebuild_category_filter()
+        self._on_selection_changed()
+        self._localized_blocked = False
+        if self._selected_source_lang() is not None and self._localized_unavailable():
+            self._show_localized_unavailable()
+        else:
+            self._show_idle_state()
+
+    def _apply_lookup_mode(self) -> None:
+        """Make the controls describe the selected mode, not the last one."""
+        localized = self._selected_source_lang() is not None
+        self.table.setHorizontalHeaderLabels(
+            list(_LOCALIZED_COLUMNS if localized else _COLUMNS)
+        )
+        self.query_edit.setPlaceholderText(
+            strings.TERMS_LOCALIZED_QUERY_PLACEHOLDER
+            if localized
+            else strings.TERMS_QUERY_PLACEHOLDER
+        )
+        for widget in (
+            self.detail_ja,
+            self.detail_ko,
+            self.copy_ja_button,
+            self.copy_ko_button,
+        ):
+            widget.setVisible(localized)
+        self.table.setToolTip(
+            strings.TERMS_COPY_HINT if localized else ""
+        )
+
+    def _show_localized_unavailable(self) -> None:
+        """Say the four-language dictionary is absent - never search anyway.
+
+        The alternative, quietly running the Chinese/English lookup, would
+        answer a Japanese or Korean query with rows that do not contain it:
+        an empty or misleading table that reads as "no such term".
+        """
+        self._localized_blocked = True
+        self._matches = ()
+        self.table.setRowCount(0)
+        self._on_selection_changed()
+        self._apply_request_id()
+        direct = isinstance(self._api_client, LocalCoreClient)
+        action = (
+            (strings.ACTION_OPEN_DICTIONARY_SETTINGS, self._on_open_dictionary_settings)
+            if direct and callable(self._on_open_dictionary_settings)
+            else None
+        )
+        self.empty_card.set_content(
+            strings.TERMS_LOCALIZED_UNAVAILABLE_TITLE,
+            strings.TERMS_LOCALIZED_UNAVAILABLE_DIRECT
+            if direct
+            else strings.TERMS_LOCALIZED_UNAVAILABLE_REMOTE,
+            action,
+        )
+        self._show_empty_card()
+        self.status_label.set_text(strings.TERMS_LOCALIZED_UNAVAILABLE_TITLE)
 
     # -- submitting --------------------------------------------------------
 
@@ -410,7 +604,18 @@ class TermsView(QWidget):
             # `_request` refuses an unconfigured client on its own, and that
             # refusal - not this line - is what makes the guarantee.
             return
-        self._start_search(query)
+        source_lang = self._selected_source_lang()
+        if source_lang is None:
+            self._start_search(query)
+            return
+        # Four-language exact lookup. It never falls back to the smart
+        # Chinese/English endpoint: a ja/ko query would then be answered by a
+        # table that never contained it.
+        if self._localized_unavailable():
+            self._clear_outcome_surfaces()
+            self._show_localized_unavailable()
+            return
+        self._start_localized_search(query, source_lang)
 
     @staticmethod
     def _is_a_sentence(raw: str) -> bool:
@@ -428,6 +633,36 @@ class TermsView(QWidget):
     def _start_search(self, query: str) -> None:
         self._begin_loading()
         self._task = asyncio.ensure_future(self._run_search(query))
+
+    def _start_localized_search(self, query: str, source_lang: str) -> None:
+        self._begin_loading()
+        self._task = asyncio.ensure_future(
+            self._run_localized_search(query, source_lang)
+        )
+
+    async def _run_localized_search(self, query: str, source_lang: str) -> None:
+        """One four-language exact lookup, with the same outcome rules.
+
+        The unavailable answer is an outcome like any other: it is rendered
+        as its own error, and it never turns into an empty table. The
+        in-flight slot, the cancellation silence and the endpoint-state
+        restore are shared with the smart lookup.
+        """
+        try:
+            result = await self._api_client.lookup_localized_terms(
+                query, source_lang, limit=LOCALIZED_TERM_LIMIT
+            )
+        except ClientError as exc:
+            if exc.code == ERROR_CANCELLED:
+                return
+            self._render_error(exc)
+        except asyncio.CancelledError:
+            return
+        else:
+            self._render_localized_result(result)
+        finally:
+            self._end_loading()
+            self._task = None
 
     async def _run_search(self, query: str) -> None:
         try:
@@ -466,7 +701,11 @@ class TermsView(QWidget):
         self._clear_outcome_surfaces()
         self.search_button.setEnabled(False)
         self.progress.start()
-        self.status_label.set_text(strings.TERMS_SEARCHING)
+        self.status_label.set_text(
+            strings.TERMS_LOCALIZED_SEARCHING
+            if self._selected_source_lang() is not None
+            else strings.TERMS_SEARCHING
+        )
 
     def _end_loading(self) -> None:
         self.progress.stop()
@@ -479,14 +718,10 @@ class TermsView(QWidget):
 
     def _render_result(self, result: TermsResult) -> None:
         self.banner.clear()
+        self._localized_blocked = False
         self._matches = result.matches
         self.official_matches_updated.emit(result.matches)
-        self.category_filter.blockSignals(True)
-        self.category_filter.clear()
-        self.category_filter.addItem(strings.TERMS_FILTER_ALL, None)
-        for category in sorted({match.category for match in result.matches}):
-            self.category_filter.addItem(_category_label(category), category)
-        self.category_filter.blockSignals(False)
+        self._rebuild_category_filter()
         self.table.setRowCount(len(result.matches))
         for row, match in enumerate(result.matches):
             values = (
@@ -520,6 +755,59 @@ class TermsView(QWidget):
         # itemSelectionChanged. Details must describe this response anyway.
         self._on_selection_changed()
 
+    def _render_localized_result(self, result: LocalizedTermsResult) -> None:
+        """Project one four-language answer into the table and the detail panel."""
+        self.banner.clear()
+        self._localized_blocked = False
+        self._matches = result.matches
+        # zh/en travel on every match, so the manuscript's official-term index
+        # gains these pairs exactly as it does from the smart lookup.
+        self.official_matches_updated.emit(result.matches)
+        self._rebuild_category_filter()
+        self.table.setRowCount(len(result.matches))
+        missing = strings.TERMS_MISSING_SURFACE
+        for row, match in enumerate(result.matches):
+            values = (
+                match.zh,
+                match.en,
+                match.ja or missing,
+                match.ko or missing,
+                _category_label(match.category),
+            )
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(value)
+                self.table.setItem(row, column, item)
+        self.table.resizeRowsToContents()
+        self._apply_request_id(result.request_id)
+        if result.matches:
+            self._filter_results()
+            self.table.selectRow(0)
+            self._show_results()
+            self.status_label.set_text(strings.STATUS_BAR_DONE)
+        else:
+            self.empty_card.set_content(
+                strings.EMPTY_TERMS_NO_MATCH_TITLE,
+                strings.TERMS_LOCALIZED_EMPTY,
+                self._bridge_action(result.query),
+            )
+            self._show_empty_card()
+            self.status_label.set_text(strings.TERMS_LOCALIZED_EMPTY)
+        self._on_selection_changed()
+
+    def _rebuild_category_filter(self) -> None:
+        """Repopulate the category filter from the current matches.
+
+        Shared by both lookup modes: the category vocabulary is the
+        dictionary's, not the endpoint's, so the two tables filter alike.
+        """
+        self.category_filter.blockSignals(True)
+        self.category_filter.clear()
+        self.category_filter.addItem(strings.TERMS_FILTER_ALL, None)
+        for category in sorted({match.category for match in self._matches}):
+            self.category_filter.addItem(_category_label(category), category)
+        self.category_filter.blockSignals(False)
+
     def _filter_results(self) -> None:
         category = self.category_filter.currentData()
         first_visible = -1
@@ -542,19 +830,87 @@ class TermsView(QWidget):
         self.detail_zh.setText(match.zh if match else "")
         self.detail_en.setText(match.en if match else "")
         self.detail_category.setText(_category_label(match.category) if match else "")
-        self.detail_score.setText(f"{match.score:.2f}" if match else "")
-        self.detail_reason.setText(_REASON_LABELS.get(match.reason, match.reason) if match else "")
-        self.detail_metadata.setText(strings.TERMS_DETAILS_META.format(
-            category=self.detail_category.text(), score=self.detail_score.text(),
-            reason=self.detail_reason.text(),
-        ) if match else "")
+        if isinstance(match, LocalizedTermMatch):
+            # Labeled, not just the value: 今州 is a valid Chinese AND Japanese
+            # surface, and two missing languages would otherwise be two
+            # identical em dashes with no way to tell which row is which. The
+            # copy buttons read the match itself, so the label never reaches
+            # the clipboard.
+            self.detail_ja.setText(
+                f"{strings.TERMS_COLUMN_JA}：{match.ja or strings.TERMS_MISSING_SURFACE}"
+            )
+            self.detail_ko.setText(
+                f"{strings.TERMS_COLUMN_KO}：{match.ko or strings.TERMS_MISSING_SURFACE}"
+            )
+            self.detail_score.setText("")
+            self.detail_reason.setText("")
+            self.detail_metadata.setText(
+                strings.TERMS_DETAILS_META_CATEGORY.format(
+                    category=self.detail_category.text()
+                )
+            )
+        elif match is not None:
+            self.detail_ja.setText("")
+            self.detail_ko.setText("")
+            self.detail_score.setText(f"{match.score:.2f}")
+            self.detail_reason.setText(
+                _REASON_LABELS.get(match.reason, match.reason)
+            )
+            self.detail_metadata.setText(
+                strings.TERMS_DETAILS_META.format(
+                    category=self.detail_category.text(),
+                    score=self.detail_score.text(),
+                    reason=self.detail_reason.text(),
+                )
+            )
+        else:
+            self.detail_ja.setText("")
+            self.detail_ko.setText("")
+            self.detail_score.setText("")
+            self.detail_reason.setText("")
+            self.detail_metadata.setText("")
         self.copy_zh_button.setEnabled(match is not None)
         self.copy_en_button.setEnabled(match is not None)
+        ja_surface = match.surface("ja") if isinstance(match, LocalizedTermMatch) else None
+        ko_surface = match.surface("ko") if isinstance(match, LocalizedTermMatch) else None
+        self.copy_ja_button.setEnabled(ja_surface is not None)
+        self.copy_ko_button.setEnabled(ko_surface is not None)
         self.lookup_knowledge_button.setEnabled(
             match is not None
             and self._api_client.is_configured
             and not self.knowledge_panel.is_capability_unavailable()
         )
+
+    def _selected_surface(self, lang: str) -> str:
+        """The selected row's surface for ``lang``, or an empty string."""
+        selected = self.table.selectionModel().selectedRows()
+        row = selected[0].row() if selected else -1
+        if not 0 <= row < len(self._matches):
+            return ""
+        match = self._matches[row]
+        if not isinstance(match, LocalizedTermMatch):
+            return ""
+        return match.surface(lang) or ""
+
+    def _on_cell_double_clicked(self, row: int, column: int) -> None:
+        """Copy one cell's language, in four-language mode only.
+
+        The value comes from the match, not from the cell text: a missing
+        surface is drawn as an em dash and must not be copied as though it
+        were a term. The smart table's columns are a score and a reason, not
+        languages, so a double click there keeps doing nothing.
+        """
+        if self._selected_source_lang() is None:
+            return
+        lang = _LOCALIZED_COLUMN_LANGS.get(column)
+        if lang is None or not 0 <= row < len(self._matches):
+            return
+        match = self._matches[row]
+        if not isinstance(match, LocalizedTermMatch):
+            return
+        surface = match.surface(lang)
+        if surface:
+            self._copy_detail(surface)
 
     def _on_lookup_knowledge_for_selection(self) -> None:
         query = self.detail_zh.text().strip() or self.detail_en.text().strip()
@@ -563,8 +919,20 @@ class TermsView(QWidget):
         self.knowledge_panel.prefill(query, expand=True, submit=True)
 
     def set_capabilities(self, capabilities: frozenset[str] | None) -> None:
+        self._capabilities = capabilities
         self.knowledge_panel.set_capabilities(capabilities)
         self._on_selection_changed()
+        if (
+            self._selected_source_lang() is None
+            or self._matches
+            or (self._task is not None and not self._task.done())
+        ):
+            return
+        if self._localized_unavailable():
+            self._show_localized_unavailable()
+        elif self._localized_blocked:
+            self._localized_blocked = False
+            self._show_idle_state()
 
     def _copy_detail(self, value: str) -> None:
         clipboard = QGuiApplication.clipboard()
@@ -603,6 +971,16 @@ class TermsView(QWidget):
             and self._on_enter_token is not None
         ):
             actions.append((presentation.action_label, self._on_enter_token))
+        if (
+            exc.code == ERROR_LOCALIZED_TERMS_UNAVAILABLE
+            and isinstance(self._api_client, LocalCoreClient)
+            and callable(self._on_open_dictionary_settings)
+        ):
+            # The one action that can change this answer: retrying the same
+            # query against the same dictionary cannot.
+            actions.append(
+                (strings.ACTION_OPEN_DICTIONARY_SETTINGS, self._on_open_dictionary_settings)
+            )
         # A code whose action is "open settings" still arrives with no button:
         # that dialog belongs to the window and this view has no handle on it.
         # An unwired action is left out rather than drawn, because a button
@@ -616,6 +994,14 @@ class TermsView(QWidget):
             actions=actions,
         )
         self._apply_request_id(exc.request_id)
+        if exc.code == ERROR_LOCALIZED_TERMS_UNAVAILABLE:
+            # The failure banner names the problem; the card offers the way
+            # out. Replacing "this lookup failed, retry" with the actionable
+            # state is honest: retrying changes nothing until the dictionary
+            # does. The request id is re-applied afterwards so the failed
+            # call stays traceable.
+            self._show_localized_unavailable()
+            self._apply_request_id(exc.request_id)
 
     # -- states ------------------------------------------------------------
 
@@ -670,6 +1056,12 @@ class TermsView(QWidget):
         elif after_endpoint_change:
             self.empty_card.set_content(
                 strings.ENDPOINT_CHANGED_TITLE, strings.ENDPOINT_CHANGED_SUBTITLE
+            )
+            self.status_label.set_text(strings.STATUS_BAR_READY)
+        elif self._selected_source_lang() is not None:
+            self.empty_card.set_content(
+                strings.TERMS_LOCALIZED_IDLE_TITLE,
+                strings.TERMS_LOCALIZED_IDLE_SUBTITLE,
             )
             self.status_label.set_text(strings.STATUS_BAR_READY)
         else:
@@ -735,10 +1127,24 @@ class TermsView(QWidget):
             self._on_selection_changed()
 
     def refresh_for_dictionary_state(self) -> None:
-        """Refresh buttons and idle card when local dictionary readiness changes."""
+        """Refresh buttons and idle card when local dictionary readiness changes.
+
+        A visible four-language refusal is not an idle card: it says the
+        dictionary lacks the surfaces this mode needs, and a refresh that
+        quietly turned it into "type a term to start" would retract the one
+        explanation the owner has.
+        """
         self._apply_endpoint_state()
-        if not self._matches and not self.empty_card.isHidden():
-            self._show_idle_state()
+        if self._matches or self.empty_card.isHidden():
+            return
+        if (
+            self._api_client.is_configured
+            and self._selected_source_lang() is not None
+            and self._localized_unavailable()
+        ):
+            self._show_localized_unavailable()
+            return
+        self._show_idle_state()
 
     def _apply_request_id(self, request_id: str | None = NO_REQUEST) -> None:
         """The id row, for every request outcome and for nothing else.
@@ -820,6 +1226,13 @@ class TermsView(QWidget):
         self.banner.clear()
         self.field_error.clear()
         mark_field_invalid(self.query_edit, False)
+        # The capability list belongs to the endpoint that was just left. A
+        # retained set would keep gating four-language lookup on the old
+        # server, and a retained ``_localized_blocked`` would let the next
+        # ``set_capabilities(None)`` broadcast replace the endpoint-changed
+        # card below with the idle one.
+        self._capabilities = None
+        self._localized_blocked = False
         self.knowledge_panel.reset_for_endpoint_change()
         self._apply_endpoint_state()
         self._show_idle_state(after_endpoint_change=True)

@@ -568,6 +568,63 @@ def _review(window) -> None:
     asyncio.run(run())
 
 
+def _official_matches():
+    """One full four-language row and two rows each missing one surface."""
+    from wuwaterm_client.localized_terms import LocalizedTermMatch
+
+    return (
+        LocalizedTermMatch(
+            zh="今州", en="Jinzhou", ja="今州", ko="금주", category="location"
+        ),
+        LocalizedTermMatch(
+            zh="鸣钟之龟",
+            en="Bell-Borne Geochelone",
+            ja="鳴鐘の亀",
+            ko=None,
+            category="echo",
+        ),
+        LocalizedTermMatch(
+            zh="漂泊者", en="Rover", ja=None, ko="방랑자", category="resonator"
+        ),
+    )
+
+
+def _terms_localized():
+    """The real TermsView with four-language hits, one of them missing a surface."""
+    from wuwaterm_client.localized_terms import LocalizedTermsResult
+
+    window = _window(_Server(False))
+    view = window.terms_view
+    view.source_lang_selector.setCurrentIndex(
+        view.source_lang_selector.findData("zh")
+    )
+    view.query_edit.setText("今州")
+    view._render_localized_result(
+        LocalizedTermsResult(
+            query="今州",
+            source_lang="zh",
+            matches=_official_matches(),
+            request_id="req-terms-localized-0001",
+        )
+    )
+    # The Korean-less row: the detail pane shows 日本語 beside 한국어：—.
+    view.table.selectRow(1)
+    window.show_page(main_window_module.PAGE_TERMS)
+    return window
+
+
+def _terms_localized_unavailable():
+    """The same page when the service does not advertise localized-terms-v1."""
+    window = _window(_Server(False))
+    view = window.terms_view
+    view.set_capabilities(frozenset())
+    view.source_lang_selector.setCurrentIndex(
+        view.source_lang_selector.findData("ja")
+    )
+    window.show_page(main_window_module.PAGE_TERMS)
+    return window
+
+
 def _states(semantic: bool):
     """(name, builder) pairs; each builder returns a window ready to grab."""
     long_source = "\n\n".join([SOURCE] * 24)
@@ -774,7 +831,9 @@ def _states(semantic: bool):
                 ("09d-term-groups-pending-filter", term_group_pending_filter),
                 ("09e-term-groups-saved-reopen", term_groups_saved_reopen),
                 ("10-term-groups-tuner-reason", tuner_and_reason_groups),
-                ("11-translation-mismatch", translation_mismatch)]
+                ("11-translation-mismatch", translation_mismatch),
+                ("14-terms-localized", _terms_localized),
+                ("15-terms-localized-unavailable", _terms_localized_unavailable)]
     else:
         states = [("04-terms", terms), ("05-semantic-issue", semantic_issue),
                   ("06-quota-paused", quota), ("07-segments", segments),

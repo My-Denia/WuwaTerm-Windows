@@ -200,6 +200,8 @@ def test_terms_tab_order_follows_the_visual_row(qapp):
     try:
         assert qapp.focusWidget() is view.query_edit
         QTest.keyClick(view.query_edit, Qt.Key.Key_Tab)
+        assert qapp.focusWidget() is view.source_lang_selector
+        QTest.keyClick(view.source_lang_selector, Qt.Key.Key_Tab)
         assert qapp.focusWidget() is view.category_filter
         QTest.keyClick(view.category_filter, Qt.Key.Key_Tab)
         assert qapp.focusWidget() is view.search_button

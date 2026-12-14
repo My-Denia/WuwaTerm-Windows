@@ -90,7 +90,10 @@ def test_the_timeouts_still_have_defaults(tmp_path) -> None:
     assert config.translate_timeout_seconds > 0
 
 
-@pytest.mark.parametrize("call", ["translate", "lookup_terms", "get_meta", "get_dictionary"])
+@pytest.mark.parametrize(
+    "call",
+    ["translate", "lookup_terms", "lookup_localized_terms", "get_meta", "get_dictionary"],
+)
 def test_every_request_path_refuses_while_unconfigured(call: str) -> None:
     """Not one entry point, all of them - and before anything is sent.
 
@@ -107,6 +110,7 @@ def test_every_request_path_refuses_while_unconfigured(call: str) -> None:
     calls = {
         "translate": lambda: client.translate("今汐"),
         "lookup_terms": lambda: client.lookup_terms("今汐"),
+        "lookup_localized_terms": lambda: client.lookup_localized_terms("今汐", "zh"),
         "get_meta": client.get_meta,
         "get_dictionary": client.get_dictionary,
     }
