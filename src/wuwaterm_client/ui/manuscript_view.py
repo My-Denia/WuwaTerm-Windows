@@ -52,7 +52,8 @@ from ..document_edits import (
 )
 from ..manuscript import (
     MAX_SEGMENT_CHOICE_HISTORY, WorkfileError, choice_conflict_groups, empty_workfile, is_ambiguous_mention,
-    load_workfile, sanitize_duplicate_choices, save_workfile,
+    load_workfile, paragraph_protection_for_save, protected_paragraph_indices, restore_paragraph_protection,
+    sanitize_duplicate_choices, save_workfile,
 )
 from ..recovery import RecoveryState, clear_recovery, load_recovery, save_recovery
 from ..search_replace import SearchReplaceController
@@ -77,6 +78,7 @@ from ..services.workspace_io import (
     build_prose_export,
     build_report_input,
     build_structured_export,
+    format_envelope_payload,
     has_recovery_content,
     is_report_file,
     prepare_recovery_snapshot,
@@ -84,6 +86,7 @@ from ..services.workspace_io import (
     read_json_import,
     read_structured_import,
     render_report_markdown,
+    restore_structured_envelope,
     save_manuscript_file,
     structured_error_text,
 )
@@ -3512,7 +3515,8 @@ class ManuscriptView(TermReportMixin, QWidget):
 
     def _apply_edit(self, value: dict, *, editors_already_updated: bool = False, edits: list | None = None,
                     exempt: sessions.LiveIssue | None = None, remap: AlignmentRemap | None = None,
-                    alignment_reset: bool = False) -> None:
+                    alignment_reset: bool = False, protect_touched: bool = False,
+                    clear_protection: bool = False) -> None:
         editor_state = self._editor_state()
         if editors_already_updated:
             for side, *_range in edits or []:
@@ -3520,7 +3524,9 @@ class ManuscriptView(TermReportMixin, QWidget):
                 if editor.last_edit_view is not None:
                     editor_state[side] = editor.last_edit_view
         outcome = self._controller.apply_edit(value, view_state=editor_state, edits=edits, exempt=exempt,
-                                              remap=remap, alignment_reset=alignment_reset)
+                                              remap=remap, alignment_reset=alignment_reset,
+                                              protect_touched=protect_touched,
+                                              clear_protection=clear_protection)
         self._finish(outcome, editors=not editors_already_updated)
         # No baseline recapture here: this path is shared with the person's
         # own replacements (find/replace), whose edits must stay visible as
@@ -3620,11 +3626,12 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._replace_document(payload, (payload.get("progress") or {}).get("current"))
         self._controller.reset_known_texts(payload)
         self._controller.restore_invalidations(state.alignment_invalidations)
-        self._workspace.mark_recovered(state.source_path)
+        structured, v6_notice = self._adopt_v6_state(payload)
+        self._workspace.mark_recovered(state.source_path, structured)
         self._records()
         self._set_review_state("history" if payload["history"] else "none")
         self._show_segment_term_report()
-        self.status_label.setText(strings.RECOVERY_RESTORED_STATUS)
+        self.status_label.setText(v6_notice or strings.RECOVERY_RESTORED_STATUS)
         self._update_controls()
         self._save_recovery_snapshot()
 
@@ -3996,7 +4003,8 @@ class ManuscriptView(TermReportMixin, QWidget):
                              span["start"], span["end"], len(replacement))
         value["alignments"] = remap.alignments
         written = self._tm_promote_segment_indexes_for_edits([("target", span["start"], span["end"], len(replacement))])
-        self._apply_edit(value, edits=[("target", span["start"], span["end"], len(replacement))], remap=remap)
+        self._apply_edit(value, edits=[("target", span["start"], span["end"], len(replacement))], remap=remap,
+                         protect_touched=True)
         self._capture_tm_promote_baselines(written)
         self.status_label.setText(strings.MANUSCRIPT_REPLACED)
         self._update_controls()
@@ -4553,6 +4561,8 @@ class ManuscriptView(TermReportMixin, QWidget):
             request,
             personal_terms=personal_entries,
             official_terms=official,
+            protected_segments=protected_paragraph_indices(
+                self._payload.get("paragraph_protection"), self._payload["target"]),
             can_display=self.target_edit.can_display,
             structured_envelope=self._workspace.structured,
             view_state=self._editor_state(),
@@ -5604,9 +5614,20 @@ class ManuscriptView(TermReportMixin, QWidget):
         payload = self._payload
         parts = sr.parts_of(payload)
         cursor = self._segment_cursor
+        # v6: anchor the protection and the skeleton on a copy, so a failed save
+        # (over a cap, a duplicate choice) leaves the open draft exactly as it
+        # was. The memory state changes only after the file is written.
+        to_write = _copy_payload(payload)
+        protection = paragraph_protection_for_save(to_write.get("paragraph_protection"), to_write["target"])
+        if protection:
+            to_write["paragraph_protection"] = protection
+        else:
+            to_write.pop("paragraph_protection", None)
+        if self._workspace.structured is not None:
+            to_write["format_envelope"] = format_envelope_payload(self._workspace.structured)
         try:
             written, adopted_parts, features = save_manuscript_file(
-                path, payload, segment_cursor=cursor, writer=save_workfile
+                path, to_write, segment_cursor=cursor, writer=save_workfile
             )
         except WorkfileError as exc:
             if exc.code == "workfile_duplicate_choices":
@@ -5624,7 +5645,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             return False
         if parts.segments and cursor is not None and 0 <= cursor < len(parts.segments):
             self._put_parts(sr.set_current(parts, cursor))
-        for key in ("semantic_decisions", "semantic_texts", "semantic_history"):
+        for key in ("semantic_decisions", "semantic_texts", "semantic_history", "format_envelope", "paragraph_protection"):
             if key in written:
                 self._payload[key] = written[key]
             else:
@@ -5688,7 +5709,8 @@ class ManuscriptView(TermReportMixin, QWidget):
         # A file this client wrote normalizes to itself; anything else is
         # mapped now, before the baseline, so opening never looks edited.
         self._records()
-        self._workspace.mark_opened(Path(name), self._payload)
+        structured, v6_notice = self._adopt_v6_state(value)
+        self._workspace.mark_opened(Path(name), self._payload, structured)
         self._recovery_pending = False
         self._recovery_timer.stop()
         self._clear_recovery_draft()
@@ -5696,10 +5718,41 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._set_review_state("history" if value["history"] else "none")
         # Saved segment results show as saved: nothing is sent until a review.
         self._show_segment_term_report()
-        self.status_label.setText(strings.MANUSCRIPT_OPENED)
+        self.status_label.setText(v6_notice or strings.MANUSCRIPT_OPENED)
         self._update_controls()
         self.documentOpened.emit(name)
         return True
+
+    def _adopt_v6_state(self, value: dict) -> tuple[sf.StructuredEnvelope | None, str | None]:
+        """Resolve a v6 file's protection and skeleton against this draft.
+
+        Protection is carried over losslessly (exact index, then a unique hash
+        relocation, then a downgrade to manual). The skeleton is activated only
+        when it re-parses to exactly the stored digests, slot count and columns
+        and both texts are displayable; otherwise it stays rejected with a
+        notice, and the bilingual source and target open as usual.
+        """
+        if "format_envelope" not in value and "paragraph_protection" not in value:
+            return None, None
+        protection = restore_paragraph_protection(value.get("paragraph_protection"), value["target"])
+        if protection:
+            self._payload["paragraph_protection"] = protection
+        else:
+            self._payload.pop("paragraph_protection", None)
+        stored = value.get("format_envelope")
+        if stored is None:
+            return None, None
+        parsed, _reason = restore_structured_envelope(stored)
+        if parsed is None or not (self.source_edit.can_display(parsed.source)
+                                  and self.target_edit.can_display(parsed.target)):
+            # The raw text is user data, but a skeleton that does not reproduce
+            # cannot be trusted, so it leaves the draft instead of riding along
+            # in every later save (the Web does the same). The original file on
+            # disk still holds it, and the bilingual source and target stay
+            # untouched.
+            self._payload["format_envelope"] = None
+            return None, strings.MANUSCRIPT_SKELETON_REJECTED
+        return parsed.envelope, strings.MANUSCRIPT_SKELETON_RESTORED
 
     def new_document(self, _checked: bool = False) -> bool:
         if not self.confirm_discard():
@@ -6037,6 +6090,9 @@ class ManuscriptView(TermReportMixin, QWidget):
         # leaving the workbench asks before it is thrown away.
         self._saved_payload = empty_workfile()
         self._workspace.mark_structured(parsed.envelope)
+        # The skeleton is part of the unsaved draft now: a recovery snapshot and
+        # the next save both carry it, and switching columns replaces it.
+        self._payload["format_envelope"] = format_envelope_payload(parsed.envelope)
         self._recovery_pending = False
         self._recovery_timer.stop()
         self._clear_recovery_draft()
@@ -6138,6 +6194,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             or self._payload["choices"]
             or self._payload["history"]
             or self._decisions()
+            or self._payload.get("paragraph_protection")
             or any(record.get("result") is not None for record in records)
         )
 
