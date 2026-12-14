@@ -1371,6 +1371,60 @@ def test_incomplete_pinned_source_is_refetched(tmp_path: Path) -> None:
     assert len(fetcher.calls) == 2, "the incomplete source was reused"
 
 
+def test_corrupt_source_marker_is_refetched(tmp_path: Path) -> None:
+    """A marker that cannot be parsed proves nothing about the source tree."""
+    service, fetcher, _builds, first = _upgrade_service(tmp_path)
+    assert first.revision is not None and first.knowledge_db is not None
+    marker_path = service.source_dir(first.revision) / SOURCE_MARKER_NAME
+    marker_path.write_text("{not json", encoding="utf-8")
+    first.knowledge_db.unlink()
+
+    second = asyncio.run(service.update())
+
+    assert second.state == STATE_READY
+    assert len(fetcher.calls) == 2, "the corrupt marker was trusted"
+
+
+def test_import_upgrades_a_same_revision_dictionary_in_a_new_revision(
+    service: DictionaryBootstrapService, tmp_path: Path
+) -> None:
+    """ADR 0027: a schema-3 import over an imported schema-2 file.
+
+    ``terms_db_revision`` is deliberately identical across schema 2 and 3, so
+    the target file exists and is readable and the old code published the OLD
+    database - the Japanese/Korean surfaces never arrived. Rewriting it in
+    place would also hit WinError 32 on Windows while a client has it open.
+    """
+    from wuwaterm.lookup import TermService
+
+    legacy = tmp_path / "legacy.db"
+    _write_schema2_terms_db(legacy)
+    first = asyncio.run(service.import_terms_db(legacy))
+    assert first.revision is not None and first.terms_db is not None
+    old_terms = first.terms_db
+
+    upgraded = tmp_path / "upgraded.db"
+    _write_minimal_terms_db(upgraded)
+
+    second = asyncio.run(service.import_terms_db(upgraded))
+
+    assert second.revision is not None
+    assert second.revision.startswith(f"{first.revision}-r")
+    assert second.terms_db is not None and second.terms_db != old_terms
+    kept = TermService(old_terms)
+    try:
+        assert kept.metadata().get("schema_version") == "2", "the old file was rewritten"
+    finally:
+        kept.close()
+    current = TermService(second.terms_db)
+    try:
+        assert current.localized_terms_available() is True
+    finally:
+        current.close()
+    pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
+    assert pointer["revision"] == second.revision
+
+
 def test_validate_knowledge_db_rejects_internally_corrupt_kb_with_intact_metadata(
     tmp_path: Path,
 ) -> None:

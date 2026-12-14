@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import filecmp
 import inspect
 import json
 import os
@@ -988,8 +989,10 @@ class DictionaryBootstrapService:
         The HTTP marker records the files it fetched, so comparing that set
         with Core's manifest is cheap. A marker without a file map is not an
         HTTP manifest (a test fixture or a hand-made directory) and is left
-        to Core's own provenance gate at build time. Hashing every file here
-        would mean re-reading four ~220 MiB MultiText files on every update.
+        to Core's own provenance gate at build time; a marker that cannot be
+        read or parsed proves nothing and is refetched. Hashing every file
+        here would mean re-reading four ~220 MiB MultiText files on every
+        update.
         """
         marker = source_dir / SOURCE_MARKER_NAME
         if not marker.is_file():
@@ -1004,7 +1007,9 @@ class DictionaryBootstrapService:
         try:
             raw = json.loads(marker.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return True
+            # A marker that cannot be read or parsed cannot prove the source is
+            # complete; refetch instead of trusting it.
+            return False
         files = raw.get("files") if isinstance(raw, dict) else None
         if not isinstance(files, dict) or not files:
             return True
@@ -1524,11 +1529,28 @@ class DictionaryBootstrapService:
 
     def _import_locked(self, source: Path) -> DictionarySnapshot:
         identity = self._validate_terms_db(source)
-        revision = identity.revision
+        # The term-row revision is the identity the companion knowledge database
+        # is bound to, and ADR 0027 deliberately keeps it unchanged when the
+        # schema gains Japanese/Korean surfaces. The DIRECTORY may therefore
+        # have to move while the expected revision stays this one.
+        identity_revision = identity.revision
+        revision = identity_revision
         target_dir = self.revisions_dir / revision
         target_dir.mkdir(parents=True, exist_ok=True)
         target = target_dir / TERMS_DB_NAME
         readable = target.is_file() and os.access(target, os.R_OK)
+        if readable and not self._same_dictionary_content(source, target):
+            # The previously imported dictionary has the same term rows but an
+            # older schema (or no/other JA/KO surfaces). Reusing it would
+            # publish the OLD file under the new import's name, and rewriting
+            # it in place would hit WinError 32 on Windows while the running
+            # client has it open. A fresh ``<revision>-r*`` directory gets the
+            # new file, and ``active.json`` switches atomically afterwards.
+            revision = _unique_revision(identity_revision)
+            target_dir = self.revisions_dir / revision
+            target_dir.mkdir(parents=True, exist_ok=True)
+            target = target_dir / TERMS_DB_NAME
+            readable = False
         if not readable:
             _copy_readonly_atomic(source, target, prefix=f".{TERMS_DB_NAME}.")
 
@@ -1536,14 +1558,20 @@ class DictionaryBootstrapService:
         knowledge_ready = (
             knowledge.is_file()
             and os.access(knowledge, os.R_OK)
-            and self._validate_knowledge_db(knowledge, expected_terms_revision=revision)
+            and self._validate_knowledge_db(
+                knowledge, expected_terms_revision=identity_revision
+            )
         )
         if not knowledge_ready:
             sibling_knowledge = source.parent / KNOWLEDGE_DB_NAME
             if sibling_knowledge.is_file() and not _same_file_path(sibling_knowledge, knowledge):
-                if self._validate_knowledge_db(sibling_knowledge, expected_terms_revision=revision):
+                if self._validate_knowledge_db(
+                    sibling_knowledge, expected_terms_revision=identity_revision
+                ):
                     knowledge_ready = self._copy_companion_knowledge(
-                        sibling_knowledge, knowledge, expected_terms_revision=revision
+                        sibling_knowledge,
+                        knowledge,
+                        expected_terms_revision=identity_revision,
                     )
 
         published = self._publish(
@@ -1561,6 +1589,42 @@ class DictionaryBootstrapService:
         )
         self._cleanup(revision)
         return published
+
+    @staticmethod
+    def _same_dictionary_content(left: Path, right: Path) -> bool:
+        """Whether two ``terms.db`` files carry the same schema and JA/KO data.
+
+        Called only when both files already share ``terms_db_revision``, so
+        their Chinese/English rows are identical by construction. What is
+        left to compare is exactly what ADR 0027 moves without touching that
+        revision: the schema version and the localized surfaces' own
+        revision, both recorded in ``metadata`` by the builder. When no
+        localized revision is recorded (schema 2), fall back to comparing the
+        bytes rather than assuming equality.
+        """
+        try:
+            from wuwaterm.lookup import TermService
+
+            def identity(path: Path) -> tuple[str | None, str | None]:
+                service = TermService(path)
+                try:
+                    metadata = service.metadata()
+                finally:
+                    service.close()
+                return (
+                    metadata.get("schema_version"),
+                    metadata.get("localized_terms_revision"),
+                )
+
+            left_identity = identity(left)
+            right_identity = identity(right)
+            if left_identity != right_identity:
+                return False
+            if left_identity[1] is not None:
+                return True
+            return filecmp.cmp(left, right, shallow=False)
+        except Exception:  # noqa: BLE001 - unreadable is "not the same"; the caller writes a new revision
+            return False
 
     def _copy_companion_knowledge(
         self,

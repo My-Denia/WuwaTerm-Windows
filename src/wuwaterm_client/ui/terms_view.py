@@ -40,6 +40,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -364,13 +365,28 @@ class TermsView(QWidget):
         self.lookup_knowledge_button.setToolTip(strings.KNOWLEDGE_LOOKUP_FROM_TERM_TOOLTIP)
         self.lookup_knowledge_button.setEnabled(False)
         self.lookup_knowledge_button.clicked.connect(self._on_lookup_knowledge_for_selection)
-        copy_row = QHBoxLayout()
-        copy_row.addWidget(self.copy_zh_button)
-        copy_row.addWidget(self.copy_en_button)
-        copy_row.addWidget(self.copy_ja_button)
-        copy_row.addWidget(self.copy_ko_button)
-        copy_row.addWidget(self.lookup_knowledge_button)
-        copy_row.addStretch(1)
+        # Two rows of two, and the knowledge lookup on its own row: five link
+        # buttons in one line did not fit the detail pane at 1.5x DPI or in a
+        # narrow window, and the pane scrolls vertically only. QFrame hosts (not
+        # bare QWidgets) because the stylesheet's base QWidget rule paints the
+        # canvas colour behind them.
+        self.copy_actions_host = QFrame(self.detail_panel)
+        self.copy_actions_host.setObjectName("termCopyActions")
+        copy_grid = QGridLayout(self.copy_actions_host)
+        copy_grid.setContentsMargins(0, 0, 0, 0)
+        copy_grid.setHorizontalSpacing(8)
+        copy_grid.setVerticalSpacing(4)
+        copy_grid.addWidget(self.copy_zh_button, 0, 0)
+        copy_grid.addWidget(self.copy_en_button, 0, 1)
+        copy_grid.addWidget(self.copy_ja_button, 1, 0)
+        copy_grid.addWidget(self.copy_ko_button, 1, 1)
+        copy_grid.setColumnStretch(2, 1)
+        self.knowledge_actions_host = QFrame(self.detail_panel)
+        self.knowledge_actions_host.setObjectName("termKnowledgeActions")
+        knowledge_row = QHBoxLayout(self.knowledge_actions_host)
+        knowledge_row.setContentsMargins(0, 0, 0, 0)
+        knowledge_row.addWidget(self.lookup_knowledge_button)
+        knowledge_row.addStretch(1)
         self.knowledge_panel = KnowledgePanel(
             api_client,
             self.detail_panel,
@@ -387,7 +403,8 @@ class TermsView(QWidget):
         detail_layout.addWidget(self.detail_ko)
         detail_layout.addSpacing(10)
         detail_layout.addWidget(self.detail_metadata)
-        detail_layout.addLayout(copy_row)
+        detail_layout.addWidget(self.copy_actions_host)
+        detail_layout.addWidget(self.knowledge_actions_host)
         detail_layout.addWidget(self.knowledge_panel)
         detail_layout.addStretch(1)
         self._on_selection_changed()
@@ -814,8 +831,17 @@ class TermsView(QWidget):
         self.detail_en.setText(match.en if match else "")
         self.detail_category.setText(_category_label(match.category) if match else "")
         if isinstance(match, LocalizedTermMatch):
-            self.detail_ja.setText(match.ja or strings.TERMS_MISSING_SURFACE)
-            self.detail_ko.setText(match.ko or strings.TERMS_MISSING_SURFACE)
+            # Labeled, not just the value: 今州 is a valid Chinese AND Japanese
+            # surface, and two missing languages would otherwise be two
+            # identical em dashes with no way to tell which row is which. The
+            # copy buttons read the match itself, so the label never reaches
+            # the clipboard.
+            self.detail_ja.setText(
+                f"{strings.TERMS_COLUMN_JA}：{match.ja or strings.TERMS_MISSING_SURFACE}"
+            )
+            self.detail_ko.setText(
+                f"{strings.TERMS_COLUMN_KO}：{match.ko or strings.TERMS_MISSING_SURFACE}"
+            )
             self.detail_score.setText("")
             self.detail_reason.setText("")
             self.detail_metadata.setText(
@@ -1101,10 +1127,24 @@ class TermsView(QWidget):
             self._on_selection_changed()
 
     def refresh_for_dictionary_state(self) -> None:
-        """Refresh buttons and idle card when local dictionary readiness changes."""
+        """Refresh buttons and idle card when local dictionary readiness changes.
+
+        A visible four-language refusal is not an idle card: it says the
+        dictionary lacks the surfaces this mode needs, and a refresh that
+        quietly turned it into "type a term to start" would retract the one
+        explanation the owner has.
+        """
         self._apply_endpoint_state()
-        if not self._matches and not self.empty_card.isHidden():
-            self._show_idle_state()
+        if self._matches or self.empty_card.isHidden():
+            return
+        if (
+            self._api_client.is_configured
+            and self._selected_source_lang() is not None
+            and self._localized_unavailable()
+        ):
+            self._show_localized_unavailable()
+            return
+        self._show_idle_state()
 
     def _apply_request_id(self, request_id: str | None = NO_REQUEST) -> None:
         """The id row, for every request outcome and for nothing else.
@@ -1186,6 +1226,13 @@ class TermsView(QWidget):
         self.banner.clear()
         self.field_error.clear()
         mark_field_invalid(self.query_edit, False)
+        # The capability list belongs to the endpoint that was just left. A
+        # retained set would keep gating four-language lookup on the old
+        # server, and a retained ``_localized_blocked`` would let the next
+        # ``set_capabilities(None)`` broadcast replace the endpoint-changed
+        # card below with the idle one.
+        self._capabilities = None
+        self._localized_blocked = False
         self.knowledge_panel.reset_for_endpoint_change()
         self._apply_endpoint_state()
         self._show_idle_state(after_endpoint_change=True)

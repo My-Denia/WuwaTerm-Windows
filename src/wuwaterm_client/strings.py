@@ -322,7 +322,6 @@ TERMS_LOCALIZED_UNAVAILABLE_DIRECT = (
 TERMS_LOCALIZED_UNAVAILABLE_REMOTE = (
     "当前服务器没有启用四语官方词库（localized-terms-v1）。中英查词不受影响。"
 )
-TERMS_COPY_CATEGORY = "分类"
 TERMS_COPY_JA = "复制日文"
 TERMS_COPY_KO = "复制韩文"
 TERMS_COPY_HINT = "双击单元格可复制该语种。"

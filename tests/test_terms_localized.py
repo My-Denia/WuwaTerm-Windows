@@ -25,6 +25,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from PySide6.QtCore import QPoint, QRect  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from wuwaterm_client import strings  # noqa: E402
@@ -314,3 +315,103 @@ def test_a_503_is_never_rendered_as_no_match(qapp) -> None:
     assert view.empty_card.title_text != strings.EMPTY_TERMS_NO_MATCH_TITLE
     assert view.status_label.text() != strings.TERMS_LOCALIZED_EMPTY
     assert view._request_id == "req-503"
+
+
+def test_endpoint_change_drops_capabilities_and_keeps_its_card(qapp) -> None:
+    """The capability set belongs to the endpoint that was just left.
+
+    A retained set would keep gating four-language lookup on the old server,
+    and a retained ``_localized_blocked`` would let the ``None`` broadcast that
+    follows an endpoint switch replace the endpoint-changed card with the idle
+    one.
+    """
+    view, _service = _view(_ok)
+    _select_mode(view, "ja")
+    view.set_capabilities(frozenset())
+    assert view.empty_card.title_text == strings.TERMS_LOCALIZED_UNAVAILABLE_TITLE
+
+    view.reset_for_endpoint_change()
+
+    assert view._capabilities is None
+    assert view._localized_blocked is False
+    assert view.empty_card.title_text == strings.ENDPOINT_CHANGED_TITLE
+    view.set_capabilities(None)
+    assert view.empty_card.title_text == strings.ENDPOINT_CHANGED_TITLE
+
+
+def test_dictionary_refresh_keeps_the_unavailable_card(qapp) -> None:
+    """A dictionary-state refresh must not retract the four-language refusal."""
+    view, _service = _view(_ok)
+    _select_mode(view, "ja")
+    view.set_capabilities(frozenset())
+    assert view.empty_card.title_text == strings.TERMS_LOCALIZED_UNAVAILABLE_TITLE
+
+    view.refresh_for_dictionary_state()
+
+    assert view.empty_card.title_text == strings.TERMS_LOCALIZED_UNAVAILABLE_TITLE
+    assert view.empty_card.title_text != strings.EMPTY_TERMS_TITLE
+
+
+def test_detail_rows_are_labeled_and_copy_stays_pure(qapp) -> None:
+    """今州 is valid Chinese AND Japanese: the rows must say which is which."""
+    def reply(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_body("今州", "zh", [_match(ja="今州", ko=None)]))
+
+    view, _service = _view(reply)
+    _select_mode(view, "zh")
+    view.query_edit.setText("今州")
+    _run_search(view)
+    view.table.selectRow(0)
+
+    assert view.detail_ja.text() == f"{strings.TERMS_COLUMN_JA}：今州"
+    assert view.detail_ko.text() == (
+        f"{strings.TERMS_COLUMN_KO}：{strings.TERMS_MISSING_SURFACE}"
+    )
+    QApplication.clipboard().clear()
+    view.copy_ja_button.click()
+    assert QApplication.clipboard().text() == "今州", "the label leaked into the copy"
+
+
+def test_detail_actions_wrap_into_two_rows_and_stay_inside_the_pane(qapp) -> None:
+    """Five link buttons in one line were clipped at 1.5x DPI / narrow widths.
+
+    The detail pane scrolls vertically only, so a button past its right edge
+    is simply unreachable. Geometry, not a screenshot: the 2x2 copy grid is a
+    second row, the knowledge lookup starts below it, and every button's right
+    edge is inside the scroll viewport.
+    """
+    view, _service = _view(_ok)
+    _select_mode(view, "zh")
+    view.query_edit.setText("今州")
+    _run_search(view)
+    view.resize(900, 640)
+    view.show()
+    qapp.processEvents()
+    try:
+        copy_buttons = (
+            view.copy_zh_button,
+            view.copy_en_button,
+            view.copy_ja_button,
+            view.copy_ko_button,
+        )
+        assert {button.parentWidget().objectName() for button in copy_buttons} == {
+            "termCopyActions"
+        }
+        assert view.lookup_knowledge_button.parentWidget().objectName() == (
+            "termKnowledgeActions"
+        )
+        rects = {
+            button: QRect(button.mapTo(view, QPoint(0, 0)), button.size())
+            for button in copy_buttons + (view.lookup_knowledge_button,)
+        }
+        assert rects[view.copy_zh_button].top() == rects[view.copy_en_button].top()
+        assert rects[view.copy_ja_button].top() == rects[view.copy_ko_button].top()
+        assert rects[view.copy_ja_button].top() > rects[view.copy_zh_button].top()
+        assert rects[view.lookup_knowledge_button].top() > rects[view.copy_ja_button].top()
+        viewport = view.detail_scroll.viewport()
+        for button, rect in rects.items():
+            assert button.isVisibleTo(view), button.text()
+            right = button.mapTo(viewport, QPoint(button.width(), 0)).x()
+            assert right <= viewport.width(), (button.text(), right, viewport.width())
+    finally:
+        view.close()
