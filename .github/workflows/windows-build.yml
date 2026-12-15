@@ -81,6 +81,7 @@ jobs:
           name: windows-core-wheels
           path: ${{ runner.temp }}/core-wheel
       - uses: ./.github/actions/setup-windows-env
+        id: setup
         with:
           source-commit: ${{ inputs.source_commit }}
           extras: '--extra dev'
@@ -109,7 +110,9 @@ jobs:
         shell: bash
         env:
           WUWATERM_CORE_ROOT: ${{ github.workspace }}/.contract-sources/core
-          WUWATERM_WEB_ROOT: ${{ github.workspace }}/.contract-sources/web
+          # Release builds can target an older Windows commit whose local
+          # setup action checked out the standalone Web repo without outputs.
+          WUWATERM_WEB_ROOT: ${{ steps.setup.outputs.web-root || format('{0}/.contract-sources/web', github.workspace) }}
           WUWATERM_CONTRACTS_REQUIRED: '1'
         run: |
           set -euo pipefail

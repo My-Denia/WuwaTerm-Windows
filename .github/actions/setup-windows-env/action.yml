@@ -20,6 +20,10 @@ inputs:
     description: Optional directory holding the verified Core and native kernel wheels from core-lock.json
     required: false
     default: ''
+outputs:
+  web-root:
+    description: Directory containing the pinned Web package and its contracts
+    value: ${{ github.workspace }}/.contract-sources/web-release/${{ steps.pins.outputs.web_dir }}
 runs:
   using: composite
   steps:
@@ -45,6 +49,7 @@ runs:
         $pins = Get-Content contracts/sources.json -Raw | ConvertFrom-Json
         "core=$($pins.core.commit)" >> $env:GITHUB_OUTPUT
         "web=$($pins.web.commit)" >> $env:GITHUB_OUTPUT
+        "web_dir=$($pins.web.subdirectory)" >> $env:GITHUB_OUTPUT
     - uses: actions/checkout@v7
       if: inputs.with-contracts == 'true'
       with:
@@ -54,9 +59,10 @@ runs:
     - uses: actions/checkout@v7
       if: inputs.with-contracts == 'true'
       with:
-        repository: My-Denia/WuwaTerm-Web
+        repository: My-Denia/WuwaTerm
         ref: ${{ steps.pins.outputs.web }}
-        path: .contract-sources/web
+        path: .contract-sources/web-release
+        sparse-checkout: ${{ steps.pins.outputs.web_dir }}
     - name: Install uv
       shell: bash
       run: python -m pip install uv==0.11.3

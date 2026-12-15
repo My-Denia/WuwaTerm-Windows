@@ -91,12 +91,14 @@ jobs:
         run: |
           set -euo pipefail
           python scripts/core_lock.py --check
-          core=$(python -c 'import json; print(json.load(open("contracts/sources.json"))["core"]["commit"])')
-          web=$(python -c 'import json; print(json.load(open("contracts/sources.json"))["web"]["commit"])')
-          echo "core=$core" >> "$GITHUB_OUTPUT"
-          echo "web=$web" >> "$GITHUB_OUTPUT"
           python - <<'PY'
           import json
+          import os
+          pins = json.load(open("contracts/sources.json", encoding="utf-8"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outputs:
+              print(f"core={pins['core']['commit']}", file=outputs)
+              print(f"web={pins['web']['commit']}", file=outputs)
+              print(f"web_dir={pins['web']['subdirectory']}", file=outputs)
           lock = json.load(open("core-lock.json", encoding="utf-8"))
           print(f"core_release={lock['version']} kernel={lock['kernel_version']} core_commit={lock['source_commit']}")
           PY
@@ -108,9 +110,10 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          repository: My-Denia/WuwaTerm-Web
+          repository: My-Denia/WuwaTerm
           ref: ${{ steps.pins.outputs.web }}
-          path: .contract-sources/web
+          path: .contract-sources/web-release
+          sparse-checkout: ${{ steps.pins.outputs.web_dir }}
           persist-credentials: false
       # Cache restores skip the download, never the SHA-256 verification below.
       - name: Restore the pinned Core wheels
@@ -145,7 +148,7 @@ jobs:
           # the pure job needs no desktop dependencies.
           PYTHONPATH: src
           WUWATERM_CORE_ROOT: ${{ github.workspace }}/.contract-sources/core
-          WUWATERM_WEB_ROOT: ${{ github.workspace }}/.contract-sources/web
+          WUWATERM_WEB_ROOT: ${{ github.workspace }}/.contract-sources/web-release/${{ steps.pins.outputs.web_dir }}
           WUWATERM_CONTRACTS_REQUIRED: '1'
         run: |
           python -c "import importlib.util as u; assert u.find_spec('PySide6') is None and u.find_spec('keyring') is None"

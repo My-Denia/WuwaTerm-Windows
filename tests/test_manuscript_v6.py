@@ -3,8 +3,8 @@ protection, lowest-format writing and the safety gates.
 
 Pure Python: imports only ``manuscript``, so it runs without the native kernel,
 PySide6 or keyring, and uses only synthetic / public Wuthering Waves game terms.
-The Web fixture cases run when ``WUWATERM_WEB_ROOT`` names a WuwaTerm-Web
-checkout; every other test here runs without one.
+The Web fixture cases run when ``WUWATERM_WEB_ROOT`` names the pinned
+web/ directory; every other test here runs without one.
 """
 
 from __future__ import annotations
