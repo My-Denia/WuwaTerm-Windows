@@ -33,7 +33,6 @@ from ..credentials import (
     CredentialStoreUnavailable,
     active_backend_name,
     call_with_origin,
-    read_llm_api_key,
     read_token,
 )
 from ..errors import ClientError
@@ -306,28 +305,24 @@ class StatusView(QWidget):
     # -- internals ---------------------------------------------------------
 
     def _refresh_credential_labels(self) -> None:
-        backend_ok = True
+        direct = isinstance(self._api_client, DirectClient)
+        self._credential_card.setVisible(not direct)
+        if direct:
+            self.credential_status_value.clear()
+            self.keyring_backend_value.clear()
+            self.keyring_backend_value.setToolTip("")
+            return
         try:
             backend = active_backend_name()
         except Exception:
             # Keyring backend discovery itself can fail before a read is
             # attempted; it must not prevent the local editor from opening.
-            backend_ok = False
             self.keyring_backend_value.setText(strings.STATUS_UNKNOWN_VALUE)
             self.keyring_backend_value.setToolTip("")
         else:
             apply_credential_backend(self.keyring_backend_value, backend)
         try:
-            if isinstance(self._api_client, DirectClient):
-                if not backend_ok:
-                    raise CredentialStoreUnavailable("keyring backend unavailable")
-                llm_url = self._api_client.config.llm_base_url
-                stored = (
-                    llm_url is not None
-                    and read_llm_api_key(origin=llm_url) is not None
-                )
-            else:
-                stored = call_with_origin(read_token, origin=self._api_client.current_origin) is not None
+            stored = call_with_origin(read_token, origin=self._api_client.current_origin) is not None
         except CredentialStoreUnavailable:
             credential_status = strings.SETTINGS_TOKEN_STATUS_UNKNOWN
         else:

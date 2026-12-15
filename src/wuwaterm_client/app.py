@@ -7,6 +7,7 @@ import asyncio
 import sys
 
 import qasync
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from . import i18n, strings, theme
@@ -74,6 +75,13 @@ def run(argv: list[str] | None = None) -> int:
     app = QApplication(arguments)
     app.setApplicationName(strings.APP_TITLE)
     app.setStyle(BASE_STYLE_NAME)
+    icon = theme.resource_path("app.ico")
+    if icon:
+        app.setWindowIcon(QIcon(str(icon)))
+    if app.platformName() == "windows":
+        from .ui.windows_frame import apply_frame
+
+        app.focusWindowChanged.connect(apply_frame)
 
     # 在构造任何部件之前:Qt 部件在创建时就取好自己的默认文案,右键菜单是现
     # 用现取所以晚装也来得及,但标准按钮盒不是。这里装,后面就没有先英文再中

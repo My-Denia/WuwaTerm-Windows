@@ -91,10 +91,6 @@ from .terms_view import ManuscriptLookupContext, TermsView, pair_for_direction
 from .token_dialog import TokenDialog
 from .translate_view import TranslateView
 
-# The navigation column is fixed: it is a landmark, and a landmark that
-# resizes with the window stops being one. The content area takes the rest.
-NAV_BAR_WIDTH = 60
-
 # What the widest area (the term table's five columns) wants before a
 # horizontal scrollbar appears. A PREFERENCE, not a floor: see
 # `_fit_to_workspace`.
@@ -255,6 +251,7 @@ class MainWindow(QMainWindow):
             self.api_client,
             self,
             on_enter_token=self.enter_token,
+            on_prepare_dictionary=self._prepare_dictionary,
             on_open_dictionary_settings=self._open_dictionary_settings,
         )
         self.status_view = StatusView(
@@ -269,6 +266,9 @@ class MainWindow(QMainWindow):
             on_open_settings=self._open_llm_settings,
             on_send_user_memory_toggled=self._on_workbench_memory_toggled,
         )
+        self.manuscript_view.set_inspector_visible(False)
+        self.manuscript_view.my_terms.set_expanded(False)
+        self.manuscript_view.tm_panel.set_expanded(False)
         self.manuscript_view.set_send_user_memory_references(
             self.config.send_user_memory_references
         )
@@ -286,7 +286,7 @@ class MainWindow(QMainWindow):
 
         self.nav_buttons: list[QPushButton] = []
         self._nav_by_page: dict[int, QPushButton] = {}
-        nav_bar = self._build_navigation()
+        self.menuBar().setCornerWidget(self._build_navigation())
 
         # Above every area rather than inside one: what it says - no address,
         # or an address that was refused - is true of all three, and while it
@@ -310,12 +310,13 @@ class MainWindow(QMainWindow):
         # open manuscript's counts and the workbench switches on the right.
         # One line; the counts elide before anything is pushed off screen.
         footer = QFrame(content)
-        footer.setObjectName("workbenchToolbar")
+        footer.setObjectName("workspaceStatus")
         footer_layout = QHBoxLayout(footer)
         footer_layout.setContentsMargins(12, 2, 12, 2)
         footer_layout.setSpacing(6)
         self.mode_switch_button = QPushButton(footer)
         self.mode_switch_button.setObjectName("commandButton")
+        self.mode_switch_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.mode_switch_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.mode_menu = QMenu(self)
         self._mode_action_group = QActionGroup(self)
@@ -338,6 +339,7 @@ class MainWindow(QMainWindow):
 
         self.endpoint_button = QPushButton(footer)
         self.endpoint_button.setObjectName("commandButton")
+        self.endpoint_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.endpoint_button.clicked.connect(self._on_endpoint_button_clicked)
         self.dictionary_label = ElidedLabel(footer)
         self.dictionary_label.setObjectName("secondaryText")
@@ -352,21 +354,12 @@ class MainWindow(QMainWindow):
         self.scroll_sync_button.setAccessibleName(strings.STATUS_BAR_SCROLL_SYNC)
         # A status-bar click must not end an input-method composition.
         self.scroll_sync_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.shortcuts_button = QPushButton(strings.STATUS_BAR_SHORTCUTS, footer)
-        self.shortcuts_button.setObjectName("commandButton")
-        self.shortcuts_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.shortcuts_button.setToolTip(strings.MENU_SHORTCUTS)
-        self.shortcuts_button.clicked.connect(self.show_shortcuts)
-        self.diagnostics_button = QPushButton(strings.WORKBENCH_DIAGNOSTICS, footer)
-        self.diagnostics_button.setObjectName("commandButton")
-        self.diagnostics_button.clicked.connect(lambda: self.show_page(PAGE_STATUS))
         footer_layout.addWidget(self.mode_switch_button)
         footer_layout.addWidget(self.endpoint_button)
         footer_layout.addWidget(self.dictionary_label, 1)
         footer_layout.addWidget(self.document_stats_label, 3)
         footer_layout.addWidget(self.scroll_sync_button)
-        footer_layout.addWidget(self.shortcuts_button)
-        footer_layout.addWidget(self.diagnostics_button)
+        footer_layout.addStretch(0)
         content_layout.addWidget(footer)
         self._meta = None
         self._closed = False
@@ -383,13 +376,7 @@ class MainWindow(QMainWindow):
         self._shortcut_sheet: ShortcutSheet | None = None
         self._manuscript_lookup_context: ManuscriptLookupContext | None = None
 
-        central = QWidget(self)
-        central_layout = QHBoxLayout(central)
-        central_layout.setContentsMargins(0, 0, 0, 0)
-        central_layout.setSpacing(0)
-        central_layout.addWidget(nav_bar)
-        central_layout.addWidget(content, 1)
-        self.setCentralWidget(central)
+        self.setCentralWidget(content)
 
         self._build_menu()
         self._build_shortcuts()
@@ -415,7 +402,7 @@ class MainWindow(QMainWindow):
         self.manuscript_view.workbenchStatusChanged.connect(self._refresh_status_bar)
         self.manuscript_view.serviceMetaRefreshRequested.connect(self._on_service_meta_refresh_requested)
         self.manuscript_view.capabilitiesChanged.connect(self._on_capabilities_broadcast)
-        self.manuscript_view.connect_requested.connect(self.open_connection_setup)
+        self.manuscript_view.connect_requested.connect(self._on_endpoint_button_clicked)
         self.status_view.metaChanged.connect(self._on_meta_changed)
         sync = self.manuscript_view.scroll_sync
         self.scroll_sync_button.setChecked(sync.is_enabled())
@@ -441,36 +428,32 @@ class MainWindow(QMainWindow):
     # -- construction ------------------------------------------------------
 
     def _build_navigation(self) -> QFrame:
-        """A narrow activity rail; service status stays in diagnostics."""
+        """Workspace tabs share the menu row, keeping the full width for the draft."""
         nav_bar = QFrame(self)
         nav_bar.setObjectName("navBar")
-        nav_bar.setFixedWidth(NAV_BAR_WIDTH)
-        layout = QVBoxLayout(nav_bar)
-        layout.setContentsMargins(5, 12, 5, 8)
+        layout = QHBoxLayout(nav_bar)
+        layout.setContentsMargins(0, 2, 8, 2)
         layout.setSpacing(4)
         for page, label, name in (
             (PAGE_MANUSCRIPT, strings.NAV_ITEM_MANUSCRIPT, "file-text"),
             (PAGE_TERMS, strings.NAV_ITEM_TERMS, "book-open"),
             (PAGE_TRANSLATE, strings.NAV_ITEM_TRANSLATE, "languages"),
         ):
-            button = QPushButton(nav_bar)
+            button = QPushButton(label, nav_bar)
             button.setObjectName("activityItem")
             button.setCheckable(True)
             button.setIcon(icon(name))
-            button.setIconSize(QSize(22, 22))
-            button.setFixedSize(50, 46)
+            button.setIconSize(QSize(16, 16))
             button.setToolTip(label)
             button.setAccessibleName(label)
             button.clicked.connect(lambda _checked=False, target=page: self.show_page(target))
             layout.addWidget(button)
             self._nav_by_page[page] = button
             self.nav_buttons.append(button)
-        layout.addStretch(1)
         settings = QPushButton(nav_bar)
         settings.setObjectName("activityItem")
         settings.setIcon(icon("settings"))
-        settings.setIconSize(QSize(22, 22))
-        settings.setFixedSize(50, 46)
+        settings.setIconSize(QSize(17, 17))
         settings.setToolTip(strings.SETTINGS_TITLE)
         settings.setAccessibleName(strings.SETTINGS_TITLE)
         settings.clicked.connect(self._on_settings_clicked)
@@ -971,6 +954,9 @@ class MainWindow(QMainWindow):
             return
         text, tooltip = self._dictionary_facts()
         self.dictionary_label.set_full_text(text, tooltip)
+        self.dictionary_label.setVisible(
+            not self.config.is_direct_mode or self.dictionary_bootstrap.snapshot().terms_ready
+        )
         on_manuscript = self.stack.currentIndex() == PAGE_MANUSCRIPT
         self.document_stats_label.setVisible(on_manuscript)
         self.scroll_sync_button.setVisible(on_manuscript)
@@ -1157,11 +1143,6 @@ class MainWindow(QMainWindow):
             snap = self.dictionary_bootstrap.snapshot()
             terms_ready = snap.terms_ready
             llm_ready = self._has_direct_llm_ready()
-            bootstrapping = snap.state in (
-                STATE_DOWNLOADING,
-                STATE_BUILDING_TERMS,
-                STATE_BUILDING_KNOWLEDGE,
-            )
             if terms_ready and llm_ready:
                 summary = strings.ENDPOINT_DIRECT_READY.format(
                     model=self.config.llm_model or "",
@@ -1187,24 +1168,28 @@ class MainWindow(QMainWindow):
                     strings.DIRECT_MODEL_APPLYING if applying else strings.WORKBENCH_DIRECT_TERMS_ONLY
                 )
             else:
-                summary = strings.ENDPOINT_DIRECT_NOT_READY
+                if snap.preparing:
+                    button_text = summary = strings.WORKBENCH_DIRECT_BOOTSTRAPPING
+                elif snap.state == STATE_ERROR:
+                    button_text = strings.ACTION_OPEN_DICTIONARY_SETTINGS
+                    summary = strings.STATUS_BAR_LOCAL_DICT_ERROR
+                else:
+                    button_text = strings.WORKBENCH_DIRECT_NEEDS_SETUP
+                    summary = strings.ENDPOINT_DIRECT_NOT_READY
                 self.endpoint_chip.set_state(
                     False,
                     strings.ENDPOINT_CHIP_NOT_CONFIGURED,
                     strings.ENDPOINT_CHIP_NO_ADDRESS,
                     summary,
                 )
-                button_text = (
-                    strings.WORKBENCH_DIRECT_BOOTSTRAPPING
-                    if bootstrapping
-                    else strings.WORKBENCH_DIRECT_NEEDS_SETUP
-                )
             self.endpoint_chip.setAccessibleName(summary)
+            self.endpoint_button.setEnabled(not snap.preparing or terms_ready)
             self.endpoint_button.setText(button_text)
             self.endpoint_button.setToolTip(summary)
             self.endpoint_button.setAccessibleName(summary)
             return
 
+        self.endpoint_button.setEnabled(True)
         self.mode_switch_button.setText(strings.WORKBENCH_MODE_REMOTE)
         self.mode_switch_button.setToolTip(strings.WORKBENCH_MODE_TOOLTIP_REMOTE)
         self.mode_switch_button.setAccessibleName(strings.WORKBENCH_MODE_TOOLTIP_REMOTE)
@@ -1239,12 +1224,7 @@ class MainWindow(QMainWindow):
         """Show the standing "nothing will be sent" notice, or take it down."""
         if self.config.is_direct_mode:
             snap = self.dictionary_bootstrap.snapshot()
-            bootstrapping = snap.state in (
-                STATE_DOWNLOADING,
-                STATE_BUILDING_TERMS,
-                STATE_BUILDING_KNOWLEDGE,
-            )
-            if not snap.terms_ready and not bootstrapping:
+            if not snap.terms_ready and not snap.preparing:
                 self._show_global_banner(
                     strings.GLOBAL_BANNER_DIRECT_NOT_READY,
                     error_presentation.SEVERITY_WARN,
@@ -1281,7 +1261,21 @@ class MainWindow(QMainWindow):
             )
         return self.config.base_url is not None and self._has_service_credential()
 
+    def _prepare_dictionary(self) -> None:
+        if not self.config.is_direct_mode:
+            return
+        if self.dictionary_bootstrap.snapshot().state == STATE_ERROR:
+            self._open_dictionary_settings()
+        else:
+            self._finish_dictionary_setup()
+
     def _on_endpoint_button_clicked(self) -> None:
+        if self.config.is_direct_mode:
+            if self.dictionary_bootstrap.snapshot().terms_ready:
+                self._open_llm_settings()
+            else:
+                self._prepare_dictionary()
+            return
         if not self._is_service_ready():
             self.open_connection_setup()
             return
@@ -1293,42 +1287,8 @@ class MainWindow(QMainWindow):
 
     def _refresh_setup_card(self) -> None:
         if self.config.is_direct_mode:
-            snap = self.dictionary_bootstrap.snapshot()
-            terms_ready = snap.terms_ready
-            llm_ready = self._has_direct_llm_ready()
-            ready = terms_ready and llm_ready
-            self.manuscript_view.set_connection_ready(terms_ready)
-            if isinstance(self.api_client, ManagedClient) and self.api_client.model_pending:
-                self.setup_card.hide()
-                return
-            if ready:
-                self._setup_dismissed = False
-                self.setup_card.setVisible(False)
-                return
-            on_online_page = self.stack.currentIndex() in (
-                PAGE_TERMS,
-                PAGE_TRANSLATE,
-                PAGE_STATUS,
-            )
-            if not on_online_page or self._setup_dismissed:
-                self.setup_card.setVisible(False)
-                return
-            self.setup_card.set_content(
-                strings.SETUP_CARD_DIRECT_TITLE,
-                strings.SETUP_CARD_DIRECT_SUBTITLE,
-            )
-            self.setup_card.set_steps(
-                (
-                    (strings.SETUP_STEP_DIRECT_LLM, llm_ready),
-                    (strings.SETUP_STEP_DIRECT_DICTIONARY, terms_ready),
-                ),
-                action=(strings.SETUP_CARD_DIRECT_BUTTON, self.open_connection_setup),
-                secondary_action=(
-                    strings.SETUP_CARD_DISMISS_BUTTON,
-                    self._dismiss_setup_card,
-                ),
-            )
-            self.setup_card.setVisible(True)
+            self.manuscript_view.set_connection_ready(self.dictionary_bootstrap.snapshot().terms_ready)
+            self.setup_card.hide()
             return
 
         has_base_url = self.config.base_url is not None
@@ -1543,7 +1503,7 @@ class MainWindow(QMainWindow):
         self._apply_settings(dataclasses.replace(self.config, mode=target_mode))
         return client_mode(self.config) == target_mode
 
-    def _finish_dictionary_setup(self, dialog: QDialog) -> None:
+    def _finish_dictionary_setup(self, dialog: QDialog | None = None) -> None:
         bootstrap = self.dictionary_bootstrap
         client = self.api_client
         source = getattr(dialog, "pending_import", None)

@@ -139,6 +139,10 @@ def test_first_run_dialog_defaults_to_direct_validates_and_bootstraps(
     assert dialog.llm_model() == "deepseek-chat"
     assert dialog.continue_button.isEnabled() is False
 
+    assert dialog.local_only_button.isDefault()
+    assert not dialog.llm_api_key_edit.isVisibleTo(dialog)
+    dialog.model_toggle.click()
+    assert dialog.llm_api_key_edit.isVisibleTo(dialog)
     # Switching preset fills OpenAI defaults cleanly.
     dialog.llm_provider_combo.setCurrentIndex(dialog.llm_provider_combo.findData("openai"))
     assert dialog.llm_base_url() == "https://api.openai.com/v1"
@@ -357,9 +361,11 @@ def test_settings_dialog_edits_direct_llm_and_imports_terms_db_readonly(
     assert dialog.dictionary_revision_value.text() == revision[:16]
     assert dialog.dictionary_term_count_value.text() == "128"
 
-    # Configure direct LLM endpoint, model, and API key.
-    dialog.llm_base_url_edit.setText("https://api.deepseek.com/v1")
-    dialog.llm_model_edit.setText("deepseek-chat")
+    # Accepting unrelated preferences must not opt into a model. Entering
+    # just the key for a fresh preset supplies both displayed defaults.
+    assert dialog.result_config().llm_base_url is None
+    assert dialog.result_config().llm_model is None
+    assert dialog.llm_base_url_edit.isHidden()
     dialog.llm_api_key_edit.setText("sk-settings-key")
     dialog._on_accepted()
 
@@ -371,6 +377,47 @@ def test_settings_dialog_edits_direct_llm_and_imports_terms_db_readonly(
     assert result.llm_base_url == "https://api.deepseek.com/v1"
     assert result.llm_model == "deepseek-chat"
     assert result.is_configured is True
+
+
+def test_browsing_presets_reads_selected_key_without_activating_a_model(qapp, memory_vault):
+    credentials.store_llm_api_key("fixture", origin="https://api.openai.com")
+    dialog = SettingsDialog(ClientConfig())
+    try:
+        assert not dialog.forget_llm_key_button.isEnabled()
+        dialog.llm_provider_combo.setCurrentIndex(dialog.llm_provider_combo.findData("openai"))
+        assert dialog.llm_key_status_label.text() == strings.SETTINGS_DIRECT_LLM_KEY_STATUS_STORED
+        assert dialog.forget_llm_key_button.isEnabled()
+        dialog.llm_api_key_edit.setText("discarded")
+        dialog.llm_api_key_edit.clear()
+        dialog._on_accepted()
+        result = dialog.result_config()
+        assert result.llm_base_url is None and result.llm_model is None
+        assert result.llm_provider_preset == ClientConfig().llm_provider_preset
+        assert credentials.read_llm_api_key(origin="https://api.openai.com") == "fixture"
+    finally:
+        dialog.close()
+
+
+@pytest.mark.parametrize("provider,model", [("deepseek", "deepseek-chat"), ("custom", "local-model")])
+def test_model_endpoint_override_uses_only_the_selected_provider_defaults(qapp, memory_vault, provider, model):
+    dialog = SettingsDialog(ClientConfig())
+    try:
+        dialog.llm_provider_combo.setCurrentIndex(dialog.llm_provider_combo.findData(provider))
+        if provider == "deepseek":
+            dialog.address_toggle.click()
+        dialog.llm_base_url_edit.setText("https://relay.example.invalid/v1")
+        dialog.llm_api_key_edit.setText("fixture")
+        dialog._on_accepted()
+        if provider == "custom":
+            assert dialog.llm_model_error.is_showing() and not memory_vault
+            dialog.llm_model_edit.setText(model)
+            dialog._on_accepted()
+        assert dialog.result() == QDialog.DialogCode.Accepted
+        result = dialog.result_config()
+        assert result.llm_model == model and result.llm_base_url == "https://relay.example.invalid/v1"
+        assert credentials.read_llm_api_key(origin=result.llm_base_url) == "fixture"
+    finally:
+        dialog.close()
 
 
 def test_hot_switch_between_direct_and_remote_closes_old_client_and_clears_all_four_views(
@@ -454,6 +501,8 @@ def test_hot_switch_between_direct_and_remote_closes_old_client_and_clears_all_f
             assert window.status_view.service_version_value.text() == strings.STATUS_UNKNOWN_VALUE
             assert window._meta is None
             assert window.mode_switch_button.text() == strings.WORKBENCH_MODE_DIRECT
+            assert window.status_view._credential_card.isHidden()
+            assert window.manuscript_view.status_label.text() != strings.MANUSCRIPT_ENDPOINT_CHANGED
 
             # Saving updated direct LLM settings invalidates LocalCoreClient runtime.
             invalidated: list[ClientConfig] = []
@@ -574,6 +623,7 @@ def test_cross_origin_url_or_provider_change_clears_pending_api_key_in_both_dial
 
         # Different host clears the key immediately.
         settings.llm_base_url_edit.setText("https://other.example.invalid/v1")
+        assert not settings.llm_base_url_edit.isHidden()
         assert settings.llm_api_key_edit.text() == ""
 
         # Switching provider preset clears the key immediately.
@@ -640,7 +690,7 @@ def test_default_llm_connection_tester_validates_models_list_honestly() -> None:
 
 
 def test_direct_mode_missing_dictionary_guides_to_local_dictionary_and_refreshes_on_ready(
-    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
+    qapp, tmp_path: Path, memory_vault
 ) -> None:
     """Missing local dictionary in direct mode must guide to local dictionary, not server URL."""
     from PySide6.QtWidgets import QPushButton
@@ -660,28 +710,18 @@ def test_direct_mode_missing_dictionary_guides_to_local_dictionary_and_refreshes
         assert panel.status_label.text() == strings.KNOWLEDGE_EMPTY_LOCAL_DICTIONARY
         assert panel.submit_button.toolTip() == strings.KNOWLEDGE_EMPTY_LOCAL_DICTIONARY
 
-        # Action button opens Settings directly on the Local Dictionary category (index 3).
-        opened_categories: list[int] = []
-
-        class _SpySettingsDialog:
-            def __init__(self, *args, **kwargs) -> None:
-                self.selected = 0
-
-            def _select_category(self, idx: int) -> None:
-                self.selected = idx
-                opened_categories.append(idx)
-
-            def exec(self) -> int:
-                return int(QDialog.DialogCode.Rejected)
-
-        monkeypatch.setattr(main_window_module, "SettingsDialog", _SpySettingsDialog)
+        # The lookup action starts the existing bootstrap without a wizard or model key.
+        window.show_page(main_window_module.PAGE_TERMS)
+        assert window.setup_card.isHidden()
         action_buttons = window.terms_view.empty_card._action_host.findChildren(QPushButton)
-        assert [b.text() for b in action_buttons] == [strings.ACTION_OPEN_DICTIONARY_SETTINGS]
-        action_buttons[0].click()
-        assert opened_categories == [3]
+        assert [b.text() for b in action_buttons] == [strings.WORKBENCH_DIRECT_NEEDS_SETUP]
 
-        # Once the local dictionary becomes ready, both views refresh out of the unconfigured state.
-        asyncio.run(bootstrap.update())
+        async def prepare():
+            action_buttons[0].click()
+            await window._bootstrap_task
+
+        asyncio.run(prepare())
+        assert not memory_vault
         window._sync_after_dictionary_change()
         assert window.terms_view.search_button.isEnabled() is True
         assert window.terms_view.empty_card.title_text == strings.EMPTY_TERMS_TITLE

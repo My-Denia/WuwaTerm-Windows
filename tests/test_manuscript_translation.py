@@ -183,7 +183,7 @@ def test_a_failure_at_piece_three_keeps_pieces_one_and_two_and_a_retry_resumes_t
         assert view._payload["target"] == reference
         assert len(view._undo_history) == 2, "the remainder is a second single edit"
         assert view._translate_state == "idle" and view.status_label.text() == strings.MANUSCRIPT_TRANSLATED
-        assert view.translate_button.text() == ""
+        assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
     asyncio.run(scenario())
 
 
@@ -274,7 +274,7 @@ def test_the_four_states_and_their_buttons_read_differently(qapp) -> None:
         assert seen["waiting"][1] == seen["retrying"][1] == strings.MANUSCRIPT_REVIEW_PAUSE
         assert seen["paused"][2:] == (strings.MANUSCRIPT_TRANSLATE_CONTINUE,) * 3
         assert seen["failed"][2:] == (strings.MANUSCRIPT_TRANSLATE_RETRY,) * 3
-        assert idle[0] == "" and strings.MANUSCRIPT_TRANSLATE in idle[1]
+        assert idle[0] == strings.MANUSCRIPT_TRANSLATE and strings.MANUSCRIPT_TRANSLATE in idle[1]
         actions = {strings.MANUSCRIPT_REVIEW_PAUSE, strings.MANUSCRIPT_TRANSLATE_CONTINUE,
                    strings.MANUSCRIPT_TRANSLATE_RETRY, strings.MANUSCRIPT_TRANSLATE}
         assert len(actions) == 4
@@ -291,7 +291,7 @@ def test_one_undo_removes_the_partial_write_and_the_next_press_starts_over(qapp)
         assert view._payload["target"] == written(2)
         view._undo_replace()
         assert view._payload["target"] == "" and not view._undo_history
-        assert view._translate_state == "idle" and view.translate_button.text() == ""
+        assert view._translate_state == "idle" and view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
         assert view.status_label.text() != failed_text(3, 2)
         view._redo_edit()
         assert view._payload["target"] == written(2)
@@ -317,7 +317,7 @@ def test_editing_after_a_failure_withdraws_the_offer(qapp, side) -> None:
         editor = view.source_edit if side == "source" else view.target_edit
         editor.moveCursor(QTextCursor.MoveOperation.End)
         editor.insertPlainText("丁")
-        assert view._translate_state == "idle" and view.translate_button.text() == ""
+        assert view._translate_state == "idle" and view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
         assert view.status_label.text() != failed_text(3, 2)
         view._translate()
         assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_ONLY_BLANK and len(transport.sent) == 3

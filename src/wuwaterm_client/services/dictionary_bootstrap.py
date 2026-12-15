@@ -221,6 +221,10 @@ class DictionarySnapshot:
     pinned_commit: str | None = None
 
     @property
+    def preparing(self) -> bool:
+        return self.state in (STATE_DOWNLOADING, STATE_BUILDING_TERMS, STATE_BUILDING_KNOWLEDGE)
+
+    @property
     def terms_ready(self) -> bool:
         return self.terms_db is not None
 

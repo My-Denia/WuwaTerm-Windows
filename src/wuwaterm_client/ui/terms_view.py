@@ -65,6 +65,7 @@ from .. import strings
 from ..api import ApiClient, TermsResult
 from ..errors import ERROR_CANCELLED, ERROR_LOCALIZED_TERMS_UNAVAILABLE, ClientError
 from ..client_factory import DirectClient
+from ..services.dictionary_bootstrap import STATE_ERROR
 from ..localized_terms import (
     CAPABILITY_LOCALIZED_TERMS,
     CAPABILITY_LOCALIZED_TERMS_CANDIDATES,
@@ -252,6 +253,7 @@ class TermsView(QWidget):
         parent: QWidget | None = None,
         *,
         on_enter_token: "object | None" = None,
+        on_prepare_dictionary: Callable[[], None] | None = None,
         on_open_dictionary_settings: "Callable[[], None] | None" = None,
     ) -> None:
         super().__init__(parent)
@@ -260,6 +262,7 @@ class TermsView(QWidget):
         # action the dispatch table assigns to `unauthorized` and `forbidden`
         # - so the table classified an action that nothing could offer.
         self._on_enter_token = on_enter_token
+        self._on_prepare_dictionary = on_prepare_dictionary
         self._on_open_dictionary_settings = on_open_dictionary_settings
         self._api_client = api_client
         self._task: asyncio.Task | None = None
@@ -1656,17 +1659,27 @@ class TermsView(QWidget):
                     if callable(self._on_open_dictionary_settings)
                     else None
                 )
+                subtitle = strings.EMPTY_DIRECT_DICTIONARY_SUBTITLE
+                snapshot = self._api_client.bootstrap.snapshot()
+                if snapshot.preparing:
+                    subtitle = strings.WORKBENCH_DIRECT_BOOTSTRAPPING
+                    action = None
+                elif snapshot.state == STATE_ERROR:
+                    subtitle = strings.STATUS_BAR_LOCAL_DICT_ERROR
+                elif self._on_prepare_dictionary:
+                    action = (strings.WORKBENCH_DIRECT_NEEDS_SETUP, self._on_prepare_dictionary)
                 self.empty_card.set_content(
                     strings.EMPTY_TERMS_UNCONFIGURED_TITLE,
-                    strings.EMPTY_DIRECT_DICTIONARY_SUBTITLE,
+                    subtitle,
                     action,
                 )
+                self.status_label.clear()
             else:
                 self.empty_card.set_content(
                     strings.EMPTY_TERMS_UNCONFIGURED_TITLE,
                     strings.EMPTY_UNCONFIGURED_SUBTITLE,
                 )
-            self.status_label.set_text(strings.STATUS_BAR_NOT_CONFIGURED)
+                self.status_label.set_text(strings.STATUS_BAR_NOT_CONFIGURED)
         elif after_endpoint_change:
             self.empty_card.set_content(
                 strings.ENDPOINT_CHANGED_TITLE, strings.ENDPOINT_CHANGED_SUBTITLE
