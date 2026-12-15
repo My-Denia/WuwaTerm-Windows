@@ -4,7 +4,6 @@
     "commit": "db082ed27e658dbaa5be2d4ce108192336e128b9",
     "files": {
       "src/wuwaterm_api/__init__.py": "899c04b074cc81c315c5d97c951bc26046d23abd10d0fb0f7ebb3dfed0dc47c6",
-      "src/wuwaterm/document_anchor.py": "601fffa26e2dd95d694f360a57f51f839c11eb75288c79dbb0e7f18fe25d4ea9",
       "docs/api/openapi.json": "9ba4bc106fe25a2910bd0b67bfe90119d53518c478438eacbf529a3a112d6b1f",
       "contracts/established-renderings-v1.json": "0ad431f3fd22ea6171c8e3bba1a32c306f02368ee1654eb70772b1d22f6fd787",
       "contracts/segmentation-v1.json": "23886d22236e69ac44c2d824ac95d0c0d24a137596015fa3715b9567a425ab8a",

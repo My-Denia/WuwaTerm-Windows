@@ -311,30 +311,33 @@ def download_wheels(
 def stage_windows_bundle(lock: dict, dest: Path, *, fetch=fetch_bytes) -> None:
     """Publish only a complete runtime into a fresh build directory."""
     require(not dest.exists(), "refusing to replace an installed Core")
-    base = lock["url"].rsplit("/", 1)[0]
-    bundle = lock["windows_bundle"]
-    name = bundle["filename"]
-    manifest = json.loads(fetch(f"{base}/release-manifest.json"))
-    require(manifest.get("manifest_version") == 2 and manifest.get("dry_run") is False
-            and all(manifest.get(k) == lock[k] for k in ("tag", "version", "source_commit"))
-            and manifest["core_bundles"]["windows-x64"] == bundle
-            and manifest["api_protocol"]["local_control_version"] == "local-v1",
-            "Core manifest does not match the Windows lock")
-    sums = fetch(f"{base}/SHA256SUMS").decode().splitlines()
-    require([line.split() for line in sums if line.split()[-1:] == [name]]
-            == [[bundle["sha256"], name]], "Windows Core checksum mismatch")
-    data = fetch(f"{base}/{name}")
-    require(len(data) == bundle["size"] and hashlib.sha256(data).hexdigest() == bundle["sha256"],
-            "Windows Core ZIP mismatch")
-    with tempfile.TemporaryDirectory(dir=dest.parent) as temp, ZipFile(BytesIO(data)) as archive:
-        archive.extractall(temp)
-        root = Path(temp) / "wuwaterm-core"
-        require((root / bundle["entrypoint"]).is_file(), "missing Core executable")
-        inner = json.loads((root / "core-manifest.json").read_bytes())
-        require(inner["platform"] == "windows-x64" and inner["entrypoint"] == bundle["entrypoint"]
-                and all(inner[k] == manifest[k] for k in ("version", "source_commit", "api_protocol", "data_contract")),
-                "bundled Core manifest differs from the release")
-        root.rename(dest)
+    try:
+        base = lock["url"].rsplit("/", 1)[0]
+        bundle = lock["windows_bundle"]
+        name = bundle["filename"]
+        manifest = json.loads(fetch(f"{base}/release-manifest.json"))
+        require(manifest.get("manifest_version") == 2 and manifest.get("dry_run") is False
+                and all(manifest.get(k) == lock[k] for k in ("tag", "version", "source_commit"))
+                and manifest["core_bundles"]["windows-x64"] == bundle
+                and manifest["api_protocol"]["local_control_version"] == "local-v1",
+                "Core manifest does not match the Windows lock")
+        sums = fetch(f"{base}/SHA256SUMS").decode().splitlines()
+        require([line.split() for line in sums if line.split()[-1:] == [name]]
+                == [[bundle["sha256"], name]], "Windows Core checksum mismatch")
+        data = fetch(f"{base}/{name}")
+        require(len(data) == bundle["size"] and hashlib.sha256(data).hexdigest() == bundle["sha256"],
+                "Windows Core ZIP mismatch")
+        with tempfile.TemporaryDirectory(dir=dest.parent) as temp, ZipFile(BytesIO(data)) as archive:
+            archive.extractall(temp)
+            root = Path(temp) / "wuwaterm-core"
+            require((root / bundle["entrypoint"]).is_file(), "missing Core executable")
+            inner = json.loads((root / "core-manifest.json").read_bytes())
+            require(inner["platform"] == "windows-x64" and inner["entrypoint"] == bundle["entrypoint"]
+                    and all(inner[k] == manifest[k] for k in ("version", "source_commit", "api_protocol", "data_contract")),
+                    "bundled Core manifest differs from the release")
+            root.rename(dest)
+    except (KeyError, TypeError, AttributeError, UnicodeError, json.JSONDecodeError, BadZipFile, OSError) as exc:
+        raise LockError("cannot read Windows Core release or bundle") from exc
 
 
 def parser() -> argparse.ArgumentParser:

@@ -76,6 +76,7 @@ from ..services.dictionary_bootstrap import (
     STATE_READY_TERMS_ONLY,
     BootstrapProgress,
     DictionaryBootstrapService,
+    DictionaryImportError,
     DictionarySnapshot,
 )
 from . import error_presentation
@@ -430,7 +431,11 @@ class MainWindow(QMainWindow):
 
     def _start_managed_client(self) -> None:
         if isinstance(self.api_client, ManagedClient):
-            self._track_closing_task(asyncio.ensure_future(self.api_client.start()))
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            self._track_closing_task(loop.create_task(self.api_client.start()))
 
     # -- construction ------------------------------------------------------
 
@@ -689,6 +694,8 @@ class MainWindow(QMainWindow):
         self._shortcut_sheet.activateWindow()
 
     def _has_direct_llm_ready(self) -> bool:
+        if isinstance(self.api_client, ManagedClient):
+            return self.api_client.has_llm_configured()
         if not self.config.is_direct_llm_configured:
             return False
         llm_url = self.config.llm_base_url
@@ -1240,6 +1247,13 @@ class MainWindow(QMainWindow):
                 )
                 self.global_banner.hide()
                 return
+            if isinstance(self.api_client, ManagedClient) and self.api_client.model_pending:
+                self._show_global_banner(
+                    "模型设置尚未生效，已暂停发稿。可继续查词，或在设置中重新保存。",
+                    error_presentation.SEVERITY_WARN,
+                    action=error_presentation.ACTION_OPEN_SETTINGS,
+                )
+                return
             self.global_banner.clear()
             return
         if self.config.base_url is None:
@@ -1520,23 +1534,42 @@ class MainWindow(QMainWindow):
         self._apply_settings(dataclasses.replace(self.config, mode=target_mode))
         return client_mode(self.config) == target_mode
 
-    def _start_dictionary_update(self, *, force: bool = False) -> None:
+    def _finish_dictionary_setup(self, dialog: QDialog) -> None:
+        bootstrap = self.dictionary_bootstrap
+        client = self.api_client
+        source = getattr(dialog, "pending_import", None)
+        if bootstrap.is_updating() or (source is None and bootstrap.snapshot().terms_ready):
+            return
         if self._bootstrap_task is not None and not self._bootstrap_task.done():
             return
         try:
-            asyncio.get_running_loop()
+            loop = asyncio.get_running_loop()
         except RuntimeError:
             return
 
-        async def _run() -> None:
+        async def prepare() -> None:
             try:
-                await self.dictionary_bootstrap.update(force=force)
-            except asyncio.CancelledError:
+                if isinstance(client, ManagedClient):
+                    await client.connect()
+                    status = client.manager.data_status
+                    if not client.active or status is None:
+                        return
+                    if source is not None:
+                        await bootstrap.import_terms_db(source)
+                        return
+                    if not status.bootstrap_required or status.updating:
+                        return
+                if not bootstrap.is_updating():
+                    await bootstrap.update()
+            except DictionaryImportError as exc:
+                self.global_banner.show_message(str(exc), error_presentation.SEVERITY_DANGER)
+            except ClientError:
+                # connect() already published the disconnected state.
                 return
             finally:
                 self._bootstrap_task = None
 
-        self._bootstrap_task = asyncio.ensure_future(_run())
+        self._bootstrap_task = loop.create_task(prepare())
 
     def _on_dictionary_progress(self, _progress: BootstrapProgress) -> None:
         if self._closed:
@@ -1611,7 +1644,8 @@ class MainWindow(QMainWindow):
                 selector(initial_category)
         has_credential_signal = getattr(dialog, "credentialChanged", None) is not None
         applied_address_or_mode_change = False
-        if dialog.exec() == QDialog.DialogCode.Accepted:
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        if accepted:
             previous_base_url = self.config.base_url
             previous_mode = client_mode(self.config)
             self._apply_settings(dialog.result_config())
@@ -1631,6 +1665,7 @@ class MainWindow(QMainWindow):
                 self._llm_credential_changed
                 or bool(getattr(dialog, "llm_credential_modified", False))
             )
+            and not (accepted and self._llm_credential_changed)
             and not applied_address_or_mode_change
         ):
             self._track_closing_task(self.api_client.invalidate_runtime(self.config))
@@ -1789,7 +1824,9 @@ class MainWindow(QMainWindow):
             )
             self.config = new_config
             if isinstance(self.api_client, DirectClient):
-                if llm_changed or self._llm_credential_changed:
+                if llm_changed or self._llm_credential_changed or (
+                    isinstance(self.api_client, ManagedClient) and self.api_client.model_pending
+                ):
                     self._track_closing_task(
                         self.api_client.invalidate_runtime(self.config)
                     )
@@ -1807,7 +1844,7 @@ class MainWindow(QMainWindow):
             self._refresh_endpoint_state()
             if (llm_changed or self._llm_credential_changed) and self._can_fetch_meta():
                 self._schedule_silent_meta_refresh()
-            if llm_changed:
+            if llm_changed and not isinstance(self.api_client, ManagedClient):
                 self.global_banner.show_message(
                     strings.DIRECT_LLM_UPDATED_BANNER,
                     error_presentation.SEVERITY_INFO,
@@ -1919,11 +1956,7 @@ class MainWindow(QMainWindow):
                     )
                     self._setup_dismissed = True
                     self._refresh_setup_card()
-                    if (
-                        not self.dictionary_bootstrap.snapshot().terms_ready
-                        and not self.dictionary_bootstrap.is_updating()
-                    ):
-                        self._start_dictionary_update()
+                    self._finish_dictionary_setup(dialog)
                     return True
 
                 llm_url = dialog.llm_base_url()
@@ -1970,11 +2003,7 @@ class MainWindow(QMainWindow):
                     )
                 )
                 self._llm_credential_changed = False
-                if (
-                    not self.dictionary_bootstrap.snapshot().terms_ready
-                    and not self.dictionary_bootstrap.is_updating()
-                ):
-                    self._start_dictionary_update()
+                self._finish_dictionary_setup(dialog)
                 return True
 
             url_reader = getattr(dialog, "base_url", None)

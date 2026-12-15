@@ -17,7 +17,7 @@ from .core_manager import (
     _valid_revision_name,
 )
 from .credentials import CredentialStoreUnavailable, credential_origin, read_llm_api_key
-from .errors import ERROR_OFFLINE, ClientError
+from .errors import ERROR_LLM_UNAVAILABLE, ERROR_OFFLINE, ClientError
 from .official_collisions import OfficialCollisionSource
 from .services.dictionary_bootstrap import (
     STATE_DOWNLOADING,
@@ -69,6 +69,10 @@ class ManagedDictionary(DictionaryBootstrapService):
                 dataclasses.replace(self.snapshot(), state=STATE_ERROR, error=message)
             )
         )
+
+    @property
+    def disconnected(self) -> bool:
+        return self.owner is not None and not self.owner.manager.running
 
     def is_updating(self) -> bool:
         return self.owner is not None and self.owner.update_task is not None
@@ -123,6 +127,8 @@ def _model_settings(config: ClientConfig) -> dict:
     if origin and config.llm_model:
         with contextlib.suppress(CredentialStoreUnavailable):
             key = read_llm_api_key(origin=origin)
+    if key and not all("!" <= char <= "~" for char in key):
+        key = None
     return dict(
         base_url=url if key else "",
         model=config.llm_model if key else "",
@@ -132,12 +138,14 @@ def _model_settings(config: ClientConfig) -> dict:
     )
 
 
-def _forward(method):
+def _forward(method, *, uses_model=False):
     """Preserve API signatures used by the workbench's feature negotiation."""
 
     @wraps(method)
     async def request(self, *args, **kwargs):
         client = await self.connect()
+        if uses_model and self._applied != self._generation:
+            raise ClientError(ERROR_LLM_UNAVAILABLE)
         return await method(client, *args, **kwargs)
 
     return request
@@ -180,52 +188,66 @@ class ManagedClient:
             and self.bootstrap.snapshot().terms_ready
         )
 
+    @property
+    def model_pending(self):
+        return self.manager.running and self._applied != self._generation
+
     def has_llm_configured(self):
-        return self.active and self._configured
+        return self.active and self._applied == self._generation and self._configured
 
     def _offline(self):
         if self.active:
             self._configured = False
             self.bootstrap._report(
-                STATE_ERROR, error="本地 Core 已断开，请在词库设置中重试。"
+                STATE_ERROR, error="本地 Core 已断开，请在词库设置中重新连接。"
             )
 
     def publish(self, status):
         if self.active and self.manager.running:
             self.bootstrap.publish(status)
 
-    async def connect(self) -> ApiClient:
+    async def connect(self, *, refresh_model=False) -> ApiClient:
         if self._previous is not None:
             await self._previous.wait()
+        # A model swap can wait for a long translation. Local reads must
+        # neither wait for that swap nor retry a rejected configuration.
+        if (
+            not refresh_model
+            and self.active
+            and self.manager.running
+            and self.manager.client is not None
+        ):
+            return self.manager.client
         async with self._lock:
             if not self.active:
                 raise ClientError(ERROR_OFFLINE)
-            try:
+            while self.active and (
+                not self.manager.running or self._applied != self._generation
+            ):
+                generation = self._generation
+                fields = await asyncio.to_thread(_model_settings, self.config)
+                if generation != self._generation or not self.active:
+                    continue
+                try:
+                    if not self.manager.running:
+                        await self.manager.start(llm_config=fields)
+                        self._configured = bool(fields["api_key"])
+                    else:
+                        result = await self.manager.update_llm_config(**fields)
+                        self._configured = result["configured"]
+                except (CoreManagerError, ClientError):
+                    if not self.manager.running:
+                        self._offline()
+                        raise ClientError(ERROR_OFFLINE) from None
+                    # The child may still hold the old provider. Leave this
+                    # generation unapplied until an explicit retry succeeds.
+                    self._configured = False
+                    self.publish(self.manager.data_status)
+                    break
+                self._applied = generation
+                self.publish(self.manager.data_status)
                 if not self.manager.running:
-                    # Re-read the vault on every launch. A cleared key must
-                    # never be replayed from the previous child's bootstrap.
-                    generation = self._generation
-                    fields = await asyncio.to_thread(_model_settings, self.config)
-                    if not self.active:
-                        raise ClientError(ERROR_OFFLINE)
-                    await self.manager.start(llm_config=fields)
-                    self._configured = bool(fields["api_key"])
-                    self._applied = generation
-                    if self._applied == self._generation:
-                        self.publish(self.manager.data_status)
-                while self.active and self._applied != self._generation:
-                    generation = self._generation
-                    fields = await asyncio.to_thread(_model_settings, self.config)
-                    if generation != self._generation or not self.active:
-                        continue
-                    result = await self.manager.update_llm_config(**fields)
-                    self._configured = result["configured"]
-                    self._applied = generation
-                    if self._applied == self._generation:
-                        self.publish(self.manager.data_status)
-            except (CoreManagerError, ClientError):
-                self._offline()
-                raise ClientError(ERROR_OFFLINE) from None
+                    raise ClientError(ERROR_OFFLINE)
             if not self.active or not self.manager.running:
                 raise ClientError(ERROR_OFFLINE)
             client = self.manager.client
@@ -237,13 +259,17 @@ class ManagedClient:
 
     async def start(self):
         with contextlib.suppress(ClientError):
-            await self.connect()
+            await self.connect(refresh_model=True)
 
     def invalidate_runtime(self, config):
         self.config = config
         self._generation += 1
         self._configured = False
-        return asyncio.ensure_future(self.start())
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        return loop.create_task(self.start())
 
     def update_timeouts(self, timeout, translate_timeout):
         if (timeout, translate_timeout) != (
@@ -263,17 +289,23 @@ class ManagedClient:
             return OfficialCollisionSource(scope="dictionary", ready=False)
         return self.manager.client.official_collision_source()
 
-    get_meta = _forward(ApiClient.get_meta)
+    async def get_meta(self):
+        client = await self.connect()
+        meta = await client.get_meta()
+        if meta.llm_configured and not self.has_llm_configured():
+            return dataclasses.replace(meta, llm_configured=False)
+        return meta
+
     get_dictionary = _forward(ApiClient.get_dictionary)
     get_capabilities = _forward(ApiClient.get_capabilities)
     lookup_terms = _forward(ApiClient.lookup_terms)
     lookup_localized_terms = _forward(ApiClient.lookup_localized_terms)
     lookup_official_collisions = _forward(ApiClient.lookup_official_collisions)
     query_knowledge = _forward(ApiClient.query_knowledge)
-    translate = _forward(ApiClient.translate)
+    translate = _forward(ApiClient.translate, uses_model=True)
     review_pair = _forward(ApiClient.review_pair)
     structure_check = _forward(ApiClient.structure_check)
-    semantic_review = _forward(ApiClient.semantic_review)
+    semantic_review = _forward(ApiClient.semantic_review, uses_model=True)
     review_targets = _forward(ApiClient.review_targets)
     review_repair_preview = _forward(ApiClient.review_repair_preview)
 

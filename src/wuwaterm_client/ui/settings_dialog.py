@@ -65,6 +65,7 @@ from ..credentials import (
     store_llm_api_key,
     store_token,
 )
+from ..managed_client import ManagedDictionary
 from ..services.dictionary_bootstrap import (
     STATE_BUILDING_KNOWLEDGE,
     STATE_BUILDING_TERMS,
@@ -947,9 +948,17 @@ class SettingsDialog(QDialog):
             self.dictionary_progress.start()
         else:
             self.dictionary_progress.stop()
-        self.update_dictionary_button.setEnabled(not running)
-        self.rebuild_dictionary_button.setEnabled(not running)
-        self.import_dictionary_button.setEnabled(not running)
+        bootstrap = self._dictionary_bootstrap
+        managed = isinstance(bootstrap, ManagedDictionary)
+        available = not managed or bootstrap.owner is not None
+        if not available:
+            self.dictionary_status_value.setText("切换到单机模式后可管理本地词库。")
+        self.update_dictionary_button.setText(
+            "重新连接" if managed and bootstrap.disconnected else strings.SETTINGS_DICTIONARY_UPDATE_BUTTON
+        )
+        self.update_dictionary_button.setEnabled(available and not running)
+        self.rebuild_dictionary_button.setEnabled(available and not running)
+        self.import_dictionary_button.setEnabled(available and not running)
         self.cancel_dictionary_button.setVisible(running)
 
     def _refresh_term_count(self, terms_db: Path) -> None:
@@ -1006,10 +1015,15 @@ class SettingsDialog(QDialog):
         return True, normalize_mirror_prefix(raw)
 
     def _on_update_dictionary_clicked(self, *, force: bool) -> None:
+        bootstrap = self._effective_bootstrap()
+        if not force and isinstance(bootstrap, ManagedDictionary) and bootstrap.disconnected:
+            self.dictionary_banner.clear()
+            self.update_dictionary_button.setEnabled(False)
+            self._dict_task = asyncio.create_task(bootstrap.owner.start())
+            return
         ok, mirror_prefix = self._validate_mirror_prefix()
         if not ok:
             return
-        bootstrap = self._effective_bootstrap()
         self.dictionary_banner.clear()
         self.dictionary_progress.start()
         self.update_dictionary_button.setEnabled(False)

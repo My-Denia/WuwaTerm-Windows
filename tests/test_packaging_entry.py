@@ -44,7 +44,7 @@ def test_self_check_starts_up_and_exits_without_a_window() -> None:
 
 
 @pytest.mark.skipif(not os.getenv("WUWATERM_CORE_EXECUTABLE"), reason="requires a release bundle")
-def test_workbench_with_extracted_core(tmp_path):
+def test_workbench_with_extracted_core(tmp_path, monkeypatch):
     """Exercise the extracted runtime with a synthetic dictionary, no model or download."""
     import asyncio
     import dataclasses
@@ -54,6 +54,7 @@ def test_workbench_with_extracted_core(tmp_path):
     from test_dictionary_bootstrap import _write_minimal_terms_db
 
     from wuwaterm_client.config import ClientConfig
+    from wuwaterm_client.errors import ERROR_LLM_UNAVAILABLE, ClientError
     from wuwaterm_client.managed_client import ManagedClient
     from wuwaterm_client.ui.main_window import MainWindow
 
@@ -96,11 +97,56 @@ def test_workbench_with_extracted_core(tmp_path):
             await window.drain_closing_clients()
             assert not (await local.get_meta()).llm_configured
             assert window.switch_mode("remote")
+            setup = window._build_pairing_dialog(None)
+            setup.select_mode("direct")
+            setup._maybe_start_dictionary_bootstrap()
+            assert window.dictionary_bootstrap.owner is None
+            assert not window.dictionary_bootstrap.snapshot().error
+            setup.import_dictionary_file(source)
+            assert setup.pending_import == source
+            setup.reject()
+
+            async def unexpected_download(**kwargs):
+                pytest.fail("existing dictionaries must not trigger an update")
+
+            monkeypatch.setattr(window.dictionary_bootstrap, "update", unexpected_download)
             assert window.switch_mode("direct")
+            window._finish_dictionary_setup(window._build_pairing_dialog(None))
+            await window._bootstrap_task
             await window.drain_closing_clients()
             assert not local.manager.running
             assert window.api_client.is_configured
             assert (await window.api_client.get_meta()).term_count == 1
+            local = window.api_client
+            await local.manager.stop()
+            local._offline()
+            reconnect = window._new_settings_dialog()
+            reconnect._select_category(3)
+            reconnect.update_dictionary_button.click()
+            await reconnect._dict_task
+            reconnect.close()
+            assert local.is_configured
+
+            async def reject_change(**fields):
+                raise ClientError(ERROR_LLM_UNAVAILABLE, status_code=503)
+
+            monkeypatch.setattr(local.manager, "update_llm_config", reject_change)
+            await local.invalidate_runtime(dataclasses.replace(window.config, llm_model="new"))
+            assert local.is_configured
+            assert (await local.lookup_terms("测试")).matches[0].en == "test"
+
+            async def reject_draft(request):
+                if request.url.path in ("/v1/translations", "/v1/semantic-reviews"):
+                    pytest.fail("a draft reached the old configuration")
+
+            local.manager.client._client.event_hooks["request"].append(reject_draft)
+            with pytest.raises(ClientError) as failure:
+                await local.translate("draft")
+            assert failure.value.code == ERROR_LLM_UNAVAILABLE
+            with pytest.raises(ClientError) as failure:
+                await local.semantic_review("draft", "译文", "en-zh")
+            assert failure.value.code == ERROR_LLM_UNAVAILABLE
+            local.manager.client._client.event_hooks["request"].remove(reject_draft)
         finally:
             window.close()
             await window.drain_closing_clients()

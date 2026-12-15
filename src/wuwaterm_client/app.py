@@ -94,11 +94,25 @@ def run(argv: list[str] | None = None) -> int:
     async def session():
         closed = asyncio.Event()
         app.lastWindowClosed.connect(closed.set)
+        app.aboutToQuit.connect(closed.set)
         window = MainWindow()
         window.show()
         await closed.wait()
+        if not window._closed:
+            # A forced Qt exit can skip closeEvent. Keep recovery drafts.
+            window._schedule_client_close(window.api_client)
         await window.drain_closing_clients()
 
     with loop:
-        loop.run_until_complete(_self_check() if self_check else session())
-    return 0
+        if self_check:
+            loop.run_until_complete(_self_check())
+            return 0
+        task = loop.create_task(session())
+        task.add_done_callback(lambda _: loop.stop())
+        code = loop.run_forever()
+        # QApplication.exit() stops dispatch before aboutToQuit waiters can
+        # run. Resume just long enough to drain the child and its pipes.
+        if not task.done():
+            loop.run_until_complete(task)
+        task.result()
+        return code

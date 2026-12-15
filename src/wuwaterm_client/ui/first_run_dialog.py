@@ -59,6 +59,7 @@ from ..credentials import (
     read_token,
 )
 from ..errors import ClientError
+from ..managed_client import ManagedDictionary
 from ..services.dictionary_bootstrap import (
     STATE_BUILDING_KNOWLEDGE,
     STATE_BUILDING_TERMS,
@@ -307,6 +308,7 @@ class FirstRunDialog(QDialog):
         self._connection_tester = connection_tester or _default_test_connection
         self._llm_connection_tester = llm_connection_tester or _default_test_llm_connection
         self._dictionary_bootstrap = dictionary_bootstrap
+        self.pending_import: Path | None = None
         self._test_task: asyncio.Task | None = None
         self._test_generation = 0
         self._bootstrap_task: asyncio.Task | None = None
@@ -745,7 +747,10 @@ class FirstRunDialog(QDialog):
         else:
             self.setWindowTitle(strings.FIRST_RUN_DIRECT_HEADLINE)
             self._headline.setText(strings.FIRST_RUN_DIRECT_HEADLINE)
-            self.test_connection_button.setText(strings.FIRST_RUN_DIRECT_TEST_BUTTON)
+            self.test_connection_button.setText(
+                "测试模型连接" if isinstance(self._dictionary_bootstrap, ManagedDictionary)
+                and self._dictionary_bootstrap.owner is None else strings.FIRST_RUN_DIRECT_TEST_BUTTON
+            )
             self.continue_button.setText(strings.FIRST_RUN_DIRECT_CONTINUE_BUTTON)
             self.local_only_button.setVisible(True)
         self._sync_action_state()
@@ -1125,6 +1130,11 @@ class FirstRunDialog(QDialog):
         if bootstrap is None:
             return
         snap = bootstrap.snapshot()
+        if isinstance(bootstrap, ManagedDictionary) and (
+            bootstrap.owner is None or bootstrap.owner.manager.data_status is None
+            or (snap.terms_ready and snap.state != STATE_ERROR)
+        ):
+            return
         if snap.state == STATE_READY:
             self._render_dictionary_snapshot(snap)
             return
@@ -1163,6 +1173,10 @@ class FirstRunDialog(QDialog):
     def import_dictionary_file(self, source: Path) -> None:
         """Import a local ``terms.db`` (and matched companion ``knowledge.db``) read-only."""
         bootstrap = self._effective_bootstrap()
+        if isinstance(bootstrap, ManagedDictionary) and bootstrap.owner is None:
+            self.pending_import = source
+            self.dictionary_status_label.setText("已选择词库，确认进入单机模式后导入。")
+            return
         self._importing_dictionary = True
         self._sync_action_state()
         self.dictionary_banner.clear()
@@ -1263,6 +1277,12 @@ class FirstRunDialog(QDialog):
             self._render_dictionary_snapshot(bootstrap.snapshot())
 
     def _render_dictionary_snapshot(self, snapshot: DictionarySnapshot) -> None:
+        bootstrap = self._dictionary_bootstrap
+        if isinstance(bootstrap, ManagedDictionary) and bootstrap.owner is None:
+            self.dictionary_status_label.setText("进入单机模式后检查已有词库，缺少时自动下载。")
+            self.dictionary_retry_button.hide()
+            self.dictionary_cancel_button.hide()
+            return
         self.dictionary_status_label.setText(
             describe_dictionary_snapshot(
                 snapshot,
@@ -1280,9 +1300,18 @@ class FirstRunDialog(QDialog):
             self.dictionary_progress.stop()
         self.dictionary_import_button.setEnabled(not running and not self._importing_dictionary)
         self.dictionary_cancel_button.setVisible(running)
+        self.dictionary_retry_button.setText(
+            "重新连接" if isinstance(bootstrap, ManagedDictionary) and bootstrap.disconnected
+            else strings.FIRST_RUN_DIRECT_DICT_RETRY_BUTTON
+        )
         self.dictionary_retry_button.setVisible(snapshot.state == STATE_ERROR)
 
     def _on_retry_bootstrap_clicked(self) -> None:
+        bootstrap = self._dictionary_bootstrap
+        if isinstance(bootstrap, ManagedDictionary) and bootstrap.disconnected:
+            self.dictionary_retry_button.hide()
+            self._bootstrap_task = asyncio.create_task(bootstrap.owner.start())
+            return
         self._maybe_start_dictionary_bootstrap()
 
     def _on_cancel_bootstrap_clicked(self) -> None:
