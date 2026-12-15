@@ -38,7 +38,7 @@ from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from . import structure
+from . import official_collisions, structure
 from .api import (
     DictionaryIdentityResult,
     MetaResult,
@@ -861,6 +861,23 @@ class LocalCoreClient:
                 for match_item in matches
             ),
             request_id=_request_id(),
+        )
+
+    def official_collision_source(
+        self,
+    ) -> official_collisions.OfficialCollisionSource:
+        """The in-process dictionary can answer for the whole official dictionary.
+
+        Readiness is the active revision's, not the last attempt's: a failed
+        update keeps the previous revision usable (see ``DictionarySnapshot``),
+        while a first-run machine with no revision at all is honestly unready
+        and blocks automatic propagation.
+        """
+        snapshot = self._bootstrap.snapshot()
+        return official_collisions.OfficialCollisionSource(
+            scope="dictionary",
+            ready=snapshot.terms_ready,
+            revision=snapshot.revision,
         )
 
     @_cancellation_as_error

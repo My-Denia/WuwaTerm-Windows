@@ -46,7 +46,7 @@ from .localized_terms import (
     is_source_lang as is_localized_source_lang,
     valid_limit as valid_localized_limit,
 )
-from . import structure
+from . import official_collisions, structure
 from .knowledge import (
     CAPABILITY_KNOWLEDGE_RETRIEVAL,
     CAPABILITY_LONG_DOC_LEDGER,
@@ -440,6 +440,12 @@ class ApiClient:
         # ``translate`` reads it to keep user-memory-context-v1 fields off an
         # older server; `None` means nothing has been asked yet.
         self._capabilities: frozenset[str] | None = None
+        # What the served dictionary last said about itself: its generation
+        # (GET /v1/dictionary, or a managed Core's data status) and whether it
+        # is readable at all. Official collision answers are cached against
+        # the generation, so a stale one must never be reported as current.
+        self._dictionary_revision: str | None = None
+        self._dictionary_ready = True
         self._token_provider = token_provider
         self._timeout = timeout
         self._translate_timeout = translate_timeout if translate_timeout is not None else timeout
@@ -516,6 +522,9 @@ class ApiClient:
         # switch back to an older server cannot inherit user-memory fields
         # it would reject until its own list is fetched again.
         self._capabilities = None
+        # The dictionary generation belongs to the old server too.
+        self._dictionary_revision = None
+        self._dictionary_ready = True
 
     def update_timeouts(self, timeout: float, translate_timeout: float) -> None:
         """Apply edited timeouts to the live client.
@@ -954,7 +963,11 @@ class ApiClient:
             if exc.status_code == 404:
                 return None
             raise
-        return self._parsed(DictionaryIdentityResult.from_json, self._json(response))
+        identity = self._parsed(DictionaryIdentityResult.from_json, self._json(response))
+        # One generation, one owner: every reader of the revision (official
+        # collisions, the status view) sees what the server last said.
+        self._dictionary_revision = identity.revision
+        return identity
 
     async def get_capabilities(self) -> frozenset[str]:
         """Optional capabilities the server lists. A server without the
@@ -969,6 +982,116 @@ class ApiClient:
         capabilities = self._parsed(parse_capabilities, self._json(response))
         self._capabilities = capabilities
         return capabilities
+
+    # -- Official collisions and dictionary state -------------------------
+
+    @property
+    def dictionary_revision(self) -> str | None:
+        """The served dictionary's last known generation, or ``None``."""
+        return self._dictionary_revision
+
+    def set_dictionary_state(
+        self, *, ready: bool, revision: str | None
+    ) -> None:
+        """Record the served dictionary's readiness and generation.
+
+        A managed Core knows both from ``GET /v1/local/data/status`` without a
+        request of its own, so its owner pushes them here. Nothing secret is
+        involved and an empty revision just means "not identified yet".
+        """
+        self._dictionary_ready = bool(ready)
+        self._dictionary_revision = revision if revision else None
+
+    def official_collision_source(
+        self,
+    ) -> official_collisions.OfficialCollisionSource:
+        """Whether this client can check the full official dictionary.
+
+        Decided by mode and capability: a server that does not advertise
+        ``official-term-collisions-v1`` keeps the session-scoped index of the
+        terms already seen in this document, exactly as before the endpoint
+        existed. Advertising it is not the same as being ready - an unready
+        dictionary reports ``ready=False`` so propagation is blocked instead
+        of passing as collision-free.
+        """
+        if not self._dictionary_ready:
+            # Known unready (a managed Core with no usable revision, or one
+            # that just exited): there is nothing to check against, and "no
+            # answer" must block propagation rather than pass as
+            # collision-free with only this session's terms.
+            return official_collisions.OfficialCollisionSource(
+                scope="dictionary", ready=False, revision=self._dictionary_revision
+            )
+        if (
+            official_collisions.CAPABILITY_OFFICIAL_TERM_COLLISIONS
+            not in (self._capabilities or ())
+        ):
+            # An older server keeps the session index of the official terms
+            # this document already saw - and ``ready`` is False because there
+            # is no dictionary answer to schedule or wait for.
+            return official_collisions.OfficialCollisionSource(
+                scope="session", ready=False
+            )
+        return official_collisions.OfficialCollisionSource(
+            scope="dictionary", ready=True, revision=self._dictionary_revision
+        )
+
+    async def _official_collision_revision(self) -> str | None:
+        """The dictionary generation the just-finished batch can be cached under.
+
+        Fetched after the batch on purpose: if the dictionary changed at any
+        point before this answer, the returned generation differs from the
+        one the batch was scheduled under and the caller discards the hits
+        instead of mixing two dictionaries. A server that cannot name its
+        dictionary keeps whatever generation was last known (possibly none),
+        and the caller's revision check then simply has nothing to compare.
+        """
+        if CAPABILITY_DICTIONARY_IDENTITY not in (self._capabilities or ()):
+            return self._dictionary_revision
+        try:
+            await self.get_dictionary()
+        except ClientError as exc:
+            if exc.code == ERROR_CANCELLED:
+                raise
+            # Identity is provenance, not the answer itself: the hits stand,
+            # cached under the last known generation.
+        return self._dictionary_revision
+
+    async def lookup_official_collisions(
+        self, queries: Sequence[tuple[str, str]]
+    ) -> tuple[str | None, dict[tuple[str, str], dict[str, str]]]:
+        """Exact official terms for a batch of sources (``official-term-collisions-v1``).
+
+        ``queries`` carries ``(source, direction)`` with ``direction`` being the
+        workbench's target language; the request direction is the language the
+        sources are written in (see :mod:`official_collisions`). Returns the
+        dictionary generation the hits belong to (``None`` when the server
+        cannot name one) and the hits keyed by ``(source, direction)``.
+        """
+        batches = official_collisions.request_batches(
+            official_collisions.normalize_queries(queries)
+        )
+        if not batches:
+            return self._dictionary_revision, {}
+        hits: dict[tuple[str, str], dict[str, str]] = {}
+        for wire, target_direction, sources in batches:
+            response = await self._request(
+                "POST",
+                "/v1/terms/official-collisions",
+                json={"direction": wire, "sources": list(sources)},
+            )
+            hits.update(
+                self._parsed(
+                    lambda data: official_collisions.parse_response(
+                        data,
+                        wire=wire,
+                        target_direction=target_direction,
+                        requested=sources,
+                    ),
+                    self._json(response),
+                )
+            )
+        return await self._official_collision_revision(), hits
 
     async def semantic_review(
         self, source: str, target: str, direction: str, *,

@@ -4200,24 +4200,17 @@ class ManuscriptView(TermReportMixin, QWidget):
             self._refresh_my_terms()
 
     def _official_collision_capability(self) -> tuple[bool, bool, str | None]:
-        """Return ``(uses_local_lookup, ready, revision)`` for official collision checks.
+        """Return ``(uses_dictionary_lookup, ready, revision)`` for official collision checks.
 
-        Remote clients without ``lookup_official_collisions`` rely on session
-        official terms (``uses_local_lookup=False``). When ``uses_local_lookup``
-        is ``True`` and ``ready`` is ``False``, the local dictionary is not ready
-        and must block automatic propagation rather than passing as collision-free.
+        The attached client owns the decision: it knows its own mode and the
+        capability the service advertised, so a server without the endpoint
+        keeps the session index (``uses_dictionary_lookup=False``) and a
+        managed or direct dictionary reports its own readiness. When the
+        dictionary is the source and it is not ready, collisions must block
+        automatic propagation rather than pass as collision-free.
         """
-        lookup_fn = getattr(self._api_client, "lookup_official_collisions", None)
-        if not callable(lookup_fn):
-            return False, False, None
-        bootstrap = getattr(self._api_client, "bootstrap", None)
-        if bootstrap is not None and callable(getattr(bootstrap, "snapshot", None)):
-            snap = bootstrap.snapshot()
-            revision = getattr(snap, "revision", None)
-            if not getattr(snap, "terms_ready", True):
-                return True, False, revision
-            return True, True, revision
-        return True, True, getattr(self._api_client, "dictionary_revision", None)
+        source = self._api_client.official_collision_source()
+        return source.uses_dictionary, source.ready, source.revision
 
     def _current_official_revision(self) -> tuple[bool, str | None]:
         _, ready, revision = self._official_collision_capability()
@@ -4352,8 +4345,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         expected_revision: str | None,
         candidate_queries: Sequence[tuple[str, str]],
     ) -> bool:
-        lookup_fn = getattr(self._api_client, "lookup_official_collisions", None)
-        if not callable(lookup_fn) or not candidate_queries:
+        if not candidate_queries:
             return False
         if self._official_collision_task is not None and not self._official_collision_task.done():
             return False
@@ -4388,7 +4380,9 @@ class ManuscriptView(TermReportMixin, QWidget):
             returned_revision: str | None = None
             hits: Mapping[tuple[str, str], Any] = {}
             try:
-                returned_revision, hits = await lookup_fn(tuple(missing))
+                returned_revision, hits = await self._api_client.lookup_official_collisions(
+                    tuple(missing)
+                )
             except asyncio.CancelledError:
                 return
             except (ClientError, OSError):
