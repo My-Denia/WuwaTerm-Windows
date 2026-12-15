@@ -65,7 +65,7 @@ from .. import strings
 from ..api import ApiClient, TermsResult
 from ..errors import ERROR_CANCELLED, ERROR_LOCALIZED_TERMS_UNAVAILABLE, ClientError
 from ..client_factory import DirectClient
-from ..services.dictionary_bootstrap import STATE_BUILDING_TERMS, STATE_DOWNLOADING, STATE_ERROR
+from ..services.dictionary_bootstrap import STATE_ERROR
 from ..localized_terms import (
     CAPABILITY_LOCALIZED_TERMS,
     CAPABILITY_LOCALIZED_TERMS_CANDIDATES,
@@ -1660,11 +1660,11 @@ class TermsView(QWidget):
                     else None
                 )
                 subtitle = strings.EMPTY_DIRECT_DICTIONARY_SUBTITLE
-                state = self._api_client.bootstrap.snapshot().state
-                if state in (STATE_DOWNLOADING, STATE_BUILDING_TERMS):
+                snapshot = self._api_client.bootstrap.snapshot()
+                if snapshot.preparing:
                     subtitle = strings.WORKBENCH_DIRECT_BOOTSTRAPPING
                     action = None
-                elif state == STATE_ERROR:
+                elif snapshot.state == STATE_ERROR:
                     subtitle = strings.STATUS_BAR_LOCAL_DICT_ERROR
                 elif self._on_prepare_dictionary:
                     action = (strings.WORKBENCH_DIRECT_NEEDS_SETUP, self._on_prepare_dictionary)

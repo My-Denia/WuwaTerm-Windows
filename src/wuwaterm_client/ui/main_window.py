@@ -1143,11 +1143,6 @@ class MainWindow(QMainWindow):
             snap = self.dictionary_bootstrap.snapshot()
             terms_ready = snap.terms_ready
             llm_ready = self._has_direct_llm_ready()
-            bootstrapping = snap.state in (
-                STATE_DOWNLOADING,
-                STATE_BUILDING_TERMS,
-                STATE_BUILDING_KNOWLEDGE,
-            )
             if terms_ready and llm_ready:
                 summary = strings.ENDPOINT_DIRECT_READY.format(
                     model=self.config.llm_model or "",
@@ -1173,7 +1168,7 @@ class MainWindow(QMainWindow):
                     strings.DIRECT_MODEL_APPLYING if applying else strings.WORKBENCH_DIRECT_TERMS_ONLY
                 )
             else:
-                if bootstrapping:
+                if snap.preparing:
                     button_text = summary = strings.WORKBENCH_DIRECT_BOOTSTRAPPING
                 elif snap.state == STATE_ERROR:
                     button_text = strings.ACTION_OPEN_DICTIONARY_SETTINGS
@@ -1188,7 +1183,7 @@ class MainWindow(QMainWindow):
                     summary,
                 )
             self.endpoint_chip.setAccessibleName(summary)
-            self.endpoint_button.setEnabled(not bootstrapping or terms_ready)
+            self.endpoint_button.setEnabled(not snap.preparing or terms_ready)
             self.endpoint_button.setText(button_text)
             self.endpoint_button.setToolTip(summary)
             self.endpoint_button.setAccessibleName(summary)
@@ -1229,12 +1224,7 @@ class MainWindow(QMainWindow):
         """Show the standing "nothing will be sent" notice, or take it down."""
         if self.config.is_direct_mode:
             snap = self.dictionary_bootstrap.snapshot()
-            bootstrapping = snap.state in (
-                STATE_DOWNLOADING,
-                STATE_BUILDING_TERMS,
-                STATE_BUILDING_KNOWLEDGE,
-            )
-            if not snap.terms_ready and not bootstrapping:
+            if not snap.terms_ready and not snap.preparing:
                 self._show_global_banner(
                     strings.GLOBAL_BANNER_DIRECT_NOT_READY,
                     error_presentation.SEVERITY_WARN,

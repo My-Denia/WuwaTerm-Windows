@@ -102,7 +102,7 @@ class LlmTestOutcome:
 LlmConnectionTester = Callable[[str, str, str], Awaitable[LlmTestOutcome]]
 
 PAIRING_PREFERRED_MINIMUM = (520, 440)
-PAIRING_DEFAULT_SIZE = (640, 580)
+PAIRING_DEFAULT_SIZE = (600, 500)
 PAIRING_ABSOLUTE_MINIMUM = (320, 240)
 
 _PROVIDER_LABELS = {

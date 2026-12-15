@@ -379,6 +379,47 @@ def test_settings_dialog_edits_direct_llm_and_imports_terms_db_readonly(
     assert result.is_configured is True
 
 
+def test_browsing_presets_reads_selected_key_without_activating_a_model(qapp, memory_vault):
+    credentials.store_llm_api_key("fixture", origin="https://api.openai.com")
+    dialog = SettingsDialog(ClientConfig())
+    try:
+        assert not dialog.forget_llm_key_button.isEnabled()
+        dialog.llm_provider_combo.setCurrentIndex(dialog.llm_provider_combo.findData("openai"))
+        assert dialog.llm_key_status_label.text() == strings.SETTINGS_DIRECT_LLM_KEY_STATUS_STORED
+        assert dialog.forget_llm_key_button.isEnabled()
+        dialog.llm_api_key_edit.setText("discarded")
+        dialog.llm_api_key_edit.clear()
+        dialog._on_accepted()
+        result = dialog.result_config()
+        assert result.llm_base_url is None and result.llm_model is None
+        assert result.llm_provider_preset == ClientConfig().llm_provider_preset
+        assert credentials.read_llm_api_key(origin="https://api.openai.com") == "fixture"
+    finally:
+        dialog.close()
+
+
+@pytest.mark.parametrize("provider,model", [("deepseek", "deepseek-chat"), ("custom", "local-model")])
+def test_model_endpoint_override_uses_only_the_selected_provider_defaults(qapp, memory_vault, provider, model):
+    dialog = SettingsDialog(ClientConfig())
+    try:
+        dialog.llm_provider_combo.setCurrentIndex(dialog.llm_provider_combo.findData(provider))
+        if provider == "deepseek":
+            dialog.address_toggle.click()
+        dialog.llm_base_url_edit.setText("https://relay.example.invalid/v1")
+        dialog.llm_api_key_edit.setText("fixture")
+        dialog._on_accepted()
+        if provider == "custom":
+            assert dialog.llm_model_error.is_showing() and not memory_vault
+            dialog.llm_model_edit.setText(model)
+            dialog._on_accepted()
+        assert dialog.result() == QDialog.DialogCode.Accepted
+        result = dialog.result_config()
+        assert result.llm_model == model and result.llm_base_url == "https://relay.example.invalid/v1"
+        assert credentials.read_llm_api_key(origin=result.llm_base_url) == "fixture"
+    finally:
+        dialog.close()
+
+
 def test_hot_switch_between_direct_and_remote_closes_old_client_and_clears_all_four_views(
     qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
 ) -> None:

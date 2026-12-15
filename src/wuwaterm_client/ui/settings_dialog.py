@@ -97,7 +97,7 @@ BaseUrlValidator = Callable[[str], "str | None"]
 
 # What the dialog wants when nothing constrains it; a PREFERENCE, not a floor.
 SETTINGS_PREFERRED_MINIMUM = (600, 420)
-SETTINGS_DEFAULT_SIZE = (780, 600)
+SETTINGS_DEFAULT_SIZE = (800, 720)
 SETTINGS_ABSOLUTE_MINIMUM = (320, 240)
 
 _PROVIDER_LABELS = {
@@ -148,7 +148,7 @@ class SettingsDialog(QDialog):
         self._config = config
         self._validator = validator
         self._dictionary_bootstrap = dictionary_bootstrap
-        self._stored_custom_profile = config.llm_provider_preset
+        self._accepted_config: ClientConfig | None = None
         self._llm_key_origin: str | None = None
         self.credential_modified = False
         self.llm_credential_modified = False
@@ -243,18 +243,12 @@ class SettingsDialog(QDialog):
         llm_key_row = QHBoxLayout()
         llm_key_row.setContentsMargins(0, 0, 0, 0)
         llm_key_row.setSpacing(8)
-        self.manage_dictionary_button = QPushButton(
-            strings.SETTINGS_DICTIONARY_MANAGE_LINK, self.direct_settings_card
-        )
-        self.manage_dictionary_button.setObjectName("linkButton")
-        self.manage_dictionary_button.clicked.connect(lambda: self._select_category(3))
         self.forget_llm_key_button = QPushButton(
             strings.SETTINGS_FORGET_LLM_KEY_BUTTON, self.direct_settings_card
         )
-        self.forget_llm_key_button.setObjectName("secondaryButton")
+        self.forget_llm_key_button.setObjectName("linkButton")
         self.forget_llm_key_button.clicked.connect(self._on_forget_llm_key_clicked)
-        llm_key_row.addWidget(self.manage_dictionary_button)
-        llm_key_row.addStretch(1)
+        llm_key_row.addWidget(self.llm_key_status_label, 1)
         llm_key_row.addWidget(self.forget_llm_key_button)
 
         self.address_toggle = QPushButton(strings.SETTINGS_EDIT_MODEL_ADDRESS, self.direct_settings_card)
@@ -266,16 +260,17 @@ class SettingsDialog(QDialog):
         model_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         model_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         model_form.setVerticalSpacing(8)
-        model_form.addRow(llm_provider_label, self.llm_provider_combo)
+        provider_row = QHBoxLayout()
+        provider_row.addWidget(self.llm_provider_combo, 1)
+        provider_row.addWidget(self.address_toggle)
+        model_form.addRow(llm_provider_label, provider_row)
         model_form.addRow(llm_base_url_label, self.llm_base_url_edit)
         model_form.addRow(self.llm_base_url_error)
         model_form.addRow(llm_api_key_label, self._llm_key_field)
         model_form.addRow(llm_model_label, self.llm_model_edit)
         model_form.addRow(self.llm_model_error)
         direct_layout.addLayout(model_form)
-        direct_layout.addWidget(self.address_toggle, 0, Qt.AlignmentFlag.AlignLeft)
         QWidget.setTabOrder(self.llm_api_key_edit, self.llm_model_edit)
-        direct_layout.addWidget(self.llm_key_status_label)
         direct_layout.addWidget(self.llm_key_banner)
         direct_layout.addLayout(llm_key_row)
 
@@ -612,12 +607,6 @@ class SettingsDialog(QDialog):
         preset_key = provider_preset_key(config.llm_provider_preset)
         preset_index = max(0, self.llm_provider_combo.findData(preset_key))
         self.llm_provider_combo.setCurrentIndex(preset_index)
-        # A fresh install can use the suggested provider by entering only a key.
-        # Saving unrelated preferences must leave an unconfigured model untouched.
-        self._suggest_preset = not config.llm_base_url and not config.llm_model and preset_key != "custom"
-        if self._suggest_preset:
-            preset = provider_preset_spec(preset_key)
-            self.llm_model_edit.setPlaceholderText(preset.default_model)
         self._sync_model_address()
         self.llm_provider_combo.currentIndexChanged.connect(self._on_llm_provider_changed)
         self.llm_base_url_edit.textChanged.connect(self._on_llm_base_url_changed)
@@ -665,7 +654,7 @@ class SettingsDialog(QDialog):
         self.category_stack.addWidget(page)
 
     def _select_category(self, index: int) -> None:
-        if not 0 <= index < self.category_stack.count():
+        if not isinstance(index, int) or not 0 <= index < self.category_stack.count():
             return
         self.category_stack.setCurrentIndex(index)
         for number, button in enumerate(self.category_buttons):
@@ -725,8 +714,8 @@ class SettingsDialog(QDialog):
 
     def selected_llm_provider_preset(self) -> str:
         key = str(self.llm_provider_combo.currentData() or "deepseek")
-        if key == "custom" and provider_preset_key(self._stored_custom_profile) == "custom":
-            return self._stored_custom_profile
+        if key == provider_preset_key(self._config.llm_provider_preset):
+            return self._config.llm_provider_preset
         return provider_preset_spec(key).core_profile
 
     def show_base_url_error(self, text: str) -> None:
@@ -758,18 +747,43 @@ class SettingsDialog(QDialog):
         mark_field_invalid(self.mirror_prefix_edit, True)
         self.mirror_prefix_edit.setFocus()
 
+    def _effective_llm_fields(self) -> tuple[str, str, bool]:
+        """Return the selected address, model and whether to apply the pair.
+
+        Defaults are suggestions until a key, address or model is supplied.
+        Looking up a stored key always uses the selected provider's address.
+        """
+        preset = provider_preset_spec(self.llm_provider_combo.currentData())
+        url = self.llm_base_url_edit.text().strip()
+        model = self.llm_model_edit.text().strip()
+        original = (self._config.llm_base_url or "", self._config.llm_model or "")
+        unchanged = preset.key == provider_preset_key(self._config.llm_provider_preset) and (url, model) == original
+        supplied = bool(self.llm_api_key_edit.text().strip() or ((url or model) and not unchanged))
+        return url or preset.default_base_url, model or preset.default_model, supplied
+
     def result_config(self) -> ClientConfig:
         """The edited settings, preserving fields this dialog does not edit."""
+        if self._accepted_config is not None:
+            return self._accepted_config
         base_url = self.base_url_edit.text().strip() or None
-        llm_base_url = self.llm_base_url_edit.text().strip() or None
-        llm_model = self.llm_model_edit.text().strip() or None
+        llm_base_url, llm_model, supplied = self._effective_llm_fields()
+        profile = self.selected_llm_provider_preset()
+        if not supplied:
+            # Clearing the current profile disables it. An empty form for
+            # another provider is browsing, not a replacement.
+            if (profile == self._config.llm_provider_preset and not self.llm_base_url_edit.text().strip()
+                    and not self.llm_model_edit.text().strip()):
+                llm_base_url = llm_model = None
+            else:
+                profile = self._config.llm_provider_preset
+                llm_base_url, llm_model = self._config.llm_base_url, self._config.llm_model
         raw_mirror = self.mirror_prefix_edit.text().strip()
         mirror_prefix = normalize_mirror_prefix(raw_mirror) if raw_mirror else None
         return dataclasses.replace(
             self._config,
             mode=self.selected_mode(),
             base_url=base_url,
-            llm_provider_preset=self.selected_llm_provider_preset(),
+            llm_provider_preset=profile,
             llm_base_url=llm_base_url,
             llm_model=llm_model,
             dictionary_mirror_prefix=mirror_prefix,
@@ -804,33 +818,6 @@ class SettingsDialog(QDialog):
         # when it is currently reporting a validation error.
         self.connection_card.setVisible((not is_direct) or self.base_url_error.is_showing())
 
-    def _clear_llm_key_for_origin_change(self, *, force: bool = False) -> None:
-        """Bind an unbound pending key to the first valid origin; clear on cross-origin."""
-        raw_key = self.llm_api_key_edit.text()
-        if not raw_key.strip():
-            if force and raw_key:
-                self.llm_api_key_edit.blockSignals(True)
-                self.llm_api_key_edit.clear()
-                self.llm_api_key_edit.blockSignals(False)
-            self._llm_key_origin = None
-            return
-        current_origin = credential_origin(self.llm_base_url_edit.text())
-        if force:
-            self.llm_api_key_edit.blockSignals(True)
-            self.llm_api_key_edit.clear()
-            self.llm_api_key_edit.blockSignals(False)
-            self._llm_key_origin = None
-            return
-        if self._llm_key_origin is None:
-            if current_origin is not None:
-                self._llm_key_origin = current_origin
-            return
-        if current_origin != self._llm_key_origin:
-            self.llm_api_key_edit.blockSignals(True)
-            self.llm_api_key_edit.clear()
-            self.llm_api_key_edit.blockSignals(False)
-            self._llm_key_origin = None
-
     def _show_model_address(self, visible: bool) -> None:
         self.address_label.setVisible(visible)
         self.llm_base_url_edit.setVisible(visible)
@@ -841,7 +828,8 @@ class SettingsDialog(QDialog):
     def _sync_model_address(self, *, editing: bool = False) -> None:
         preset = provider_preset_spec(self.llm_provider_combo.currentData())
         url = self.llm_base_url_edit.text().strip()
-        required = preset.key == "custom" or (url != preset.default_base_url and not self._suggest_preset)
+        required = preset.key == "custom" or bool(url and url != preset.default_base_url)
+        self.llm_model_edit.setPlaceholderText(preset.default_model or strings.FIRST_RUN_DIRECT_MODEL_PLACEHOLDER)
         self.llm_base_url_edit.setPlaceholderText(preset.default_base_url or strings.SETTINGS_CUSTOM_ADDRESS_HINT)
         self.address_toggle.setVisible(not required)
         # Typing the last character of a preset URL must not hide the focused edit.
@@ -850,33 +838,29 @@ class SettingsDialog(QDialog):
         self._show_model_address(visible)
 
     def _on_llm_provider_changed(self) -> None:
-        self._suggest_preset = False
-        self.llm_model_edit.setPlaceholderText(strings.FIRST_RUN_DIRECT_MODEL_PLACEHOLDER)
-        key = str(self.llm_provider_combo.currentData() or "deepseek")
-        spec = provider_preset_spec(key)
-        known_urls = {p.default_base_url for p in LLM_PROVIDER_PRESETS}
-        known_models = {p.default_model for p in LLM_PROVIDER_PRESETS}
-        previous_origin = credential_origin(self.llm_base_url_edit.text())
-        if key != "custom":
-            self.llm_base_url_edit.setText(spec.default_base_url)
-            self.llm_model_edit.setText(spec.default_model)
-        else:
-            if self.llm_base_url_edit.text().strip() in known_urls:
-                self.llm_base_url_edit.clear()
-            if self.llm_model_edit.text().strip() in known_models:
-                self.llm_model_edit.clear()
-        new_origin = credential_origin(self.llm_base_url_edit.text())
-        if new_origin != previous_origin or key == "custom":
-            self._clear_llm_key_for_origin_change(force=True)
+        # Changing providers always discards the pending secret. Going back
+        # to the configured profile restores its actual endpoint and model.
+        self.llm_api_key_edit.clear()
+        original = self.llm_provider_combo.currentData() == provider_preset_key(self._config.llm_provider_preset)
+        self.llm_base_url_edit.setText((self._config.llm_base_url or "") if original else "")
+        self.llm_model_edit.setText((self._config.llm_model or "") if original else "")
+        self.llm_base_url_error.clear()
+        self.llm_model_error.clear()
+        mark_field_invalid(self.llm_base_url_edit, False)
+        mark_field_invalid(self.llm_model_edit, False)
         self._sync_model_address()
         self._refresh_llm_key_status()
 
     def _on_llm_base_url_changed(self) -> None:
-        self._suggest_preset = False
         self._sync_model_address(editing=True)
         self.llm_base_url_error.clear()
         mark_field_invalid(self.llm_base_url_edit, False)
-        self._clear_llm_key_for_origin_change()
+        if self.llm_api_key_edit.text().strip():
+            origin = self._llm_credential_origin()
+            if self._llm_key_origin is None:
+                self._llm_key_origin = origin
+            elif self._llm_key_origin != origin:
+                self.llm_api_key_edit.clear()
         self.llm_key_banner.clear()
         self._refresh_llm_key_status()
 
@@ -885,19 +869,10 @@ class SettingsDialog(QDialog):
         mark_field_invalid(self.llm_model_edit, False)
 
     def _on_llm_api_key_changed(self) -> None:
-        if self.llm_api_key_edit.text().strip():
-            if self._suggest_preset:
-                preset = provider_preset_spec(self.llm_provider_combo.currentData())
-                self.llm_base_url_edit.setText(preset.default_base_url)
-                if not self.llm_model_edit.text().strip():
-                    self.llm_model_edit.setText(preset.default_model)
-            if self._llm_key_origin is None:
-                self._llm_key_origin = credential_origin(self.llm_base_url_edit.text())
-        else:
-            self._llm_key_origin = None
+        self._llm_key_origin = self._llm_credential_origin() if self.llm_api_key_edit.text().strip() else None
 
     def _llm_credential_origin(self) -> str | None:
-        candidate = self.llm_base_url_edit.text().strip()
+        candidate, _, _ = self._effective_llm_fields()
         if not candidate or not usable_base_url(candidate):
             return None
         return credential_origin(candidate)
@@ -1349,21 +1324,22 @@ class SettingsDialog(QDialog):
                     return
 
         # Validate direct LLM settings when entered.
-        llm_url = self.llm_base_url_edit.text().strip()
-        llm_model = self.llm_model_edit.text().strip()
+        llm_url, llm_model, supplied = self._effective_llm_fields()
         entered_llm_key = self.llm_api_key_edit.text().strip()
 
-        if llm_url and not usable_base_url(llm_url):
+        if supplied and not usable_base_url(llm_url):
             self.show_llm_base_url_error(strings.FIRST_RUN_DIRECT_INVALID_BASE_URL)
             return
-        if llm_model and not usable_llm_model(llm_model):
-            self.show_llm_model_error(strings.FIRST_RUN_DIRECT_MODEL_INVALID)
+        if supplied and not usable_llm_model(llm_model):
+            self.show_llm_model_error(
+                strings.FIRST_RUN_DIRECT_MODEL_INVALID if llm_model else strings.FIRST_RUN_DIRECT_MODEL_REQUIRED
+            )
             return
         ok_mirror, _mirror = self._validate_mirror_prefix()
         if not ok_mirror:
             return
         if entered_llm_key:
-            origin = credential_origin(llm_url) if usable_base_url(llm_url) else None
+            origin = self._llm_credential_origin()
             if origin is None:
                 self.show_llm_base_url_error(strings.FIRST_RUN_DIRECT_INVALID_BASE_URL)
                 return
@@ -1377,6 +1353,7 @@ class SettingsDialog(QDialog):
                 )
                 return
             self.llm_credential_modified = True
+            self._accepted_config = self.result_config()
             self.llm_api_key_edit.clear()
             self._refresh_llm_key_status()
             self.llmCredentialChanged.emit(origin)

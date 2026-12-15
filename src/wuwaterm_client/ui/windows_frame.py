@@ -17,19 +17,27 @@ def _colorref(hex_color: str) -> int:
 
 
 def apply_frame(window) -> None:
-    if window is None or window.type() not in (Qt.WindowType.Window, Qt.WindowType.Dialog):
+    # Focus can change while Qt destroys a native handle. Frame decoration
+    # must also be optional on systems without a functioning DWM API.
+    try:
+        if window is None or window.type() not in (Qt.WindowType.Window, Qt.WindowType.Dialog):
+            return
+        scheme = theme.current_scheme()
+        colors = theme.TOKENS_BY_SCHEME[scheme]
+        handle = window.winId()
+        if not handle:
+            return
+        hwnd = ctypes.c_void_p(int(handle))
+        # Older Windows versions ignore unsupported attributes (E_INVALIDARG).
+        for attribute, value in (
+            (_DARK_MODE, int(scheme == theme.SCHEME_DARK)),
+            (_BORDER_COLOR, _colorref(colors["border-subtle"])),
+            (_CAPTION_COLOR, _colorref(colors["bg-layer"])),
+            (_TEXT_COLOR, _colorref(colors["text-primary"])),
+        ):
+            data = ctypes.c_uint32(value)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, attribute, ctypes.byref(data), ctypes.sizeof(data)
+            )
+    except (OSError, AttributeError, RuntimeError):
         return
-    scheme = theme.current_scheme()
-    colors = theme.TOKENS_BY_SCHEME[scheme]
-    hwnd = ctypes.c_void_p(int(window.winId()))
-    # Older Windows versions ignore unsupported attributes (E_INVALIDARG).
-    for attribute, value in (
-        (_DARK_MODE, int(scheme == theme.SCHEME_DARK)),
-        (_BORDER_COLOR, _colorref(colors["border-subtle"])),
-        (_CAPTION_COLOR, _colorref(colors["bg-layer"])),
-        (_TEXT_COLOR, _colorref(colors["text-primary"])),
-    ):
-        data = ctypes.c_uint32(value)
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(
-            hwnd, attribute, ctypes.byref(data), ctypes.sizeof(data)
-        )

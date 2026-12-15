@@ -63,6 +63,7 @@ from ..search_replace import SearchReplaceController
 from ..segmentation import (
     SEGMENT_LIMIT, STATUS_NEEDS_MANUAL_SPLIT, STATUS_READY, STATUS_UNTRANSLATED, WHITESPACE,
 )
+from ..services.dictionary_bootstrap import STATE_ERROR
 from ..services.provenance_service import (
     dictionary_matches_meta as _dictionary_matches_meta,
     identity_matches_meta as _identity_matches_meta,
@@ -923,6 +924,8 @@ class ManuscriptView(TermReportMixin, QWidget):
 
         footer_layout = QHBoxLayout()
         footer_layout.setContentsMargins(18, 0, 18, 0)
+        for notice in (self.status_label, self.report_label):
+            notice.setContentsMargins(0, 4, 0, 4)
         self.report_label.setObjectName("secondaryText")
         self.status_label.setObjectName("secondaryText")
         self.limit_label = QLabel(strings.MANUSCRIPT_REVIEW_LIMIT, self)
@@ -2072,6 +2075,14 @@ class ManuscriptView(TermReportMixin, QWidget):
         if not self.review_status.isHidden():
             self.review_status.hide()
 
+    def _dictionary_hint(self) -> tuple[str, str | None]:
+        snapshot = self._api_client.bootstrap.snapshot()
+        if snapshot.preparing:
+            return strings.WORKBENCH_DIRECT_BOOTSTRAPPING, None
+        if snapshot.state == STATE_ERROR:
+            return strings.STATUS_BAR_LOCAL_DICT_ERROR, strings.ACTION_OPEN_DICTIONARY_SETTINGS
+        return strings.MANUSCRIPT_PREPARE_DICTIONARY, strings.WORKBENCH_DIRECT_NEEDS_SETUP
+
     def _render_inspector_hint(self) -> None:
         if self._report is not None or self._review_state == "reviewing":
             self.inspector_hint.hide()
@@ -2079,23 +2090,31 @@ class ManuscriptView(TermReportMixin, QWidget):
             return
         configured = self._api_client.is_configured
         ready = getattr(self, "_connection_ready", configured)
-        direct = isinstance(self._api_client, DirectClient)
-        hint = strings.EMPTY_DIRECT_DICTIONARY_SUBTITLE if direct else strings.MANUSCRIPT_HINT_UNCONFIGURED
-        self.inspector_hint.setText(strings.MANUSCRIPT_HINT_START if ready else hint)
-        self.inspector_connect_button.setText(
-            strings.WORKBENCH_DIRECT_NEEDS_SETUP if direct else strings.SETUP_CARD_CONNECT_BUTTON
-        )
+        if ready:
+            hint, action = strings.MANUSCRIPT_HINT_START, None
+        elif isinstance(self._api_client, DirectClient):
+            hint, action = self._dictionary_hint()
+        else:
+            hint, action = strings.MANUSCRIPT_HINT_UNCONFIGURED, strings.SETUP_CARD_CONNECT_BUTTON
+        self.inspector_hint.setText(hint)
         self.inspector_hint.show()
-        self.inspector_connect_button.setVisible(not ready)
+        self.inspector_connect_button.setText(action or "")
+        self.inspector_connect_button.setVisible(bool(action))
 
     def set_connection_ready(self, ready: bool) -> None:
         was_ready = getattr(self, "_connection_ready", False)
         self._connection_ready = bool(ready)
         self._render_inspector_hint()
         if self._connection_ready and not was_ready and hasattr(self, "my_terms"):
-            if self.llm_hint_banner.message_text == strings.EMPTY_DIRECT_DICTIONARY_SUBTITLE:
-                self.clear_llm_hint_banner()
             self._refresh_my_terms()
+        if self.llm_hint_banner.message_text in (
+            strings.MANUSCRIPT_PREPARE_DICTIONARY, strings.WORKBENCH_DIRECT_BOOTSTRAPPING,
+            strings.STATUS_BAR_LOCAL_DICT_ERROR,
+        ) and isinstance(self._api_client, DirectClient):
+            if ready:
+                self.clear_llm_hint_banner()
+            else:
+                self._show_dictionary_hint()
 
     def _current_issue(self) -> sessions.LiveIssue | None:
         row = self.semantic_list.currentRow()
@@ -4048,6 +4067,13 @@ class ManuscriptView(TermReportMixin, QWidget):
         )
         self.translate_segment_button.setText(offer or segment_default)
 
+    def _show_dictionary_hint(self) -> None:
+        hint, action = self._dictionary_hint()
+        if self.llm_hint_banner.message_text != hint:
+            self.llm_hint_banner.show_message(
+                hint, SEVERITY_INFO, actions=((action, self.connect_requested.emit),) if action else (),
+            )
+
     def _translate(self) -> None:
         """Translate a blank translation or resume remaining untranslated paragraphs;
         never overwrite text the owner already has."""
@@ -4055,11 +4081,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             return
         if isinstance(self._api_client, DirectClient) and not self._api_client.is_configured:
             if not _blank(self._payload["source"]):
-                self.llm_hint_banner.show_message(
-                    strings.EMPTY_DIRECT_DICTIONARY_SUBTITLE,
-                    SEVERITY_INFO,
-                    actions=((strings.WORKBENCH_DIRECT_NEEDS_SETUP, self.connect_requested.emit),),
-                )
+                self._show_dictionary_hint()
             return
         if self._translate_ready():
             self._controller.start_translation()
