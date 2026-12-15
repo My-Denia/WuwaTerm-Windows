@@ -406,6 +406,7 @@ class MainWindow(QMainWindow):
         if manuscript_lookup_signal is not None:
             manuscript_lookup_signal.connect(self._on_manuscript_lookup_requested)
         self.manuscript_view.documentChanged.connect(self._update_window_title)
+        self.manuscript_view.documentChanged.connect(self._on_manuscript_document_changed)
         self.manuscript_view.documentLeaving.connect(self._remember_position)
         self.manuscript_view.documentLeaving.connect(self._on_manuscript_document_leaving)
         self.manuscript_view.documentSaved.connect(self._remember_position)
@@ -1050,13 +1051,19 @@ class MainWindow(QMainWindow):
         self._manuscript_lookup_context = None
         self.terms_view.invalidate_manuscript_context()
 
+    def _on_manuscript_document_changed(self) -> None:
+        ctx = self._manuscript_lookup_context
+        if ctx is not None and not self.manuscript_view.matches_lookup_context(ctx):
+            self._manuscript_lookup_context = None
+            self.terms_view.invalidate_manuscript_context()
+
     def _on_terms_manuscript_context_invalidated(self) -> None:
         self._manuscript_lookup_context = None
 
     def _on_terms_manuscript_return(self, context: ManuscriptLookupContext) -> None:
         active = self._manuscript_lookup_context
         self._manuscript_lookup_context = None
-        if active is not None and active.document_token != context.document_token:
+        if active is not None and active != context:
             return
         self.show_page(PAGE_MANUSCRIPT)
         if self.manuscript_view.matches_lookup_context(context):
@@ -1069,7 +1076,7 @@ class MainWindow(QMainWindow):
         active = self._manuscript_lookup_context
         self._manuscript_lookup_context = None
         if context is not None:
-            if active is None or active.document_token != context.document_token:
+            if active is None or active != context:
                 return
             if not self.manuscript_view.matches_lookup_context(context):
                 return

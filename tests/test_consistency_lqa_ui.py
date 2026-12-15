@@ -263,8 +263,8 @@ def test_async_collision_four_state_machine_revision_swap_and_cancel(qapp, tmp_p
             await view._official_collision_task
             assert view._official_collision_state("Skyward", "zh") == "checked"
 
-            # Direct propagation request for a colliding rule reports explicit official block.
-            view._propagate_consistency(
+            # Unified preview/apply path for a colliding rule reports explicit official block.
+            blocked_preview = view._open_consistency_preview(
                 clqa.ConsistencyPropagationRequest(
                     kind="personal_glossary_drift",
                     source="Skyward",
@@ -276,8 +276,12 @@ def test_async_collision_four_state_machine_revision_swap_and_cancel(qapp, tmp_p
                 "Skyward",
                 "天际",
             )
+            assert blocked_preview is not None and blocked_preview.official_collision is not None
+            assert not view.consistency_card.preview_apply_button.isEnabled()
+            view._apply_active_consistency_preview((0,))
             assert view.target_edit.raw_text() == "苍穹：小心。"
             assert strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source="Skyward") in view.status_label.text()
+            view._cancel_active_consistency_preview()
 
             # 4. Old-revision failure during revision swap rev-3 -> rev-4 discards failure and reschedules rev-4.
             client.dictionary_revision = "rev-3"
@@ -387,12 +391,16 @@ def test_coexisting_variant_and_personal_rule_share_collision_gate_across_checki
             assert len(action_btns) >= 3  # 2 variant buttons + 1 personal glossary button
             assert all(not b.isEnabled() for b in action_btns)
 
-            view._propagate_consistency(variant_req, "秧秧", "Yanyang")
-            view._propagate_consistency(glossary_req, "秧秧", "Yanyang")
+            for req in (variant_req, glossary_req):
+                p_check = view._open_consistency_preview(req, "秧秧", "Yanyang")
+                assert p_check is not None and p_check.collision_state == "checking"
+                assert not view.consistency_card.preview_apply_button.isEnabled()
+                view._apply_active_consistency_preview((0,))
+                view._cancel_active_consistency_preview()
             assert view.target_edit.raw_text() == tgt
             assert not view.undo_button.isEnabled()
 
-            # 2. failed state: BOTH entries stay disabled, retry button is offered, direct calls blocked.
+            # 2. failed state: BOTH entries stay disabled, retry button is offered, preview/apply blocked.
             client.should_fail = True
             client.gate.set()
             await in_flight
@@ -409,8 +417,12 @@ def test_coexisting_variant_and_personal_rule_share_collision_gate_across_checki
             assert unify_btns and all(not b.isEnabled() for b in unify_btns)
             assert retry_btns and all(b.isEnabled() for b in retry_btns)
 
-            view._propagate_consistency(variant_req, "秧秧", "Yanyang")
-            view._propagate_consistency(glossary_req, "秧秧", "Yanyang")
+            for req in (variant_req, glossary_req):
+                p_fail = view._open_consistency_preview(req, "秧秧", "Yanyang")
+                assert p_fail is not None and p_fail.collision_state == "failed"
+                assert not view.consistency_card.preview_apply_button.isEnabled()
+                view._apply_active_consistency_preview((0,))
+                view._cancel_active_consistency_preview()
             assert view.target_edit.raw_text() == tgt
             assert not view.undo_button.isEnabled()
 
@@ -432,8 +444,12 @@ def test_coexisting_variant_and_personal_rule_share_collision_gate_across_checki
                 for lbl in view.consistency_card.findChildren(QLabel)
             )
 
-            view._propagate_consistency(variant_req, "秧秧", "Yanyang")
-            view._propagate_consistency(glossary_req, "秧秧", "Yanyang")
+            for req in (variant_req, glossary_req):
+                p_blk = view._open_consistency_preview(req, "秧秧", "Yanyang")
+                assert p_blk is not None and p_blk.official_collision is not None
+                assert not view.consistency_card.preview_apply_button.isEnabled()
+                view._apply_active_consistency_preview((0,))
+                view._cancel_active_consistency_preview()
             assert view.target_edit.raw_text() == tgt
             assert not view.undo_button.isEnabled()
             assert strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source="秧秧") in view.status_label.text()
@@ -515,7 +531,7 @@ def test_save_and_preview_12_patch_batch_partial_uncheck_single_undo_and_skips(q
         view._replace_document(payload, None)
 
         entry = store.add(source="主C", target="main DPS", direction="en", kind="preferred_term")
-        preview = view._open_termbase_entry_preview(entry, expected_document_token=view.document_token)
+        preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
         assert preview is not None
         assert [item.patch.segment_index for item in preview.items] == list(range(12))
         skipped_by_seg = {s.segment_index: s.reason for s in preview.skipped_segments}
@@ -572,7 +588,7 @@ def test_preview_official_collision_blocks_even_official_rendering_and_guides_to
         # Even when saving the exact official rendering "Resonator" as a personal term,
         # preview blocks personal-termbase bypass and guides to official terms track.
         entry = store.add(source="共鸣者", target="Resonator", direction="en", kind="preferred_term")
-        preview = view._open_termbase_entry_preview(entry, expected_document_token=view.document_token)
+        preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
         assert preview is not None
         assert preview.official_collision is not None
         assert preview.items == ()
@@ -599,7 +615,7 @@ def test_preview_invalidates_on_draft_edit_and_rechecks_cleanly(qapp, tmp_path) 
         view._replace_document(payload, None)
         entry = store.add(source="主C", target="main DPS", direction="en", kind="preferred_term")
 
-        preview = view._open_termbase_entry_preview(entry, expected_document_token=view.document_token)
+        preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
         assert preview is not None and view.consistency_card.preview_apply_button.isEnabled()
 
         # Mutate draft while preview is open -> preview becomes stale and apply is rejected.
@@ -625,10 +641,10 @@ def test_preview_invalidates_on_draft_edit_and_rechecks_cleanly(qapp, tmp_path) 
 
 def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_pairs(qapp, tmp_path) -> None:
     """Applying patches never auto-calls remote review/LLM; clicking the explicit button
-    runs ReviewCoordinator only on the mapped changed review pair indices."""
+    runs ReviewCoordinator only on the mapped changed review pair indices (both source and target)."""
     store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-15T00:00:00Z")
-    reviewed_sources: list[str] = []
-    semantic_sources: list[str] = []
+    review_bodies: list[tuple[str, str]] = []
+    semantic_bodies: list[tuple[str, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         import hashlib
@@ -642,7 +658,7 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
                 "capabilities": ["semantic-review-v1"],
             })
         if request.url.path == "/v1/reviews":
-            reviewed_sources.append(body["source"])
+            review_bodies.append((body["source"], body["target"]))
             h_s = hashlib.sha256(body["source"].encode()).hexdigest()
             h_t = hashlib.sha256(body["target"].encode()).hexdigest()
             return httpx.Response(200, json={
@@ -657,7 +673,7 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
                 "truncated": False,
             })
         if request.url.path == "/v1/semantic-reviews":
-            semantic_sources.append(body["source"])
+            semantic_bodies.append((body["source"], body["target"]))
             h_s = hashlib.sha256(body["source"].encode()).hexdigest()
             h_t = hashlib.sha256(body["target"].encode()).hexdigest()
             return httpx.Response(200, json={
@@ -709,15 +725,15 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
             view._replace_document(payload, None)
             entry = store.add(source="主C", target="main DPS", direction="en", kind="preferred_term")
 
-            preview = view._open_termbase_entry_preview(entry, expected_document_token=view.document_token)
+            preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
             assert preview is not None
             # Uncheck segment 3 so ONLY segment 1 is changed.
             view.consistency_card._preview_checkboxes[3].setChecked(False)
             view.consistency_card.preview_apply_button.click()
 
             # Zero automatic remote calls on apply!
-            assert reviewed_sources == []
-            assert semantic_sources == []
+            assert review_bodies == []
+            assert semantic_bodies == []
             assert not view.consistency_card.review_changed_host.isHidden()
             assert view.consistency_card.review_changed_button.text() == (
                 strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED.format(n=1)
@@ -732,10 +748,165 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
                     break
                 await asyncio.wait(tasks)
 
-            assert len(reviewed_sources) == 1 and "段落一" in reviewed_sources[0]
-            assert len(semantic_sources) == 1 and "段落一" in semantic_sources[0]
-            assert all("普通段零" not in s and "段落三" not in s for s in reviewed_sources)
-            assert all("普通段零" not in s and "段落三" not in s for s in semantic_sources)
+            assert len(review_bodies) == 1
+            assert len(semantic_bodies) == 1
+            for req_src, req_tgt in (*review_bodies, *semantic_bodies):
+                assert "段落一" in req_src and "main DPS: Seg one" in req_tgt
+                assert "普通段零" not in req_src and "普通段二" not in req_src and "段落三" not in req_src
+                assert "Plain zero" not in req_tgt and "Plain two" not in req_tgt and "Seg three" not in req_tgt
+        finally:
+            view.cancel_background_work(clear_recovery_draft=True)
+            view.close()
+
+    asyncio.run(_run())
+
+
+def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthful_whole_doc_label(
+    qapp, tmp_path
+) -> None:
+    """Short docs with multiple explicit alignments send ONLY the changed pair to BOTH /v1/reviews
+    and /v1/semantic-reviews; short single-pair docs show a truthful whole-document review button."""
+    store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-15T00:00:00Z")
+    review_bodies: list[tuple[str, str]] = []
+    semantic_bodies: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import hashlib
+        import json
+
+        body = json.loads(request.content) if request.content else {}
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={
+                "api_version": "v1",
+                "request_id": "caps",
+                "capabilities": ["semantic-review-v1"],
+            })
+        if request.url.path == "/v1/reviews":
+            review_bodies.append((body["source"], body["target"]))
+            return httpx.Response(200, json={
+                "request_id": "req-short-r",
+                "source_revision": hashlib.sha256(body["source"].encode()).hexdigest(),
+                "target_revision": hashlib.sha256(body["target"].encode()).hexdigest(),
+                "rule_version": "review-v2",
+                "matcher_revision": "a" * 64,
+                "dictionary": {"schema_version": "1", "source_commit": "b" * 40, "term_count": 1, "revision": "a" * 64},
+                "coverage": {"evaluated": 0, "not_evaluated": 0, "rules": ["review.term_pair", "review.sentence_meaning"]},
+                "findings": [],
+                "truncated": False,
+            })
+        if request.url.path == "/v1/semantic-reviews":
+            semantic_bodies.append((body["source"], body["target"]))
+            return httpx.Response(200, json={
+                "request_id": "req-short-sem",
+                "review_version": "semantic-review-v1",
+                "source_revision": hashlib.sha256(body["source"].encode()).hexdigest(),
+                "target_revision": hashlib.sha256(body["target"].encode()).hexdigest(),
+                "term_basis": {"dictionary_revision": "a" * 64, "matcher_revision": "a" * 64},
+                "status": "complete",
+                "status_reason": None,
+                "dropped_unanchored": 0,
+                "checked": [
+                    "omission", "unsupported_addition", "meaning_shift",
+                    "negation_change", "quantity_change", "reference_inconsistency", "term_sense",
+                ],
+                "issues": [],
+                "truncated": False,
+                "truncated_reason": None,
+                "omitted_issues": 0,
+            })
+        raise AssertionError(request.url.path)
+
+    client = ApiClient("https://test.invalid", token_provider=lambda: "tok", _test_transport=httpx.MockTransport(handler))
+    view = ManuscriptView(client, termbase_store=store)
+
+    async def _run() -> None:
+        try:
+            # Part A1: short manuscript (<=2000 chars) with TWO explicit alignment pairs separated by an
+            # untranslated gap -> pair_segments_with_gaps yields 2 distinct ready review pairs (indices 0 and 2).
+            src = "主C：第一对齐段。\n\n未译中段。\n\n主C：第二对齐段。"
+            tgt = "Carry: First aligned.\n\nCarry: Second aligned."
+            s0_end = len("主C：第一对齐段。")
+            s1_start = src.index("主C：第二对齐段。")
+            t0_end = len("Carry: First aligned.")
+            t1_start = tgt.index("Carry: Second aligned.")
+            payload = empty_workfile()
+            payload.update(
+                source=src,
+                target=tgt,
+                direction="en",
+                alignments=[
+                    {
+                        "source": {"start": 0, "end": s0_end, "text": src[:s0_end]},
+                        "target": {"start": 0, "end": t0_end, "text": tgt[:t0_end]},
+                    },
+                    {
+                        "source": {"start": s1_start, "end": len(src), "text": src[s1_start:]},
+                        "target": {"start": t1_start, "end": len(tgt), "text": tgt[t1_start:]},
+                    },
+                ],
+            )
+            view._replace_document(payload, None)
+            entry = store.add(source="主C", target="main DPS", direction="en", kind="preferred_term")
+
+            preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
+            assert preview is not None
+            # Uncheck alignment 0 so ONLY alignment 1 (review pair index 2) is changed.
+            view.consistency_card._preview_checkboxes[0].setChecked(False)
+            view.consistency_card.preview_apply_button.click()
+
+            assert review_bodies == [] and semantic_bodies == []
+            assert view.consistency_card.review_changed_button.text() == (
+                strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED.format(n=1)
+            )
+            view.consistency_card.review_changed_button.click()
+            for _ in range(100):
+                tasks = [t for t in (view._task, view._semantic_task) if t is not None and not t.done()]
+                if not tasks:
+                    await asyncio.sleep(0)
+                    break
+                await asyncio.wait(tasks)
+
+            assert review_bodies == [("主C：第二对齐段。", "main DPS: Second aligned.")]
+            assert semantic_bodies == [("主C：第二对齐段。", "main DPS: Second aligned.")]
+
+            # Part A2: short manuscript (1801..2000 chars, still <= DOCUMENT_REVIEW_LIMIT) with 2 ready pairs
+            # sends ONLY the changed pair to /v1/reviews and /v1/semantic-reviews.
+            review_bodies.clear()
+            semantic_bodies.clear()
+            mid_src = f"主C：段甲。{'甲' * 940}\n\n主C：段乙。{'乙' * 940}"
+            mid_tgt = f"Carry: Alpha. {'a' * 930}\n\nCarry: Beta. {'b' * 930}"
+            assert len(mid_src) <= 2000 and len(mid_tgt) <= 2000
+            mid_payload = empty_workfile()
+            mid_payload.update(source=mid_src, target=mid_tgt, direction="en")
+            view._replace_document(mid_payload, None)
+            mid_preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
+            assert mid_preview is not None
+            view.consistency_card._preview_checkboxes[0].setChecked(False)
+            view.consistency_card.preview_apply_button.click()
+            assert view.consistency_card.review_changed_button.text() == (
+                strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED.format(n=1)
+            )
+            view.consistency_card.review_changed_button.click()
+            for _ in range(100):
+                tasks = [t for t in (view._task, view._semantic_task) if t is not None and not t.done()]
+                if not tasks:
+                    await asyncio.sleep(0)
+                    break
+                await asyncio.wait(tasks)
+            assert len(review_bodies) == 1 and len(semantic_bodies) == 1
+            for req_src, req_tgt in (*review_bodies, *semantic_bodies):
+                assert "段乙" in req_src and "main DPS: Beta." in req_tgt
+                assert "段甲" not in req_src and "Alpha" not in req_tgt
+
+            # Part B: short manuscript with NO split (1 whole-doc pair) -> truthful whole-doc label.
+            plain_payload = empty_workfile()
+            plain_payload.update(source="主C：段一。\n\n主C：段二。", target="Carry: One.\n\nCarry: Two.", direction="en")
+            view._replace_document(plain_payload, None)
+            plain_preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
+            assert plain_preview is not None
+            view.consistency_card._preview_checkboxes[1].setChecked(False)
+            view.consistency_card.preview_apply_button.click()
+            assert view.consistency_card.review_changed_button.text() == strings.MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE
         finally:
             view.cancel_background_work(clear_recovery_draft=True)
             view.close()
@@ -774,7 +945,7 @@ def test_preview_pending_and_failed_collision_blocks_apply_and_recovers_on_reche
             # 1. Pending collision check disables apply in preview.
             client.gate = asyncio.Event()
             client.should_fail = True
-            preview = view._open_termbase_entry_preview(entry, expected_document_token=view.document_token)
+            preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
             task1 = view._official_collision_task
             assert preview is not None and task1 is not None
             await asyncio.sleep(0)
@@ -797,6 +968,79 @@ def test_preview_pending_and_failed_collision_blocks_apply_and_recovers_on_reche
             task2 = view._official_collision_task
             assert task2 is not None
             await task2
+            assert view.consistency_card.preview_apply_button.isEnabled()
+            view.consistency_card.preview_apply_button.click()
+            assert view.target_edit.raw_text() == "main DPS: Ready."
+        finally:
+            view.cancel_background_work(clear_recovery_draft=True)
+            view.close()
+
+    asyncio.run(_run())
+
+
+def test_unready_local_dictionary_blocks_preview_apply_until_ready_and_unknown_skip_reason_is_localized(
+    qapp, tmp_path
+) -> None:
+    from types import SimpleNamespace
+    from wuwaterm_client.ui.review_tracks import ConsistencyLqaCard
+
+    assert ConsistencyLqaCard._skip_reason_label("unexpected_internal_code") == (
+        strings.MANUSCRIPT_CONSISTENCY_SKIP_REASON_UNKNOWN
+    )
+
+    store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-15T00:00:00Z")
+
+    class _Bootstrap:
+        def __init__(self) -> None:
+            self.terms_ready = False
+            self.revision = "rev-local-1"
+
+        def snapshot(self):
+            return SimpleNamespace(terms_ready=self.terms_ready, revision=self.revision)
+
+    class _LocalUnreadyClient:
+        def __init__(self) -> None:
+            self.is_configured = True
+            self.bootstrap = _Bootstrap()
+            self.calls = 0
+
+        async def lookup_official_collisions(self, queries):
+            self.calls += 1
+            return self.bootstrap.revision, {}
+
+    client = _LocalUnreadyClient()
+    view = ManuscriptView(client, termbase_store=store)
+
+    async def _run() -> None:
+        try:
+            payload = empty_workfile()
+            payload.update(source="主C：准备爆发。", target="Carry: Ready.", direction="en")
+            view._replace_document(payload, None)
+            entry = store.add(source="主C", target="main DPS", direction="en", kind="preferred_term")
+            view._refresh_my_terms()
+
+            # Unready local dictionary must NEVER report "checked" or allow apply.
+            assert view._official_collision_state("主C", "en") == "unready"
+            preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
+            assert preview is not None and preview.collision_state == "unready"
+            assert not view.consistency_card.preview_apply_button.isEnabled()
+            assert view.consistency_card.preview_recheck_button.isEnabled()
+            assert strings.MANUSCRIPT_CONSISTENCY_PREVIEW_COLLISION_UNREADY.format(source="主C") in (
+                view.consistency_card.preview_notice.text()
+            )
+            view._apply_active_consistency_preview((0,))
+            assert view.target_edit.raw_text() == "Carry: Ready."
+            assert not view.undo_button.isEnabled()
+            assert client.calls == 0
+
+            # Once local dictionary becomes ready, Recheck queries collisions and unlocks apply.
+            client.bootstrap.terms_ready = True
+            view.consistency_card.preview_recheck_button.click()
+            task = view._official_collision_task
+            assert task is not None
+            await task
+            assert client.calls == 1
+            assert view._official_collision_state("主C", "en") == "checked"
             assert view.consistency_card.preview_apply_button.isEnabled()
             view.consistency_card.preview_apply_button.click()
             assert view.target_edit.raw_text() == "main DPS: Ready."

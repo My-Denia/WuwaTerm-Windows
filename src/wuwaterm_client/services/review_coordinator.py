@@ -727,10 +727,23 @@ class ReviewCoordinator:
             return
         self.capabilities = capabilities
         document = len(source) <= DOCUMENT_REVIEW_LIMIT and len(target) <= DOCUMENT_REVIEW_LIMIT
+        pairs = self._alignment.current_pairs(self._edits.payload)
+        scoped_document_subset = (
+            document
+            and self.scoped_pair_indices is not None
+            and len(pairs) > 1
+            and any(pair.index not in self.scoped_pair_indices for pair in pairs)
+        )
         self.term_mode = "document" if document else "segments"
         self.rebuild_plan()
         self.host.refresh_semantic()
-        if document and not await self.run_document_review(generation, source, target, direction, alignments):
+        if scoped_document_subset:
+            ok = await self.run_scoped_document_term_review(generation, source, target, direction, alignments)
+            if not ok:
+                if generation == self.generation:
+                    self.scoped_pair_indices = None
+                return
+        elif document and not await self.run_document_review(generation, source, target, direction, alignments):
             if generation == self.generation:
                 self.scoped_pair_indices = None
             return
@@ -743,6 +756,94 @@ class ReviewCoordinator:
         else:
             self.scoped_pair_indices = None
         self.host.update_controls()
+
+    async def run_scoped_document_term_review(
+        self,
+        generation: int,
+        source: str,
+        target: str,
+        direction: str,
+        alignments: list[dict[str, Any]] | None,
+    ) -> bool:
+        """Run `/v1/reviews` strictly for scoped pairs on a short multi-pair manuscript."""
+        from ..segmentation import pair_is_sendable
+
+        scoped = self.scoped_pair_indices
+        if not scoped:
+            return False
+        payload = self._edits.payload
+        pairs = [
+            pair
+            for pair in self._alignment.current_pairs(payload)
+            if pair.index in scoped and pair.status == STATUS_READY and pair_is_sendable(pair, source, target)
+        ]
+        if not pairs:
+            return False
+        features = tuple(self.review_features() or ())
+        combined_findings: list[dict[str, Any]] = []
+        evaluated = 0
+        not_evaluated = 0
+        truncated = False
+        last_request_id: str | None = None
+        rules: list[str] = list(sr.COVERAGE_RULES)
+        for pair in pairs:
+            s_start, s_end = pair.source.core_start, pair.source.core_end
+            t_start, t_end = pair.target.core_start, pair.target.core_end
+            s_slice = source[s_start:s_end]
+            t_slice = target[t_start:t_end]
+            pair_alignments = sr.alignment_list(alignments, source, target, (s_start, s_end), (t_start, t_end))
+            try:
+                report = await self._api_client.review_pair(
+                    s_slice,
+                    t_slice,
+                    direction,
+                    alignments=pair_alignments,
+                    **features_kw(features),
+                )
+            except ClientError as exc:
+                if generation == self.generation:
+                    self.set_review_state("error", detail=exc.message, request_id=exc.request_id)
+                return False
+            except asyncio.CancelledError:
+                if generation == self.generation:
+                    self.set_review_state("cancelled")
+                return False
+            if generation != self.generation:
+                return False
+            self._record_live_review_dictionary(report.get("dictionary") if isinstance(report, Mapping) else None)
+            req_id = report.get("request_id") if isinstance(report, Mapping) else None
+            if isinstance(req_id, str) and req_id:
+                last_request_id = req_id
+            for finding in report.get("findings") or ():
+                combined_findings.append(
+                    {
+                        **finding,
+                        "source_span": sessions._offset(finding.get("source_span"), s_start),
+                        "target_span": sessions._offset(finding.get("target_span"), t_start),
+                    }
+                )
+            coverage = report.get("coverage") if isinstance(report, Mapping) else None
+            if isinstance(coverage, Mapping):
+                evaluated += int(coverage.get("evaluated") or 0)
+                not_evaluated += int(coverage.get("not_evaluated") or 0)
+                if isinstance(coverage.get("rules"), list) and coverage["rules"]:
+                    rules = list(coverage["rules"])
+            truncated = truncated or bool(report.get("truncated"))
+        combined_report = {
+            "request_id": last_request_id,
+            "findings": combined_findings,
+            "coverage": {
+                "evaluated": evaluated,
+                "not_evaluated": max(0, not_evaluated),
+                "rules": rules,
+            },
+            "truncated": truncated,
+        }
+        self.set_review_state("current", request_id=last_request_id)
+        self.host.show_term_report(combined_report)
+        self.host.report_status(strings.MANUSCRIPT_REPORT_NOTE)
+        self.host.update_controls()
+        return True
 
     async def run_document_review(
         self,

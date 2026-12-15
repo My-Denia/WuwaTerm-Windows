@@ -333,7 +333,6 @@ class TermbaseDialog(QDialog):
     """Manage the person's own terms: add, edit, delete, import and export."""
 
     changed = Signal()
-    save_and_preview_requested = Signal(object)
 
     def __init__(
         self,
@@ -354,7 +353,6 @@ class TermbaseDialog(QDialog):
         self._official_lookup = official_lookup
         self._official_query_requester = official_query_requester
         self._on_save_and_preview = on_save_and_preview
-        self.saved_preview_entry: tb.TermbaseEntry | None = None
         self._colliding_entries: dict[str, str] = {}
         self.setWindowTitle(strings.TERMBASE_DIALOG_TITLE)
         self.resize(QSize(720, 640))
@@ -819,8 +817,6 @@ class TermbaseDialog(QDialog):
         entry = self._save_form_entry()
         if entry is None:
             return
-        self.saved_preview_entry = dict(entry)  # type: ignore[assignment]
-        self.save_and_preview_requested.emit(dict(entry))
         self.accept()
         self._on_save_and_preview(dict(entry))  # type: ignore[arg-type]
 

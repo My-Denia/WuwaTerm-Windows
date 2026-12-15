@@ -242,7 +242,7 @@ class ConsistencyPropagationPreview:
     already_matching_count: int = 0
     truncated: bool = False
     official_collision: KnownOfficialTerm | None = None
-    collision_state: Literal["checked", "checking", "failed", "unscheduled"] = "checked"
+    collision_state: Literal["checked", "checking", "failed", "unscheduled", "unready"] = "checked"
     stale: bool = False
     entry_id: str = ""
 
@@ -908,7 +908,7 @@ def build_consistency_preview(
     protected_segments: Collection[int] = (),
     document_revision: int | None = None,
     document_token: int | None = None,
-    collision_state: Literal["checked", "checking", "failed", "unscheduled"] = "checked",
+    collision_state: Literal["checked", "checking", "failed", "unscheduled", "unready"] = "checked",
 ) -> ConsistencyPropagationPreview:
     """Build an immutable preview over the exact same deterministic planner used at apply time."""
     snapshot = make_draft_snapshot(
@@ -926,7 +926,22 @@ def build_consistency_preview(
     )
     official_index = _coerce_official_index(official_terms)
     official_collision = find_official_term_collision(request.source, direction, official_index)
-    stale = request.expected_snapshot is not None and request.expected_snapshot != snapshot
+    stale = False
+    if request.expected_snapshot is not None:
+        comparable_snapshot = make_draft_snapshot(
+            source,
+            target,
+            direction,
+            alignments,
+            document_revision=(
+                document_revision if request.expected_snapshot.document_revision is not None else None
+            ),
+            document_token=document_token if request.expected_snapshot.document_token is not None else None,
+            protected_segments=(
+                protected_segments if request.expected_snapshot.protected_segments is not None else None
+            ),
+        )
+        stale = request.expected_snapshot != comparable_snapshot
     if stale:
         return ConsistencyPropagationPreview(
             request=request,

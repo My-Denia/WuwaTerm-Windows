@@ -989,61 +989,6 @@ class DocumentRunController:
             view_state=view_state,
         )
 
-    def propagate_consistency_fix(
-        self,
-        request: clqa.ConsistencyPropagationRequest,
-        *,
-        personal_terms: Sequence[clqa.PersonalTermRule | Mapping[str, Any]] | None = None,
-        official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, Any]] | None = None,
-        protected_segments: Collection[int] = (),
-        document_token: int | None = None,
-        can_display: Callable[[str], bool] | None = None,
-        structured_envelope: sf.StructuredEnvelope | None = None,
-        view_state: dict[str, Any] | None = None,
-    ) -> tuple[clqa.ConsistencyPropagationResult, EditOutcome]:
-        """Apply a deterministic cross-segment fix as one atomic undoable edit."""
-        payload = self.edits.payload
-        direction = payload.get("direction")
-        if direction not in ("en", "zh"):
-            return clqa.ConsistencyPropagationResult(0, 0, (), ()), EditOutcome()
-        if request.expected_snapshot is not None:
-            current_snapshot = clqa.make_draft_snapshot(
-                payload["source"],
-                payload["target"],
-                direction,
-                payload.get("alignments"),
-                document_revision=(
-                    self.document_revision if request.expected_snapshot.document_revision is not None else None
-                ),
-                document_token=(
-                    document_token if request.expected_snapshot.document_token is not None else None
-                ),
-                protected_segments=(
-                    protected_segments if request.expected_snapshot.protected_segments is not None else None
-                ),
-            )
-            if current_snapshot != request.expected_snapshot:
-                stale = (clqa.ConsistencySkippedSegment(0, "stale_selection"),)
-                return clqa.ConsistencyPropagationResult(0, 1, (), stale), EditOutcome()
-        plan = clqa.plan_consistency_propagation(
-            payload["source"],
-            payload["target"],
-            direction,
-            request,
-            alignments=payload.get("alignments"),
-            personal_terms=personal_terms,
-            official_terms=official_terms,
-            protected_segments=protected_segments,
-            document_revision=self.document_revision,
-            document_token=document_token,
-        )
-        return self._commit_consistency_plan(
-            plan,
-            can_display=can_display,
-            structured_envelope=structured_envelope,
-            view_state=view_state,
-        )
-
     def can_undo(self) -> bool:
         return self.edits.can_undo()
 

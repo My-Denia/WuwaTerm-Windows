@@ -1413,7 +1413,201 @@ def test_manuscript_lookup_return_callback_invalidates_on_cancel_error_and_doc_s
         window.terms_view.candidate_pair_selected.emit("今州", "Jinzhou", "exact", stale_ctx)
         assert calls == []
         assert window.manuscript_view.target_edit.raw_text() == "Another draft."
+
+        # 4. Same document edited (revision bumped) invalidates lookup context & blocks stale callbacks.
+        window.show_page(PAGE_MANUSCRIPT)
+        c = window.manuscript_view.source_edit.textCursor()
+        c.setPosition(0)
+        c.setPosition(3, c.MoveMode.KeepAnchor)
+        window.manuscript_view.source_edit.setTextCursor(c)
+        assert window.manuscript_view.lookup_selection_in_terms(side="source", source_lang="zh") is True
+        rev_ctx = window.terms_view.manuscript_context
+        assert rev_ctx is not None
+        assert window.manuscript_view.matches_lookup_context(rev_ctx) is True
+
+        edited = dict(window.manuscript_view._draft_snapshot(), target="Another draft edited.")
+        outcome = window.manuscript_view._controller.apply_edit(edited)
+        window.manuscript_view._finish(outcome, editors=True)
+        assert window.manuscript_view.matches_lookup_context(rev_ctx) is False
+        assert window.terms_view.manuscript_context is None
+        window.terms_view.candidate_pair_selected.emit("今州", "Jinzhou", "exact", rev_ctx)
+        assert calls == []
+
+        # 5. Direction switch on the same document invalidates lookup context & blocks old-direction adoption.
+        window.show_page(PAGE_MANUSCRIPT)
+        c = window.manuscript_view.source_edit.textCursor()
+        c.setPosition(0)
+        c.setPosition(3, c.MoveMode.KeepAnchor)
+        window.manuscript_view.source_edit.setTextCursor(c)
+        assert window.manuscript_view.lookup_selection_in_terms(side="source", source_lang="zh") is True
+        dir_ctx = window.terms_view.manuscript_context
+        assert dir_ctx is not None and dir_ctx.direction == "en"
+        window.manuscript_view.direction_combo.setCurrentIndex(
+            window.manuscript_view.direction_combo.findData("zh")
+        )
+        assert window.manuscript_view.matches_lookup_context(dir_ctx) is False
+        assert window.terms_view.manuscript_context is None
+        window.terms_view.candidate_pair_selected.emit("今州", "Jinzhou", "exact", dir_ctx)
+        assert calls == []
     finally:
         window.manuscript_view.cancel_background_work(clear_recovery_draft=True)
         window.hide()
         window.deleteLater()
+
+
+def test_manuscript_lookup_supersedes_in_flight_request_clears_stale_candidates_and_drops_late_reply(
+    qapp,
+) -> None:
+    from wuwaterm_client.ui.terms_view import ManuscriptLookupContext
+
+    client = ApiClient(
+        "https://test",
+        _test_transport=httpx.MockTransport(_Service(_ok)),
+        token_provider=lambda: "wtd1.device.secret",
+    )
+    view = TermsView(client)
+    view.set_capabilities(
+        frozenset({CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES})
+    )
+
+    async def scenario() -> None:
+        gate_first = asyncio.Event()
+        gate_second = asyncio.Event()
+        started_queries: list[str] = []
+
+        async def controlled_lookup(query, source_lang, limit=LOCALIZED_TERM_LIMIT, match="exact"):
+            started_queries.append(query)
+            if query == "旧词":
+                try:
+                    await gate_first.wait()
+                except asyncio.CancelledError:
+                    # Simulate a late reply ignoring cancellation or returning after supersede.
+                    return LocalizedTermCandidatesResult(
+                        query="旧词",
+                        source_lang=source_lang,
+                        matches=(
+                            LocalizedTermCandidateMatch(
+                                zh="旧官方词",
+                                en="Old Official",
+                                ja=None,
+                                ko=None,
+                                category="core_term",
+                                match_kind="exact",
+                            ),
+                        ),
+                        request_id="req-old",
+                    )
+            await gate_second.wait()
+            return LocalizedTermCandidatesResult(
+                query=query,
+                source_lang=source_lang,
+                matches=(
+                    LocalizedTermCandidateMatch(
+                        zh="新官方词",
+                        en="New Official",
+                        ja=None,
+                        ko=None,
+                        category="core_term",
+                        match_kind="exact",
+                    ),
+                ),
+                request_id="req-new",
+            )
+
+        client.lookup_localized_terms = controlled_lookup  # type: ignore[method-assign]
+
+        # Pre-populate a prior candidate row to verify loading immediately clears it.
+        view._render_localized_result(
+            LocalizedTermCandidatesResult(
+                query="先前的词",
+                source_lang="zh",
+                matches=(
+                    LocalizedTermCandidateMatch(
+                        zh="先前词",
+                        en="Prior Term",
+                        ja=None,
+                        ko=None,
+                        category="core_term",
+                        match_kind="exact",
+                    ),
+                ),
+                request_id="req-prior",
+            )
+        )
+        assert view.table.rowCount() == 1
+        assert view.adopt_pair_button.isEnabled()
+
+        ctx1 = ManuscriptLookupContext(
+            document_token=1,
+            document_path=None,
+            document_revision=1,
+            document_title="稿件一",
+            direction="en",
+            side="source",
+            query="旧词",
+            source_lang="zh",
+        )
+        view.begin_manuscript_lookup(ctx1, auto_search=True)
+        task1 = view._task
+        assert task1 is not None
+        await asyncio.sleep(0)
+        assert started_queries == ["旧词"]
+        # Loading immediately clears stale rows and disables adopt button.
+        assert view.table.rowCount() == 0
+        assert not view.adopt_pair_button.isEnabled()
+
+        # Switch selection while first lookup is still in flight -> cancels first and starts second.
+        ctx2 = ManuscriptLookupContext(
+            document_token=1,
+            document_path=None,
+            document_revision=1,
+            document_title="稿件一",
+            direction="en",
+            side="source",
+            query="新词",
+            source_lang="zh",
+        )
+        view.begin_manuscript_lookup(ctx2, auto_search=True)
+        task2 = view._task
+        assert task2 is not None and task2 is not task1
+        await asyncio.sleep(0)
+        assert started_queries == ["旧词", "新词"]
+        # Even after old task finishes with a late reply, it must be dropped and never paint or clear ctx2.
+        await asyncio.gather(task1, return_exceptions=True)
+        assert view.table.rowCount() == 0
+        assert view.manuscript_context == ctx2
+
+        # Finish second lookup -> renders new candidate cleanly for ctx2.
+        gate_second.set()
+        await task2
+        assert view.table.rowCount() == 1
+        assert view.detail_zh.text() == "新官方词"
+        assert view.adopt_pair_button.isEnabled()
+        assert view.manuscript_context == ctx2
+
+        # Cancelling the active task invalidates its tied manuscript context.
+        gate_third = asyncio.Event()
+
+        async def blocking_lookup(query, source_lang, limit=LOCALIZED_TERM_LIMIT, match="exact"):
+            await gate_third.wait()
+
+        client.lookup_localized_terms = blocking_lookup  # type: ignore[method-assign]
+        ctx3 = ManuscriptLookupContext(
+            document_token=1,
+            document_path=None,
+            document_revision=2,
+            document_title="稿件一",
+            direction="en",
+            side="source",
+            query="待取消",
+            source_lang="zh",
+        )
+        view.begin_manuscript_lookup(ctx3, auto_search=True)
+        task3 = view._task
+        assert task3 is not None
+        await asyncio.sleep(0)
+        task3.cancel()
+        await asyncio.gather(task3, return_exceptions=True)
+        assert view.manuscript_context is None
+
+    asyncio.run(scenario())

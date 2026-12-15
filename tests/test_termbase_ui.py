@@ -949,6 +949,8 @@ def test_termbase_dialog_save_and_preview_callback_and_wrong_document_guard(qapp
     captured: list[tb.TermbaseEntry] = []
     dialog = TermbaseDialog(store, on_save_and_preview=captured.append)
     try:
+        assert not hasattr(dialog, "save_and_preview_requested")
+        assert not hasattr(dialog, "saved_preview_entry")
         assert not dialog.submit_and_preview_button.isHidden()
         fill(dialog, "主C", "main DPS", direction="en", kind="preferred_term")
         # Ordinary submit saves entry without firing save-and-preview callback.
@@ -966,18 +968,31 @@ def test_termbase_dialog_save_and_preview_callback_and_wrong_document_guard(qapp
     finally:
         dialog.close()
 
-    # Wrong-document callback guard: switching document drops a stale entry preview callback.
+    # Identity callback guards: switching doc, editing revision, or changing direction drops stale preview callback.
     view = make_view(store)
     try:
         install(view, "副C：第一段。\n\n副C：第二段。", "Sub: First.\n\nSub: Second.", "en")
-        old_token = view.document_token
+        old_identity = view._current_manuscript_identity()
+
+        # 1. Editing the same draft bumps revision -> old identity rejected.
+        edited = dict(view._draft_snapshot(), target="Sub: First edited.\n\nSub: Second.")
+        outcome = view._controller.apply_edit(edited)
+        view._finish(outcome, editors=True)
+        assert view._open_termbase_entry_preview(captured[0], expected_identity=old_identity) is None
+        assert view._active_consistency_preview is None
+
+        # 2. Flipping direction -> previous identity rejected.
+        pre_dir_identity = view._current_manuscript_identity()
+        view.direction_combo.setCurrentIndex(view.direction_combo.findData("zh"))
+        assert view._open_termbase_entry_preview(captured[0], expected_identity=pre_dir_identity) is None
+        assert view._active_consistency_preview is None
+
+        # 3. Switching to another document -> previous identity rejected.
+        pre_doc_identity = view._current_manuscript_identity()
         other = empty_workfile()
         other.update(source="副C：另一稿。", target="Sub: Other.", direction="en")
         view._replace_document(other, None)
-        assert view.document_token != old_token
-
-        result = view._open_termbase_entry_preview(captured[0], expected_document_token=old_token)
-        assert result is None
+        assert view._open_termbase_entry_preview(captured[0], expected_identity=pre_doc_identity) is None
         assert view._active_consistency_preview is None
         assert view.consistency_card.preview_host.isHidden()
         assert view.target_edit.raw_text() == "Sub: Other."

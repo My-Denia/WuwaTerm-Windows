@@ -63,6 +63,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import httpx
 import keyring
 from keyring.backend import KeyringBackend
+from PySide6.QtGui import QFont, QFontDatabase, QRawFont
 from PySide6.QtWidgets import QApplication
 
 from wuwaterm_client import semantic, theme
@@ -779,7 +780,7 @@ def _term_correction_preview():
     entry = view._termbase_store.add(
         source="主C", target="main DPS", direction="en", kind="preferred_term"
     )
-    view._open_termbase_entry_preview(entry, expected_document_token=view.document_token)
+    view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
     view._saved_payload = dict(view._payload)
     QApplication.processEvents()
     scroll = view.inspector.findChild(QScrollArea)
@@ -1093,15 +1094,75 @@ def _capture(app, build, path: Path) -> bool:
     return saved
 
 
+_SC_FONT_PROBE = "审译选预览补护编词确"
+_SC_FONT_CANDIDATES = (
+    "Noto Sans CJK SC",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "WenQuanYi Zen Hei",
+)
+
+
+def _font_supports_sc(family: str) -> bool:
+    if not family:
+        return False
+    raw = QRawFont.fromFont(QFont(family))
+    return raw.isValid() and all(raw.supportsCharacter(ord(ch)) for ch in _SC_FONT_PROBE)
+
+
+def _configure_capture_fonts(app: QApplication) -> str | None:
+    """Load optional capture fonts and select a Simplified-Chinese-capable fallback."""
+    loaded_families: list[str] = []
+    font_dir_env = os.environ.get("WUWATERM_CAPTURE_FONT_DIR", "").strip()
+    if font_dir_env:
+        font_dir = Path(font_dir_env)
+        if font_dir.is_dir():
+            for ext in ("*.otf", "*.ttf", "*.ttc"):
+                for font_path in sorted(font_dir.glob(ext)):
+                    font_id = QFontDatabase.addApplicationFont(str(font_path))
+                    if font_id >= 0:
+                        for fam in QFontDatabase.applicationFontFamilies(font_id):
+                            if fam not in loaded_families:
+                                loaded_families.append(fam)
+    available = set(QFontDatabase.families())
+    sc_family: str | None = None
+    for fam in (*loaded_families, *_SC_FONT_CANDIDATES):
+        if fam in available and _font_supports_sc(fam):
+            sc_family = fam
+            break
+    if sc_family is None:
+        if os.environ.get("WUWATERM_REQUIRE_SC_FONT") == "1":
+            raise RuntimeError(
+                "No Simplified-Chinese-capable font available for offscreen capture "
+                f"(WUWATERM_CAPTURE_FONT_DIR={font_dir_env!r}, loaded={loaded_families!r})"
+            )
+        return None
+    QFont.insertSubstitutions("Microsoft YaHei UI", [sc_family])
+    QFont.insertSubstitutions("Microsoft YaHei", [sc_family])
+    base_font = app.font()
+    base_font.setFamilies(["Segoe UI", sc_family, "Microsoft YaHei UI", "Microsoft YaHei"])
+    app.setFont(base_font)
+    return sc_family
+
+
 def main() -> int:
     keyring.set_keyring(_MemoryKeyring())
     app = QApplication.instance() or QApplication([sys.argv[0]])
     app.setStyle("Fusion")
+    sc_family = _configure_capture_fonts(app)
     ARGS.out = ARGS.out.resolve() if ARGS.out.is_absolute() else (_ORIGINAL_CWD / ARGS.out).resolve()
     ARGS.out.mkdir(parents=True, exist_ok=True)
     scale_tag = ARGS.scale.replace(".", "")
     for scheme in ARGS.themes.split(","):
         theme.apply_theme(app, scheme)
+        if sc_family and sc_family != "Microsoft YaHei UI":
+            qss = app.styleSheet()
+            if '"Microsoft YaHei UI"' in qss:
+                app.setStyleSheet(
+                    qss.replace('"Microsoft YaHei UI"', f'"{sc_family}", "Microsoft YaHei UI"')
+                )
         modes = [item for item in (("plain", False), ("semantic", True)) if item[0] in ARGS.modes.split(",")]
         for mode, with_semantic in modes:
             for name, build in _states(with_semantic):

@@ -903,17 +903,22 @@ class ConsistencyLqaCard(QFrame):
         enabled: bool,
         on_click: Callable[[], None] | None,
         tooltip: str = "",
+        whole_document: bool = False,
     ) -> None:
         self._review_changed_count = max(0, int(count))
         self._on_review_changed = on_click
         if self._review_changed_count > 0:
             self.review_changed_button.setText(
-                strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED.format(n=self._review_changed_count)
+                strings.MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE
+                if whole_document
+                else strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED.format(n=self._review_changed_count)
             )
-            self.review_changed_button.setToolTip(
-                tooltip
-                or strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_TOOLTIP.format(n=self._review_changed_count)
+            default_tooltip = (
+                strings.MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE_TOOLTIP
+                if whole_document
+                else strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_TOOLTIP.format(n=self._review_changed_count)
             )
+            self.review_changed_button.setToolTip(tooltip or default_tooltip)
             self.review_changed_button.setEnabled(enabled and on_click is not None)
             self.review_changed_host.show()
         else:
@@ -936,7 +941,9 @@ class ConsistencyLqaCard(QFrame):
 
     @staticmethod
     def _skip_reason_label(reason: str) -> str:
-        return strings.MANUSCRIPT_CONSISTENCY_SKIP_REASONS.get(reason, reason)
+        return strings.MANUSCRIPT_CONSISTENCY_SKIP_REASONS.get(
+            reason, strings.MANUSCRIPT_CONSISTENCY_SKIP_REASON_UNKNOWN
+        )
 
     @classmethod
     def _format_skipped_details(cls, skipped: tuple[clqa.ConsistencySkippedSegment, ...]) -> str:
@@ -1106,6 +1113,10 @@ class ConsistencyLqaCard(QFrame):
                 notice = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_COLLISION_PENDING.format(
                     source=preview.source_label
                 )
+            elif preview.collision_state == "unready":
+                notice = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_COLLISION_UNREADY.format(
+                    source=preview.source_label
+                )
             elif preview.collision_state == "failed":
                 notice = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_COLLISION_FAILED.format(
                     source=preview.source_label
@@ -1241,6 +1252,7 @@ class ConsistencyLqaCard(QFrame):
         pending_collision_keys: Collection[str] = (),
         failed_collision_keys: Collection[str] = (),
         blocked_collision_keys: Collection[str] = (),
+        unready_collision_keys: Collection[str] = (),
         on_retry_collision: Callable[[str], None] | None = None,
         draft_snapshot: clqa.ConsistencyDraftSnapshot | None = None,
     ) -> None:
@@ -1303,8 +1315,14 @@ class ConsistencyLqaCard(QFrame):
 
                 ckey = clqa._collision_key(issue.source)
                 collision_blocked = ckey in blocked_collision_keys
-                collision_failed = (not collision_blocked) and (ckey in failed_collision_keys)
-                collision_pending = (not collision_blocked) and (not collision_failed) and (ckey in pending_collision_keys)
+                collision_unready = (not collision_blocked) and (ckey in unready_collision_keys)
+                collision_failed = (not collision_blocked) and (not collision_unready) and (ckey in failed_collision_keys)
+                collision_pending = (
+                    (not collision_blocked)
+                    and (not collision_unready)
+                    and (not collision_failed)
+                    and (ckey in pending_collision_keys)
+                )
                 if collision_blocked:
                     block_label = QLabel(
                         strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=issue.source),
@@ -1315,9 +1333,13 @@ class ConsistencyLqaCard(QFrame):
                     block_label.setWordWrap(True)
                     block_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
                     card_layout.addWidget(block_label)
-                elif collision_failed:
+                elif collision_unready or collision_failed:
                     fail_label = QLabel(
-                        strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=issue.source),
+                        (
+                            strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY
+                            if collision_unready
+                            else strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED
+                        ).format(source=issue.source),
                         card,
                     )
                     fail_label.setObjectName("noticeText")
@@ -1346,11 +1368,19 @@ class ConsistencyLqaCard(QFrame):
                     unify_btn.setObjectName("secondaryButton")
                     unify_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
                     unify_btn.setEnabled(
-                        can_apply and not collision_blocked and not collision_pending and not collision_failed
+                        can_apply
+                        and not collision_blocked
+                        and not collision_unready
+                        and not collision_pending
+                        and not collision_failed
                     )
                     if collision_blocked:
                         unify_btn.setToolTip(
                             strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=issue.source)
+                        )
+                    elif collision_unready:
+                        unify_btn.setToolTip(
+                            strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY.format(source=issue.source)
                         )
                     elif collision_pending:
                         unify_btn.setToolTip(
@@ -1402,9 +1432,13 @@ class ConsistencyLqaCard(QFrame):
                 if issue.entry_kind != "avoid":
                     ckey = clqa._collision_key(issue.source)
                     collision_blocked = ckey in blocked_collision_keys
-                    collision_failed = (not collision_blocked) and (ckey in failed_collision_keys)
+                    collision_unready = (not collision_blocked) and (ckey in unready_collision_keys)
+                    collision_failed = (not collision_blocked) and (not collision_unready) and (ckey in failed_collision_keys)
                     collision_pending = (
-                        (not collision_blocked) and (not collision_failed) and (ckey in pending_collision_keys)
+                        (not collision_blocked)
+                        and (not collision_unready)
+                        and (not collision_failed)
+                        and (ckey in pending_collision_keys)
                     )
                     if collision_blocked:
                         block_label = QLabel(
@@ -1416,9 +1450,13 @@ class ConsistencyLqaCard(QFrame):
                         block_label.setWordWrap(True)
                         block_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
                         card_layout.addWidget(block_label)
-                    elif collision_failed:
+                    elif collision_unready or collision_failed:
                         fail_label = QLabel(
-                            strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=issue.source),
+                            (
+                                strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY
+                                if collision_unready
+                                else strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED
+                            ).format(source=issue.source),
                             card,
                         )
                         fail_label.setObjectName("noticeText")
@@ -1435,11 +1473,19 @@ class ConsistencyLqaCard(QFrame):
                     apply_btn.setObjectName("secondaryButton")
                     apply_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
                     apply_btn.setEnabled(
-                        can_apply and not collision_blocked and not collision_pending and not collision_failed
+                        can_apply
+                        and not collision_blocked
+                        and not collision_unready
+                        and not collision_pending
+                        and not collision_failed
                     )
                     if collision_blocked:
                         apply_btn.setToolTip(
                             strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=issue.source)
+                        )
+                    elif collision_unready:
+                        apply_btn.setToolTip(
+                            strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY.format(source=issue.source)
                         )
                     elif collision_pending:
                         apply_btn.setToolTip(
@@ -1464,7 +1510,7 @@ class ConsistencyLqaCard(QFrame):
                         lambda _checked=False, r=req, s=issue.source, t=issue.expected_target: on_unify(r, s, t)
                     )
                     self._action_buttons.append(apply_btn)
-                    if collision_failed:
+                    if collision_unready or collision_failed:
                         action_row = QHBoxLayout()
                         action_row.setContentsMargins(0, 0, 0, 0)
                         action_row.setSpacing(6)

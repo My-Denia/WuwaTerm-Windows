@@ -281,6 +281,7 @@ class TermsView(QWidget):
         self._last_localized_result: LocalizedTermCandidatesResult | LocalizedTermsResult | None = None
         self._last_localized_has_exact = False
         self._manuscript_context: ManuscriptLookupContext | None = None
+        self._manuscript_context_generation: int | None = None
 
         self.banner = Banner(self)
 
@@ -819,7 +820,7 @@ class TermsView(QWidget):
 
     # -- submitting --------------------------------------------------------
 
-    def _on_search_clicked(self) -> None:
+    def _on_search_clicked(self, _checked: bool = False, *, replace_in_flight: bool = False) -> None:
         """The only path that starts a lookup: the button, or Enter.
 
         The in-flight guard is first and is not an optimisation. The button
@@ -827,9 +828,14 @@ class TermsView(QWidget):
         field calls this directly, so without the guard each press starts
         another request and overwrites `_task` - and two replies can then
         land out of order, leaving the table showing the older query.
+        When ``replace_in_flight=True`` (a new manuscript selection lookup),
+        the active task is superseded by bumping generation and cancelling it.
         """
         if self._task is not None and not self._task.done():
-            return
+            if not replace_in_flight:
+                return
+            old_task, self._task = self._task, None
+            old_task.cancel()
         raw = self.query_edit.text()
         query = raw.strip()
         if not query:
@@ -870,11 +876,15 @@ class TermsView(QWidget):
 
     def _start_search(self, query: str) -> None:
         generation = self._bump_request_generation()
+        if self._manuscript_context is not None:
+            self._manuscript_context_generation = generation
         self._begin_loading()
         self._task = asyncio.ensure_future(self._run_search(query, generation))
 
     def _start_localized_search(self, query: str, source_lang: str) -> None:
         generation = self._bump_request_generation()
+        if self._manuscript_context is not None:
+            self._manuscript_context_generation = generation
         self._begin_loading()
         self._task = asyncio.ensure_future(
             self._run_localized_search(query, source_lang, generation)
@@ -905,10 +915,14 @@ class TermsView(QWidget):
                 )
         except ClientError as exc:
             if exc.code == ERROR_CANCELLED:
+                if generation == self._manuscript_context_generation:
+                    self.invalidate_manuscript_context()
                 return
             if generation == self._request_generation:
                 self._render_error(exc)
         except asyncio.CancelledError:
+            if generation == self._manuscript_context_generation:
+                self.invalidate_manuscript_context()
             return
         else:
             if generation == self._request_generation:
@@ -925,17 +939,19 @@ class TermsView(QWidget):
             result = await self._api_client.lookup_terms(query)
         except ClientError as exc:
             if exc.code == ERROR_CANCELLED:
-                # Only `reset_for_endpoint_change` cancels, and it has already
-                # put the screen where it wants it. `_request` turns the
-                # cancellation into this error rather than letting the task
-                # end as cancelled, so it arrives here looking like an
-                # outcome; rendering it would draw a failure over that state.
+                # Only `reset_for_endpoint_change` or a superseding lookup
+                # cancels. Drop silently, invalidating manuscript context only
+                # when this generation still owns it.
+                if generation == self._manuscript_context_generation:
+                    self.invalidate_manuscript_context()
                 return
             if generation == self._request_generation:
                 self._render_error(exc)
         except asyncio.CancelledError:
             # Cancelled between awaits, outside the API client's own handler.
-            # Same silence, for the same reason.
+            # Same silence, invalidating manuscript context only if current.
+            if generation == self._manuscript_context_generation:
+                self.invalidate_manuscript_context()
             return
         else:
             if generation == self._request_generation:
@@ -958,11 +974,20 @@ class TermsView(QWidget):
         self.field_error.clear()
         mark_field_invalid(self.query_edit, False)
 
+    def _clear_stale_candidates(self) -> None:
+        """Drop previous rows and selection so old candidates cannot be adopted while loading."""
+        self._matches = ()
+        self.table.setRowCount(0)
+        self.table.clearSelection()
+        self._rebuild_category_filter()
+        self._on_selection_changed()
+
     def _begin_loading(self) -> None:
         self._clear_outcome_surfaces()
-        # Loading is not a miss: the previous conclusion and its miss actions
-        # must not linger over or describe the next query.
+        # Loading is not a miss: the previous conclusion, miss actions, and
+        # previous candidates must not linger over or be adopted for the next query.
         self._clear_localized_summary()
+        self._clear_stale_candidates()
         self.search_button.setEnabled(False)
         self.progress.start()
         self.status_label.set_text(
@@ -1268,7 +1293,20 @@ class TermsView(QWidget):
 
     def begin_manuscript_lookup(self, context: ManuscriptLookupContext, *, auto_search: bool = True) -> None:
         """Start a term lookup tied to one manuscript identity and return position."""
+        generation = self._bump_request_generation()
+        old_task, self._task = self._task, None
+        if old_task is not None and not old_task.done():
+            old_task.cancel()
+        self.progress.stop()
+        self._clear_outcome_surfaces()
+        self._clear_localized_summary()
+        self._clear_stale_candidates()
+        index = self.source_lang_selector.findData(context.source_lang)
+        if index >= 0 and self.source_lang_selector.currentIndex() != index:
+            self.source_lang_selector.setCurrentIndex(index)
+            generation = self._request_generation
         self._manuscript_context = context
+        self._manuscript_context_generation = generation
         direction_text = (
             strings.DIRECTION_TO_ZH if context.direction == "zh" else strings.DIRECTION_TO_EN
         )
@@ -1279,25 +1317,25 @@ class TermsView(QWidget):
             )
         )
         self.manuscript_context_bar.setVisible(True)
-        index = self.source_lang_selector.findData(context.source_lang)
-        if index >= 0 and self.source_lang_selector.currentIndex() != index:
-            self.source_lang_selector.setCurrentIndex(index)
         self.query_edit.setText(context.query)
         self.query_edit.setFocus()
         if auto_search and context.query.strip():
-            self._on_search_clicked()
+            self._on_search_clicked(replace_in_flight=True)
 
     def clear_manuscript_context(self) -> None:
         """Drop active manuscript lookup context without emitting invalidation."""
         self._manuscript_context = None
+        self._manuscript_context_generation = None
         self.manuscript_context_bar.setVisible(False)
         self.manuscript_context_label.clear()
 
     def invalidate_manuscript_context(self) -> None:
         """Drop active manuscript return callback after error, cancellation or document switch."""
         if self._manuscript_context is None:
+            self._manuscript_context_generation = None
             return
         self._manuscript_context = None
+        self._manuscript_context_generation = None
         self.manuscript_context_bar.setVisible(False)
         self.manuscript_context_label.clear()
         self.manuscript_context_invalidated.emit()

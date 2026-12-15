@@ -1028,6 +1028,7 @@ MANUSCRIPT_CONSISTENCY_TRUNCATED = "当前稿件超出本地扫描上限，已�
 MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING = "正在核对「{source}」的官方词库冲突，请稍候完成后再应用。"
 MANUSCRIPT_CONSISTENCY_APPLY_CHECKING = "正在检查官方词冲突…"
 MANUSCRIPT_CONSISTENCY_COLLISION_FAILED = "「{source}」的官方词库冲突检查失败，已暂停自动应用以防误改。"
+MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY = "本地官方词库尚未就绪，暂无法核验「{source}」是否与官方术语冲突，已暂停自动应用。"
 MANUSCRIPT_CONSISTENCY_RETRY_COLLISION = "重试检查"
 MANUSCRIPT_CONSISTENCY_MORE_ISSUES = "仅显示前 {shown} 项，共 {total} 项。"
 MANUSCRIPT_LOOKUP_OFFICIAL = "查官方术语"
@@ -1051,6 +1052,7 @@ MANUSCRIPT_CONSISTENCY_PREVIEW_STALE = "稿件或个人词表已发生变化，�
 MANUSCRIPT_CONSISTENCY_PREVIEW_TRUNCATED = "稿件超出本地扫描上限（超过 512 段或 4096 条观察），已禁用批量应用，请分段核对或点「重新检查」。"
 MANUSCRIPT_CONSISTENCY_PREVIEW_COLLISION_PENDING = "正在核对「{source}」是否属于官方术语，完成后再开放应用。"
 MANUSCRIPT_CONSISTENCY_PREVIEW_COLLISION_FAILED = "「{source}」的官方术语冲突检查未完成，已禁用应用，请点「重新检查」。"
+MANUSCRIPT_CONSISTENCY_PREVIEW_COLLISION_UNREADY = "本地官方词库尚未就绪，暂无法核验「{source}」是否与官方术语冲突；请等待词库就绪后点「重新检查」。"
 MANUSCRIPT_CONSISTENCY_PREVIEW_OFFICIAL_BLOCK_WITH_TARGET = (
     "已知官方词优先：「{source}」对应官方译名「{official}」。"
     "禁止通过个人术语或跨段统一绕过官方词库，请前往官方术语审校入口核对修复。"
@@ -1075,11 +1077,15 @@ MANUSCRIPT_CONSISTENCY_SKIP_REASONS = {
     "empty_replacement": "替换译法为空",
     "not_applicable": "未命中原文",
 }
+MANUSCRIPT_CONSISTENCY_SKIP_REASON_UNKNOWN = "无法生成安全补丁"
 MANUSCRIPT_CONSISTENCY_PREVIEW_AVOID_BLOCK = "「{source}」被标记为避用词，不支持自动批量替换，请按段号手动核对。"
 MANUSCRIPT_CONSISTENCY_PREVIEW_DIRECTION_MISMATCH = "该术语条目方向与当前稿件方向不一致，未生成全稿补丁。"
 MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED = "复核改动的 {n} 段"
 MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_TOOLTIP = "仅对本次实际改动所涉及的 {n} 个审校分段发起审校（按需触发，不自动调用模型）"
 MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_STARTED = "已开始局部复核改动的 {n} 个审校分段。"
+MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE = "复核全稿"
+MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE_TOOLTIP = "当前稿件为单段整稿审校范围，点击后显式复核全稿（按需触发，不自动调用模型）"
+MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE_STARTED = "已开始复核全稿。"
 SUBTITLE_QA_TITLE = "字幕质量检查（0-LLM）"
 SUBTITLE_QA_NOTE = ("纯本地确定性检查，不调用模型；按所选预设检查时间轴、阅读速度（CPS）、行宽与结构，"
                     "点击条目可跳转。")

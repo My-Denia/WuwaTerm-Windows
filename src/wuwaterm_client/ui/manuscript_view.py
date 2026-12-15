@@ -2090,8 +2090,11 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.inspector_connect_button.setVisible(not ready)
 
     def set_connection_ready(self, ready: bool) -> None:
+        was_ready = getattr(self, "_connection_ready", False)
         self._connection_ready = bool(ready)
         self._render_inspector_hint()
+        if self._connection_ready and not was_ready and hasattr(self, "my_terms"):
+            self._refresh_my_terms()
 
     def _current_issue(self) -> sessions.LiveIssue | None:
         row = self.semantic_list.currentRow()
@@ -3446,7 +3449,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.target_header_label.setText(f"{strings.RESULT_LABEL} · {target_language}")
         self.limit_label.setVisible(any(len(self._payload[key]) > _DOCUMENT_REVIEW_LIMIT for key in ("source", "target")))
         self.document_label.set_full_text(self.document_title + (" *" if self.document_dirty else ""))
-        state = (self._path, self.document_dirty, self._document_revision)
+        state = (self._path, self.document_dirty, self._document_revision, self._payload["direction"])
         if state != self._document_state:
             self._document_state = state
             self.documentChanged.emit()
@@ -4147,18 +4150,29 @@ class ManuscriptView(TermReportMixin, QWidget):
         if hasattr(self, "my_terms"):
             self._refresh_my_terms()
 
-    def _current_official_revision(self) -> tuple[bool, str | None]:
+    def _official_collision_capability(self) -> tuple[bool, bool, str | None]:
+        """Return ``(uses_local_lookup, ready, revision)`` for official collision checks.
+
+        Remote clients without ``lookup_official_collisions`` rely on session
+        official terms (``uses_local_lookup=False``). When ``uses_local_lookup``
+        is ``True`` and ``ready`` is ``False``, the local dictionary is not ready
+        and must block automatic propagation rather than passing as collision-free.
+        """
         lookup_fn = getattr(self._api_client, "lookup_official_collisions", None)
         if not callable(lookup_fn):
-            return False, None
+            return False, False, None
         bootstrap = getattr(self._api_client, "bootstrap", None)
         if bootstrap is not None and callable(getattr(bootstrap, "snapshot", None)):
             snap = bootstrap.snapshot()
             revision = getattr(snap, "revision", None)
             if not getattr(snap, "terms_ready", True):
-                return False, revision
-            return True, revision
-        return True, getattr(self._api_client, "dictionary_revision", None)
+                return True, False, revision
+            return True, True, revision
+        return True, True, getattr(self._api_client, "dictionary_revision", None)
+
+    def _current_official_revision(self) -> tuple[bool, str | None]:
+        _, ready, revision = self._official_collision_capability()
+        return ready, revision
 
     def _reset_official_collision_state(self, *, clear_cache: bool, clear_extra: bool) -> None:
         self._official_collision_generation += 1
@@ -4191,9 +4205,12 @@ class ManuscriptView(TermReportMixin, QWidget):
         return ready, revision
 
     def _collision_entry_state(self, source: str, direction: str) -> str:
-        ready, _ = self._sync_official_collision_state()
-        if not ready or direction not in ("en", "zh"):
+        uses_local, ready, _ = self._official_collision_capability()
+        self._sync_official_collision_state()
+        if direction not in ("en", "zh") or not uses_local:
             return "checked"
+        if not ready:
+            return "unready"
         key = clqa._collision_key(source)
         if not key:
             return "checked"
@@ -4431,12 +4448,22 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.manuscript_lookup_requested.emit(context)
         return True
 
-    def matches_lookup_context(self, context: ManuscriptLookupContext) -> bool:
+    def _current_manuscript_identity(self) -> tuple[int, str | None, int, str]:
         current_path = str(self.document_path) if self.document_path is not None else None
         return (
-            context.document_token == self._document_token
-            and context.document_path == current_path
+            self._document_token,
+            current_path,
+            self._controller.document_revision,
+            str(self._payload.get("direction") or ""),
         )
+
+    def matches_lookup_context(self, context: ManuscriptLookupContext) -> bool:
+        return (
+            context.document_token,
+            context.document_path,
+            context.document_revision,
+            context.direction,
+        ) == self._current_manuscript_identity()
 
     def restore_lookup_view_state(self, context: ManuscriptLookupContext) -> None:
         if self.matches_lookup_context(context) and context.editor_view_state is not None:
@@ -4478,14 +4505,16 @@ class ManuscriptView(TermReportMixin, QWidget):
         *,
         scan: clqa.ConsistencyScanResult | None = None,
         official: clqa.OfficialTermIndex | None = None,
-    ) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
-        ready, _ = self._sync_official_collision_state()
+    ) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
+        uses_local, ready, _ = self._official_collision_capability()
+        self._sync_official_collision_state()
         direction = self._payload.get("direction")
         if direction not in ("en", "zh"):
-            return frozenset(), frozenset(), frozenset()
+            return frozenset(), frozenset(), frozenset(), frozenset()
         pending: set[str] = set()
         failed: set[str] = set()
         blocked: set[str] = set()
+        unready: set[str] = set()
         for entry in personal_entries or ():
             e_dir = entry.get("direction") if isinstance(entry, Mapping) else getattr(entry, "direction", "")
             if e_dir != direction:
@@ -4497,7 +4526,10 @@ class ManuscriptView(TermReportMixin, QWidget):
             if official is not None and clqa.find_official_term_collision(src, direction, official) is not None:
                 blocked.add(key)
                 continue
+            if not uses_local:
+                continue
             if not ready:
+                unready.add(key)
                 continue
             cache_key = (key, direction)
             if cache_key in self._official_collision_cache:
@@ -4513,33 +4545,34 @@ class ManuscriptView(TermReportMixin, QWidget):
                 key = clqa._collision_key(issue.source)
                 if key and clqa.find_official_term_collision(issue.source, direction, official) is not None:
                     blocked.add(key)
-        return frozenset(pending), frozenset(failed), frozenset(blocked)
+        return frozenset(pending), frozenset(failed), frozenset(blocked), frozenset(unready)
 
     def _clear_collision_status_feedback(self) -> None:
         if not self._consistency_feedback:
             return
         checking_prefix = strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.split("{source}", 1)[0]
         failed_suffix = strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.split("{source}", 1)[-1]
+        unready_prefix = strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY.split("{source}", 1)[0]
         if (
             self._consistency_feedback.startswith(checking_prefix)
             or self._consistency_feedback.endswith(failed_suffix)
+            or self._consistency_feedback.startswith(unready_prefix)
         ):
             self._consistency_feedback = ""
 
     def retry_official_collision_check(self, source: str | None = None) -> None:
         ready, _ = self._sync_official_collision_state()
-        if not ready:
-            return
-        if source is None:
-            self._official_collision_failed.clear()
-        else:
-            key = clqa._collision_key(source)
-            direction = self._payload.get("direction")
-            if key and direction in ("en", "zh"):
-                self._official_collision_failed.discard((key, direction))
-            elif key:
-                for d in ("en", "zh"):
-                    self._official_collision_failed.discard((key, d))
+        if ready:
+            if source is None:
+                self._official_collision_failed.clear()
+            else:
+                key = clqa._collision_key(source)
+                direction = self._payload.get("direction")
+                if key and direction in ("en", "zh"):
+                    self._official_collision_failed.discard((key, direction))
+                elif key:
+                    for d in ("en", "zh"):
+                        self._official_collision_failed.discard((key, d))
         self._clear_collision_status_feedback()
         self._refresh_my_terms()
 
@@ -4617,10 +4650,12 @@ class ManuscriptView(TermReportMixin, QWidget):
                 if scan.issues
                 else strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_NONE
             )
-        pending_collision_keys, failed_collision_keys, blocked_collision_keys = self._collision_status_keys(
-            personal_entries,
-            scan=scan,
-            official=official,
+        pending_collision_keys, failed_collision_keys, blocked_collision_keys, unready_collision_keys = (
+            self._collision_status_keys(
+                personal_entries,
+                scan=scan,
+                official=official,
+            )
         )
         self.consistency_card.render_scan(
             scan,
@@ -4631,6 +4666,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             pending_collision_keys=pending_collision_keys,
             failed_collision_keys=failed_collision_keys,
             blocked_collision_keys=blocked_collision_keys,
+            unready_collision_keys=unready_collision_keys,
             on_retry_collision=self.retry_official_collision_check,
             draft_snapshot=snapshot,
         )
@@ -4860,6 +4896,10 @@ class ManuscriptView(TermReportMixin, QWidget):
                 return True
         return False
 
+    def _review_changed_covers_whole_document(self) -> bool:
+        ready_pairs = [pair for pair in self._current_pairs() if pair.status == STATUS_READY]
+        return len(ready_pairs) <= 1
+
     def _sync_review_changed_button(self) -> None:
         if not hasattr(self, "consistency_card"):
             return
@@ -4874,9 +4914,16 @@ class ManuscriptView(TermReportMixin, QWidget):
             self._last_applied_doc_token = None
             self.consistency_card.set_review_changed_action(0, enabled=False, on_click=None)
             return
+        whole_document = self._review_changed_covers_whole_document()
         can_review = bool(self._api_client.is_configured and not self._busy())
         tooltip = (
-            strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_TOOLTIP.format(n=len(self._last_applied_review_segments))
+            (
+                strings.MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE_TOOLTIP
+                if whole_document
+                else strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_TOOLTIP.format(
+                    n=len(self._last_applied_review_segments)
+                )
+            )
             if self._api_client.is_configured
             else strings.TOOLTIP_NEEDS_ENDPOINT
         )
@@ -4885,6 +4932,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             enabled=can_review,
             on_click=self._review_last_applied_consistency_segments,
             tooltip=tooltip,
+            whole_document=whole_document,
         )
 
     def _sync_active_consistency_preview(
@@ -4995,6 +5043,8 @@ class ManuscriptView(TermReportMixin, QWidget):
             self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_TRUNCATED)
         elif preview.collision_state in ("checking", "unscheduled"):
             self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.format(source=source_label))
+        elif preview.collision_state == "unready":
+            self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY.format(source=source_label))
         elif preview.collision_state == "failed":
             self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=source_label))
         return preview
@@ -5003,9 +5053,9 @@ class ManuscriptView(TermReportMixin, QWidget):
         self,
         entry: TermbaseEntry,
         *,
-        expected_document_token: int | None = None,
+        expected_identity: tuple[int, str | None, int, str] | None = None,
     ) -> clqa.ConsistencyPropagationPreview | None:
-        if expected_document_token is not None and expected_document_token != self._document_token:
+        if expected_identity is not None and expected_identity != self._current_manuscript_identity():
             return None
         direction = self._payload.get("direction")
         if entry.get("direction") != direction or direction not in ("en", "zh"):
@@ -5105,11 +5155,12 @@ class ManuscriptView(TermReportMixin, QWidget):
             preview.request, direction, personal_entries, official
         )
         if collision_state != "checked":
-            feedback = (
-                strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.format(source=preview.source_label)
-                if collision_state in ("unscheduled", "checking")
-                else strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=preview.source_label)
-            )
+            if collision_state in ("unscheduled", "checking"):
+                feedback = strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.format(source=preview.source_label)
+            elif collision_state == "unready":
+                feedback = strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY.format(source=preview.source_label)
+            else:
+                feedback = strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=preview.source_label)
             self._consistency_feedback = feedback
             self._sync_active_consistency_preview(personal_entries=personal_entries, official=official)
             self.status_label.setText(feedback)
@@ -5203,6 +5254,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         ):
             self._sync_review_changed_button()
             return False
+        whole_document = self._review_changed_covers_whole_document()
         targets = self._last_applied_review_segments
         started = self._controller.start_scoped_review(targets)
         if not started:
@@ -5212,96 +5264,11 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._last_applied_doc_token = None
         self._sync_review_changed_button()
         self.status_label.setText(
-            strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_STARTED.format(n=len(targets))
+            strings.MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE_STARTED
+            if whole_document
+            else strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_STARTED.format(n=len(targets))
         )
         return True
-
-    def _propagate_consistency(
-        self,
-        request: clqa.ConsistencyPropagationRequest,
-        source_label: str,
-        target_label: str,
-    ) -> None:
-        if not self._input_ready() or self._translating():
-            return
-        current_snapshot = self._current_consistency_snapshot()
-        if request.expected_snapshot is not None and request.expected_snapshot != current_snapshot:
-            feedback = strings.MANUSCRIPT_CONSISTENCY_STALE
-            self._consistency_feedback = feedback
-            self._refresh_consistency_lqa(schedule_lookup=False)
-            self.status_label.setText(feedback)
-            return
-        personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
-        official = self._collect_official_terms(personal_entries)
-        direction = self._payload.get("direction")
-        if direction in ("en", "zh"):
-            if clqa.find_official_term_collision(request.source, direction, official) is not None:
-                feedback = strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=source_label)
-                self._consistency_feedback = feedback
-                self._refresh_consistency_lqa(official=official, schedule_lookup=False)
-                self.status_label.setText(feedback)
-                return
-            needs_collision_gate = (
-                request.kind == "personal_glossary_drift"
-                or self._has_personal_rule_for_source(request.source, direction, personal_entries)
-            )
-            if needs_collision_gate:
-                state = self._official_collision_state(request.source, direction)
-                if state != "checked":
-                    if state in ("unscheduled", "checking"):
-                        self._collect_official_terms(personal_entries)
-                        feedback = strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.format(source=source_label)
-                    else:
-                        feedback = strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=source_label)
-                    self._consistency_feedback = feedback
-                    self._refresh_consistency_lqa(official=official, schedule_lookup=False)
-                    self.status_label.setText(feedback)
-                    return
-        result, edit_outcome = self._controller.propagate_consistency_fix(
-            request,
-            personal_terms=personal_entries,
-            official_terms=official,
-            protected_segments=self._current_protected_segments(),
-            document_token=self._document_token,
-            can_display=self.target_edit.can_display,
-            structured_envelope=self._workspace.structured,
-            view_state=self._editor_state(),
-        )
-        if result.rejected:
-            self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
-            return
-        if result.applied == 0:
-            if result.truncated:
-                feedback = strings.MANUSCRIPT_CONSISTENCY_TRUNCATED
-            elif any(s.reason == "official_collision" for s in result.skipped_segments):
-                feedback = strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=source_label)
-            else:
-                feedback = strings.MANUSCRIPT_CONSISTENCY_NONE_APPLIED.format(
-                    source=source_label,
-                    skipped=result.skipped,
-                )
-        elif result.skipped > 0:
-            feedback = strings.MANUSCRIPT_CONSISTENCY_APPLIED_SKIPPED.format(
-                source=source_label,
-                target=target_label,
-                applied=result.applied,
-                skipped=result.skipped,
-            )
-        else:
-            feedback = strings.MANUSCRIPT_CONSISTENCY_APPLIED.format(
-                source=source_label,
-                target=target_label,
-                applied=result.applied,
-            )
-        if result.applied > 0 and edit_outcome.committed:
-            written = self._tm_promote_segment_indexes_for_edits(list(result.edits))
-            self._finish(edit_outcome, editors=True)
-            self._capture_tm_promote_baselines(written)
-            self._save_recovery_snapshot()
-            self._update_controls()
-        self._consistency_feedback = feedback
-        self._refresh_consistency_lqa()
-        self.status_label.setText(feedback)
 
     def _refresh_my_terms(self) -> None:
         """The person's own terms found in the source text now on screen."""
@@ -5329,12 +5296,11 @@ class ManuscriptView(TermReportMixin, QWidget):
         """Manage the termbase; the list of hits follows every change."""
         personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
         official = self._collect_official_terms(personal_entries)
-        origin_token = self._document_token
-        origin_path = self.document_path
+        origin_identity = self._current_manuscript_identity()
         preview_entry: list[TermbaseEntry] = []
 
         def _capture_preview_entry(entry: TermbaseEntry) -> None:
-            if self._document_token != origin_token or self.document_path != origin_path:
+            if self._current_manuscript_identity() != origin_identity:
                 return
             preview_entry.append(entry)
 
@@ -5367,8 +5333,8 @@ class ManuscriptView(TermReportMixin, QWidget):
             self._official_collision_extra_queries.clear()
             self._last_form_collision_query = None
         self._refresh_my_terms()
-        if preview_entry and self._document_token == origin_token and self.document_path == origin_path:
-            self._open_termbase_entry_preview(preview_entry[-1], expected_document_token=origin_token)
+        if preview_entry and self._current_manuscript_identity() == origin_identity:
+            self._open_termbase_entry_preview(preview_entry[-1], expected_identity=origin_identity)
 
     # -- translation memory (confirmed pairs, a reference) --------------------
     def show_tm_dialog(self, _checked: bool = False) -> None:
