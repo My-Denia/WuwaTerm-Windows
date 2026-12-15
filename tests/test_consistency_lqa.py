@@ -405,3 +405,118 @@ def test_map_lqa_segments_to_review_pairs_handles_empty_and_unmatched_inputs() -
     assert clqa.map_lqa_segments_to_review_pairs(
         "", "", applied_lqa_segments=(0,), applied_target_spans=((0, 5),)
     ) == ()
+
+
+def _segmented_draft(count: int, last_source: str, last_target: str) -> tuple[str, str]:
+    src = "\n\n".join([*(f"段落 {i}：普通文本。" for i in range(count - 1)), last_source])
+    tgt = "\n\n".join([*(f"Paragraph {i}: plain text." for i in range(count - 1)), last_target])
+    return src, tgt
+
+
+def _official_collision_request() -> clqa.ConsistencyPropagationRequest:
+    return clqa.ConsistencyPropagationRequest(
+        kind="personal_glossary_drift",
+        source="共鸣者",
+        entry_id="tb-1",
+        raw_target="Resonater",
+        expected_target="Resonater",
+        entry_kind="preferred_term",
+    )
+
+
+def test_only_segments_mentioning_the_term_appear_in_official_collision_skips() -> None:
+    """A 500-paragraph draft mentions the official term once: no 499 unrelated skips."""
+    count = 500
+    src, tgt = _segmented_draft(count, "共鸣者：请看这里。", "Resonator: Look here.")
+    official = [clqa.KnownOfficialTerm(zh="共鸣者", en="Resonator")]
+    rule = clqa.PersonalTermRule(
+        id="tb-1", source="共鸣者", target="Resonater", direction="en", kind="preferred_term"
+    )
+    req = _official_collision_request()
+
+    preview = clqa.build_consistency_preview(
+        src, tgt, "en", req, personal_terms=[rule], official_terms=official, protected_segments=(0,)
+    )
+    assert preview.items == ()
+    assert preview.official_collision is not None
+    # Segment 0 is protected but never mentions the term; only the real hit is reported.
+    assert [(s.segment_index, s.reason) for s in preview.skipped_segments] == [
+        (count - 1, "official_collision")
+    ]
+
+    plan = clqa.plan_consistency_propagation(
+        src, tgt, "en", req, personal_terms=[rule], official_terms=official, protected_segments=(0,)
+    )
+    assert plan.patches == ()
+    assert [(s.segment_index, s.reason) for s in plan.skipped_segments] == [
+        (count - 1, "official_collision")
+    ]
+
+
+def test_official_collision_without_any_occurrence_still_blocks_and_reports_no_skips() -> None:
+    """Zero segments mention the official word: the preview still blocks, with no skip noise."""
+    src, tgt = _segmented_draft(30, "普通段落。", "A plain paragraph.")
+    official = [clqa.KnownOfficialTerm(zh="共鸣者", en="Resonator")]
+    rule = clqa.PersonalTermRule(
+        id="tb-1", source="共鸣者", target="Resonater", direction="en", kind="preferred_term"
+    )
+    req = _official_collision_request()
+
+    preview = clqa.build_consistency_preview(
+        src, tgt, "en", req, personal_terms=[rule], official_terms=official
+    )
+    assert preview.official_collision is not None
+    assert preview.items == ()
+    assert preview.skipped_segments == ()
+
+    plan = clqa.plan_consistency_propagation(
+        src, tgt, "en", req, personal_terms=[rule], official_terms=official
+    )
+    assert plan.patches == ()
+    assert plan.skipped_segments == ()
+
+
+def test_ascii_term_boundary_excludes_category_when_planning_cat() -> None:
+    src = "We filed a category.\n\nWe fed the cat."
+    tgt = "我们归档了一个分类。\n\n我们喂了猫。"
+    rule = clqa.PersonalTermRule(
+        id="tb-cat", source="cat", target="猫", direction="en", kind="preferred_term"
+    )
+    req = clqa.ConsistencyPropagationRequest(
+        kind="personal_glossary_drift",
+        source="cat",
+        entry_id="tb-cat",
+        raw_target="猫",
+        expected_target="猫",
+        entry_kind="preferred_term",
+    )
+    plan = clqa.plan_consistency_propagation(src, tgt, "en", req, personal_terms=[rule])
+    assert plan.patches == ()
+    # "category" is not a mention of "cat", so only the real hit is planned.
+    assert [s.segment_index for s in plan.skipped_segments] == [1]
+
+
+def test_explicit_segment_indices_still_reach_the_kernel_unfiltered() -> None:
+    """The caller's explicit scope stays authoritative, even for a segment without the term."""
+    src, tgt = _segmented_draft(4, "共鸣者：请看这里。", "Resonator: Look here.")
+    official = [clqa.KnownOfficialTerm(zh="共鸣者", en="Resonator")]
+    rule = clqa.PersonalTermRule(
+        id="tb-1", source="共鸣者", target="Resonater", direction="en", kind="preferred_term"
+    )
+    req = clqa.ConsistencyPropagationRequest(
+        kind="personal_glossary_drift",
+        source="共鸣者",
+        entry_id="tb-1",
+        raw_target="Resonater",
+        expected_target="Resonater",
+        entry_kind="preferred_term",
+        segment_indices=(0, 3),
+    )
+    plan = clqa.plan_consistency_propagation(
+        src, tgt, "en", req, personal_terms=[rule], official_terms=official
+    )
+    assert plan.patches == ()
+    assert [(s.segment_index, s.reason) for s in plan.skipped_segments] == [
+        (0, "official_collision"),
+        (3, "official_collision"),
+    ]
