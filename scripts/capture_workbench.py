@@ -846,6 +846,41 @@ def _terms_localized_manuscript_adopt():
     return window
 
 
+def _core_settings():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from wuwaterm_client import core_updates
+    from wuwaterm_client.managed_client import ManagedDictionary
+    from wuwaterm_client.ui.settings_dialog import SettingsDialog
+
+    feed = ManagedDictionary(data_dir=_screen.parent / "data")
+    choice = core_updates.RuntimeChoice(None, "0.30.0", "selected")
+
+    async def available():
+        return (core_updates.CoreVersion("0.32.0", "v0.32.0"),)
+
+    service = SimpleNamespace(
+        available=available,
+        state=lambda: core_updates.CoreUpdateState("0.29.1", "0.31.0", "0.30.0", ("0.31.0", "0.30.0")),
+        next_runtime=lambda: core_updates.RuntimeChoice(None, "0.31.0", "selected"),
+    )
+    feed.owner = SimpleNamespace(
+        updates=service, manager=SimpleNamespace(running=True, handshake=SimpleNamespace(core_version="0.30.0"))
+    )
+    with patch.object(core_updates, "session_runtime", return_value=choice):
+        dialog = SettingsDialog(ClientConfig(mode="direct"), dictionary_bootstrap=feed)
+        dialog._select_category(3)
+
+        async def check():
+            dialog.core_settings.check.click()
+            await dialog.core_settings.actions.task
+
+        asyncio.run(check())
+        dialog.show()
+    return dialog
+
+
 def _states(semantic: bool):
     """(name, builder) pairs; each builder returns a window ready to grab."""
     long_source = "\n\n".join([SOURCE] * 24)
@@ -1061,7 +1096,8 @@ def _states(semantic: bool):
                 ("19-srt-subtitle-qa-clean", _srt_subtitle_qa_clean),
                 ("20-term-correction-preview", _term_correction_preview),
                 ("21-term-correction-applied-review", _term_correction_applied_review),
-                ("22-terms-localized-manuscript-adopt", _terms_localized_manuscript_adopt)]
+                ("22-terms-localized-manuscript-adopt", _terms_localized_manuscript_adopt),
+                ("23-core-settings", _core_settings)]
     else:
         states = [("04-terms", terms), ("05-semantic-issue", semantic_issue),
                   ("06-quota-paused", quota), ("07-segments", segments),
@@ -1088,7 +1124,8 @@ def _capture(app, build, path: Path) -> bool:
         print(f"{sheet_path.name} {sheet_image.width()}x{sheet_image.height()} px" if saved
               else f"failed to save {sheet_path}")
         sheet.close()
-    window.manuscript_view._saved_payload = window.manuscript_view._payload
+    if hasattr(window, "manuscript_view"):
+        window.manuscript_view._saved_payload = window.manuscript_view._payload
     window.close()
     window.deleteLater()
     app.processEvents()

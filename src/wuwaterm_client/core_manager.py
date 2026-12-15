@@ -617,8 +617,18 @@ class CoreManager:
 
     # -- Start -------------------------------------------------------------
 
-    async def start(self, *, llm_config: Mapping[str, Any] | None = None) -> ApiClient:
+    async def start(
+        self,
+        *,
+        llm_config: Mapping[str, Any] | None = None,
+        command: Sequence[str] | None = None,
+    ) -> ApiClient:
         """Launch Core, negotiate, and return the client bound to it.
+
+        ``command`` names the runtime for this start only (a downloaded Core
+        version); it wins over the manager's own command and the build's
+        default resolution. ``llm_config={}`` deliberately starts without any
+        remembered model configuration.
 
         Raises :class:`CoreUnavailableError` when this build has no runtime,
         or :class:`CoreStartError` when the child could not be brought up.
@@ -631,8 +641,13 @@ class CoreManager:
             # A child that died on its own leaves its client behind; close it
             # before another one is started rather than leaking the connection.
             await self.stop()
-        command = self._command if self._command is not None else managed_core_command()
-        if command is None:
+        if command is not None:
+            resolved = tuple(command)
+        elif self._command is not None:
+            resolved = self._command
+        else:
+            resolved = managed_core_command()
+        if resolved is None:
             raise CoreUnavailableError("this build has no managed Core runtime")
         try:
             self._data_dir.mkdir(parents=True, exist_ok=True)
@@ -648,7 +663,7 @@ class CoreManager:
         self._handshake = None
         self._data_status = None
         try:
-            await self._spawn(command)
+            await self._spawn(resolved)
             client = await self._negotiate()
             if not self.running:
                 await client.aclose()

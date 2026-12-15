@@ -1857,6 +1857,38 @@ SETTINGS_FORGET_LLM_KEY_BUTTON = "遗忘模型 API Key"
 CONFIRM_FORGET_LLM_KEY_TITLE = "遗忘模型 API Key"
 CONFIRM_FORGET_LLM_KEY_MESSAGE = "要从这台计算机上删除当前模型端点已保存的 API Key 吗？"
 
+CORE_CATEGORY = "本地词库与 Core"
+CORE_TITLE = "本地 Core"
+CORE_RUNNING = "正在运行"
+CORE_BUILTIN = "内置版本"
+CORE_NEXT = "下次启动"
+CORE_OFFLINE = "未连接"
+CORE_ORIGINS = {"builtin": "内置", "selected": "独立安装", "external": "外部管理", "source": "源码"}
+CORE_UNMANAGED = {
+    "external": "Core 由外部指定，请在外部更新。",
+    "source": "源码模式使用开发环境中的 Core。",
+}
+CORE_MISSING_BUILTIN = "无法识别内置 Core，请检查客户端安装。"
+CORE_CHECK = "检查更新"
+CORE_VERSIONS = "可选版本"
+CORE_BUILTIN_SUFFIX = "（内置）"
+CORE_INSTALLED_SUFFIX = "（已安装）"
+CORE_INSTALL = "安装所选版本"
+CORE_RESTORE = "恢复内置"
+CORE_ROLLBACK = "回退到 {version}"
+CORE_UNCHECKED = "尚未检查更新。版本选择会立即保存，下次启动客户端时生效。"
+CORE_CHECKING = "正在检查 Windows 版 Core…"
+CORE_LATEST = "最新 Windows 版 Core 为 {version}。安装时校验兼容性，下次启动客户端时生效。"
+CORE_NO_RELEASES = "暂未找到可选的 Windows 版 Core。"
+CORE_INSTALLING = "正在下载并校验 {version}，可关闭设置继续编辑稿件。"
+CORE_SAVED = "已保存选择。下次启动客户端时生效，当前稿件不受影响。"
+CORE_CHECK_FAILED = "未能获取版本列表，请检查网络后重试。"
+CORE_INSTALL_FAILED = "下载或校验失败，已保留原选择。请检查网络或尝试其他版本。"
+CORE_SELECT_FAILED = "无法切换到该版本，已保留原选择。请检查本地安装。"
+CORE_FALLBACK = "{version} 启动验证失败，已自动回退。"
+CORE_FALLBACK_UNSAVED = "{version} 启动验证失败，已自动回退；本次选择记录未能保存。"
+CORE_RECORD_UNSAVED = "Core 版本选择记录未能保存，下次启动会重新校验。"
+
 SETTINGS_DICTIONARY_SECTION_TITLE = "本地词库"
 SETTINGS_DICTIONARY_DESCRIPTION = "管理本机直连模式使用的官方术语词典与领域知识库。手动导入仅以只读方式复制，绝不修改源文件。"
 SETTINGS_DICTIONARY_STATUS_LABEL = "当前状态"
