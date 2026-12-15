@@ -180,7 +180,6 @@ class CoreUpdateState:
     previous_version: str | None
     installed_versions: tuple[str, ...]
     pending_version: str | None = None
-    last_failure: CoreFailure | None = None
 
 
 def _version_key(version: str) -> tuple[int, ...]:
@@ -430,20 +429,14 @@ def read_selection(path: Path | None = None) -> CoreSelection:
         return CoreSelection()
     if not isinstance(document, Mapping):
         return CoreSelection()
-    schema = document.get("schema")
-    if schema == 1:
-        # The first record: one selected version, no pending trial.
-        confirmed = _stored_version(document.get("version"))
-        previous = _stored_version(document.get("previous"))
-        return CoreSelection(confirmed=confirmed, previous=None if previous == confirmed else previous)
-    if schema != SELECTION_SCHEMA:
+    if document.get("schema") != SELECTION_SCHEMA:
         return CoreSelection()
     confirmed = _stored_version(document.get("confirmed"))
     previous = _stored_version(document.get("previous"))
     pending = _stored_version(document.get("pending"))
     if previous == confirmed:
         previous = None
-    if pending in (confirmed,):
+    if pending == confirmed:
         pending = None
     return CoreSelection(
         confirmed=confirmed,
@@ -819,7 +812,6 @@ class CoreUpdateService:
             previous_version=selection.previous,
             installed_versions=installed_versions(self._app_dir),
             pending_version=selection.pending,
-            last_failure=selection.failed[0] if selection.failed else None,
         )
 
     def next_runtime(self) -> RuntimeChoice:

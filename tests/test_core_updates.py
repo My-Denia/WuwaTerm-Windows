@@ -166,7 +166,7 @@ def test_data_contracts_must_be_readable_both_ways():
     )
 
 
-def test_selection_record_round_trips_and_migrates(tmp_path):
+def test_selection_record_round_trips_and_handles_unreadable_data(tmp_path):
     path = tmp_path / "core-selection.json"
     assert core_updates.read_selection(path) == core_updates.CoreSelection()
     record = core_updates.CoreSelection(
@@ -178,10 +178,6 @@ def test_selection_record_round_trips_and_migrates(tmp_path):
     core_updates.write_selection(record, path)
     assert core_updates.read_selection(path) == record
 
-    path.write_text(
-        json.dumps({"schema": 1, "version": "1.2.3", "previous": None}), encoding="utf-8"
-    )
-    assert core_updates.read_selection(path) == core_updates.CoreSelection(confirmed="1.2.3")
     path.write_text("{", encoding="utf-8")
     assert core_updates.read_selection(path) == core_updates.CoreSelection()
 
