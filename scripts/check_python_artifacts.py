@@ -23,7 +23,7 @@ DATABASE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
 # The embedded shared Core (``wuwaterm``) is allowed; everything else here is
 # what this product actually declares, and a new one is a reviewed change.
 ALLOWED_DEPENDENCIES = frozenset(
-    {"pyside6", "httpx", "keyring", "qasync", "pypinyin", "wuwaterm"}
+    {"pyside6", "certifi", "httpx", "keyring", "qasync", "pypinyin", "wuwaterm"}
 )
 
 
