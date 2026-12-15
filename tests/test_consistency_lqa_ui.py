@@ -641,14 +641,16 @@ def test_preview_invalidates_on_draft_edit_and_rechecks_cleanly(qapp, tmp_path) 
 
 def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_pairs(qapp, tmp_path) -> None:
     """Applying patches never auto-calls remote review/LLM; clicking the explicit button
-    runs ReviewCoordinator only on the mapped changed review pair indices (both source and target)."""
+    runs ReviewCoordinator strictly on the mapped changed review pair indices (zero leakage in
+    top-level or nested context/precedents fields) and marks the report as partial/scoped."""
+    import json
+
     store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-15T00:00:00Z")
-    review_bodies: list[tuple[str, str]] = []
-    semantic_bodies: list[tuple[str, str]] = []
+    review_payloads: list[dict] = []
+    semantic_payloads: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         import hashlib
-        import json
 
         body = json.loads(request.content) if request.content else {}
         if request.url.path == "/v1/capabilities":
@@ -658,7 +660,7 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
                 "capabilities": ["semantic-review-v1"],
             })
         if request.url.path == "/v1/reviews":
-            review_bodies.append((body["source"], body["target"]))
+            review_payloads.append(body)
             h_s = hashlib.sha256(body["source"].encode()).hexdigest()
             h_t = hashlib.sha256(body["target"].encode()).hexdigest()
             return httpx.Response(200, json={
@@ -673,7 +675,7 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
                 "truncated": False,
             })
         if request.url.path == "/v1/semantic-reviews":
-            semantic_bodies.append((body["source"], body["target"]))
+            semantic_payloads.append(body)
             h_s = hashlib.sha256(body["source"].encode()).hexdigest()
             h_t = hashlib.sha256(body["target"].encode()).hexdigest()
             return httpx.Response(200, json={
@@ -709,20 +711,40 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
             filler_s = "用于切分审校段落的长文本内容。" * 60
             filler_t = "Long paragraph content to create distinct review segments. " * 25
             src = "\n\n".join([
-                f"普通段零：{filler_s}",
-                f"主C：段落一 {filler_s}",
+                f"普通段零：共鸣者 {filler_s}",
+                f"主C：段落一 共鸣者 {filler_s}",
                 f"普通段二：{filler_s}",
                 f"主C：段落三 {filler_s}",
             ])
             tgt = "\n\n".join([
-                f"Plain zero: {filler_t}",
-                f"Carry: Seg one {filler_t}",
+                f"Plain zero: Resonator {filler_t}",
+                f"Carry: Seg one Resonator {filler_t}",
                 f"Plain two: {filler_t}",
                 f"Carry: Seg three {filler_t}",
             ])
+            # Plant a precedent choice inside UNSELECTED segment 0 for a term also appearing in segment 1.
+            s0_term_start = src.index("共鸣者")
+            s0_term_end = s0_term_start + len("共鸣者")
             payload = empty_workfile()
-            payload.update(source=src, target=tgt, direction="en")
+            payload.update(
+                source=src,
+                target=tgt,
+                direction="en",
+                choices=[
+                    {
+                        "source": src,
+                        "source_span": {"start": s0_term_start, "end": s0_term_end, "text": "共鸣者"},
+                        "choice": "official_pair",
+                        "candidate": {"zh": "共鸣者", "en": "UNSELECTED_PRECEDENT_ZERO"},
+                    }
+                ],
+            )
             view._replace_document(payload, None)
+            view.precedents_check.setChecked(True)
+            from wuwaterm_client import semantic_session as _sessions
+            assert _sessions.precedent_candidates(view._payload, view._current_pairs()), (
+                "precondition: unselected segment 0 choice must be a valid precedent candidate"
+            )
             entry = store.add(source="主C", target="main DPS", direction="en", kind="preferred_term")
 
             preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
@@ -732,8 +754,8 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
             view.consistency_card.preview_apply_button.click()
 
             # Zero automatic remote calls on apply!
-            assert review_bodies == []
-            assert semantic_bodies == []
+            assert review_payloads == []
+            assert semantic_payloads == []
             assert not view.consistency_card.review_changed_host.isHidden()
             assert view.consistency_card.review_changed_button.text() == (
                 strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED.format(n=1)
@@ -748,12 +770,37 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
                     break
                 await asyncio.wait(tasks)
 
-            assert len(review_bodies) == 1
-            assert len(semantic_bodies) == 1
-            for req_src, req_tgt in (*review_bodies, *semantic_bodies):
-                assert "段落一" in req_src and "main DPS: Seg one" in req_tgt
-                assert "普通段零" not in req_src and "普通段二" not in req_src and "段落三" not in req_src
-                assert "Plain zero" not in req_tgt and "Plain two" not in req_tgt and "Seg three" not in req_tgt
+            assert len(review_payloads) == 1
+            assert len(semantic_payloads) == 1
+            # Verify FULL serialized request bodies (including nested context.before & precedents)
+            # contain ZERO text from unselected segments 0, 2, or 3.
+            assert "context" not in semantic_payloads[0]
+            assert semantic_payloads[0].get("precedents") == []
+            for full_body in (*review_payloads, *semantic_payloads):
+                serialized = json.dumps(full_body, ensure_ascii=False)
+                assert "段落一" in full_body["source"] and "main DPS: Seg one" in full_body["target"]
+                for forbidden in (
+                    "普通段零",
+                    "Plain zero",
+                    "普通段二",
+                    "Plain two",
+                    "段落三",
+                    "Seg three",
+                    "UNSELECTED_PRECEDENT_ZERO",
+                ):
+                    assert forbidden not in serialized
+
+            # Scoped long-manuscript report must identify checked/total segments rather than full report.
+            assert view._report is not None
+            assert view._report.get("scope") == {"checked_segments": 1, "total_segments": 4}
+            assert view.report_label.text() == strings.MANUSCRIPT_SCOPED_REPORT.format(
+                checked=1,
+                total=4,
+                count=0,
+                not_evaluated=0,
+                truncated=strings.STATUS_NO,
+            )
+            assert not view.report_label.text().startswith("当前报告：")
         finally:
             view.cancel_background_work(clear_recovery_draft=True)
             view.close()
@@ -764,15 +811,17 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
 def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthful_whole_doc_label(
     qapp, tmp_path
 ) -> None:
-    """Short docs with multiple explicit alignments send ONLY the changed pair to BOTH /v1/reviews
-    and /v1/semantic-reviews; short single-pair docs show a truthful whole-document review button."""
+    """Short docs with multiple pairs send ONLY the changed pair (zero nested context/precedents
+    leakage) and report partial scope; short single-pair docs show a truthful whole-document button
+    and full current report."""
+    import json
+
     store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-15T00:00:00Z")
-    review_bodies: list[tuple[str, str]] = []
-    semantic_bodies: list[tuple[str, str]] = []
+    review_payloads: list[dict] = []
+    semantic_payloads: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         import hashlib
-        import json
 
         body = json.loads(request.content) if request.content else {}
         if request.url.path == "/v1/capabilities":
@@ -782,7 +831,7 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
                 "capabilities": ["semantic-review-v1"],
             })
         if request.url.path == "/v1/reviews":
-            review_bodies.append((body["source"], body["target"]))
+            review_payloads.append(body)
             return httpx.Response(200, json={
                 "request_id": "req-short-r",
                 "source_revision": hashlib.sha256(body["source"].encode()).hexdigest(),
@@ -795,7 +844,7 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
                 "truncated": False,
             })
         if request.url.path == "/v1/semantic-reviews":
-            semantic_bodies.append((body["source"], body["target"]))
+            semantic_payloads.append(body)
             return httpx.Response(200, json={
                 "request_id": "req-short-sem",
                 "review_version": "semantic-review-v1",
@@ -822,13 +871,15 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
     async def _run() -> None:
         try:
             # Part A1: short manuscript (<=2000 chars) with TWO explicit alignment pairs separated by an
-            # untranslated gap -> pair_segments_with_gaps yields 2 distinct ready review pairs (indices 0 and 2).
-            src = "主C：第一对齐段。\n\n未译中段。\n\n主C：第二对齐段。"
-            tgt = "Carry: First aligned.\n\nCarry: Second aligned."
-            s0_end = len("主C：第一对齐段。")
-            s1_start = src.index("主C：第二对齐段。")
-            t0_end = len("Carry: First aligned.")
-            t1_start = tgt.index("Carry: Second aligned.")
+            # untranslated gap -> pair_segments_with_gaps yields 3 pairs (ready indices 0 and 2).
+            src = "主C：第一对齐段 共鸣者。\n\n未译中段。\n\n主C：第二对齐段 共鸣者。"
+            tgt = "Carry: First aligned Resonator.\n\nCarry: Second aligned Resonator."
+            s0_end = len("主C：第一对齐段 共鸣者。")
+            s1_start = src.index("主C：第二对齐段 共鸣者。")
+            t0_end = len("Carry: First aligned Resonator.")
+            t1_start = tgt.index("Carry: Second aligned Resonator.")
+            s0_term_start = src.index("共鸣者")
+            s0_term_end = s0_term_start + len("共鸣者")
             payload = empty_workfile()
             payload.update(
                 source=src,
@@ -844,8 +895,21 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
                         "target": {"start": t1_start, "end": len(tgt), "text": tgt[t1_start:]},
                     },
                 ],
+                choices=[
+                    {
+                        "source": src,
+                        "source_span": {"start": s0_term_start, "end": s0_term_end, "text": "共鸣者"},
+                        "choice": "official_pair",
+                        "candidate": {"zh": "共鸣者", "en": "UNSELECTED_ALIGN_PRECEDENT"},
+                    }
+                ],
             )
             view._replace_document(payload, None)
+            view.precedents_check.setChecked(True)
+            from wuwaterm_client import semantic_session as _sessions
+            assert _sessions.precedent_candidates(view._payload, view._current_pairs()), (
+                "precondition: unselected segment 0 choice must be a valid precedent candidate"
+            )
             entry = store.add(source="主C", target="main DPS", direction="en", kind="preferred_term")
 
             preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
@@ -854,7 +918,7 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
             view.consistency_card._preview_checkboxes[0].setChecked(False)
             view.consistency_card.preview_apply_button.click()
 
-            assert review_bodies == [] and semantic_bodies == []
+            assert review_payloads == [] and semantic_payloads == []
             assert view.consistency_card.review_changed_button.text() == (
                 strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED.format(n=1)
             )
@@ -866,13 +930,31 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
                     break
                 await asyncio.wait(tasks)
 
-            assert review_bodies == [("主C：第二对齐段。", "main DPS: Second aligned.")]
-            assert semantic_bodies == [("主C：第二对齐段。", "main DPS: Second aligned.")]
+            assert len(review_payloads) == 1 and len(semantic_payloads) == 1
+            assert review_payloads[0]["source"] == "主C：第二对齐段 共鸣者。"
+            assert review_payloads[0]["target"] == "main DPS: Second aligned Resonator."
+            assert semantic_payloads[0]["source"] == "主C：第二对齐段 共鸣者。"
+            assert semantic_payloads[0]["target"] == "main DPS: Second aligned Resonator."
+            assert "context" not in semantic_payloads[0]
+            assert semantic_payloads[0].get("precedents") == []
+            for full_body in (*review_payloads, *semantic_payloads):
+                serialized = json.dumps(full_body, ensure_ascii=False)
+                for forbidden in ("第一对齐段", "First aligned", "未译中段", "UNSELECTED_ALIGN_PRECEDENT"):
+                    assert forbidden not in serialized
+            assert view._report is not None
+            assert view._report.get("scope") == {"checked_segments": 1, "total_segments": 3}
+            assert view.report_label.text() == strings.MANUSCRIPT_SCOPED_REPORT.format(
+                checked=1,
+                total=3,
+                count=0,
+                not_evaluated=0,
+                truncated=strings.STATUS_NO,
+            )
 
             # Part A2: short manuscript (1801..2000 chars, still <= DOCUMENT_REVIEW_LIMIT) with 2 ready pairs
-            # sends ONLY the changed pair to /v1/reviews and /v1/semantic-reviews.
-            review_bodies.clear()
-            semantic_bodies.clear()
+            # sends ONLY the changed pair (no context.before from pair 0) and reports 1/2 partial scope.
+            review_payloads.clear()
+            semantic_payloads.clear()
             mid_src = f"主C：段甲。{'甲' * 940}\n\n主C：段乙。{'乙' * 940}"
             mid_tgt = f"Carry: Alpha. {'a' * 930}\n\nCarry: Beta. {'b' * 930}"
             assert len(mid_src) <= 2000 and len(mid_tgt) <= 2000
@@ -893,12 +975,27 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
                     await asyncio.sleep(0)
                     break
                 await asyncio.wait(tasks)
-            assert len(review_bodies) == 1 and len(semantic_bodies) == 1
-            for req_src, req_tgt in (*review_bodies, *semantic_bodies):
-                assert "段乙" in req_src and "main DPS: Beta." in req_tgt
-                assert "段甲" not in req_src and "Alpha" not in req_tgt
+            assert len(review_payloads) == 1 and len(semantic_payloads) == 1
+            assert "context" not in semantic_payloads[0]
+            for full_body in (*review_payloads, *semantic_payloads):
+                serialized = json.dumps(full_body, ensure_ascii=False)
+                assert "段乙" in full_body["source"] and "main DPS: Beta." in full_body["target"]
+                for forbidden in ("段甲", "Alpha", "甲甲甲", "aaa"):
+                    assert forbidden not in serialized
+            assert view._report is not None
+            assert view._report.get("scope") == {"checked_segments": 1, "total_segments": 2}
+            assert view.report_label.text() == strings.MANUSCRIPT_SCOPED_REPORT.format(
+                checked=1,
+                total=2,
+                count=0,
+                not_evaluated=0,
+                truncated=strings.STATUS_NO,
+            )
 
-            # Part B: short manuscript with NO split (1 whole-doc pair) -> truthful whole-doc label.
+            # Part B: short manuscript with NO split (1 whole-doc pair) -> truthful whole-doc label
+            # AND full current report wording (not partial/scoped).
+            review_payloads.clear()
+            semantic_payloads.clear()
             plain_payload = empty_workfile()
             plain_payload.update(source="主C：段一。\n\n主C：段二。", target="Carry: One.\n\nCarry: Two.", direction="en")
             view._replace_document(plain_payload, None)
@@ -907,6 +1004,21 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
             view.consistency_card._preview_checkboxes[1].setChecked(False)
             view.consistency_card.preview_apply_button.click()
             assert view.consistency_card.review_changed_button.text() == strings.MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE
+            view.consistency_card.review_changed_button.click()
+            for _ in range(100):
+                tasks = [t for t in (view._task, view._semantic_task) if t is not None and not t.done()]
+                if not tasks:
+                    await asyncio.sleep(0)
+                    break
+                await asyncio.wait(tasks)
+            assert view._report is not None
+            assert "scope" not in view._report
+            assert view.report_label.text() == strings.MANUSCRIPT_CURRENT_REPORT.format(
+                count=0,
+                not_evaluated=0,
+                truncated=strings.STATUS_NO,
+            )
+            assert "局部复核" not in view.report_label.text()
         finally:
             view.cancel_background_work(clear_recovery_draft=True)
             view.close()

@@ -3473,19 +3473,43 @@ class ManuscriptView(TermReportMixin, QWidget):
             "cancelled": strings.STATUS_CANCELLED_NOTE,
             "error": self._review_detail,
         }
+        tooltip = strings.MANUSCRIPT_REPORT_NOTE
         if self._review_state == "saved" and self._report is not None:
             label = strings.MANUSCRIPT_SAVED_REPORT.format(count=len(self._report["findings"]))
         elif self._review_state == "current" and self._report is not None:
             report = self._report
-            label = strings.MANUSCRIPT_CURRENT_REPORT.format(
-                count=len(report["findings"]), not_evaluated=report["coverage"]["not_evaluated"],
-                truncated=strings.STATUS_YES if report["truncated"] or any(f["candidates_truncated"] for f in report["findings"]) else strings.STATUS_NO)
+            scope = report.get("scope") if isinstance(report, Mapping) else None
+            checked_segments = int(scope.get("checked_segments", 0)) if isinstance(scope, Mapping) else 0
+            total_segments = int(scope.get("total_segments", 0)) if isinstance(scope, Mapping) else 0
+            truncated_text = (
+                strings.STATUS_YES
+                if report["truncated"] or any(f["candidates_truncated"] for f in report["findings"])
+                else strings.STATUS_NO
+            )
+            if 0 < checked_segments < total_segments:
+                label = strings.MANUSCRIPT_SCOPED_REPORT.format(
+                    checked=checked_segments,
+                    total=total_segments,
+                    count=len(report["findings"]),
+                    not_evaluated=report["coverage"]["not_evaluated"],
+                    truncated=truncated_text,
+                )
+                tooltip = strings.MANUSCRIPT_SCOPED_REPORT_NOTE.format(
+                    checked=checked_segments,
+                    total=total_segments,
+                )
+            else:
+                label = strings.MANUSCRIPT_CURRENT_REPORT.format(
+                    count=len(report["findings"]),
+                    not_evaluated=report["coverage"]["not_evaluated"],
+                    truncated=truncated_text,
+                )
             if any(self._finding_recheck):
                 label += strings.MANUSCRIPT_REPORT_RECHECK.format(count=sum(self._finding_recheck))
         else:
             label = labels.get(self._review_state, strings.MANUSCRIPT_NO_REPORT)
         self.report_label.setText(label)
-        self.report_label.setToolTip(strings.MANUSCRIPT_REPORT_NOTE)
+        self.report_label.setToolTip(tooltip)
         self.request_id_label.setText(strings.REQUEST_ID_LABEL.format(request_id=self._request_id or strings.REQUEST_ID_PLACEHOLDER))
 
     def _set_review_state(self, state: str, *, detail: str = "", request_id: str | None = None) -> None:
@@ -3913,13 +3937,29 @@ class ManuscriptView(TermReportMixin, QWidget):
             shown += 1
         if not shown:
             return
-        self._show_term_report({
-            "request_id": None, "findings": findings,
-            "coverage": {"evaluated": evaluated, "not_evaluated": max(0, not_evaluated),
-                         "rules": list(sr.COVERAGE_RULES)},
+        segment_report: dict[str, Any] = {
+            "request_id": None,
+            "findings": findings,
+            "coverage": {
+                "evaluated": evaluated,
+                "not_evaluated": max(0, not_evaluated),
+                "rules": list(sr.COVERAGE_RULES),
+            },
             "truncated": truncated,
-        }, state="saved" if basis is None else "current", refs=refs, recheck=recheck, saved=saved_flags,
-            ambiguous=ambiguous)
+        }
+        if shown < len(records):
+            segment_report["scope"] = {
+                "checked_segments": shown,
+                "total_segments": len(records),
+            }
+        self._show_term_report(
+            segment_report,
+            state="saved" if basis is None else "current",
+            refs=refs,
+            recheck=recheck,
+            saved=saved_flags,
+            ambiguous=ambiguous,
+        )
 
     def _cancel_review(self) -> None:
         """The cancel button: pause what is in flight, in the order a press means

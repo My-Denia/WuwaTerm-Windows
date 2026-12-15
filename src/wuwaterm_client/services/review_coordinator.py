@@ -772,9 +772,10 @@ class ReviewCoordinator:
         if not scoped:
             return False
         payload = self._edits.payload
+        all_pairs = self._alignment.current_pairs(payload)
         pairs = [
             pair
-            for pair in self._alignment.current_pairs(payload)
+            for pair in all_pairs
             if pair.index in scoped and pair.status == STATUS_READY and pair_is_sendable(pair, source, target)
         ]
         if not pairs:
@@ -838,10 +839,19 @@ class ReviewCoordinator:
                 "rules": rules,
             },
             "truncated": truncated,
+            "scope": {
+                "checked_segments": len(pairs),
+                "total_segments": len(all_pairs),
+            },
         }
         self.set_review_state("current", request_id=last_request_id)
         self.host.show_term_report(combined_report)
-        self.host.report_status(strings.MANUSCRIPT_REPORT_NOTE)
+        self.host.report_status(
+            strings.MANUSCRIPT_SCOPED_REPORT_NOTE.format(
+                checked=len(pairs),
+                total=len(all_pairs),
+            )
+        )
         self.host.update_controls()
         return True
 
@@ -1360,10 +1370,23 @@ class ReviewCoordinator:
                 report=None,
                 index=pair.index,
             )
-            before = self._alignment.context_for(payload, pair)
+            if self.scoped_pair_indices is None:
+                before = self._alignment.context_for(payload, pair)
+                precedent_pairs = pairs
+                clamp_precedents = False
+            else:
+                before = (
+                    self._alignment.context_for(payload, pair)
+                    if pair.index > 0 and (pair.index - 1) in self.scoped_pair_indices
+                    else None
+                )
+                precedent_pairs = [p for p in pairs if p.index in self.scoped_pair_indices]
+                clamp_precedents = True
             precedents = (
                 semantic.select_precedents(
-                    sessions.precedent_candidates(payload, pairs), key[4], pair.source.core_start
+                    sessions.precedent_candidates(payload, precedent_pairs, clamp_to_pair=clamp_precedents),
+                    key[4],
+                    pair.source.core_start,
                 )
                 if self.host.precedents_selected() and need_semantic
                 else []

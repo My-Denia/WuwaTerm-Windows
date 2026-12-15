@@ -547,24 +547,31 @@ def _snippet(source: str, start: int, end: int) -> str:
     return source[left:right]
 
 
-def precedent_candidates(payload: dict, pairs) -> list[tuple[int, dict]]:
+def precedent_candidates(
+    payload: dict, pairs, *, clamp_to_pair: bool = False
+) -> list[tuple[int, dict]]:
     """Human decisions, as ``(end position, precedent)`` for ``select_precedents``.
 
     Only human actions qualify: an official-pair or not-a-term choice, or a
     rendering the owner accepted or adjusted. Automatic matches and review
     results never become precedents (ADR 0019). Each precedent states one
-    occurrence and is anchored to the segment that contains it.
+    occurrence and is anchored to the segment that contains it. When
+    ``clamp_to_pair=True`` (scoped review), snippets are sliced strictly within
+    the owning pair's core so unselected neighbors never leak into the payload.
     """
     from .manuscript import _recovered_mention
 
     source = payload["source"]
     direction = payload["direction"]
 
-    def anchor(start: int, end: int) -> dict | None:
+    def anchor(start: int, end: int) -> tuple[dict, Any] | None:
         for pair in pairs:
             if pair.source.core_start <= start and end <= pair.source.core_end:
-                return {"segment_index": pair.index, "source_start": start - pair.source.core_start,
-                        "source_end": end - pair.source.core_start}
+                return (
+                    {"segment_index": pair.index, "source_start": start - pair.source.core_start,
+                     "source_end": end - pair.source.core_start},
+                    pair,
+                )
         return None
 
     def candidate(start: int, end: int, choice: str, rendering: str | None) -> tuple[int, dict] | None:
@@ -573,11 +580,17 @@ def precedent_candidates(payload: dict, pairs) -> list[tuple[int, dict]]:
             return None
         if rendering is not None and not 0 < len(rendering) <= semantic.MAX_PRECEDENT_RENDERING_SCALARS:
             return None
-        where = anchor(start, end)
-        if where is None:
+        found = anchor(start, end)
+        if found is None:
             return None
+        where, pair = found
+        if clamp_to_pair:
+            pair_source = source[pair.source.core_start:pair.source.core_end]
+            snippet = _snippet(pair_source, start - pair.source.core_start, end - pair.source.core_start)
+        else:
+            snippet = _snippet(source, start, end)
         return end, {"surface": surface, "choice": choice, "rendering": rendering,
-                     "snippet": _snippet(source, start, end), "anchor": where, "scope": "occurrence"}
+                     "snippet": snippet, "anchor": where, "scope": "occurrence"}
 
     out: list[tuple[int, dict]] = []
     for choice in payload.get("choices", []):

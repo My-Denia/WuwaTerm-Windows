@@ -841,7 +841,8 @@ def _terms_localized_manuscript_adopt():
     view._render_localized_result(_candidate_localized_result())
     window.show_page(main_window_module.PAGE_TERMS)
     QApplication.processEvents()
-    view.detail_scroll.verticalScrollBar().setValue(view.detail_scroll.verticalScrollBar().maximum())
+    view.detail_scroll.ensureWidgetVisible(view.adopt_pair_button, 0, 12)
+    QApplication.processEvents()
     return window
 
 

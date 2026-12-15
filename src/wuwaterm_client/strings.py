@@ -117,7 +117,15 @@ MANUSCRIPT_REVIEW_STOPPED = "已结束对这次审校的等待；请重新审校
 MANUSCRIPT_REPORT_STALE = "正文已更改，审校报告已过期。"
 MANUSCRIPT_REPORT_UNSAVEABLE = "报告不符合稿件保存格式，未使用该结果。"
 MANUSCRIPT_CURRENT_REPORT = "当前报告：{count} 条发现；未评估 {not_evaluated}；结果截断：{truncated}。"
+MANUSCRIPT_SCOPED_REPORT = (
+    "局部复核（已检查 {checked}/{total} 段，其余段未参与本次检查）："
+    "{count} 条发现；未评估 {not_evaluated}；结果截断：{truncated}。"
+)
 MANUSCRIPT_REPORT_NOTE = "审校只检查术语约束和基础结构，不评估完整句意。"
+MANUSCRIPT_SCOPED_REPORT_NOTE = (
+    "本次为局部复核（仅检查 {checked}/{total} 段，其余段未参与本次检查）；"
+    "审校只检查术语约束和基础结构，不评估完整句意。"
+)
 MANUSCRIPT_HISTORY = "已恢复历史报告；历史报告不代表当前正文已审校。"
 MANUSCRIPT_LOCATED = "已定位两侧原文。"
 MANUSCRIPT_PARTIAL_LOCATION = "部分位置无法精确定位；请手动查看。"
