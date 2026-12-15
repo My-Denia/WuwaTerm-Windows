@@ -1192,3 +1192,68 @@ def test_managed_model_save_refreshes_status_only_after_core_settles(qapp, tmp_p
         asyncio.run(exercise())
     finally:
         window.close()
+
+
+def test_core_install_survives_settings_close_without_switching_the_running_core(
+    qapp, tmp_path, monkeypatch, memory_vault
+):
+    from PySide6.QtWidgets import QWidget
+
+    from wuwaterm_client import core_updates
+    from wuwaterm_client.managed_client import ManagedDictionary
+
+    choice = core_updates.RuntimeChoice(None, "1.1.0", "selected")
+    monkeypatch.setattr(core_updates, "session_runtime", lambda: choice)
+    feed = ManagedDictionary(data_dir=tmp_path)
+    host = QWidget()
+    config = ClientConfig(mode=MODE_DIRECT)
+    service = core_updates.CoreUpdateService(app_dir=tmp_path)
+    selected = "1.1.0"
+    release = asyncio.Event()
+
+    async def available():
+        return tuple(core_updates.CoreVersion(v, "v" + v) for v in ("1.3.0", "1.2.0"))
+
+    async def install(version):
+        nonlocal selected
+        await release.wait()
+        selected = version
+        return service.state()
+
+    monkeypatch.setattr(service, "available", available)
+    monkeypatch.setattr(service, "install", install)
+    monkeypatch.setattr(
+        service, "state", lambda: core_updates.CoreUpdateState("1.0.0", selected, None, (selected,))
+    )
+    monkeypatch.setattr(
+        service, "next_runtime", lambda: core_updates.RuntimeChoice(None, selected, "selected")
+    )
+    feed.owner = SimpleNamespace(
+        manager=SimpleNamespace(running=True, handshake=SimpleNamespace(core_version="1.1.0")),
+        updates=service,
+    )
+
+    async def exercise():
+        dialog = SettingsDialog(config, host, dictionary_bootstrap=feed)
+        dialog.category_buttons[3].click()
+        card = dialog.core_settings
+        card.check.click()
+        await card.actions.task
+        card.versions.setCurrentIndex(1)
+        card.install.click()
+        dialog.reject()
+        reopened = SettingsDialog(config, host, dictionary_bootstrap=feed)
+        reopened.category_buttons[3].click()
+        card = reopened.core_settings
+        assert card.progress.is_running() and not card.check.isEnabled()
+        assert "1.1.0" in card.next_start.text()
+        release.set()
+        await card.actions.task
+        assert "1.2.0" in card.next_start.text()
+        assert "1.1.0" in card.running.text()
+        assert card.restore.isVisibleTo(reopened)
+        assert not card.progress.is_running()
+        reopened.reject()
+
+    asyncio.run(exercise())
+    host.close()
