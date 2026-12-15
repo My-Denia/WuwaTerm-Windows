@@ -136,6 +136,7 @@ def test_invalid_windows_release_never_publishes_a_runtime(tmp_path):
         "manifest_version": 2,
         "dry_run": False,
         "api_protocol": {"local_control_version": "local-v1"},
+        "data_contract": {"terms_schema_version": 3},
     }
     files = {
         "SHA256SUMS": f"{bundle['sha256']}  {bundle['filename']}".encode(),
