@@ -1149,3 +1149,93 @@ def test_targeted_endpoints_preserve_error_envelopes_and_downgrade_on_legacy_404
     err_t, err_p = asyncio.run(scenario())
     assert (err_t.code, err_t.request_id, err_t.status_code) == ("rate_limited", "r-429", 429)
     assert (err_p.code, err_p.request_id, err_p.status_code) == ("input_too_long", "r-422", 422)
+
+
+def test_official_collisions_map_target_direction_to_source_and_project_hits() -> None:
+    """The workbench direction is the target language; Core's is the source side.
+
+    ``direction == "zh"`` means "translate to Chinese", so the sources are
+    English and Core is asked for ``en_to_zh`` - the opposite word would make
+    every collision check look at the wrong half of the pair. The reply is
+    projected back onto the workbench's key, and a reply that answers another
+    side is refused instead of cached as a collision.
+    """
+    revision = "a" * 64
+    requests: list[dict] = []
+    wrong_side = {"value": False}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={
+                "api_version": "v1",
+                "capabilities": ["dictionary-identity-v1", "official-term-collisions-v1"],
+                "request_id": "req-caps",
+            })
+        if request.url.path == "/v1/dictionary":
+            return httpx.Response(200, json={
+                "revision": revision,
+                "schema_version": "3",
+                "source_commit": None,
+                "source_game_version": None,
+                "term_count": 2,
+                "request_id": "req-id",
+            })
+        assert request.url.path == "/v1/terms/official-collisions"
+        body = json.loads(request.content)
+        requests.append(body)
+        source_lang = "en" if body["direction"] == "en_to_zh" else "zh"
+        if wrong_side["value"]:
+            source_lang = "zh" if source_lang == "en" else "en"
+        return httpx.Response(200, json={
+            "direction": body["direction"],
+            "matches": [
+                {
+                    "source": source,
+                    "zh": f"中:{source}",
+                    "en": f"EN:{source}",
+                    "direction": source_lang,
+                }
+                for source in body["sources"]
+            ],
+            "request_id": "req-collisions",
+        })
+
+    client = _client(handler)
+
+    async def scenario():
+        try:
+            await client.get_capabilities()
+            returned, hits = await client.lookup_official_collisions([
+                ("Forte Circuit", "zh"),
+                ("秧秧", "en"),
+                ("Forte Circuit", "zh"),
+                ("   ", "zh"),
+                ("ignored", "ja"),
+            ])
+            assert client.official_collision_source().uses_dictionary
+            wrong_side["value"] = True
+            with pytest.raises(ClientError) as refusal:
+                await client.lookup_official_collisions([("秧秧", "en")])
+            return returned, hits, refusal.value
+        finally:
+            await client.aclose()
+
+    returned, hits, refusal = asyncio.run(scenario())
+    # One request per source language, both sources in the workbench's order
+    # within their group, duplicates and unusable pairs dropped.
+    assert requests[:2] == [
+        {"direction": "zh_to_en", "sources": ["秧秧"]},
+        {"direction": "en_to_zh", "sources": ["Forte Circuit"]},
+    ]
+    assert returned == revision
+    assert hits == {
+        ("秧秧", "en"): {"zh": "中:秧秧", "en": "EN:秧秧", "source": "秧秧", "direction": "en"},
+        ("Forte Circuit", "zh"): {
+            "zh": "中:Forte Circuit",
+            "en": "EN:Forte Circuit",
+            "source": "Forte Circuit",
+            "direction": "zh",
+        },
+    }
+    # A reply on the wrong side is not a collision answer for this request.
+    assert refusal.code == ERROR_UNKNOWN

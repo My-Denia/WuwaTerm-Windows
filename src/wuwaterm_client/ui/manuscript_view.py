@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 
 from .. import consistency_lqa as clqa
 from .. import knowledge
+from .. import official_collisions as oc
 from .. import segment_records as sr
 from .. import semantic, strings
 from .. import structure as l1
@@ -3831,6 +3832,10 @@ class ManuscriptView(TermReportMixin, QWidget):
         if hasattr(self, "knowledge_panel"):
             self.knowledge_panel.reset_for_endpoint_change()
         self._controller.provenance.reset_for_endpoint_change()
+        # Another service: its dictionary generation and every answer cached
+        # against it are void, and an in-flight check must not land here.
+        self._official_collision_revision = None
+        self._reset_official_collision_state(clear_cache=True, clear_extra=True)
         # Another service: its basis is unknown until its first check.
         self._reset_term_session(self._segment_cursor)
         self.status_label.setText(strings.MANUSCRIPT_ENDPOINT_CHANGED)
@@ -4200,24 +4205,17 @@ class ManuscriptView(TermReportMixin, QWidget):
             self._refresh_my_terms()
 
     def _official_collision_capability(self) -> tuple[bool, bool, str | None]:
-        """Return ``(uses_local_lookup, ready, revision)`` for official collision checks.
+        """Return ``(uses_dictionary_lookup, ready, revision)`` for official collision checks.
 
-        Remote clients without ``lookup_official_collisions`` rely on session
-        official terms (``uses_local_lookup=False``). When ``uses_local_lookup``
-        is ``True`` and ``ready`` is ``False``, the local dictionary is not ready
-        and must block automatic propagation rather than passing as collision-free.
+        The attached client owns the decision: it knows its own mode and the
+        capability the service advertised, so a server without the endpoint
+        keeps the session index (``uses_dictionary_lookup=False``) and a
+        managed or direct dictionary reports its own readiness. When the
+        dictionary is the source and it is not ready, collisions must block
+        automatic propagation rather than pass as collision-free.
         """
-        lookup_fn = getattr(self._api_client, "lookup_official_collisions", None)
-        if not callable(lookup_fn):
-            return False, False, None
-        bootstrap = getattr(self._api_client, "bootstrap", None)
-        if bootstrap is not None and callable(getattr(bootstrap, "snapshot", None)):
-            snap = bootstrap.snapshot()
-            revision = getattr(snap, "revision", None)
-            if not getattr(snap, "terms_ready", True):
-                return True, False, revision
-            return True, True, revision
-        return True, True, getattr(self._api_client, "dictionary_revision", None)
+        source = self._api_client.official_collision_source()
+        return source.uses_dictionary, source.ready, source.revision
 
     def _current_official_revision(self) -> tuple[bool, str | None]:
         _, ready, revision = self._official_collision_capability()
@@ -4352,8 +4350,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         expected_revision: str | None,
         candidate_queries: Sequence[tuple[str, str]],
     ) -> bool:
-        lookup_fn = getattr(self._api_client, "lookup_official_collisions", None)
-        if not callable(lookup_fn) or not candidate_queries:
+        if not candidate_queries:
             return False
         if self._official_collision_task is not None and not self._official_collision_task.done():
             return False
@@ -4388,7 +4385,9 @@ class ManuscriptView(TermReportMixin, QWidget):
             returned_revision: str | None = None
             hits: Mapping[tuple[str, str], Any] = {}
             try:
-                returned_revision, hits = await lookup_fn(tuple(missing))
+                returned_revision, hits = await self._api_client.lookup_official_collisions(
+                    tuple(missing)
+                )
             except asyncio.CancelledError:
                 return
             except (ClientError, OSError):
@@ -5437,6 +5436,10 @@ class ManuscriptView(TermReportMixin, QWidget):
         in-flight requests issued under the previous credential cannot commit."""
         self._controller.provenance.reset_for_credential_change()
         self._controller.invalidate_provenance_for_credential_change()
+        # The credential names which dictionary answers, not just which
+        # server: cached official-term results belong to the old one.
+        self._official_collision_revision = None
+        self._reset_official_collision_state(clear_cache=True, clear_extra=True)
         self._capabilities = None
         self._clear_prompt_references()
         if hasattr(self, "knowledge_panel"):
@@ -5447,7 +5450,31 @@ class ManuscriptView(TermReportMixin, QWidget):
 
     def set_capabilities(self, capabilities: frozenset[str] | None) -> None:
         """Apply externally fetched server capabilities to the workbench."""
+        previous = self._capabilities
         self._capabilities = capabilities
+        # A capability can arrive after the first collection (a remote probe
+        # answers later): full-dictionary collision checking turns on then,
+        # so the terms already in this manuscript have to be checked instead
+        # of staying on the session index.
+        if (
+            capabilities is not None
+            and oc.CAPABILITY_OFFICIAL_TERM_COLLISIONS in capabilities
+            and (
+                previous is None
+                or oc.CAPABILITY_OFFICIAL_TERM_COLLISIONS not in previous
+            )
+        ):
+            ready, revision = self._sync_official_collision_state()
+            if ready:
+                personal_entries = (
+                    self._termbase_store.entries
+                    if self._termbase_store.usable
+                    else ()
+                )
+                self._schedule_pending_official_collisions(
+                    revision, personal_entries
+                )
+            self._on_official_collision_state_changed()
         self._update_controls()
 
     def set_send_user_memory_references(self, enabled: bool) -> None:
