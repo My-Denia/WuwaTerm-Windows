@@ -18,8 +18,9 @@ from .core_manager import (
 )
 from .credentials import CredentialStoreUnavailable, credential_origin, read_llm_api_key
 from .errors import ERROR_LLM_UNAVAILABLE, ERROR_OFFLINE, ClientError
+from .knowledge import CAPABILITY_LONG_DOC_LEDGER, CAPABILITY_USER_MEMORY_CONTEXT
 from .official_collisions import OfficialCollisionSource
-from .semantic import CAPABILITY_SEMANTIC_REVIEW
+from .semantic import CAPABILITY_SEMANTIC_REVIEW, CAPABILITY_TRANSLATION_CONTEXT
 from .services.dictionary_bootstrap import (
     STATE_DOWNLOADING,
     STATE_ERROR,
@@ -28,6 +29,17 @@ from .services.dictionary_bootstrap import (
     DictionarySnapshot,
     _UNSET,
 )
+
+
+# Core can still advertise the previous model while a settings change is pending or failed.
+_MODEL_CAPABILITIES = frozenset({
+    CAPABILITY_SEMANTIC_REVIEW,
+    CAPABILITY_TRANSLATION_CONTEXT,
+    CAPABILITY_USER_MEMORY_CONTEXT,
+    CAPABILITY_LONG_DOC_LEDGER,
+    "long-text-translation-v1",
+    "protected-translation-v1",
+})
 
 
 class ManagedDictionary(DictionaryBootstrapService):
@@ -328,7 +340,7 @@ class ManagedClient:
         client = await self.connect()
         capabilities = await client.get_capabilities()
         if not self.has_llm_configured():
-            return capabilities - {CAPABILITY_SEMANTIC_REVIEW}
+            return capabilities - _MODEL_CAPABILITIES
         return capabilities
 
     get_dictionary = _forward(ApiClient.get_dictionary)
