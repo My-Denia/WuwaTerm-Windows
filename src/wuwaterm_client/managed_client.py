@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import os
 from functools import wraps
 from pathlib import Path
 
+from . import core_updates
 from .api import ApiClient
 from .config import ClientConfig, usable_base_url
 from .core_manager import (
+    CORE_EXECUTABLE_ENV,
     CoreDataStatus,
     CoreManager,
     CoreManagerError,
@@ -86,6 +89,16 @@ class ManagedDictionary(DictionaryBootstrapService):
     @property
     def disconnected(self) -> bool:
         return self.owner is not None and not self.owner.manager.running
+
+    @property
+    def updates(self) -> core_updates.CoreUpdateService | None:
+        """The Core version manager, when this feed is attached to a client.
+
+        The settings page already holds this bootstrap object, so Core
+        versions are managed through it rather than a second app-wide
+        singleton.
+        """
+        return self.owner.updates if self.owner is not None else None
 
     def reconnect(self) -> asyncio.Task | None:
         # The child and its HTTP client must outlive the click handler.
@@ -187,6 +200,7 @@ class ManagedClient:
             request_timeout=config.request_timeout_seconds,
             translate_timeout=config.translate_timeout_seconds,
         )
+        self.updates = core_updates.CoreUpdateService()
         self._lock = asyncio.Lock()
         self._previous = bootstrap.retiring
         self._stopped = asyncio.Event()
@@ -262,8 +276,7 @@ class ManagedClient:
                     continue
                 try:
                     if not self.manager.running:
-                        await self.manager.start(llm_config=fields)
-                        configured = bool(fields["api_key"])
+                        configured = await self._start_core(fields)
                     else:
                         result = await self.manager.update_llm_config(**fields)
                         configured = result["configured"]
@@ -295,6 +308,70 @@ class ManagedClient:
                 self.config.translate_timeout_seconds,
             )
             return client
+
+    async def _start_core(self, fields: dict) -> bool:
+        """Start this session's Core, trialling a pending version only once.
+
+        A pending runtime starts WITHOUT model configuration. Only after its
+        handshake names that version and the existing dictionary revisions
+        are still ready (an empty dictionary may bootstrap) is it promoted
+        and the model configuration sent. A failed trial stops the child
+        first, records why, and continues on the restored confirmed runtime
+        (or the built-in). Later starts and reconnects reuse the session's
+        choice.
+        """
+        choice = core_updates.session_runtime()
+        override = os.environ.get(CORE_EXECUTABLE_ENV, "").strip()
+        command = (
+            (str(choice.executable),)
+            if choice.origin == "selected" and choice.executable is not None
+            else None
+        )
+        trial = core_updates.session_trial_version()
+        if trial is None or choice.origin != "selected" or choice.version != trial or override:
+            await self.manager.start(llm_config=fields, command=command)
+            return bool(fields["api_key"])
+        # Read the floor BEFORE the child can change active.json.
+        floor = core_updates.readiness_floor(self.bootstrap.data_dir)
+        try:
+            await self.manager.start(llm_config={}, command=command)
+            status = self.manager.data_status
+            problem = core_updates.trial_problem(
+                expected_version=choice.version,
+                reported_version=(
+                    self.manager.handshake.core_version
+                    if self.manager.handshake is not None
+                    else None
+                ),
+                status_terms_ready=status.terms_ready if status is not None else None,
+                status_knowledge_ready=(
+                    status.knowledge_ready if status is not None else None
+                ),
+                floor=floor,
+            )
+            if problem is not None:
+                raise CoreManagerError(problem)
+        except asyncio.CancelledError:
+            # Shutdown is not a verdict on the version: leave it pending so
+            # the next launch can trial it again.
+            await self.manager.stop()
+            raise
+        except (CoreManagerError, ClientError) as exc:
+            # Retire the failed runtime before anything else can start.
+            await self.manager.stop()
+            restored = core_updates.trial_failed(str(exc) or "the Core failed to start")
+            await self.manager.start(
+                llm_config=fields,
+                command=(
+                    (str(restored.executable),)
+                    if restored.origin == "selected" and restored.executable is not None
+                    else None
+                ),
+            )
+            return bool(fields["api_key"])
+        core_updates.trial_succeeded()
+        result = await self.manager.update_llm_config(**fields)
+        return result["configured"]
 
     async def start(self):
         with contextlib.suppress(ClientError):

@@ -87,6 +87,7 @@ from .components import (
     fit_to_workspace,
     mark_field_invalid,
 )
+from .core_settings import CoreSettings
 from .error_presentation import SEVERITY_DANGER, SEVERITY_INFO
 from .first_run_dialog import describe_dictionary_snapshot
 from .icons import icon
@@ -540,9 +541,14 @@ class SettingsDialog(QDialog):
             (credential_card,), strings.SETTINGS_CREDENTIAL_DESCRIPTION
         )
         # Page 3: Local Dictionary
-        self._add_category_page(
-            (dictionary_card,), strings.SETTINGS_DICTIONARY_DESCRIPTION
-        )
+        self.core_settings = None
+        local_cards = (dictionary_card,)
+        local_title = strings.SETTINGS_DICTIONARY_SECTION_TITLE
+        if isinstance(dictionary_bootstrap, ManagedDictionary) and dictionary_bootstrap.updates:
+            self.core_settings = CoreSettings(dictionary_bootstrap, parent or self)
+            local_cards = (self.core_settings, dictionary_card)
+            local_title = strings.CORE_CATEGORY
+        self._add_category_page(local_cards, strings.SETTINGS_DICTIONARY_DESCRIPTION)
 
         self.scroll_area = QScrollArea(self)
         self.scroll_area.setObjectName("settingsScroll")
@@ -555,7 +561,7 @@ class SettingsDialog(QDialog):
             (strings.SETTINGS_APPEARANCE_SECTION_TITLE, "panels-top-left"),
             (strings.SETTINGS_CONNECTION_SECTION_TITLE, "link-2"),
             (strings.SETTINGS_CREDENTIAL_SECTION_TITLE, "clipboard"),
-            (strings.SETTINGS_DICTIONARY_SECTION_TITLE, "book-open"),
+            (local_title, "book-open"),
         )
         self.category_sidebar = QFrame(self)
         sidebar_layout = QVBoxLayout(self.category_sidebar)
@@ -652,6 +658,8 @@ class SettingsDialog(QDialog):
         self.scroll_area.verticalScrollBar().setValue(0)
         if index == 3:
             self._refresh_dictionary_status()
+            if self.core_settings is not None:
+                self.core_settings.refresh()
 
     def _update_compact_navigation(self) -> None:
         compact = self.width() < 560
@@ -676,6 +684,8 @@ class SettingsDialog(QDialog):
         super().accept()
 
     def _detach_bootstrap_listener(self) -> None:
+        if self._listener_attached and self.core_settings is not None:
+            self.core_settings.actions.changed.disconnect(self.core_settings.refresh)
         if self._listener_attached and self._dictionary_bootstrap is not None:
             self._dictionary_bootstrap.remove_progress_listener(
                 self._bridge.progressReceived.emit
@@ -985,6 +995,8 @@ class SettingsDialog(QDialog):
         self._term_count_task = asyncio.ensure_future(_load())
 
     def _on_bootstrap_progress(self, progress: BootstrapProgress) -> None:
+        if self.core_settings is not None:
+            self.core_settings.refresh_running()
         # Same live download readout as the first-run dialog: the latest
         # Core-reported counts ride here, cleared once downloading ends.
         if progress.state == STATE_DOWNLOADING and progress.fraction is not None:
