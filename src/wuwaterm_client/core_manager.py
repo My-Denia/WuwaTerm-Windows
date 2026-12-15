@@ -466,7 +466,7 @@ def _bind_kill_on_close_job(pid: int) -> bool:
                 return False
             _WIN32_JOB = job
         # PROCESS_SET_QUOTA | PROCESS_TERMINATE
-        process = kernel32.OpenProcess(0x0100 | 0x0200, False, pid)
+        process = kernel32.OpenProcess(0x0100 | 0x0001, False, pid)
         if not process:
             return False
         try:
@@ -968,6 +968,7 @@ class CoreManager:
         for name, value in mapping.items():
             if name == "provider_preset":
                 # Core stores an empty preset as none.
+                self._llm_config.pop("provider_preset", None)
                 self._provider_preset = str(value).strip() or None
             else:
                 self._llm_config[name] = value

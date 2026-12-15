@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -23,6 +24,7 @@ from wuwaterm_client.core_manager import (
     CoreManager,
     CoreManagerError,
     CoreStartError,
+    _bind_kill_on_close_job,
 )
 from wuwaterm_client.errors import ERROR_OFFLINE, ClientError
 
@@ -76,6 +78,18 @@ print(
 )
 time.sleep(120)
 """
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects")
+def test_windows_job_accepts_a_running_child() -> None:
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+        stdin=subprocess.PIPE,
+    ) as child:
+        try:
+            assert _bind_kill_on_close_job(child.pid)
+        finally:
+            child.communicate(timeout=10)
 
 
 def test_core_manager_launch_contract_and_failure_cleanup(tmp_path, monkeypatch) -> None:
@@ -181,7 +195,7 @@ def test_cleanup_protection_is_opt_in_and_merges_the_active_revision() -> None:
     manager._data_status = _status("dir-active")
     manager.protect_revision("rollback-1")
 
-    async def scenario() -> tuple[bool, bool]:
+    async def scenario() -> tuple[bool, bool, bool]:
         plain = await manager.request_dictionary_update()
         explicit = await manager.request_dictionary_update(
             protected_revisions=["builtin"]
