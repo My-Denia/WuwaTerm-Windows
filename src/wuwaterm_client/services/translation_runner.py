@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
 
-from .. import knowledge, semantic, strings, structure
+from .. import document_anchor, knowledge, semantic, strings, structure
 from .. import semantic_session as sessions
 from .. import translation_memory as tm
 from ..document.alignment_state import AlignmentState
@@ -77,29 +77,6 @@ def _as_established(item: Any) -> Established | None:
         authority
         if authority in knowledge.RENDERING_AUTHORITIES
         else knowledge.RENDERING_AUTHORITY_AUTO,
-    )
-
-
-def _core_anchor_module() -> Any | None:
-    """The installed shared Core anchor module, or ``None`` when absent.
-
-    A module-level seam on purpose: the Windows CI pins an older Core, so
-    the long-document branches are tested by substituting this value rather
-    than by requiring a particular installed version.
-    """
-    try:
-        from wuwaterm import document_anchor
-    except ImportError:
-        return None
-    return document_anchor
-
-
-def _core_long_doc_anchor() -> bool:
-    """Whether the installed Core speaks the wide anchor contract."""
-    module = _core_anchor_module()
-    return (
-        getattr(module, "MAX_DOCUMENT_ANCHOR_ESTABLISHED_RENDERINGS", 0)
-        >= knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS
     )
 
 
@@ -426,27 +403,16 @@ class TranslationRunner:
         section_path: Sequence[str] = (),
         entity_profiles: Sequence[Mapping[str, Any]] = (),
     ) -> dict[str, Any] | None:
-        """The installed Core's anchor for this segment, in the wire shape.
+        """This client's anchor for this segment, in the wire shape.
 
-        ``segments`` is built once per run by the caller; Core's extractor
-        itself is window-bounded, so calling it per piece needs no local
-        cache. ``long_doc`` says the backend advertised
-        ``long-doc-ledger-v1`` and decides the wire shape; the installed Core
-        only decides how much of it can be extracted locally (an old Core
-        supplies the document fields and the ledger is projected here). When
-        ``wuwaterm.document_anchor`` cannot be imported there is no anchor at
-        all, never a local re-implementation.
+        ``segments`` is built once per run by the caller; the local extractor
+        is window-bounded, so calling it per piece needs no local cache.
+        ``long_doc`` says the backend advertised ``long-doc-ledger-v1`` and
+        decides the wire shape: ``knowledge.normalize_document_anchor``
+        projects the same extracted anchor onto the wide or legacy contract.
         """
         if not segments or not 0 <= index < len(segments):
             return None
-        module = _core_anchor_module()
-        extract = getattr(module, "extract_document_anchor", None)
-        if extract is None:
-            return None
-        core_long_doc = _core_long_doc_anchor()
-        # The backend decides how wide the anchor is: a remote Core v0.25.0 can
-        # understand long-doc-ledger-v1 even when this build embeds v0.24.0.
-        # ``core_long_doc`` only controls how the local extractor is called.
         wide = long_doc
         renderings = self._project_established(
             established,
@@ -457,60 +423,29 @@ class TranslationRunner:
                 else knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS_LEGACY
             ),
         )
-        if core_long_doc:
-            # A breadcrumb is cheap and useful even when the backend predates
-            # long-doc-ledger-v1: the legacy projection below folds its leaf
-            # back into section_heading, so the chapter still survives the
-            # extractor's eight-segment window. Profiles and grading are only
-            # sent when the backend understands them.
-            anchor = extract(
-                segments,
-                index,
-                established_renderings=tuple(renderings),
-                section_path=tuple(section_path),
-                entity_profiles=tuple(entity_profiles) if wide else (),
-            )
-            payload = anchor.as_prompt_dict()
-        else:
-            # The embedded Core cannot grade pairs, build a breadcrumb or carry
-            # profiles, so it supplies the document-level fields only and the
-            # ledger is projected here. section_heading stays as the old Core
-            # found it: without a shared tracker there is no path to fold.
-            anchor = extract(segments, index, established_renderings=())
-            payload = dict(anchor.as_prompt_dict())
-            payload["established_renderings"] = [
-                {
-                    "source": entry.source,
-                    "target": entry.target,
-                    **(
-                        {"authority": entry.authority}
-                        if wide
-                        else {}
-                    ),
-                }
-                for entry in renderings
-            ]
-            if wide and entity_profiles:
-                payload["entity_profiles"] = [
-                    dict(profile) for profile in entity_profiles
-                ]
-        return knowledge.normalize_document_anchor(payload, long_doc=wide)
+        # A breadcrumb is cheap and useful even when the backend predates
+        # long-doc-ledger-v1: the legacy projection below folds its leaf back
+        # into section_heading, so the chapter still survives the extractor's
+        # eight-segment window. Profiles and grading are only sent when the
+        # backend understands them.
+        anchor = document_anchor.extract_document_anchor(
+            segments,
+            index,
+            established_renderings=tuple(renderings),
+            section_path=tuple(section_path),
+            entity_profiles=tuple(entity_profiles) if wide else (),
+        )
+        return knowledge.normalize_document_anchor(anchor.as_prompt_dict(), long_doc=wide)
 
     @staticmethod
     def _section_paths(segments: Sequence[str]) -> list[tuple[str, ...]]:
         """The breadcrumb that applies before each segment, one pass.
 
-        Reuses Core's ``SectionPathTracker`` when the installed Core has it
-        (the same heading stack Core's own long-text pipeline feeds), so a
-        chapter name survives past the extractor's eight-segment window. An
-        older Core returns no paths and the anchor keeps the old single
-        heading instead of a second Markdown implementation living here.
+        Uses the same ``SectionPathTracker`` stack on every run, so a chapter
+        name survives past the extractor's eight-segment window regardless of
+        which Core (if any) the client is bundled with.
         """
-        module = _core_anchor_module()
-        tracker_type = getattr(module, "SectionPathTracker", None)
-        if tracker_type is None:
-            return []
-        tracker = tracker_type()
+        tracker = document_anchor.SectionPathTracker()
         paths: list[tuple[str, ...]] = []
         for segment in segments:
             paths.append(tuple(tracker.path))
@@ -646,11 +581,7 @@ class TranslationRunner:
         accumulated = self._merge_established(
             accumulated, official_pairs, authority=knowledge.RENDERING_AUTHORITY_AUTO
         )
-        module = _core_anchor_module()
-        extract = getattr(module, "extract_established_renderings", None)
-        if extract is None:
-            return accumulated
-        harvested = extract(
+        harvested = document_anchor.extract_established_renderings(
             source_text,
             target_text,
             official_pairs=tuple(official_pairs),
