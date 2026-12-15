@@ -316,6 +316,59 @@ def _has_han(text: str) -> bool:
     return any("\u3400" <= ch <= "\u4dbf" or "\u4e00" <= ch <= "\u9fff" for ch in text)
 
 
+def _term_word_char(ch: str) -> bool:
+    """Mirror the kernel's word class so a term hit keeps the same boundaries."""
+    if ch.isascii():
+        return ch.isalnum() or ch in "-'_"
+    return (
+        "\u00c0" <= ch <= "\u00d6"
+        or "\u00d8" <= ch <= "\u00f6"
+        or "\u00f8" <= ch <= "\u024f"
+        or "\u1e00" <= ch <= "\u1eff"
+        or ch == "\u2019"
+    )
+
+
+def _term_boundary(text: str, start: int, end: int) -> bool:
+    hit = text[start:end]
+    if not hit:
+        return False
+    if _term_word_char(hit[0]) and start > 0 and _term_word_char(text[start - 1]):
+        return False
+    return not (_term_word_char(hit[-1]) and end < len(text) and _term_word_char(text[end]))
+
+
+def _ascii_fold(text: str) -> str:
+    """ASCII-only case folding, mirroring the kernel's ``ascii_case_insensitive`` automaton."""
+    return "".join(ch.lower() if "A" <= ch <= "Z" else ch for ch in text)
+
+
+def _source_contains_term(text: str, term: str) -> bool:
+    """Whether the kernel's term automaton would hit ``term`` in ``text``.
+
+    The kernel builds its term automaton with ``ascii_case_insensitive`` over the raw
+    term surfaces and keeps raw character boundaries (``scan.rs``), so there is no
+    NFKC, full Unicode lowercasing or whitespace folding here. CJK terms match as
+    plain substrings; ASCII terms keep word boundaries so ``cat`` does not match
+    ``category``.
+
+    The kernel reports ``ignored``/``protected``/``official_collision`` for a selected
+    segment before it looks for the term, so selecting every segment would count
+    unrelated paragraphs.
+    """
+    needle = _ascii_fold(clean_control_text(term).strip())
+    if not needle:
+        return False
+    haystack = clean_control_text(text)
+    folded = _ascii_fold(haystack)
+    start = folded.find(needle)
+    while start >= 0:
+        if _term_boundary(haystack, start, start + len(needle)):
+            return True
+        start = folded.find(needle, start + 1)
+    return False
+
+
 def build_official_term_index(
     terms: Iterable[KnownOfficialTerm | Mapping[str, Any]] | None,
 ) -> OfficialTermIndex:
@@ -818,6 +871,12 @@ def plan_consistency_propagation(
     if request.segment_indices is not None:
         wanted = set(request.segment_indices)
         positions = [pos for pos, seg_item in enumerate(segments) if seg_item.index in wanted]
+    elif req_source:
+        # Only segments that actually mention the term: the kernel short-circuits
+        # ignored/protected/official_collision before checking the source text.
+        positions = [
+            pos for pos, seg_item in enumerate(segments) if _source_contains_term(seg_item.source, req_source)
+        ]
     else:
         positions = list(range(len(segments)))
     if not positions:
