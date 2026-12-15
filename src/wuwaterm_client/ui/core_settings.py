@@ -58,10 +58,17 @@ class _CoreActions(QObject):
             else:
                 await service.install(version)
                 self.message = strings.CORE_SAVED
-        except (core_updates.CoreUpdateError, OSError):
-            self.message = (
-                strings.CORE_INSTALL_FAILED if version else strings.CORE_CHECK_FAILED
-            )
+        except (core_updates.CoreUpdateError, OSError) as exc:
+            if version is not None:
+                self.message = strings.CORE_INSTALL_FAILED
+            elif isinstance(exc, core_updates.CoreCheckError):
+                self.message = (
+                    strings.CORE_CHECK_HTTP.format(status=exc.status)
+                    if exc.category == "http" and exc.status is not None
+                    else strings.CORE_CHECK_ERRORS.get(exc.category, strings.CORE_CHECK_FAILED)
+                )
+            else:
+                self.message = strings.CORE_CHECK_FAILED
         finally:
             self.task = None
             self.changed.emit()

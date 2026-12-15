@@ -1883,7 +1883,18 @@ CORE_LATEST = "最新 Windows 版 Core 为 {version}。安装时校验兼容性�
 CORE_NO_RELEASES = "暂未找到可选的 Windows 版 Core。"
 CORE_INSTALLING = "正在下载并校验 {version}，可关闭设置继续编辑稿件。"
 CORE_SAVED = "已保存选择。下次启动客户端时生效，当前稿件不受影响。"
-CORE_CHECK_FAILED = "未能获取版本列表，请检查网络后重试。"
+CORE_CHECK_FAILED = "未能获取版本列表，原因未知。请稍后重试。"
+CORE_CHECK_HTTP = "版本服务返回 HTTP {status}，未能获取版本列表。请稍后重试。"
+CORE_CHECK_ERRORS = {
+    "certificate": "版本服务的证书验证失败。请检查系统时间和受信任的证书。",
+    "tls": "未能与版本服务建立安全连接（TLS）。请检查网络或代理设置。",
+    "timeout": "获取版本列表超时。请检查网络后重试。",
+    "connection": "无法连接到版本服务或连接已中断。请检查网络后重试。",
+    "dns": "无法解析版本服务的域名。请检查网络或 DNS 设置。",
+    "truncated": "版本列表未接收完整，请重新检查更新。",
+    "invalid_json": "版本服务返回的内容不是有效的 JSON，请稍后重试。",
+    "not_list": "版本服务返回了 JSON，但内容不是版本列表。请稍后重试。",
+}
 CORE_INSTALL_FAILED = "下载或校验失败，已保留原选择。请检查网络或尝试其他版本。"
 CORE_SELECT_FAILED = "无法切换到该版本，已保留原选择。请检查本地安装。"
 CORE_FALLBACK = "{version} 启动验证失败，已自动回退。"
