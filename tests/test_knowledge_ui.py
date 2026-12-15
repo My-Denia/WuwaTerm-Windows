@@ -198,6 +198,7 @@ def test_knowledge_panel_displays_k1_hit_and_expands_evidence(qapp) -> None:
 
     asyncio.run(run())
 
+    assert panel.status_label.text() == strings.KNOWLEDGE_SUMMARY_HITS.format(n=1)
     assert len(panel.hit_cards) == 1
     card = panel.hit_cards[0]
     assert "今汐" in card.pair_label.text() and "Jinhsi" in card.pair_label.text()
@@ -273,6 +274,7 @@ def test_knowledge_panel_handles_capability_unavailable_and_503(qapp) -> None:
     asyncio.run(run())
     assert panel.banner.is_showing()
     assert panel.banner.message_text == strings.ERROR_MSG_KNOWLEDGE_UNAVAILABLE
+    assert panel.status_label.text() == strings.STATUS_BAR_LAST_REQUEST_FAILED
 
 
 def test_retrieval_control_bar_and_prompt_references_panel(qapp) -> None:

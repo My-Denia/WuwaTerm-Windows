@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import knowledge, strings
-from ..api import ApiClient
+from ..client_factory import Client, DirectClient
 from ..errors import ERROR_CANCELLED, ClientError
 from .components import (
     Banner,
@@ -404,7 +404,7 @@ class KnowledgePanel(QFrame):
 
     def __init__(
         self,
-        api_client: ApiClient,
+        api_client: Client,
         parent: QWidget | None = None,
         *,
         compact: bool = True,
@@ -423,6 +423,7 @@ class KnowledgePanel(QFrame):
         self._capabilities: frozenset[str] | None = None
         self._task: asyncio.Task | None = None
         self._generation = 0
+        self._idle = True
         self._last_response: knowledge.KnowledgeQueryResponse | None = None
         self.hit_cards: list[KnowledgeHitCard] = []
 
@@ -610,7 +611,6 @@ class KnowledgePanel(QFrame):
             outer.addStretch(1)
         self.set_expanded(True if not collapsible else expanded)
         self._sync_controls()
-        self._show_idle()
 
     # -- public properties & state -----------------------------------------
 
@@ -673,8 +673,7 @@ class KnowledgePanel(QFrame):
         self.query_edit.clear()
         self.category_combo.setCurrentIndex(0)
         self.top_k_combo.setCurrentIndex(knowledge.DEFAULT_TOP_K - knowledge.TOP_K_MIN)
-        self._clear_results()
-        self._show_idle()
+        self._clear_results(idle=True)
         self._sync_controls()
 
     def submit_query(self) -> None:
@@ -826,7 +825,7 @@ class KnowledgePanel(QFrame):
         self._cancel_in_flight()
         self._task = None
 
-    def set_api_client(self, api_client: ApiClient) -> None:
+    def set_api_client(self, api_client: Client) -> None:
         """Replace the active client during a direct/remote hot switch."""
         self._api_client = api_client
         self._sync_controls()
@@ -835,9 +834,8 @@ class KnowledgePanel(QFrame):
         self.cancel_background_work()
         self._capabilities = None
         self.progress_line.stop()
-        self._clear_results()
+        self._clear_results(idle=True)
         self._sync_controls()
-        self._show_idle()
 
     # -- internals ---------------------------------------------------------
 
@@ -845,7 +843,8 @@ class KnowledgePanel(QFrame):
         if self._task is not None and not self._task.done():
             self._task.cancel()
 
-    def _clear_results(self) -> None:
+    def _clear_results(self, *, idle: bool = False) -> None:
+        self._idle = idle
         self._last_response = None
         self.banner.clear()
         self.field_error.clear()
@@ -860,28 +859,28 @@ class KnowledgePanel(QFrame):
                 widget.setParent(None)
                 widget.deleteLater()
 
-    def _show_idle(self) -> None:
-        if not self._api_client.is_configured:
-            self.status_label.setText(strings.KNOWLEDGE_EMPTY_UNCONFIGURED)
-        else:
-            self.status_label.setText(strings.KNOWLEDGE_EMPTY_IDLE)
-        self.status_label.show()
-
     def _sync_controls(self, *, busy: bool = False) -> None:
         configured = self._api_client.is_configured
         unavailable = self.is_capability_unavailable()
+        if configured:
+            status = strings.KNOWLEDGE_EMPTY_IDLE
+            tooltip = strings.KNOWLEDGE_CAPABILITY_UNAVAILABLE if unavailable else ""
+        elif isinstance(self._api_client, DirectClient):
+            status = tooltip = strings.KNOWLEDGE_EMPTY_LOCAL_DICTIONARY
+        else:
+            status = strings.KNOWLEDGE_EMPTY_UNCONFIGURED
+            tooltip = strings.TOOLTIP_NEEDS_ENDPOINT
+        if self._idle:
+            self.status_label.setText(status)
+            self.status_label.show()
         self.capability_notice.setVisible(unavailable)
         can_interact = configured and not unavailable and not busy
-        self.query_edit.setEnabled(configured and not unavailable and not busy)
+        self.query_edit.setEnabled(can_interact)
         self.top_k_combo.setEnabled(can_interact)
         self.category_combo.setEnabled(can_interact)
         self.submit_button.setEnabled(can_interact)
         self.submit_button.setText(
             strings.KNOWLEDGE_SUBMIT_LOADING if busy else strings.KNOWLEDGE_SUBMIT_BUTTON
         )
-        self.submit_button.setToolTip(
-            strings.TOOLTIP_NEEDS_ENDPOINT
-            if not configured
-            else (strings.KNOWLEDGE_CAPABILITY_UNAVAILABLE if unavailable else "")
-        )
+        self.submit_button.setToolTip(tooltip)
         self.clear_button.setEnabled(not busy)
