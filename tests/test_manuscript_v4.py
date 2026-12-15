@@ -701,7 +701,7 @@ def _fixture_bytes(root: Path, case: dict) -> str:
 def test_web_v4_fixture_is_canonical_bytes_or_exact_error_code(v4_case) -> None:
     root = _v4_contract_root()
     if root is None:
-        pytest.skip("set WUWATERM_WEB_ROOT to a WuwaTerm-Web checkout that has contracts/manuscript-v4")
+        pytest.skip("set WUWATERM_WEB_ROOT to the pinned web/ directory containing contracts/manuscript-v4")
     raw = _fixture_bytes(root, v4_case)
     if v4_case["valid"]:
         document = manuscript.parse_workfile(raw)
@@ -716,7 +716,7 @@ def test_web_v4_fixture_index_is_complete() -> None:
     unread: 9 valid cases (one padded) and 18 invalid ones today."""
     root = _v4_contract_root()
     if root is None:
-        pytest.skip("set WUWATERM_WEB_ROOT to a WuwaTerm-Web checkout that has contracts/manuscript-v4")
+        pytest.skip("set WUWATERM_WEB_ROOT to the pinned web/ directory containing contracts/manuscript-v4")
     cases = _v4_cases()
     listed = {case["file"] for case in cases}
     on_disk = {path.name for path in root.glob("*.json")} - {"cases.json"}

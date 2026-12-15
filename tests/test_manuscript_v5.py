@@ -3,7 +3,7 @@ the review features a result was made with.
 
 Pure Python: requires neither PySide6 nor keyring, and uses only synthetic /
 public Wuthering Waves game terms. The Web fixture cases run when
-``WUWATERM_WEB_ROOT`` names a WuwaTerm-Web checkout; every other test here runs
+``WUWATERM_WEB_ROOT`` names the pinned web/ directory; every other test here runs
 without one.
 """
 
