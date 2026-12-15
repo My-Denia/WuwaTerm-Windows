@@ -51,7 +51,9 @@ from http.client import IncompleteRead
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+
+import certifi
 
 from .api import SUPPORTED_API_VERSIONS
 from .config import APP_DIR_NAME, app_data_dir
@@ -90,12 +92,17 @@ class CoreUpdateError(RuntimeError):
 
 
 class CoreCheckError(CoreUpdateError):
-    """Only a fixed category and a valid HTTP code may reach the settings page."""
+    """Only a fixed category and bounded numeric codes may reach settings."""
 
-    def __init__(self, category: str, *, status: int | None = None):
+    def __init__(
+        self, category: str, *, status: int | None = None, verify_code: int | None = None
+    ):
         super().__init__(category)
         self.category = category
         self.status = status if type(status) is int and 100 <= status <= 599 else None
+        self.verify_code = (
+            verify_code if type(verify_code) is int and 0 < verify_code <= 2**31 - 1 else None
+        )
 
 
 # -- Network ---------------------------------------------------------------
@@ -107,7 +114,7 @@ def _network_error(exc: BaseException) -> CoreCheckError:
         return CoreCheckError("http", status=exc.code)
     reason = exc.reason if isinstance(exc, URLError) else exc
     if isinstance(reason, ssl.SSLCertVerificationError):
-        return CoreCheckError("certificate")
+        return CoreCheckError("certificate", verify_code=getattr(reason, "verify_code", None))
     if isinstance(reason, ssl.SSLError):
         return CoreCheckError("tls")
     if isinstance(reason, TimeoutError):
@@ -152,7 +159,12 @@ def fetch_bytes(url: str, *, limit: int = MAX_BUNDLE_BYTES, timeout: float = 30.
         },
     )
     try:
-        with build_opener(_SafeRedirect()).open(request, timeout=timeout) as response:
+        # Keep system trust (including local enterprise roots) and augment it
+        # only for the Core updater. Redirects use the same verified context.
+        context = ssl.create_default_context()
+        context.load_verify_locations(cafile=certifi.where())
+        opener = build_opener(_SafeRedirect(), HTTPSHandler(context=context))
+        with opener.open(request, timeout=timeout) as response:
             # A bounded read can return a short body without raising IncompleteRead.
             expected = getattr(response, "length", None) if url == RELEASES_URL else None
             payload = response.read(limit + 1)

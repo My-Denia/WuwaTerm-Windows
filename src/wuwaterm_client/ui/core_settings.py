@@ -62,11 +62,11 @@ class _CoreActions(QObject):
             if version is not None:
                 self.message = strings.CORE_INSTALL_FAILED
             elif isinstance(exc, core_updates.CoreCheckError):
-                self.message = (
-                    strings.CORE_CHECK_HTTP.format(status=exc.status)
-                    if exc.category == "http" and exc.status is not None
-                    else strings.CORE_CHECK_ERRORS.get(exc.category, strings.CORE_CHECK_FAILED)
-                )
+                self.message = strings.CORE_CHECK_ERRORS.get(exc.category, strings.CORE_CHECK_FAILED)
+                if exc.category == "http" and exc.status is not None:
+                    self.message = strings.CORE_CHECK_HTTP.format(status=exc.status)
+                elif exc.category == "certificate" and exc.verify_code is not None:
+                    self.message += strings.CORE_CHECK_CERTIFICATE_CODE.format(code=exc.verify_code)
             else:
                 self.message = strings.CORE_CHECK_FAILED
         finally:

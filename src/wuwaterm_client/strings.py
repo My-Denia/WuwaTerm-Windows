@@ -1885,6 +1885,7 @@ CORE_INSTALLING = "正在下载并校验 {version}，可关闭设置继续编辑
 CORE_SAVED = "已保存选择。下次启动客户端时生效，当前稿件不受影响。"
 CORE_CHECK_FAILED = "未能获取版本列表，原因未知。请稍后重试。"
 CORE_CHECK_HTTP = "版本服务返回 HTTP {status}，未能获取版本列表。请稍后重试。"
+CORE_CHECK_CERTIFICATE_CODE = "证书验证代码为 {code}。"
 CORE_CHECK_ERRORS = {
     "certificate": "版本服务的证书验证失败。请检查系统时间和受信任的证书。",
     "tls": "未能与版本服务建立安全连接（TLS）。请检查网络或代理设置。",

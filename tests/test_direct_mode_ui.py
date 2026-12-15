@@ -1272,12 +1272,18 @@ def test_core_check_distinguishes_failures_without_rendering_transport_details(q
     actions = _CoreActions(host)
     detail = "private transport detail"
     errors = strings.CORE_CHECK_ERRORS
+    certificate = ssl.SSLCertVerificationError(detail)
+    certificate.verify_code = 20
+    invalid_code = ssl.SSLCertVerificationError(detail)
+    invalid_code.verify_code = detail
     short = BytesIO(b"[]")
     short.length = 9
     cases = (
         (HTTPError("", 403, detail, {}, None), strings.CORE_CHECK_HTTP.format(status=403)),
         (HTTPError("", 999, detail, {}, None), strings.CORE_CHECK_FAILED),
-        (URLError(ssl.SSLCertVerificationError(detail)), errors["certificate"]),
+        (URLError(certificate), errors["certificate"] + strings.CORE_CHECK_CERTIFICATE_CODE.format(code=20)),
+        (invalid_code, errors["certificate"]),
+        (ssl.SSLCertVerificationError(detail), errors["certificate"]),
         (ssl.SSLError(detail), errors["tls"]),
         (URLError(TimeoutError(detail)), errors["timeout"]),
         (ConnectionResetError(detail), errors["connection"]),
