@@ -7,7 +7,7 @@ on:
         type: string
       # Lane routing for pull requests (see scripts/ci_route.py). Defaults
       # keep every caller that passes no routing — release.yml above all —
-      # on the full lane: native wheel, tests, screenshots and package.
+      # on the full lane: locked Core wheels, tests, screenshots and package.
       run_test:
         required: false
         type: boolean
@@ -30,25 +30,16 @@ env:
   GIT_CONFIG_KEY_0: core.autocrlf
   GIT_CONFIG_VALUE_0: 'false'
 jobs:
-  native-wheel:
-    name: native wheel
+  core-wheels:
+    name: Core wheels
     if: ${{ inputs.run_test || inputs.run_screenshots || inputs.run_package }}
-    runs-on: windows-latest
-    outputs:
-      has_native_kernel: ${{ steps.pin.outputs.has_native_kernel }}
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - name: Install maturin
-        shell: bash
-        run: python -m pip install --upgrade pip "maturin==1.16.0"
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.source_commit }}
-      - name: Resolve pinned kernel commit
-        id: pin
+          persist-credentials: false
+      - name: Confirm source and verify the pinned Core lock
         shell: bash
         env:
           SOURCE: ${{ inputs.source_commit }}
@@ -56,72 +47,26 @@ jobs:
           set -euo pipefail
           [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$SOURCE"
-          python - <<'PY' >> "$GITHUB_OUTPUT"
-          import pathlib
-          import re
-
-          text = pathlib.Path("src/wuwaterm_client/segmentation.py").read_text(encoding="utf-8")
-          if re.search(r"^KERNEL_SOURCE_COMMIT\s*=", text, re.M) is None:
-              print("has_native_kernel=false")
-              print("kernel=")
-          else:
-              m = re.search(r'^KERNEL_SOURCE_COMMIT\s*=\s*"([0-9a-f]{40})"', text, re.M)
-              assert m is not None, "KERNEL_SOURCE_COMMIT must be a 40-char lowercase hex SHA"
-              print("has_native_kernel=true")
-              print(f"kernel={m.group(1)}")
-          PY
-      - uses: actions/checkout@v7
-        if: steps.pin.outputs.has_native_kernel == 'true'
+          python3 scripts/core_lock.py --check
+      # The lock names the exact Core release assets. A restored cache skips
+      # the download, never the SHA-256 verification in the next step.
+      - name: Restore the pinned Windows Core wheels
+        uses: actions/cache@v6
         with:
-          repository: My-Denia/WuwaTerm
-          ref: ${{ steps.pin.outputs.kernel }}
-          path: .kernel-source/core
-          persist-credentials: false
-      - name: Build and verify native text kernel wheel
-        if: steps.pin.outputs.has_native_kernel == 'true'
-        shell: bash
-        env:
-          WUWATERM_KERNEL_SOURCE_COMMIT: ${{ steps.pin.outputs.kernel }}
-        run: |
-          set -euo pipefail
-          maturin build --locked --release \
-            --manifest-path .kernel-source/core/crates/wuwaterm-text-kernel-py/Cargo.toml \
-            --interpreter python --out dist-native
-          wheels=(dist-native/*.whl)
-          test "${#wheels[@]}" -eq 1 && test -f "${wheels[0]}"
-          python -m pip install --force-reinstall "${wheels[0]}"
-          # segmentation loads the kernel through the pinned Core checkout
-          # (wuwaterm.native_kernel), which is not installed yet in this job.
-          PYTHONPATH="src;.kernel-source/core/src" python -c 'import os, _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.KERNEL_VERSION == s.EXPECTED_KERNEL_VERSION == "0.4.0", k.KERNEL_VERSION; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT == os.environ["WUWATERM_KERNEL_SOURCE_COMMIT"], k.SOURCE_COMMIT'
-      # The shared Core engine is embedded, not fetched from an index: build
-      # the pure-Python wheel from the SAME pinned checkout the kernel comes
-      # from, so the two can never disagree about what Core is.
-      - name: Build embedded Core wheel
-        if: steps.pin.outputs.has_native_kernel == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          python -m pip install --upgrade "build>=1.2,<2"
-          python -m build --wheel --outdir dist-core .kernel-source/core
-          core_wheels=(dist-core/*.whl)
-          test "${#core_wheels[@]}" -eq 1 && test -f "${core_wheels[0]}"
+          path: ${{ runner.temp }}/core-wheel
+          key: core-wheel-${{ runner.os }}-win_amd64-${{ hashFiles('core-lock.json') }}
+      - name: Download and verify the pinned Core release wheels
+        run: python3 scripts/core_lock.py download --platform win_amd64 --dest "$RUNNER_TEMP/core-wheel" --reuse-verified
       - uses: actions/upload-artifact@v7
-        if: steps.pin.outputs.has_native_kernel == 'true'
         with:
-          name: windows-native-kernel-wheel
-          path: dist-native/*.whl
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        if: steps.pin.outputs.has_native_kernel == 'true'
-        with:
-          name: windows-core-wheel
-          path: dist-core/*.whl
+          name: windows-core-wheels
+          path: ${{ runner.temp }}/core-wheel/*.whl
           if-no-files-found: error
 
   test:
     name: test (${{ matrix.shard }}/2)
     if: ${{ inputs.run_test }}
-    needs: native-wheel
+    needs: core-wheels
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -132,14 +77,8 @@ jobs:
         with:
           ref: ${{ inputs.source_commit }}
       - uses: actions/download-artifact@v8
-        if: needs.native-wheel.outputs.has_native_kernel == 'true'
         with:
-          name: windows-native-kernel-wheel
-          path: ${{ runner.temp }}/native-wheel
-      - uses: actions/download-artifact@v8
-        if: needs.native-wheel.outputs.has_native_kernel == 'true'
-        with:
-          name: windows-core-wheel
+          name: windows-core-wheels
           path: ${{ runner.temp }}/core-wheel
       - uses: ./.github/actions/setup-windows-env
         with:
@@ -147,8 +86,7 @@ jobs:
           extras: '--extra dev'
           with-contracts: 'true'
           use-cache: 'true'
-          native-wheel-dir: ${{ needs.native-wheel.outputs.has_native_kernel == 'true' && format('{0}/native-wheel', runner.temp) || '' }}
-          core-wheel-dir: ${{ needs.native-wheel.outputs.has_native_kernel == 'true' && format('{0}/core-wheel', runner.temp) || '' }}
+          core-wheel-dir: ${{ format('{0}/core-wheel', runner.temp) }}
       - name: Print contract pins (windows, core, web, kernel)
         shell: bash
         env:
@@ -185,21 +123,15 @@ jobs:
   screenshots:
     name: screenshots
     if: ${{ inputs.run_screenshots }}
-    needs: native-wheel
+    needs: core-wheels
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.source_commit }}
       - uses: actions/download-artifact@v8
-        if: needs.native-wheel.outputs.has_native_kernel == 'true'
         with:
-          name: windows-native-kernel-wheel
-          path: ${{ runner.temp }}/native-wheel
-      - uses: actions/download-artifact@v8
-        if: needs.native-wheel.outputs.has_native_kernel == 'true'
-        with:
-          name: windows-core-wheel
+          name: windows-core-wheels
           path: ${{ runner.temp }}/core-wheel
       - uses: ./.github/actions/setup-windows-env
         with:
@@ -207,8 +139,7 @@ jobs:
           extras: ''
           with-contracts: 'false'
           use-cache: 'true'
-          native-wheel-dir: ${{ needs.native-wheel.outputs.has_native_kernel == 'true' && format('{0}/native-wheel', runner.temp) || '' }}
-          core-wheel-dir: ${{ needs.native-wheel.outputs.has_native_kernel == 'true' && format('{0}/core-wheel', runner.temp) || '' }}
+          core-wheel-dir: ${{ format('{0}/core-wheel', runner.temp) }}
       - name: Cache Simplified Chinese capture fonts
         id: sc-fonts-cache
         uses: actions/cache@v6
@@ -254,21 +185,15 @@ jobs:
   package:
     name: package
     if: ${{ inputs.run_package }}
-    needs: native-wheel
+    needs: core-wheels
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.source_commit }}
       - uses: actions/download-artifact@v8
-        if: needs.native-wheel.outputs.has_native_kernel == 'true'
         with:
-          name: windows-native-kernel-wheel
-          path: ${{ runner.temp }}/native-wheel
-      - uses: actions/download-artifact@v8
-        if: needs.native-wheel.outputs.has_native_kernel == 'true'
-        with:
-          name: windows-core-wheel
+          name: windows-core-wheels
           path: ${{ runner.temp }}/core-wheel
       - uses: ./.github/actions/setup-windows-env
         with:
@@ -276,8 +201,7 @@ jobs:
           extras: '--extra build'
           with-contracts: 'false'
           use-cache: 'false'
-          native-wheel-dir: ${{ needs.native-wheel.outputs.has_native_kernel == 'true' && format('{0}/native-wheel', runner.temp) || '' }}
-          core-wheel-dir: ${{ needs.native-wheel.outputs.has_native_kernel == 'true' && format('{0}/core-wheel', runner.temp) || '' }}
+          core-wheel-dir: ${{ format('{0}/core-wheel', runner.temp) }}
       - name: Build and inspect Python distribution artifacts
         run: |
           uv build --no-cache --out-dir dist
@@ -320,13 +244,13 @@ jobs:
     # scripts/verify_ci_source.py continues to match both historical and new runs
     # while still requiring every split job to succeed.
     name: build and test
-    needs: [native-wheel, test, screenshots, package]
+    needs: [core-wheels, test, screenshots, package]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Verify all required Windows jobs succeeded
         env:
-          NATIVE_WHEEL_RESULT: ${{ needs.native-wheel.result }}
+          CORE_WHEELS_RESULT: ${{ needs.core-wheels.result }}
           TEST_RESULT: ${{ needs.test.result }}
           SCREENSHOTS_RESULT: ${{ needs.screenshots.result }}
           PACKAGE_RESULT: ${{ needs.package.result }}
@@ -334,7 +258,7 @@ jobs:
           RUN_SCREENSHOTS: ${{ inputs.run_screenshots }}
           RUN_PACKAGE: ${{ inputs.run_package }}
         run: |
-          echo "native_wheel=$NATIVE_WHEEL_RESULT test=$TEST_RESULT screenshots=$SCREENSHOTS_RESULT package=$PACKAGE_RESULT"
+          echo "core_wheels=$CORE_WHEELS_RESULT test=$TEST_RESULT screenshots=$SCREENSHOTS_RESULT package=$PACKAGE_RESULT"
           echo "required: test=$RUN_TEST screenshots=$RUN_SCREENSHOTS package=$RUN_PACKAGE"
           check_required() {
             name="$1"; result="$2"; required="$3"
@@ -350,11 +274,11 @@ jobs:
               fi
             fi
           }
-          native_required=false
+          core_wheels_required=false
           if [ "$RUN_TEST" = "true" ] || [ "$RUN_SCREENSHOTS" = "true" ] || [ "$RUN_PACKAGE" = "true" ]; then
-            native_required=true
+            core_wheels_required=true
           fi
-          check_required native_wheel "$NATIVE_WHEEL_RESULT" "$native_required"
+          check_required core_wheels "$CORE_WHEELS_RESULT" "$core_wheels_required"
           check_required test "$TEST_RESULT" "$RUN_TEST"
           check_required screenshots "$SCREENSHOTS_RESULT" "$RUN_SCREENSHOTS"
           check_required package "$PACKAGE_RESULT" "$RUN_PACKAGE"

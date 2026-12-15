@@ -16,12 +16,8 @@ inputs:
     description: Whether to share a lock-exact uv cache across test and screenshot jobs
     required: false
     default: 'true'
-  native-wheel-dir:
-    description: Optional directory holding the prebuilt _wuwaterm_text_kernel wheel
-    required: false
-    default: ''
   core-wheel-dir:
-    description: Optional directory holding the embedded shared Core (wuwaterm) wheel
+    description: Optional directory holding the verified Core and native kernel wheels from core-lock.json
     required: false
     default: ''
 runs:
@@ -84,27 +80,19 @@ runs:
           # shellcheck disable=SC2086
           uv sync --locked --no-cache --python 3.12 $EXTRAS
         fi
-    - name: Install native kernel wheel
-      if: inputs.native-wheel-dir != ''
-      shell: bash
-      env:
-        WHEEL_DIR: ${{ inputs.native-wheel-dir }}
-      run: |
-        set -euo pipefail
-        wheels=("$WHEEL_DIR"/*.whl)
-        test "${#wheels[@]}" -eq 1 && test -f "${wheels[0]}"
-        uv pip install --no-cache --python .venv/Scripts/python.exe --no-deps --force-reinstall "${wheels[0]}"
-    - name: Install embedded Core wheel
+    - name: Install verified Core wheels
       if: inputs.core-wheel-dir != ''
       shell: bash
       env:
         WHEEL_DIR: ${{ inputs.core-wheel-dir }}
       run: |
         set -euo pipefail
-        wheels=("$WHEEL_DIR"/*.whl)
-        test "${#wheels[@]}" -eq 1 && test -f "${wheels[0]}"
-        uv pip install --no-cache --python .venv/Scripts/python.exe --no-deps "${wheels[0]}"
+        core=("$WHEEL_DIR"/wuwaterm-*.whl)
+        kernel=("$WHEEL_DIR"/wuwaterm_text_kernel-*.whl)
+        test "${#core[@]}" -eq 1 && test -f "${core[0]}"
+        test "${#kernel[@]}" -eq 1 && test -f "${kernel[0]}"
+        uv pip install --no-cache --python .venv/Scripts/python.exe --no-deps --force-reinstall "${kernel[0]}" "${core[0]}"
         .venv/Scripts/python.exe -c 'import importlib.metadata, wuwaterm; print("embedded Core", importlib.metadata.version("wuwaterm"))'
         # segmentation loads the kernel through wuwaterm.native_kernel, so
         # its import can only be proven once the embedded Core is installed.
-        .venv/Scripts/python.exe -c 'import _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT, k.SOURCE_COMMIT'
+        .venv/Scripts/python.exe -c 'import _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.KERNEL_VERSION == s.EXPECTED_KERNEL_VERSION, (k.KERNEL_VERSION, s.EXPECTED_KERNEL_VERSION); assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT, k.SOURCE_COMMIT'

@@ -1,0 +1,113 @@
+"""The Core release lock must agree with the repository pins and fail closed."""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import zipfile
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("core_lock", ROOT / "scripts" / "core_lock.py")
+assert spec and spec.loader
+core_lock = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(core_lock)
+
+
+def test_lock_check_pins_match_repository_references(tmp_path, capsys):
+    lock = core_lock.load_lock(ROOT / "core-lock.json")
+    assert lock["repository"] == "My-Denia/WuwaTerm"
+    assert lock["version"] == "0.28.0"
+    assert lock["source_commit"] == "a8588cc54e2b0411b01f44ebfe9f4035765e65f3"
+    assert lock["kernel_version"] == "0.4.0"
+    assert set(lock["native_kernels"]) == {"win_amd64", "manylinux"}
+
+    assert core_lock.main(["--check"]) == 0
+    assert "Verified Core lock" in capsys.readouterr().out
+
+    def mutated(**changes):
+        bad = json.loads(json.dumps(lock))
+        bad.update(changes)
+        return bad
+
+    bad_path = tmp_path / "core-lock.json"
+    bad_path.write_text(json.dumps(mutated(source_commit="0" * 40)), encoding="utf-8")
+    assert core_lock.main(["--check", "--lock", str(bad_path)]) == 1
+    for bad in (
+        mutated(source_commit="0" * 40),
+        mutated(kernel_version="9.9.9"),
+        mutated(sha256="0" * 63),
+        mutated(url=lock["url"].replace("v0.28.0", "v0.27.0")),
+        mutated(native_kernels={"win_amd64": lock["native_kernels"]["win_amd64"]}),
+    ):
+        with pytest.raises(core_lock.LockError):
+            core_lock.validate_lock(bad, ROOT)
+
+
+def _wheel_bytes(name: str, version: str) -> bytes:
+    metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n".encode("utf-8")
+    buffer = io.BytesIO()
+    dist_info = f"{name.replace('-', '_')}-{version}.dist-info"
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(f"{dist_info}/METADATA", metadata)
+    return buffer.getvalue()
+
+
+def _asset_lock():
+    core_bytes = _wheel_bytes("wuwaterm", "1.2.3")
+    kernel_bytes = _wheel_bytes("wuwaterm-text-kernel", "0.4.0")
+    core_name = "wuwaterm-1.2.3-py3-none-any.whl"
+    kernel_name = "wuwaterm_text_kernel-0.4.0-cp311-abi3-win_amd64.whl"
+    lock = {
+        "version": "1.2.3",
+        "kernel_version": "0.4.0",
+        "filename": core_name,
+        "sha256": hashlib.sha256(core_bytes).hexdigest(),
+        "url": "https://example.invalid/" + core_name,
+        "native_kernels": {
+            "win_amd64": {
+                "filename": kernel_name,
+                "sha256": hashlib.sha256(kernel_bytes).hexdigest(),
+                "url": "https://example.invalid/" + kernel_name,
+            }
+        },
+    }
+    return lock, core_bytes, kernel_bytes
+
+
+def test_download_rejects_mismatched_digest_and_unverified_cache(tmp_path):
+    lock, core_bytes, kernel_bytes = _asset_lock()
+    native = lock["native_kernels"]["win_amd64"]
+    responses = {lock["url"]: core_bytes, native["url"]: kernel_bytes}
+
+    bad = json.loads(json.dumps(lock))
+    bad["sha256"] = "0" * 64
+    mismatch = tmp_path / "mismatch"
+    with pytest.raises(core_lock.LockError, match="SHA-256 mismatch"):
+        core_lock.download_wheels(bad, "win_amd64", mismatch, fetch=lambda url: responses[url])
+    assert not mismatch.exists()
+
+    good = tmp_path / "good"
+    paths = core_lock.download_wheels(lock, "win_amd64", good, fetch=lambda url: responses[url])
+    assert {path.name for path in paths} == {lock["filename"], native["filename"]}
+    reused = core_lock.download_wheels(
+        lock,
+        "win_amd64",
+        good,
+        reuse_verified=True,
+        fetch=lambda url: pytest.fail("a verified cache must not download again"),
+    )
+    assert {path.name for path in reused} == {lock["filename"], native["filename"]}
+
+    (good / native["filename"]).write_bytes(b"tampered")
+    with pytest.raises(core_lock.LockError, match="SHA-256 mismatch"):
+        core_lock.download_wheels(
+            lock,
+            "win_amd64",
+            good,
+            reuse_verified=True,
+            fetch=lambda url: pytest.fail("a corrupted cache must not be repaired by downloading"),
+        )

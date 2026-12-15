@@ -88,6 +88,7 @@ def test_startup_dependency_and_packaging_changes_run_the_full_lane():
         "WuwaTerm.spec",
         "build.ps1",
         "scripts/check_python_artifacts.py",
+        "core-lock.json",
         ".github/workflows/ci.yml",
         "scripts/ci_route.py",
     ):
@@ -257,11 +258,11 @@ def _eval_github_bool_expr(expr: str, inputs: dict[str, bool]) -> bool:
     return _eval(tree)
 
 
-def test_native_wheel_job_runs_for_any_windows_lane():
+def test_core_wheels_job_runs_for_any_windows_lane():
     windows = yaml.load(
         (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
     )
-    condition = windows["jobs"]["native-wheel"]["if"]
+    condition = windows["jobs"]["core-wheels"]["if"]
     for run_test, run_screenshots, run_package in itertools.product((False, True), repeat=3):
         expected = run_test or run_screenshots or run_package
         actual = _eval_github_bool_expr(
@@ -273,6 +274,32 @@ def test_native_wheel_job_runs_for_any_windows_lane():
             },
         )
         assert actual is expected, (
-            f"native-wheel condition {condition!r} evaluated to {actual} for "
+            f"core-wheels condition {condition!r} evaluated to {actual} for "
             f"run_test={run_test}, run_screenshots={run_screenshots}, run_package={run_package}"
         )
+
+
+def test_ci_consumes_verified_core_release_wheels_without_compiling_rust():
+    """Regular CI must download the locked Core release wheels, not rebuild them."""
+    ci_text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    windows_text = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
+    for text in (ci_text, windows_text):
+        assert "dtolnay/rust-toolchain" not in text
+        assert "maturin" not in text
+        assert "python -m build --wheel" not in text
+    assert "scripts/core_lock.py --check" in ci_text
+    assert "scripts/core_lock.py download --platform manylinux" in ci_text
+    assert "scripts/core_lock.py --check" in windows_text
+    assert "scripts/core_lock.py download --platform win_amd64" in windows_text
+
+    windows = yaml.load(windows_text, Loader=yaml.BaseLoader)
+    jobs = windows["jobs"]
+    assert jobs["core-wheels"]["if"] == "${{ inputs.run_test || inputs.run_screenshots || inputs.run_package }}"
+    for job in ("test", "screenshots", "package"):
+        assert jobs[job]["needs"] == "core-wheels"
+        downloads = [
+            step
+            for step in jobs[job]["steps"]
+            if str(step.get("uses", "")).startswith("actions/download-artifact@")
+        ]
+        assert [step["with"]["name"] for step in downloads] == ["windows-core-wheels"]
