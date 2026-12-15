@@ -309,35 +309,41 @@ def download_wheels(
 
 
 def stage_windows_bundle(lock: dict, dest: Path, *, fetch=fetch_bytes) -> None:
-    """Publish only a complete runtime into a fresh build directory."""
-    require(not dest.exists(), "refusing to replace an installed Core")
+    """Check the lock's pins, then stage the official Windows runtime.
+
+    The verification and staging themselves live in the client package
+    (``wuwaterm_client.core_bundle``) so the installed application can verify
+    a newer release without a build checkout. This wrapper adds what only the
+    build knows: the release must be the exact version, source and bundle the
+    lock pins, and it must speak this client's local control protocol.
+
+    The import is local on purpose: ``--check`` and ``download`` run in
+    environments where the client package is not installed.
+    """
+    from wuwaterm_client import core_bundle
+
     try:
         base = lock["url"].rsplit("/", 1)[0]
-        bundle = lock["windows_bundle"]
-        name = bundle["filename"]
-        manifest = json.loads(fetch(f"{base}/release-manifest.json"))
-        require(manifest.get("manifest_version") == 2 and manifest.get("dry_run") is False
-                and all(manifest.get(k) == lock[k] for k in ("tag", "version", "source_commit"))
-                and manifest["core_bundles"]["windows-x64"] == bundle
-                and manifest["api_protocol"]["local_control_version"] == "local-v1",
+        expected = core_bundle.CoreBundle(
+            filename=lock["windows_bundle"]["filename"],
+            sha256=lock["windows_bundle"]["sha256"],
+            size=lock["windows_bundle"]["size"],
+            entrypoint=lock["windows_bundle"]["entrypoint"],
+        )
+        tag, version, source_commit = lock["tag"], lock["version"], lock["source_commit"]
+    except (KeyError, AttributeError, TypeError) as exc:
+        raise LockError("Core lock is missing the Windows release pins") from exc
+    try:
+        release = core_bundle.fetch_release(base, fetch=fetch)
+        require(release.tag == tag
+                and release.version == version
+                and release.source_commit == source_commit
+                and release.api_protocol.get("local_control_version") == "local-v1",
                 "Core manifest does not match the Windows lock")
-        sums = fetch(f"{base}/SHA256SUMS").decode().splitlines()
-        require([line.split() for line in sums if line.split()[-1:] == [name]]
-                == [[bundle["sha256"], name]], "Windows Core checksum mismatch")
-        data = fetch(f"{base}/{name}")
-        require(len(data) == bundle["size"] and hashlib.sha256(data).hexdigest() == bundle["sha256"],
-                "Windows Core ZIP mismatch")
-        with tempfile.TemporaryDirectory(dir=dest.parent) as temp, ZipFile(BytesIO(data)) as archive:
-            archive.extractall(temp)
-            root = Path(temp) / "wuwaterm-core"
-            require((root / bundle["entrypoint"]).is_file(), "missing Core executable")
-            inner = json.loads((root / "core-manifest.json").read_bytes())
-            require(inner["platform"] == "windows-x64" and inner["entrypoint"] == bundle["entrypoint"]
-                    and all(inner[k] == manifest[k] for k in ("version", "source_commit", "api_protocol", "data_contract")),
-                    "bundled Core manifest differs from the release")
-            root.rename(dest)
-    except (KeyError, TypeError, AttributeError, UnicodeError, json.JSONDecodeError, BadZipFile, OSError) as exc:
-        raise LockError("cannot read Windows Core release or bundle") from exc
+        require(release.bundle == expected, "Windows Core bundle does not match the lock")
+        core_bundle.stage_release(release, dest, base_url=base, fetch=fetch)
+    except core_bundle.CoreBundleError as exc:
+        raise LockError(str(exc)) from exc
 
 
 def parser() -> argparse.ArgumentParser:
