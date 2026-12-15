@@ -1229,3 +1229,77 @@ def test_unready_local_dictionary_blocks_preview_apply_until_ready_and_unknown_s
             view.close()
 
     asyncio.run(_run())
+
+
+def test_official_collision_preview_without_occurrences_blocks_and_hides_skip_details(
+    qapp, tmp_path
+) -> None:
+    """No segment mentions the official word: still blocked and explained, with no skip noise."""
+    store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-15T00:00:00Z")
+    view = ManuscriptView(_dummy_client(), termbase_store=store)
+    try:
+        src = "秧秧：请看这里。\n\n秧秧：快跟我来。"
+        tgt = "Yangyang: Look here.\n\nYangyang: Follow me."
+        payload = empty_workfile()
+        payload.update(source=src, target=tgt, direction="en")
+        view._replace_document(payload, None)
+        view.set_lookup_official_matches(
+            (TermMatch(zh="共鸣者", en="Resonator", category="core_term", score=1.0, reason="exact"),)
+        )
+        entry = store.add(source="共鸣者", target="Resonater", direction="en", kind="preferred_term")
+        preview = view._open_termbase_entry_preview(
+            entry, expected_identity=view._current_manuscript_identity()
+        )
+        assert preview is not None
+        assert preview.official_collision is not None
+        assert preview.items == ()
+        assert preview.skipped_segments == ()
+        assert not view.consistency_card.preview_apply_button.isEnabled()
+        assert "Resonator" in view.consistency_card.preview_notice.text()
+        assert view.consistency_card.preview_skipped_label.isHidden()
+        assert strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source="共鸣者") in (
+            view.status_label.text()
+        )
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+def test_official_collision_preview_lists_only_the_segment_that_mentions_the_term(
+    qapp, tmp_path
+) -> None:
+    store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-15T00:00:00Z")
+    view = ManuscriptView(_dummy_client(), termbase_store=store)
+    try:
+        unrelated_src = [f"普通段落 {i}。" for i in range(39)]
+        unrelated_tgt = [f"A plain paragraph {i}." for i in range(39)]
+        src = "\n\n".join([*unrelated_src, "共鸣者：请看这里。"])
+        tgt = "\n\n".join([*unrelated_tgt, "Resonater: Look here."])
+        payload = empty_workfile()
+        payload.update(source=src, target=tgt, direction="en")
+        view._replace_document(payload, None)
+        view.set_lookup_official_matches(
+            (TermMatch(zh="共鸣者", en="Resonator", category="core_term", score=1.0, reason="exact"),)
+        )
+        entry = store.add(source="共鸣者", target="Resonater", direction="en", kind="preferred_term")
+        preview = view._open_termbase_entry_preview(
+            entry, expected_identity=view._current_manuscript_identity()
+        )
+        assert preview is not None
+        assert preview.official_collision is not None
+        assert preview.items == ()
+        assert [(s.segment_index, s.reason) for s in preview.skipped_segments] == [
+            (39, "official_collision")
+        ]
+        assert not view.consistency_card.preview_apply_button.isEnabled()
+        expected_details = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_SKIPPED_GROUP.format(
+            reason=strings.MANUSCRIPT_CONSISTENCY_SKIP_REASONS["official_collision"],
+            segments="40",
+            count=1,
+        )
+        assert view.consistency_card.preview_skipped_label.text() == (
+            strings.MANUSCRIPT_CONSISTENCY_PREVIEW_SKIPPED_HEADING.format(n=1, details=expected_details)
+        )
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
