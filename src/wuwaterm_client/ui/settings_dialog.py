@@ -944,7 +944,8 @@ class SettingsDialog(QDialog):
             STATE_BUILDING_TERMS,
             STATE_BUILDING_KNOWLEDGE,
         )
-        if running:
+        busy = running or self._dict_task is not None
+        if busy:
             self.dictionary_progress.start()
         else:
             self.dictionary_progress.stop()
@@ -952,13 +953,13 @@ class SettingsDialog(QDialog):
         managed = isinstance(bootstrap, ManagedDictionary)
         available = not managed or bootstrap.owner is not None
         if not available:
-            self.dictionary_status_value.setText("切换到单机模式后可管理本地词库。")
+            self.dictionary_status_value.setText("切换到本机直连模式后可管理本地词库。")
         self.update_dictionary_button.setText(
             "重新连接" if managed and bootstrap.disconnected else strings.SETTINGS_DICTIONARY_UPDATE_BUTTON
         )
-        self.update_dictionary_button.setEnabled(available and not running)
-        self.rebuild_dictionary_button.setEnabled(available and not running)
-        self.import_dictionary_button.setEnabled(available and not running)
+        self.update_dictionary_button.setEnabled(available and not busy)
+        self.rebuild_dictionary_button.setEnabled(available and not busy)
+        self.import_dictionary_button.setEnabled(available and not busy)
         self.cancel_dictionary_button.setVisible(running)
 
     def _refresh_term_count(self, terms_db: Path) -> None:
@@ -1015,11 +1016,16 @@ class SettingsDialog(QDialog):
         return True, normalize_mirror_prefix(raw)
 
     def _on_update_dictionary_clicked(self, *, force: bool) -> None:
+        if self._dict_task is not None:
+            return
         bootstrap = self._effective_bootstrap()
         if not force and isinstance(bootstrap, ManagedDictionary) and bootstrap.disconnected:
             self.dictionary_banner.clear()
-            self.update_dictionary_button.setEnabled(False)
-            self._dict_task = asyncio.create_task(bootstrap.owner.start())
+            self._dict_task = bootstrap.reconnect()
+            if self._dict_task is not None:
+                self._dict_task.add_done_callback(self._finish_reconnect)
+                self._refresh_dictionary_status()
+                self.dictionary_status_value.setText(strings.DICTIONARY_RECONNECTING)
             return
         ok, mirror_prefix = self._validate_mirror_prefix()
         if not ok:
@@ -1044,6 +1050,11 @@ class SettingsDialog(QDialog):
                 )
             )
 
+    def _finish_reconnect(self, task: asyncio.Task) -> None:
+        if task is self._dict_task:
+            self._dict_task = None
+            self._refresh_dictionary_status()
+
     async def _run_dictionary_update(
         self,
         bootstrap: DictionaryBootstrapService,
@@ -1061,6 +1072,7 @@ class SettingsDialog(QDialog):
             self._finish_dictionary_update(snapshot)
         finally:
             self._dict_task = None
+            self._refresh_dictionary_status()
 
     def _finish_dictionary_update(self, snapshot: DictionarySnapshot) -> None:
         self._render_dictionary_snapshot(snapshot)
@@ -1088,9 +1100,13 @@ class SettingsDialog(QDialog):
 
     def import_dictionary_file(self, source: Path) -> None:
         """Import a local ``terms.db`` read-only via ``DictionaryBootstrapService``."""
+        if self._dict_task is not None:
+            return
         bootstrap = self._effective_bootstrap()
         self.dictionary_banner.clear()
         self.dictionary_progress.start()
+        self.update_dictionary_button.setEnabled(False)
+        self.rebuild_dictionary_button.setEnabled(False)
         self.import_dictionary_button.setEnabled(False)
         try:
             asyncio.get_running_loop()
@@ -1117,6 +1133,7 @@ class SettingsDialog(QDialog):
             self._finish_dictionary_import(snapshot)
         finally:
             self._dict_task = None
+            self._refresh_dictionary_status()
 
     def _finish_dictionary_import(self, snapshot: DictionarySnapshot) -> None:
         self._render_dictionary_snapshot(snapshot)

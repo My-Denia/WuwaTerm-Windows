@@ -224,6 +224,7 @@ class MainWindow(QMainWindow):
             self._bootstrap_bridge.progressReceived.emit
         )
         self._bootstrap_listener_attached = True
+        self._last_model_revision: int | None = None
         self._last_dictionary_revision: str | None = (
             self.dictionary_bootstrap.snapshot().revision
         )
@@ -720,6 +721,8 @@ class MainWindow(QMainWindow):
 
     def _can_fetch_meta(self) -> bool:
         if self.config.is_direct_mode:
+            if isinstance(self.api_client, ManagedClient) and self.api_client.model_pending:
+                return False
             return bool(self.api_client.is_configured)
         return self._has_service_credential()
 
@@ -1172,14 +1175,17 @@ class MainWindow(QMainWindow):
                 )
                 button_text = strings.WORKBENCH_DIRECT_READY
             elif terms_ready:
-                summary = strings.ENDPOINT_DIRECT_NO_LLM
+                applying = isinstance(self.api_client, ManagedClient) and self.api_client.model_pending
+                summary = strings.DIRECT_MODEL_APPLYING if applying else strings.ENDPOINT_DIRECT_NO_LLM
                 self.endpoint_chip.set_state(
                     True,
                     strings.MODE_DIRECT_SHORT,
                     strings.MODE_DIRECT_SHORT,
                     summary,
                 )
-                button_text = strings.WORKBENCH_DIRECT_TERMS_ONLY
+                button_text = (
+                    strings.DIRECT_MODEL_APPLYING if applying else strings.WORKBENCH_DIRECT_TERMS_ONLY
+                )
             else:
                 summary = strings.ENDPOINT_DIRECT_NOT_READY
                 self.endpoint_chip.set_state(
@@ -1247,7 +1253,7 @@ class MainWindow(QMainWindow):
                 )
                 self.global_banner.hide()
                 return
-            if isinstance(self.api_client, ManagedClient) and self.api_client.model_pending:
+            if isinstance(self.api_client, ManagedClient) and self.api_client.model_failed:
                 self._show_global_banner(
                     "模型设置尚未生效，已暂停发稿。可继续查词，或在设置中重新保存。",
                     error_presentation.SEVERITY_WARN,
@@ -1292,6 +1298,9 @@ class MainWindow(QMainWindow):
             llm_ready = self._has_direct_llm_ready()
             ready = terms_ready and llm_ready
             self.manuscript_view.set_connection_ready(terms_ready)
+            if isinstance(self.api_client, ManagedClient) and self.api_client.model_pending:
+                self.setup_card.hide()
+                return
             if ready:
                 self._setup_dismissed = False
                 self.setup_card.setVisible(False)
@@ -1562,7 +1571,8 @@ class MainWindow(QMainWindow):
                 if not bootstrap.is_updating():
                     await bootstrap.update()
             except DictionaryImportError as exc:
-                self.global_banner.show_message(str(exc), error_presentation.SEVERITY_DANGER)
+                if not self._closed and client is self.api_client:
+                    self.global_banner.show_message(str(exc), error_presentation.SEVERITY_DANGER)
             except ClientError:
                 # connect() already published the disconnected state.
                 return
@@ -1590,6 +1600,12 @@ class MainWindow(QMainWindow):
             self._cancel_dictionary_identity_refresh()
             self.status_view.clear_stale_meta()
             self.manuscript_view.clear_live_provenance()
+        if isinstance(self.api_client, ManagedClient):
+            # A model swap leaves the dictionary revision unchanged. Supersede
+            # even a manual meta request made while the swap was in flight.
+            revision = self.api_client.model_revision
+            force_meta_refresh |= revision != self._last_model_revision
+            self._last_model_revision = revision
         revision_changed = (
             snap.revision != self._last_dictionary_revision
             or snap.knowledge_ready != self._last_dictionary_knowledge_ready
@@ -1825,7 +1841,7 @@ class MainWindow(QMainWindow):
             self.config = new_config
             if isinstance(self.api_client, DirectClient):
                 if llm_changed or self._llm_credential_changed or (
-                    isinstance(self.api_client, ManagedClient) and self.api_client.model_pending
+                    isinstance(self.api_client, ManagedClient) and self.api_client.model_failed
                 ):
                     self._track_closing_task(
                         self.api_client.invalidate_runtime(self.config)

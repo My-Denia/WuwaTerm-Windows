@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 
 from .. import strings
 from ..api import SUPPORTED_API_VERSIONS, ApiClient, MetaResult
+from ..client_factory import DirectClient
 from ..credentials import (
     CredentialStoreUnavailable,
     active_backend_name,
@@ -36,7 +37,7 @@ from ..credentials import (
     read_token,
 )
 from ..errors import ClientError
-from ..client_factory import DirectClient
+from ..managed_client import ManagedClient
 from . import error_presentation
 from .components import (
     Banner,
@@ -502,7 +503,10 @@ class StatusView(QWidget):
         self.service_version_value.setText(meta.service_version)
         profile = meta.source_profile or strings.STATUS_UNKNOWN_VALUE
         commit = meta.source_commit or strings.STATUS_UNKNOWN_VALUE
-        model_configured = strings.STATUS_YES if meta.llm_configured else strings.STATUS_NO
+        if isinstance(self._api_client, ManagedClient) and self._api_client.model_pending:
+            model_configured = strings.DIRECT_MODEL_APPLYING
+        else:
+            model_configured = strings.STATUS_YES if meta.llm_configured else strings.STATUS_NO
         self.data_profile_value.setText(profile)
         self.data_commit_value.setText(commit)
         self.term_count_value.setText(str(meta.term_count))

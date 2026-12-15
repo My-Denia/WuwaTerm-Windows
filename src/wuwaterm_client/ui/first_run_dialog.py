@@ -68,6 +68,7 @@ from ..services.dictionary_bootstrap import (
     STATE_ERROR,
     STATE_READY,
     STATE_READY_TERMS_ONLY,
+    STATE_UNREADY,
     BootstrapProgress,
     DictionaryBootstrapService,
     DictionaryImportError,
@@ -1173,11 +1174,14 @@ class FirstRunDialog(QDialog):
     def import_dictionary_file(self, source: Path) -> None:
         """Import a local ``terms.db`` (and matched companion ``knowledge.db``) read-only."""
         bootstrap = self._effective_bootstrap()
+        if self._importing_dictionary or self._bootstrap_task is not None:
+            return
         if isinstance(bootstrap, ManagedDictionary) and bootstrap.owner is None:
             self.pending_import = source
-            self.dictionary_status_label.setText("已选择词库，确认进入单机模式后导入。")
+            self.dictionary_status_label.setText("已选择词库，确认进入本机直连模式后导入。")
             return
         self._importing_dictionary = True
+        self.dictionary_retry_button.hide()
         self._sync_action_state()
         self.dictionary_banner.clear()
         self.dictionary_progress.start()
@@ -1249,13 +1253,13 @@ class FirstRunDialog(QDialog):
         if bootstrap is None:
             return
         try:
-            snapshot = await bootstrap.update(base_url_prefix=base_url_prefix)
+            await bootstrap.update(base_url_prefix=base_url_prefix)
         except asyncio.CancelledError:
             return
-        else:
-            self._render_dictionary_snapshot(snapshot)
         finally:
-            self._bootstrap_task = None
+            if self._bootstrap_task is asyncio.current_task():
+                self._bootstrap_task = None
+                self._render_dictionary_snapshot(bootstrap.snapshot())
 
     def _on_bootstrap_progress(self, progress: BootstrapProgress) -> None:
         # The download readout rides on the progress event, not the snapshot:
@@ -1279,7 +1283,7 @@ class FirstRunDialog(QDialog):
     def _render_dictionary_snapshot(self, snapshot: DictionarySnapshot) -> None:
         bootstrap = self._dictionary_bootstrap
         if isinstance(bootstrap, ManagedDictionary) and bootstrap.owner is None:
-            self.dictionary_status_label.setText("进入单机模式后检查已有词库，缺少时自动下载。")
+            self.dictionary_status_label.setText("进入本机直连模式后检查已有词库，缺少时自动下载。")
             self.dictionary_retry_button.hide()
             self.dictionary_cancel_button.hide()
             return
@@ -1294,25 +1298,40 @@ class FirstRunDialog(QDialog):
             STATE_BUILDING_TERMS,
             STATE_BUILDING_KNOWLEDGE,
         )
-        if running or self._importing_dictionary:
+        busy = running or self._importing_dictionary or self._bootstrap_task is not None
+        if busy:
             self.dictionary_progress.start()
         else:
             self.dictionary_progress.stop()
-        self.dictionary_import_button.setEnabled(not running and not self._importing_dictionary)
+        self.dictionary_import_button.setEnabled(not busy)
         self.dictionary_cancel_button.setVisible(running)
         self.dictionary_retry_button.setText(
             "重新连接" if isinstance(bootstrap, ManagedDictionary) and bootstrap.disconnected
             else strings.FIRST_RUN_DIRECT_DICT_RETRY_BUTTON
         )
-        self.dictionary_retry_button.setVisible(snapshot.state == STATE_ERROR)
+        retry = snapshot.state in (STATE_ERROR, STATE_CANCELLED) or (
+            isinstance(bootstrap, ManagedDictionary) and snapshot.state == STATE_UNREADY
+        )
+        self.dictionary_retry_button.setVisible(retry and not busy)
 
     def _on_retry_bootstrap_clicked(self) -> None:
         bootstrap = self._dictionary_bootstrap
+        if self._importing_dictionary or self._bootstrap_task is not None:
+            return
         if isinstance(bootstrap, ManagedDictionary) and bootstrap.disconnected:
-            self.dictionary_retry_button.hide()
-            self._bootstrap_task = asyncio.create_task(bootstrap.owner.start())
+            self._bootstrap_task = bootstrap.reconnect()
+            if self._bootstrap_task is not None:
+                self.dictionary_banner.clear()
+                self._bootstrap_task.add_done_callback(self._finish_reconnect)
+                self._render_dictionary_snapshot(bootstrap.snapshot())
+                self.dictionary_status_label.setText(strings.DICTIONARY_RECONNECTING)
             return
         self._maybe_start_dictionary_bootstrap()
+
+    def _finish_reconnect(self, task: asyncio.Task) -> None:
+        if task is self._bootstrap_task:
+            self._bootstrap_task = None
+            self._render_dictionary_snapshot(self._dictionary_bootstrap.snapshot())
 
     def _on_cancel_bootstrap_clicked(self) -> None:
         self._cancel_owned_bootstrap()

@@ -19,6 +19,7 @@ from .core_manager import (
 from .credentials import CredentialStoreUnavailable, credential_origin, read_llm_api_key
 from .errors import ERROR_LLM_UNAVAILABLE, ERROR_OFFLINE, ClientError
 from .official_collisions import OfficialCollisionSource
+from .semantic import CAPABILITY_SEMANTIC_REVIEW
 from .services.dictionary_bootstrap import (
     STATE_DOWNLOADING,
     STATE_ERROR,
@@ -74,6 +75,15 @@ class ManagedDictionary(DictionaryBootstrapService):
     def disconnected(self) -> bool:
         return self.owner is not None and not self.owner.manager.running
 
+    def reconnect(self) -> asyncio.Task | None:
+        # The child and its HTTP client must outlive the click handler.
+        # A temporary asyncio.run() loop would strand them on a closed loop.
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        return loop.create_task(self.owner.start()) if self.disconnected else None
+
     def is_updating(self) -> bool:
         return self.owner is not None and self.owner.update_task is not None
 
@@ -88,7 +98,7 @@ class ManagedDictionary(DictionaryBootstrapService):
     ) -> DictionarySnapshot:
         owner = self.owner
         if owner is None:
-            self.fail("请先切换到单机模式。")
+            self.fail("请先切换到本机直连模式。")
             return self.snapshot()
         if owner.update_task is None:
             prefix = (
@@ -108,7 +118,7 @@ class ManagedDictionary(DictionaryBootstrapService):
     async def import_terms_db(self, source: Path) -> DictionarySnapshot:
         owner = self.owner
         if owner is None:
-            raise DictionaryImportError("请先切换到单机模式。")
+            raise DictionaryImportError("请先切换到本机直连模式。")
         try:
             await owner.connect()
             status = await owner.manager.import_dictionary(
@@ -170,6 +180,7 @@ class ManagedClient:
         self._stopped = asyncio.Event()
         self._generation = 0
         self._applied = -1
+        self._failed = -1
         self._configured = False
         self.update_task: asyncio.Task | None = None
         self.waiters = 0
@@ -190,7 +201,16 @@ class ManagedClient:
 
     @property
     def model_pending(self):
-        return self.manager.running and self._applied != self._generation
+        return self.manager.running and self._generation not in (self._applied, self._failed)
+
+    @property
+    def model_failed(self):
+        return self.manager.running and self._failed == self._generation
+
+    @property
+    def model_revision(self):
+        """Only a settled configuration can supply authoritative metadata."""
+        return None if self.model_pending else self._generation
 
     def has_llm_configured(self):
         return self.active and self._applied == self._generation and self._configured
@@ -222,7 +242,7 @@ class ManagedClient:
             if not self.active:
                 raise ClientError(ERROR_OFFLINE)
             while self.active and (
-                not self.manager.running or self._applied != self._generation
+                not self.manager.running or self.model_pending
             ):
                 generation = self._generation
                 fields = await asyncio.to_thread(_model_settings, self.config)
@@ -231,19 +251,26 @@ class ManagedClient:
                 try:
                     if not self.manager.running:
                         await self.manager.start(llm_config=fields)
-                        self._configured = bool(fields["api_key"])
+                        configured = bool(fields["api_key"])
                     else:
                         result = await self.manager.update_llm_config(**fields)
-                        self._configured = result["configured"]
+                        configured = result["configured"]
                 except (CoreManagerError, ClientError):
                     if not self.manager.running:
                         self._offline()
                         raise ClientError(ERROR_OFFLINE) from None
+                    if generation != self._generation:
+                        continue
                     # The child may still hold the old provider. Leave this
                     # generation unapplied until an explicit retry succeeds.
+                    self._failed = generation
                     self._configured = False
                     self.publish(self.manager.data_status)
                     break
+                if generation != self._generation:
+                    continue
+                self._failed = -1
+                self._configured = configured
                 self._applied = generation
                 self.publish(self.manager.data_status)
                 if not self.manager.running:
@@ -268,6 +295,7 @@ class ManagedClient:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
+            self._failed = self._generation
             return None
         return loop.create_task(self.start())
 
@@ -296,8 +324,14 @@ class ManagedClient:
             return dataclasses.replace(meta, llm_configured=False)
         return meta
 
+    async def get_capabilities(self) -> frozenset[str]:
+        client = await self.connect()
+        capabilities = await client.get_capabilities()
+        if not self.has_llm_configured():
+            return capabilities - {CAPABILITY_SEMANTIC_REVIEW}
+        return capabilities
+
     get_dictionary = _forward(ApiClient.get_dictionary)
-    get_capabilities = _forward(ApiClient.get_capabilities)
     lookup_terms = _forward(ApiClient.lookup_terms)
     lookup_localized_terms = _forward(ApiClient.lookup_localized_terms)
     lookup_official_collisions = _forward(ApiClient.lookup_official_collisions)
