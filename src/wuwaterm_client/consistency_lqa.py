@@ -338,28 +338,34 @@ def _term_boundary(text: str, start: int, end: int) -> bool:
     return not (_term_word_char(hit[-1]) and end < len(text) and _term_word_char(text[end]))
 
 
-def _lookup_fold(text: str) -> str:
-    """Kernel lookup folding: NFKC, whitespace collapsed, case-insensitive."""
-    return " ".join(unicodedata.normalize("NFKC", clean_control_text(text)).split()).casefold()
+def _ascii_fold(text: str) -> str:
+    """ASCII-only case folding, mirroring the kernel's ``ascii_case_insensitive`` automaton."""
+    return "".join(ch.lower() if "A" <= ch <= "Z" else ch for ch in text)
 
 
 def _source_contains_term(text: str, term: str) -> bool:
-    """Whether ``text`` mentions ``term`` under the kernel's lookup folding and word boundaries.
+    """Whether the kernel's term automaton would hit ``term`` in ``text``.
+
+    The kernel builds its term automaton with ``ascii_case_insensitive`` over the raw
+    term surfaces and keeps raw character boundaries (``scan.rs``), so there is no
+    NFKC, full Unicode lowercasing or whitespace folding here. CJK terms match as
+    plain substrings; ASCII terms keep word boundaries so ``cat`` does not match
+    ``category``.
 
     The kernel reports ``ignored``/``protected``/``official_collision`` for a selected
     segment before it looks for the term, so selecting every segment would count
-    unrelated paragraphs. CJK terms match as folded substrings; ASCII terms keep word
-    boundaries so ``cat`` does not match ``category``.
+    unrelated paragraphs.
     """
-    needle = _lookup_fold(term)
+    needle = _ascii_fold(clean_control_text(term).strip())
     if not needle:
         return False
-    haystack = _lookup_fold(text)
-    start = haystack.find(needle)
+    haystack = clean_control_text(text)
+    folded = _ascii_fold(haystack)
+    start = folded.find(needle)
     while start >= 0:
         if _term_boundary(haystack, start, start + len(needle)):
             return True
-        start = haystack.find(needle, start + 1)
+        start = folded.find(needle, start + 1)
     return False
 
 

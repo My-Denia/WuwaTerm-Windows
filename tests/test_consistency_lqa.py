@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from wuwaterm_client import consistency_lqa as clqa
 from wuwaterm_client import structured_formats as sf
 from wuwaterm_client.document_controller import DocumentRunController
@@ -520,3 +522,17 @@ def test_explicit_segment_indices_still_reach_the_kernel_unfiltered() -> None:
         (0, "official_collision"),
         (3, "official_collision"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("text", "term", "expected"),
+    [
+        ("cat①", "cat", True),
+        ("CAFÉ", "café", False),
+        ("New  York", "New York", False),
+        ("ｃａｔ", "cat", False),
+    ],
+)
+def test_source_term_matching_mirrors_kernel_ascii_folding(text: str, term: str, expected: bool) -> None:
+    """The kernel automaton is ASCII-case-insensitive over raw text: no NFKC or Unicode folding."""
+    assert clqa._source_contains_term(text, term) is expected
