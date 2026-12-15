@@ -19,6 +19,7 @@ from wuwaterm_client.api import ApiClient, TermMatch  # noqa: E402
 from wuwaterm_client.config import ClientConfig  # noqa: E402
 from wuwaterm_client.errors import ClientError  # noqa: E402
 from wuwaterm_client.manuscript import empty_workfile  # noqa: E402
+from wuwaterm_client.official_collisions import OfficialCollisionSource  # noqa: E402
 from wuwaterm_client.ui.main_window import MainWindow  # noqa: E402
 from wuwaterm_client.ui.manuscript_view import ManuscriptView  # noqa: E402
 from wuwaterm_client.ui.termbase_dialog import MyTermsPanel, TermbaseDialog  # noqa: E402
@@ -191,6 +192,11 @@ def test_async_collision_four_state_machine_revision_swap_and_cancel(qapp, tmp_p
             self.hits_for_skyward: dict[str, str] | None = None
             self.calls: list[tuple[str, tuple[tuple[str, str], ...]]] = []
 
+        def official_collision_source(self):
+            return OfficialCollisionSource(
+                scope="dictionary", ready=True, revision=self.dictionary_revision
+            )
+
         async def lookup_official_collisions(self, queries):
             rev = self.dictionary_revision
             self.calls.append((rev, tuple(queries)))
@@ -340,6 +346,11 @@ def test_coexisting_variant_and_personal_rule_share_collision_gate_across_checki
             self.gate: asyncio.Event | None = None
             self.should_fail = False
             self.official_hit: dict[str, str] | None = None
+
+        def official_collision_source(self):
+            return OfficialCollisionSource(
+                scope="dictionary", ready=True, revision=self.dictionary_revision
+            )
 
         async def lookup_official_collisions(self, queries):
             rev = self.dictionary_revision
@@ -1104,6 +1115,11 @@ def test_preview_pending_and_failed_collision_blocks_apply_and_recovers_on_reche
             self.gate: asyncio.Event | None = None
             self.should_fail = False
 
+        def official_collision_source(self):
+            return OfficialCollisionSource(
+                scope="dictionary", ready=True, revision=self.dictionary_revision
+            )
+
         async def lookup_official_collisions(self, queries):
             rev = self.dictionary_revision
             if self.gate is not None:
@@ -1161,7 +1177,6 @@ def test_preview_pending_and_failed_collision_blocks_apply_and_recovers_on_reche
 def test_unready_local_dictionary_blocks_preview_apply_until_ready_and_unknown_skip_reason_is_localized(
     qapp, tmp_path
 ) -> None:
-    from types import SimpleNamespace
     from wuwaterm_client.ui.review_tracks import ConsistencyLqaCard
 
     assert ConsistencyLqaCard._skip_reason_label("unexpected_internal_code") == (
@@ -1170,23 +1185,21 @@ def test_unready_local_dictionary_blocks_preview_apply_until_ready_and_unknown_s
 
     store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-15T00:00:00Z")
 
-    class _Bootstrap:
-        def __init__(self) -> None:
-            self.terms_ready = False
-            self.revision = "rev-local-1"
-
-        def snapshot(self):
-            return SimpleNamespace(terms_ready=self.terms_ready, revision=self.revision)
-
     class _LocalUnreadyClient:
         def __init__(self) -> None:
             self.is_configured = True
-            self.bootstrap = _Bootstrap()
+            self.revision = "rev-local-1"
+            self.terms_ready = False
             self.calls = 0
+
+        def official_collision_source(self):
+            return OfficialCollisionSource(
+                scope="dictionary", ready=self.terms_ready, revision=self.revision
+            )
 
         async def lookup_official_collisions(self, queries):
             self.calls += 1
-            return self.bootstrap.revision, {}
+            return self.revision, {}
 
     client = _LocalUnreadyClient()
     view = ManuscriptView(client, termbase_store=store)
@@ -1214,7 +1227,7 @@ def test_unready_local_dictionary_blocks_preview_apply_until_ready_and_unknown_s
             assert client.calls == 0
 
             # Once local dictionary becomes ready, Recheck queries collisions and unlocks apply.
-            client.bootstrap.terms_ready = True
+            client.terms_ready = True
             view.consistency_card.preview_recheck_button.click()
             task = view._official_collision_task
             assert task is not None
