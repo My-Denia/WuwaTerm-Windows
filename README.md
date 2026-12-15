@@ -7,9 +7,9 @@
 两种模式共用同一套工作台，可在程序内直接热切换；词典查找、方向判定以及翻译流水线不在客户端重新实现——
 单机模式委托给内嵌的共享 Core 引擎，远程模式通过 HTTP API 调用服务端同一套流水线。
 
-这是独立的 Windows 产品仓库，不属于服务端 wheel，也不发布到包索引。单机模式内嵌的 Core 引擎按固定的
-Core 提交构建并打进发布包；客户端自身不安装服务端翻译规则之外的任何词库，本地词库数据由程序在本机
-生成和维护（见「获取与运行」）。
+这是独立的 Windows 产品仓库，不属于服务端 wheel，也不发布到包索引。单机模式内嵌的 Core 引擎与原生
+文本内核取自固定的 Core 发布版本（`core-lock.json` 锁定并按 SHA-256 校验的预编译 wheel），一并打进
+发布包；客户端自身不安装服务端翻译规则之外的任何词库，本地词库数据由程序在本机生成和维护（见「获取与运行」）。
 
 界面语言是中文,且只有中文。
 
@@ -679,26 +679,19 @@ Windows 凭据,找到 WuwaTerm 条目并删除(每个服务器地址一条)。
 
 完整测试和构建由 CI 运行。推送分支并开拉取请求（草稿即可）：`CI` 工作流在 `pull_request` 和推送到 `main` 时启动，只推送其他分支不会启动。只改 `README*.md`、`CHANGELOG.md`、`docs/**`、`provenance/**` 的拉取请求按 `ci.yml` 的 `paths-ignore` 跳过 CI；GitHub 对拉取请求比较的是整个 PR 相对基线的改动，不是单个提交，PR 里只要有一个文件不在忽略列表里，整个 PR 都会运行。要对这样的分支做一次完整运行，手动 dispatch `ci.yml`：`gh workflow run ci.yml --ref <分支>`。手动 dispatch 只能指定分支或标签，运行的是它的最新提交，不能指定其中某个提交。CI 运行的内容：
 
-- `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：先从固定 Core 提交编译并安装 `_wuwaterm_text_kernel`，再运行固定的 Core、Web 源码下的纯稿件与契约测试文件。
-- `Windows build and contracts`（`windows-build.yml`）：由 `native-wheel` 从固定 Core 提交构建并校验 `_wuwaterm_text_kernel` wheel，随后并行运行 `test (1/2)` 与 `test (2/2)`（`windows-latest`、`uv sync --locked`、安装原生内核 wheel 与完整 `pytest` 套件）、`screenshots`（离屏工作台截图）、`package`（`uv build --no-cache` 与制品检查、`build.ps1` PyInstaller 打包、ZIP 校验与解压自检、构建残留检查），并由汇总门禁 `build and test` 确认全部通过。
+- `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：先从 `core-lock.json` 下载并校验预编译的 `wuwaterm` 与 manylinux 版 `_wuwaterm_text_kernel` wheel（无需 Rust 工具链），再检出固定的 Core、Web 源码并运行纯稿件与契约测试文件。
+- `Windows build and contracts`（`windows-build.yml`）：由 `core-wheels` 作业按 `core-lock.json` 下载并校验预编译的 Core 与 `win_amd64` 原生内核 wheel，随后并行运行 `test (1/2)` 与 `test (2/2)`（`windows-latest`、`uv sync --locked`、安装校验后的 Core wheel 与完整 `pytest` 套件）、`screenshots`（离屏工作台截图）、`package`（`uv build --no-cache` 与制品检查、`build.ps1` PyInstaller 打包、ZIP 校验与解压自检、构建残留检查），并由汇总门禁 `build and test` 确认全部通过。
 
-下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再安装匹配的共享原生文本内核 `_wuwaterm_text_kernel` `0.4.0`（`uv sync --locked` 不会从 PyPI 安装该原生扩展，固定 Core 提交见 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `a8588cc54e2b0411b01f44ebfe9f4035765e65f3`）：
+下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再按 `core-lock.json` 下载并校验预编译的匹配 `cp311-abi3-win_amd64` 原生内核 wheel 与嵌入式 Core wheel（两者锁定同一 Core 发布版本，当前为 Core `v0.28.0`、内核 `0.4.0`；固定 Core 提交见 `core-lock.json` 与 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `a8588cc54e2b0411b01f44ebfe9f4035765e65f3`；无需 Rust 工具链）：
 
 ```powershell
 uv sync --locked --python 3.12 --extra dev --extra build
+python scripts\core_lock.py --check
+python scripts\core_lock.py download --platform win_amd64 --dest core-wheels
+uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item core-wheels\wuwaterm-*.whl).FullName (Get-Item core-wheels\wuwaterm_text_kernel-*.whl).FullName
 ```
 
-接着从同一固定 Core 提交构建并安装匹配的 `cp311-abi3-win_amd64` 原生内核 wheel 与嵌入式 Core wheel，然后校验 `KERNEL_VERSION` 与 `SOURCE_COMMIT`（需已安装 Rust 工具链与 MSVC Build Tools；Core 发布后也可直接从对应 Core Release 下载预编译 wheel）：
-
-```powershell
-git clone --no-checkout https://github.com/My-Denia/WuwaTerm .kernel-source\core
-git -C .kernel-source\core checkout a8588cc54e2b0411b01f44ebfe9f4035765e65f3
-$env:WUWATERM_KERNEL_SOURCE_COMMIT = "a8588cc54e2b0411b01f44ebfe9f4035765e65f3"
-uv run --no-project --python 3.12 --with maturin==1.16.0 maturin build --locked --release --manifest-path .kernel-source\core\crates\wuwaterm-text-kernel-py\Cargo.toml --interpreter .venv\Scripts\python.exe --out .kernel-source\wheels
-uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .kernel-source\wheels\wuwaterm_text_kernel-*-cp311-abi3-win_amd64.whl).FullName
-uv run --no-project --python 3.12 --with build python -m build --wheel --outdir .kernel-source\core-wheels .kernel-source\core
-uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item .kernel-source\core-wheels\wuwaterm-*.whl).FullName
-```
+`download` 在写入前校验 SHA-256 与 wheel 元数据，校验不符即拒绝安装；缓存目录用 `--reuse-verified` 复用时也会重新校验。历史 Core 源码验证仍由独立的 `legacy-core-validation.yml` 按需运行，常规构建与 CI 只消费 `core-lock.json` 锁定的 Core Release 资产。
 
 安装完成后校验版本一致性，再运行测试与打包：
 

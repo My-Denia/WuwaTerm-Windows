@@ -15,4 +15,6 @@ __pycache__/
 
 # Isolated pinned sources used only by cross-product tests.
 .contract-sources/
+# Downloaded Core release wheels (scripts/core_lock.py download).
+core-wheels/
 *.egg-info/

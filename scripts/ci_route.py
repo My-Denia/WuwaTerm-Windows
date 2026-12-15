@@ -74,6 +74,7 @@ FULL_PATHS = {
     "scripts/pyinstaller_version_info.py",
     "scripts/ci_route.py",
     "scripts/ci_shards.py",
+    "core-lock.json",
 }
 FULL_PREFIXES = (".github/",)
 
