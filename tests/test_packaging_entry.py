@@ -77,8 +77,18 @@ def test_workbench_with_extracted_core(tmp_path):
             dialog = window._new_settings_dialog()
             dialog._select_category(3)
             dialog.show()
+            # The dialog handles import errors itself. Record only status
+            # codes, never the device headers, source path or response body.
+            import_status = []
+
+            async def record_import(response):
+                if response.request.url.path == "/v1/local/data/import":
+                    import_status.append(response.status_code)
+
+            local.manager.client._client.event_hooks["response"].append(record_import)
             dialog.import_dictionary_file(source)
             await dialog._dict_task
+            assert import_status == [200]
             assert local.is_configured and source.read_bytes() == original
             assert (await local.lookup_terms("测试")).matches[0].en == "test"
             dialog.close()

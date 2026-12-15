@@ -39,13 +39,8 @@ import httpx
 from wuwaterm_client import app, strings
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.config import ClientConfig
-from wuwaterm_client.credentials import CredentialStoreUnavailable
-from wuwaterm_client.ui import status_view
 from wuwaterm_client.ui.main_window import MainWindow
 
-def unavailable():
-    raise CredentialStoreUnavailable("unavailable")
-status_view.read_token = unavailable
 ClientConfig.load = classmethod(lambda cls, *args: cls(base_url="https://example.invalid"))
 seen = []
 def transport(request):
@@ -64,7 +59,13 @@ def check():
     window.manuscript_view.source_edit.insertPlainText("local text")
     assert window.manuscript_view.source_edit.toPlainText() == "local text"
     window.manuscript_view._saved_payload = window.manuscript_view._payload.copy()
-    window.close()
+    assert window.close()
+
+def fail_callback(exc_type, exc, tb):
+    # Qt otherwise reports a failed timer assertion and keeps running.
+    sys.__excepthook__(exc_type, exc, tb)
+    QApplication.exit(1)
+sys.excepthook = fail_callback
 original_show = MainWindow.show
 def show_with_check(self):
     original_show(self)
@@ -73,6 +74,9 @@ MainWindow.show = show_with_check
 raise SystemExit(app.run(["WuwaTerm"]))
 '''
     environment = dict(os.environ, APPDATA=str(tmp_path), QT_QPA_PLATFORM="offscreen")
+    # The child does not inherit pytest's isolated keyring. Fail every
+    # operation, including legacy migration before the status view exists.
+    environment["PYTHON_KEYRING_BACKEND"] = "keyring.backends.fail.Keyring"
     environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
     completed = subprocess.run([sys.executable, "-c", program], env=environment,
                                capture_output=True, text=True, timeout=30)

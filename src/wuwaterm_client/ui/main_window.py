@@ -1507,6 +1507,9 @@ class MainWindow(QMainWindow):
         while self._closing_clients:
             pending = list(self._closing_clients)
             await asyncio.gather(*pending, return_exceptions=True)
+            # gather can return synchronously for already-finished tasks.
+            # Do not spin waiting for their queued discard callbacks.
+            self._closing_clients.difference_update(pending)
 
     def switch_mode(self, target_mode: str) -> bool:
         """Hot-switch between ``direct`` and ``remote`` modes safely."""
