@@ -206,11 +206,16 @@ class CoreSettings(QFrame):
         managed = choice.origin in ("builtin", "selected") and bool(
             state.builtin_version
         )
-        self.notice.setVisible(bool(choice.fallback_from))
+        self.notice.setVisible(bool(choice.fallback_from) or not choice.recorded)
         if choice.fallback_from:
-            self.notice.setText(
-                strings.CORE_FALLBACK.format(version=choice.fallback_from)
+            template = (
+                strings.CORE_FALLBACK
+                if choice.recorded
+                else strings.CORE_FALLBACK_UNSAVED
             )
+            self.notice.setText(template.format(version=choice.fallback_from))
+        elif not choice.recorded:
+            self.notice.setText(strings.CORE_RECORD_UNSAVED)
         self.status.setText(
             self.actions.message
             if managed
@@ -242,6 +247,12 @@ class CoreSettings(QFrame):
         self.rollback.setText(
             strings.CORE_ROLLBACK.format(version=state.previous_version)
         )
-        self.restore.setVisible(managed and state.selected_version is not None)
+        self.restore.setVisible(
+            managed
+            and (
+                state.selected_version is not None
+                or state.pending_version is not None
+            )
+        )
         self.rollback.setEnabled(managed and not busy)
         self.restore.setEnabled(managed and not busy)

@@ -61,7 +61,7 @@ from .core_bundle import (
     fetch_release,
     stage_release,
 )
-from .core_manager import LOCAL_CONTROL_VERSION
+from .core_manager import CORE_EXECUTABLE_ENV, LOCAL_CONTROL_VERSION
 from .services.dictionary_bootstrap import read_active_snapshot
 
 REPOSITORY = "My-Denia/WuwaTerm"
@@ -75,10 +75,6 @@ SELECTION_SCHEMA = 2
 MAX_FAILURES = 4
 MAX_REASON_CHARS = 300
 INNER_MANIFEST_NAME = "core-manifest.json"
-# The same variable core_manager reads. It is repeated here rather than
-# imported because core_updates must stay importable without the process
-# module, and the owner-facing meaning is identical.
-CORE_EXECUTABLE_ENV = "WUWATERM_CORE_EXECUTABLE"
 _VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
 _STABLE_TAG = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)\Z")
 _PROTOCOL = re.compile(r"v([0-9]+)\Z")
@@ -191,13 +187,13 @@ def _version_key(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split("."))
 
 
-def release_base_url(version: str) -> str:
+def _release_base_url(version: str) -> str:
     if _VERSION.fullmatch(version) is None:
         raise CoreUpdateError("the Core version is not X.Y.Z")
     return f"{DOWNLOAD_ROOT}/v{version}"
 
 
-def _release_asset_names(item: Mapping[str, object], version: str) -> set[str]:
+def _release_asset_names(item: Mapping[str, object]) -> set[str]:
     assets = item.get("assets")
     if not isinstance(assets, list):
         return set()
@@ -240,7 +236,7 @@ def stable_versions(payload: bytes | str) -> tuple[CoreVersion, ...]:
             "release-manifest.json",
             "SHA256SUMS",
         }
-        if not required <= _release_asset_names(item, version):
+        if not required <= _release_asset_names(item):
             continue
         found.setdefault(version, CoreVersion(version=version, tag=tag))
     return tuple(found[version] for version in sorted(found, key=_version_key, reverse=True))
@@ -564,6 +560,8 @@ class RuntimeChoice:
     origin: str
     # Set only when THIS start recovered automatically: the version that failed.
     fallback_from: str | None = None
+    # False when the trial outcome could not be written to the record.
+    recorded: bool = True
 
 
 _runtime_choice: RuntimeChoice | None = None
@@ -663,13 +661,13 @@ def session_trial_version() -> str | None:
     return _trial_version
 
 
-def trial_succeeded() -> None:
-    """Promote the trialled pending version to confirmed."""
-    global _trial_version
+def trial_succeeded() -> bool:
+    """Promote the trialled pending version; False if the record was not saved."""
+    global _trial_version, _runtime_choice
     version = _trial_version
     _trial_version = None
     if version is None:
-        return
+        return True
 
     def promote(record: CoreSelection) -> CoreSelection:
         if record.pending != version:
@@ -679,7 +677,15 @@ def trial_succeeded() -> None:
             record, confirmed=version, previous=record.confirmed, pending=None, failed=failed
         )
 
-    _update_selection(promote)
+    try:
+        _update_selection(promote)
+    except OSError:
+        # The runtime itself is verified and keeps serving this session; only
+        # the record is stale, and the next start simply trials it again.
+        if _runtime_choice is not None:
+            _runtime_choice = dataclasses.replace(_runtime_choice, recorded=False)
+        return False
+    return True
 
 
 def trial_failed(reason: str) -> RuntimeChoice:
@@ -688,7 +694,9 @@ def trial_failed(reason: str) -> RuntimeChoice:
     The record update only touches the pending version this session actually
     tried: another instance's newer pending choice is left alone. The restored
     choice is the confirmed runtime when it is still usable, otherwise the
-    built-in one, and its ``fallback_from`` names the failed version.
+    built-in one, and its ``fallback_from`` names the failed version. A record
+    that cannot be written does not stop the restore - the session must never
+    reconnect to the version that just failed - and ``recorded`` says so.
     """
     global _trial_version, _runtime_choice
     version = _trial_version
@@ -703,26 +711,19 @@ def trial_failed(reason: str) -> RuntimeChoice:
         failed = (failure, *(item for item in record.failed if item.version != version))
         return dataclasses.replace(record, pending=None, failed=failed[:MAX_FAILURES])
 
-    record = _update_selection(reject)
-    _runtime_choice = _restore_runtime(record, fallback_from=version)
+    recorded = True
+    try:
+        record = _update_selection(reject)
+    except OSError:
+        recorded = False
+        record = read_selection()
+    _runtime_choice = dataclasses.replace(
+        _resolve_runtime(
+            record=dataclasses.replace(record, pending=None), fallback_from=version
+        ),
+        recorded=recorded,
+    )
     return _runtime_choice
-
-
-def _restore_runtime(record: CoreSelection, *, fallback_from: str) -> RuntimeChoice:
-    builtin = read_identity(builtin_runtime_dir())
-    builtin_version = builtin.version if builtin is not None else None
-    version = record.confirmed
-    if (
-        builtin is not None
-        and version is not None
-        and version not in {item.version for item in record.failed}
-        and version != builtin_version
-        and _runtime_usable(version, builtin, None)
-    ):
-        return RuntimeChoice(
-            runtime_executable(version), version, "selected", fallback_from
-        )
-    return RuntimeChoice(_bundled_executable(), builtin_version, "builtin", fallback_from)
 
 
 # -- Trial verification ----------------------------------------------------
@@ -825,22 +826,6 @@ class CoreUpdateService:
         """The runtime the NEXT start would use, without pinning this one."""
         return _resolve_runtime(self._app_dir, self._install_root)
 
-    def restart_required(self) -> bool:
-        """Whether the record now names a different runtime than this process.
-
-        Selecting a version never switches a running session; the settings
-        page shows this to say the choice applies on the next start. A record
-        that cannot be used (incompatible with this GUI) is not reported as a
-        pending change, because a restart would not change anything.
-        """
-        choice = _runtime_choice
-        if choice is None or not getattr(sys, "frozen", False):
-            return False
-        if os.environ.get(CORE_EXECUTABLE_ENV, "").strip():
-            return False
-        fresh = self.next_runtime()
-        return (choice.origin, choice.version) != (fresh.origin, fresh.version)
-
     async def available(self) -> tuple[CoreVersion, ...]:
         """Ask GitHub for stable Core releases; the caller starts this."""
         payload = await asyncio.to_thread(self._fetch, RELEASES_URL)
@@ -848,7 +833,7 @@ class CoreUpdateService:
 
     def _inspect(self, version: str) -> CoreRelease:
         try:
-            release = fetch_release(release_base_url(version), fetch=self._fetch)
+            release = fetch_release(_release_base_url(version), fetch=self._fetch)
         except CoreBundleError as exc:
             raise CoreUpdateError(str(exc)) from exc
         if release.tag != f"v{version}" or release.version != version:
@@ -888,7 +873,7 @@ class CoreUpdateService:
                     stage_release,
                     release,
                     destination,
-                    base_url=release_base_url(version),
+                    base_url=_release_base_url(version),
                     fetch=self._fetch,
                 )
             except CoreBundleError as exc:
@@ -928,26 +913,33 @@ class CoreUpdateService:
         return self.state()
 
     def rollback(self) -> CoreUpdateState:
-        """Select the previous version, or the built-in when there is none."""
+        """Schedule the previous version for a cold-start trial.
+
+        The target is checked with the same rules a start uses - executable,
+        manifest identity, client protocol and data compatibility - and only a
+        usable one becomes ``pending``. A failed check never changes the
+        record.
+        """
         target = self.selection().previous
         if target is None:
             return self.restore_builtin()
+        builtin = self._builtin_identity()
+        if builtin is None:
+            raise CoreUpdateError("the built-in Core cannot be identified")
+        if target == builtin.version:
+            return self.restore_builtin()
 
-        def swap(record: CoreSelection) -> CoreSelection:
+        def schedule(record: CoreSelection) -> CoreSelection:
             if record.previous != target:
                 return record
             if any(item.version == target for item in record.failed):
                 return record
-            executable = runtime_executable(target, self._app_dir)
-            identity = installed_identity(target, self._app_dir)
-            if not executable.is_file() or identity is None or identity.version != target:
+            if not _runtime_usable(target, builtin, self._app_dir):
                 return record
-            return dataclasses.replace(
-                record, confirmed=target, previous=record.confirmed, pending=None
-            )
+            return dataclasses.replace(record, pending=target)
 
-        updated = _update_selection(swap, self._selection_path())
-        if updated.confirmed != target:
+        updated = _update_selection(schedule, self._selection_path())
+        if updated.pending != target:
             # Never claim a rollback that did not happen: a failed target
             # leaves the record exactly as it was.
             raise CoreUpdateError("the previous Core version is not usable any more")

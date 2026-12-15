@@ -1257,3 +1257,77 @@ def test_core_install_survives_settings_close_without_switching_the_running_core
 
     asyncio.run(exercise())
     host.close()
+
+
+def test_core_restore_is_offered_for_a_pending_only_choice(
+    qapp, tmp_path, monkeypatch, memory_vault
+):
+    import sys
+
+    from PySide6.QtWidgets import QWidget
+
+    from wuwaterm_client import core_updates
+    from wuwaterm_client.managed_client import ManagedDictionary
+
+    install = tmp_path / "install"
+    runtime = tmp_path / "core-versions" / "1.2.0"
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    protocol = {
+        "version": "v1",
+        "min_client_protocol": "v1",
+        "max_client_protocol": "v1",
+        "local_control_version": "local-v1",
+    }
+    contract = {
+        "terms_schema_version": 3,
+        "min_readable_terms_schema": 2,
+        "kb_builder_version": "2",
+    }
+    for root, version in ((install / "core", "1.0.0"), (runtime, "1.2.0")):
+        root.mkdir(parents=True)
+        (root / core_updates.WINDOWS_ENTRYPOINT).write_bytes(b"MZ")
+        (root / core_updates.INNER_MANIFEST_NAME).write_text(
+            json.dumps(
+                {
+                    "format": "wuwaterm-core-bundle-v1",
+                    "version": version,
+                    "source_commit": "a" * 40,
+                    "platform": "windows-x64",
+                    "entrypoint": core_updates.WINDOWS_ENTRYPOINT,
+                    "api_protocol": protocol,
+                    "data_contract": contract,
+                }
+            ),
+            encoding="utf-8",
+        )
+    # A first install has no confirmed runtime, only a pending trial.
+    core_updates.write_selection(
+        core_updates.CoreSelection(pending="1.2.0"),
+        core_updates.selection_path(tmp_path),
+    )
+    monkeypatch.setattr(
+        core_updates,
+        "session_runtime",
+        lambda: core_updates.RuntimeChoice(None, "1.0.0", "builtin"),
+    )
+    feed = ManagedDictionary(data_dir=tmp_path / "data")
+    service = core_updates.CoreUpdateService(app_dir=tmp_path, install_root=install)
+    feed.owner = SimpleNamespace(
+        manager=SimpleNamespace(running=False, handshake=None), updates=service
+    )
+    host = QWidget()
+    try:
+        dialog = SettingsDialog(
+            ClientConfig(mode=MODE_DIRECT), host, dictionary_bootstrap=feed
+        )
+        dialog.category_buttons[3].click()
+        card = dialog.core_settings
+        assert card.restore.isVisibleTo(dialog)
+        card.restore.click()
+        record = core_updates.read_selection(core_updates.selection_path(tmp_path))
+        assert record.pending is None
+        assert record.confirmed is None
+        assert not card.restore.isVisibleTo(dialog)
+        dialog.reject()
+    finally:
+        host.close()

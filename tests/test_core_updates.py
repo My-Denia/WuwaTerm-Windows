@@ -265,6 +265,40 @@ def test_install_only_schedules_a_pending_version(tmp_path, make_windows_core_re
     assert state.installed_versions == ("1.2.3",)
 
 
+def _broken_update(*args, **kwargs):
+    raise OSError("disk full")
+
+
+def test_a_trial_record_failure_still_restores_the_session(tmp_path, monkeypatch):
+    _frozen(monkeypatch, tmp_path)
+    _runtime(tmp_path / "local", "1.2.3")
+    core_updates.write_selection(core_updates.CoreSelection(pending="1.2.3"))
+    assert core_updates.session_runtime().version == "1.2.3"
+
+    monkeypatch.setattr(core_updates, "_update_selection", _broken_update)
+    choice = core_updates.trial_failed("boom")
+    assert (choice.origin, choice.recorded) == ("builtin", False)
+    assert core_updates.session_runtime() is choice
+    # The record could not be written, so the next start still sees pending.
+    assert core_updates.read_selection().pending == "1.2.3"
+
+
+def test_a_trial_promotion_failure_does_not_block_the_model_config(
+    tmp_path, monkeypatch
+):
+    _frozen(monkeypatch, tmp_path)
+    _runtime(tmp_path / "local", "1.2.3")
+    core_updates.write_selection(core_updates.CoreSelection(pending="1.2.3"))
+    client = _client(tmp_path)
+    manager = _FakeManager(core_version="1.2.3")
+    client.manager = manager
+
+    monkeypatch.setattr(core_updates, "_update_selection", _broken_update)
+    assert asyncio.run(client._start_core(dict(FIELDS))) is True
+    assert manager.calls[-1][0] == "config"
+    assert core_updates.session_runtime().recorded is False
+
+
 def test_rollback_requires_the_executable_and_its_identity(tmp_path):
     app = tmp_path / "local"
     install = tmp_path / "install"
@@ -288,8 +322,10 @@ def test_rollback_requires_the_executable_and_its_identity(tmp_path):
     assert core_updates.read_selection(path).confirmed == "1.2.3"
 
     _write_identity(directory, "1.1.0")
-    assert service.rollback().selected_version == "1.1.0"
-    assert core_updates.read_selection(path).previous == "1.2.3"
+    state = service.rollback()
+    assert state.pending_version == "1.1.0"
+    assert state.selected_version == "1.2.3"
+    assert core_updates.read_selection(path).previous == "1.1.0"
 
 
 def test_start_core_trials_once_then_reuses_the_session_choice(tmp_path, monkeypatch):
