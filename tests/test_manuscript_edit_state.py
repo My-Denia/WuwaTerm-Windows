@@ -4,7 +4,7 @@ from __future__ import annotations
 import copy
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QMimeData, QRect, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QMimeData, Qt
 from PySide6.QtGui import QInputMethodEvent, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -19,11 +19,6 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
-def _hint_region(editor):
-    # Exclude the short preedit and blinking caret; the hint extends here.
-    return editor.viewport().grab(QRect(100, 0, 180, 70)).toImage()
-
-
 @pytest.mark.parametrize("side", ["source", "target"])
 def test_empty_hint_does_not_paint_over_qt_preedit_and_returns_on_cancel(qapp, side):
     view = ManuscriptView(ApiClient(None))
@@ -33,27 +28,38 @@ def test_empty_hint_does_not_paint_over_qt_preedit_and_returns_on_cancel(qapp, s
         editor = getattr(view, side + "_edit")
         editor.setFocus()
         qapp.processEvents()
-        hint = editor.placeholderText()
+        assert editor.placeholderText()
+        # Keep the paint probe independent of localized copy and display scale.
+        # Sample the same area beyond the preedit and blinking caret throughout.
+        hint = "Manuscript placeholder visible beyond composition"
+        preedit = "ni"
+        metrics = editor.fontMetrics()
+        region = editor.viewport().rect()
+        region.setLeft(editor.cursorRect().right() + metrics.horizontalAdvance(preedit) + metrics.height())
+
+        def painted_hint():
+            return editor.viewport().grab(region).toImage()
+
         editor.setPlaceholderText("")
-        blank = _hint_region(editor)
+        blank = painted_hint()
         editor.setPlaceholderText(hint)
-        with_hint = _hint_region(editor)
+        with_hint = painted_hint()
         assert with_hint != blank, "the paint check must actually see the hint"
 
-        QCoreApplication.sendEvent(editor, QInputMethodEvent("ni", []))
+        QCoreApplication.sendEvent(editor, QInputMethodEvent(preedit, []))
         qapp.processEvents()
         assert editor._ime_active and editor.raw_text() == ""
-        assert _hint_region(editor) == blank, "the hint must not paint beneath preedit"
+        assert painted_hint() == blank, "the hint must not paint beneath preedit"
         assert view._undo_history == []
 
         QCoreApplication.sendEvent(editor, QInputMethodEvent())
         qapp.processEvents()
         assert not editor._ime_active and editor.raw_text() == ""
         assert editor.placeholderText() == hint
-        assert _hint_region(editor) == with_hint
+        assert painted_hint() == with_hint
         assert view._undo_history == []
 
-        QCoreApplication.sendEvent(editor, QInputMethodEvent("ni", []))
+        QCoreApplication.sendEvent(editor, QInputMethodEvent(preedit, []))
         commit = QInputMethodEvent()
         commit.setCommitString("你😀")
         QCoreApplication.sendEvent(editor, commit)
@@ -61,7 +67,7 @@ def test_empty_hint_does_not_paint_over_qt_preedit_and_returns_on_cancel(qapp, s
         assert not editor._ime_active
         QTest.keyClick(editor, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
         qapp.processEvents()
-        assert editor.raw_text() == "" and _hint_region(editor) == with_hint
+        assert editor.raw_text() == "" and painted_hint() == with_hint
     finally:
         view.close()
         view.deleteLater()
