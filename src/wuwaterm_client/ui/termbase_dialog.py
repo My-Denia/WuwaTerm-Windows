@@ -342,6 +342,7 @@ class TermbaseDialog(QDialog):
         official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, object]] | None = None,
         official_lookup: Callable[[str, str], clqa.KnownOfficialTerm | None] | None = None,
         official_query_requester: Callable[[str, str], None] | None = None,
+        on_save_and_preview: Callable[[tb.TermbaseEntry], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._store = store
@@ -351,6 +352,7 @@ class TermbaseDialog(QDialog):
         ) else official_terms
         self._official_lookup = official_lookup
         self._official_query_requester = official_query_requester
+        self._on_save_and_preview = on_save_and_preview
         self._colliding_entries: dict[str, str] = {}
         self.setWindowTitle(strings.TERMBASE_DIALOG_TITLE)
         self.resize(QSize(720, 640))
@@ -462,9 +464,17 @@ class TermbaseDialog(QDialog):
 
         self.submit_button = QPushButton(strings.TERMBASE_ADD, self)
         self.submit_button.setObjectName("primaryButton")
+        self.submit_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         self.submit_button.clicked.connect(self._submit)
+        self.submit_and_preview_button = QPushButton(strings.TERMBASE_SAVE_AND_PREVIEW, self)
+        self.submit_and_preview_button.setObjectName("secondaryButton")
+        self.submit_and_preview_button.setToolTip(strings.TERMBASE_SAVE_AND_PREVIEW_TOOLTIP)
+        self.submit_and_preview_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.submit_and_preview_button.clicked.connect(self._submit_and_preview)
+        self.submit_and_preview_button.setVisible(self._on_save_and_preview is not None)
         self.cancel_edit_button = QPushButton(strings.TERMBASE_CANCEL_EDIT, self)
         self.cancel_edit_button.setObjectName("secondaryButton")
+        self.cancel_edit_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         self.cancel_edit_button.clicked.connect(self._cancel_edit)
         for field in (self.source_edit, self.target_edit, self.note_edit):
             field.returnPressed.connect(self._submit)
@@ -473,6 +483,7 @@ class TermbaseDialog(QDialog):
         form_actions.setSpacing(8)
         form_actions.addWidget(self.cancel_edit_button)
         form_actions.addStretch(1)
+        form_actions.addWidget(self.submit_and_preview_button)
         form_actions.addWidget(self.submit_button)
 
         self.import_button = QPushButton(strings.TERMBASE_IMPORT, self)
@@ -601,7 +612,7 @@ class TermbaseDialog(QDialog):
                 strings.TERMBASE_FILE_UNREADABLE.format(reason=reason), SEVERITY_DANGER, closable=False
             )
         for widget in (self.source_edit, self.target_edit, self.note_edit, self.direction_combo,
-                       self.kind_combo, self.submit_button, self.cancel_edit_button):
+                       self.kind_combo, self.submit_button, self.submit_and_preview_button, self.cancel_edit_button):
             widget.setEnabled(usable)
         self.reset_button.setVisible(not usable)
         self.export_button.setEnabled(usable)
@@ -767,16 +778,16 @@ class TermbaseDialog(QDialog):
                 self.source_edit.setFocus()
         self._update_form_collision_hint()
 
-    def _submit(self) -> None:
+    def _save_form_entry(self) -> tb.TermbaseEntry | None:
         if not self._store.usable:
-            return
+            return None
         values = self._read_form()
         if values is None:
-            return
+            return None
         editing = self._editing
         if editing is None and len(self._store) >= tb.MAX_TERMBASE_ENTRIES:
             self.form_error.show_error(strings.TERMBASE_LIST_FULL)
-            return
+            return None
         try:
             if editing is None:
                 entry = self._store.add(**values)
@@ -786,15 +797,28 @@ class TermbaseDialog(QDialog):
             self.form_error.show_error(
                 strings.TERMBASE_LIST_TOO_LARGE if error.code == "termbase_too_large" else refusal_text(error)
             )
-            return
+            return None
         except OSError as error:
             self.form_error.show_error(strings.TERMBASE_SAVE_FAILED.format(reason=_os_reason(error)))
-            return
+            return None
         self._clear_form()
         self._set_mode(None)
         self._reload_rows(select_id=entry["id"])
         self._say(strings.TERMBASE_NOTICE_UPDATED if editing else strings.TERMBASE_NOTICE_ADDED)
         self.changed.emit()
+        return entry
+
+    def _submit(self) -> None:
+        self._save_form_entry()
+
+    def _submit_and_preview(self) -> None:
+        if self._on_save_and_preview is None:
+            return
+        entry = self._save_form_entry()
+        if entry is None:
+            return
+        self.accept()
+        self._on_save_and_preview(dict(entry))  # type: ignore[arg-type]
 
     def _edit_selected(self) -> None:
         entry_id = self._selected_id()

@@ -86,7 +86,7 @@ from .manuscript_view import ManuscriptView
 from .settings_dialog import SettingsDialog
 from .shortcut_sheet import ShortcutSheet
 from .status_view import StatusView
-from .terms_view import TermsView
+from .terms_view import ManuscriptLookupContext, TermsView, pair_for_direction
 from .token_dialog import TokenDialog
 from .translate_view import TranslateView
 
@@ -381,6 +381,7 @@ class MainWindow(QMainWindow):
         self._dictionary_task: asyncio.Task | None = None
         self._dictionary_generation = 0
         self._shortcut_sheet: ShortcutSheet | None = None
+        self._manuscript_lookup_context: ManuscriptLookupContext | None = None
 
         central = QWidget(self)
         central_layout = QHBoxLayout(central)
@@ -395,11 +396,19 @@ class MainWindow(QMainWindow):
         self._connect_translate_bridge()
         self.terms_view.official_matches_updated.connect(self.manuscript_view.set_lookup_official_matches)
         self.terms_view.personal_term_requested.connect(self._on_terms_personal_term_requested)
+        self.terms_view.candidate_pair_selected.connect(self._on_terms_candidate_pair_selected)
+        self.terms_view.manuscript_return_requested.connect(self._on_terms_manuscript_return)
+        self.terms_view.manuscript_context_invalidated.connect(self._on_terms_manuscript_context_invalidated)
         lookup_signal = getattr(self.manuscript_view, "lookup_requested", None)
         if lookup_signal is not None:
             lookup_signal.connect(self._on_lookup_requested)
+        manuscript_lookup_signal = getattr(self.manuscript_view, "manuscript_lookup_requested", None)
+        if manuscript_lookup_signal is not None:
+            manuscript_lookup_signal.connect(self._on_manuscript_lookup_requested)
         self.manuscript_view.documentChanged.connect(self._update_window_title)
+        self.manuscript_view.documentChanged.connect(self._on_manuscript_document_changed)
         self.manuscript_view.documentLeaving.connect(self._remember_position)
+        self.manuscript_view.documentLeaving.connect(self._on_manuscript_document_leaving)
         self.manuscript_view.documentSaved.connect(self._remember_position)
         self.manuscript_view.documentOpened.connect(self._on_document_opened)
         # Only the debounced signal: documentChanged fires on every keystroke.
@@ -1033,8 +1042,72 @@ class MainWindow(QMainWindow):
         self.terms_view.query_edit.setText(query)
         self.terms_view.query_edit.setFocus()
 
+    def _on_manuscript_lookup_requested(self, context: ManuscriptLookupContext) -> None:
+        self._manuscript_lookup_context = context
+        self.show_page(PAGE_TERMS)
+        self.terms_view.begin_manuscript_lookup(context)
+
+    def _on_manuscript_document_leaving(self) -> None:
+        self._manuscript_lookup_context = None
+        self.terms_view.invalidate_manuscript_context()
+
+    def _on_manuscript_document_changed(self) -> None:
+        ctx = self._manuscript_lookup_context
+        if ctx is not None and not self.manuscript_view.matches_lookup_context(ctx):
+            self._manuscript_lookup_context = None
+            self.terms_view.invalidate_manuscript_context()
+
+    def _on_terms_manuscript_context_invalidated(self) -> None:
+        self._manuscript_lookup_context = None
+
+    def _on_terms_manuscript_return(self, context: ManuscriptLookupContext) -> None:
+        active = self._manuscript_lookup_context
+        self._manuscript_lookup_context = None
+        if active is not None and active != context:
+            return
+        self.show_page(PAGE_MANUSCRIPT)
+        if self.manuscript_view.matches_lookup_context(context):
+            self.manuscript_view.restore_lookup_view_state(context)
+
+    def _on_terms_candidate_pair_selected(
+        self, zh: str, en: str, _match_kind: str, context: ManuscriptLookupContext | None
+    ) -> None:
+        """Prefill TermbaseDialog with an explicitly chosen official zh/en pair."""
+        active = self._manuscript_lookup_context
+        self._manuscript_lookup_context = None
+        if context is not None:
+            if active is None or active != context:
+                return
+            if not self.manuscript_view.matches_lookup_context(context):
+                return
+            direction = context.direction if context.direction in ("en", "zh") else self.manuscript_view._payload["direction"]
+            self.show_page(PAGE_MANUSCRIPT)
+            self.manuscript_view.restore_lookup_view_state(context)
+        else:
+            direction = self.manuscript_view._payload["direction"]
+            if direction not in ("en", "zh"):
+                direction = "en"
+        source, target = pair_for_direction(zh, en, direction)
+        if not source or not target:
+            return
+        self.manuscript_view.show_termbase_dialog(
+            source=source,
+            target=target,
+            direction=direction,
+            kind="preferred_term",
+            note="",
+        )
+
     def _on_terms_personal_term_requested(self, source: str, direction: str) -> None:
         """Reuse the existing personal-termbase dialog for a zh/en term miss."""
+        context = self._manuscript_lookup_context
+        if context is not None:
+            self._manuscript_lookup_context = None
+            self.terms_view.clear_manuscript_context()
+            if not self.manuscript_view.matches_lookup_context(context):
+                return
+            self.show_page(PAGE_MANUSCRIPT)
+            self.manuscript_view.restore_lookup_view_state(context)
         self.manuscript_view.show_termbase_dialog(
             source=source,
             direction=direction,

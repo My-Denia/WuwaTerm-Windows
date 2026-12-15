@@ -119,12 +119,22 @@ class LosslessEditor(QPlainTextEdit):
     filesDropped = Signal(object, str)
     focused = Signal()
     promoteRequested = Signal()
+    lookupRequested = Signal(object)
 
     side = "source"
 
-    def __init__(self, parent: QWidget | None = None, *, promote_label: str = "") -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        promote_label: str = "",
+        lookup_label: str = "",
+        lookup_options: Sequence[tuple[str, str | None]] = (),
+    ) -> None:
         super().__init__(parent)
         self._promote_label = promote_label
+        self._lookup_label = lookup_label
+        self._lookup_options = tuple(lookup_options)
         self._raw = ""
         self._shown = ""
         self._bounds: Sequence[int] = range(1)
@@ -354,8 +364,25 @@ class LosslessEditor(QPlainTextEdit):
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         menu = self.createStandardContextMenu()
-        if self._promote_label:
+        has_selection = bool(self.selected_raw_text().strip())
+        added_separator = False
+        if self._lookup_label:
             menu.addSeparator()
+            added_separator = True
+            if self._lookup_options:
+                lookup_menu = menu.addMenu(self._lookup_label)
+                lookup_menu.setEnabled(has_selection)
+                for label, lang in self._lookup_options:
+                    action = lookup_menu.addAction(label)
+                    action.setEnabled(has_selection)
+                    action.triggered.connect(lambda _checked=False, selected_lang=lang: self.lookupRequested.emit(selected_lang))
+            else:
+                lookup_action = menu.addAction(self._lookup_label)
+                lookup_action.setEnabled(has_selection)
+                lookup_action.triggered.connect(lambda _checked=False: self.lookupRequested.emit(None))
+        if self._promote_label:
+            if not added_separator:
+                menu.addSeparator()
             promote = menu.addAction(self._promote_label)
             promote.triggered.connect(self.promoteRequested.emit)
         menu.exec(event.globalPos())

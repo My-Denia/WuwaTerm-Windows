@@ -770,6 +770,29 @@ QCheckBox::indicator:checked {
     background-color: transparent;
 }
 
+#consistencyPreview {
+    background-color: @bg-sunken@;
+    border: 1px solid @border-subtle@;
+    border-radius: 8px;
+}
+
+#consistencyPreview QLabel,
+#consistencyPreview QWidget#inspectorBody,
+#consistencyPreview QScrollArea,
+#consistencyReviewBar {
+    background-color: transparent;
+}
+
+#consistencyPreviewItem {
+    background-color: @bg-surface@;
+    border: 1px solid @border-subtle@;
+    border-radius: 6px;
+}
+
+#consistencyPreviewItem QLabel {
+    background-color: transparent;
+}
+
 /* -------------------------------------------------------------- 表格 */
 
 QTableView,

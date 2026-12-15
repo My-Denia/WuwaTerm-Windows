@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QStyle,
     QStyleOptionButton,
@@ -662,6 +663,154 @@ class ConsistencyLqaCard(QFrame):
         self.feedback_label.hide()
         layout.addWidget(self.feedback_label)
 
+        self.review_changed_host = QWidget(self)
+        self.review_changed_host.setObjectName("consistencyReviewBar")
+        review_changed_row = QHBoxLayout(self.review_changed_host)
+        review_changed_row.setContentsMargins(0, 0, 0, 0)
+        review_changed_row.setSpacing(6)
+        self.review_changed_button = _ElidingButton("", self.review_changed_host)
+        self.review_changed_button.setObjectName("secondaryButton")
+        self.review_changed_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.review_changed_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.review_changed_button.setEnabled(False)
+        self.review_changed_button.clicked.connect(self._on_review_changed_clicked)
+        review_changed_row.addWidget(self.review_changed_button)
+        review_changed_row.addStretch(1)
+        self.review_changed_host.hide()
+        layout.addWidget(self.review_changed_host)
+
+        # Unified patch preview section shared by personal-glossary save-and-preview
+        # and ConsistencyLqaCard unify actions (single apply path).
+        self.preview_host = QFrame(self)
+        self.preview_host.setObjectName("consistencyPreview")
+        preview_layout = QVBoxLayout(self.preview_host)
+        preview_layout.setContentsMargins(10, 8, 10, 8)
+        preview_layout.setSpacing(6)
+
+        self.preview_title = QLabel(self.preview_host)
+        self.preview_title.setObjectName("statusText")
+        self.preview_title.setTextFormat(Qt.TextFormat.PlainText)
+        self.preview_title.setWordWrap(True)
+        self.preview_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        preview_layout.addWidget(self.preview_title)
+
+        self.preview_summary = QLabel(self.preview_host)
+        self.preview_summary.setObjectName("secondaryText")
+        self.preview_summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.preview_summary.setWordWrap(True)
+        self.preview_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        preview_layout.addWidget(self.preview_summary)
+
+        self.preview_notice = QLabel(self.preview_host)
+        self.preview_notice.setObjectName("noticeText")
+        self.preview_notice.setTextFormat(Qt.TextFormat.PlainText)
+        self.preview_notice.setWordWrap(True)
+        self.preview_notice.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.preview_notice.hide()
+        preview_layout.addWidget(self.preview_notice)
+
+        self.preview_official_guide_button = _ElidingButton(
+            strings.MANUSCRIPT_CONSISTENCY_PREVIEW_GOTO_OFFICIAL, self.preview_host
+        )
+        self.preview_official_guide_button.setObjectName("secondaryButton")
+        self.preview_official_guide_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.preview_official_guide_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.preview_official_guide_button.setEnabled(False)
+        self.preview_official_guide_button.clicked.connect(self._on_preview_goto_official_clicked)
+        self.preview_official_guide_button.hide()
+        preview_layout.addWidget(self.preview_official_guide_button, 0, Qt.AlignmentFlag.AlignLeft)
+
+        self.preview_select_row = QWidget(self.preview_host)
+        self.preview_select_row.setObjectName("inspectorBody")
+        select_row_layout = QHBoxLayout(self.preview_select_row)
+        select_row_layout.setContentsMargins(0, 0, 0, 0)
+        select_row_layout.setSpacing(6)
+        self.preview_select_all_button = _ElidingButton(
+            strings.MANUSCRIPT_CONSISTENCY_PREVIEW_SELECT_ALL, self.preview_select_row
+        )
+        self.preview_select_all_button.setObjectName("commandButton")
+        self.preview_select_all_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.preview_select_all_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.preview_select_all_button.clicked.connect(lambda: self._set_all_preview_checked(True))
+        self.preview_select_none_button = _ElidingButton(
+            strings.MANUSCRIPT_CONSISTENCY_PREVIEW_SELECT_NONE, self.preview_select_row
+        )
+        self.preview_select_none_button.setObjectName("commandButton")
+        self.preview_select_none_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.preview_select_none_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.preview_select_none_button.clicked.connect(lambda: self._set_all_preview_checked(False))
+        select_row_layout.addWidget(self.preview_select_all_button)
+        select_row_layout.addWidget(self.preview_select_none_button)
+        select_row_layout.addStretch(1)
+        self.preview_select_row.hide()
+        preview_layout.addWidget(self.preview_select_row)
+
+        self.preview_scroll = QScrollArea(self.preview_host)
+        self.preview_scroll.setWidgetResizable(True)
+        self.preview_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.preview_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.preview_scroll.setMaximumHeight(270)
+        self.preview_items_host = QWidget()
+        self.preview_items_host.setObjectName("inspectorBody")
+        self._preview_items_layout = QVBoxLayout(self.preview_items_host)
+        self._preview_items_layout.setContentsMargins(0, 0, 0, 0)
+        self._preview_items_layout.setSpacing(6)
+        self._preview_items_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.preview_scroll.setWidget(self.preview_items_host)
+        self.preview_scroll.hide()
+        preview_layout.addWidget(self.preview_scroll)
+
+        self.preview_skipped_label = QLabel(self.preview_host)
+        self.preview_skipped_label.setObjectName("secondaryText")
+        self.preview_skipped_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.preview_skipped_label.setWordWrap(True)
+        self.preview_skipped_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.preview_skipped_label.hide()
+        preview_layout.addWidget(self.preview_skipped_label)
+
+        # Split primary and secondary preview buttons onto separate rows so
+        # narrow inspectors at 100% and 150% DPI never squish or clip labels.
+        apply_row = QHBoxLayout()
+        apply_row.setContentsMargins(0, 0, 0, 0)
+        apply_row.setSpacing(6)
+        self.preview_apply_button = _ElidingButton(
+            strings.MANUSCRIPT_CONSISTENCY_PREVIEW_APPLY.format(n=0), self.preview_host
+        )
+        self.preview_apply_button.setObjectName("primaryButton")
+        self.preview_apply_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.preview_apply_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.preview_apply_button.setEnabled(False)
+        self.preview_apply_button.clicked.connect(self._on_preview_apply_clicked)
+        apply_row.addWidget(self.preview_apply_button)
+        apply_row.addStretch(1)
+        preview_layout.addLayout(apply_row)
+
+        secondary_row = QHBoxLayout()
+        secondary_row.setContentsMargins(0, 0, 0, 0)
+        secondary_row.setSpacing(6)
+        self.preview_recheck_button = _ElidingButton(
+            strings.MANUSCRIPT_CONSISTENCY_PREVIEW_RECHECK, self.preview_host
+        )
+        self.preview_recheck_button.setObjectName("secondaryButton")
+        self.preview_recheck_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.preview_recheck_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.preview_recheck_button.setEnabled(False)
+        self.preview_recheck_button.clicked.connect(self._on_preview_recheck_clicked)
+        self.preview_cancel_button = _ElidingButton(
+            strings.MANUSCRIPT_CONSISTENCY_PREVIEW_CANCEL, self.preview_host
+        )
+        self.preview_cancel_button.setObjectName("secondaryButton")
+        self.preview_cancel_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.preview_cancel_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.preview_cancel_button.setEnabled(False)
+        self.preview_cancel_button.clicked.connect(self._on_preview_cancel_clicked)
+        secondary_row.addWidget(self.preview_recheck_button)
+        secondary_row.addWidget(self.preview_cancel_button)
+        secondary_row.addStretch(1)
+        preview_layout.addLayout(secondary_row)
+        self.preview_host.hide()
+        layout.addWidget(self.preview_host)
+
         self.issues_host = QWidget(self)
         self.issues_host.setObjectName("inspectorBody")
         self._issues_layout = QVBoxLayout(self.issues_host)
@@ -676,6 +825,16 @@ class ConsistencyLqaCard(QFrame):
         self.more_label.hide()
         layout.addWidget(self.more_label)
         self._action_buttons: list[QPushButton] = []
+        self._preview_checkboxes: dict[int, QCheckBox] = {}
+        self._active_preview: clqa.ConsistencyPropagationPreview | None = None
+        self._preview_enabled: bool = True
+        self._on_preview_apply: Callable[[tuple[int, ...]], None] | None = None
+        self._on_preview_recheck: Callable[[], None] | None = None
+        self._on_preview_cancel: Callable[[], None] | None = None
+        self._on_preview_goto_official: Callable[[], None] | None = None
+        self._on_review_changed: Callable[[], None] | None = None
+        self._review_changed_count: int = 0
+        self._has_scan_content: bool = False
 
         self.hide()
 
@@ -726,6 +885,361 @@ class ConsistencyLqaCard(QFrame):
         """Disable rendered unify actions immediately after a draft edit before debounced rescan."""
         for btn in self._action_buttons:
             btn.setEnabled(False)
+        if self._active_preview is not None:
+            self.mark_preview_stale()
+
+    def _sync_visibility(self) -> None:
+        visible = (
+            self._has_scan_content
+            or self._active_preview is not None
+            or self._review_changed_count > 0
+        )
+        self.setVisible(visible)
+
+    def set_review_changed_action(
+        self,
+        count: int,
+        *,
+        enabled: bool,
+        on_click: Callable[[], None] | None,
+        tooltip: str = "",
+        whole_document: bool = False,
+    ) -> None:
+        self._review_changed_count = max(0, int(count))
+        self._on_review_changed = on_click
+        if self._review_changed_count > 0:
+            self.review_changed_button.setText(
+                strings.MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE
+                if whole_document
+                else strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED.format(n=self._review_changed_count)
+            )
+            default_tooltip = (
+                strings.MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE_TOOLTIP
+                if whole_document
+                else strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_TOOLTIP.format(n=self._review_changed_count)
+            )
+            self.review_changed_button.setToolTip(tooltip or default_tooltip)
+            self.review_changed_button.setEnabled(enabled and on_click is not None)
+            self.review_changed_host.show()
+        else:
+            self.review_changed_button.setEnabled(False)
+            self.review_changed_host.hide()
+        self._sync_visibility()
+
+    def _on_review_changed_clicked(self) -> None:
+        if self._on_review_changed is not None:
+            self._on_review_changed()
+
+    def _clear_preview_items(self) -> None:
+        self._preview_checkboxes.clear()
+        while self._preview_items_layout.count():
+            item = self._preview_items_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+
+    @staticmethod
+    def _skip_reason_label(reason: str) -> str:
+        return strings.MANUSCRIPT_CONSISTENCY_SKIP_REASONS.get(
+            reason, strings.MANUSCRIPT_CONSISTENCY_SKIP_REASON_UNKNOWN
+        )
+
+    @classmethod
+    def _format_skipped_details(cls, skipped: tuple[clqa.ConsistencySkippedSegment, ...]) -> str:
+        if not skipped:
+            return ""
+        grouped: dict[str, list[int]] = {}
+        for item in skipped:
+            grouped.setdefault(item.reason, []).append(item.segment_index)
+        parts: list[str] = []
+        for reason, indices in grouped.items():
+            uniq = tuple(sorted(set(indices)))
+            parts.append(
+                strings.MANUSCRIPT_CONSISTENCY_PREVIEW_SKIPPED_GROUP.format(
+                    reason=cls._skip_reason_label(reason),
+                    segments=cls._format_segments(uniq),
+                    count=len(uniq),
+                )
+            )
+        return strings.MANUSCRIPT_CONSISTENCY_PREVIEW_SKIPPED_HEADING.format(
+            n=len(skipped),
+            details=strings.MANUSCRIPT_CONSISTENCY_VARIANT_JOINER.join(parts),
+        )
+
+    def selected_preview_segments(self) -> tuple[int, ...]:
+        return tuple(
+            sorted(seg_idx for seg_idx, box in self._preview_checkboxes.items() if box.isChecked())
+        )
+
+    def unchecked_preview_segments(self) -> frozenset[int]:
+        return frozenset(
+            seg_idx for seg_idx, box in self._preview_checkboxes.items() if not box.isChecked()
+        )
+
+    def _set_all_preview_checked(self, checked: bool) -> None:
+        for box in self._preview_checkboxes.values():
+            box.blockSignals(True)
+            box.setChecked(checked)
+            box.blockSignals(False)
+        self._update_preview_selection_state()
+
+    def _update_preview_selection_state(self) -> None:
+        preview = self._active_preview
+        if preview is None:
+            return
+        selected_count = len(self.selected_preview_segments())
+        applicable = len(preview.items)
+        skipped_count = len(preview.skipped_segments)
+        summary = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_SUMMARY.format(
+            applicable=applicable,
+            selected=selected_count,
+            skipped=skipped_count,
+        )
+        if preview.already_matching_count > 0:
+            summary += strings.MANUSCRIPT_CONSISTENCY_PREVIEW_ALREADY_MATCHING.format(
+                matching=preview.already_matching_count
+            )
+        self.preview_summary.setText(summary)
+        self.preview_apply_button.setText(
+            strings.MANUSCRIPT_CONSISTENCY_PREVIEW_APPLY.format(n=selected_count)
+        )
+        can_apply = (
+            self._preview_enabled
+            and not preview.stale
+            and not preview.truncated
+            and preview.official_collision is None
+            and preview.collision_state == "checked"
+            and selected_count > 0
+            and self._on_preview_apply is not None
+        )
+        self.preview_apply_button.setEnabled(can_apply)
+
+    def mark_preview_stale(self, message: str | None = None) -> None:
+        if self._active_preview is None:
+            return
+        preview = self._active_preview
+        self._active_preview = clqa.ConsistencyPropagationPreview(
+            request=preview.request,
+            source_label=preview.source_label,
+            target_label=preview.target_label,
+            snapshot=preview.snapshot,
+            items=preview.items,
+            skipped_segments=preview.skipped_segments,
+            already_matching_count=preview.already_matching_count,
+            truncated=preview.truncated,
+            official_collision=preview.official_collision,
+            collision_state=preview.collision_state,
+            stale=True,
+            entry_id=preview.entry_id,
+        )
+        self.preview_notice.setText(message or strings.MANUSCRIPT_CONSISTENCY_PREVIEW_STALE)
+        self.preview_notice.show()
+        self.preview_apply_button.setEnabled(False)
+        for box in self._preview_checkboxes.values():
+            box.setEnabled(False)
+        self.preview_select_all_button.setEnabled(False)
+        self.preview_select_none_button.setEnabled(False)
+
+    def clear_preview(self) -> None:
+        self._active_preview = None
+        self._on_preview_apply = None
+        self._on_preview_recheck = None
+        self._on_preview_cancel = None
+        self._on_preview_goto_official = None
+        self._clear_preview_items()
+        self.preview_notice.clear()
+        self.preview_notice.hide()
+        self.preview_official_guide_button.setEnabled(False)
+        self.preview_official_guide_button.hide()
+        self.preview_apply_button.setEnabled(False)
+        self.preview_recheck_button.setEnabled(False)
+        self.preview_cancel_button.setEnabled(False)
+        self.preview_select_row.hide()
+        self.preview_scroll.hide()
+        self.preview_skipped_label.clear()
+        self.preview_skipped_label.hide()
+        self.preview_host.hide()
+        self._sync_visibility()
+
+    def render_preview(
+        self,
+        preview: clqa.ConsistencyPropagationPreview,
+        *,
+        enabled: bool = True,
+        on_apply: Callable[[tuple[int, ...]], None],
+        on_recheck: Callable[[], None],
+        on_cancel: Callable[[], None],
+        on_jump: Callable[[clqa.DocSpan | None, clqa.DocSpan | None], None],
+        on_goto_official: Callable[[], None] | None = None,
+        unchecked_segments: Collection[int] = (),
+        notice_override: str = "",
+    ) -> None:
+        self._clear_preview_items()
+        self._active_preview = preview
+        self._preview_enabled = enabled
+        self._on_preview_apply = on_apply
+        self._on_preview_recheck = on_recheck
+        self._on_preview_cancel = on_cancel
+        self._on_preview_goto_official = on_goto_official
+
+        self.preview_title.setText(
+            strings.MANUSCRIPT_CONSISTENCY_PREVIEW_TITLE.format(
+                source=preview.source_label,
+                target=preview.target_label,
+            )
+        )
+
+        notice = notice_override
+        if not notice:
+            if preview.stale:
+                notice = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_STALE
+            elif preview.official_collision is not None:
+                official_target = clqa.official_target_for_direction(
+                    preview.official_collision, preview.snapshot.direction
+                )
+                if official_target:
+                    notice = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_OFFICIAL_BLOCK_WITH_TARGET.format(
+                        source=preview.source_label,
+                        official=official_target,
+                    )
+                else:
+                    notice = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_OFFICIAL_BLOCK.format(
+                        source=preview.source_label,
+                    )
+            elif preview.truncated:
+                notice = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_TRUNCATED
+            elif preview.collision_state in ("checking", "unscheduled"):
+                notice = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_COLLISION_PENDING.format(
+                    source=preview.source_label
+                )
+            elif preview.collision_state == "unready":
+                notice = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_COLLISION_UNREADY.format(
+                    source=preview.source_label
+                )
+            elif preview.collision_state == "failed":
+                notice = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_COLLISION_FAILED.format(
+                    source=preview.source_label
+                )
+            elif not preview.items:
+                notice = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_EMPTY
+
+        if notice:
+            self.preview_notice.setText(notice)
+            self.preview_notice.show()
+        else:
+            self.preview_notice.clear()
+            self.preview_notice.hide()
+
+        show_official_guide = preview.official_collision is not None and on_goto_official is not None
+        self.preview_official_guide_button.setVisible(show_official_guide)
+        self.preview_official_guide_button.setEnabled(show_official_guide)
+
+        unchecked = set(unchecked_segments)
+        interactive = (
+            enabled
+            and not preview.stale
+            and not preview.truncated
+            and preview.official_collision is None
+            and preview.collision_state == "checked"
+        )
+        for item in preview.items:
+            row_card = QFrame(self.preview_items_host)
+            row_card.setObjectName("consistencyPreviewItem")
+            row_layout = QVBoxLayout(row_card)
+            row_layout.setContentsMargins(8, 6, 8, 6)
+            row_layout.setSpacing(3)
+
+            top_row = QHBoxLayout()
+            top_row.setContentsMargins(0, 0, 0, 0)
+            top_row.setSpacing(6)
+            checkbox = QCheckBox(
+                strings.MANUSCRIPT_CONSISTENCY_PREVIEW_ITEM_SEGMENT.format(n=item.patch.segment_index + 1),
+                row_card,
+            )
+            checkbox.setChecked(item.patch.segment_index not in unchecked)
+            checkbox.setEnabled(interactive)
+            checkbox.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+            checkbox.toggled.connect(lambda _checked: self._update_preview_selection_state())
+            self._preview_checkboxes[item.patch.segment_index] = checkbox
+
+            locate_btn = _ElidingButton(strings.MANUSCRIPT_CONSISTENCY_PREVIEW_LOCATE, row_card)
+            locate_btn.setObjectName("commandButton")
+            locate_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            locate_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+            locate_btn.clicked.connect(
+                lambda _checked=False, s=item.source_span, t=item.patch.doc_span: on_jump(s, t)
+            )
+            top_row.addWidget(checkbox)
+            top_row.addStretch(1)
+            top_row.addWidget(locate_btn)
+            row_layout.addLayout(top_row)
+
+            change_label = QLabel(
+                strings.MANUSCRIPT_CONSISTENCY_PREVIEW_ITEM_CHANGE.format(
+                    old=item.patch.old_surface,
+                    new=item.patch.replacement,
+                ),
+                row_card,
+            )
+            change_label.setTextFormat(Qt.TextFormat.PlainText)
+            change_label.setWordWrap(True)
+            change_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            row_layout.addWidget(change_label)
+
+            if item.target_context:
+                ctx_label = QLabel(
+                    strings.MANUSCRIPT_CONSISTENCY_PREVIEW_ITEM_CONTEXT.format(context=item.target_context),
+                    row_card,
+                )
+                ctx_label.setObjectName("secondaryText")
+                ctx_label.setTextFormat(Qt.TextFormat.PlainText)
+                ctx_label.setWordWrap(True)
+                ctx_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+                row_layout.addWidget(ctx_label)
+
+            self._preview_items_layout.addWidget(row_card)
+
+        has_items = bool(preview.items)
+        self.preview_scroll.setVisible(has_items)
+        self.preview_select_row.setVisible(len(preview.items) >= 2)
+        self.preview_select_all_button.setEnabled(interactive and len(preview.items) >= 2)
+        self.preview_select_none_button.setEnabled(interactive and len(preview.items) >= 2)
+
+        skipped_text = self._format_skipped_details(preview.skipped_segments)
+        if skipped_text:
+            self.preview_skipped_label.setText(skipped_text)
+            self.preview_skipped_label.show()
+        else:
+            self.preview_skipped_label.clear()
+            self.preview_skipped_label.hide()
+
+        self.preview_recheck_button.setEnabled(enabled)
+        self.preview_cancel_button.setEnabled(True)
+        self._update_preview_selection_state()
+        self.preview_host.show()
+        self._sync_visibility()
+
+    def _on_preview_apply_clicked(self) -> None:
+        if self._on_preview_apply is None:
+            return
+        selected = self.selected_preview_segments()
+        if selected:
+            self._on_preview_apply(selected)
+
+    def _on_preview_recheck_clicked(self) -> None:
+        if self._on_preview_recheck is not None:
+            self._on_preview_recheck()
+
+    def _on_preview_cancel_clicked(self) -> None:
+        cb = self._on_preview_cancel
+        self.clear_preview()
+        if cb is not None:
+            cb()
+
+    def _on_preview_goto_official_clicked(self) -> None:
+        if self._on_preview_goto_official is not None:
+            self._on_preview_goto_official()
 
     def render_scan(
         self,
@@ -738,6 +1252,7 @@ class ConsistencyLqaCard(QFrame):
         pending_collision_keys: Collection[str] = (),
         failed_collision_keys: Collection[str] = (),
         blocked_collision_keys: Collection[str] = (),
+        unready_collision_keys: Collection[str] = (),
         on_retry_collision: Callable[[str], None] | None = None,
         draft_snapshot: clqa.ConsistencyDraftSnapshot | None = None,
     ) -> None:
@@ -745,10 +1260,14 @@ class ConsistencyLqaCard(QFrame):
         has_issues = bool(scan.issues)
         effective_feedback = feedback_text or (strings.MANUSCRIPT_CONSISTENCY_TRUNCATED_NOTE if scan.truncated else "")
         has_feedback = bool(effective_feedback)
+        self._has_scan_content = has_issues or has_feedback
         if not has_issues and not has_feedback:
+            self.title_label.setVisible(False)
+            self.note_label.setVisible(False)
+            self.feedback_label.clear()
             self.feedback_label.hide()
             self.more_label.hide()
-            self.hide()
+            self._sync_visibility()
             return
 
         self.title_label.setText(strings.MANUSCRIPT_CONSISTENCY_TITLE.format(n=len(scan.issues)))
@@ -796,8 +1315,14 @@ class ConsistencyLqaCard(QFrame):
 
                 ckey = clqa._collision_key(issue.source)
                 collision_blocked = ckey in blocked_collision_keys
-                collision_failed = (not collision_blocked) and (ckey in failed_collision_keys)
-                collision_pending = (not collision_blocked) and (not collision_failed) and (ckey in pending_collision_keys)
+                collision_unready = (not collision_blocked) and (ckey in unready_collision_keys)
+                collision_failed = (not collision_blocked) and (not collision_unready) and (ckey in failed_collision_keys)
+                collision_pending = (
+                    (not collision_blocked)
+                    and (not collision_unready)
+                    and (not collision_failed)
+                    and (ckey in pending_collision_keys)
+                )
                 if collision_blocked:
                     block_label = QLabel(
                         strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=issue.source),
@@ -808,9 +1333,13 @@ class ConsistencyLqaCard(QFrame):
                     block_label.setWordWrap(True)
                     block_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
                     card_layout.addWidget(block_label)
-                elif collision_failed:
+                elif collision_unready or collision_failed:
                     fail_label = QLabel(
-                        strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=issue.source),
+                        (
+                            strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY
+                            if collision_unready
+                            else strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED
+                        ).format(source=issue.source),
                         card,
                     )
                     fail_label.setObjectName("noticeText")
@@ -839,11 +1368,19 @@ class ConsistencyLqaCard(QFrame):
                     unify_btn.setObjectName("secondaryButton")
                     unify_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
                     unify_btn.setEnabled(
-                        can_apply and not collision_blocked and not collision_pending and not collision_failed
+                        can_apply
+                        and not collision_blocked
+                        and not collision_unready
+                        and not collision_pending
+                        and not collision_failed
                     )
                     if collision_blocked:
                         unify_btn.setToolTip(
                             strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=issue.source)
+                        )
+                    elif collision_unready:
+                        unify_btn.setToolTip(
+                            strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY.format(source=issue.source)
                         )
                     elif collision_pending:
                         unify_btn.setToolTip(
@@ -895,9 +1432,13 @@ class ConsistencyLqaCard(QFrame):
                 if issue.entry_kind != "avoid":
                     ckey = clqa._collision_key(issue.source)
                     collision_blocked = ckey in blocked_collision_keys
-                    collision_failed = (not collision_blocked) and (ckey in failed_collision_keys)
+                    collision_unready = (not collision_blocked) and (ckey in unready_collision_keys)
+                    collision_failed = (not collision_blocked) and (not collision_unready) and (ckey in failed_collision_keys)
                     collision_pending = (
-                        (not collision_blocked) and (not collision_failed) and (ckey in pending_collision_keys)
+                        (not collision_blocked)
+                        and (not collision_unready)
+                        and (not collision_failed)
+                        and (ckey in pending_collision_keys)
                     )
                     if collision_blocked:
                         block_label = QLabel(
@@ -909,9 +1450,13 @@ class ConsistencyLqaCard(QFrame):
                         block_label.setWordWrap(True)
                         block_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
                         card_layout.addWidget(block_label)
-                    elif collision_failed:
+                    elif collision_unready or collision_failed:
                         fail_label = QLabel(
-                            strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=issue.source),
+                            (
+                                strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY
+                                if collision_unready
+                                else strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED
+                            ).format(source=issue.source),
                             card,
                         )
                         fail_label.setObjectName("noticeText")
@@ -928,11 +1473,19 @@ class ConsistencyLqaCard(QFrame):
                     apply_btn.setObjectName("secondaryButton")
                     apply_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
                     apply_btn.setEnabled(
-                        can_apply and not collision_blocked and not collision_pending and not collision_failed
+                        can_apply
+                        and not collision_blocked
+                        and not collision_unready
+                        and not collision_pending
+                        and not collision_failed
                     )
                     if collision_blocked:
                         apply_btn.setToolTip(
                             strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=issue.source)
+                        )
+                    elif collision_unready:
+                        apply_btn.setToolTip(
+                            strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY.format(source=issue.source)
                         )
                     elif collision_pending:
                         apply_btn.setToolTip(
@@ -957,7 +1510,7 @@ class ConsistencyLqaCard(QFrame):
                         lambda _checked=False, r=req, s=issue.source, t=issue.expected_target: on_unify(r, s, t)
                     )
                     self._action_buttons.append(apply_btn)
-                    if collision_failed:
+                    if collision_unready or collision_failed:
                         action_row = QHBoxLayout()
                         action_row.setContentsMargins(0, 0, 0, 0)
                         action_row.setSpacing(6)
@@ -993,7 +1546,7 @@ class ConsistencyLqaCard(QFrame):
         else:
             self.more_label.hide()
 
-        self.show()
+        self._sync_visibility()
 
 
 _SUBTITLE_QA_PRESETS = (

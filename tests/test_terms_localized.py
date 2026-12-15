@@ -1271,3 +1271,343 @@ def test_termbase_prefill_is_never_truncated_and_writes_nothing_before_submit(
         assert len(store) == 0, "prefill wrote to the termbase before confirmation"
     finally:
         short.close()
+
+
+def test_manuscript_selection_lookup_candidate_adoption_and_ja_ko_isolation(
+    qapp, monkeypatch, tmp_path
+) -> None:
+    from wuwaterm_client.config import ClientConfig
+    from wuwaterm_client.manuscript import empty_workfile
+    from wuwaterm_client.ui.main_window import MainWindow, PAGE_MANUSCRIPT, PAGE_TERMS
+    from wuwaterm_client.ui.manuscript_view import ManuscriptView
+
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    window = MainWindow(config=ClientConfig())
+    try:
+        calls: list[dict[str, object]] = []
+        monkeypatch.setattr(
+            ManuscriptView,
+            "show_termbase_dialog",
+            lambda self, _checked=False, **kwargs: calls.append(kwargs),
+        )
+        # Load an en->zh manuscript and select text to launch a Korean lookup.
+        payload = empty_workfile()
+        payload.update(source="Resonator waits in Jinzhou.", target="共鸣者在今州等候。", direction="zh")
+        window.manuscript_view._replace_document(payload, None)
+        cursor = window.manuscript_view.source_edit.textCursor()
+        cursor.setPosition(0)
+        cursor.setPosition(9, cursor.MoveMode.KeepAnchor)
+        window.manuscript_view.source_edit.setTextCursor(cursor)
+
+        assert window.manuscript_view.lookup_selection_in_terms(side="source", source_lang="ko") is True
+        assert window.stack.currentIndex() == PAGE_TERMS
+        assert window.terms_view.manuscript_context is not None
+        assert window.terms_view.manuscript_context.document_token == window.manuscript_view.document_token
+        assert window.terms_view.source_lang_selector.currentData() == "ko"
+        assert not window.terms_view.manuscript_context_bar.isHidden()
+
+        # Render a Korean prefix candidate: never treated as exact hit; explicit adoption
+        # passes ONLY official (zh, en) ordered for manuscript direction="zh" -> (en, zh), empty note.
+        emitted_official: list[tuple] = []
+        window.terms_view.official_matches_updated.connect(emitted_official.append)
+        window.terms_view._render_localized_result(
+            LocalizedTermCandidatesResult(
+                query="음파",
+                source_lang="ko",
+                matches=(
+                    LocalizedTermCandidateMatch(
+                        zh="音感仪",
+                        en="Rectifier",
+                        ja="増幅器",
+                        ko="음파 증폭기",
+                        category="weapon",
+                        match_kind="prefix",
+                    ),
+                ),
+                request_id="req-ko-cand",
+            )
+        )
+        assert emitted_official[-1] == ()
+        assert not window.terms_view.detail_candidate_note.isHidden()
+        assert window.terms_view.add_personal_term_button.isHidden()
+        assert window.terms_view.adopt_pair_button.isEnabled()
+
+        window.terms_view.adopt_pair_button.click()
+        assert window.stack.currentIndex() == PAGE_MANUSCRIPT
+        assert len(calls) == 1
+        assert calls[-1] == {
+            "source": "Rectifier",
+            "target": "音感仪",
+            "direction": "zh",
+            "kind": "preferred_term",
+            "note": "",
+        }
+        # Hard boundary: no Japanese or Korean query/surface ever enters any termbase field.
+        for val in calls[-1].values():
+            assert "음파" not in str(val)
+            assert "増幅器" not in str(val)
+    finally:
+        window.manuscript_view.cancel_background_work(clear_recovery_draft=True)
+        window.hide()
+        window.deleteLater()
+
+
+def test_manuscript_lookup_return_callback_invalidates_on_cancel_error_and_doc_switch(
+    qapp, monkeypatch, tmp_path
+) -> None:
+    from wuwaterm_client.config import ClientConfig
+    from wuwaterm_client.manuscript import empty_workfile
+    from wuwaterm_client.ui.main_window import MainWindow, PAGE_MANUSCRIPT, PAGE_TERMS
+    from wuwaterm_client.ui.manuscript_view import ManuscriptView
+
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    window = MainWindow(config=ClientConfig())
+    try:
+        calls: list[dict[str, object]] = []
+        monkeypatch.setattr(
+            ManuscriptView,
+            "show_termbase_dialog",
+            lambda self, _checked=False, **kwargs: calls.append(kwargs),
+        )
+        p1 = empty_workfile()
+        p1.update(source="主C：准备爆发。", target="Carry: Ready.", direction="en")
+        window.manuscript_view._replace_document(p1, None)
+        c = window.manuscript_view.source_edit.textCursor()
+        c.setPosition(0)
+        c.setPosition(2, c.MoveMode.KeepAnchor)
+        window.manuscript_view.source_edit.setTextCursor(c)
+
+        # 1. Explicit cancel/return restores manuscript page and writes nothing.
+        assert window.manuscript_view.lookup_selection_in_terms(side="source", source_lang="zh") is True
+        assert window.stack.currentIndex() == PAGE_TERMS
+        window.terms_view.return_to_manuscript_button.click()
+        assert window.stack.currentIndex() == PAGE_MANUSCRIPT
+        assert window.terms_view.manuscript_context is None
+        assert window._manuscript_lookup_context is None
+        assert calls == []
+
+        # 2. Lookup error auto-invalidates return context without writing.
+        assert window.manuscript_view.lookup_selection_in_terms(side="source", source_lang="zh") is True
+        window.terms_view._render_error(ClientError(ERROR_UNKNOWN))
+        assert window.terms_view.manuscript_context is None
+        assert window._manuscript_lookup_context is None
+        assert calls == []
+
+        # 3. Switching to another document invalidates the old lookup context and blocks stale callbacks.
+        window.show_page(PAGE_MANUSCRIPT)
+        c = window.manuscript_view.source_edit.textCursor()
+        c.setPosition(0)
+        c.setPosition(2, c.MoveMode.KeepAnchor)
+        window.manuscript_view.source_edit.setTextCursor(c)
+        assert window.manuscript_view.lookup_selection_in_terms(side="source", source_lang="zh") is True
+        stale_ctx = window.terms_view.manuscript_context
+        assert stale_ctx is not None
+
+        p2 = empty_workfile()
+        p2.update(source="另一份稿件。", target="Another draft.", direction="en")
+        window.manuscript_view._replace_document(p2, None)
+        assert window.terms_view.manuscript_context is None
+        assert window._manuscript_lookup_context is None
+
+        # Even if a stale candidate callback arrives later with stale_ctx, it is ignored.
+        window.terms_view.candidate_pair_selected.emit("今州", "Jinzhou", "exact", stale_ctx)
+        assert calls == []
+        assert window.manuscript_view.target_edit.raw_text() == "Another draft."
+
+        # 4. Same document edited (revision bumped) invalidates lookup context & blocks stale callbacks.
+        window.show_page(PAGE_MANUSCRIPT)
+        c = window.manuscript_view.source_edit.textCursor()
+        c.setPosition(0)
+        c.setPosition(3, c.MoveMode.KeepAnchor)
+        window.manuscript_view.source_edit.setTextCursor(c)
+        assert window.manuscript_view.lookup_selection_in_terms(side="source", source_lang="zh") is True
+        rev_ctx = window.terms_view.manuscript_context
+        assert rev_ctx is not None
+        assert window.manuscript_view.matches_lookup_context(rev_ctx) is True
+
+        edited = dict(window.manuscript_view._draft_snapshot(), target="Another draft edited.")
+        outcome = window.manuscript_view._controller.apply_edit(edited)
+        window.manuscript_view._finish(outcome, editors=True)
+        assert window.manuscript_view.matches_lookup_context(rev_ctx) is False
+        assert window.terms_view.manuscript_context is None
+        window.terms_view.candidate_pair_selected.emit("今州", "Jinzhou", "exact", rev_ctx)
+        assert calls == []
+
+        # 5. Direction switch on the same document invalidates lookup context & blocks old-direction adoption.
+        window.show_page(PAGE_MANUSCRIPT)
+        c = window.manuscript_view.source_edit.textCursor()
+        c.setPosition(0)
+        c.setPosition(3, c.MoveMode.KeepAnchor)
+        window.manuscript_view.source_edit.setTextCursor(c)
+        assert window.manuscript_view.lookup_selection_in_terms(side="source", source_lang="zh") is True
+        dir_ctx = window.terms_view.manuscript_context
+        assert dir_ctx is not None and dir_ctx.direction == "en"
+        window.manuscript_view.direction_combo.setCurrentIndex(
+            window.manuscript_view.direction_combo.findData("zh")
+        )
+        assert window.manuscript_view.matches_lookup_context(dir_ctx) is False
+        assert window.terms_view.manuscript_context is None
+        window.terms_view.candidate_pair_selected.emit("今州", "Jinzhou", "exact", dir_ctx)
+        assert calls == []
+    finally:
+        window.manuscript_view.cancel_background_work(clear_recovery_draft=True)
+        window.hide()
+        window.deleteLater()
+
+
+def test_manuscript_lookup_supersedes_in_flight_request_clears_stale_candidates_and_drops_late_reply(
+    qapp,
+) -> None:
+    from wuwaterm_client.ui.terms_view import ManuscriptLookupContext
+
+    client = ApiClient(
+        "https://test",
+        _test_transport=httpx.MockTransport(_Service(_ok)),
+        token_provider=lambda: "wtd1.device.secret",
+    )
+    view = TermsView(client)
+    view.set_capabilities(
+        frozenset({CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES})
+    )
+
+    async def scenario() -> None:
+        gate_first = asyncio.Event()
+        gate_second = asyncio.Event()
+        started_queries: list[str] = []
+
+        async def controlled_lookup(query, source_lang, limit=LOCALIZED_TERM_LIMIT, match="exact"):
+            started_queries.append(query)
+            if query == "旧词":
+                try:
+                    await gate_first.wait()
+                except asyncio.CancelledError:
+                    # Simulate a late reply ignoring cancellation or returning after supersede.
+                    return LocalizedTermCandidatesResult(
+                        query="旧词",
+                        source_lang=source_lang,
+                        matches=(
+                            LocalizedTermCandidateMatch(
+                                zh="旧官方词",
+                                en="Old Official",
+                                ja=None,
+                                ko=None,
+                                category="core_term",
+                                match_kind="exact",
+                            ),
+                        ),
+                        request_id="req-old",
+                    )
+            await gate_second.wait()
+            return LocalizedTermCandidatesResult(
+                query=query,
+                source_lang=source_lang,
+                matches=(
+                    LocalizedTermCandidateMatch(
+                        zh="新官方词",
+                        en="New Official",
+                        ja=None,
+                        ko=None,
+                        category="core_term",
+                        match_kind="exact",
+                    ),
+                ),
+                request_id="req-new",
+            )
+
+        client.lookup_localized_terms = controlled_lookup  # type: ignore[method-assign]
+
+        # Pre-populate a prior candidate row to verify loading immediately clears it.
+        view._render_localized_result(
+            LocalizedTermCandidatesResult(
+                query="先前的词",
+                source_lang="zh",
+                matches=(
+                    LocalizedTermCandidateMatch(
+                        zh="先前词",
+                        en="Prior Term",
+                        ja=None,
+                        ko=None,
+                        category="core_term",
+                        match_kind="exact",
+                    ),
+                ),
+                request_id="req-prior",
+            )
+        )
+        assert view.table.rowCount() == 1
+        assert view.adopt_pair_button.isEnabled()
+
+        ctx1 = ManuscriptLookupContext(
+            document_token=1,
+            document_path=None,
+            document_revision=1,
+            document_title="稿件一",
+            direction="en",
+            side="source",
+            query="旧词",
+            source_lang="zh",
+        )
+        view.begin_manuscript_lookup(ctx1, auto_search=True)
+        task1 = view._task
+        assert task1 is not None
+        await asyncio.sleep(0)
+        assert started_queries == ["旧词"]
+        # Loading immediately clears stale rows and disables adopt button.
+        assert view.table.rowCount() == 0
+        assert not view.adopt_pair_button.isEnabled()
+
+        # Switch selection while first lookup is still in flight -> cancels first and starts second.
+        ctx2 = ManuscriptLookupContext(
+            document_token=1,
+            document_path=None,
+            document_revision=1,
+            document_title="稿件一",
+            direction="en",
+            side="source",
+            query="新词",
+            source_lang="zh",
+        )
+        view.begin_manuscript_lookup(ctx2, auto_search=True)
+        task2 = view._task
+        assert task2 is not None and task2 is not task1
+        await asyncio.sleep(0)
+        assert started_queries == ["旧词", "新词"]
+        # Even after old task finishes with a late reply, it must be dropped and never paint or clear ctx2.
+        await asyncio.gather(task1, return_exceptions=True)
+        assert view.table.rowCount() == 0
+        assert view.manuscript_context == ctx2
+
+        # Finish second lookup -> renders new candidate cleanly for ctx2.
+        gate_second.set()
+        await task2
+        assert view.table.rowCount() == 1
+        assert view.detail_zh.text() == "新官方词"
+        assert view.adopt_pair_button.isEnabled()
+        assert view.manuscript_context == ctx2
+
+        # Cancelling the active task invalidates its tied manuscript context.
+        gate_third = asyncio.Event()
+
+        async def blocking_lookup(query, source_lang, limit=LOCALIZED_TERM_LIMIT, match="exact"):
+            await gate_third.wait()
+
+        client.lookup_localized_terms = blocking_lookup  # type: ignore[method-assign]
+        ctx3 = ManuscriptLookupContext(
+            document_token=1,
+            document_path=None,
+            document_revision=2,
+            document_title="稿件一",
+            direction="en",
+            side="source",
+            query="待取消",
+            source_lang="zh",
+        )
+        view.begin_manuscript_lookup(ctx3, auto_search=True)
+        task3 = view._task
+        assert task3 is not None
+        await asyncio.sleep(0)
+        task3.cancel()
+        await asyncio.gather(task3, return_exceptions=True)
+        assert view.manuscript_context is None
+
+    asyncio.run(scenario())
