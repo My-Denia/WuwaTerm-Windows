@@ -801,6 +801,74 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
                 truncated=strings.STATUS_NO,
             )
             assert not view.report_label.text().startswith("当前报告：")
+
+            # Now run a full review across all 4 segments -> establishes valid history for all 4 segments
+            # and clears scoped wording back to full current report.
+            review_payloads.clear()
+            semantic_payloads.clear()
+            view._start_review()
+            for _ in range(100):
+                tasks = [t for t in (view._task, view._semantic_task) if t is not None and not t.done()]
+                if not tasks:
+                    await asyncio.sleep(0)
+                    break
+                await asyncio.wait(tasks)
+            assert view._report is not None
+            assert "scope" not in view._report
+            assert view.report_label.text() == strings.MANUSCRIPT_CURRENT_REPORT.format(
+                count=0,
+                not_evaluated=0,
+                truncated=strings.STATUS_NO,
+            )
+
+            # With valid history already present on all 4 segments, modify ONLY segment 3 and run scoped
+            # review on that 1 segment: other 3 segments' historical results remain valid (shown == 4),
+            # yet the report MUST still label this run as partial 1/4 scoped review (not full report).
+            review_payloads.clear()
+            semantic_payloads.clear()
+            preview2 = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
+            assert preview2 is not None and [item.patch.segment_index for item in preview2.items] == [3]
+            view.consistency_card.preview_apply_button.click()
+            assert review_payloads == [] and semantic_payloads == []
+            assert view.consistency_card.review_changed_button.text() == (
+                strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED.format(n=1)
+            )
+            view.consistency_card.review_changed_button.click()
+            for _ in range(100):
+                tasks = [t for t in (view._task, view._semantic_task) if t is not None and not t.done()]
+                if not tasks:
+                    await asyncio.sleep(0)
+                    break
+                await asyncio.wait(tasks)
+
+            assert len(review_payloads) == 1 and len(semantic_payloads) == 1
+            assert "段落三" in review_payloads[0]["source"] and "main DPS: Seg three" in review_payloads[0]["target"]
+            assert view._report is not None
+            assert view._report.get("scope") == {"checked_segments": 1, "total_segments": 4}
+            assert view.report_label.text() == strings.MANUSCRIPT_SCOPED_REPORT.format(
+                checked=1,
+                total=4,
+                count=0,
+                not_evaluated=0,
+                truncated=strings.STATUS_NO,
+            )
+            assert not view.report_label.text().startswith("当前报告：")
+
+            # Triggering another full review afterwards clears partial scope back to full current report.
+            view._start_review()
+            for _ in range(100):
+                tasks = [t for t in (view._task, view._semantic_task) if t is not None and not t.done()]
+                if not tasks:
+                    await asyncio.sleep(0)
+                    break
+                await asyncio.wait(tasks)
+            assert view._report is not None
+            assert "scope" not in view._report
+            assert view.report_label.text() == strings.MANUSCRIPT_CURRENT_REPORT.format(
+                count=0,
+                not_evaluated=0,
+                truncated=strings.STATUS_NO,
+            )
         finally:
             view.cancel_background_work(clear_recovery_draft=True)
             view.close()

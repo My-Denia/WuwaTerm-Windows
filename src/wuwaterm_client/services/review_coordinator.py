@@ -241,6 +241,9 @@ class ReviewCoordinator:
         self.repair_preview_task: asyncio.Task | None = None
         # Optional subset of current review pair indices for explicit scoped re-review.
         self.scoped_pair_indices: frozenset[int] | None = None
+        # Persisted scope of the latest review run for truthful report labeling
+        # even when untouched segments still hold valid results from an earlier run.
+        self.report_scope_indices: frozenset[int] | None = None
 
     @property
     def _api_client(self) -> Any:
@@ -313,6 +316,7 @@ class ReviewCoordinator:
         self.repair_previews.clear()
         self.repair_preview_errors.clear()
         self.scoped_pair_indices = None
+        self.report_scope_indices = None
 
     def issue_state(self, issue: sessions.LiveIssue) -> str:
         payload = self._edits.payload
@@ -664,6 +668,7 @@ class ReviewCoordinator:
         self.cancel_pending()
         self.stop_semantic()
         self.scoped_pair_indices = None
+        self.report_scope_indices = None
         generation = self.generation
         payload = self._edits.payload
         source, target, direction = payload["source"], payload["target"], payload["direction"]
@@ -690,6 +695,7 @@ class ReviewCoordinator:
         self.cancel_pending()
         self.stop_semantic()
         self.scoped_pair_indices = valid
+        self.report_scope_indices = valid
         generation = self.generation
         source, target, direction = payload["source"], payload["target"], payload["direction"]
         alignments = copy.deepcopy(payload["alignments"])
@@ -1086,6 +1092,8 @@ class ReviewCoordinator:
 
     def start_semantic_run(self, *, preserve_scope: bool = False) -> None:
         self.stop_semantic(clear_scope=not preserve_scope)
+        if not preserve_scope:
+            self.report_scope_indices = None
         self.history_run += 1
         self.semantic_state = "running"
         generation = self.semantic_generation
@@ -1117,6 +1125,7 @@ class ReviewCoordinator:
         self.repair_previews.clear()
         self.repair_preview_errors.clear()
         self.scoped_pair_indices = None
+        self.report_scope_indices = None
         self.host.refresh_semantic()
         self.host.refresh_segments()
 

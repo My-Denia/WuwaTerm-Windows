@@ -3486,7 +3486,7 @@ class ManuscriptView(TermReportMixin, QWidget):
                 if report["truncated"] or any(f["candidates_truncated"] for f in report["findings"])
                 else strings.STATUS_NO
             )
-            if 0 < checked_segments < total_segments:
+            if total_segments > 0 and 0 <= checked_segments < total_segments:
                 label = strings.MANUSCRIPT_SCOPED_REPORT.format(
                     checked=checked_segments,
                     total=total_segments,
@@ -3909,9 +3909,10 @@ class ManuscriptView(TermReportMixin, QWidget):
         payload = self._payload
         source, target, basis = payload["source"], payload["target"], self._term_basis
         findings, refs, recheck, saved_flags, ambiguous = [], [], [], [], []
-        evaluated = not_evaluated = shown = 0
+        evaluated = not_evaluated = shown = scoped_shown = 0
         truncated = False
         features = self._controller.review_features()
+        report_scope = self._controller.reviews.report_scope_indices
         for index, record in enumerate(records):
             view = self._record_views.get(record, payload, basis, features)
             state = view.state
@@ -3935,6 +3936,8 @@ class ManuscriptView(TermReportMixin, QWidget):
             not_evaluated += report["coverage"]["not_evaluated"]
             truncated = truncated or report["truncated"]
             shown += 1
+            if report_scope is not None and index in report_scope:
+                scoped_shown += 1
         if not shown:
             return
         segment_report: dict[str, Any] = {
@@ -3947,7 +3950,13 @@ class ManuscriptView(TermReportMixin, QWidget):
             },
             "truncated": truncated,
         }
-        if shown < len(records):
+        if report_scope is not None:
+            if len(report_scope) < len(records) or scoped_shown < len(records):
+                segment_report["scope"] = {
+                    "checked_segments": scoped_shown,
+                    "total_segments": len(records),
+                }
+        elif shown < len(records):
             segment_report["scope"] = {
                 "checked_segments": shown,
                 "total_segments": len(records),
