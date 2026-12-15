@@ -20,7 +20,7 @@ from typing import Any, Literal
 from . import manuscript as ms
 from . import segmentation as seg
 from .document_edits import AlignmentRemap, remap_splice
-from .native_kernel_loader import require_native_module
+from wuwaterm.native_kernel import require_native_module
 
 Direction = Literal["en", "zh"]
 PersonalRuleKind = Literal["community_term", "preferred_term", "do_not_translate", "prefer", "avoid"]

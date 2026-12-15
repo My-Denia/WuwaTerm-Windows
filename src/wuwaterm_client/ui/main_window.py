@@ -34,7 +34,7 @@ from .. import __version__, recent, strings
 from ..recovery import default_recovery_path
 from ..translation_memory import TmError, TranslationMemory, default_tm_path
 from ..api import CAPABILITY_DICTIONARY_IDENTITY, ApiClient, DictionaryIdentityResult
-from ..client_factory import client_mode, create_api_client
+from ..client_factory import DirectClient, client_mode, create_api_client, create_dictionary_service
 from ..config import (
     MODE_DIRECT,
     MODE_REMOTE,
@@ -66,7 +66,7 @@ from ..errors import (
     ClientError,
     message_for,
 )
-from ..local_core_client import LocalCoreClient
+from ..managed_client import ManagedClient
 from ..services.dictionary_bootstrap import (
     STATE_BUILDING_KNOWLEDGE,
     STATE_BUILDING_TERMS,
@@ -76,6 +76,7 @@ from ..services.dictionary_bootstrap import (
     STATE_READY_TERMS_ONLY,
     BootstrapProgress,
     DictionaryBootstrapService,
+    DictionaryImportError,
     DictionarySnapshot,
 )
 from . import error_presentation
@@ -213,9 +214,7 @@ class MainWindow(QMainWindow):
         self.dictionary_bootstrap = (
             dictionary_bootstrap
             if dictionary_bootstrap is not None
-            else DictionaryBootstrapService(
-                base_url_prefix=self.config.dictionary_mirror_prefix
-            )
+            else create_dictionary_service(self.config)
         )
         self._closing_clients: set[asyncio.Task] = set()
         self._bootstrap_task: asyncio.Task | None = None
@@ -225,6 +224,7 @@ class MainWindow(QMainWindow):
             self._bootstrap_bridge.progressReceived.emit
         )
         self._bootstrap_listener_attached = True
+        self._last_model_revision: int | None = None
         self._last_dictionary_revision: str | None = (
             self.dictionary_bootstrap.snapshot().revision
         )
@@ -427,7 +427,16 @@ class MainWindow(QMainWindow):
         self.show_page(PAGE_MANUSCRIPT)
         self._refresh_endpoint_state()
         self._fit_to_workspace()
+        self._start_managed_client()
         self._schedule_initial_meta_refresh()
+
+    def _start_managed_client(self) -> None:
+        if isinstance(self.api_client, ManagedClient):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            self._track_closing_task(loop.create_task(self.api_client.start()))
 
     # -- construction ------------------------------------------------------
 
@@ -686,6 +695,8 @@ class MainWindow(QMainWindow):
         self._shortcut_sheet.activateWindow()
 
     def _has_direct_llm_ready(self) -> bool:
+        if isinstance(self.api_client, ManagedClient):
+            return self.api_client.has_llm_configured()
         if not self.config.is_direct_llm_configured:
             return False
         llm_url = self.config.llm_base_url
@@ -710,6 +721,8 @@ class MainWindow(QMainWindow):
 
     def _can_fetch_meta(self) -> bool:
         if self.config.is_direct_mode:
+            if isinstance(self.api_client, ManagedClient) and self.api_client.model_pending:
+                return False
             return bool(self.api_client.is_configured)
         return self._has_service_credential()
 
@@ -1162,14 +1175,17 @@ class MainWindow(QMainWindow):
                 )
                 button_text = strings.WORKBENCH_DIRECT_READY
             elif terms_ready:
-                summary = strings.ENDPOINT_DIRECT_NO_LLM
+                applying = isinstance(self.api_client, ManagedClient) and self.api_client.model_pending
+                summary = strings.DIRECT_MODEL_APPLYING if applying else strings.ENDPOINT_DIRECT_NO_LLM
                 self.endpoint_chip.set_state(
                     True,
                     strings.MODE_DIRECT_SHORT,
                     strings.MODE_DIRECT_SHORT,
                     summary,
                 )
-                button_text = strings.WORKBENCH_DIRECT_TERMS_ONLY
+                button_text = (
+                    strings.DIRECT_MODEL_APPLYING if applying else strings.WORKBENCH_DIRECT_TERMS_ONLY
+                )
             else:
                 summary = strings.ENDPOINT_DIRECT_NOT_READY
                 self.endpoint_chip.set_state(
@@ -1237,6 +1253,13 @@ class MainWindow(QMainWindow):
                 )
                 self.global_banner.hide()
                 return
+            if isinstance(self.api_client, ManagedClient) and self.api_client.model_failed:
+                self._show_global_banner(
+                    "模型设置尚未生效，已暂停发稿。可继续查词，或在设置中重新保存。",
+                    error_presentation.SEVERITY_WARN,
+                    action=error_presentation.ACTION_OPEN_SETTINGS,
+                )
+                return
             self.global_banner.clear()
             return
         if self.config.base_url is None:
@@ -1275,6 +1298,9 @@ class MainWindow(QMainWindow):
             llm_ready = self._has_direct_llm_ready()
             ready = terms_ready and llm_ready
             self.manuscript_view.set_connection_ready(terms_ready)
+            if isinstance(self.api_client, ManagedClient) and self.api_client.model_pending:
+                self.setup_card.hide()
+                return
             if ready:
                 self._setup_dismissed = False
                 self.setup_card.setVisible(False)
@@ -1485,6 +1511,8 @@ class MainWindow(QMainWindow):
                 await closer()
 
     def _schedule_client_close(self, client: object) -> None:
+        if isinstance(client, ManagedClient):
+            client.detach()
         closer = getattr(client, "aclose", None)
         if not callable(closer):
             return
@@ -1502,6 +1530,9 @@ class MainWindow(QMainWindow):
         while self._closing_clients:
             pending = list(self._closing_clients)
             await asyncio.gather(*pending, return_exceptions=True)
+            # gather can return synchronously for already-finished tasks.
+            # Do not spin waiting for their queued discard callbacks.
+            self._closing_clients.difference_update(pending)
 
     def switch_mode(self, target_mode: str) -> bool:
         """Hot-switch between ``direct`` and ``remote`` modes safely."""
@@ -1512,23 +1543,43 @@ class MainWindow(QMainWindow):
         self._apply_settings(dataclasses.replace(self.config, mode=target_mode))
         return client_mode(self.config) == target_mode
 
-    def _start_dictionary_update(self, *, force: bool = False) -> None:
+    def _finish_dictionary_setup(self, dialog: QDialog) -> None:
+        bootstrap = self.dictionary_bootstrap
+        client = self.api_client
+        source = getattr(dialog, "pending_import", None)
+        if bootstrap.is_updating() or (source is None and bootstrap.snapshot().terms_ready):
+            return
         if self._bootstrap_task is not None and not self._bootstrap_task.done():
             return
         try:
-            asyncio.get_running_loop()
+            loop = asyncio.get_running_loop()
         except RuntimeError:
             return
 
-        async def _run() -> None:
+        async def prepare() -> None:
             try:
-                await self.dictionary_bootstrap.update(force=force)
-            except asyncio.CancelledError:
+                if isinstance(client, ManagedClient):
+                    await client.connect()
+                    status = client.manager.data_status
+                    if not client.active or status is None:
+                        return
+                    if source is not None:
+                        await bootstrap.import_terms_db(source)
+                        return
+                    if not status.bootstrap_required or status.updating:
+                        return
+                if not bootstrap.is_updating():
+                    await bootstrap.update()
+            except DictionaryImportError as exc:
+                if not self._closed and client is self.api_client:
+                    self.global_banner.show_message(str(exc), error_presentation.SEVERITY_DANGER)
+            except ClientError:
+                # connect() already published the disconnected state.
                 return
             finally:
                 self._bootstrap_task = None
 
-        self._bootstrap_task = asyncio.ensure_future(_run())
+        self._bootstrap_task = loop.create_task(prepare())
 
     def _on_dictionary_progress(self, _progress: BootstrapProgress) -> None:
         if self._closed:
@@ -1544,6 +1595,17 @@ class MainWindow(QMainWindow):
         if not self.config.is_direct_mode:
             return
         snap = self.dictionary_bootstrap.snapshot()
+        if isinstance(self.api_client, ManagedClient) and not snap.terms_ready and self._meta:
+            self._meta = None
+            self._cancel_dictionary_identity_refresh()
+            self.status_view.clear_stale_meta()
+            self.manuscript_view.clear_live_provenance()
+        if isinstance(self.api_client, ManagedClient):
+            # A model swap leaves the dictionary revision unchanged. Supersede
+            # even a manual meta request made while the swap was in flight.
+            revision = self.api_client.model_revision
+            force_meta_refresh |= revision != self._last_model_revision
+            self._last_model_revision = revision
         revision_changed = (
             snap.revision != self._last_dictionary_revision
             or snap.knowledge_ready != self._last_dictionary_knowledge_ready
@@ -1564,7 +1626,7 @@ class MainWindow(QMainWindow):
 
     def _on_dialog_llm_credential_changed(self, _origin: str) -> None:
         self._llm_credential_changed = True
-        if self.config.is_direct_mode and isinstance(self.api_client, LocalCoreClient):
+        if self.config.is_direct_mode and isinstance(self.api_client, DirectClient):
             self._track_closing_task(self.api_client.invalidate_runtime(self.config))
             self.manuscript_view.clear_llm_hint_banner()
             self._auto_meta_requested = False
@@ -1598,7 +1660,8 @@ class MainWindow(QMainWindow):
                 selector(initial_category)
         has_credential_signal = getattr(dialog, "credentialChanged", None) is not None
         applied_address_or_mode_change = False
-        if dialog.exec() == QDialog.DialogCode.Accepted:
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        if accepted:
             previous_base_url = self.config.base_url
             previous_mode = client_mode(self.config)
             self._apply_settings(dialog.result_config())
@@ -1613,11 +1676,12 @@ class MainWindow(QMainWindow):
         self._refresh_setup_card()
         if (
             self.config.is_direct_mode
-            and isinstance(self.api_client, LocalCoreClient)
+            and isinstance(self.api_client, DirectClient)
             and (
                 self._llm_credential_changed
                 or bool(getattr(dialog, "llm_credential_modified", False))
             )
+            and not (accepted and self._llm_credential_changed)
             and not applied_address_or_mode_change
         ):
             self._track_closing_task(self.api_client.invalidate_runtime(self.config))
@@ -1724,6 +1788,7 @@ class MainWindow(QMainWindow):
             self._setup_dismissed = False
             self._discard_previous_endpoint_state()
             self._schedule_client_close(old_client)
+            self._start_managed_client()
             if new_config.is_remote_mode and new_client.current_origin is not None:
                 try:
                     migrate_legacy_token(new_client.current_origin)
@@ -1774,8 +1839,10 @@ class MainWindow(QMainWindow):
                 or new_config.llm_provider_preset != previous_config.llm_provider_preset
             )
             self.config = new_config
-            if isinstance(self.api_client, LocalCoreClient):
-                if llm_changed or self._llm_credential_changed:
+            if isinstance(self.api_client, DirectClient):
+                if llm_changed or self._llm_credential_changed or (
+                    isinstance(self.api_client, ManagedClient) and self.api_client.model_failed
+                ):
                     self._track_closing_task(
                         self.api_client.invalidate_runtime(self.config)
                     )
@@ -1786,14 +1853,14 @@ class MainWindow(QMainWindow):
                     self.status_view.clear_stale_meta()
                     self.status_view.refresh_credential_state()
                 else:
-                    self.api_client.update_timeouts(
+                    self._track_closing_task(self.api_client.update_timeouts(
                         self.config.request_timeout_seconds,
                         self.config.translate_timeout_seconds,
-                    )
+                    ))
             self._refresh_endpoint_state()
             if (llm_changed or self._llm_credential_changed) and self._can_fetch_meta():
                 self._schedule_silent_meta_refresh()
-            if llm_changed:
+            if llm_changed and not isinstance(self.api_client, ManagedClient):
                 self.global_banner.show_message(
                     strings.DIRECT_LLM_UPDATED_BANNER,
                     error_presentation.SEVERITY_INFO,
@@ -1905,11 +1972,7 @@ class MainWindow(QMainWindow):
                     )
                     self._setup_dismissed = True
                     self._refresh_setup_card()
-                    if (
-                        not self.dictionary_bootstrap.snapshot().terms_ready
-                        and not self.dictionary_bootstrap.is_updating()
-                    ):
-                        self._start_dictionary_update()
+                    self._finish_dictionary_setup(dialog)
                     return True
 
                 llm_url = dialog.llm_base_url()
@@ -1956,11 +2019,7 @@ class MainWindow(QMainWindow):
                     )
                 )
                 self._llm_credential_changed = False
-                if (
-                    not self.dictionary_bootstrap.snapshot().terms_ready
-                    and not self.dictionary_bootstrap.is_updating()
-                ):
-                    self._start_dictionary_update()
+                self._finish_dictionary_setup(dialog)
                 return True
 
             url_reader = getattr(dialog, "base_url", None)

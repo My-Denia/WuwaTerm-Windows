@@ -153,6 +153,23 @@ def test_core_manager_launch_contract_and_failure_cleanup(tmp_path, monkeypatch)
         os.kill(document["pid"], 0)
 
 
+def test_exit_after_final_probe_is_not_a_successful_start(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    manager = CoreManager(data_dir=tmp_path, command=(sys.executable, "-c", "input()"))
+    client = SimpleNamespace(aclose=AsyncMock())
+
+    async def last_probe():
+        await manager._process.wait()
+        return client
+
+    monkeypatch.setattr(manager, "_negotiate", last_probe)
+    with pytest.raises(CoreStartError):
+        asyncio.run(manager.start())
+    client.aclose.assert_awaited_once()
+    assert manager.client is None and not manager.running
+
+
 def _status(revision: str | None, *, ready: bool = True) -> CoreDataStatus:
     return CoreDataStatus.from_json(
         {

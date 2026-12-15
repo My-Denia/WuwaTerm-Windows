@@ -1,27 +1,25 @@
-"""The one seam between the workbench and the two ways of reaching Core.
-
-``ApiClient`` speaks the HTTP API to a WuwaTerm server; ``LocalCoreClient``
-runs the same Core engine in this process. Both offer the workbench's call
-surface (``document_controller.WorkbenchApiClient``), so the views never
-need to know which one they hold - this module is the only place that
-decides, and it decides from one stored setting.
-
-PR 1 of the embedded-Core work adds the seam and leaves the window on the
-remote client: the dialogs and the hot switch are the next change. Keeping
-the choice here means that switch touches one line, not every view.
-"""
+"""Choose remote HTTP, bundled managed Core, or source-mode direct execution."""
 
 from __future__ import annotations
 
+import os
+import sys
+
 from .api import ApiClient
 from .config import MODE_DIRECT, MODE_REMOTE, ClientConfig
+from .core_manager import CORE_EXECUTABLE_ENV
 from .local_core_client import LocalCoreClient
+from .managed_client import ManagedClient, ManagedDictionary
 from .services.dictionary_bootstrap import DictionaryBootstrapService
 
-# The concrete client types. A union, not a new protocol: both already
-# satisfy ``WorkbenchApiClient``, and a second structural type would only be
-# a place for the two to drift apart.
-Client = ApiClient | LocalCoreClient
+DirectClient = LocalCoreClient | ManagedClient
+Client = ApiClient | DirectClient
+
+
+def create_dictionary_service(config: ClientConfig, *, data_dir=None):
+    managed = getattr(sys, "frozen", False) or os.environ.get(CORE_EXECUTABLE_ENV, "").strip()
+    service = ManagedDictionary if managed else DictionaryBootstrapService
+    return service(data_dir=data_dir, base_url_prefix=config.dictionary_mirror_prefix)
 
 
 def client_mode(config: ClientConfig) -> str:
@@ -42,4 +40,8 @@ def create_api_client(
     """Build the client for ``config`` - the only constructor a view needs."""
     if client_mode(config) == MODE_REMOTE:
         return ApiClient.from_config(config)
+    if bootstrap is None:
+        bootstrap = create_dictionary_service(config)
+    if isinstance(bootstrap, ManagedDictionary):
+        return ManagedClient(config, bootstrap)
     return LocalCoreClient.from_config(config, bootstrap=bootstrap)

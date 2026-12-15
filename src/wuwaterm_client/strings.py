@@ -630,7 +630,7 @@ ERROR_MSG_LLM_BUDGET_EXHAUSTED = "翻译模型的调用额度暂时已经用尽�
 ERROR_MSG_KNOWLEDGE_UNAVAILABLE = "知识库当前不可用（Knowledge base unavailable）。术语查词与翻译功能不受影响。"
 ERROR_MSG_LOCALIZED_TERMS_UNAVAILABLE = (
     "四语官方术语暂不可用：当前词库没有日文/韩文官方词面。"
-    "单机模式请更新本地词库，远程模式请确认服务端词库已升级。"
+    "本机直连模式请更新本地词库，远程模式请确认服务端词库已升级。"
 )
 ERROR_MSG_INTERNAL = "服务报告了一个内部错误。"
 ERROR_MSG_OFFLINE = "无法连接到服务器。请检查服务器地址与网络连接。"
@@ -1732,6 +1732,7 @@ WORKBENCH_MODE_MENU_SETUP = "打开配置向导…"
 
 WORKBENCH_DIRECT_READY = "直连已就绪"
 WORKBENCH_DIRECT_NEEDS_SETUP = "待配置直连 · 词库未就绪"
+DIRECT_MODEL_APPLYING = "正在应用模型设置…"
 WORKBENCH_DIRECT_TERMS_ONLY = "本地词库可用 · 配置模型"
 WORKBENCH_DIRECT_BOOTSTRAPPING = "本地词库准备中…"
 
@@ -1863,6 +1864,7 @@ SETTINGS_DICTIONARY_REVISION_LABEL = "活跃修订"
 SETTINGS_DICTIONARY_GAME_VERSION_LABEL = "游戏版本"
 SETTINGS_DICTIONARY_TERM_COUNT_LABEL = "术语条数"
 SETTINGS_DICTIONARY_KNOWLEDGE_LABEL = "领域知识库"
+DICTIONARY_RECONNECTING = "正在重新连接本地 Core…"
 SETTINGS_DICTIONARY_UPDATE_BUTTON = "更新本地词库"
 SETTINGS_DICTIONARY_REBUILD_BUTTON = "强制重建词库"
 SETTINGS_DICTIONARY_CANCEL_UPDATE_BUTTON = "取消更新"

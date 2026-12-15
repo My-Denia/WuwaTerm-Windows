@@ -12,7 +12,9 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
 
-from .. import document_anchor, knowledge, semantic, strings, structure
+from wuwaterm import document_anchor
+
+from .. import knowledge, semantic, strings, structure
 from .. import semantic_session as sessions
 from .. import translation_memory as tm
 from ..document.alignment_state import AlignmentState

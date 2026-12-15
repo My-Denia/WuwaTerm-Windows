@@ -1362,15 +1362,12 @@ class DictionaryBootstrapService:
         """Read term count from a local ``terms.db``, or ``None`` if unavailable."""
         if terms_db is None or not terms_db.is_file():
             return None
-        from wuwaterm.lookup import TermService
-
-        service = TermService(terms_db)
         try:
-            return int(service.term_count())
-        except Exception:  # noqa: BLE001
+            uri = terms_db.resolve().as_uri() + "?mode=ro"
+            with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+                return db.execute("SELECT COUNT(*) FROM terms").fetchone()[0]
+        except (sqlite3.Error, OSError):
             return None
-        finally:
-            service.close()
 
     def _terms_game_version(self, terms_db: Path) -> str | None:
         """The game version recorded in an existing dictionary, or None."""
