@@ -1118,3 +1118,77 @@ def test_workbench_memory_toggle_is_the_persisted_authorization(
     window._apply_settings(dialog.result_config())
     assert window.config.send_user_memory_references is False
     assert bar.send_user_memory_references() is False
+
+
+def test_managed_model_save_refreshes_status_only_after_core_settles(qapp, tmp_path, monkeypatch):
+    from dataclasses import replace
+    from unittest.mock import AsyncMock, Mock
+
+    from wuwaterm_client.core_manager import CoreDataStatus
+    from wuwaterm_client.errors import ERROR_LLM_UNAVAILABLE, ClientError
+    from wuwaterm_client.managed_client import ManagedDictionary
+
+    bootstrap = ManagedDictionary(data_dir=tmp_path)
+    window = MainWindow(ClientConfig(mode=MODE_DIRECT), dictionary_bootstrap=bootstrap)
+    local = window.api_client
+    status = CoreDataStatus(STATE_READY, "installed", True, True, False)
+    client = Mock()
+    client.get_meta = AsyncMock(return_value=MetaResult("1", "v1", None, None, None, 1, True, "test"))
+    offline = frozenset({"structure-check-v1", "dictionary-identity-v1"})
+    available = offline | {
+        "semantic-review-v1", "translation-context-v1", "user-memory-context-v1",
+        "long-doc-ledger-v1", "long-text-translation-v1", "protected-translation-v1",
+    }
+    client.get_capabilities = AsyncMock(return_value=available)
+    manager = SimpleNamespace(running=True, data_status=status, client=client, stop=AsyncMock())
+    monkeypatch.setattr(local, "manager", manager)
+
+    async def exercise():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def reject(**fields):
+            started.set()
+            await release.wait()
+            raise ClientError(ERROR_LLM_UNAVAILABLE)
+
+        manager.update_llm_config = reject
+        window._apply_settings(replace(window.config, llm_model="changed"))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert not window.global_banner.is_showing()
+        client.get_meta.assert_not_awaited()
+        assert await local.get_capabilities() == offline
+        release.set()
+        await window.drain_closing_clients()
+        assert window.global_banner.is_showing()
+        assert await local.get_capabilities() == offline
+
+        # Re-saving identical settings retries. A manual refresh during the
+        # swap must not leave a stale "unconfigured" result on screen.
+        started.clear()
+        release.clear()
+
+        async def accept(**fields):
+            started.set()
+            await release.wait()
+            return {"configured": True}
+
+        manager.update_llm_config = accept
+        window._apply_settings(window.config)
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert not window.global_banner.is_showing()
+        window.status_view.refresh_meta(silent=False)
+        await window.status_view._task
+        assert window.status_view.model_configured_value.text() == strings.DIRECT_MODEL_APPLYING
+        release.set()
+        await window.drain_closing_clients()
+        await asyncio.sleep(0)
+        if window.status_view._task is not None:
+            await window.status_view._task
+        assert window.status_view.model_configured_value.text() == strings.STATUS_YES
+        assert await local.get_capabilities() == available
+
+    local.publish(status)
+    try:
+        asyncio.run(exercise())
+    finally:
+        window.close()

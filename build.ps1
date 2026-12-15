@@ -62,7 +62,7 @@ if ($LASTEXITCODE -ne 0) {
 & $VenvPython -c "import wuwaterm" 2>$null
 if ($LASTEXITCODE -ne 0) {
     Write-Error @"
-The embedded shared Core (wuwaterm) is not importable in $VenvPython.
+The Core Python wheel (wuwaterm) is not importable in $VenvPython.
 uv sync --locked does not install it. Download and install the wheels pinned by core-lock.json:
   python scripts\core_lock.py --check
   python scripts\core_lock.py download --platform win_amd64 --dest core-wheels
@@ -166,6 +166,10 @@ if (-not (Test-Path $ExePath)) {
 # application looks.
 $DistRoot = Join-Path $ClientRoot "dist\WuwaTerm"
 
+# Stage the verified release bytes outside PyInstaller's dependency analysis.
+& $VenvPython (Join-Path $ClientRoot "scripts/core_lock.py") stage-windows --dest (Join-Path $DistRoot "core")
+if ($LASTEXITCODE -ne 0) { throw "Could not stage the locked Windows Core" }
+
 # Hard gate: no dictionary database may be packaged. terms.db and
 # knowledge.db are built on the owner's machine from licensed game data, and
 # redistributing them inside the release ZIP is exactly what must not happen.
@@ -230,7 +234,7 @@ Write-Host "Verified Windows version resource on $ExePath (ProductName: $($ExeIn
 # A produced file is not a working program. This runs the artifact's own
 # start-up rehearsal: it imports and constructs everything a normal start
 # does, off-screen, and exits without showing a window, asking for a
-# credential or sending a request. A build whose entry script cannot import
+# credential or contacting an external server. A build whose entry script cannot import
 # its own package fails here instead of at the owner's desk.
 $env:QT_QPA_PLATFORM = "offscreen"
 $SelfCheck = Start-Process -FilePath $ExePath -ArgumentList "--self-check" -Wait -PassThru
@@ -263,7 +267,9 @@ $ZipBytes = (Get-Item -LiteralPath $ZipPath).Length
 # Hard gates on the release asset itself, not only on the folder it came
 # from: a size ceiling that keeps the download sane, and the same database
 # refusal read from the archive's own entry list.
-$MaxZipBytes = 60MB
+# Keep the GUI budget and account separately for the locked runtime.
+$CoreLock = Get-Content -Raw (Join-Path $ClientRoot "core-lock.json") | ConvertFrom-Json
+$MaxZipBytes = 60MB + $CoreLock.windows_bundle.size
 if ($ZipBytes -gt $MaxZipBytes) {
     # A failed build must not leave an archive that looks like its output.
     Remove-Item -LiteralPath $ZipPath -Force

@@ -36,6 +36,7 @@ def test_lock_check_pins_match_repository_references(tmp_path, capsys):
     for bad in (
         mutated(source_commit="0" * 40),
         mutated(kernel_version="9.9.9"),
+        mutated(windows_bundle={**lock["windows_bundle"], "size": True}),
         mutated(sha256="0" * 63),
         mutated(url=lock["url"].replace(lock["tag"], "v0.0.0")),
         mutated(native_kernels={"win_amd64": lock["native_kernels"]["win_amd64"]}),
@@ -124,3 +125,29 @@ def test_download_rejects_mismatched_digest_and_unverified_cache(tmp_path):
             reuse_verified=True,
             fetch=lambda url: pytest.fail("a corrupted cache must not be repaired by downloading"),
         )
+
+def test_invalid_windows_release_never_publishes_a_runtime(tmp_path):
+    lock = core_lock.load_lock()
+    data = b"not a zip"
+    bundle = lock["windows_bundle"]
+    bundle.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+    manifest = {
+        **{key: lock[key] for key in ("tag", "version", "source_commit")},
+        "manifest_version": 2,
+        "dry_run": False,
+        "api_protocol": {"local_control_version": "local-v1"},
+    }
+    files = {
+        "SHA256SUMS": f"{bundle['sha256']}  {bundle['filename']}".encode(),
+        bundle["filename"]: data,
+    }
+    dest = tmp_path / "core"
+    for payload in (
+        b"{",
+        json.dumps(manifest).encode(),
+        json.dumps({**manifest, "core_bundles": {"windows-x64": bundle}}).encode(),
+    ):
+        files["release-manifest.json"] = payload
+        with pytest.raises(core_lock.LockError):
+            core_lock.stage_windows_bundle(lock, dest, fetch=lambda url: files[url.split("/")[-1]])
+        assert not dest.exists()
