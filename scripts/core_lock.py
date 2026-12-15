@@ -149,6 +149,11 @@ def validate_lock(lock: object, root: Path = ROOT) -> dict:
     require(isinstance(source_commit, str) and HEX40.fullmatch(source_commit) is not None, "invalid Core commit")
     kernel_version = lock.get("kernel_version")
     require(isinstance(kernel_version, str) and VERSION.fullmatch(kernel_version) is not None, "invalid native kernel version")
+    # The wheel's distribution version can diverge from the runtime
+    # KERNEL_VERSION it reports (e.g. a repackaged 0.4.1 wheel still
+    # reporting 0.4.0); each field governs only its own surface.
+    kernel_wheel_version = lock.get("kernel_wheel_version")
+    require(isinstance(kernel_wheel_version, str) and VERSION.fullmatch(kernel_wheel_version) is not None, "invalid native kernel wheel version")
     filename = lock.get("filename")
     require(filename == f"wuwaterm-{version}-py3-none-any.whl", "unexpected Core wheel filename")
     sha256 = lock.get("sha256")
@@ -166,7 +171,7 @@ def validate_lock(lock: object, root: Path = ROOT) -> dict:
             isinstance(entry, dict) and set(entry) == {"filename", "sha256", "url"},
             f"invalid native kernel lock for {platform}",
         )
-        expected_filename = f"wuwaterm_text_kernel-{kernel_version}-{platform_tag}.whl"
+        expected_filename = f"wuwaterm_text_kernel-{kernel_wheel_version}-{platform_tag}.whl"
         require(entry.get("filename") == expected_filename, f"unexpected native kernel wheel filename for {platform}")
         entry_sha = entry.get("sha256")
         require(
@@ -211,7 +216,7 @@ def locked_assets(lock: dict, platform: str) -> list[dict[str, str]]:
                 "url": native["url"],
                 "sha256": native["sha256"],
                 "package": "wuwaterm-text-kernel",
-                "version": lock["kernel_version"],
+                "version": lock["kernel_wheel_version"],
             },
         ]
     except (KeyError, TypeError) as exc:
@@ -378,7 +383,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(
                 f"Verified Core lock: {lock['repository']} {lock['tag']} "
-                f"({lock['source_commit']}) kernel {lock['kernel_version']}"
+                f"({lock['source_commit']}) kernel {lock['kernel_version']} (wheel {lock['kernel_wheel_version']})"
             )
     except LockError as exc:
         print(f"Core lock verification failed: {exc}", file=sys.stderr)
