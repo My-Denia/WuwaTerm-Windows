@@ -9,6 +9,7 @@
   "sha256": "deb63c30a5da98db1241c093d10b53a458e440452e6df2283043c9604c6d30f4",
   "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v0.30.0/wuwaterm-0.30.0-py3-none-any.whl",
   "kernel_version": "0.4.0",
+  "kernel_wheel_version": "0.4.0",
   "native_kernels": {
     "win_amd64": {
       "filename": "wuwaterm_text_kernel-0.4.0-cp311-abi3-win_amd64.whl",

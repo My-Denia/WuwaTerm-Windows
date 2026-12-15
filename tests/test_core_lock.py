@@ -34,9 +34,36 @@ def test_lock_check_pins_match_repository_references(tmp_path, capsys):
     bad_path = tmp_path / "core-lock.json"
     bad_path.write_text(json.dumps(mutated(source_commit="0" * 40)), encoding="utf-8")
     assert core_lock.main(["--check", "--lock", str(bad_path)]) == 1
+
+    # A wheel distribution version diverging from the runtime version is
+    # legal only when the locked filenames/URLs follow the wheel version;
+    # kernel_version itself must still match EXPECTED_KERNEL_VERSION.
+    # Derive the divergent version from the lock actually under test so a
+    # legitimate upgrade of either real version does not break this case.
+    runtime_version = lock["kernel_version"]
+    wheel_version = lock["kernel_wheel_version"]
+    parts = [int(part) for part in wheel_version.split(".")]
+    parts[-1] += 1
+    divergent_version = ".".join(str(part) for part in parts)
+    while divergent_version in {runtime_version, wheel_version}:
+        parts[-1] += 1
+        divergent_version = ".".join(str(part) for part in parts)
+    divergent_wheel = json.loads(json.dumps(lock))
+    divergent_wheel["kernel_wheel_version"] = divergent_version
+    for entry in divergent_wheel["native_kernels"].values():
+        entry["filename"] = entry["filename"].replace(f"-{wheel_version}-", f"-{divergent_version}-")
+        entry["url"] = entry["url"].replace(f"-{wheel_version}-", f"-{divergent_version}-")
+    validated = core_lock.validate_lock(divergent_wheel, ROOT)
+    assert validated["kernel_version"] == runtime_version
+    assert validated["kernel_wheel_version"] == divergent_version
+
+    missing_wheel_version = json.loads(json.dumps(lock))
+    del missing_wheel_version["kernel_wheel_version"]
     for bad in (
         mutated(source_commit="0" * 40),
         mutated(kernel_version="9.9.9"),
+        mutated(kernel_wheel_version="9.9.9"),
+        missing_wheel_version,
         mutated(windows_bundle={**lock["windows_bundle"], "size": True}),
         mutated(sha256="0" * 63),
         mutated(url=lock["url"].replace(lock["tag"], "v0.0.0")),
@@ -57,12 +84,16 @@ def _wheel_bytes(name: str, version: str) -> bytes:
 
 def _asset_lock():
     core_bytes = _wheel_bytes("wuwaterm", "1.2.3")
-    kernel_bytes = _wheel_bytes("wuwaterm-text-kernel", "0.4.0")
+    # Wheel distribution version (0.4.1) deliberately diverges from the
+    # runtime KERNEL_VERSION the lock still expects (0.4.0): filename and
+    # METADATA must follow the wheel version, not the runtime one.
+    kernel_bytes = _wheel_bytes("wuwaterm-text-kernel", "0.4.1")
     core_name = "wuwaterm-1.2.3-py3-none-any.whl"
-    kernel_name = "wuwaterm_text_kernel-0.4.0-cp311-abi3-win_amd64.whl"
+    kernel_name = "wuwaterm_text_kernel-0.4.1-cp311-abi3-win_amd64.whl"
     lock = {
         "version": "1.2.3",
         "kernel_version": "0.4.0",
+        "kernel_wheel_version": "0.4.1",
         "filename": core_name,
         "sha256": hashlib.sha256(core_bytes).hexdigest(),
         "url": "https://example.invalid/" + core_name,
@@ -126,6 +157,22 @@ def test_download_rejects_mismatched_digest_and_unverified_cache(tmp_path):
             reuse_verified=True,
             fetch=lambda url: pytest.fail("a corrupted cache must not be repaired by downloading"),
         )
+
+    # Correct SHA-256 but METADATA carrying the runtime version instead of
+    # the wheel version is still rejected, and leaves no artifact behind.
+    wrong_meta_bytes = _wheel_bytes("wuwaterm-text-kernel", lock["kernel_version"])
+    wrong_meta_lock = json.loads(json.dumps(lock))
+    wrong_meta_lock["native_kernels"]["win_amd64"]["sha256"] = hashlib.sha256(wrong_meta_bytes).hexdigest()
+    wrong_meta_responses = {**responses, native["url"]: wrong_meta_bytes}
+    wrong_meta = tmp_path / "wrong-meta"
+    with pytest.raises(core_lock.LockError, match="wrong version"):
+        core_lock.download_wheels(
+            wrong_meta_lock,
+            "win_amd64",
+            wrong_meta,
+            fetch=lambda url: wrong_meta_responses[url],
+        )
+    assert not wrong_meta.exists()
 
 def _stage(lock, files, dest):
     """Stage with a recording fetch; return the asset names it fetched."""
