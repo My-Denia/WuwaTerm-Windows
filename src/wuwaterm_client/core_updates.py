@@ -41,14 +41,19 @@ import dataclasses
 import json
 import os
 import re
+import socket
+import ssl
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from http.client import IncompleteRead
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+
+import certifi
 
 from .api import SUPPORTED_API_VERSIONS
 from .config import APP_DIR_NAME, app_data_dir
@@ -86,7 +91,41 @@ class CoreUpdateError(RuntimeError):
     """A Core version cannot be listed, verified, installed or selected."""
 
 
+class CoreCheckError(CoreUpdateError):
+    """Only a fixed category and bounded numeric codes may reach settings."""
+
+    def __init__(
+        self, category: str, *, status: int | None = None, verify_code: int | None = None
+    ):
+        super().__init__(category)
+        self.category = category
+        self.status = status if type(status) is int and 100 <= status <= 599 else None
+        self.verify_code = (
+            verify_code if type(verify_code) is int and 0 < verify_code <= 2**31 - 1 else None
+        )
+
+
 # -- Network ---------------------------------------------------------------
+
+
+def _network_error(exc: BaseException) -> CoreCheckError:
+    # HTTPError is itself a URLError. Its reason is untrusted server text.
+    if isinstance(exc, HTTPError):
+        return CoreCheckError("http", status=exc.code)
+    reason = exc.reason if isinstance(exc, URLError) else exc
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return CoreCheckError("certificate", verify_code=getattr(reason, "verify_code", None))
+    if isinstance(reason, ssl.SSLError):
+        return CoreCheckError("tls")
+    if isinstance(reason, TimeoutError):
+        return CoreCheckError("timeout")
+    if isinstance(reason, (socket.gaierror, socket.herror)):
+        return CoreCheckError("dns")
+    if isinstance(reason, IncompleteRead):
+        return CoreCheckError("truncated")
+    if isinstance(reason, ConnectionError):
+        return CoreCheckError("connection")
+    return CoreCheckError("unknown")
 
 
 class _SafeRedirect(HTTPRedirectHandler):
@@ -120,13 +159,18 @@ def fetch_bytes(url: str, *, limit: int = MAX_BUNDLE_BYTES, timeout: float = 30.
         },
     )
     try:
-        with build_opener(_SafeRedirect()).open(request, timeout=timeout) as response:
+        # Keep system trust (including local enterprise roots) and augment it
+        # only for the Core updater. Redirects use the same verified context.
+        context = ssl.create_default_context()
+        context.load_verify_locations(cafile=certifi.where())
+        opener = build_opener(_SafeRedirect(), HTTPSHandler(context=context))
+        with opener.open(request, timeout=timeout) as response:
+            # A bounded read can return a short body without raising IncompleteRead.
+            expected = getattr(response, "length", None) if url == RELEASES_URL else None
             payload = response.read(limit + 1)
-    except CoreUpdateError:
-        raise
-    except HTTPError as exc:
-        raise CoreUpdateError(f"Core download failed (HTTP {exc.code})") from exc
-    except (URLError, OSError, ValueError) as exc:
+            if isinstance(expected, int) and len(payload) <= limit and len(payload) < expected:
+                raise CoreCheckError("truncated")
+    except (OSError, ValueError) as exc:
         raise CoreUpdateError("Core download failed or was inaccessible") from exc
     if len(payload) > limit:
         raise CoreUpdateError("Core download exceeds its size limit")
@@ -213,10 +257,10 @@ def stable_versions(payload: bytes | str) -> tuple[CoreVersion, ...]:
     """
     try:
         document = json.loads(payload)
-    except (TypeError, UnicodeError, ValueError) as exc:
-        raise CoreUpdateError("the Core release listing is not JSON") from exc
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise CoreCheckError("invalid_json") from exc
     if not isinstance(document, list):
-        raise CoreUpdateError("the Core release listing is not a list")
+        raise CoreCheckError("not_list")
     found: dict[str, CoreVersion] = {}
     for item in document:
         if not isinstance(item, Mapping):
@@ -820,7 +864,15 @@ class CoreUpdateService:
 
     async def available(self) -> tuple[CoreVersion, ...]:
         """Ask GitHub for stable Core releases; the caller starts this."""
-        payload = await asyncio.to_thread(self._fetch, RELEASES_URL)
+        try:
+            payload = await asyncio.to_thread(self._fetch, RELEASES_URL)
+        except CoreCheckError:
+            raise
+        except Exception as exc:
+            # The default downloader wraps transport errors. Other fetchers
+            # can raise them directly. Never expose arbitrary transport text.
+            cause = exc.__cause__ if isinstance(exc, CoreUpdateError) else exc
+            raise _network_error(cause or exc) from exc
         return stable_versions(payload)
 
     def _inspect(self, version: str) -> CoreRelease:

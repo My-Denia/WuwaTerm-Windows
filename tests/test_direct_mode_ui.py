@@ -1252,6 +1252,61 @@ def test_managed_model_save_refreshes_status_only_after_core_settles(qapp, tmp_p
         window.close()
 
 
+def test_core_check_distinguishes_failures_without_rendering_transport_details(qapp, monkeypatch):
+    import socket
+    import ssl
+    from http.client import IncompleteRead
+    from io import BytesIO
+    from unittest.mock import Mock
+    from urllib.error import HTTPError, URLError
+
+    from PySide6.QtWidgets import QWidget
+
+    from wuwaterm_client import core_updates
+    from wuwaterm_client.ui.core_settings import _CoreActions
+
+    opener = Mock()
+    monkeypatch.setattr(core_updates, "build_opener", lambda *_: opener)
+    service = core_updates.CoreUpdateService()
+    host = QWidget()
+    actions = _CoreActions(host)
+    detail = "private transport detail"
+    errors = strings.CORE_CHECK_ERRORS
+    certificate = ssl.SSLCertVerificationError(detail)
+    certificate.verify_code = 20
+    invalid_code = ssl.SSLCertVerificationError(detail)
+    invalid_code.verify_code = detail
+    short = BytesIO(b"[]")
+    short.length = 9
+    cases = (
+        (HTTPError("", 403, detail, {}, None), strings.CORE_CHECK_HTTP.format(status=403)),
+        (HTTPError("", 999, detail, {}, None), strings.CORE_CHECK_FAILED),
+        (URLError(certificate), errors["certificate"] + strings.CORE_CHECK_CERTIFICATE_CODE.format(code=20)),
+        (invalid_code, errors["certificate"]),
+        (ssl.SSLCertVerificationError(detail), errors["certificate"]),
+        (ssl.SSLError(detail), errors["tls"]),
+        (URLError(TimeoutError(detail)), errors["timeout"]),
+        (ConnectionResetError(detail), errors["connection"]),
+        (URLError(socket.gaierror(detail)), errors["dns"]),
+        (URLError(detail), strings.CORE_CHECK_FAILED),
+        (IncompleteRead(detail.encode()), errors["truncated"]),
+        (short, errors["truncated"]),
+        (BytesIO(detail.encode()), errors["invalid_json"]),
+        (BytesIO(b"{}"), errors["not_list"]),
+        (BytesIO(b"[]"), strings.CORE_NO_RELEASES),
+    )
+
+    async def check():
+        for response, expected in cases:
+            opener.open.side_effect = [response]
+            actions.start(service, None)
+            await actions.task
+            assert actions.message == expected
+            assert detail not in actions.message
+
+    asyncio.run(check())
+
+
 def test_core_install_survives_settings_close_without_switching_the_running_core(
     qapp, tmp_path, monkeypatch, memory_vault
 ):
