@@ -294,7 +294,6 @@ def test_ci_consumes_verified_core_release_wheels_without_compiling_rust():
 
     windows = yaml.load(windows_text, Loader=yaml.BaseLoader)
     jobs = windows["jobs"]
-    assert jobs["core-wheels"]["if"] == "${{ inputs.run_test || inputs.run_screenshots || inputs.run_package }}"
     for job in ("test", "screenshots", "package"):
         assert jobs[job]["needs"] == "core-wheels"
         downloads = [

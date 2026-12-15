@@ -214,6 +214,8 @@ def locked_assets(lock: dict, platform: str) -> list[dict[str, str]]:
 def verify_reused(lock: dict, platform: str, dest: Path) -> list[Path] | None:
     """Verify an already-present wheel set; return None when there is none."""
     assets = locked_assets(lock, platform)
+    if dest.is_symlink():
+        raise LockError("reused Core wheel path must not be a symlink")
     if not dest.exists():
         return None
     if not dest.is_dir():
@@ -230,7 +232,7 @@ def verify_reused(lock: dict, platform: str, dest: Path) -> list[Path] | None:
     paths = []
     for asset in assets:
         path = dest / asset["filename"]
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             raise LockError("reused Core wheel is not a regular file: " + asset["filename"])
         try:
             data = path.read_bytes()
@@ -255,8 +257,12 @@ def download_wheels(
         reused = verify_reused(lock, platform, dest)
         if reused is not None:
             return reused
+    if dest.is_symlink():
+        raise LockError("Core wheel destination must not be a symlink")
     if dest.exists() and not dest.is_dir():
         raise LockError("Core wheel destination is not a directory")
+    if dest.is_dir() and any(dest.iterdir()):
+        raise LockError("Core wheel destination must be empty; use --reuse-verified to verify an existing wheel set")
     for asset in assets:
         target = dest / asset["filename"]
         if target.exists() or target.is_symlink():
@@ -271,6 +277,7 @@ def download_wheels(
         verified.append((asset, data))
     dest.mkdir(parents=True, exist_ok=True)
     staged: list[tuple[Path, Path]] = []
+    placed: list[Path] = []
     try:
         for asset, data in verified:
             fd, temp_name = tempfile.mkstemp(prefix=".core-wheel-", dir=dest)
@@ -284,9 +291,12 @@ def download_wheels(
             staged.append((temp_path, dest / asset["filename"]))
         for temp_path, target in staged:
             os.replace(temp_path, target)
+            placed.append(target)
     except BaseException:
         for temp_path, _ in staged:
             temp_path.unlink(missing_ok=True)
+        for target in placed:
+            target.unlink(missing_ok=True)
         raise
     return [dest / asset["filename"] for asset in assets]
 

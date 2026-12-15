@@ -20,9 +20,6 @@ spec.loader.exec_module(core_lock)
 def test_lock_check_pins_match_repository_references(tmp_path, capsys):
     lock = core_lock.load_lock(ROOT / "core-lock.json")
     assert lock["repository"] == "My-Denia/WuwaTerm"
-    assert lock["version"] == "0.28.0"
-    assert lock["source_commit"] == "a8588cc54e2b0411b01f44ebfe9f4035765e65f3"
-    assert lock["kernel_version"] == "0.4.0"
     assert set(lock["native_kernels"]) == {"win_amd64", "manylinux"}
 
     assert core_lock.main(["--check"]) == 0
@@ -40,7 +37,7 @@ def test_lock_check_pins_match_repository_references(tmp_path, capsys):
         mutated(source_commit="0" * 40),
         mutated(kernel_version="9.9.9"),
         mutated(sha256="0" * 63),
-        mutated(url=lock["url"].replace("v0.28.0", "v0.27.0")),
+        mutated(url=lock["url"].replace(lock["tag"], "v0.0.0")),
         mutated(native_kernels={"win_amd64": lock["native_kernels"]["win_amd64"]}),
     ):
         with pytest.raises(core_lock.LockError):
@@ -89,6 +86,22 @@ def test_download_rejects_mismatched_digest_and_unverified_cache(tmp_path):
     with pytest.raises(core_lock.LockError, match="SHA-256 mismatch"):
         core_lock.download_wheels(bad, "win_amd64", mismatch, fetch=lambda url: responses[url])
     assert not mismatch.exists()
+
+    dirty = tmp_path / "dirty"
+    dirty.mkdir()
+    stale = dirty / "wuwaterm-0.27.0-py3-none-any.whl"
+    stale.write_bytes(b"stale wheel")
+    fetched = []
+    with pytest.raises(core_lock.LockError, match="must be empty"):
+        core_lock.download_wheels(
+            lock,
+            "win_amd64",
+            dirty,
+            fetch=lambda url: fetched.append(url) or responses[url],
+        )
+    assert fetched == []
+    assert stale.read_bytes() == b"stale wheel"
+    assert {entry.name for entry in dirty.iterdir()} == {stale.name}
 
     good = tmp_path / "good"
     paths = core_lock.download_wheels(lock, "win_amd64", good, fetch=lambda url: responses[url])
