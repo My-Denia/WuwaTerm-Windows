@@ -38,13 +38,24 @@ def test_lock_check_pins_match_repository_references(tmp_path, capsys):
     # A wheel distribution version diverging from the runtime version is
     # legal only when the locked filenames/URLs follow the wheel version;
     # kernel_version itself must still match EXPECTED_KERNEL_VERSION.
-    assert lock["kernel_version"] == lock["kernel_wheel_version"] == "0.4.0"
+    # Derive the divergent version from the lock actually under test so a
+    # legitimate upgrade of either real version does not break this case.
+    runtime_version = lock["kernel_version"]
+    wheel_version = lock["kernel_wheel_version"]
+    parts = [int(part) for part in wheel_version.split(".")]
+    parts[-1] += 1
+    divergent_version = ".".join(str(part) for part in parts)
+    while divergent_version in {runtime_version, wheel_version}:
+        parts[-1] += 1
+        divergent_version = ".".join(str(part) for part in parts)
     divergent_wheel = json.loads(json.dumps(lock))
-    divergent_wheel["kernel_wheel_version"] = "0.4.1"
+    divergent_wheel["kernel_wheel_version"] = divergent_version
     for entry in divergent_wheel["native_kernels"].values():
-        entry["filename"] = entry["filename"].replace("-0.4.0-", "-0.4.1-")
-        entry["url"] = entry["url"].replace("-0.4.0-", "-0.4.1-")
-    assert core_lock.validate_lock(divergent_wheel, ROOT)["kernel_wheel_version"] == "0.4.1"
+        entry["filename"] = entry["filename"].replace(f"-{wheel_version}-", f"-{divergent_version}-")
+        entry["url"] = entry["url"].replace(f"-{wheel_version}-", f"-{divergent_version}-")
+    validated = core_lock.validate_lock(divergent_wheel, ROOT)
+    assert validated["kernel_version"] == runtime_version
+    assert validated["kernel_wheel_version"] == divergent_version
 
     missing_wheel_version = json.loads(json.dumps(lock))
     del missing_wheel_version["kernel_wheel_version"]
