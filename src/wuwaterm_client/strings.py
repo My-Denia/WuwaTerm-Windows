@@ -1571,6 +1571,9 @@ KNOWLEDGE_SUBMIT_BUTTON = "查证知识"
 KNOWLEDGE_SUBMIT_LOADING = "检索中…"
 KNOWLEDGE_CLEAR_BUTTON = "清空"
 KNOWLEDGE_EMPTY_IDLE = "输入术语或短语并点击「查证知识」，结果仅作参考、不自动锁词。"
+KNOWLEDGE_EMPTY_LOCAL_DICTIONARY = (
+    "本地词库未就绪。请到「设置 → 本地词库与 Core」点击「更新本地词库」初始化或重试。"
+)
 KNOWLEDGE_EMPTY_UNCONFIGURED = "尚未配置服务器地址；请在「设置」中填写后再查证知识。"
 KNOWLEDGE_CAPABILITY_UNAVAILABLE = (
     "当前服务未声明知识查询能力（knowledge-retrieval-v1），术语查词与翻译不受影响。"
@@ -1829,6 +1832,7 @@ DICTIONARY_STATE_BUILDING_TERMS = "正在构建本地官方词典…"
 DICTIONARY_STATE_READY_TERMS_ONLY = "本地词典已可用（知识库尚未就绪或正在后台构建）"
 DICTIONARY_STATE_BUILDING_KNOWLEDGE = "词典已可用，正在后台构建领域知识库…"
 DICTIONARY_STATE_READY = "本地词典与知识库均已就绪"
+DICTIONARY_SOURCE_RETRY = "请检查网络连接后重试。"
 DICTIONARY_STATE_ERROR_KEEPING_ACTIVE = "更新失败（已保留当前可用词库）：{error}"
 DICTIONARY_STATE_ERROR = "词库准备失败：{error}"
 DICTIONARY_STATE_CANCELLED = "已取消词库准备。"

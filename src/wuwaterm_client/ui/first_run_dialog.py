@@ -279,6 +279,8 @@ def describe_dictionary_snapshot(
         return strings.DICTIONARY_STATE_READY_TERMS_ONLY
     if snapshot.state == STATE_ERROR:
         error = snapshot.error or strings.STATUS_UNKNOWN_VALUE
+        if error == "DataSourceError: local data operation failed":
+            error = strings.DICTIONARY_SOURCE_RETRY
         if snapshot.terms_ready:
             return strings.DICTIONARY_STATE_ERROR_KEEPING_ACTIVE.format(error=error)
         return strings.DICTIONARY_STATE_ERROR.format(error=error)

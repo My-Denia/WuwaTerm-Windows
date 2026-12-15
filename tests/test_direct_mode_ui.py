@@ -43,11 +43,13 @@ from wuwaterm_client.services.dictionary_bootstrap import (  # noqa: E402
     STATE_READY,
     STATE_READY_TERMS_ONLY,
     DictionaryBootstrapService,
+    DictionarySnapshot,
 )
 from wuwaterm_client.ui import main_window as main_window_module  # noqa: E402
 from wuwaterm_client.ui.first_run_dialog import (  # noqa: E402
     FirstRunDialog,
     LlmTestOutcome,
+    describe_dictionary_snapshot,
 )
 from wuwaterm_client.ui.main_window import MainWindow  # noqa: E402
 from wuwaterm_client.ui.settings_dialog import SettingsDialog  # noqa: E402
@@ -496,6 +498,16 @@ def test_hot_switch_between_direct_and_remote_closes_old_client_and_clears_all_f
     asyncio.run(scenario())
 
 
+def test_dictionary_guidance_only_replaces_the_generic_source_error() -> None:
+    generic = "DataSourceError: local data operation failed"
+    snapshot = DictionarySnapshot(state=STATE_ERROR, error=generic, terms_db=Path("terms.db"))
+    assert describe_dictionary_snapshot(snapshot) == strings.DICTIONARY_STATE_ERROR_KEEPING_ACTIVE.format(
+        error=strings.DICTIONARY_SOURCE_RETRY
+    )
+    detail = "DataSourceError: checksum mismatch"
+    assert detail in describe_dictionary_snapshot(DictionarySnapshot(state=STATE_ERROR, error=detail))
+
+
 def test_knowledge_build_failure_keeps_direct_terms_usable(
     qapp, tmp_path: Path, memory_vault
 ) -> None:
@@ -644,6 +656,10 @@ def test_direct_mode_missing_dictionary_guides_to_local_dictionary_and_refreshes
         assert window.terms_view.search_button.toolTip() == strings.TOOLTIP_NEEDS_LOCAL_DICTIONARY
         assert window.status_view.refresh_button.toolTip() == strings.TOOLTIP_NEEDS_LOCAL_DICTIONARY
 
+        panel = window.manuscript_view.knowledge_panel
+        assert panel.status_label.text() == strings.KNOWLEDGE_EMPTY_LOCAL_DICTIONARY
+        assert panel.submit_button.toolTip() == strings.KNOWLEDGE_EMPTY_LOCAL_DICTIONARY
+
         # Action button opens Settings directly on the Local Dictionary category (index 3).
         opened_categories: list[int] = []
 
@@ -671,6 +687,8 @@ def test_direct_mode_missing_dictionary_guides_to_local_dictionary_and_refreshes
         assert window.terms_view.empty_card.title_text == strings.EMPTY_TERMS_TITLE
         assert window.status_view.refresh_button.isEnabled() is True
         assert window.status_view._empty_card.title_text == strings.EMPTY_STATUS_TITLE
+        assert panel.status_label.text() == strings.KNOWLEDGE_EMPTY_IDLE
+        assert panel.submit_button.toolTip() == ""
     finally:
         window.close()
 
