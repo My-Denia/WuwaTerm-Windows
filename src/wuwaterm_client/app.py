@@ -30,8 +30,12 @@ async def _self_check() -> None:
     from . import segmentation, structure
     from .client_factory import create_dictionary_service
     from .core_manager import CORE_EXECUTABLE_ENV
+    from .core_updates import isolate
     from .managed_client import ManagedClient
 
+    # This one-shot process proves the runtime shipped with the GUI: the
+    # recorded Core version choice is for normal runs, not for this check.
+    isolate()
     if getattr(sys, "frozen", False):
         # This one-shot process must prove the shipped runtime, even on a
         # machine configured to use a different installation during normal use.

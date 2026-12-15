@@ -394,40 +394,7 @@ class DictionaryBootstrapService:
         )
 
     def _read_active(self) -> DictionarySnapshot:
-        """The published revision, or an unready snapshot. Never raises."""
-        try:
-            raw = json.loads(self.active_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return DictionarySnapshot()
-        if not isinstance(raw, dict) or raw.get("format") != ACTIVE_FORMAT_VERSION:
-            return DictionarySnapshot()
-        revision = raw.get("revision")
-        if not _safe_revision_name(revision):
-            return DictionarySnapshot()
-        # A pointer is data from disk: a hand-edited or corrupted value must
-        # not be able to name anything outside the revisions directory.
-        root = self.revisions_dir.resolve()
-        terms = self.terms_db_path(revision)
-        knowledge = self.knowledge_db_path(revision)
-        if not terms.resolve().is_relative_to(root) or not knowledge.resolve().is_relative_to(root):
-            return DictionarySnapshot()
-        has_terms = raw.get("terms") is True and terms.is_file()
-        # ``terms.db`` is the primary dictionary; a lone companion
-        # ``knowledge.db`` without ``terms.db`` is never usable and must not
-        # report ``ready_terms_only``.
-        if not has_terms:
-            return DictionarySnapshot()
-        has_knowledge = raw.get("knowledge") is True and knowledge.is_file()
-        game_version = raw.get("source_game_version")
-        pinned_commit = raw.get("pinned_commit")
-        return DictionarySnapshot(
-            state=STATE_READY if has_knowledge else STATE_READY_TERMS_ONLY,
-            revision=revision,
-            terms_db=terms,
-            knowledge_db=knowledge if has_knowledge else None,
-            source_game_version=game_version if isinstance(game_version, str) else None,
-            pinned_commit=pinned_commit if isinstance(pinned_commit, str) and pinned_commit else None,
-        )
+        return read_active_snapshot(self._data_dir)
 
     # -- Publication -------------------------------------------------------
 
@@ -1809,6 +1776,49 @@ def _safe_revision_name(value: object) -> bool:
     if value in (".", "..") or value != value.strip():
         return False
     return all(ch.isascii() and (ch.isalnum() or ch in "._-") for ch in value)
+
+
+def read_active_snapshot(data_dir: Path) -> DictionarySnapshot:
+    """The revision published by ``data_dir/active.json``, or unready.
+
+    Never raises: the pointer is ordinary data on disk, and a hand-edited or
+    corrupted value must not name anything outside the revisions directory.
+    This is also the honest readiness floor for a Core that has not started
+    yet - a managed child's own status is not evidence about what is on disk.
+    """
+    data_dir = Path(data_dir)
+    try:
+        raw = json.loads((data_dir / ACTIVE_FILE_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return DictionarySnapshot()
+    if not isinstance(raw, dict) or raw.get("format") != ACTIVE_FORMAT_VERSION:
+        return DictionarySnapshot()
+    revision = raw.get("revision")
+    if not _safe_revision_name(revision):
+        return DictionarySnapshot()
+    revisions = data_dir / REVISIONS_DIR_NAME
+    root = revisions.resolve()
+    terms = revisions / revision / TERMS_DB_NAME
+    knowledge = revisions / revision / KNOWLEDGE_DB_NAME
+    if not terms.resolve().is_relative_to(root) or not knowledge.resolve().is_relative_to(root):
+        return DictionarySnapshot()
+    has_terms = raw.get("terms") is True and terms.is_file()
+    # ``terms.db`` is the primary dictionary; a lone companion
+    # ``knowledge.db`` without ``terms.db`` is never usable and must not
+    # report ``ready_terms_only``.
+    if not has_terms:
+        return DictionarySnapshot()
+    has_knowledge = raw.get("knowledge") is True and knowledge.is_file()
+    game_version = raw.get("source_game_version")
+    pinned_commit = raw.get("pinned_commit")
+    return DictionarySnapshot(
+        state=STATE_READY if has_knowledge else STATE_READY_TERMS_ONLY,
+        revision=revision,
+        terms_db=terms,
+        knowledge_db=knowledge if has_knowledge else None,
+        source_game_version=game_version if isinstance(game_version, str) else None,
+        pinned_commit=pinned_commit if isinstance(pinned_commit, str) and pinned_commit else None,
+    )
 
 
 def _accepts_kwarg(func: object, name: str) -> bool:
