@@ -47,9 +47,8 @@ CHECKSUMS_NAME = "SHA256SUMS"
 INNER_MANIFEST_NAME = "core-manifest.json"
 ARCHIVE_ROOT = "wuwaterm-core"
 MANIFEST_VERSION = 2
-# The ZIP is held in memory while it is verified. This bound is the same one
-# the build downloader enforces, so a caller that supplies its own fetch
-# cannot be walked into an unbounded read by a bad manifest.
+# The manifest's declared size is bounded before anything is fetched; the
+# bytes actually downloaded are bounded by the fetcher the caller supplies.
 MAX_BUNDLE_BYTES = 128 * 1024 * 1024
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 

@@ -1,6 +1,7 @@
 """The Core release lock must agree with the repository pins and fail closed."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import importlib.util
 import io
@@ -126,29 +127,51 @@ def test_download_rejects_mismatched_digest_and_unverified_cache(tmp_path):
             fetch=lambda url: pytest.fail("a corrupted cache must not be repaired by downloading"),
         )
 
-def test_invalid_windows_release_never_publishes_a_runtime(tmp_path):
+def _stage(lock, files, dest):
+    """Stage with a recording fetch; return the asset names it fetched."""
+    fetched = []
+
+    def fetch(url):
+        name = url.rsplit("/", 1)[-1]
+        fetched.append(name)
+        return files[name]
+
+    with pytest.raises(core_lock.LockError):
+        core_lock.stage_windows_bundle(lock, dest, fetch=fetch)
+    assert not dest.exists()
+    return fetched
+
+
+def test_invalid_windows_release_never_publishes_a_runtime(tmp_path, make_windows_core_release):
+    release = make_windows_core_release()
     lock = core_lock.load_lock()
-    data = b"not a zip"
-    bundle = lock["windows_bundle"]
-    bundle.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
-    manifest = {
-        **{key: lock[key] for key in ("tag", "version", "source_commit")},
-        "manifest_version": 2,
-        "dry_run": False,
-        "api_protocol": {"local_control_version": "local-v1"},
-        "data_contract": {"terms_schema_version": 3},
-    }
-    files = {
-        "SHA256SUMS": f"{bundle['sha256']}  {bundle['filename']}".encode(),
-        bundle["filename"]: data,
-    }
+    lock.update(
+        tag=release.manifest["tag"],
+        version=release.manifest["version"],
+        source_commit=release.manifest["source_commit"],
+        url=f"https://example.invalid/{release.name}",
+        windows_bundle=dict(release.manifest["core_bundles"]["windows-x64"]),
+    )
     dest = tmp_path / "core"
-    for payload in (
-        b"{",
-        json.dumps(manifest).encode(),
-        json.dumps({**manifest, "core_bundles": {"windows-x64": bundle}}).encode(),
-    ):
-        files["release-manifest.json"] = payload
-        with pytest.raises(core_lock.LockError):
-            core_lock.stage_windows_bundle(lock, dest, fetch=lambda url: files[url.split("/")[-1]])
-        assert not dest.exists()
+
+    # Only the locked source commit differs: nothing beyond the manifest is fetched.
+    source = copy.deepcopy(lock)
+    source["source_commit"] = "0" * 40
+    assert _stage(source, release.files, dest) == ["release-manifest.json"]
+
+    # Only the locked bundle digest differs.
+    digest = copy.deepcopy(lock)
+    digest["windows_bundle"]["sha256"] = "0" * 64
+    assert _stage(digest, release.files, dest) == ["release-manifest.json"]
+
+    # Only SHA256SUMS differs: the ZIP is checked after the checksum.
+    checksums = dict(release.files)
+    checksums["SHA256SUMS"] = f"{'0' * 64}  {release.name}\n".encode()
+    assert _stage(lock, checksums, dest) == ["release-manifest.json", "SHA256SUMS"]
+
+    # A different but valid ZIP of the same length is rejected by its digest.
+    other = make_windows_core_release(inner_version="1.2.4")
+    assert len(other.data) == len(release.data)
+    tampered = dict(release.files)
+    tampered[release.name] = other.data
+    assert _stage(lock, tampered, dest) == ["release-manifest.json", "SHA256SUMS", release.name]

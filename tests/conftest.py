@@ -7,8 +7,13 @@ credential and error tests do not need Qt or its event loop.
 
 from __future__ import annotations
 
+import hashlib
+import io
+import json
 import os
 import sys
+from types import SimpleNamespace
+import zipfile
 
 import pytest
 
@@ -137,3 +142,62 @@ def contract_source():
         return checkout
 
     return resolve
+
+
+_CORE_BUNDLE_VERSION = "1.2.3"
+_CORE_SOURCE_COMMIT = "a" * 40
+
+
+@pytest.fixture
+def make_windows_core_release():
+    """Build one valid Windows Core release for bundle staging tests.
+
+    The returned callable accepts ``inner_version`` to change only the
+    manifest inside the ZIP: the archive stays a valid bundle, but its
+    identity no longer matches the release document.
+    """
+    def build(inner_version: str = _CORE_BUNDLE_VERSION):
+        inner = {
+            "format": "wuwaterm-core-bundle-v1",
+            "version": inner_version,
+            "source_commit": _CORE_SOURCE_COMMIT,
+            "platform": "windows-x64",
+            "entrypoint": "wuwaterm-core.exe",
+            "api_protocol": {"version": "v1", "local_control_version": "local-v1"},
+            "data_contract": {"terms_schema_version": 3},
+        }
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("wuwaterm-core/wuwaterm-core.exe", b"MZ")
+            archive.writestr("wuwaterm-core/core-manifest.json", json.dumps(inner))
+        data = buffer.getvalue()
+        name = f"wuwaterm-core-{_CORE_BUNDLE_VERSION}-windows-x64.zip"
+        manifest = {
+            "manifest_version": 2,
+            "dry_run": False,
+            "tag": f"v{_CORE_BUNDLE_VERSION}",
+            "version": _CORE_BUNDLE_VERSION,
+            "source_commit": _CORE_SOURCE_COMMIT,
+            "api_protocol": inner["api_protocol"],
+            "data_contract": inner["data_contract"],
+            "core_bundles": {
+                "windows-x64": {
+                    "filename": name,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "size": len(data),
+                    "entrypoint": "wuwaterm-core.exe",
+                }
+            },
+        }
+        files = {
+            "release-manifest.json": json.dumps(manifest).encode(),
+            "SHA256SUMS": f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode(),
+            name: data,
+        }
+
+        def fetch(url: str) -> bytes:
+            return files[url.rsplit("/", 1)[-1]]
+
+        return SimpleNamespace(manifest=manifest, name=name, data=data, files=files, fetch=fetch)
+
+    return build
