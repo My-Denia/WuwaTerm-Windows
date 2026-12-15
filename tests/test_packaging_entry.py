@@ -41,3 +41,60 @@ def test_self_check_starts_up_and_exits_without_a_window() -> None:
     )
 
     assert completed.returncode == 0, completed.stderr
+
+
+@pytest.mark.skipif(not os.getenv("WUWATERM_CORE_EXECUTABLE"), reason="requires a release bundle")
+def test_workbench_with_extracted_core(tmp_path):
+    """Exercise the extracted runtime with a synthetic dictionary, no model or download."""
+    import asyncio
+    import dataclasses
+
+    import qasync
+    from PySide6.QtWidgets import QApplication
+    from test_dictionary_bootstrap import _write_minimal_terms_db
+
+    from wuwaterm_client.config import ClientConfig
+    from wuwaterm_client.managed_client import ManagedClient
+    from wuwaterm_client.ui.main_window import MainWindow
+
+    source = tmp_path / "terms.db"
+    _write_minimal_terms_db(source)
+    original = source.read_bytes()
+    app = QApplication.instance() or QApplication([])
+    app.setQuitOnLastWindowClosed(False)
+
+    async def exercise():
+        window = MainWindow(ClientConfig(mode="remote"))
+        window.show()
+        try:
+            assert window.dictionary_bootstrap.owner is None
+            assert window.switch_mode("direct")
+            await window.drain_closing_clients()
+            local = window.api_client
+            assert isinstance(local, ManagedClient)
+            assert local.manager.data_status.bootstrap_required
+            assert local.current_origin is None
+            dialog = window._new_settings_dialog()
+            dialog._select_category(3)
+            dialog.show()
+            dialog.import_dictionary_file(source)
+            await dialog._dict_task
+            assert local.is_configured and source.read_bytes() == original
+            assert (await local.lookup_terms("测试")).matches[0].en == "test"
+            dialog.close()
+            window._apply_settings(dataclasses.replace(window.config, translate_timeout_seconds=90))
+            await window.drain_closing_clients()
+            assert not (await local.get_meta()).llm_configured
+            assert window.switch_mode("remote")
+            assert window.switch_mode("direct")
+            await window.drain_closing_clients()
+            assert not local.manager.running
+            assert window.api_client.is_configured
+            assert (await window.api_client.get_meta()).term_count == 1
+        finally:
+            window.close()
+            await window.drain_closing_clients()
+        assert not window.api_client.manager.running
+
+    with qasync.QEventLoop(app) as loop:
+        loop.run_until_complete(asyncio.wait_for(exercise(), timeout=120))

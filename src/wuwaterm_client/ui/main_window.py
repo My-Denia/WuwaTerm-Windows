@@ -34,7 +34,7 @@ from .. import __version__, recent, strings
 from ..recovery import default_recovery_path
 from ..translation_memory import TmError, TranslationMemory, default_tm_path
 from ..api import CAPABILITY_DICTIONARY_IDENTITY, ApiClient, DictionaryIdentityResult
-from ..client_factory import client_mode, create_api_client
+from ..client_factory import DirectClient, client_mode, create_api_client, create_dictionary_service
 from ..config import (
     MODE_DIRECT,
     MODE_REMOTE,
@@ -66,7 +66,7 @@ from ..errors import (
     ClientError,
     message_for,
 )
-from ..local_core_client import LocalCoreClient
+from ..managed_client import ManagedClient
 from ..services.dictionary_bootstrap import (
     STATE_BUILDING_KNOWLEDGE,
     STATE_BUILDING_TERMS,
@@ -213,9 +213,7 @@ class MainWindow(QMainWindow):
         self.dictionary_bootstrap = (
             dictionary_bootstrap
             if dictionary_bootstrap is not None
-            else DictionaryBootstrapService(
-                base_url_prefix=self.config.dictionary_mirror_prefix
-            )
+            else create_dictionary_service(self.config)
         )
         self._closing_clients: set[asyncio.Task] = set()
         self._bootstrap_task: asyncio.Task | None = None
@@ -427,7 +425,12 @@ class MainWindow(QMainWindow):
         self.show_page(PAGE_MANUSCRIPT)
         self._refresh_endpoint_state()
         self._fit_to_workspace()
+        self._start_managed_client()
         self._schedule_initial_meta_refresh()
+
+    def _start_managed_client(self) -> None:
+        if isinstance(self.api_client, ManagedClient):
+            self._track_closing_task(asyncio.ensure_future(self.api_client.start()))
 
     # -- construction ------------------------------------------------------
 
@@ -1485,6 +1488,8 @@ class MainWindow(QMainWindow):
                 await closer()
 
     def _schedule_client_close(self, client: object) -> None:
+        if isinstance(client, ManagedClient):
+            client.detach()
         closer = getattr(client, "aclose", None)
         if not callable(closer):
             return
@@ -1544,6 +1549,11 @@ class MainWindow(QMainWindow):
         if not self.config.is_direct_mode:
             return
         snap = self.dictionary_bootstrap.snapshot()
+        if isinstance(self.api_client, ManagedClient) and not snap.terms_ready and self._meta:
+            self._meta = None
+            self._cancel_dictionary_identity_refresh()
+            self.status_view.clear_stale_meta()
+            self.manuscript_view.clear_live_provenance()
         revision_changed = (
             snap.revision != self._last_dictionary_revision
             or snap.knowledge_ready != self._last_dictionary_knowledge_ready
@@ -1564,7 +1574,7 @@ class MainWindow(QMainWindow):
 
     def _on_dialog_llm_credential_changed(self, _origin: str) -> None:
         self._llm_credential_changed = True
-        if self.config.is_direct_mode and isinstance(self.api_client, LocalCoreClient):
+        if self.config.is_direct_mode and isinstance(self.api_client, DirectClient):
             self._track_closing_task(self.api_client.invalidate_runtime(self.config))
             self.manuscript_view.clear_llm_hint_banner()
             self._auto_meta_requested = False
@@ -1613,7 +1623,7 @@ class MainWindow(QMainWindow):
         self._refresh_setup_card()
         if (
             self.config.is_direct_mode
-            and isinstance(self.api_client, LocalCoreClient)
+            and isinstance(self.api_client, DirectClient)
             and (
                 self._llm_credential_changed
                 or bool(getattr(dialog, "llm_credential_modified", False))
@@ -1724,6 +1734,7 @@ class MainWindow(QMainWindow):
             self._setup_dismissed = False
             self._discard_previous_endpoint_state()
             self._schedule_client_close(old_client)
+            self._start_managed_client()
             if new_config.is_remote_mode and new_client.current_origin is not None:
                 try:
                     migrate_legacy_token(new_client.current_origin)
@@ -1774,7 +1785,7 @@ class MainWindow(QMainWindow):
                 or new_config.llm_provider_preset != previous_config.llm_provider_preset
             )
             self.config = new_config
-            if isinstance(self.api_client, LocalCoreClient):
+            if isinstance(self.api_client, DirectClient):
                 if llm_changed or self._llm_credential_changed:
                     self._track_closing_task(
                         self.api_client.invalidate_runtime(self.config)
@@ -1786,10 +1797,10 @@ class MainWindow(QMainWindow):
                     self.status_view.clear_stale_meta()
                     self.status_view.refresh_credential_state()
                 else:
-                    self.api_client.update_timeouts(
+                    self._track_closing_task(self.api_client.update_timeouts(
                         self.config.request_timeout_seconds,
                         self.config.translate_timeout_seconds,
-                    )
+                    ))
             self._refresh_endpoint_state()
             if (llm_changed or self._llm_credential_changed) and self._can_fetch_meta():
                 self._schedule_silent_meta_refresh()

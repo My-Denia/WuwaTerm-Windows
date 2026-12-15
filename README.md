@@ -2,13 +2,16 @@
 
 面向 Windows 的鸣潮术语与双语稿件工作台。本地编辑和文件保存不需要服务连接。
 默认是**单机直连模式**：不需要自建服务器——填入你自己的 LLM API Key（兼容 OpenAI 接口的模型端点），
-程序用内嵌的共享 Core 引擎与本地官方词库完成查词、翻译与审校，首次引导会顺带把本地词库初始化好。
+程序用随包提供的本地 Core 与本地官方词库完成查词、翻译与审校，首次引导会顺带把本地词库初始化好。
 也可以切换到**远程模式**，连接你自托管的 Core HTTP API v1 服务器（服务器地址 + 设备令牌一步配对）。
 两种模式共用同一套工作台，可在程序内直接热切换；词典查找、方向判定以及翻译流水线不在客户端重新实现——
-单机模式委托给内嵌的共享 Core 引擎，远程模式通过 HTTP API 调用服务端同一套流水线。
+单机模式启动同目录下的 `core/wuwaterm-core.exe`，只监听本机回环地址的临时端口。切换到远程模式或退出后，客户端会关闭该进程。
+升级时将新版解压到新目录，保留原安装。程序不会替换独立安装的 Core，也不会把词库写进程序目录。
+可通过 `WUWATERM_CORE_EXECUTABLE` 指向已有兼容版本的可执行文件。未指定时，源码运行继续使用进程内引擎。
+编辑器的分段、格式核查和文档锚点在 GUI 进程内完成。
 
-这是独立的 Windows 产品仓库，不属于服务端 wheel，也不发布到包索引。单机模式内嵌的 Core 引擎与原生
-文本内核取自固定的 Core 发布版本（`core-lock.json` 锁定并按 SHA-256 校验的预编译 wheel），一并打进
+这是独立的 Windows 产品仓库，不属于服务端 wheel，也不发布到包索引。单机模式使用的 Core 与原生
+文本内核取自固定的 Core 发布版本（`core-lock.json` 锁定并按 SHA-256 校验的正式 ZIP 和 wheel），一并打进
 发布包；客户端自身不安装服务端翻译规则之外的任何词库，本地词库数据由程序在本机生成和维护（见「获取与运行」）。
 
 界面语言是中文,且只有中文。
@@ -40,9 +43,9 @@
 - **0.7.1**（#58、#59）：修复打开稿件后无改动保存丢失 `progress.current` 的问题。
 - **0.7.0**（#51–#55）：编辑正文时只让被改动波及的段落对应失效，撤销保留最近 50 步；两侧编辑器同步滚动、键盘导航、光标跟随、五种审校状态图标与底部状态栏；本机术语表「我的术语(参考)」（`wuwaterm-termbase-v1`）；稿件格式 `wuwaterm-manuscript-v5`、缺口配对 `segmentation-v1-gaps`、按需运行的格式与数字核查（`structure-check-v1`）以及单独列出的「可能是角色名的单字」（`ambiguous-mention-v1`）。
 
-`contracts/sources.json` 固定的契约源码现为 Core `a8588cc5`（`v0.28.0` 正式发布提交）与 Web `37a5640`（`package.json` 记为 `v0.14.0`）。`a8588cc5` 相对上一 pin `6b47a701` 只变更 Core 版本元数据（`0.27.0` → `0.28.0`）与 `docs/api/openapi.json` 的 `info.version`，`crates/` 与其余固定契约文件逐字节不变；`docs/api/openapi.json` 在 `6b47a701` 已为 `GET /v1/terms/localized` 增加 `match=candidates`（`localized-terms-candidates-v1`，按精确、前缀、包含三档返回带 `match_kind` 的候选项），并在 `CapabilitiesResponseBody` 的能力枚举里加入 `localized-terms-candidates-v1`；`/v1/*` 这组路径和下述 `api_version` 不变，也没有删除或改动在用的响应结构。共享 Rust 文本内核升到 `0.4.0`，新增字幕质量检查（`subtitle-qa-v1`）与双语校对表导出（`proofsheet-export-v1`）；`contracts/structured-formats-v1/qa_cases.json` 记录了这两项契约的黄金向量。内嵌 Core 引擎同时具备四语精确/候选查词、日文/韩文官方词面（`terms.db` schema 3）与 `long-doc-ledger-v1` 文档锚点。客户端仅在用户显式开启个人记忆发送（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考（这是客户端的发送预算：记忆参考至多 3 条、各侧至多 400 标量、合计至多 1200 标量）；文档锚点由当前稿件自身构成，随语境传输与能力开关发送；服务端未列出能力时自动剥离这三个字段。
+`contracts/sources.json` 固定 Core `db082ed2`（`v0.29.0`）与 Web `37a5640`。本地控制协议为 `local-v1`，共享文本内核为 `0.4.0`。客户端仅在用户显式开启个人记忆发送（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考（这是客户端的发送预算：记忆参考至多 3 条、各侧至多 400 标量、合计至多 1200 标量）；文档锚点由当前稿件自身构成，随语境传输与能力开关发送；服务端未列出能力时自动剥离这三个字段。
 
-单机直连模式不经过这组 HTTP 接口：查词、翻译与审校由内嵌的共享 Core 引擎在本机完成，只有需要模型的步骤会请求你在引导或设置里填写的 LLM 端点。远程模式下，这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
+单机直连模式通过本机 HTTP 接口查词、翻译与审校，只有需要模型的步骤会请求你在引导或设置里填写的 LLM 端点。远程模式下，这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
 `GET /v1/meta` 回复里的 `api_version` 字段。稿件审校还需要服务端支持 `review-v2`;语义审校和翻译
 上下文只在 `GET /v1/capabilities` 列出时使用。Web 稿件互通使用 `wuwaterm-manuscript-v1`,有语义
 数据时使用 `wuwaterm-manuscript-v2`;v2 稿件需要包含语义审校的 Web 版本才能打开。长稿件(任一侧
@@ -115,7 +118,7 @@ Get-FileHash .\WuwaTerm-0.20.0-windows-x64.zip -Algorithm SHA256
 
 以下为 0.20.0 的能力;0.3.0 及更早的客户端包不含稿件内语义审校、翻译上下文与分段审校,请以对应发布说明为准。
 
-- **两种运行模式**：单机直连模式（默认）用内嵌的共享 Core 引擎和 `%APPDATA%\WuwaTerm\data\` 下的本地词库在本机查词、翻译与审校，只把需要模型的步骤发往你自己填写的 LLM API；远程模式通过 HTTP API 连接自托管的 Core 服务器（下述 `POST /v1/*`、`GET /v1/*` 条目即远程模式的接口）。两种模式可在工作台内热切换，本地稿件与本机数据不随切换丢失。
+- **两种运行模式**：单机直连模式（默认）用随包提供的本地 Core 和 `%APPDATA%\WuwaTerm\data\` 下的本地词库在本机查词、翻译与审校，只把需要模型的步骤发往你自己填写的 LLM API；远程模式通过 HTTP API 连接自托管的 Core 服务器。两种模式可在工作台内热切换，本地稿件与本机数据不随切换丢失。
 
 - 通过共享的「词典优先」流水线翻译文本(`POST /v1/translations`),方向可自动判定,
   也可强制指定。
@@ -205,8 +208,7 @@ English / 日本語 / 한국어」则改走四语官方术语查词(`localized-t
 日文 / 韩文查询不会进入个人术语表,也不会回落中英结果。前缀与包含候选只作词面建议,只有精确命中
 (以及旧版没有 `match_kind` 的精确回执)会进入稿件的官方词冲突索引。
 
-官方词冲突检查在服务端声明 `official-term-collisions-v1` 时按整本官方词库回答(单机模式由内嵌 Core
-直接回答,远程模式走 `POST /v1/terms/official-collisions`);服务端未声明时只用当前稿件已见的官方术语。
+官方词冲突检查在服务端声明 `official-term-collisions-v1` 时按整本官方词库回答(发行包两种模式均走 `POST /v1/terms/official-collisions`);服务端未声明时只用当前稿件已见的官方术语。
 词库还没就绪,或冲突检查还没完成、失败时,统一操作都不会当作「无冲突」自动改稿。
 冲突结果按词库代次缓存:词库切换、改换服务地址或凭据时旧结果一律丢弃,不会拿一本词典的答案
 去检查另一本。
@@ -688,7 +690,7 @@ Windows 凭据,找到 WuwaTerm 条目并删除(每个服务器地址一条)。
 - `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：先从 `core-lock.json` 下载并校验预编译的 `wuwaterm` 与 manylinux 版 `_wuwaterm_text_kernel` wheel（无需 Rust 工具链），再检出固定的 Core、Web 源码并运行纯稿件与契约测试文件。
 - `Windows build and contracts`（`windows-build.yml`）：由 `core-wheels` 作业按 `core-lock.json` 下载并校验预编译的 Core 与 `win_amd64` 原生内核 wheel，随后并行运行 `test (1/2)` 与 `test (2/2)`（`windows-latest`、`uv sync --locked`、安装校验后的 Core wheel 与完整 `pytest` 套件）、`screenshots`（离屏工作台截图）、`package`（`uv build --no-cache` 与制品检查、`build.ps1` PyInstaller 打包、ZIP 校验与解压自检、构建残留检查），并由汇总门禁 `build and test` 确认全部通过。
 
-下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再按 `core-lock.json` 下载并校验预编译的匹配 `cp311-abi3-win_amd64` 原生内核 wheel 与嵌入式 Core wheel（两者锁定同一 Core 发布版本，当前为 Core `v0.28.0`、内核 `0.4.0`；固定 Core 提交见 `core-lock.json` 与 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `a8588cc54e2b0411b01f44ebfe9f4035765e65f3`；无需 Rust 工具链）：
+下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再按 `core-lock.json` 下载并校验预编译的匹配 `cp311-abi3-win_amd64` 原生内核 wheel 与Core Python wheel（两者锁定同一 Core 发布版本，当前为 Core `v0.29.0`、内核 `0.4.0`；固定 Core 提交见 `core-lock.json` 与 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `db082ed27e658dbaa5be2d4ce108192336e128b9`；无需 Rust 工具链）：
 
 ```powershell
 uv sync --locked --python 3.12 --extra dev --extra build
@@ -707,7 +709,7 @@ uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Ge
 pwsh -NoProfile -File .\build.ps1
 ```
 
-构建脚本用 PyInstaller 生成 `dist\WuwaTerm\WuwaTerm.exe`，核对图标资源并运行离屏自检（含 `_wuwaterm_text_kernel` 导入与 `SOURCE_COMMIT` 校验），通过后创建 `dist\WuwaTerm-<版本>-windows-x64.zip`。这些构建没有代码签名。`uv.lock` 固定依赖，但构建环境并非逐字节可复现。
+构建脚本用 PyInstaller 生成 `dist\WuwaTerm\WuwaTerm.exe`，按锁文件、正式版 manifest v2 和 SHA256SUMS 校验 Windows x64 ZIP 并解压到包内的 `core/`，核对图标资源并运行离屏自检（含 `_wuwaterm_text_kernel` 导入、`SOURCE_COMMIT` 校验、本地 Core 启动、空词库能力协商与退出），通过后创建 `dist\WuwaTerm-<版本>-windows-x64.zip`。这些构建没有代码签名。`uv.lock` 固定依赖，但构建环境并非逐字节可复现。
 
 复现单个失败的测试：`uv sync` 在仓库根目录创建 `.venv`，安装上述 `_wuwaterm_text_kernel` wheel 后，用其中的 Python 按节点名指定，只运行这一个测试。解释器和上面整套命令、CI 的 `windows-build.yml` 用的是同一个，例如：
 
@@ -715,7 +717,7 @@ pwsh -NoProfile -File .\build.ps1
 .venv\Scripts\python.exe -m pytest tests/test_manuscript.py::test_serializing_runtime_fields_never_exports_trust
 ```
 
-测试使用模拟 HTTP 和内存凭据存储，不访问真实服务或 Windows 凭据管理器。独立运行纯稿件文件测试无需 Qt 或 keyring（仍需已安装对应 Python 版本的 `_wuwaterm_text_kernel` wheel）：
+常规测试使用模拟 HTTP 和内存凭据存储。打包作业还会启动解压后的本地 Core，用合成词库验证导入、查词和切换，不调用模型。独立运行纯稿件文件测试无需 Qt 或 keyring（仍需已安装对应 Python 版本的 `_wuwaterm_text_kernel` wheel）：
 
 ```powershell
 python -m pip install pytest

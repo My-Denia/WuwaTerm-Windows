@@ -64,7 +64,7 @@ from PySide6.QtWidgets import (
 from .. import strings
 from ..api import ApiClient, TermsResult
 from ..errors import ERROR_CANCELLED, ERROR_LOCALIZED_TERMS_UNAVAILABLE, ClientError
-from ..local_core_client import LocalCoreClient
+from ..client_factory import DirectClient
 from ..localized_terms import (
     CAPABILITY_LOCALIZED_TERMS,
     CAPABILITY_LOCALIZED_TERMS_CANDIDATES,
@@ -802,7 +802,7 @@ class TermsView(QWidget):
         self.table.setRowCount(0)
         self._on_selection_changed()
         self._apply_request_id()
-        direct = isinstance(self._api_client, LocalCoreClient)
+        direct = isinstance(self._api_client, DirectClient)
         action = (
             (strings.ACTION_OPEN_DICTIONARY_SETTINGS, self._on_open_dictionary_settings)
             if direct and callable(self._on_open_dictionary_settings)
@@ -1585,7 +1585,7 @@ class TermsView(QWidget):
             actions.append((presentation.action_label, self._on_enter_token))
         if (
             exc.code == ERROR_LOCALIZED_TERMS_UNAVAILABLE
-            and isinstance(self._api_client, LocalCoreClient)
+            and isinstance(self._api_client, DirectClient)
             and callable(self._on_open_dictionary_settings)
         ):
             # The one action that can change this answer: retrying the same
@@ -1650,7 +1650,7 @@ class TermsView(QWidget):
         self._on_selection_changed()
         self._apply_request_id()
         if not self._api_client.is_configured:
-            if isinstance(self._api_client, LocalCoreClient):
+            if isinstance(self._api_client, DirectClient):
                 action = (
                     (strings.ACTION_OPEN_DICTIONARY_SETTINGS, self._on_open_dictionary_settings)
                     if callable(self._on_open_dictionary_settings)
@@ -1737,7 +1737,7 @@ class TermsView(QWidget):
         self.search_button.setEnabled(configured)
         unconfigured_tip = (
             strings.TOOLTIP_NEEDS_LOCAL_DICTIONARY
-            if isinstance(self._api_client, LocalCoreClient)
+            if isinstance(self._api_client, DirectClient)
             else strings.TOOLTIP_NEEDS_ENDPOINT
         )
         self.search_button.setToolTip("" if configured else unconfigured_tip)

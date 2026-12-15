@@ -49,7 +49,7 @@ import os
 import secrets
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -124,8 +124,7 @@ def bundled_core_executable() -> Path | None:
     """The Core runtime shipped next to this application, if any.
 
     The install layout is ``<InstallDir>/WuwaTerm/`` for the app plus a
-    read-only ``core/`` beside its executable; the formal Core bundle is not
-    released yet, so a build without it simply has none.
+    read-only ``core/`` beside its executable.
     """
     candidate = (
         Path(sys.executable).resolve().parent / CORE_DIR_NAME / CORE_EXECUTABLE_NAME
@@ -146,7 +145,7 @@ def managed_core_command() -> tuple[str, ...] | None:
     An explicit :data:`CORE_EXECUTABLE_ENV` wins, then the bundled runtime, and
     only in an unfrozen (source or wheel) install does the current interpreter
     run the ``wuwaterm.core_cli`` entry point. A frozen GUI executable cannot
-    run Core in-process, so a frozen build without a bundled runtime honestly
+    run Python modules with -m, so a frozen build without a bundled runtime honestly
     reports none rather than launching a second copy of the GUI.
     """
     override = os.environ.get(CORE_EXECUTABLE_ENV, "").strip()
@@ -165,9 +164,7 @@ def managed_core_command() -> tuple[str, ...] | None:
 def managed_core_data_dir() -> Path:
     """Where the managed Core keeps its revisions (``%APPDATA%/WuwaTerm/data``).
 
-    The same layout the in-process bootstrap already publishes to
-    (``active.json`` + ``revisions/<name>/``), so the two paths can share one
-    data directory while the switch between them is being built.
+    Both source and packaged builds use ``active.json`` + ``revisions/<name>/``.
     """
     return app_data_dir() / CORE_DATA_DIR_NAME
 
@@ -491,6 +488,7 @@ class CoreManager:
         translate_timeout: float | None = None,
         startup_timeout: float = DEFAULT_STARTUP_TIMEOUT,
         shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT,
+        on_exit: Callable[[], None] | None = None,
     ) -> None:
         self._data_dir = (
             Path(data_dir) if data_dir is not None else managed_core_data_dir()
@@ -503,6 +501,7 @@ class CoreManager:
         self._translate_timeout = translate_timeout
         self._startup_timeout = startup_timeout
         self._shutdown_timeout = shutdown_timeout
+        self._on_exit = on_exit
         self._process: asyncio.subprocess.Process | None = None
         self._client: ApiClient | None = None
         self._handshake: CoreHandshake | None = None
@@ -618,7 +617,7 @@ class CoreManager:
 
     # -- Start -------------------------------------------------------------
 
-    async def start(self) -> ApiClient:
+    async def start(self, *, llm_config: Mapping[str, Any] | None = None) -> ApiClient:
         """Launch Core, negotiate, and return the client bound to it.
 
         Raises :class:`CoreUnavailableError` when this build has no runtime,
@@ -639,6 +638,9 @@ class CoreManager:
             self._data_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise CoreManagerError("the Core data directory is not usable") from exc
+        if llm_config is not None:
+            self._llm_config = dict(llm_config)
+            self._provider_preset = self._llm_config.pop("provider_preset", None)
         self._stopping = False
         # A restart is a new process: nothing of the previous one survives.
         self._stderr_tail.clear()
@@ -648,6 +650,9 @@ class CoreManager:
         try:
             await self._spawn(command)
             client = await self._negotiate()
+            if not self.running:
+                await client.aclose()
+                raise CoreStartError("the managed Core exited during negotiation")
         except BaseException as exc:
             with contextlib.suppress(BaseException):
                 await self._terminate()
@@ -688,6 +693,8 @@ class CoreManager:
             cwd=str(self._data_dir),
             limit=HANDSHAKE_MAX_CHARS,
             creationflags=creationflags,
+            # A separately frozen executable must use its own Python runtime.
+            env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"},
         )
         process = self._process
         _bind_kill_on_close_job(process.pid)
@@ -850,6 +857,8 @@ class CoreManager:
         client = self._client
         if client is not None:
             client.set_dictionary_ready(False)
+            if self._on_exit is not None:
+                self._on_exit()
 
     # -- Operations --------------------------------------------------------
     #
@@ -1058,6 +1067,7 @@ class CoreManager:
         *,
         timeout: float = DEFAULT_DATA_SETTLE_TIMEOUT,
         poll: float = DATA_POLL_SECONDS,
+        on_status: Callable[[CoreDataStatus], None] | None = None,
     ) -> CoreDataStatus:
         """Poll until no update is running, bounded by ``timeout``.
 
@@ -1084,6 +1094,8 @@ class CoreManager:
                     ) from None
                 await asyncio.sleep(min(RATE_LIMIT_BACKOFF_SECONDS, remaining))
                 continue
+            if on_status is not None:
+                on_status(status)
             if not status.updating:
                 if status.state == "error":
                     raise CoreManagerError(

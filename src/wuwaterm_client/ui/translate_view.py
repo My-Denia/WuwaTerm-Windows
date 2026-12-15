@@ -46,7 +46,7 @@ from PySide6.QtWidgets import (
 from .. import knowledge, semantic, strings
 from ..api import ApiClient, TranslationResult
 from ..errors import ERROR_CANCELLED, ERROR_LLM_UNAVAILABLE, ClientError
-from ..local_core_client import LocalCoreClient
+from ..client_factory import DirectClient
 from .components import (
     ChevronComboBox,
     Banner,
@@ -689,7 +689,7 @@ class TranslateView(QWidget):
         self.translate_button.setEnabled(configured)
         unconfigured_tip = (
             strings.TOOLTIP_NEEDS_LOCAL_DICTIONARY
-            if isinstance(self._api_client, LocalCoreClient)
+            if isinstance(self._api_client, DirectClient)
             else strings.TOOLTIP_NEEDS_ENDPOINT
         )
         self.translate_button.setToolTip("" if configured else unconfigured_tip)
@@ -857,7 +857,7 @@ class TranslateView(QWidget):
         mark_field_invalid(self.input_edit, False)
         if (
             exc.code == ERROR_LLM_UNAVAILABLE
-            and isinstance(self._api_client, LocalCoreClient)
+            and isinstance(self._api_client, DirectClient)
             and not self._api_client.has_llm_configured()
         ):
             actions = (

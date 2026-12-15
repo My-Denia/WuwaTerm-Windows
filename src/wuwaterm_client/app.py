@@ -21,42 +21,44 @@ SELF_CHECK_FLAG = "--self-check"
 BASE_STYLE_NAME = "Fusion"
 
 
-def _self_check_direct_mode() -> None:
-    """Import and construct direct mode without a request or a credential.
-
-    A packaged build that is missing the embedded Core, one of its data
-    files, or a module the local client imports at start-up would otherwise
-    only fail on the owner's first translation. This touches no network and
-    no OS credential store: the dictionary service is pointed at a path that
-    does not exist, so it is simply unready, and no keyring call is made
-    until a request needs a model key.
-    """
+async def _self_check() -> None:
+    """Exercise the actual window, managed handshake and shutdown in isolation."""
+    import os
     import tempfile
     from pathlib import Path
 
-    import wuwaterm
-    from wuwaterm import cjk_span, knowledge_builder  # noqa: F401 - import check
+    from . import segmentation, structure
+    from .client_factory import create_dictionary_service
+    from .core_manager import CORE_EXECUTABLE_ENV
+    from .managed_client import ManagedClient
 
-    package_root = Path(wuwaterm.__file__).resolve().parent
-    for name in ("cjk_words.txt", "curated_aliases.json"):
-        if not (package_root / name).is_file():
-            raise RuntimeError(f"embedded Core data file is missing: {name}")
-
-    from .client_factory import create_api_client
-    from .config import ClientConfig
-    from .local_core_client import LocalCoreClient
-    from .services.dictionary_bootstrap import DictionaryBootstrapService
-
-    bootstrap = DictionaryBootstrapService(
-        data_dir=Path(tempfile.gettempdir()) / "wuwaterm-self-check"
-    )
-    client = create_api_client(ClientConfig(), bootstrap=bootstrap)
-    if not isinstance(client, LocalCoreClient):
-        raise RuntimeError("direct-mode self-check did not construct LocalCoreClient")
-    if client.is_configured:
-        raise RuntimeError("direct-mode self-check found an unexpected dictionary")
-    if client.current_origin is not None:
-        raise RuntimeError("direct mode must not expose a server origin")
+    if getattr(sys, "frozen", False):
+        # This one-shot process must prove the shipped runtime, even on a
+        # machine configured to use a different installation during normal use.
+        os.environ.pop(CORE_EXECUTABLE_ENV, None)
+    segmentation.verify_native_kernel()
+    structure.verify_native_structure_check()
+    with tempfile.TemporaryDirectory() as data:
+        config = ClientConfig()
+        service = create_dictionary_service(config, data_dir=Path(data))
+        window = MainWindow(config, dictionary_bootstrap=service)
+        client = window.api_client
+        try:
+            if getattr(sys, "frozen", False) and not isinstance(client, ManagedClient):
+                raise RuntimeError("packaged direct mode did not select managed Core")
+            if isinstance(client, ManagedClient):
+                await window.drain_closing_clients()
+                if not client.manager.running or client.manager.data_status is None:
+                    raise RuntimeError("bundled Core failed to start")
+                if "structure-check-v1" not in await client.get_capabilities():
+                    raise RuntimeError("Core cannot check document structure")
+            if client.is_configured or client.current_origin is not None:
+                raise RuntimeError("unexpected initial direct-mode state")
+        finally:
+            window.close()
+            await window.drain_closing_clients()
+        if isinstance(client, ManagedClient) and client.manager.running:
+            raise RuntimeError("bundled Core failed to stop")
 
 
 def run(argv: list[str] | None = None) -> int:
@@ -86,29 +88,17 @@ def run(argv: list[str] | None = None) -> int:
     loop = qasync.QEventLoop(app)
     asyncio.set_event_loop(loop)
 
-    window = MainWindow()
+    # Keep Qt dispatching subprocess pipe events until shutdown has drained.
+    app.setQuitOnLastWindowClosed(False)
 
-    if self_check:
-        # Start-up rehearsal for a packaged build: everything a normal start
-        # imports and constructs has now been imported and constructed, and
-        # nothing has been shown, no credential has been requested and no
-        # request has been sent. A frozen build that cannot import its own
-        # package, or is missing a Qt plugin, fails before this point, which
-        # is what makes the artifact testable without a human at the screen.
-        from . import segmentation, structure
-
-        segmentation.verify_native_kernel()
-        structure.verify_native_structure_check()
-        _self_check_direct_mode()
-        window.close()
-        loop.close()
-        return 0
-
-    window.show()
-
-    app_close_event = asyncio.Event()
-    app.aboutToQuit.connect(app_close_event.set)
+    async def session():
+        closed = asyncio.Event()
+        app.lastWindowClosed.connect(closed.set)
+        window = MainWindow()
+        window.show()
+        await closed.wait()
+        await window.drain_closing_clients()
 
     with loop:
-        loop.run_until_complete(app_close_event.wait())
+        loop.run_until_complete(_self_check() if self_check else session())
     return 0

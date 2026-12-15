@@ -33,7 +33,7 @@ from types import ModuleType
 from typing import Any
 
 from . import segmentation
-from .native_kernel_loader import compress_ranges
+from wuwaterm.native_kernel import compress_ranges
 from .segmentation import STATUS_READY, STATUS_UNTRANSLATED
 
 CAPABILITY_STRUCTURE_CHECK = "structure-check-v1"

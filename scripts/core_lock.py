@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Read, verify and download the pinned Core release wheels.
+"""Verify and stage the pinned Core runtime and editor wheels.
 
-``core-lock.json`` is the trust root for the embedded shared Core (``wuwaterm``)
+``core-lock.json`` is the trust root for the Windows runtime, Python wheel (``wuwaterm``)
 and the compiled native text kernel (``_wuwaterm_text_kernel``). It names exact
 GitHub Release assets and their SHA-256 digests; nothing here infers an artifact
 from "latest".
@@ -174,6 +174,13 @@ def validate_lock(lock: object, root: Path = ROOT) -> dict:
             f"invalid native kernel wheel SHA-256 for {platform}",
         )
         require(entry.get("url") == f"{base_url}/{expected_filename}", f"unexpected native kernel wheel URL for {platform}")
+    bundle = lock.get("windows_bundle")
+    require(isinstance(bundle, dict)
+            and bundle.get("filename") == f"wuwaterm-core-{version}-windows-x64.zip"
+            and bundle.get("entrypoint") == "wuwaterm-core.exe"
+            and HEX64.fullmatch(str(bundle.get("sha256"))) is not None
+            and type(bundle.get("size")) is int and 0 < bundle["size"] <= MAX_ASSET_BYTES,
+            "invalid Windows Core bundle")
     validate_local_pins(lock, root)
     return lock
 
@@ -301,6 +308,35 @@ def download_wheels(
     return [dest / asset["filename"] for asset in assets]
 
 
+def stage_windows_bundle(lock: dict, dest: Path, *, fetch=fetch_bytes) -> None:
+    """Publish only a complete runtime into a fresh build directory."""
+    require(not dest.exists(), "refusing to replace an installed Core")
+    base = lock["url"].rsplit("/", 1)[0]
+    bundle = lock["windows_bundle"]
+    name = bundle["filename"]
+    manifest = json.loads(fetch(f"{base}/release-manifest.json"))
+    require(manifest.get("manifest_version") == 2 and manifest.get("dry_run") is False
+            and all(manifest.get(k) == lock[k] for k in ("tag", "version", "source_commit"))
+            and manifest["core_bundles"]["windows-x64"] == bundle
+            and manifest["api_protocol"]["local_control_version"] == "local-v1",
+            "Core manifest does not match the Windows lock")
+    sums = fetch(f"{base}/SHA256SUMS").decode().splitlines()
+    require([line.split() for line in sums if line.split()[-1:] == [name]]
+            == [[bundle["sha256"], name]], "Windows Core checksum mismatch")
+    data = fetch(f"{base}/{name}")
+    require(len(data) == bundle["size"] and hashlib.sha256(data).hexdigest() == bundle["sha256"],
+            "Windows Core ZIP mismatch")
+    with tempfile.TemporaryDirectory(dir=dest.parent) as temp, ZipFile(BytesIO(data)) as archive:
+        archive.extractall(temp)
+        root = Path(temp) / "wuwaterm-core"
+        require((root / bundle["entrypoint"]).is_file(), "missing Core executable")
+        inner = json.loads((root / "core-manifest.json").read_bytes())
+        require(inner["platform"] == "windows-x64" and inner["entrypoint"] == bundle["entrypoint"]
+                and all(inner[k] == manifest[k] for k in ("version", "source_commit", "api_protocol", "data_contract")),
+                "bundled Core manifest differs from the release")
+        root.rename(dest)
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--check", action="store_true", help="verify the lock matches the repository pins")
@@ -311,6 +347,8 @@ def parser() -> argparse.ArgumentParser:
     download.add_argument("--dest", type=Path, required=True)
     download.add_argument("--reuse-verified", action="store_true", help="verify and reuse wheels already present in --dest")
     download.add_argument("--lock", type=Path, default=argparse.SUPPRESS)
+    stage = subparsers.add_parser("stage-windows", help="verify and stage the official runtime")
+    stage.add_argument("--dest", type=Path, required=True)
     return p
 
 
@@ -318,12 +356,14 @@ def main(argv: list[str] | None = None) -> int:
     p = parser()
     args = p.parse_args(argv)
     if args.check and args.command is not None:
-        p.error("--check cannot be combined with download")
-    if not args.check and args.command != "download":
-        p.error("specify --check or download")
+        p.error("--check cannot be combined with a staging command")
+    if not args.check and args.command is None:
+        p.error("specify --check, download or stage-windows")
     try:
         lock = load_lock(args.lock)
-        if args.command == "download":
+        if args.command == "stage-windows":
+            stage_windows_bundle(lock, args.dest)
+        elif args.command == "download":
             paths = download_wheels(lock, args.platform, args.dest, reuse_verified=args.reuse_verified)
             print("Verified Core wheels: " + ", ".join(path.name for path in paths))
         else:

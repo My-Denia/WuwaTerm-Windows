@@ -1,0 +1,325 @@
+"""Desktop lifetime and dictionary UI adapter for the bundled Core."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import dataclasses
+from functools import wraps
+from pathlib import Path
+
+from .api import ApiClient
+from .config import ClientConfig, usable_base_url
+from .core_manager import (
+    CoreDataStatus,
+    CoreManager,
+    CoreManagerError,
+    _valid_revision_name,
+)
+from .credentials import CredentialStoreUnavailable, credential_origin, read_llm_api_key
+from .errors import ERROR_OFFLINE, ClientError
+from .official_collisions import OfficialCollisionSource
+from .services.dictionary_bootstrap import (
+    STATE_DOWNLOADING,
+    STATE_ERROR,
+    DictionaryBootstrapService,
+    DictionaryImportError,
+    DictionarySnapshot,
+    _UNSET,
+)
+
+
+class ManagedDictionary(DictionaryBootstrapService):
+    """One status feed for the window and both dialogs, across mode changes."""
+
+    owner: ManagedClient | None = None
+    retiring: asyncio.Event | None = None
+
+    def _read_active(self) -> DictionarySnapshot:
+        # Only the child can say whether it can serve an existing revision.
+        return DictionarySnapshot()
+
+    def publish(self, status: CoreDataStatus) -> None:
+        rev = status.revision
+        if rev is not None and not _valid_revision_name(rev):
+            raise CoreManagerError("invalid revision")
+        progress = status.progress or {}
+        self._report(
+            status.state,
+            revision=rev,
+            terms_db=self.terms_db_path(rev) if rev and status.terms_ready else None,
+            knowledge_db=self.knowledge_db_path(rev)
+            if rev and status.knowledge_ready
+            else None,
+            source_game_version=status.source_game_version,
+            pinned_commit=status.pinned_commit,
+            error=status.error,
+        )
+
+        if status.state == STATE_DOWNLOADING and "total_files" in progress:
+            self._download_progress(
+                progress.get("completed_files", 0),
+                progress["total_files"],
+                progress.get("downloaded_bytes", 0),
+            )
+
+    def fail(self, message: str) -> None:
+        self._report(
+            **dataclasses.asdict(
+                dataclasses.replace(self.snapshot(), state=STATE_ERROR, error=message)
+            )
+        )
+
+    def is_updating(self) -> bool:
+        return self.owner is not None and self.owner.update_task is not None
+
+    def cancel_update(self) -> bool:
+        if not self.is_updating():
+            return False
+        self.owner.cancel_requested = True
+        return True
+
+    async def update(
+        self, *, force=False, base_url_prefix=_UNSET
+    ) -> DictionarySnapshot:
+        owner = self.owner
+        if owner is None:
+            self.fail("请先切换到单机模式。")
+            return self.snapshot()
+        if owner.update_task is None:
+            prefix = (
+                self.base_url_prefix if base_url_prefix is _UNSET else base_url_prefix
+            )
+            owner.cancel_requested = False
+            owner.update_task = asyncio.create_task(owner.update(force, prefix))
+        owner.waiters += 1
+        try:
+            await asyncio.shield(owner.update_task)
+        finally:
+            owner.waiters -= 1
+            if not owner.waiters and owner.update_task is not None:
+                owner.cancel_requested = True
+        return self.snapshot()
+
+    async def import_terms_db(self, source: Path) -> DictionarySnapshot:
+        owner = self.owner
+        if owner is None:
+            raise DictionaryImportError("请先切换到单机模式。")
+        try:
+            await owner.connect()
+            status = await owner.manager.import_dictionary(
+                source.resolve(), protected_revisions=None
+            )
+            owner.publish(status)
+        except (ClientError, CoreManagerError):
+            raise DictionaryImportError("本地 Core 无法导入该词库。") from None
+        return self.snapshot()
+
+
+def _model_settings(config: ClientConfig) -> dict:
+    url = config.llm_base_url
+    origin = credential_origin(url) if url and usable_base_url(url) else None
+    key = None
+    if origin and config.llm_model:
+        with contextlib.suppress(CredentialStoreUnavailable):
+            key = read_llm_api_key(origin=origin)
+    return dict(
+        base_url=url if key else "",
+        model=config.llm_model if key else "",
+        api_key=key or "",
+        provider_preset=config.llm_provider_preset or "",
+        timeout_seconds=min(config.translate_timeout_seconds, 300),
+    )
+
+
+def _forward(method):
+    """Preserve API signatures used by the workbench's feature negotiation."""
+
+    @wraps(method)
+    async def request(self, *args, **kwargs):
+        client = await self.connect()
+        return await method(client, *args, **kwargs)
+
+    return request
+
+
+class ManagedClient:
+    """A stable workbench handle. Never expose the ephemeral device origin."""
+
+    current_origin = None
+
+    def __init__(self, config: ClientConfig, bootstrap: ManagedDictionary):
+        self.config = config
+        self.bootstrap = bootstrap
+        self.manager = CoreManager(
+            data_dir=bootstrap.data_dir,
+            on_exit=self._offline,
+            request_timeout=config.request_timeout_seconds,
+            translate_timeout=config.translate_timeout_seconds,
+        )
+        self._lock = asyncio.Lock()
+        self._previous = bootstrap.retiring
+        self._stopped = asyncio.Event()
+        self._generation = 0
+        self._applied = -1
+        self._configured = False
+        self.update_task: asyncio.Task | None = None
+        self.waiters = 0
+        self.cancel_requested = False
+        bootstrap.owner = self
+
+    @property
+    def active(self):
+        return self.bootstrap.owner is self
+
+    @property
+    def is_configured(self):
+        return (
+            self.active
+            and self.manager.running
+            and self.bootstrap.snapshot().terms_ready
+        )
+
+    def has_llm_configured(self):
+        return self.active and self._configured
+
+    def _offline(self):
+        if self.active:
+            self._configured = False
+            self.bootstrap._report(
+                STATE_ERROR, error="本地 Core 已断开，请在词库设置中重试。"
+            )
+
+    def publish(self, status):
+        if self.active and self.manager.running:
+            self.bootstrap.publish(status)
+
+    async def connect(self) -> ApiClient:
+        if self._previous is not None:
+            await self._previous.wait()
+        async with self._lock:
+            if not self.active:
+                raise ClientError(ERROR_OFFLINE)
+            try:
+                if not self.manager.running:
+                    # Re-read the vault on every launch. A cleared key must
+                    # never be replayed from the previous child's bootstrap.
+                    generation = self._generation
+                    fields = await asyncio.to_thread(_model_settings, self.config)
+                    if not self.active:
+                        raise ClientError(ERROR_OFFLINE)
+                    await self.manager.start(llm_config=fields)
+                    self._configured = bool(fields["api_key"])
+                    self._applied = generation
+                    if self._applied == self._generation:
+                        self.publish(self.manager.data_status)
+                while self.active and self._applied != self._generation:
+                    generation = self._generation
+                    fields = await asyncio.to_thread(_model_settings, self.config)
+                    if generation != self._generation or not self.active:
+                        continue
+                    result = await self.manager.update_llm_config(**fields)
+                    self._configured = result["configured"]
+                    self._applied = generation
+                    if self._applied == self._generation:
+                        self.publish(self.manager.data_status)
+            except (CoreManagerError, ClientError):
+                self._offline()
+                raise ClientError(ERROR_OFFLINE) from None
+            if not self.active or not self.manager.running:
+                raise ClientError(ERROR_OFFLINE)
+            client = self.manager.client
+            client.update_timeouts(
+                self.config.request_timeout_seconds,
+                self.config.translate_timeout_seconds,
+            )
+            return client
+
+    async def start(self):
+        with contextlib.suppress(ClientError):
+            await self.connect()
+
+    def invalidate_runtime(self, config):
+        self.config = config
+        self._generation += 1
+        self._configured = False
+        return asyncio.ensure_future(self.start())
+
+    def update_timeouts(self, timeout, translate_timeout):
+        if (timeout, translate_timeout) != (
+            self.config.request_timeout_seconds,
+            self.config.translate_timeout_seconds,
+        ):
+            return self.invalidate_runtime(
+                dataclasses.replace(
+                    self.config,
+                    request_timeout_seconds=timeout,
+                    translate_timeout_seconds=translate_timeout,
+                )
+            )
+
+    def official_collision_source(self):
+        if not self.is_configured:
+            return OfficialCollisionSource(scope="dictionary", ready=False)
+        return self.manager.client.official_collision_source()
+
+    get_meta = _forward(ApiClient.get_meta)
+    get_dictionary = _forward(ApiClient.get_dictionary)
+    get_capabilities = _forward(ApiClient.get_capabilities)
+    lookup_terms = _forward(ApiClient.lookup_terms)
+    lookup_localized_terms = _forward(ApiClient.lookup_localized_terms)
+    lookup_official_collisions = _forward(ApiClient.lookup_official_collisions)
+    query_knowledge = _forward(ApiClient.query_knowledge)
+    translate = _forward(ApiClient.translate)
+    review_pair = _forward(ApiClient.review_pair)
+    structure_check = _forward(ApiClient.structure_check)
+    semantic_review = _forward(ApiClient.semantic_review)
+    review_targets = _forward(ApiClient.review_targets)
+    review_repair_preview = _forward(ApiClient.review_repair_preview)
+
+    async def update(self, force, prefix):
+        try:
+            await self.connect()
+            # A 409 means another update is already running. Join its status feed.
+            await self.manager.request_dictionary_update(
+                force=force, base_url_prefix=prefix, protected_revisions=None
+            )
+
+            def progress(status):
+                self.publish(status)
+                if self.cancel_requested and status.updating:
+                    raise _CancelUpdate
+
+            try:
+                await self.manager.wait_until_data_settles(on_status=progress)
+            except _CancelUpdate:
+                await self.manager.cancel_dictionary_update()
+                await self.manager.wait_until_data_settles(on_status=self.publish)
+        except (ClientError, CoreManagerError):
+            if self.active and self.bootstrap.snapshot().state != STATE_ERROR:
+                self.bootstrap.fail("本地词库更新失败，请重试。")
+        finally:
+            self.update_task = None
+
+    def detach(self):
+        if self.active:
+            self.bootstrap.owner = None
+            self.bootstrap.retiring = self._stopped
+            self.bootstrap._store_snapshot(DictionarySnapshot())
+
+    async def aclose(self):
+        self.detach()
+        if self.update_task is not None:
+            self.update_task.cancel()
+            await asyncio.gather(self.update_task, return_exceptions=True)
+        try:
+            if self._previous is not None:
+                await self._previous.wait()
+            async with self._lock:
+                await self.manager.stop()
+        finally:
+            self._stopped.set()
+
+
+class _CancelUpdate(Exception):
+    pass

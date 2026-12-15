@@ -36,7 +36,7 @@ from ..credentials import (
     read_token,
 )
 from ..errors import ClientError
-from ..local_core_client import LocalCoreClient
+from ..client_factory import DirectClient
 from . import error_presentation
 from .components import (
     Banner,
@@ -212,7 +212,7 @@ class StatusView(QWidget):
         """
         self.refresh_button.setFocus()
 
-    def set_api_client(self, api_client: ApiClient | LocalCoreClient) -> None:
+    def set_api_client(self, api_client: ApiClient | DirectClient) -> None:
         """Replace the active client during a direct/remote hot switch."""
         self._api_client = api_client
         self._refresh_credential_labels()
@@ -317,7 +317,7 @@ class StatusView(QWidget):
         else:
             apply_credential_backend(self.keyring_backend_value, backend)
         try:
-            if isinstance(self._api_client, LocalCoreClient):
+            if isinstance(self._api_client, DirectClient):
                 if not backend_ok:
                     raise CredentialStoreUnavailable("keyring backend unavailable")
                 llm_url = self._api_client.config.llm_base_url
@@ -352,7 +352,7 @@ class StatusView(QWidget):
         self.refresh_button.setEnabled(configured and not busy_manual)
         unconfigured_tip = (
             strings.TOOLTIP_NEEDS_LOCAL_DICTIONARY
-            if isinstance(self._api_client, LocalCoreClient)
+            if isinstance(self._api_client, DirectClient)
             else strings.TOOLTIP_NEEDS_ENDPOINT
         )
         self.refresh_button.setToolTip("" if configured else unconfigured_tip)
@@ -365,7 +365,7 @@ class StatusView(QWidget):
             self._service_card.setVisible(True)
             return
         if not self._api_client.is_configured:
-            if isinstance(self._api_client, LocalCoreClient):
+            if isinstance(self._api_client, DirectClient):
                 action = (
                     (strings.ACTION_OPEN_DICTIONARY_SETTINGS, self._on_open_dictionary_settings)
                     if callable(self._on_open_dictionary_settings)

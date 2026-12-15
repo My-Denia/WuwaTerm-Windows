@@ -2,9 +2,9 @@
 
 Delegates segmentation, bilingual pairing, gap-tolerant pairing, text span
 primitives, and UTF-16 coordinate conversion to the shared Core Rust PyO3
-extension built from pinned commit ``a8588cc54e2b0411b01f44ebfe9f4035765e65f3``.
+extension built from pinned commit ``db082ed27e658dbaa5be2d4ce108192336e128b9``.
 The extension is loaded, and its frozen ``isdigit()`` table aligned with the
-running Python, by :mod:`wuwaterm_client.native_kernel_loader`; this module
+running Python, by :mod:`wuwaterm.native_kernel`; this module
 only pins which build it must be. All offsets are Unicode scalar
 indices; convert UTF-16 code-unit offsets with ``utf16_index`` /
 ``scalar_index``.
@@ -15,9 +15,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from .native_kernel_loader import require_native_module
+from wuwaterm.native_kernel import require_native_module
 
-KERNEL_SOURCE_COMMIT = "a8588cc54e2b0411b01f44ebfe9f4035765e65f3"
+KERNEL_SOURCE_COMMIT = "db082ed27e658dbaa5be2d4ce108192336e128b9"
 EXPECTED_KERNEL_VERSION = "0.4.0"
 
 SEGMENTATION_VERSION = "segmentation-v1"
