@@ -170,7 +170,7 @@ def test_invalid_windows_release_never_publishes_a_runtime(tmp_path, make_window
     assert _stage(lock, checksums, dest) == ["release-manifest.json", "SHA256SUMS"]
 
     # A different but valid ZIP of the same length is rejected by its digest.
-    other = make_windows_core_release(inner_version="1.2.4")
+    other = make_windows_core_release(executable=b"MY")
     assert len(other.data) == len(release.data)
     tampered = dict(release.files)
     tampered[release.name] = other.data

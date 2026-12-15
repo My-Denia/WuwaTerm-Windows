@@ -156,7 +156,7 @@ def make_windows_core_release():
     manifest inside the ZIP: the archive stays a valid bundle, but its
     identity no longer matches the release document.
     """
-    def build(inner_version: str = _CORE_BUNDLE_VERSION):
+    def build(inner_version: str = _CORE_BUNDLE_VERSION, *, executable: bytes = b"MZ"):
         inner = {
             "format": "wuwaterm-core-bundle-v1",
             "version": inner_version,
@@ -168,7 +168,7 @@ def make_windows_core_release():
         }
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w") as archive:
-            archive.writestr("wuwaterm-core/wuwaterm-core.exe", b"MZ")
+            archive.writestr("wuwaterm-core/wuwaterm-core.exe", executable)
             archive.writestr("wuwaterm-core/core-manifest.json", json.dumps(inner))
         data = buffer.getvalue()
         name = f"wuwaterm-core-{_CORE_BUNDLE_VERSION}-windows-x64.zip"
