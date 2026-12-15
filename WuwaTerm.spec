@@ -80,6 +80,7 @@ ENTRY_POINT = CLIENT_ROOT / "main.py"
 RESOURCES_DIR = SRC_ROOT / "wuwaterm_client" / "resources"
 RESOURCES_TARGET = "resources"
 RESOURCE_FILES = (
+    "app.ico",
     "theme_light.qss",
     "theme_dark.qss",
 )
@@ -222,6 +223,7 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     version=str(VERSION_INFO_FILE),
+    icon=str(RESOURCES_DIR / "app.ico"),
 )
 
 coll = COLLECT(

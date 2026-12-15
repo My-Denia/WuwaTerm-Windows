@@ -108,8 +108,8 @@ def test_unreadable_credential_state_is_unknown(qapp, monkeypatch):
     monkeypatch.setattr(settings_dialog, "read_token", unavailable)
     monkeypatch.setattr(status_view, "active_backend_name", unavailable)
     monkeypatch.setattr(settings_dialog, "active_backend_name", unavailable)
-    window = MainWindow(ClientConfig())
-    dialog = SettingsDialog(ClientConfig())
+    window = MainWindow(ClientConfig(mode="remote"))
+    dialog = SettingsDialog(ClientConfig(mode="remote"))
     assert window.status_view.credential_status_value.text() == strings.SETTINGS_TOKEN_STATUS_UNKNOWN
     assert dialog.credential_status_label.text() == strings.SETTINGS_TOKEN_STATUS_UNKNOWN
     assert window.status_view.keyring_backend_value.text() == strings.STATUS_UNKNOWN_VALUE
@@ -209,6 +209,9 @@ def test_small_settings_switch_categories_and_keep_decisions_reachable(qapp):
     qapp.processEvents()
     assert dialog.size().width() <= 500 and dialog.size().height() <= 350
     assert dialog.category_combo.isVisibleTo(dialog)
+    assert dialog.category_combo.findData(2) == -1
+    dialog.category_combo.setCurrentIndex(1)
+    dialog.mode_remote_radio.click()
     dialog.category_combo.setCurrentIndex(2)
     assert dialog.enter_token_button.isVisibleTo(dialog)
     assert dialog.scroll_area.verticalScrollBar().maximum() >= 0

@@ -2037,23 +2037,25 @@ def test_save_as_button_uses_distinct_save_all_icon(qapp) -> None:
 
 
 def test_primary_cta_switches_by_manuscript_state(qapp) -> None:
+    from wuwaterm_client import strings
+
     view = ManuscriptView(ApiClient(None))
     try:
-        assert view.review_button.objectName() == "primaryButton"
-        assert view.translate_button.objectName() == "commandButton"
-        assert view.translate_button.text() == ""
+        assert view.translate_button.objectName() == "primaryButton"
+        assert view.review_button.objectName() == "commandButton"
+        assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
 
         install(view, "今汐", "")
         assert view.translate_button.objectName() == "primaryButton"
         assert view.translate_button.property("iconColor") == "accent-fg"
         assert view.review_button.objectName() == "commandButton"
-        assert view.translate_button.text() == ""
+        assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
 
         install(view, "今汐", "Jinhsi")
         assert view.review_button.objectName() == "primaryButton"
         assert view.translate_button.objectName() == "commandButton"
         assert view.translate_button.property("iconColor") == ""
-        assert view.translate_button.text() == ""
+        assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
     finally:
         view.close()
 

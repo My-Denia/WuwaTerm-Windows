@@ -215,6 +215,7 @@ class Banner(QFrame):
         id_row.addStretch(1)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 5, 12, 5)
         layout.setSpacing(4)
         layout.addLayout(top_row)
         layout.addWidget(self._request_id_row)
