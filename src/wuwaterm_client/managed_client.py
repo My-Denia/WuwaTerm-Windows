@@ -310,25 +310,31 @@ class ManagedClient:
             return client
 
     async def _start_core(self, fields: dict) -> bool:
-        """Start this session's Core, trialling a downloaded runtime first.
+        """Start this session's Core, trialling a pending version only once.
 
-        A selected runtime starts WITHOUT model configuration. Only after its
-        handshake names the expected version and the existing dictionary
-        revisions are still ready (an empty dictionary may bootstrap) is the
-        model configuration sent. A runtime that fails is stopped before the
-        built-in starts, and the fallback is recorded so the next start does
-        not retry a Core that already proved unusable.
+        A pending runtime starts WITHOUT model configuration. Only after its
+        handshake names that version and the existing dictionary revisions
+        are still ready (an empty dictionary may bootstrap) is it promoted
+        and the model configuration sent. A failed trial stops the child
+        first, records why, and continues on the restored confirmed runtime
+        (or the built-in). Later starts and reconnects reuse the session's
+        choice.
         """
         choice = core_updates.session_runtime()
         override = os.environ.get(CORE_EXECUTABLE_ENV, "").strip()
-        if choice.origin != "selected" or choice.executable is None or override:
-            await self.manager.start(llm_config=fields)
+        command = (
+            (str(choice.executable),)
+            if choice.origin == "selected" and choice.executable is not None
+            else None
+        )
+        trial = core_updates.session_trial_version()
+        if trial is None or choice.origin != "selected" or choice.version != trial or override:
+            await self.manager.start(llm_config=fields, command=command)
             return bool(fields["api_key"])
-        version = choice.version or ""
         # Read the floor BEFORE the child can change active.json.
         floor = core_updates.readiness_floor(self.bootstrap.data_dir)
         try:
-            await self.manager.start(llm_config={}, command=(str(choice.executable),))
+            await self.manager.start(llm_config={}, command=command)
             status = self.manager.data_status
             problem = core_updates.trial_problem(
                 expected_version=choice.version,
@@ -345,13 +351,25 @@ class ManagedClient:
             )
             if problem is not None:
                 raise CoreManagerError(problem)
-        except (CoreManagerError, ClientError):
-            # Retire the failed runtime before the built-in can start.
+        except asyncio.CancelledError:
+            # Shutdown is not a verdict on the version: leave it pending so
+            # the next launch can trial it again.
             await self.manager.stop()
-            with contextlib.suppress(OSError):
-                core_updates.fallback_to_builtin(version)
-            await self.manager.start(llm_config=fields)
+            raise
+        except (CoreManagerError, ClientError) as exc:
+            # Retire the failed runtime before anything else can start.
+            await self.manager.stop()
+            restored = core_updates.trial_failed(str(exc) or "the Core failed to start")
+            await self.manager.start(
+                llm_config=fields,
+                command=(
+                    (str(restored.executable),)
+                    if restored.origin == "selected" and restored.executable is not None
+                    else None
+                ),
+            )
             return bool(fields["api_key"])
+        core_updates.trial_succeeded()
         result = await self.manager.update_llm_config(**fields)
         return result["configured"]
 

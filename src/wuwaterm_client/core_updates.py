@@ -2,18 +2,26 @@
 
 The Core executable ships beside ``WuwaTerm.exe``, but it can also be updated
 independently of the GUI: one verified release bundle per version directory
-under the per-user app data, and one small record naming the version this
-profile wants. This module owns that choice and its trust chain; starting the
-process stays in :mod:`~wuwaterm_client.core_manager`.
+under the per-machine app data, and one small record describing the choice.
+This module owns that choice and its trust chain; starting the process stays
+in :mod:`~wuwaterm_client.core_manager`.
+
+The record separates a CONFIRMED runtime from a PENDING one. Installing a
+version only writes ``pending``; the next start trials it once, and only a
+trial that passes is promoted to ``confirmed``. A failed trial is dropped,
+recorded with its reason, and the session continues on the confirmed runtime
+(or the built-in). Every record change is a short read-modify-write under a
+file lock, and each step re-checks the record it changes, so one instance's
+stale failure cannot erase another instance's newer choice.
 
 What a choice has to survive, in order:
 
 * the release is an official stable Core tag (``vX.Y.Z``; never ``web-v*``, a
-  draft or a prerelease);
+  draft or a prerelease) and has the Windows ZIP, manifest and checksums;
 * its ``release-manifest.json`` speaks this client's ``v1`` API and
   ``local-v1`` control surface;
-* its data contract overlaps the built-in Core's in both directions, so
-  neither runtime is locked out of the dictionary the other wrote;
+* its data contract can read what the built-in writes and the built-in can
+  read what it writes, for the dictionary schema AND the knowledge builder;
 * the download is bounded by the fetcher, not by the size the manifest
   claims;
 * the bundle is verified by :mod:`~wuwaterm_client.core_bundle` and staged in
@@ -21,21 +29,21 @@ What a choice has to survive, in order:
 * the record is replaced atomically, and only after all of the above.
 
 The process keeps the first choice of its session: a reconnect or a mode
-switch reuses it, and installing a version only changes what the NEXT start
-runs. A selected version that fails its cold-start trial is retired first and
-then replaced by the built-in, which is recorded so the next start does not
-retry it.
+switch reuses it, and installing, restoring or rolling back only changes what
+the NEXT start does.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 import json
 import os
 import re
 import sys
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -43,7 +51,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .api import SUPPORTED_API_VERSIONS
-from .config import app_data_dir
+from .config import APP_DIR_NAME, app_data_dir
 from .core_bundle import (
     MAX_BUNDLE_BYTES,
     WINDOWS_ENTRYPOINT,
@@ -62,8 +70,15 @@ DOWNLOAD_ROOT = f"https://github.com/{REPOSITORY}/releases/download"
 CORE_DIR_NAME = "core"
 VERSIONS_DIR_NAME = "core-versions"
 SELECTION_FILE_NAME = "core-selection.json"
-SELECTION_SCHEMA = 1
+SELECTION_LOCK_NAME = "core-selection.lock"
+SELECTION_SCHEMA = 2
+MAX_FAILURES = 4
+MAX_REASON_CHARS = 300
 INNER_MANIFEST_NAME = "core-manifest.json"
+# The same variable core_manager reads. It is repeated here rather than
+# imported because core_updates must stay importable without the process
+# module, and the owner-facing meaning is identical.
+CORE_EXECUTABLE_ENV = "WUWATERM_CORE_EXECUTABLE"
 _VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
 _STABLE_TAG = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)\Z")
 _PROTOCOL = re.compile(r"v([0-9]+)\Z")
@@ -85,6 +100,14 @@ class _SafeRedirect(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _accept_header(url: str) -> str:
+    # The GitHub API rejects application/octet-stream for its JSON listing
+    # (HTTP 415); release assets are binary.
+    if urlsplit(url).hostname == "api.github.com":
+        return "application/vnd.github+json"
+    return "application/octet-stream"
+
+
 def fetch_bytes(url: str, *, limit: int = MAX_BUNDLE_BYTES, timeout: float = 30.0) -> bytes:
     """Fetch one public HTTPS asset, reading at most ``limit`` bytes.
 
@@ -96,7 +119,7 @@ def fetch_bytes(url: str, *, limit: int = MAX_BUNDLE_BYTES, timeout: float = 30.
     request = Request(
         url,
         headers={
-            "Accept": "application/octet-stream",
+            "Accept": _accept_header(url),
             "User-Agent": "wuwaterm-client-core-updates/1",
         },
     )
@@ -135,11 +158,21 @@ class CoreIdentity:
 
 
 @dataclass(frozen=True)
-class CoreSelection:
-    """The recorded choice: ``version=None`` means the bundled runtime."""
+class CoreFailure:
+    """One runtime that failed to start, and why."""
 
-    version: str | None = None
+    version: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class CoreSelection:
+    """The recorded choice, split into what runs and what is only planned."""
+
+    confirmed: str | None = None
     previous: str | None = None
+    pending: str | None = None
+    failed: tuple[CoreFailure, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -150,6 +183,8 @@ class CoreUpdateState:
     selected_version: str | None
     previous_version: str | None
     installed_versions: tuple[str, ...]
+    pending_version: str | None = None
+    last_failure: CoreFailure | None = None
 
 
 def _version_key(version: str) -> tuple[int, ...]:
@@ -162,12 +197,24 @@ def release_base_url(version: str) -> str:
     return f"{DOWNLOAD_ROOT}/v{version}"
 
 
+def _release_asset_names(item: Mapping[str, object], version: str) -> set[str]:
+    assets = item.get("assets")
+    if not isinstance(assets, list):
+        return set()
+    names = set()
+    for asset in assets:
+        if isinstance(asset, Mapping) and isinstance(asset.get("name"), str):
+            names.add(asset["name"])
+    return names
+
+
 def stable_versions(payload: bytes | str) -> tuple[CoreVersion, ...]:
-    """Stable Core releases in ``payload``, newest first.
+    """Stable, complete Core releases in ``payload``, newest first.
 
     A GitHub release listing mixes Core and Web tags and includes drafts and
     prereleases. Only ``vX.Y.Z`` with both flags false is a Core release this
-    client may offer; ``web-v*`` never matches the tag shape.
+    client may offer, and only when the Windows ZIP, the release manifest and
+    SHA256SUMS are actually attached - a tag alone is not a downloadable Core.
     """
     try:
         document = json.loads(payload)
@@ -188,6 +235,13 @@ def stable_versions(payload: bytes | str) -> tuple[CoreVersion, ...]:
         if match is None:
             continue
         version = ".".join(match.groups())
+        required = {
+            f"wuwaterm-core-{version}-windows-x64.zip",
+            "release-manifest.json",
+            "SHA256SUMS",
+        }
+        if not required <= _release_asset_names(item, version):
+            continue
         found.setdefault(version, CoreVersion(version=version, tag=tag))
     return tuple(found[version] for version in sorted(found, key=_version_key, reverse=True))
 
@@ -198,6 +252,19 @@ def stable_versions(payload: bytes | str) -> tuple[CoreVersion, ...]:
 def install_dir() -> Path:
     """The directory holding the GUI executable and its bundled ``core/``."""
     return Path(sys.executable).resolve().parent
+
+
+def local_app_dir() -> Path:
+    """Per-machine storage for Core binaries and their choice.
+
+    ``%LOCALAPPDATA%`` is the non-roaming profile: a 20 MiB runtime per version
+    does not belong in a roaming profile, and neither does a record that points
+    into it. Settings stay in :func:`~wuwaterm_client.config.app_data_dir`.
+    """
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        return Path(local) / APP_DIR_NAME
+    return app_data_dir()
 
 
 def builtin_runtime_dir(install_root: Path | None = None) -> Path:
@@ -265,37 +332,43 @@ def _schema_range(contract: Mapping[str, object]) -> tuple[int, int] | None:
     return readable, terms
 
 
-def data_ranges_overlap(first: Mapping[str, object], second: Mapping[str, object]) -> bool:
-    """Whether two Core data contracts can each read the other's range.
+def data_contracts_compatible(first: Mapping[str, object], second: Mapping[str, object]) -> bool:
+    """Whether each Core can read what the other writes.
 
-    ``terms_schema_version`` is what a build writes, ``min_readable_terms_schema``
-    the oldest it can still read. Overlap is the strongest promise two builds can
-    make without freezing every future schema upgrade: neither is locked out of
-    the other's dictionary, and an existing revision inside either range stays
-    readable.
+    ``terms_schema_version`` is what a build writes and
+    ``min_readable_terms_schema`` the oldest it can read. Overlapping ranges
+    are not enough: a reader of 2-3 that writes 3 and a reader of 3-4 that
+    writes 4 overlap at 3, yet the first cannot read the second's output and a
+    rollback would be locked out. So the written schemas must be the same, and
+    the knowledge builder version must match too - a different builder writes a
+    knowledge database the other runtime rejects.
     """
     left = _schema_range(first)
     right = _schema_range(second)
     if left is None or right is None:
         return False
-    return right[0] <= left[1] and left[0] <= right[1]
+    if left[1] != right[1]:
+        return False
+    left_kb = first.get("kb_builder_version")
+    right_kb = second.get("kb_builder_version")
+    return isinstance(left_kb, str) and bool(left_kb) and left_kb == right_kb
 
 
 def usable_with_builtin(identity: CoreIdentity, builtin: CoreIdentity) -> bool:
-    return speaks_client(identity.api_protocol) and data_ranges_overlap(
+    return speaks_client(identity.api_protocol) and data_contracts_compatible(
         identity.data_contract, builtin.data_contract
     )
 
 
-# -- Installed versions and the selection record --------------------------
+# -- Installed versions ----------------------------------------------------
 
 
 def versions_dir(app_dir: Path | None = None) -> Path:
-    return (Path(app_dir) if app_dir is not None else app_data_dir()) / VERSIONS_DIR_NAME
+    return (Path(app_dir) if app_dir is not None else local_app_dir()) / VERSIONS_DIR_NAME
 
 
 def selection_path(app_dir: Path | None = None) -> Path:
-    return (Path(app_dir) if app_dir is not None else app_data_dir()) / SELECTION_FILE_NAME
+    return (Path(app_dir) if app_dir is not None else local_app_dir()) / SELECTION_FILE_NAME
 
 
 def runtime_executable(version: str, app_dir: Path | None = None) -> Path:
@@ -322,12 +395,34 @@ def installed_versions(app_dir: Path | None = None) -> tuple[str, ...]:
     return tuple(sorted(versions, key=_version_key, reverse=True))
 
 
+# -- The selection record --------------------------------------------------
+
+
 def _stored_version(value: object) -> str | None:
     if value is None:
         return None
     if isinstance(value, str) and _VERSION.fullmatch(value) is not None:
         return value
     return None
+
+
+def _stored_failures(value: object) -> tuple[CoreFailure, ...]:
+    if not isinstance(value, list):
+        return ()
+    failures: list[CoreFailure] = []
+    seen: set[str] = set()
+    for item in value:
+        if len(failures) >= MAX_FAILURES:
+            break
+        if not isinstance(item, Mapping):
+            continue
+        version = _stored_version(item.get("version"))
+        reason = item.get("reason")
+        if version is None or version in seen or not isinstance(reason, str):
+            continue
+        seen.add(version)
+        failures.append(CoreFailure(version, reason[:MAX_REASON_CHARS]))
+    return tuple(failures)
 
 
 def read_selection(path: Path | None = None) -> CoreSelection:
@@ -337,13 +432,29 @@ def read_selection(path: Path | None = None) -> CoreSelection:
         document = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return CoreSelection()
-    if not isinstance(document, Mapping) or document.get("schema") != SELECTION_SCHEMA:
+    if not isinstance(document, Mapping):
         return CoreSelection()
-    version = _stored_version(document.get("version"))
+    schema = document.get("schema")
+    if schema == 1:
+        # The first record: one selected version, no pending trial.
+        confirmed = _stored_version(document.get("version"))
+        previous = _stored_version(document.get("previous"))
+        return CoreSelection(confirmed=confirmed, previous=None if previous == confirmed else previous)
+    if schema != SELECTION_SCHEMA:
+        return CoreSelection()
+    confirmed = _stored_version(document.get("confirmed"))
     previous = _stored_version(document.get("previous"))
-    if previous == version:
+    pending = _stored_version(document.get("pending"))
+    if previous == confirmed:
         previous = None
-    return CoreSelection(version=version, previous=previous)
+    if pending in (confirmed,):
+        pending = None
+    return CoreSelection(
+        confirmed=confirmed,
+        previous=previous,
+        pending=pending,
+        failed=_stored_failures(document.get("failed")),
+    )
 
 
 def write_selection(record: CoreSelection, path: Path | None = None) -> None:
@@ -356,7 +467,16 @@ def write_selection(record: CoreSelection, path: Path | None = None) -> None:
     target = Path(path) if path is not None else selection_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(
-        {"schema": SELECTION_SCHEMA, "version": record.version, "previous": record.previous},
+        {
+            "schema": SELECTION_SCHEMA,
+            "confirmed": record.confirmed,
+            "previous": record.previous,
+            "pending": record.pending,
+            "failed": [
+                {"version": failure.version, "reason": failure.reason}
+                for failure in record.failed
+            ],
+        },
         indent=2,
         sort_keys=True,
     )
@@ -382,6 +502,54 @@ def write_selection(record: CoreSelection, path: Path | None = None) -> None:
         raise
 
 
+@contextlib.contextmanager
+def _record_lock(target: Path) -> Iterator[None]:
+    """One short exclusive lock around a read-modify-write of the record."""
+    path = target.with_name(SELECTION_LOCK_NAME)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as handle:
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _update_selection(
+    mutate: Callable[[CoreSelection], CoreSelection],
+    path: Path | None = None,
+) -> CoreSelection:
+    """Read, change and write the record while no other instance can interleave.
+
+    ``mutate`` re-checks the fields it depends on in the record it is given:
+    a stale instance therefore returns the record unchanged instead of
+    overwriting a newer choice.
+    """
+    target = Path(path) if path is not None else selection_path()
+    with _record_lock(target):
+        current = read_selection(target)
+        updated = mutate(current)
+        if updated != current:
+            write_selection(updated, target)
+        return updated
+
+
 # -- The session's fixed choice -------------------------------------------
 
 
@@ -391,12 +559,15 @@ class RuntimeChoice:
 
     executable: Path | None
     version: str | None
-    # "selected": a downloaded version; "builtin": the bundled one;
-    # "source": an unfrozen checkout runs Core from the interpreter.
+    # "external": WUWATERM_CORE_EXECUTABLE; "source": an unfrozen checkout;
+    # "builtin": the runtime shipped with the GUI; "selected": a downloaded one.
     origin: str
+    # Set only when THIS start recovered automatically: the version that failed.
+    fallback_from: str | None = None
 
 
 _runtime_choice: RuntimeChoice | None = None
+_trial_version: str | None = None
 _isolated = False
 
 
@@ -406,37 +577,66 @@ def isolate() -> None:
     The packaged self-check must prove the runtime shipped with the GUI, even
     on a machine that selected another version for normal use.
     """
-    global _isolated, _runtime_choice
+    global _isolated, _runtime_choice, _trial_version
     _isolated = True
     _runtime_choice = None
+    _trial_version = None
 
 
 def _reset_session_choice() -> None:
-    global _runtime_choice
+    global _runtime_choice, _trial_version
     _runtime_choice = None
+    _trial_version = None
+
+
+def _bundled_executable(install_root: Path | None = None) -> Path | None:
+    path = builtin_runtime_dir(install_root) / WINDOWS_ENTRYPOINT
+    return path if path.is_file() else None
+
+
+def _runtime_usable(version: str, builtin: CoreIdentity, app_dir: Path | None) -> bool:
+    executable = runtime_executable(version, app_dir)
+    identity = installed_identity(version, app_dir)
+    return (
+        executable.is_file()
+        and identity is not None
+        and identity.version == version
+        and usable_with_builtin(identity, builtin)
+    )
 
 
 def _resolve_runtime(
-    app_dir: Path | None = None, install_root: Path | None = None
+    app_dir: Path | None = None,
+    install_root: Path | None = None,
+    record: CoreSelection | None = None,
+    fallback_from: str | None = None,
 ) -> RuntimeChoice:
+    override = os.environ.get(CORE_EXECUTABLE_ENV, "").strip()
+    if override:
+        return RuntimeChoice(Path(override), None, "external", fallback_from)
     if not getattr(sys, "frozen", False):
-        return RuntimeChoice(None, None, "source")
+        return RuntimeChoice(None, None, "source", fallback_from)
     builtin = read_identity(builtin_runtime_dir(install_root))
     builtin_version = builtin.version if builtin is not None else None
     if _isolated or builtin is None:
-        return RuntimeChoice(None, builtin_version, "builtin")
-    selection = read_selection(selection_path(app_dir))
-    version = selection.version
-    if version is not None and version != builtin_version:
-        executable = runtime_executable(version, app_dir)
-        identity = installed_identity(version, app_dir)
+        return RuntimeChoice(
+            _bundled_executable(install_root), builtin_version, "builtin", fallback_from
+        )
+    selection = record if record is not None else read_selection(selection_path(app_dir))
+    failed = {item.version for item in selection.failed}
+    for version in (selection.pending, selection.confirmed):
         if (
-            executable.is_file()
-            and identity is not None
-            and usable_with_builtin(identity, builtin)
+            version is not None
+            and version not in failed
+            and version != builtin_version
+            and _runtime_usable(version, builtin, app_dir)
         ):
-            return RuntimeChoice(executable, version, "selected")
-    return RuntimeChoice(None, builtin_version, "builtin")
+            return RuntimeChoice(
+                runtime_executable(version, app_dir), version, "selected", fallback_from
+            )
+    return RuntimeChoice(
+        _bundled_executable(install_root), builtin_version, "builtin", fallback_from
+    )
 
 
 def session_runtime() -> RuntimeChoice:
@@ -445,23 +645,84 @@ def session_runtime() -> RuntimeChoice:
     A reconnect or a mode switch asks again; the answer cannot change under
     them, so a running session never swaps Core behind the user's back.
     """
-    global _runtime_choice
+    global _runtime_choice, _trial_version
     if _runtime_choice is None:
-        _runtime_choice = _resolve_runtime()
+        record = read_selection()
+        _runtime_choice = _resolve_runtime(record=record)
+        if _runtime_choice.origin == "selected" and record.pending == _runtime_choice.version:
+            _trial_version = _runtime_choice.version
     return _runtime_choice
 
 
-def fallback_to_builtin(failed_version: str) -> None:
-    """Pin this session to the built-in runtime and record why.
+def session_trial_version() -> str | None:
+    """The pending version this session still has to trial, or None.
 
-    Called after a selected version failed its trial and was stopped. The
-    record keeps the failed version as ``previous`` so an explicit rollback
-    can still retry it, while the next start goes to the known-good runtime.
+    Only the first start of a session trials; a success or failure clears
+    this, so reconnects and mode switches never repeat it.
     """
-    global _runtime_choice
+    return _trial_version
+
+
+def trial_succeeded() -> None:
+    """Promote the trialled pending version to confirmed."""
+    global _trial_version
+    version = _trial_version
+    _trial_version = None
+    if version is None:
+        return
+
+    def promote(record: CoreSelection) -> CoreSelection:
+        if record.pending != version:
+            return record
+        failed = tuple(item for item in record.failed if item.version != version)
+        return dataclasses.replace(
+            record, confirmed=version, previous=record.confirmed, pending=None, failed=failed
+        )
+
+    _update_selection(promote)
+
+
+def trial_failed(reason: str) -> RuntimeChoice:
+    """Drop the failed pending trial, record why, and restore a usable runtime.
+
+    The record update only touches the pending version this session actually
+    tried: another instance's newer pending choice is left alone. The restored
+    choice is the confirmed runtime when it is still usable, otherwise the
+    built-in one, and its ``fallback_from`` names the failed version.
+    """
+    global _trial_version, _runtime_choice
+    version = _trial_version
+    _trial_version = None
+    if version is None:
+        return session_runtime()
+
+    def reject(record: CoreSelection) -> CoreSelection:
+        if record.pending != version:
+            return record
+        failure = CoreFailure(version, reason[:MAX_REASON_CHARS])
+        failed = (failure, *(item for item in record.failed if item.version != version))
+        return dataclasses.replace(record, pending=None, failed=failed[:MAX_FAILURES])
+
+    record = _update_selection(reject)
+    _runtime_choice = _restore_runtime(record, fallback_from=version)
+    return _runtime_choice
+
+
+def _restore_runtime(record: CoreSelection, *, fallback_from: str) -> RuntimeChoice:
     builtin = read_identity(builtin_runtime_dir())
-    _runtime_choice = RuntimeChoice(None, builtin.version if builtin else None, "builtin")
-    write_selection(CoreSelection(version=None, previous=failed_version))
+    builtin_version = builtin.version if builtin is not None else None
+    version = record.confirmed
+    if (
+        builtin is not None
+        and version is not None
+        and version not in {item.version for item in record.failed}
+        and version != builtin_version
+        and _runtime_usable(version, builtin, None)
+    ):
+        return RuntimeChoice(
+            runtime_executable(version), version, "selected", fallback_from
+        )
+    return RuntimeChoice(_bundled_executable(), builtin_version, "builtin", fallback_from)
 
 
 # -- Trial verification ----------------------------------------------------
@@ -553,10 +814,16 @@ class CoreUpdateService:
         selection = self.selection()
         return CoreUpdateState(
             builtin_version=builtin.version if builtin is not None else None,
-            selected_version=selection.version,
+            selected_version=selection.confirmed,
             previous_version=selection.previous,
             installed_versions=installed_versions(self._app_dir),
+            pending_version=selection.pending,
+            last_failure=selection.failed[0] if selection.failed else None,
         )
+
+    def next_runtime(self) -> RuntimeChoice:
+        """The runtime the NEXT start would use, without pinning this one."""
+        return _resolve_runtime(self._app_dir, self._install_root)
 
     def restart_required(self) -> bool:
         """Whether the record now names a different runtime than this process.
@@ -567,9 +834,11 @@ class CoreUpdateService:
         pending change, because a restart would not change anything.
         """
         choice = _runtime_choice
-        if choice is None:
+        if choice is None or not getattr(sys, "frozen", False):
             return False
-        fresh = _resolve_runtime(self._app_dir, self._install_root)
+        if os.environ.get(CORE_EXECUTABLE_ENV, "").strip():
+            return False
+        fresh = self.next_runtime()
         return (choice.origin, choice.version) != (fresh.origin, fresh.version)
 
     async def available(self) -> tuple[CoreVersion, ...]:
@@ -589,12 +858,12 @@ class CoreUpdateService:
         return release
 
     async def install(self, version: str) -> CoreUpdateState:
-        """Verify, stage and select ``version``; the running session keeps its choice.
+        """Verify, stage and schedule ``version``; the running session keeps its choice.
 
-        The record changes only after the bundle is fully verified and its
-        own manifest names the requested version, so a failed download or a
-        rejected manifest leaves the previous choice intact and no record
-        behind.
+        Only ``pending`` changes: the confirmed runtime stays until the next
+        start trials the new one successfully. The record changes only after
+        the bundle is fully verified, so a failed download or a rejected
+        manifest leaves the previous choice intact.
         """
         if _VERSION.fullmatch(version) is None:
             raise CoreUpdateError("the Core version is not X.Y.Z")
@@ -602,9 +871,11 @@ class CoreUpdateService:
         builtin = self._builtin_identity()
         if builtin is None:
             raise CoreUpdateError("the built-in Core cannot be identified")
-        if not data_ranges_overlap(release.data_contract, builtin.data_contract):
+        # Checked before the ZIP is downloaded: a bundle this GUI cannot read
+        # (or roll back from) is never fetched.
+        if not data_contracts_compatible(release.data_contract, builtin.data_contract):
             raise CoreUpdateError(
-                "the Core's dictionary schema is not compatible with this installation"
+                "the Core's dictionary or knowledge schema is not compatible with this installation"
             )
         executable = runtime_executable(version, self._app_dir)
         if not executable.is_file():
@@ -627,34 +898,57 @@ class CoreUpdateService:
             raise CoreUpdateError("the installed Core is not the requested version")
         if not usable_with_builtin(identity, builtin):
             raise CoreUpdateError(
-                "the Core's dictionary schema is not compatible with this installation"
+                "the Core's dictionary or knowledge schema is not compatible with this installation"
             )
-        selection = self.selection()
-        previous = selection.previous if selection.version == version else selection.version
-        write_selection(CoreSelection(version=version, previous=previous), self._selection_path())
+
+        def schedule(record: CoreSelection) -> CoreSelection:
+            failed = tuple(item for item in record.failed if item.version != version)
+            pending = None if version == record.confirmed else version
+            return dataclasses.replace(record, pending=pending, failed=failed)
+
+        _update_selection(schedule, self._selection_path())
         return self.state()
 
     def restore_builtin(self) -> CoreUpdateState:
         """Select the runtime shipped with the GUI; downloaded versions stay."""
-        selection = self.selection()
-        write_selection(
-            CoreSelection(version=None, previous=selection.version),
-            self._selection_path(),
-        )
+
+        def restore(record: CoreSelection) -> CoreSelection:
+            if record.confirmed is None and record.pending is None:
+                return record
+            return dataclasses.replace(
+                record,
+                confirmed=None,
+                previous=(
+                    record.confirmed if record.confirmed is not None else record.previous
+                ),
+                pending=None,
+            )
+
+        _update_selection(restore, self._selection_path())
         return self.state()
 
     def rollback(self) -> CoreUpdateState:
         """Select the previous version, or the built-in when there is none."""
-        selection = self.selection()
-        target = selection.previous
+        target = self.selection().previous
         if target is None:
             return self.restore_builtin()
-        builtin = self._builtin_identity()
-        identity = installed_identity(target, self._app_dir)
-        if builtin is None or identity is None or not usable_with_builtin(identity, builtin):
+
+        def swap(record: CoreSelection) -> CoreSelection:
+            if record.previous != target:
+                return record
+            if any(item.version == target for item in record.failed):
+                return record
+            executable = runtime_executable(target, self._app_dir)
+            identity = installed_identity(target, self._app_dir)
+            if not executable.is_file() or identity is None or identity.version != target:
+                return record
+            return dataclasses.replace(
+                record, confirmed=target, previous=record.confirmed, pending=None
+            )
+
+        updated = _update_selection(swap, self._selection_path())
+        if updated.confirmed != target:
+            # Never claim a rollback that did not happen: a failed target
+            # leaves the record exactly as it was.
             raise CoreUpdateError("the previous Core version is not usable any more")
-        write_selection(
-            CoreSelection(version=target, previous=selection.version),
-            self._selection_path(),
-        )
         return self.state()

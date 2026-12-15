@@ -169,7 +169,11 @@ def make_windows_core_release():
                 "max_client_protocol": "v1",
                 "local_control_version": "local-v1",
             },
-            "data_contract": {"terms_schema_version": 3, "min_readable_terms_schema": 2},
+            "data_contract": {
+                "terms_schema_version": 3,
+                "min_readable_terms_schema": 2,
+                "kb_builder_version": "2",
+            },
         }
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w") as archive:
