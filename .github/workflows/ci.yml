@@ -77,27 +77,29 @@ jobs:
     name: Pure manuscript contract
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - name: Install pure-contract test and kernel build tools
-        run: python -m pip install pytest==8.4.2 "maturin==1.16.0"
-      - uses: actions/checkout@v7
-      - name: Resolve pinned Core, Web, and kernel sources
+      - name: Install pure-contract test tools
+        run: python -m pip install pytest==8.4.2
+      - name: Verify the pinned Core lock and resolve contract sources
         id: pins
         run: |
           set -euo pipefail
+          python scripts/core_lock.py --check
           core=$(python -c 'import json; print(json.load(open("contracts/sources.json"))["core"]["commit"])')
           web=$(python -c 'import json; print(json.load(open("contracts/sources.json"))["web"]["commit"])')
-          kernel=$(python -c 'import pathlib, re; m = re.search(r"^KERNEL_SOURCE_COMMIT\s*=\s*\"([0-9a-f]{40})\"", pathlib.Path("src/wuwaterm_client/segmentation.py").read_text(encoding="utf-8"), re.M); assert m; print(m.group(1))')
           echo "core=$core" >> "$GITHUB_OUTPUT"
           echo "web=$web" >> "$GITHUB_OUTPUT"
-          echo "kernel=$kernel" >> "$GITHUB_OUTPUT"
-          echo "contract pins: windows_sha=${{ github.sha }} core_sha=$core web_sha=$web kernel_sha=$kernel"
+          python - <<'PY'
+          import json
+          lock = json.load(open("core-lock.json", encoding="utf-8"))
+          print(f"core_release={lock['version']} kernel={lock['kernel_version']} core_commit={lock['source_commit']}")
+          PY
       - uses: actions/checkout@v7
         with:
           repository: My-Denia/WuwaTerm
@@ -110,30 +112,38 @@ jobs:
           ref: ${{ steps.pins.outputs.web }}
           path: .contract-sources/web
           persist-credentials: false
-      - uses: actions/checkout@v7
+      # Cache restores skip the download, never the SHA-256 verification below.
+      - name: Restore the pinned Core wheels
+        uses: actions/cache@v6
         with:
-          repository: My-Denia/WuwaTerm
-          ref: ${{ steps.pins.outputs.kernel }}
-          path: .kernel-source/core
-          persist-credentials: false
-      - name: Build and install native text kernel wheel
+          path: ${{ runner.temp }}/core-wheel
+          key: core-wheel-${{ runner.os }}-manylinux-${{ hashFiles('core-lock.json') }}
+      - name: Download and verify the pinned Core release wheels
+        run: python scripts/core_lock.py download --platform manylinux --dest "$RUNNER_TEMP/core-wheel" --reuse-verified
+      - name: Install verified Core wheels
         env:
-          WUWATERM_KERNEL_SOURCE_COMMIT: ${{ steps.pins.outputs.kernel }}
+          PYTHONPATH: src
         run: |
           set -euo pipefail
-          maturin build --locked --release \
-            --manifest-path .kernel-source/core/crates/wuwaterm-text-kernel-py/Cargo.toml \
-            --interpreter python --out .kernel-source/wheels
-          wheels=(.kernel-source/wheels/*.whl)
-          test "${#wheels[@]}" -eq 1 && test -f "${wheels[0]}"
-          python -m pip install --force-reinstall "${wheels[0]}"
-          PYTHONPATH=src:.kernel-source/core/src python -c 'import os, _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.KERNEL_VERSION == s.EXPECTED_KERNEL_VERSION == "0.4.0", k.KERNEL_VERSION; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT == os.environ["WUWATERM_KERNEL_SOURCE_COMMIT"], k.SOURCE_COMMIT'
+          core=("$RUNNER_TEMP"/core-wheel/wuwaterm-*.whl)
+          kernel=("$RUNNER_TEMP"/core-wheel/wuwaterm_text_kernel-*.whl)
+          test "${#core[@]}" -eq 1 && test -f "${core[0]}"
+          test "${#kernel[@]}" -eq 1 && test -f "${kernel[0]}"
+          python -m pip install --disable-pip-version-check --no-deps "${core[0]}" "${kernel[0]}"
+          python - <<'PY'
+          import json
+          import _wuwaterm_text_kernel as kernel
+          import wuwaterm_client.segmentation as segmentation
+          lock = json.load(open("core-lock.json", encoding="utf-8"))
+          assert kernel.KERNEL_VERSION == segmentation.EXPECTED_KERNEL_VERSION == lock["kernel_version"], kernel.KERNEL_VERSION
+          assert kernel.SOURCE_COMMIT == segmentation.KERNEL_SOURCE_COMMIT == lock["source_commit"], kernel.SOURCE_COMMIT
+          PY
       - name: Run without desktop dependencies
         env:
-          # segmentation/structure delegate native-kernel loading to the
-          # pinned kernel Core's stdlib-only wuwaterm.native_kernel, so the
-          # pure job needs that checkout on the path (no desktop dependencies).
-          PYTHONPATH: src:.kernel-source/core/src
+          # The installed Core wheel supplies the stdlib-only
+          # wuwaterm.native_kernel that segmentation/lib imports through;
+          # the pure job needs no desktop dependencies.
+          PYTHONPATH: src
           WUWATERM_CORE_ROOT: ${{ github.workspace }}/.contract-sources/core
           WUWATERM_WEB_ROOT: ${{ github.workspace }}/.contract-sources/web
           WUWATERM_CONTRACTS_REQUIRED: '1'

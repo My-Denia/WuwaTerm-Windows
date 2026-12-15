@@ -37,7 +37,7 @@ if (-not (Test-Path $VenvPython)) {
 Client virtual environment not found at: $VenvPython
 Create it first, from the product directory:
   uv sync --locked --python 3.12 --extra dev --extra build
-Then install the pinned _wuwaterm_text_kernel wheel into .venv (see README.md).
+Then download and install the Core and native kernel wheels pinned by core-lock.json (see README.md).
 "@
     exit 1
 }
@@ -63,8 +63,10 @@ if ($LASTEXITCODE -ne 0) {
 if ($LASTEXITCODE -ne 0) {
     Write-Error @"
 The embedded shared Core (wuwaterm) is not importable in $VenvPython.
-uv sync --locked does not install it. Install the matching wheel from Core (My-Denia/WuwaTerm):
-  uv pip install --python $VenvPython --no-deps <path-to-wuwaterm-*-py3-none-any.whl>
+uv sync --locked does not install it. Download and install the wheels pinned by core-lock.json:
+  python scripts\core_lock.py --check
+  python scripts\core_lock.py download --platform win_amd64 --dest core-wheels
+  uv pip install --python $VenvPython --no-deps --force-reinstall (Get-Item core-wheels\wuwaterm-*.whl).FullName (Get-Item core-wheels\wuwaterm_text_kernel-*.whl).FullName
 Then verify:
   $VenvPython -c "import wuwaterm"
 "@
@@ -76,14 +78,12 @@ if ($LASTEXITCODE -ne 0) {
     $ExpectedKernelCommit = (& $VenvPython -c 'import ast, pathlib, sys; tree = ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")); print(next((n.value.value for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "KERNEL_SOURCE_COMMIT" for t in n.targets) and isinstance(n.value, ast.Constant)), "unknown"))' "$ClientRoot\src\wuwaterm_client\segmentation.py" 2>$null)
     Write-Error @"
 _wuwaterm_text_kernel is missing or does not match KERNEL_SOURCE_COMMIT ($ExpectedKernelCommit) in $VenvPython.
-uv sync --locked does not install this native wheel. Install the matching cp311-abi3-win_amd64 wheel from Core (My-Denia/WuwaTerm):
-  uv pip install --python $VenvPython --no-deps --force-reinstall <path-to-wuwaterm_text_kernel-*-cp311-abi3-win_amd64.whl>
-Or build from Core commit ${ExpectedKernelCommit} with maturin==1.16.0:
-  `$env:WUWATERM_KERNEL_SOURCE_COMMIT = "$ExpectedKernelCommit"
-  uv run --no-project --python 3.12 --with maturin==1.16.0 maturin build --locked --release --manifest-path <core>\crates\wuwaterm-text-kernel-py\Cargo.toml --interpreter $VenvPython --out dist-native
-  uv pip install --python $VenvPython --no-deps --force-reinstall (Get-Item dist-native\wuwaterm_text_kernel-*.whl).FullName
+uv sync --locked does not install this native wheel. Download and install the wheels pinned by core-lock.json:
+  python scripts\core_lock.py --check
+  python scripts\core_lock.py download --platform win_amd64 --dest core-wheels
+  uv pip install --python $VenvPython --no-deps --force-reinstall (Get-Item core-wheels\wuwaterm-*.whl).FullName (Get-Item core-wheels\wuwaterm_text_kernel-*.whl).FullName
 Then verify:
-  $VenvPython -c "import _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT"
+  $VenvPython -c "import _wuwaterm_text_kernel as k, wuwaterm_client.segmentation as s; assert k.KERNEL_VERSION == s.EXPECTED_KERNEL_VERSION and k.SOURCE_COMMIT == s.KERNEL_SOURCE_COMMIT"
 "@
     exit 1
 }

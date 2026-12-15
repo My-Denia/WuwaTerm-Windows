@@ -60,7 +60,7 @@ with zipfile.ZipFile(root / "dist" / f"wuwaterm_client-{version}-py3-none-any.wh
     assert wheel.read(f"wuwaterm_client-{version}.dist-info/licenses/LICENSE") == (root / "LICENSE").read_bytes()
 with tarfile.open(root / "dist" / f"wuwaterm_client-{version}.tar.gz", "r:gz") as archive:
     prefix = f"wuwaterm_client-{version}/"
-    for name in ("LICENSE", "main.py", "WuwaTerm.spec", "build.ps1", "uv.lock", "contracts/sources.json", "provenance/client-source.json"):
+    for name in ("LICENSE", "main.py", "WuwaTerm.spec", "build.ps1", "uv.lock", "core-lock.json", "contracts/sources.json", "provenance/client-source.json"):
         member = archive.extractfile(prefix + name)
         assert member is not None and member.read() == (root / name).read_bytes(), f"source archive differs: {name}"
     for name, data in expected.items():
