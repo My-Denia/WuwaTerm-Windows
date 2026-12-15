@@ -361,9 +361,11 @@ def test_settings_dialog_edits_direct_llm_and_imports_terms_db_readonly(
     assert dialog.dictionary_revision_value.text() == revision[:16]
     assert dialog.dictionary_term_count_value.text() == "128"
 
-    # Configure direct LLM endpoint, model, and API key.
-    dialog.llm_base_url_edit.setText("https://api.deepseek.com/v1")
-    dialog.llm_model_edit.setText("deepseek-chat")
+    # Accepting unrelated preferences must not opt into a model. Entering
+    # just the key for a fresh preset supplies both displayed defaults.
+    assert dialog.result_config().llm_base_url is None
+    assert dialog.result_config().llm_model is None
+    assert dialog.llm_base_url_edit.isHidden()
     dialog.llm_api_key_edit.setText("sk-settings-key")
     dialog._on_accepted()
 
@@ -580,6 +582,7 @@ def test_cross_origin_url_or_provider_change_clears_pending_api_key_in_both_dial
 
         # Different host clears the key immediately.
         settings.llm_base_url_edit.setText("https://other.example.invalid/v1")
+        assert not settings.llm_base_url_edit.isHidden()
         assert settings.llm_api_key_edit.text() == ""
 
         # Switching provider preset clears the key immediately.
