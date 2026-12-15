@@ -13,15 +13,17 @@ mode already uses. This module owns that process and nothing else:
 * the version and capability negotiation that decides whether this client and
   that Core can work together at all;
 * the ``/v1/local/*`` control surface (dictionary status, LLM configuration,
-  data update/import, shutdown) as methods on the client;
+  data update/import, shutdown) as methods on this manager, which owns the
+  process they describe;
 * stopping it - gracefully first, always within a bound, never leaving an
   orphan.
 
 Three rules shape the design:
 
 * **Nothing here is exotic to the rest of the app.** The workbench keeps
-  holding an ``ApiClient``; the managed one is a subclass that adds the local
-  control calls. Views do not learn a second client type.
+  holding an ``ApiClient``; this manager drives the same client over the same
+  authenticated transport and only adds the ``/v1/local/*`` control calls a
+  ``--local-managed`` process serves. Views do not learn a second client type.
 * **The user's data outlives the process.** A failed start or an import that
   Core refuses only stops the child; no revision, manuscript or setting is
   deleted or rewritten here. The data directory is created if missing and
@@ -54,7 +56,7 @@ from typing import Any
 
 from .api import SUPPORTED_API_VERSIONS, ApiClient
 from .config import app_data_dir
-from .errors import ERROR_UNKNOWN, ClientError
+from .errors import ERROR_CANCELLED, ERROR_RATE_LIMITED, ERROR_UNKNOWN, ClientError
 
 # The control surface's own version, independent of ``/v1``: a client
 # negotiates both, and a change to ``/v1/local/*`` must not look like a change
@@ -82,7 +84,13 @@ _MAX_REVISION_CHARS = 128
 _MAX_STATE_CHARS = 64
 _MAX_ERROR_CHARS = 300
 _MAX_REQUEST_ID_CHARS = 256
-DATA_POLL_SECONDS = 0.25
+# Core bounds /v1/local/* at 120 requests a minute per device (the same
+# window as cancel and shutdown), so a status poll must stay well under it:
+# one second is 60 a minute. A caller cannot lower it below the floor, and a
+# 429 backs off instead of failing a long download or build.
+DATA_POLL_SECONDS = 1.0
+MIN_DATA_POLL_SECONDS = 1.0
+RATE_LIMIT_BACKOFF_SECONDS = 2.0
 DEFAULT_DATA_SETTLE_TIMEOUT = 900.0
 
 # The Windows job handle must live exactly as long as this process: closing it
@@ -184,14 +192,6 @@ def _optional_text(value: object, name: str, limit: int) -> str | None:
 def _strict_bool(value: object, name: str) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"{name} is not a boolean")
-    return value
-
-
-def _optional_int(value: object, name: str) -> int | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{name} is not an integer")
     return value
 
 
@@ -346,17 +346,6 @@ class CoreDataStatus:
         )
 
 
-def _validate_session_token(token: object) -> str:
-    if (
-        not isinstance(token, str)
-        or len(token) != SESSION_TOKEN_HEX_CHARS
-        or any(char not in "0123456789abcdef" for char in token)
-    ):
-        # Never the value itself: a malformed token is credential material.
-        raise ValueError("the session token is not 64 lowercase hex characters")
-    return token
-
-
 def _valid_revision_name(value: object) -> bool:
     """A plain revision directory name - the shape Core names revisions with.
 
@@ -368,136 +357,6 @@ def _valid_revision_name(value: object) -> bool:
     if value in (".", "..") or value != value.strip():
         return False
     return all(ch.isascii() and (ch.isalnum() or ch in "._-") for ch in value)
-
-
-# --------------------------------------------------------------------------
-# The client half: an ApiClient that also speaks /v1/local/*
-# --------------------------------------------------------------------------
-
-
-class ManagedCoreClient(ApiClient):
-    """An :class:`ApiClient` bound to one managed Core process.
-
-    Everything the workbench already does over ``/v1`` works unchanged - same
-    paths, same validation, same bearer header - and this subclass adds the
-    control calls only a ``--local-managed`` process serves, plus the
-    dictionary state its owner reads without a request.
-
-    The session token lives in this object's memory and nowhere else: not in
-    argv, not in the environment, not in a file, not in a log line.
-    """
-
-    def __init__(
-        self,
-        base_url: str,
-        *,
-        session_token: str,
-        timeout: float = 10.0,
-        translate_timeout: float | None = None,
-    ) -> None:
-        self.__session_token = _validate_session_token(session_token)
-        self.__data_status: CoreDataStatus | None = None
-        super().__init__(
-            base_url,
-            token_provider=self.__bearer,
-            timeout=timeout,
-            translate_timeout=translate_timeout,
-        )
-
-    def __bearer(self) -> str:
-        return f"{LOCAL_BEARER_PREFIX}{self.__session_token}"
-
-    @property
-    def data_status(self) -> CoreDataStatus | None:
-        """The last status Core stated, or ``None`` before the first read."""
-        return self.__data_status
-
-    def apply_data_status(self, status: CoreDataStatus) -> CoreDataStatus:
-        """Adopt one status document and publish its dictionary state."""
-        self.__data_status = status
-        self.set_dictionary_state(ready=status.terms_ready, revision=status.revision)
-        return status
-
-    async def local_health(self) -> bool:
-        """``GET /healthz`` - the process is serving. No credential needed."""
-        response = await self._request("GET", "/healthz")
-        body = self._json(response)
-        return isinstance(body, Mapping) and body.get("status") == "ok"
-
-    async def local_readiness(self) -> bool:
-        """``GET /readyz`` - the process can answer requests now.
-
-        A 503 is the documented answer for an unready process (a first run
-        with no dictionary, or an unreadable dependency) and is reported as
-        ``False``; every other failure is raised.
-        """
-        try:
-            response = await self._request("GET", "/readyz")
-        except ClientError as exc:
-            if exc.status_code == 503:
-                return False
-            raise
-        body = self._json(response)
-        return isinstance(body, Mapping) and body.get("status") == "ready"
-
-    async def local_data_status(self) -> CoreDataStatus:
-        response = await self._request("GET", "/v1/local/data/status")
-        status = self._parsed(CoreDataStatus.from_json, self._json(response))
-        return self.apply_data_status(status)
-
-    async def local_update_llm_config(
-        self, mapping: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        """Merge a partial LLM configuration and answer its public projection."""
-        response = await self._request(
-            "POST", "/v1/local/llm-config", json=dict(mapping)
-        )
-        body = self._json(response)
-        if not isinstance(body, Mapping) or not isinstance(
-            body.get("configured"), bool
-        ):
-            raise ClientError(ERROR_UNKNOWN)
-        return dict(body)
-
-    async def local_request_data_update(
-        self,
-        *,
-        force: bool = False,
-        base_url_prefix: str | None = None,
-        protected_revisions: Sequence[str] | None = None,
-    ) -> None:
-        """Ask for a pinned-source rebuild. A 409 means one is already running."""
-        body: dict[str, Any] = {"force": bool(force)}
-        if base_url_prefix is not None:
-            body["base_url_prefix"] = base_url_prefix
-        if protected_revisions is not None:
-            body["protected_revisions"] = list(protected_revisions)
-        await self._request("POST", "/v1/local/data/update", json=body)
-
-    async def local_cancel_data_update(self) -> bool:
-        response = await self._request("POST", "/v1/local/data/cancel")
-        body = self._json(response)
-        return isinstance(body, Mapping) and body.get("cancelled") is True
-
-    async def local_import_terms(
-        self,
-        path: str,
-        *,
-        protected_revisions: Sequence[str] | None = None,
-    ) -> dict[str, Any]:
-        """Validate, copy and activate one external terms database."""
-        body: dict[str, Any] = {"path": path}
-        if protected_revisions is not None:
-            body["protected_revisions"] = list(protected_revisions)
-        response = await self._request("POST", "/v1/local/data/import", json=body)
-        payload = self._json(response)
-        if not isinstance(payload, Mapping):
-            raise ClientError(ERROR_UNKNOWN)
-        return dict(payload)
-
-    async def local_shutdown(self) -> None:
-        """Ask the process to drain and stop; the response is written first."""
-        await self._request("POST", "/v1/local/shutdown")
 
 
 # --------------------------------------------------------------------------
@@ -538,6 +397,26 @@ def _bind_kill_on_close_job(pid: int) -> bool:
         from ctypes import wintypes
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        # ctypes defaults to a 32-bit signed int for both the arguments and
+        # the return value. A 64-bit HANDLE is truncated or sign-extended that
+        # way, and the failure would be swallowed by the fallback below -
+        # the job would simply never bind. Every function used here states
+        # its real prototype.
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
 
         class _BasicLimits(ctypes.Structure):
             _fields_ = [
@@ -625,11 +504,15 @@ class CoreManager:
         self._startup_timeout = startup_timeout
         self._shutdown_timeout = shutdown_timeout
         self._process: asyncio.subprocess.Process | None = None
-        self._client: ManagedCoreClient | None = None
+        self._client: ApiClient | None = None
         self._handshake: CoreHandshake | None = None
-        self._capabilities: frozenset[str] = frozenset()
+        # The active revision as Core's data status states it (a directory
+        # name), kept here and not in the client: ApiClient's dictionary
+        # revision is the /v1/dictionary content digest, a different thing.
+        self._data_status: CoreDataStatus | None = None
         self._stderr_tail: list[str] = []
         self._stderr_task: asyncio.Task | None = None
+        self._stdout_task: asyncio.Task | None = None
         self._exit_task: asyncio.Task | None = None
         self._exit_code: int | None = None
         self._stopping = False
@@ -643,7 +526,7 @@ class CoreManager:
         return self._data_dir
 
     @property
-    def client(self) -> ManagedCoreClient | None:
+    def client(self) -> ApiClient | None:
         return self._client
 
     @property
@@ -652,12 +535,16 @@ class CoreManager:
 
     @property
     def capabilities(self) -> frozenset[str]:
-        return self._capabilities
+        """What the attached server lists now; empty once it is not running."""
+        client = self._client
+        if client is None or not self.running:
+            return frozenset()
+        return client.capabilities
 
     @property
     def data_status(self) -> CoreDataStatus | None:
-        client = self._client
-        return client.data_status if client is not None else None
+        """Core's last stated dictionary status, while the process is alive."""
+        return self._data_status if self.running else None
 
     @property
     def running(self) -> bool:
@@ -686,10 +573,13 @@ class CoreManager:
         return None
 
     def state(self) -> ManagedCoreState:
-        status = self.data_status
-        handshake = self._handshake
+        running = self.running
+        # A process that ended on its own must not keep reporting the last
+        # status it served: ready is a statement about a live dictionary.
+        status = self._data_status if running else None
+        handshake = self._handshake if running else None
         return ManagedCoreState(
-            running=self.running,
+            running=running,
             unavailable_reason=self.unavailable_reason,
             core_version=handshake.core_version if handshake else None,
             api_version=handshake.api_version if handshake else None,
@@ -701,7 +591,7 @@ class CoreManager:
             revision=status.revision if status else None,
             state=status.state if status else None,
             updating=bool(status and status.updating),
-            capabilities=self._capabilities,
+            capabilities=self.capabilities,
         )
 
     # -- Revision protection ----------------------------------------------
@@ -728,7 +618,7 @@ class CoreManager:
 
     # -- Start -------------------------------------------------------------
 
-    async def start(self) -> ManagedCoreClient:
+    async def start(self) -> ApiClient:
         """Launch Core, negotiate, and return the client bound to it.
 
         Raises :class:`CoreUnavailableError` when this build has no runtime,
@@ -750,6 +640,11 @@ class CoreManager:
         except OSError as exc:
             raise CoreManagerError("the Core data directory is not usable") from exc
         self._stopping = False
+        # A restart is a new process: nothing of the previous one survives.
+        self._stderr_tail.clear()
+        self._exit_code = None
+        self._handshake = None
+        self._data_status = None
         try:
             await self._spawn(command)
             client = await self._negotiate()
@@ -839,12 +734,16 @@ class CoreManager:
             raise CoreStartError("the managed Core handshake line is too long") from None
         if not raw:
             raise CoreStartError("the managed Core exited before its handshake")
+        # The handshake is the only line this client reads from stdout.
+        # Anything a Core or a library writes after it would fill the pipe
+        # buffer and wedge the child, so the rest is drained and discarded.
+        self._stdout_task = asyncio.create_task(self._drain_stdout(process))
         try:
             return CoreHandshake.from_line(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             raise CoreStartError("the managed Core handshake is not usable") from None
 
-    async def _negotiate(self) -> ManagedCoreClient:
+    async def _negotiate(self) -> ApiClient:
         process = self._process
         if process is None:  # pragma: no cover - only after a failed spawn
             raise CoreStartError("the managed Core is not running")
@@ -861,12 +760,9 @@ class CoreManager:
                 "the managed Core speaks another local control version"
             )
         self._handshake = handshake
-        token = self._session_token
-        if token is None:  # pragma: no cover - written before the handshake
-            raise CoreStartError("the managed Core session has no token")
-        client = ManagedCoreClient(
+        client = ApiClient(
             f"http://{handshake.host}:{handshake.port}",
-            session_token=token,
+            token_provider=self._bearer,
             timeout=self._request_timeout,
             translate_timeout=self._translate_timeout,
         )
@@ -880,11 +776,16 @@ class CoreManager:
                         f"the managed Core refused the {label} probe ({exc.code})"
                     ) from None
 
-            if not await checked("health", client.local_health()):
+            if not await checked("health", self._local_health(client)):
                 raise CoreStartError("the managed Core is not serving")
-            status = await checked("data status", client.local_data_status())
+            status = await checked("data status", self._fetch_data_status(client))
+            # A first run with no dictionary is a documented state, not a
+            # failure. Core answers 503 for dictionary-backed reads (#549)
+            # and still answers /v1/capabilities with the ones that need no
+            # dictionary (structure-check-v1), so readiness and provenance
+            # are skipped then but capabilities are never assumed empty.
             if status.terms_ready:
-                if not await checked("readiness", client.local_readiness()):
+                if not await checked("readiness", self._local_readiness(client)):
                     # An active dictionary the process cannot serve is not a
                     # usable Core; falling back is safer than starting on it.
                     raise CoreStartError(
@@ -895,20 +796,18 @@ class CoreManager:
                     raise CoreIncompatibleError(
                         "the managed Core reports another API version"
                     )
-                self._capabilities = await checked(
-                    "capabilities", client.get_capabilities()
-                )
-            else:
-                # A first run with no dictionary is a documented state, not a
-                # failure: /readyz is honestly 503 and the provenance
-                # endpoints cannot answer yet. Nothing is decided about the
-                # server's capabilities until it has a dictionary to serve.
-                self._capabilities = frozenset()
+            await checked("capabilities", client.get_capabilities())
+            await self._adopt_data_status(client, status)
         except BaseException:
             with contextlib.suppress(Exception):
                 await client.aclose()
             raise
         return client
+
+    def _bearer(self, origin: str | None = None) -> str | None:
+        """The managed session credential; ``origin`` is the loopback address."""
+        token = self._session_token
+        return f"{LOCAL_BEARER_PREFIX}{token}" if token else None
 
     # -- Supervision -------------------------------------------------------
 
@@ -927,57 +826,167 @@ class CoreManager:
             while kept > STDERR_KEEP_CHARS and len(self._stderr_tail) > 1:
                 kept -= len(self._stderr_tail.pop(0))
 
+    async def _drain_stdout(self, process: asyncio.subprocess.Process) -> None:
+        """Consume everything after the handshake line so the pipe never fills."""
+        stdout = process.stdout
+        if stdout is None:  # pragma: no cover - created with a pipe above
+            return
+        while True:
+            chunk = await stdout.read(4096)
+            if not chunk:
+                return
+
     async def _watch_exit(self, process: asyncio.subprocess.Process) -> None:
         code = await process.wait()
         self._exit_code = code
         if self._stopping:
             return
-        # A Core that died on its own must not look live: the handshake is
-        # dropped and the dictionary state becomes unready, so collision
-        # checks block instead of passing. Requests then fail as offline
-        # until the owner restarts it.
+        # A Core that died on its own must not look live: the handshake and
+        # the status it last served are dropped and the dictionary state
+        # becomes unready, so collision checks block instead of passing.
+        # Requests then fail as offline until the owner restarts it.
         self._handshake = None
+        self._data_status = None
         client = self._client
         if client is not None:
-            client.set_dictionary_state(
-                ready=False, revision=client.dictionary_revision
-            )
+            client.set_dictionary_ready(False)
 
     # -- Operations --------------------------------------------------------
+    #
+    # The /v1/local/* control surface belongs to this manager, not to the
+    # public ApiClient: it goes through the same authenticated transport
+    # (``_request``) so there is one bearer, one origin guard and one timeout
+    # policy, but no second client type and no duplicated state.
 
-    def _require_client(self) -> ManagedCoreClient:
+    def _require_client(self) -> ApiClient:
         client = self._client
         if client is None or not self.running:
             raise CoreManagerError("the managed Core is not running")
         return client
 
+    async def _local_health(self, client: ApiClient) -> bool:
+        """``GET /healthz`` - the process is serving. No credential needed."""
+        response = await client._request("GET", "/healthz")
+        body = client._json(response)
+        return isinstance(body, Mapping) and body.get("status") == "ok"
+
+    async def _local_readiness(self, client: ApiClient) -> bool:
+        """``GET /readyz`` - the process can answer requests now.
+
+        A 503 is the documented answer for an unready process (a first run
+        with no dictionary, or an unreadable dependency) and is reported as
+        ``False``; every other failure is raised.
+        """
+        try:
+            response = await client._request("GET", "/readyz")
+        except ClientError as exc:
+            if exc.status_code == 503:
+                return False
+            raise
+        body = client._json(response)
+        return isinstance(body, Mapping) and body.get("status") == "ready"
+
+    async def _fetch_data_status(self, client: ApiClient) -> CoreDataStatus:
+        response = await client._request("GET", "/v1/local/data/status")
+        return client._parsed(CoreDataStatus.from_json, client._json(response))
+
+    async def _adopt_data_status(
+        self, client: ApiClient, status: CoreDataStatus
+    ) -> CoreDataStatus:
+        """Remember Core's status and publish dictionary readiness.
+
+        Readiness and generation are separate facts. ``status.revision`` is
+        the active revision's DIRECTORY name, while the client's dictionary
+        revision is the ``/v1/dictionary`` content digest. Only readiness is
+        published here; the digest is invalidated when the directory
+        generation changes (or the dictionary stops being readable) and read
+        once for the new generation - never overwritten with a directory
+        name, and never asked for twice in one generation.
+        """
+        previous = self._data_status
+        self._data_status = status
+        if not status.terms_ready:
+            client.set_dictionary_ready(False)
+            client.invalidate_dictionary_revision()
+            return status
+        client.set_dictionary_ready(True)
+        previous_ready = bool(previous and previous.terms_ready)
+        generation_changed = previous is None or previous.revision != status.revision
+        if generation_changed or not previous_ready:
+            client.invalidate_dictionary_revision()
+            try:
+                await client.get_dictionary()
+            except ClientError as exc:
+                if exc.code == ERROR_CANCELLED:
+                    raise
+                # Identity is provenance, not the status. Keeping the old
+                # digest would mix two dictionaries and retrying every poll
+                # would spend the control window on the same failing answer.
+        return status
+
     async def refresh_status(self) -> CoreDataStatus:
         """Re-read the dictionary status and publish it to the client."""
-        return await self._require_client().local_data_status()
+        client = self._require_client()
+        return await self._adopt_data_status(
+            client, await self._fetch_data_status(client)
+        )
 
     async def refresh_capabilities(self) -> frozenset[str]:
-        """Re-read the server's capability list and remember it.
+        """Re-read the server's capability list, ready or not.
 
-        Capabilities can be data-gated (a dictionary that gained localized
-        data); after a revision switch the old list is no longer the answer.
+        Capabilities can be data-gated; after a revision switch the old list
+        is no longer the answer. An unready server still answers with the
+        capabilities that need no dictionary (structure-check-v1), so an
+        empty dictionary is never assumed to mean an empty list.
         """
-        client = self._require_client()
-        if not (client.data_status and client.data_status.terms_ready):
-            self._capabilities = frozenset()
-            return self._capabilities
-        self._capabilities = await client.get_capabilities()
-        return self._capabilities
+        return await self._require_client().get_capabilities()
 
     async def update_llm_config(self, **fields: Any) -> dict[str, Any]:
         """Change the model configuration of the running Core.
 
         Only the fields given are sent; ``api_key`` is merged into the
-        process's memory and is never written to disk or echoed back.
+        process's memory and is never written to disk or echoed back. The
+        accepted values are also remembered for a restart of the child, an
+        empty string included: clearing a key or a preset must not come back
+        as its old value the next time Core is launched.
         """
         mapping = {name: value for name, value in fields.items() if value is not None}
         if not mapping:
             return {}
-        return await self._require_client().local_update_llm_config(mapping)
+        client = self._require_client()
+        response = await client._request("POST", "/v1/local/llm-config", json=mapping)
+        body = client._json(response)
+        if not isinstance(body, Mapping) or not isinstance(
+            body.get("configured"), bool
+        ):
+            raise ClientError(ERROR_UNKNOWN)
+        self._remember_llm_config(mapping)
+        await self.refresh_capabilities()
+        return dict(body)
+
+    def _remember_llm_config(self, mapping: Mapping[str, Any]) -> None:
+        for name, value in mapping.items():
+            if name == "provider_preset":
+                # Core stores an empty preset as none.
+                self._provider_preset = str(value).strip() or None
+            else:
+                self._llm_config[name] = value
+
+    def _cleanup_protection(
+        self, requested: Sequence[str] | None
+    ) -> list[str] | None:
+        """The explicit cleanup list, or ``None`` to keep Core's fail-safe.
+
+        Core deletes nothing when the field is omitted: the caller has not
+        said what must stay readable. Only an explicit request (even an empty
+        list) opts into cleanup, and then the active revision and every
+        revision registered with :meth:`protect_revision` are merged in.
+        """
+        if requested is None:
+            return None
+        names = {str(name) for name in requested}
+        names.update(self.protected_revisions())
+        return sorted(names)
 
     async def request_dictionary_update(
         self,
@@ -992,22 +1001,26 @@ class CoreManager:
         stays unready until the build publishes a revision.
         """
         client = self._require_client()
-        protected = (
-            tuple(protected_revisions)
-            if protected_revisions is not None
-            else self.protected_revisions()
-        )
+        body: dict[str, Any] = {"force": bool(force)}
+        if base_url_prefix is not None:
+            body["base_url_prefix"] = base_url_prefix
+        protected = self._cleanup_protection(protected_revisions)
+        if protected is not None:
+            body["protected_revisions"] = protected
         try:
-            await client.local_request_data_update(
-                force=force,
-                base_url_prefix=base_url_prefix,
-                protected_revisions=protected,
-            )
+            await client._request("POST", "/v1/local/data/update", json=body)
         except ClientError as exc:
             if exc.status_code == 409:
                 return False
             raise
         return True
+
+    async def cancel_dictionary_update(self) -> bool:
+        """Ask Core to cancel the running update; ``False`` if none was."""
+        client = self._require_client()
+        response = await client._request("POST", "/v1/local/data/cancel")
+        body = client._json(response)
+        return isinstance(body, Mapping) and body.get("cancelled") is True
 
     async def import_dictionary(
         self,
@@ -1027,12 +1040,14 @@ class CoreManager:
                 "the dictionary to import is not an absolute file path"
             )
         client = self._require_client()
-        protected = (
-            tuple(protected_revisions)
-            if protected_revisions is not None
-            else self.protected_revisions()
-        )
-        await client.local_import_terms(str(path), protected_revisions=protected)
+        body: dict[str, Any] = {"path": str(path)}
+        protected = self._cleanup_protection(protected_revisions)
+        if protected is not None:
+            body["protected_revisions"] = protected
+        response = await client._request("POST", "/v1/local/data/import", json=body)
+        payload = client._json(response)
+        if not isinstance(payload, Mapping):
+            raise ClientError(ERROR_UNKNOWN)
         status = await self.refresh_status()
         await self.refresh_capabilities()
         return status
@@ -1048,12 +1063,26 @@ class CoreManager:
         Returns the settled status; raises when the update failed or the wait
         ran out. A failed update keeps the previous revision active - the
         status says so and this method reports it, rather than pretending the
-        dictionary is gone.
+        dictionary is gone. The poll is floored so a caller cannot spend the
+        control window faster than Core allows, and a 429 backs off (the
+        sleep is the cancellation point) instead of ending a long build.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
+        interval = max(float(poll), MIN_DATA_POLL_SECONDS)
         while True:
-            status = await self.refresh_status()
+            try:
+                status = await self.refresh_status()
+            except ClientError as exc:
+                if exc.code == ERROR_CANCELLED or exc.code != ERROR_RATE_LIMITED:
+                    raise
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise CoreManagerError(
+                        "timed out waiting for the dictionary update"
+                    ) from None
+                await asyncio.sleep(min(RATE_LIMIT_BACKOFF_SECONDS, remaining))
+                continue
             if not status.updating:
                 if status.state == "error":
                     raise CoreManagerError(
@@ -1061,36 +1090,58 @@ class CoreManager:
                     )
                 await self.refresh_capabilities()
                 return status
-            if loop.time() >= deadline:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
                 raise CoreManagerError("timed out waiting for the dictionary update")
-            await asyncio.sleep(poll)
+            await asyncio.sleep(min(interval, remaining))
 
     # -- Stop --------------------------------------------------------------
 
     async def stop(self) -> None:
         """Ask Core to shut down, then make sure the process is gone.
 
-        The graceful request is best effort - a wedged process is still
-        terminated within the bound - and no file in the data directory is
-        touched either way.
+        One deadline bounds the whole close: the graceful request, the drain
+        Core gets after accepting it, and the terminate/kill that follows. A
+        process that already exited is not asked to shut down over loopback
+        (on Windows that is a two-second refused-connection retry), and no
+        file in the data directory is touched either way.
         """
         self._stopping = True
         client, self._client = self._client, None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._shutdown_timeout
+        drained = False
         if client is not None:
-            with contextlib.suppress(Exception):
-                await client.local_shutdown()
+            if self.running:
+                remaining = deadline - loop.time()
+                if remaining > 0:
+                    try:
+                        await asyncio.wait_for(
+                            client._request("POST", "/v1/local/shutdown"),
+                            remaining,
+                        )
+                        drained = True
+                    except (ClientError, OSError, asyncio.TimeoutError):
+                        # The child is stopped below regardless; a failed
+                        # request only costs the graceful window.
+                        drained = False
             with contextlib.suppress(Exception):
                 await client.aclose()
-        await self._terminate(drained=True)
+        await self._terminate(drained=drained, deadline=deadline)
 
-    async def _terminate(self, *, drained: bool = False) -> None:
+    async def _terminate(
+        self, *, drained: bool = False, deadline: float | None = None
+    ) -> None:
         """Stop the child: a graceful drain first when one was requested.
 
         ``drained`` means the caller already asked Core to shut down over
-        ``/v1/local/shutdown``; the process then gets the shutdown timeout to
-        finish on its own, and only a process still alive after that is
+        ``/v1/local/shutdown``; the process then gets the rest of the deadline
+        to finish on its own, and only a process still alive after that is
         terminated and then killed.
         """
+        loop = asyncio.get_running_loop()
+        if deadline is None:
+            deadline = loop.time() + self._shutdown_timeout
         process = self._process
         if process is not None:
             stdin = process.stdin
@@ -1098,25 +1149,33 @@ class CoreManager:
                 with contextlib.suppress(Exception):
                     stdin.close()
             if process.returncode is None and drained:
+                remaining = max(0.0, deadline - loop.time())
                 with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(process.wait(), self._shutdown_timeout)
+                    await asyncio.wait_for(process.wait(), remaining)
             if process.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
                     process.terminate()
+                remaining = max(0.0, deadline - loop.time())
                 try:
-                    await asyncio.wait_for(process.wait(), self._shutdown_timeout)
+                    await asyncio.wait_for(process.wait(), remaining)
                 except asyncio.TimeoutError:
+                    # The deadline is spent; a kill is the last bound and it
+                    # cannot be refused by the child.
                     with contextlib.suppress(ProcessLookupError):
                         process.kill()
                     await process.wait()
             self._exit_code = process.returncode
-        for task in (self._stderr_task, self._exit_task):
+        for task in (self._stdout_task, self._stderr_task, self._exit_task):
             if task is not None and not task.done():
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
+        self._stdout_task = None
         self._stderr_task = None
         self._exit_task = None
         self._process = None
         self._handshake = None
-        self._capabilities = frozenset()
+        # The status belonged to that process; a restart starts from none.
+        self._data_status = None
+        # The credential lives exactly as long as the managed session.
+        self._session_token = None

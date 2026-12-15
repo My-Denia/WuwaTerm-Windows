@@ -13,15 +13,18 @@ import asyncio
 import json
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 from wuwaterm_client.core_manager import (
+    CoreDataStatus,
     CoreIncompatibleError,
     CoreManager,
     CoreManagerError,
     CoreStartError,
 )
+from wuwaterm_client.errors import ERROR_OFFLINE, ClientError
 
 # argv[1:] are the arguments Core would receive; stdin carries one JSON line.
 # The mode decides how the child misbehaves, and the record file is the only
@@ -134,3 +137,130 @@ def test_core_manager_launch_contract_and_failure_cleanup(tmp_path, monkeypatch)
     # No orphan: the stand-in process is gone.
     with pytest.raises(OSError):
         os.kill(document["pid"], 0)
+
+
+def _status(revision: str | None, *, ready: bool = True) -> CoreDataStatus:
+    return CoreDataStatus.from_json(
+        {
+            "state": "ready" if ready else "unready",
+            "revision": revision,
+            "terms_ready": ready,
+            "knowledge_ready": ready,
+            "updating": False,
+        }
+    )
+
+
+class _ControlRecord:
+    """A stand-in for the managed ApiClient: records the control requests."""
+
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, str, dict | None]] = []
+        self.refuse_update = False
+
+    async def _request(self, method: str, url: str, **kwargs):
+        self.requests.append((method, url, kwargs.get("json")))
+        if self.refuse_update and url.endswith("/data/update"):
+            raise ClientError("invalid_request", status_code=409)
+        return object()
+
+
+def test_cleanup_protection_is_opt_in_and_merges_the_active_revision() -> None:
+    """Core deletes nothing without an explicit list; an explicit one is merged.
+
+    ``protected_revisions=None`` is Core's fail-safe (no cleanup), so the
+    client must omit the field rather than send an empty or active-only list,
+    which would opt into deleting every unregistered rollback revision. When
+    the caller does opt in, the active revision and the registered ones are
+    added to what it asked for.
+    """
+    manager = CoreManager(data_dir="unused")
+    control = _ControlRecord()
+    manager._client = control
+    manager._process = SimpleNamespace(returncode=None)
+    manager._data_status = _status("dir-active")
+    manager.protect_revision("rollback-1")
+
+    async def scenario() -> tuple[bool, bool]:
+        plain = await manager.request_dictionary_update()
+        explicit = await manager.request_dictionary_update(
+            protected_revisions=["builtin"]
+        )
+        control.refuse_update = True
+        busy = await manager.request_dictionary_update(force=True)
+        return plain, busy, explicit
+
+    plain, busy, explicit = asyncio.run(scenario())
+    assert (plain, busy, explicit) == (True, False, True)
+    first, second, third = control.requests
+    assert first == ("POST", "/v1/local/data/update", {"force": False})
+    assert second[2]["protected_revisions"] == [
+        "builtin",
+        "dir-active",
+        "rollback-1",
+    ]
+    assert third[2] == {"force": True}
+
+
+class _DictionaryRecord:
+    """The dictionary half of ApiClient, as CoreManager publishes to it."""
+
+    def __init__(self, *, fail_identity: bool = False) -> None:
+        self.ready = True
+        self.revision: str | None = None
+        self.identity_requests = 0
+        self.fail_identity = fail_identity
+        self._digests = ["a" * 64, "b" * 64, "c" * 64]
+
+    def set_dictionary_ready(self, ready: bool) -> None:
+        self.ready = ready
+
+    def invalidate_dictionary_revision(self) -> None:
+        self.revision = None
+
+    async def get_dictionary(self):
+        self.identity_requests += 1
+        if self.fail_identity:
+            raise ClientError(ERROR_OFFLINE)
+        index = min(self.identity_requests - 1, len(self._digests) - 1)
+        self.revision = self._digests[index]
+        return SimpleNamespace(revision=self.revision)
+
+
+def test_data_generation_owns_the_content_revision() -> None:
+    """A directory revision name never becomes the cached content digest.
+
+    ``/v1/local/data/status`` names the active revision's directory while
+    ``/v1/dictionary`` returns a content digest. They are different
+    namespaces: the digest is read once per directory generation, cleared
+    when the generation changes or the dictionary stops being readable, and
+    a failed identity read leaves it unknown instead of keeping the old one.
+    """
+    manager = CoreManager(data_dir="unused")
+    record = _DictionaryRecord()
+
+    async def scenario() -> None:
+        await manager._adopt_data_status(record, _status("dir-1"))
+        assert (record.ready, record.revision) == (True, "a" * 64)
+        # The same generation is not asked again.
+        await manager._adopt_data_status(record, _status("dir-1"))
+        assert record.identity_requests == 1
+        # A new directory generation drops the old digest and reads once.
+        await manager._adopt_data_status(record, _status("dir-2"))
+        assert (record.revision, record.identity_requests) == ("b" * 64, 2)
+        # Unreadable: no digest survives, and no identity request is made.
+        await manager._adopt_data_status(record, _status("dir-2", ready=False))
+        assert (record.ready, record.revision) == (False, None)
+        assert record.identity_requests == 2
+        # Ready again for the same directory: one read, not a directory name.
+        await manager._adopt_data_status(record, _status("dir-2"))
+        assert (record.revision, record.identity_requests) == ("c" * 64, 3)
+
+        failing = _DictionaryRecord(fail_identity=True)
+        failing.revision = "a" * 64
+        await manager._adopt_data_status(failing, _status("dir-3"))
+        # Never the previous generation's digest when the read failed.
+        assert failing.revision is None
+        assert failing.identity_requests == 1
+
+    asyncio.run(scenario())

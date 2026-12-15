@@ -441,9 +441,11 @@ class ApiClient:
         # older server; `None` means nothing has been asked yet.
         self._capabilities: frozenset[str] | None = None
         # What the served dictionary last said about itself: its generation
-        # (GET /v1/dictionary, or a managed Core's data status) and whether it
+        # (the 64-hex content digest from GET /v1/dictionary) and whether it
         # is readable at all. Official collision answers are cached against
         # the generation, so a stale one must never be reported as current.
+        # A managed Core's DIRECTORY revision name is a different thing and
+        # stays in CoreManager; it never lands in this field.
         self._dictionary_revision: str | None = None
         self._dictionary_ready = True
         self._token_provider = token_provider
@@ -522,7 +524,7 @@ class ApiClient:
         # switch back to an older server cannot inherit user-memory fields
         # it would reject until its own list is fetched again.
         self._capabilities = None
-        # The dictionary generation belongs to the old server too.
+        # The dictionary generation and readiness belong to the old server too.
         self._dictionary_revision = None
         self._dictionary_ready = True
 
@@ -983,6 +985,16 @@ class ApiClient:
         self._capabilities = capabilities
         return capabilities
 
+    @property
+    def capabilities(self) -> frozenset[str]:
+        """The last capability list fetched; empty before the first.
+
+        A server that lists none and one not asked yet are the same here:
+        callers that need to tell them apart are looking at the wrong layer,
+        because an unfetched list is not an answer.
+        """
+        return self._capabilities or frozenset()
+
     # -- Official collisions and dictionary state -------------------------
 
     @property
@@ -990,17 +1002,24 @@ class ApiClient:
         """The served dictionary's last known generation, or ``None``."""
         return self._dictionary_revision
 
-    def set_dictionary_state(
-        self, *, ready: bool, revision: str | None
-    ) -> None:
-        """Record the served dictionary's readiness and generation.
+    def set_dictionary_ready(self, ready: bool) -> None:
+        """Record whether the served dictionary can answer requests now.
 
-        A managed Core knows both from ``GET /v1/local/data/status`` without a
-        request of its own, so its owner pushes them here. Nothing secret is
-        involved and an empty revision just means "not identified yet".
+        A managed Core knows this from ``GET /v1/local/data/status`` without
+        a request of its own. Readiness is separate from the generation: the
+        revision is what the dictionary IS, readiness is whether it can be
+        read at all right now.
         """
         self._dictionary_ready = bool(ready)
-        self._dictionary_revision = revision if revision else None
+
+    def invalidate_dictionary_revision(self) -> None:
+        """Forget the dictionary generation because a new one is served.
+
+        The next ``GET /v1/dictionary`` is the only thing that may fill it
+        again; callers must never substitute another identifier (a managed
+        Core's directory revision name, a timestamp) for the content digest.
+        """
+        self._dictionary_revision = None
 
     def official_collision_source(
         self,
@@ -1042,20 +1061,29 @@ class ApiClient:
         Fetched after the batch on purpose: if the dictionary changed at any
         point before this answer, the returned generation differs from the
         one the batch was scheduled under and the caller discards the hits
-        instead of mixing two dictionaries. A server that cannot name its
-        dictionary keeps whatever generation was last known (possibly none),
-        and the caller's revision check then simply has nothing to compare.
+        instead of mixing two dictionaries. When the server cannot name its
+        dictionary (no capability, a 404, or a failed identity read) the
+        answer is ``None`` rather than the last known generation: a failed
+        read says nothing about which dictionary answered the batch, and an
+        old name would cache new hits under the wrong one.
         """
         if CAPABILITY_DICTIONARY_IDENTITY not in (self._capabilities or ()):
             return self._dictionary_revision
         try:
-            await self.get_dictionary()
+            identity = await self.get_dictionary()
         except ClientError as exc:
             if exc.code == ERROR_CANCELLED:
                 raise
-            # Identity is provenance, not the answer itself: the hits stand,
-            # cached under the last known generation.
-        return self._dictionary_revision
+            # The hits stand, but no generation can be claimed for them:
+            # keeping the last known one would mix two dictionaries.
+            self.invalidate_dictionary_revision()
+            return None
+        if identity is None:
+            # The capability promised an identity and the endpoint gave
+            # none; nothing verified survives, including the old digest.
+            self.invalidate_dictionary_revision()
+            return None
+        return identity.revision
 
     async def lookup_official_collisions(
         self, queries: Sequence[tuple[str, str]]
