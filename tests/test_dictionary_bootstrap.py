@@ -110,6 +110,46 @@ def _write_schema2_terms_db(path: Path) -> None:
         conn.close()
 
 
+def _write_empty_terms_db(path: Path) -> None:
+    """A schema-valid ``terms.db`` with metadata but no term rows."""
+    import sqlite3
+
+    from wuwaterm.db import SCHEMA, SCHEMA_VERSION
+
+    Path(path).unlink(missing_ok=True)
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(SCHEMA)
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES ('schema_version', ?)",
+            (SCHEMA_VERSION,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _write_terms_db_without_terms_table(path: Path) -> None:
+    """A ``terms.db`` with valid metadata but no ``terms`` table."""
+    import sqlite3
+
+    from wuwaterm.db import SCHEMA_VERSION
+
+    Path(path).unlink(missing_ok=True)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES ('schema_version', ?)",
+            (SCHEMA_VERSION,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _terms_builder(source: Path, terms_db: Path, *, profile_name=None, source_commit=None) -> int:
     _write_minimal_terms_db(Path(terms_db))
     return 7
@@ -325,6 +365,59 @@ def test_cleanup_keeps_the_newest_readable_previous_revision_beyond_temp_dirs(
     # directories (including a corrupt terms.db) sort ahead of it.
     assert {"active", "readable-newer"} <= remaining
     assert "readable-older" not in remaining
+
+
+def test_cleanup_ignores_newer_empty_or_termsless_dictionaries(
+    service: DictionaryBootstrapService,
+) -> None:
+    """Only a non-empty ``terms.db`` counts as the protected rollback target."""
+    modified = {
+        "active": 1000,
+        "readable-usable": 1010,
+        "newer-empty": 1020,
+        "newer-termsless": 1030,
+        "temp-empty": 1040,
+    }
+    for name in modified:
+        service.revisions_dir.joinpath(name).mkdir(parents=True)
+    _write_minimal_terms_db(service.terms_db_path("active"))
+    _write_minimal_terms_db(service.terms_db_path("readable-usable"))
+    _write_empty_terms_db(service.terms_db_path("newer-empty"))
+    _write_terms_db_without_terms_table(service.terms_db_path("newer-termsless"))
+    for name, stamp in modified.items():
+        os.utime(service.revisions_dir / name, (stamp, stamp))
+
+    service._cleanup("active")
+
+    remaining = {item.name for item in service.revisions_dir.iterdir()}
+    assert {"active", "readable-usable"} <= remaining
+    assert "newer-empty" not in remaining
+    assert "newer-termsless" not in remaining
+
+
+def test_cleanup_fails_safe_when_protected_revisions_provider_returns_none(
+    tmp_path: Path,
+) -> None:
+    def provider() -> tuple[str, ...]:
+        return None  # type: ignore[return-value]
+
+    service = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        protected_revisions_provider=provider,
+    )
+    for index, name in enumerate(("active", "stale-old", "stale-new")):
+        directory = service.revisions_dir / name
+        directory.mkdir(parents=True)
+        os.utime(directory, (1000 + index, 1000 + index))
+
+    with pytest.raises(ValueError, match="collection of revision names"):
+        service.protected_revisions()
+    service._cleanup("active")
+    assert {item.name for item in service.revisions_dir.iterdir()} == {
+        "active",
+        "stale-old",
+        "stale-new",
+    }
 
 
 def test_cleanup_keeps_explicitly_protected_revisions(tmp_path: Path) -> None:

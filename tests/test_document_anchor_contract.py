@@ -650,7 +650,7 @@ def test_established_renderings_harvest_matches_core(contract_source) -> None:
             (("心", "Hsin"),),
         ),
         ("\ud800", "Heart: here.", (), ()),
-        ("心\x00：来了。", "Heart: here.", (("心", "Hsin"),), ((" 洛宁 ", " Loning "))),
+        ("心\x00：来了。", "Heart: here.", (("心", "Hsin"),), ((" 洛宁 ", " Loning "),)),
     ]
     for source, target, official, already in cases:
         assert anchor.extract_established_renderings(

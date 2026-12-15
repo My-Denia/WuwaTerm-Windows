@@ -1692,14 +1692,13 @@ class DictionaryBootstrapService:
         provider = self._protected_revisions_provider
         if provider is not None:
             reported = provider()
-            if reported is not None:
-                if isinstance(reported, (str, bytes)):
-                    raise ValueError(
-                        "protected revision names must be a collection of revision names"
-                    )
-                for name in reported:
-                    if _safe_revision_name(name):
-                        names.add(name)
+            if reported is None or isinstance(reported, (str, bytes)):
+                raise ValueError(
+                    "protected revision names must be a collection of revision names"
+                )
+            for name in reported:
+                if _safe_revision_name(name):
+                    names.add(name)
         return frozenset(names)
 
     def _revision_is_readable(
@@ -1711,8 +1710,8 @@ class DictionaryBootstrapService:
         terms = self.terms_db_path(revision)
         if not terms.is_file():
             return False
-        version = _read_terms_schema_version(terms)
-        if version is None:
+        version, has_terms = _read_terms_db_identity(terms)
+        if version is None or not has_terms:
             return False
         valid = (
             _valid_terms_schema_versions()
@@ -1725,14 +1724,12 @@ class DictionaryBootstrapService:
 
     def _newest_readable_revision(self, entries: Sequence[Path]) -> str | None:
         valid = _valid_terms_schema_versions()
-        readable = [
-            entry
-            for entry in entries
-            if self._revision_is_readable(entry.name, valid_versions=valid)
-        ]
-        if not readable:
-            return None
-        return max(readable, key=lambda entry: (_last_modified(entry), entry.name)).name
+        for entry in sorted(
+            entries, key=lambda item: (_last_modified(item), item.name), reverse=True
+        ):
+            if self._revision_is_readable(entry.name, valid_versions=valid):
+                return entry.name
+        return None
 
     def _cleanup(self, keep: str | None) -> None:
         """Best-effort removal of old revisions, never a protected one.
@@ -1771,24 +1768,28 @@ class DictionaryBootstrapService:
                 continue
 
 
-def _read_terms_schema_version(terms_db: Path) -> str | None:
-    """The schema version recorded in ``terms_db``, or None when unreadable."""
+def _read_terms_db_identity(terms_db: Path) -> tuple[str | None, bool]:
+    """Read schema version and whether ``terms`` has a row, in one read-only open."""
     connection: sqlite3.Connection | None = None
     try:
         uri = f"{terms_db.resolve().as_uri()}?mode=ro"
         connection = sqlite3.connect(uri, uri=True)
-        row = connection.execute(
+        version_row = connection.execute(
             "SELECT value FROM metadata WHERE key = 'schema_version'"
         ).fetchone()
+        terms_row = connection.execute("SELECT 1 FROM terms LIMIT 1").fetchone()
     except (OSError, sqlite3.Error, ValueError):
-        return None
+        return None, False
     finally:
         if connection is not None:
             with contextlib.suppress(Exception):
                 connection.close()
-    if row is None or not isinstance(row[0], str):
-        return None
-    return row[0]
+    version = (
+        version_row[0]
+        if version_row is not None and isinstance(version_row[0], str)
+        else None
+    )
+    return version, terms_row is not None
 
 
 def _valid_terms_schema_versions() -> tuple[str, ...]:
