@@ -44,7 +44,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -73,8 +73,9 @@ TERMS_DB_NAME = "terms.db"
 KNOWLEDGE_DB_NAME = "knowledge.db"
 ACTIVE_FORMAT_VERSION = 1
 
-# The active revision plus one predecessor: enough to roll back a bad build,
-# small enough that the two databases cannot pile up.
+# One recent leftover directory beyond the active revision and whichever
+# readable/protected revisions must survive: enough to roll back a bad build,
+# small enough that stale builds cannot pile up.
 KEEP_INACTIVE_REVISIONS = 1
 
 # Distinguishes "use the service's confirmed default mirror prefix" from an
@@ -255,6 +256,8 @@ class DictionaryBootstrapService:
         knowledge_builder: Callable[..., Any] | None = None,
         http_transport: httpx.BaseTransport | None = None,
         base_url_prefix: str | None = None,
+        protected_revisions: Collection[str] = (),
+        protected_revisions_provider: Callable[[], Collection[str]] | None = None,
     ) -> None:
         self._data_dir = Path(data_dir) if data_dir is not None else _default_data_dir()
         self._profile_name = profile_name
@@ -269,6 +272,10 @@ class DictionaryBootstrapService:
         self._knowledge_builder = knowledge_builder
         self._http_transport = http_transport
         self._base_url_prefix = _coerce_mirror_prefix(base_url_prefix)
+        if isinstance(protected_revisions, (str, bytes)):
+            raise ValueError("protected_revisions must be a collection of revision names")
+        self._configured_protected_revisions = tuple(protected_revisions)
+        self._protected_revisions_provider = protected_revisions_provider
         self._lock = threading.Lock()
         # Short critical section serializing update cancellation acceptance and
         # the final ``os.replace`` of ``active.json`` (temp-file write and
@@ -1669,8 +1676,72 @@ class DictionaryBootstrapService:
 
     # -- Cleanup -----------------------------------------------------------
 
+    def protected_revisions(self) -> frozenset[str]:
+        """Revision names cleanup must keep in addition to the active one.
+
+        Static entries configured at construction plus whatever the optional
+        provider asks to pin (for example a Core manager holding the previous
+        or builtin dictionary). A name that does not exist on disk is kept in
+        the set harmlessly; cleanup only compares directory names.
+        """
+        names = {
+            name
+            for name in self._configured_protected_revisions
+            if _safe_revision_name(name)
+        }
+        provider = self._protected_revisions_provider
+        if provider is not None:
+            reported = provider()
+            if reported is not None:
+                if isinstance(reported, (str, bytes)):
+                    raise ValueError(
+                        "protected revision names must be a collection of revision names"
+                    )
+                for name in reported:
+                    if _safe_revision_name(name):
+                        names.add(name)
+        return frozenset(names)
+
+    def _revision_is_readable(
+        self, revision: str, *, valid_versions: tuple[str, ...] | None = None
+    ) -> bool:
+        """Whether ``revision`` carries a readable ``terms.db`` for this Core."""
+        if not _safe_revision_name(revision):
+            return False
+        terms = self.terms_db_path(revision)
+        if not terms.is_file():
+            return False
+        version = _read_terms_schema_version(terms)
+        if version is None:
+            return False
+        valid = (
+            _valid_terms_schema_versions()
+            if valid_versions is None
+            else valid_versions
+        )
+        if valid:
+            return version in valid
+        return version.isdigit()
+
+    def _newest_readable_revision(self, entries: Sequence[Path]) -> str | None:
+        valid = _valid_terms_schema_versions()
+        readable = [
+            entry
+            for entry in entries
+            if self._revision_is_readable(entry.name, valid_versions=valid)
+        ]
+        if not readable:
+            return None
+        return max(readable, key=lambda entry: (_last_modified(entry), entry.name)).name
+
     def _cleanup(self, keep: str | None) -> None:
-        """Best-effort removal of old revisions.
+        """Best-effort removal of old revisions, never a protected one.
+
+        The active revision, the newest readable predecessor (so a rollback
+        target still has a readable ``terms.db``) and every revision named by
+        :meth:`protected_revisions` survive regardless of directory mtimes. If
+        the protection provider cannot answer, nothing is removed: an unknown
+        pin set must not delete a revision a caller still needs.
 
         A file still open elsewhere makes Windows refuse with
         ``PermissionError``/``WinError 32``; that is expected while the client
@@ -1681,13 +1752,52 @@ class DictionaryBootstrapService:
             entries = [entry for entry in self.revisions_dir.iterdir() if entry.is_dir()]
         except OSError:
             return
-        stale = [entry for entry in entries if entry.name != keep]
+        try:
+            protected = set(self.protected_revisions())
+        except Exception:  # noqa: BLE001 - unknown pins must fail safe
+            return
+        keep_names = protected | (set() if keep is None else {keep})
+        previous = self._newest_readable_revision(
+            [entry for entry in entries if entry.name not in keep_names]
+        )
+        if previous is not None:
+            keep_names.add(previous)
+        stale = [entry for entry in entries if entry.name not in keep_names]
         stale.sort(key=_last_modified, reverse=True)
         for entry in stale[KEEP_INACTIVE_REVISIONS:]:
             try:
                 shutil.rmtree(entry)
             except OSError:
                 continue
+
+
+def _read_terms_schema_version(terms_db: Path) -> str | None:
+    """The schema version recorded in ``terms_db``, or None when unreadable."""
+    connection: sqlite3.Connection | None = None
+    try:
+        uri = f"{terms_db.resolve().as_uri()}?mode=ro"
+        connection = sqlite3.connect(uri, uri=True)
+        row = connection.execute(
+            "SELECT value FROM metadata WHERE key = 'schema_version'"
+        ).fetchone()
+    except (OSError, sqlite3.Error, ValueError):
+        return None
+    finally:
+        if connection is not None:
+            with contextlib.suppress(Exception):
+                connection.close()
+    if row is None or not isinstance(row[0], str):
+        return None
+    return row[0]
+
+
+def _valid_terms_schema_versions() -> tuple[str, ...]:
+    """Schema versions the embedded Core reads, or empty when Core is absent."""
+    try:
+        from wuwaterm.db import LEGACY_SCHEMA_VERSIONS, SCHEMA_VERSION
+    except ImportError:
+        return ()
+    return (SCHEMA_VERSION, *LEGACY_SCHEMA_VERSIONS)
 
 
 def _safe_revision_name(value: object) -> bool:

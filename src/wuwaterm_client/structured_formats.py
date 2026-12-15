@@ -22,7 +22,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from wuwaterm.native_kernel import require_native_module
+from .native_kernel_loader import require_native_module
 
 MAX_STRUCTURED_FILE_BYTES = 1_048_576
 MAX_STRUCTURED_SEGMENTS = 512

@@ -296,6 +296,74 @@ def test_a_locked_old_revision_is_left_for_next_time(
     assert (service.revisions_dir / "locked").is_dir()
 
 
+def test_cleanup_keeps_the_newest_readable_previous_revision_beyond_temp_dirs(
+    service: DictionaryBootstrapService,
+) -> None:
+    """Late unreadable/temporary directories must not evict the rollback target."""
+    modified = {
+        "active": 1000,
+        "readable-older": 1010,
+        "readable-newer": 1020,
+        "corrupt": 1030,
+        "temp-empty": 1040,
+    }
+    for name in modified:
+        service.revisions_dir.joinpath(name).mkdir(parents=True)
+    _write_minimal_terms_db(service.terms_db_path("active"))
+    _write_minimal_terms_db(service.terms_db_path("readable-older"))
+    _write_minimal_terms_db(service.terms_db_path("readable-newer"))
+    (service.revisions_dir / "corrupt" / "terms.db").write_text(
+        "not a database", encoding="utf-8"
+    )
+    for name, stamp in modified.items():
+        os.utime(service.revisions_dir / name, (stamp, stamp))
+
+    service._cleanup("active")
+
+    remaining = {item.name for item in service.revisions_dir.iterdir()}
+    # The newest readable predecessor survives even though three later
+    # directories (including a corrupt terms.db) sort ahead of it.
+    assert {"active", "readable-newer"} <= remaining
+    assert "readable-older" not in remaining
+
+
+def test_cleanup_keeps_explicitly_protected_revisions(tmp_path: Path) -> None:
+    pinned = ("core-previous",)
+    failing = False
+
+    def provider() -> tuple[str, ...]:
+        if failing:
+            raise RuntimeError("manager not ready")
+        return pinned
+
+    service = DictionaryBootstrapService(
+        data_dir=tmp_path / "data",
+        protected_revisions=("builtin-old",),
+        protected_revisions_provider=provider,
+    )
+    for index, name in enumerate(
+        ("builtin-old", "core-previous", "active", "stale-old", "stale-new")
+    ):
+        directory = service.revisions_dir / name
+        directory.mkdir(parents=True)
+        os.utime(directory, (1000 + index, 1000 + index))
+
+    assert service.protected_revisions() == frozenset({"builtin-old", "core-previous"})
+    service._cleanup("active")
+    remaining = {item.name for item in service.revisions_dir.iterdir()}
+    assert {"active", "builtin-old", "core-previous", "stale-new"} == remaining
+
+    # A provider that cannot answer fails safe: cleanup deletes nothing.
+    stale = service.revisions_dir / "stale-old"
+    stale.mkdir()
+    os.utime(stale, (900, 900))
+    failing = True
+    service._cleanup("active")
+    assert {item.name for item in service.revisions_dir.iterdir()} == remaining | {
+        "stale-old"
+    }
+
+
 def test_normal_update_after_forced_rebuild_stays_on_rebuilt_revision(
     service: DictionaryBootstrapService,
 ) -> None:
