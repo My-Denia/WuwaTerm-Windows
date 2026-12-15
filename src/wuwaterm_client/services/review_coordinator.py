@@ -1372,8 +1372,15 @@ class ReviewCoordinator:
             )
             if self.scoped_pair_indices is None:
                 before = self._alignment.context_for(payload, pair)
-                precedent_pairs = pairs
-                clamp_precedents = False
+                precedents = (
+                    semantic.select_precedents(
+                        sessions.precedent_candidates(payload, pairs),
+                        key[4],
+                        pair.source.core_start,
+                    )
+                    if self.host.precedents_selected() and need_semantic
+                    else []
+                )
             else:
                 before = (
                     self._alignment.context_for(payload, pair)
@@ -1381,16 +1388,15 @@ class ReviewCoordinator:
                     else None
                 )
                 precedent_pairs = [p for p in pairs if p.index in self.scoped_pair_indices]
-                clamp_precedents = True
-            precedents = (
-                semantic.select_precedents(
-                    sessions.precedent_candidates(payload, precedent_pairs, clamp_to_pair=clamp_precedents),
-                    key[4],
-                    pair.source.core_start,
+                precedents = (
+                    semantic.select_precedents(
+                        sessions.precedent_candidates(payload, precedent_pairs, clamp_to_pair=True),
+                        key[4],
+                        pair.source.core_start,
+                    )
+                    if self.host.precedents_selected() and need_semantic
+                    else []
                 )
-                if self.host.precedents_selected() and need_semantic
-                else []
-            )
             self.host.render_semantic_progress()
             report = None
             error: ClientError | str | None = None
