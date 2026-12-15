@@ -3054,7 +3054,6 @@ def test_a_successful_save_anchors_protection_and_updates_memory(qapp, tmp_path:
 
 def test_consistency_propagation_receives_protected_paragraphs(qapp, monkeypatch) -> None:
     from wuwaterm_client import consistency_lqa as clqa
-    from wuwaterm_client.document_edits import EditOutcome
 
     view = ManuscriptView(ApiClient(None))
     install(view, "S0\n\nS1", "T0\n\nT1")
@@ -3063,14 +3062,13 @@ def test_consistency_propagation_receives_protected_paragraphs(qapp, monkeypatch
 
     def fake(request, **kwargs):
         captured.update(kwargs)
-        return clqa.ConsistencyPropagationResult(0, 0, (), ()), EditOutcome()
+        return None
 
-    monkeypatch.setattr(view._controller, "propagate_consistency_fix", fake)
+    monkeypatch.setattr(view._controller, "preview_consistency_fix", fake)
     monkeypatch.setattr(view, "_collect_official_terms", lambda *args, **kwargs: ())
-    monkeypatch.setattr(view, "_refresh_consistency_lqa", lambda *args, **kwargs: None)
     request = clqa.ConsistencyPropagationRequest(
         kind="source_rendering_inconsistency", source="秧秧", chosen_target="Yangyang")
-    view._propagate_consistency(request, "秧秧", "Yangyang")
+    view._open_consistency_preview(request, "秧秧", "Yangyang")
     assert captured["protected_segments"] == {1}
 
 

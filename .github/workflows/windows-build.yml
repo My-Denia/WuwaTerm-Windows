@@ -209,8 +209,28 @@ jobs:
           use-cache: 'true'
           native-wheel-dir: ${{ needs.native-wheel.outputs.has_native_kernel == 'true' && format('{0}/native-wheel', runner.temp) || '' }}
           core-wheel-dir: ${{ needs.native-wheel.outputs.has_native_kernel == 'true' && format('{0}/core-wheel', runner.temp) || '' }}
+      - name: Cache Simplified Chinese capture fonts
+        id: sc-fonts-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/capture-fonts
+          key: capture-fonts-notosanscjksc-f8d15753
+      - name: Provision Simplified Chinese capture fonts
+        if: steps.sc-fonts-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/capture-fonts"
+          base="https://raw.githubusercontent.com/notofonts/noto-cjk/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/OTF/SimplifiedChinese"
+          curl -fsSL --retry 3 "$base/NotoSansCJKsc-Regular.otf" \
+            -o "$RUNNER_TEMP/capture-fonts/NotoSansCJKsc-Regular.otf"
+          curl -fsSL --retry 3 "$base/NotoSansCJKsc-Bold.otf" \
+            -o "$RUNNER_TEMP/capture-fonts/NotoSansCJKsc-Bold.otf"
       - name: Capture workbench screenshots (simulated, offscreen)
         shell: bash
+        env:
+          WUWATERM_CAPTURE_FONT_DIR: ${{ runner.temp }}/capture-fonts
+          WUWATERM_REQUIRE_SC_FONT: '1'
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/workbench-screenshots"

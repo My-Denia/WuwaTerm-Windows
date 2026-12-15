@@ -63,6 +63,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import httpx
 import keyring
 from keyring.backend import KeyringBackend
+from PySide6.QtGui import QFont, QFontDatabase, QRawFont
 from PySide6.QtWidgets import QApplication
 
 from wuwaterm_client import semantic, theme
@@ -745,6 +746,106 @@ def _srt_subtitle_qa_clean():
     return _srt_qa_window(SRT_QA_CLEAN_SOURCE, SRT_QA_CLEAN_TARGET)
 
 
+def _term_correction_preview():
+    """Unified patch preview in ConsistencyLqaCard with checked rows and skipped reasons."""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QScrollArea
+    from wuwaterm_client.manuscript import paragraph_hash
+
+    window = _window(_Server(False))
+    view = window.manuscript_view
+    src = "\n\n".join([
+        "主C：第一段爆发轴起手，注意切人时机。",
+        "主C：第二段衔接协奏技能，保持输出覆盖。",
+        "主C：第三段受保护人工定稿，禁止自动覆盖。",
+        "另外需要注意主C在长轴里的能量循环。",
+    ])
+    tgt = "\n\n".join([
+        "Carry: Open the first burst window and watch the swap timing.",
+        "Carry: Chain the Outro Skill to keep damage uptime.",
+        "Carry: Locked human final wording in paragraph three.",
+        "Also watch energy cycling across the longer rotation.",
+    ])
+    value = empty_workfile()
+    value.update(source=src, target=tgt, direction="en")
+    value["paragraph_protection"] = [{
+        "target_index": 2,
+        "target_hash": paragraph_hash("Carry: Locked human final wording in paragraph three."),
+        "origin": "manual",
+        "source_hash": None,
+        "direction": None,
+    }]
+    view._replace_document(value, None)
+    view._termbase_store.reset()
+    entry = view._termbase_store.add(
+        source="主C", target="main DPS", direction="en", kind="preferred_term"
+    )
+    view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
+    view._saved_payload = dict(view._payload)
+    QApplication.processEvents()
+    scroll = view.inspector.findChild(QScrollArea)
+    if scroll is not None:
+        top = view.consistency_card.mapTo(scroll.widget(), QPoint(0, 0)).y()
+        scroll.verticalScrollBar().setValue(max(0, top - 12))
+        QApplication.processEvents()
+    return window
+
+
+def _term_correction_applied_review():
+    """Post-apply state: applied summary, remaining LQA item, and on-demand scoped review button."""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QScrollArea
+
+    window = _term_correction_preview()
+    view = window.manuscript_view
+    # Uncheck paragraph 2 (index 1) so one remaining drift item stays visible alongside the review CTA.
+    if 1 in view.consistency_card._preview_checkboxes:
+        view.consistency_card._preview_checkboxes[1].setChecked(False)
+    view.consistency_card.preview_apply_button.click()
+    view._saved_payload = dict(view._payload)
+    QApplication.processEvents()
+    scroll = view.inspector.findChild(QScrollArea)
+    if scroll is not None:
+        top = view.consistency_card.mapTo(scroll.widget(), QPoint(0, 0)).y()
+        scroll.verticalScrollBar().setValue(max(0, top - 12))
+        QApplication.processEvents()
+    return window
+
+
+def _terms_localized_manuscript_adopt():
+    """Four-language lookup started from a manuscript selection with return bar and pair adoption."""
+    from wuwaterm_client.localized_terms import (
+        CAPABILITY_LOCALIZED_TERMS,
+        CAPABILITY_LOCALIZED_TERMS_CANDIDATES,
+    )
+    from wuwaterm_client.ui.terms_view import ManuscriptLookupContext
+
+    window = _window(_Server(False))
+    window._setup_dismissed = True
+    window._refresh_setup_card()
+    view = window.terms_view
+    view.set_capabilities(
+        frozenset({CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES})
+    )
+    ctx = ManuscriptLookupContext(
+        document_token=window.manuscript_view.document_token,
+        document_path=None,
+        document_revision=0,
+        document_title="未命名稿件",
+        direction="en",
+        side="source",
+        query="回音",
+        source_lang="zh",
+    )
+    view.begin_manuscript_lookup(ctx, auto_search=False)
+    view._render_localized_result(_candidate_localized_result())
+    window.show_page(main_window_module.PAGE_TERMS)
+    QApplication.processEvents()
+    view.detail_scroll.ensureWidgetVisible(view.adopt_pair_button, 0, 12)
+    QApplication.processEvents()
+    return window
+
+
 def _states(semantic: bool):
     """(name, builder) pairs; each builder returns a window ready to grab."""
     long_source = "\n\n".join([SOURCE] * 24)
@@ -957,7 +1058,10 @@ def _states(semantic: bool):
                 ("16-terms-localized-candidates", _terms_localized_candidates),
                 ("17-terms-localized-pending-review", _terms_localized_pending_review),
                 ("18-srt-subtitle-qa-warnings", _srt_subtitle_qa_warnings),
-                ("19-srt-subtitle-qa-clean", _srt_subtitle_qa_clean)]
+                ("19-srt-subtitle-qa-clean", _srt_subtitle_qa_clean),
+                ("20-term-correction-preview", _term_correction_preview),
+                ("21-term-correction-applied-review", _term_correction_applied_review),
+                ("22-terms-localized-manuscript-adopt", _terms_localized_manuscript_adopt)]
     else:
         states = [("04-terms", terms), ("05-semantic-issue", semantic_issue),
                   ("06-quota-paused", quota), ("07-segments", segments),
@@ -991,15 +1095,75 @@ def _capture(app, build, path: Path) -> bool:
     return saved
 
 
+_SC_FONT_PROBE = "审译选预览补护编词确"
+_SC_FONT_CANDIDATES = (
+    "Noto Sans CJK SC",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "WenQuanYi Zen Hei",
+)
+
+
+def _font_supports_sc(family: str) -> bool:
+    if not family:
+        return False
+    raw = QRawFont.fromFont(QFont(family))
+    return raw.isValid() and all(raw.supportsCharacter(ord(ch)) for ch in _SC_FONT_PROBE)
+
+
+def _configure_capture_fonts(app: QApplication) -> str | None:
+    """Load optional capture fonts and select a Simplified-Chinese-capable fallback."""
+    loaded_families: list[str] = []
+    font_dir_env = os.environ.get("WUWATERM_CAPTURE_FONT_DIR", "").strip()
+    if font_dir_env:
+        font_dir = Path(font_dir_env)
+        if font_dir.is_dir():
+            for ext in ("*.otf", "*.ttf", "*.ttc"):
+                for font_path in sorted(font_dir.glob(ext)):
+                    font_id = QFontDatabase.addApplicationFont(str(font_path))
+                    if font_id >= 0:
+                        for fam in QFontDatabase.applicationFontFamilies(font_id):
+                            if fam not in loaded_families:
+                                loaded_families.append(fam)
+    available = set(QFontDatabase.families())
+    sc_family: str | None = None
+    for fam in (*loaded_families, *_SC_FONT_CANDIDATES):
+        if fam in available and _font_supports_sc(fam):
+            sc_family = fam
+            break
+    if sc_family is None:
+        if os.environ.get("WUWATERM_REQUIRE_SC_FONT") == "1":
+            raise RuntimeError(
+                "No Simplified-Chinese-capable font available for offscreen capture "
+                f"(WUWATERM_CAPTURE_FONT_DIR={font_dir_env!r}, loaded={loaded_families!r})"
+            )
+        return None
+    QFont.insertSubstitutions("Microsoft YaHei UI", [sc_family])
+    QFont.insertSubstitutions("Microsoft YaHei", [sc_family])
+    base_font = app.font()
+    base_font.setFamilies(["Segoe UI", sc_family, "Microsoft YaHei UI", "Microsoft YaHei"])
+    app.setFont(base_font)
+    return sc_family
+
+
 def main() -> int:
     keyring.set_keyring(_MemoryKeyring())
     app = QApplication.instance() or QApplication([sys.argv[0]])
     app.setStyle("Fusion")
+    sc_family = _configure_capture_fonts(app)
     ARGS.out = ARGS.out.resolve() if ARGS.out.is_absolute() else (_ORIGINAL_CWD / ARGS.out).resolve()
     ARGS.out.mkdir(parents=True, exist_ok=True)
     scale_tag = ARGS.scale.replace(".", "")
     for scheme in ARGS.themes.split(","):
         theme.apply_theme(app, scheme)
+        if sc_family and sc_family != "Microsoft YaHei UI":
+            qss = app.styleSheet()
+            if '"Microsoft YaHei UI"' in qss:
+                app.setStyleSheet(
+                    qss.replace('"Microsoft YaHei UI"', f'"{sc_family}", "Microsoft YaHei UI"')
+                )
         modes = [item for item in (("plain", False), ("semantic", True)) if item[0] in ARGS.modes.split(",")]
         for mode, with_semantic in modes:
             for name, build in _states(with_semantic):
