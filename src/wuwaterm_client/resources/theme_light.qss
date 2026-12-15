@@ -112,7 +112,6 @@ QDialog #pageTitle {
 
 #navBar {
     background-color: @bg-canvas@;
-    border-right: 1px solid @border-subtle@;
 }
 
 #navItem {
@@ -952,16 +951,33 @@ QProgressBar::chunk {
 
 QMenuBar {
     background-color: @bg-layer@;
-    color: @text-primary@;
+    color: @text-secondary@;
     border: none;
-    border-bottom: 1px solid @border-subtle@;
-    padding: 2px 4px;
+    padding: 3px 8px;
 }
 
 QMenuBar::item {
     background-color: transparent;
-    border-radius: 6px;
-    padding: 4px 12px;
+    border-radius: 5px;
+    padding: 4px 9px;
+    font-size: @font-size-secondary@;
+}
+
+#navBar #activityItem, #workspaceStatus #commandButton {
+    min-height: 24px;
+    padding: 2px 9px;
+    font-size: @font-size-secondary@;
+    border: 1px solid transparent;
+    color: @text-secondary@;
+}
+
+#navBar #activityItem:checked {
+    background-color: @accent-soft-bg@;
+    color: @accent-soft-fg@;
+}
+
+#navBar #activityItem:focus, #workspaceStatus #commandButton:focus {
+    border-color: @focus-ring@;
 }
 
 QMenuBar::item:selected {
@@ -1062,8 +1078,40 @@ QDialogButtonBox {
 /* ---------------------------------------------------------- 工作台 */
 
 #workbenchToolbar {
-    background-color: @bg-layer@;
+    background-color: @bg-surface@;
     border-bottom: 1px solid @border-card@;
+}
+
+#workbenchToolbar QPushButton, #editorHeader QPushButton {
+    min-height: 28px;
+    padding: 2px 6px;
+}
+
+#workbenchToolbar #primaryButton {
+    padding: 2px 14px;
+    font-weight: 600;
+}
+
+#workbenchToolbar #primaryButton:disabled {
+    background-color: @accent-soft-bg@;
+    border-color: @accent-soft-bg@;
+    color: @accent-soft-fg@;
+}
+
+#workbenchToolbar QComboBox {
+    min-height: 28px;
+    padding: 2px 24px 2px 10px;
+    background-color: @bg-layer@;
+    border: 1px solid transparent;
+}
+
+#workbenchToolbar QComboBox:focus {
+    border-color: @focus-ring@;
+}
+
+#workspaceStatus {
+    background-color: @bg-layer@;
+    border-top: 1px solid @border-card@;
 }
 
 #findBar {
@@ -1075,17 +1123,25 @@ QDialogButtonBox {
 #editorSurface,
 #reviewInspector {
     background-color: @bg-surface@;
-    border: 1px solid @border-card@;
-    border-radius: 8px;
+    border: none;
 }
 
 QSplitter::handle {
-    background-color: transparent;
-    border-radius: 3px;
+    background-color: @border-card@;
+}
+
+QSplitter::handle:horizontal {
+    border-left: 3px solid @bg-surface@;
+    border-right: 3px solid @bg-surface@;
+}
+
+QSplitter::handle:vertical {
+    border-top: 3px solid @bg-surface@;
+    border-bottom: 3px solid @bg-surface@;
 }
 
 QSplitter::handle:hover {
-    background-color: @border-subtle@;
+    background-color: @accent@;
 }
 
 #inspectorBody {
@@ -1119,10 +1175,14 @@ QSplitter::handle:hover {
 }
 
 #editorHeader {
-    background-color: @bg-layer@;
+    background-color: @bg-surface@;
     border: none;
-    border-bottom: 1px solid @border-card@;
-    min-height: 40px;
+}
+
+#editorHeader QLabel {
+    color: @text-secondary@;
+    font-size: @font-size-secondary@;
+    font-weight: 600;
 }
 
 #editorSurface QPlainTextEdit,
@@ -1130,9 +1190,10 @@ QSplitter::handle:hover {
     background-color: @bg-surface@;
     color: @text-primary@;
     font-size: @font-size-context@;
+    placeholder-text-color: @text-muted@;
     border: none;
     border-radius: 0px;
-    padding: 16px 20px;
+    padding: 8px 24px;
     selection-background-color: @accent-soft-bg@;
     selection-color: @text-primary@;
 }
@@ -1140,7 +1201,7 @@ QSplitter::handle:hover {
 #editorSurface QPlainTextEdit:focus,
 #editorSurface QTextEdit:focus {
     border: none;
-    padding: 16px 20px;
+    padding: 8px 24px;
 }
 
 #commandButton,

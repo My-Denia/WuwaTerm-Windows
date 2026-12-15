@@ -37,6 +37,7 @@ from .. import structure as l1
 from .. import structured_formats as sf
 from .. import translation_memory as tm
 from ..api import DictionaryIdentityResult, MetaResult
+from ..client_factory import DirectClient
 from ..config import MAX_PANEL_WIDTH, MIN_PANEL_WIDTH
 from ..errors import ClientError
 from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
@@ -168,6 +169,16 @@ _RECHECK_STATES = ("stale", "pending", "failed", "not_reviewed", "needs_manual_s
                    "unpaired_target")
 # Pairing verdicts a translation in flight has not settled yet.
 _TRANSLATION_PENDING_STATES = (STATUS_NEEDS_MANUAL_SPLIT,)
+
+
+class _ManuscriptNotice(QLabel):
+    """Reserve space only when there is feedback to read."""
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        super().setText(text)
+        self.setVisible(bool(text) and text not in (
+            strings.MANUSCRIPT_REPORT_NOTE, strings.MANUSCRIPT_NO_REPORT, strings.MANUSCRIPT_UNSAVED,
+        ))
 
 
 class ManuscriptView(TermReportMixin, QWidget):
@@ -557,11 +568,10 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.save_as_button = QPushButton(strings.MANUSCRIPT_SAVE_AS, self)
         self.save_as_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.save_as_button.clicked.connect(lambda: self.save_document(save_as=True))
-        self.status_label = QLabel(self)
+        self.status_label = _ManuscriptNotice(self)
         self.status_label.setWordWrap(True)
         self.status_label.setText(strings.MANUSCRIPT_REPORT_NOTE)
-        self.save_label = QLabel(self)
-        self.report_label = QLabel(self)
+        self.report_label = _ManuscriptNotice(self)
         self.report_label.setWordWrap(True)
         self.report_label.setText(strings.MANUSCRIPT_NO_REPORT)
         self.request_id_label = QLabel(strings.REQUEST_ID_LABEL.format(request_id=strings.REQUEST_ID_PLACEHOLDER), self)
@@ -626,19 +636,13 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.toolbar = QFrame(self)
         self.toolbar.setObjectName("workbenchToolbar")
         toolbar = QHBoxLayout(self.toolbar)
-        toolbar.setContentsMargins(10, 5, 10, 5)
-        toolbar.setSpacing(2)
-        self.document_icon = QLabel(self.toolbar)
-        self.document_icon.setFixedWidth(24)
-        self._refresh_document_icon()
-        toolbar.addWidget(self.document_icon)
+        toolbar.setContentsMargins(24, 10, 16, 10)
+        toolbar.setSpacing(5)
         self.document_label = _ElidedDocumentLabel(self.toolbar)
         self.document_label.setObjectName("contextTitle")
         self.document_label.setMinimumWidth(44)
         self.document_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(self.document_label, 1)
-        self.save_label.setObjectName("secondaryText")
-        toolbar.addWidget(self.save_label)
         for button, name, description in (
             (self.new_button, "file-plus", strings.MANUSCRIPT_NEW),
             (self.open_button, "folder-open", strings.MANUSCRIPT_OPEN),
@@ -655,13 +659,15 @@ class ManuscriptView(TermReportMixin, QWidget):
             button.setFixedWidth(34)
             button.setToolTip(description)
             button.setAccessibleName(description)
-            toolbar.addWidget(button)
+            if button not in (self.undo_button, self.redo_button):
+                toolbar.addWidget(button)
+        toolbar.addSpacing(10)
         self.direction_combo.setAccessibleName(strings.DIRECTION_LABEL)
         toolbar.addWidget(self.direction_combo)
         self.translate_button.setObjectName("commandButton")
         self.translate_button.setIcon(icon("languages"))
         self.translate_button.setIconSize(QSize(18, 18))
-        self.translate_button.setFixedWidth(34)
+        toolbar.addWidget(self.translate_button)
         translate_description = f"{strings.MANUSCRIPT_TRANSLATE}（Ctrl+Shift+T）"
         self.translate_button.setToolTip(translate_description)
         self.translate_button.setAccessibleName(strings.MANUSCRIPT_TRANSLATE)
@@ -670,7 +676,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         toolbar.addWidget(self.cancel_button)
         self.inspector_button = QPushButton(self.toolbar)
         self.inspector_button.setObjectName("commandButton")
-        self.inspector_button.setFixedWidth(34)
+        self.inspector_button.setText(strings.MANUSCRIPT_RESOURCES)
         self.inspector_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.inspector_button.clicked.connect(self._toggle_inspector)
         toolbar.addWidget(self.inspector_button)
@@ -682,7 +688,7 @@ class ManuscriptView(TermReportMixin, QWidget):
 
         self.editor_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.editor_splitter.setChildrenCollapsible(False)
-        self.editor_splitter.setHandleWidth(8)
+        self.editor_splitter.setHandleWidth(7)
         for text, editor in ((strings.INPUT_LABEL, self.source_edit), (strings.RESULT_LABEL, self.target_edit)):
             surface = QFrame(self.editor_splitter)
             surface.setObjectName("editorSurface")
@@ -692,7 +698,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             header = QFrame(surface)
             header.setObjectName("editorHeader")
             header_layout = QHBoxLayout(header)
-            header_layout.setContentsMargins(14, 4, 14, 4)
+            header_layout.setContentsMargins(24, 10, 16, 4)
             label = QLabel(text, header)
             label.setBuddy(editor)
             if editor is self.source_edit:
@@ -702,20 +708,10 @@ class ManuscriptView(TermReportMixin, QWidget):
             header_layout.addWidget(label)
             header_layout.addStretch(1)
             if editor is self.target_edit:
-                # Translation only ever fills this side, so its action lives here.
                 header_layout.addWidget(self.promote_editor_button)
-                header_layout.addWidget(self.translate_button)
             else:
-                # An invisible twin keeps both headers the same height in every style.
-                twin = QPushButton(header)
-                twin.setObjectName("commandButton")
-                twin.setFixedWidth(34)
-                twin.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-                policy = twin.sizePolicy()
-                policy.setRetainSizeWhenHidden(True)
-                twin.setSizePolicy(policy)
-                twin.hide()
-                header_layout.addWidget(twin)
+                header_layout.addWidget(self.undo_button)
+                header_layout.addWidget(self.redo_button)
             column.addWidget(header)
             column.addWidget(editor, 1)
             self.editor_splitter.addWidget(surface)
@@ -785,8 +781,23 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.review_progress.hide()
         status_layout.addWidget(self.review_progress)
         details.addWidget(self.review_status)
-        # The person's own terms found in the source text: under the header,
-        # where a hit is seen without scrolling past the review tracks.
+        tracks = QHBoxLayout()
+        tracks.setSpacing(4)
+        for button in (self.terms_track_button, self.semantic_track_button, self.segments_track_button):
+            tracks.addWidget(button)
+        tracks.addStretch(1)
+        details.addLayout(tracks)
+        self.track_stack = QStackedWidget(inspector_body)
+        self.track_stack.addWidget(self._terms_track)
+        self.track_stack.addWidget(self.semantic_page)
+        self.track_stack.addWidget(self.segments_page)
+        details.addWidget(self.track_stack)
+        details.addWidget(self.conflict_label)
+        details.addWidget(self.conflict_list)
+        details.addWidget(self.remove_choice_button)
+        details.addWidget(self.resolve_conflicts_save_button)
+        details.addWidget(self.export_prose_button)
+        # Keep the active review above optional reference material.
         self.my_terms = MyTermsPanel(self._termbase_store, inspector_body)
         self.my_terms.manage_requested.connect(self.show_termbase_dialog)
         details.addWidget(self.my_terms)
@@ -855,22 +866,6 @@ class ManuscriptView(TermReportMixin, QWidget):
         details.addWidget(self.layers_card)
         details.addWidget(self.consistency_card)
         details.addWidget(self.subtitle_qa_card)
-        tracks = QHBoxLayout()
-        tracks.setSpacing(4)
-        for button in (self.terms_track_button, self.semantic_track_button, self.segments_track_button):
-            tracks.addWidget(button)
-        tracks.addStretch(1)
-        details.addLayout(tracks)
-        self.track_stack = QStackedWidget(inspector_body)
-        self.track_stack.addWidget(self._terms_track)
-        self.track_stack.addWidget(self.semantic_page)
-        self.track_stack.addWidget(self.segments_page)
-        details.addWidget(self.track_stack)
-        details.addWidget(self.conflict_label)
-        details.addWidget(self.conflict_list)
-        details.addWidget(self.remove_choice_button)
-        details.addWidget(self.resolve_conflicts_save_button)
-        details.addWidget(self.export_prose_button)
         self.details_button = QPushButton(strings.MANUSCRIPT_DETAILS, inspector_body)
         self.details_button.setObjectName("commandButton")
         self.details_button.setCheckable(True)
@@ -914,7 +909,7 @@ class ManuscriptView(TermReportMixin, QWidget):
 
         self.work_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.work_splitter.setChildrenCollapsible(False)
-        self.work_splitter.setHandleWidth(8)
+        self.work_splitter.setHandleWidth(7)
         self.work_splitter.addWidget(self.editor_pane)
         self.work_splitter.addWidget(self.inspector)
         self.work_splitter.setStretchFactor(0, 1)
@@ -922,17 +917,15 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.work_splitter.setSizes([1000, 300])
         workspace = QWidget(self)
         workspace_layout = QHBoxLayout(workspace)
-        workspace_layout.setContentsMargins(12, 10, 12, 10)
+        workspace_layout.setContentsMargins(0, 0, 0, 0)
         workspace_layout.addWidget(self.work_splitter)
         self._page_layout.addWidget(workspace, 1)
 
-        footer = QFrame(self)
-        footer.setObjectName("workbenchToolbar")
-        footer_layout = QHBoxLayout(footer)
-        footer_layout.setContentsMargins(12, 4, 12, 4)
+        footer_layout = QHBoxLayout()
+        footer_layout.setContentsMargins(18, 0, 18, 0)
         self.report_label.setObjectName("secondaryText")
         self.status_label.setObjectName("secondaryText")
-        self.limit_label = QLabel(strings.MANUSCRIPT_REVIEW_LIMIT, footer)
+        self.limit_label = QLabel(strings.MANUSCRIPT_REVIEW_LIMIT, self)
         self.limit_label.setObjectName("secondaryText")
         self.limit_label.setWordWrap(True)
         footer_layout.setSpacing(16)
@@ -940,7 +933,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         footer_layout.addWidget(self.limit_label, 3)
         self.report_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         footer_layout.addWidget(self.report_label, 2)
-        self._page_layout.addWidget(footer)
+        self._page_layout.addLayout(footer_layout)
 
     def _finish_init(self) -> None:
         """The first render: empty panels, shortcuts, hints and the recovery draft."""
@@ -2086,7 +2079,12 @@ class ManuscriptView(TermReportMixin, QWidget):
             return
         configured = self._api_client.is_configured
         ready = getattr(self, "_connection_ready", configured)
-        self.inspector_hint.setText(strings.MANUSCRIPT_HINT_START if ready else strings.MANUSCRIPT_HINT_UNCONFIGURED)
+        direct = isinstance(self._api_client, DirectClient)
+        hint = strings.EMPTY_DIRECT_DICTIONARY_SUBTITLE if direct else strings.MANUSCRIPT_HINT_UNCONFIGURED
+        self.inspector_hint.setText(strings.MANUSCRIPT_HINT_START if ready else hint)
+        self.inspector_connect_button.setText(
+            strings.WORKBENCH_DIRECT_NEEDS_SETUP if direct else strings.SETUP_CARD_CONNECT_BUTTON
+        )
         self.inspector_hint.show()
         self.inspector_connect_button.setVisible(not ready)
 
@@ -2095,6 +2093,8 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._connection_ready = bool(ready)
         self._render_inspector_hint()
         if self._connection_ready and not was_ready and hasattr(self, "my_terms"):
+            if self.llm_hint_banner.message_text == strings.EMPTY_DIRECT_DICTIONARY_SUBTITLE:
+                self.clear_llm_hint_banner()
             self._refresh_my_terms()
 
     def _current_issue(self) -> sessions.LiveIssue | None:
@@ -2691,14 +2691,6 @@ class ManuscriptView(TermReportMixin, QWidget):
     def focus_input(self) -> None:
         self.source_edit.setFocus()
 
-    def changeEvent(self, event) -> None:  # noqa: N802
-        super().changeEvent(event)
-        if event.type() in (QEvent.Type.PaletteChange, QEvent.Type.StyleChange) and hasattr(self, "document_icon"):
-            self._refresh_document_icon()
-
-    def _refresh_document_icon(self) -> None:
-        self.document_icon.setPixmap(icon("file-text").pixmap(18, 18))
-
     @property
     def document_title(self) -> str:
         return self._path.name if self._path is not None else strings.MANUSCRIPT_UNTITLED
@@ -2725,11 +2717,14 @@ class ManuscriptView(TermReportMixin, QWidget):
             # On a small workspace make room for the manuscript. The action
             # remains available so the inspector can be opened deliberately.
             self.inspector.setVisible(False if compact else self._inspector_requested)
-            self.save_label.setVisible(not compact)
+            self.inspector_button.setText("" if compact else strings.MANUSCRIPT_RESOURCES)
             self._update_inspector_button()
 
     def _toggle_inspector(self) -> None:
-        self._inspector_requested = self.inspector.isHidden()
+        self.set_inspector_visible(self.inspector.isHidden())
+
+    def set_inspector_visible(self, visible: bool) -> None:
+        self._inspector_requested = visible
         self.inspector.setVisible(self._inspector_requested)
         if self._inspector_requested:
             self.work_splitter.setSizes([max(1, self.width() - 300), 300])
@@ -3372,7 +3367,7 @@ class ManuscriptView(TermReportMixin, QWidget):
                 self.lookup_requested.emit(term)
 
     def _sync_primary_cta(self) -> None:
-        translate_primary = not _blank(self._payload["source"]) and _blank(self._payload["target"])
+        translate_primary = _blank(self._payload["target"]) or self._translate_state in ("paused", "failed")
         changed = False
         for button, target_name in (
             (self.translate_button, "primaryButton" if translate_primary else "commandButton"),
@@ -3405,7 +3400,10 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.cancel_button.setVisible(busy)
         self.cancel_button.setText(strings.MANUSCRIPT_REVIEW_PAUSE if self._semantic_running() or self._translating()
                                    else strings.CANCEL_BUTTON)
-        self.translate_button.setEnabled(self._translate_ready())
+        self.translate_button.setEnabled(self._translate_ready() or (
+            isinstance(self._api_client, DirectClient) and not self._api_client.is_configured
+            and not busy and not composing and not _blank(self._payload["source"])
+        ))
         self.translate_segment_button.setEnabled(self._translate_ready())
         if hasattr(self, "retrieval_bar"):
             self.retrieval_bar.set_busy(busy)
@@ -3444,7 +3442,6 @@ class ManuscriptView(TermReportMixin, QWidget):
             and not composing and not self._translating()
             and not self._controller.structure_running() and not self._controller.structure_known_unavailable()))
         self._update_ambiguous_actions()
-        self.save_label.setText(strings.MANUSCRIPT_SAVED if self._payload == self._saved_payload else strings.MANUSCRIPT_UNSAVED)
         source_language, target_language = (("EN", "ZH") if self._payload["direction"] == "zh" else ("ZH", "EN"))
         self.source_header_label.setText(f"{strings.INPUT_LABEL} · {source_language}")
         self.target_header_label.setText(f"{strings.RESULT_LABEL} · {target_language}")
@@ -3838,7 +3835,10 @@ class ManuscriptView(TermReportMixin, QWidget):
         self._reset_official_collision_state(clear_cache=True, clear_extra=True)
         # Another service: its basis is unknown until its first check.
         self._reset_term_session(self._segment_cursor)
-        self.status_label.setText(strings.MANUSCRIPT_ENDPOINT_CHANGED)
+        if isinstance(self._api_client, DirectClient):
+            self.status_label.setText(strings.MANUSCRIPT_LOCAL_RECHECK if self._payload["target"] else "")
+        else:
+            self.status_label.setText(strings.MANUSCRIPT_ENDPOINT_CHANGED)
         self._update_controls()
 
     def _reset_term_session(self, cursor: int | None) -> None:
@@ -3881,6 +3881,8 @@ class ManuscriptView(TermReportMixin, QWidget):
         """Start the document review from the text as it is now."""
         if not self.review_button.isEnabled() or not self._input_ready():
             return
+        if self.inspector.isHidden():
+            self.set_inspector_visible(True)
         self._controller.start_review()
 
     def _use_auto_alignment(self) -> None:
@@ -4034,15 +4036,10 @@ class ManuscriptView(TermReportMixin, QWidget):
             strings.MANUSCRIPT_TRANSLATE_RESUME if self._controller.has_resumable_remainder() else None
         )
         button = self.translate_button
-        if button.text() != (button_offer or ""):
-            button.setText(button_offer or "")
-            if button_offer:
-                button.setMinimumWidth(0)
-                button.setMaximumWidth(16777215)  # Qt's QWIDGETSIZE_MAX: the icon button grows to fit its label
-            else:
-                button.setFixedWidth(34)
-        button.setToolTip(f"{button_offer or strings.MANUSCRIPT_TRANSLATE}（Ctrl+Shift+T）")
-        button.setAccessibleName(button_offer or strings.MANUSCRIPT_TRANSLATE)
+        label = button_offer or strings.MANUSCRIPT_TRANSLATE
+        button.setText(label)
+        button.setToolTip(f"{label}（Ctrl+Shift+T）")
+        button.setAccessibleName(label)
         pair = self._current_segment()
         segment_default = (
             strings.MANUSCRIPT_RETRANSLATE_SEGMENT
@@ -4054,9 +4051,18 @@ class ManuscriptView(TermReportMixin, QWidget):
     def _translate(self) -> None:
         """Translate a blank translation or resume remaining untranslated paragraphs;
         never overwrite text the owner already has."""
-        if not self._input_ready() or not self._translate_ready():
+        if not self._input_ready() or self._busy():
             return
-        self._controller.start_translation()
+        if isinstance(self._api_client, DirectClient) and not self._api_client.is_configured:
+            if not _blank(self._payload["source"]):
+                self.llm_hint_banner.show_message(
+                    strings.EMPTY_DIRECT_DICTIONARY_SUBTITLE,
+                    SEVERITY_INFO,
+                    actions=((strings.WORKBENCH_DIRECT_NEEDS_SETUP, self.connect_requested.emit),),
+                )
+            return
+        if self._translate_ready():
+            self._controller.start_translation()
 
     def _translate_segment(self) -> None:
         """Translate the selected untranslated segment or re-translate a ready one."""
@@ -4092,9 +4098,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             self.status_label.setText(strings.MANUSCRIPT_NO_PENDING_SEGMENT)
             return
         if self.inspector.isHidden():
-            self._inspector_requested = True
-            self.inspector.show()
-            self._update_inspector_button()
+            self.set_inspector_visible(True)
         self._show_track(TRACK_SEGMENTS)
         if self.segment_list.currentRow() == target_pair.index:
             self._segment_cursor = target_pair.index
@@ -5071,9 +5075,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         if request.kind == "personal_glossary_drift" and request.entry_kind == "avoid":
             notice_override = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_AVOID_BLOCK.format(source=source_label)
         self._active_consistency_preview = preview
-        self._inspector_requested = True
-        self.inspector.show()
-        self._update_inspector_button()
+        self.set_inspector_visible(True)
         self.consistency_card.render_preview(
             preview,
             enabled=not self._translating(),
@@ -5156,9 +5158,7 @@ class ManuscriptView(TermReportMixin, QWidget):
             self.consistency_card.clear_preview()
 
     def _goto_official_term_finding(self, source_term: str) -> None:
-        self._inspector_requested = True
-        self.inspector.show()
-        self._update_inspector_button()
+        self.set_inspector_visible(True)
         self._show_track(TRACK_TERMS)
         target_key = clqa._collision_key(source_term)
         if not target_key or self._report is None:
@@ -6240,9 +6240,7 @@ class ManuscriptView(TermReportMixin, QWidget):
                 widget.setVisible(True)
             self.resolve_conflicts_save_button.setVisible(False)
             self.export_prose_button.setVisible(False)
-            self._inspector_requested = True
-            self.inspector.show()
-            self._update_inspector_button()
+            self.set_inspector_visible(True)
             self._update_controls()
             return
         self.conflict_label.setText(strings.MANUSCRIPT_CHOICES_CONFLICT)
@@ -6279,9 +6277,7 @@ class ManuscriptView(TermReportMixin, QWidget):
         self.resolve_conflicts_save_button.setVisible(has_conflicts)
         self.export_prose_button.setVisible(has_conflicts)
         if has_conflicts:
-            self._inspector_requested = True
-            self.inspector.show()
-            self._update_inspector_button()
+            self.set_inspector_visible(True)
         self._update_controls()
 
     def _remove_conflicting_choice(self) -> None:

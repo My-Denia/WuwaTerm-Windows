@@ -338,7 +338,7 @@ class FirstRunDialog(QDialog):
         # -- mode selector -------------------------------------------------
         mode_card = QFrame(body)
         mode_card.setObjectName("card")
-        mode_layout = QVBoxLayout(mode_card)
+        mode_layout = QHBoxLayout(mode_card)
         mode_layout.setContentsMargins(0, 0, 0, 0)
         mode_layout.setSpacing(6)
         mode_caption = QLabel(strings.FIRST_RUN_MODE_LABEL, mode_card)
@@ -349,6 +349,7 @@ class FirstRunDialog(QDialog):
         self._mode_group.addButton(self.direct_mode_radio)
         self._mode_group.addButton(self.remote_mode_radio)
         mode_layout.addWidget(mode_caption)
+        mode_layout.addStretch(1)
         mode_layout.addWidget(self.direct_mode_radio)
         mode_layout.addWidget(self.remote_mode_radio)
 
@@ -475,19 +476,28 @@ class FirstRunDialog(QDialog):
         dict_layout.addWidget(self.mirror_container)
 
         direct_layout.addWidget(direct_message)
-        direct_layout.addWidget(direct_storage_note)
-        direct_layout.addWidget(provider_label)
-        direct_layout.addWidget(self.llm_provider_combo)
-        direct_layout.addWidget(llm_url_label)
-        direct_layout.addWidget(self.llm_base_url_edit)
-        direct_layout.addWidget(self.llm_base_url_error)
-        direct_layout.addWidget(llm_model_label)
-        direct_layout.addWidget(self.llm_model_edit)
-        direct_layout.addWidget(self.llm_model_error)
-        direct_layout.addWidget(llm_key_label)
-        direct_layout.addWidget(self._llm_key_field)
-        direct_layout.addWidget(self._existing_llm_key_note)
         direct_layout.addWidget(dict_card)
+        self.model_toggle = QPushButton(strings.FIRST_RUN_MODEL_OPTION, direct_page)
+        self.model_toggle.setCheckable(True)
+        self.model_toggle.setObjectName("linkButton")
+        self.model_toggle.toggled.connect(self._apply_mode_ui)
+        direct_layout.addWidget(self.model_toggle, 0, Qt.AlignmentFlag.AlignLeft)
+        self.model_fields = QWidget(direct_page)
+        model_layout = QVBoxLayout(self.model_fields)
+        model_layout.setContentsMargins(0, 0, 0, 0)
+        model_layout.addWidget(direct_storage_note)
+        model_layout.addWidget(provider_label)
+        model_layout.addWidget(self.llm_provider_combo)
+        model_layout.addWidget(llm_url_label)
+        model_layout.addWidget(self.llm_base_url_edit)
+        model_layout.addWidget(self.llm_base_url_error)
+        model_layout.addWidget(llm_model_label)
+        model_layout.addWidget(self.llm_model_edit)
+        model_layout.addWidget(self.llm_model_error)
+        model_layout.addWidget(llm_key_label)
+        model_layout.addWidget(self._llm_key_field)
+        model_layout.addWidget(self._existing_llm_key_note)
+        direct_layout.addWidget(self.model_fields)
         direct_layout.addStretch(1)
 
         # -- remote mode page ----------------------------------------------
@@ -567,20 +577,15 @@ class FirstRunDialog(QDialog):
         self.continue_button.clicked.connect(self._on_continue_clicked)
 
         self.local_only_button = QPushButton(strings.FIRST_RUN_DIRECT_LOCAL_ONLY_BUTTON, self)
-        self.local_only_button.setObjectName("secondaryButton")
+        self.local_only_button.setObjectName("primaryButton")
         self.local_only_button.clicked.connect(self._on_local_only_clicked)
-
-        local_only_row = QHBoxLayout()
-        local_only_row.setContentsMargins(0, 0, 0, 0)
-        local_only_row.setSpacing(8)
-        local_only_row.addStretch(1)
-        local_only_row.addWidget(self.local_only_button)
 
         button_row = QHBoxLayout()
         button_row.setContentsMargins(0, 0, 0, 0)
         button_row.setSpacing(8)
         button_row.addWidget(self.quit_button)
         button_row.addStretch(1)
+        button_row.addWidget(self.local_only_button)
         button_row.addWidget(self.test_connection_button)
         button_row.addWidget(self.continue_button)
 
@@ -588,7 +593,6 @@ class FirstRunDialog(QDialog):
         layout.setContentsMargins(20, 16, 20, 16)
         layout.setSpacing(12)
         layout.addWidget(self.scroll_area, 1)
-        layout.addLayout(local_only_row)
         layout.addLayout(button_row)
 
         # Initialize direct-mode fields from preset or saved values.
@@ -698,12 +702,14 @@ class FirstRunDialog(QDialog):
 
     def show_llm_base_url_error(self, text: str) -> None:
         self.select_mode(MODE_DIRECT)
+        self.model_toggle.setChecked(True)
         self.llm_base_url_error.show_error(text)
         mark_field_invalid(self.llm_base_url_edit, True)
         self.llm_base_url_edit.setFocus()
 
     def show_llm_model_error(self, text: str) -> None:
         self.select_mode(MODE_DIRECT)
+        self.model_toggle.setChecked(True)
         self.llm_model_error.show_error(text)
         mark_field_invalid(self.llm_model_edit, True)
         self.llm_model_edit.setFocus()
@@ -740,13 +746,20 @@ class FirstRunDialog(QDialog):
 
     def _apply_mode_ui(self) -> None:
         is_remote = self.selected_mode() == MODE_REMOTE
+        configure_model = self.model_toggle.isChecked()
+        self.model_fields.setVisible(configure_model)
+        self.model_toggle.setText(strings.FIRST_RUN_MODEL_HIDE if configure_model else strings.FIRST_RUN_MODEL_OPTION)
+        self.test_connection_button.setVisible(is_remote or configure_model)
+        self.continue_button.setVisible(is_remote or configure_model)
+        self.continue_button.setDefault(is_remote or configure_model)
+        self.local_only_button.setDefault(not is_remote and not configure_model)
+        self.local_only_button.setVisible(not is_remote and not configure_model)
         self.mode_stack.setCurrentIndex(1 if is_remote else 0)
         if is_remote:
             self.setWindowTitle(strings.FIRST_RUN_TITLE)
             self._headline.setText(strings.FIRST_RUN_HEADLINE)
             self.test_connection_button.setText(strings.FIRST_RUN_TEST_BUTTON)
             self.continue_button.setText(strings.FIRST_RUN_CONTINUE_BUTTON)
-            self.local_only_button.setVisible(False)
         else:
             self.setWindowTitle(strings.FIRST_RUN_DIRECT_HEADLINE)
             self._headline.setText(strings.FIRST_RUN_DIRECT_HEADLINE)
@@ -755,7 +768,6 @@ class FirstRunDialog(QDialog):
                 and self._dictionary_bootstrap.owner is None else strings.FIRST_RUN_DIRECT_TEST_BUTTON
             )
             self.continue_button.setText(strings.FIRST_RUN_DIRECT_CONTINUE_BUTTON)
-            self.local_only_button.setVisible(True)
         self._sync_action_state()
 
     # -- direct preset & field handlers ------------------------------------

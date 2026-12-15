@@ -139,6 +139,10 @@ def test_first_run_dialog_defaults_to_direct_validates_and_bootstraps(
     assert dialog.llm_model() == "deepseek-chat"
     assert dialog.continue_button.isEnabled() is False
 
+    assert dialog.local_only_button.isDefault()
+    assert not dialog.llm_api_key_edit.isVisibleTo(dialog)
+    dialog.model_toggle.click()
+    assert dialog.llm_api_key_edit.isVisibleTo(dialog)
     # Switching preset fills OpenAI defaults cleanly.
     dialog.llm_provider_combo.setCurrentIndex(dialog.llm_provider_combo.findData("openai"))
     assert dialog.llm_base_url() == "https://api.openai.com/v1"
@@ -454,6 +458,8 @@ def test_hot_switch_between_direct_and_remote_closes_old_client_and_clears_all_f
             assert window.status_view.service_version_value.text() == strings.STATUS_UNKNOWN_VALUE
             assert window._meta is None
             assert window.mode_switch_button.text() == strings.WORKBENCH_MODE_DIRECT
+            assert window.status_view._credential_card.isHidden()
+            assert window.manuscript_view.status_label.text() != strings.MANUSCRIPT_ENDPOINT_CHANGED
 
             # Saving updated direct LLM settings invalidates LocalCoreClient runtime.
             invalidated: list[ClientConfig] = []
@@ -640,7 +646,7 @@ def test_default_llm_connection_tester_validates_models_list_honestly() -> None:
 
 
 def test_direct_mode_missing_dictionary_guides_to_local_dictionary_and_refreshes_on_ready(
-    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
+    qapp, tmp_path: Path, memory_vault
 ) -> None:
     """Missing local dictionary in direct mode must guide to local dictionary, not server URL."""
     from PySide6.QtWidgets import QPushButton
@@ -660,28 +666,18 @@ def test_direct_mode_missing_dictionary_guides_to_local_dictionary_and_refreshes
         assert panel.status_label.text() == strings.KNOWLEDGE_EMPTY_LOCAL_DICTIONARY
         assert panel.submit_button.toolTip() == strings.KNOWLEDGE_EMPTY_LOCAL_DICTIONARY
 
-        # Action button opens Settings directly on the Local Dictionary category (index 3).
-        opened_categories: list[int] = []
-
-        class _SpySettingsDialog:
-            def __init__(self, *args, **kwargs) -> None:
-                self.selected = 0
-
-            def _select_category(self, idx: int) -> None:
-                self.selected = idx
-                opened_categories.append(idx)
-
-            def exec(self) -> int:
-                return int(QDialog.DialogCode.Rejected)
-
-        monkeypatch.setattr(main_window_module, "SettingsDialog", _SpySettingsDialog)
+        # The lookup action starts the existing bootstrap without a wizard or model key.
+        window.show_page(main_window_module.PAGE_TERMS)
+        assert window.setup_card.isHidden()
         action_buttons = window.terms_view.empty_card._action_host.findChildren(QPushButton)
-        assert [b.text() for b in action_buttons] == [strings.ACTION_OPEN_DICTIONARY_SETTINGS]
-        action_buttons[0].click()
-        assert opened_categories == [3]
+        assert [b.text() for b in action_buttons] == [strings.WORKBENCH_DIRECT_NEEDS_SETUP]
 
-        # Once the local dictionary becomes ready, both views refresh out of the unconfigured state.
-        asyncio.run(bootstrap.update())
+        async def prepare():
+            action_buttons[0].click()
+            await window._bootstrap_task
+
+        asyncio.run(prepare())
+        assert not memory_vault
         window._sync_after_dictionary_change()
         assert window.terms_view.search_button.isEnabled() is True
         assert window.terms_view.empty_card.title_text == strings.EMPTY_TERMS_TITLE

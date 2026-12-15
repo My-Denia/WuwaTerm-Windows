@@ -38,7 +38,7 @@ STYLESHEET_FILE_NAMES = {
 # "亮暗两份占位符集合必须完全一致"这条测试能成立的前提。
 _TYPOGRAPHY_TOKENS = {
     "font-family": (
-        '"Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif'
+        '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
     ),
     "font-family-mono": '"Cascadia Mono", "Consolas", "Courier New", monospace',
     "font-size-display": "18pt",
@@ -52,24 +52,24 @@ _TYPOGRAPHY_TOKENS = {
 
 LIGHT_TOKENS = {
     **_TYPOGRAPHY_TOKENS,
-    "bg-canvas": "#F0F5F4",
-    "bg-layer": "#F7FAFA",
+    "bg-canvas": "#F5F6FA",
+    "bg-layer": "#F5F6FA",
     "bg-surface": "#FFFFFF",
-    "bg-sunken": "#E8F0EF",
-    "bg-hover": "#E5EEEC",
-    "bg-pressed": "#D7E5E2",
-    "border-card": "#DCE6E5",
-    "border-subtle": "#D2DEDD",
-    "border-strong": "#A8BEBC",
-    "text-primary": "#192C30",
-    "text-secondary": "#4E6569",
-    "text-muted": "#657B7E",
-    "accent": "#087E75",
-    "accent-hover": "#096B64",
-    "accent-pressed": "#065852",
+    "bg-sunken": "#EDF0F6",
+    "bg-hover": "#E8EBF4",
+    "bg-pressed": "#DDE2EF",
+    "border-card": "#E3E6EE",
+    "border-subtle": "#DADEE9",
+    "border-strong": "#ADB6C9",
+    "text-primary": "#202334",
+    "text-secondary": "#525C71",
+    "text-muted": "#68738A",
+    "accent": "#5048D4",
+    "accent-hover": "#4239B8",
+    "accent-pressed": "#352F9B",
     "accent-fg": "#FFFFFF",
-    "accent-soft-bg": "#DAEFEB",
-    "accent-soft-fg": "#08675F",
+    "accent-soft-bg": "#EBEAFF",
+    "accent-soft-fg": "#4339BB",
     "success": "#17794F",
     "success-soft": "#E6F4EC",
     "warn": "#925C00",
@@ -78,29 +78,29 @@ LIGHT_TOKENS = {
     "danger-soft": "#FCE9E9",
     "info": "#1F5FA8",
     "info-soft": "#E7F0FB",
-    "focus-ring": "#087E75",
+    "focus-ring": "#5048D4",
 }
 
 DARK_TOKENS = {
     **_TYPOGRAPHY_TOKENS,
-    "bg-canvas": "#10191D",
-    "bg-layer": "#152025",
-    "bg-surface": "#182328",
-    "bg-sunken": "#111C21",
-    "bg-hover": "#213037",
-    "bg-pressed": "#2A3C44",
-    "border-card": "#26353B",
-    "border-subtle": "#304047",
-    "border-strong": "#485B60",
-    "text-primary": "#E7EFF0",
-    "text-secondary": "#B2C0C2",
-    "text-muted": "#91A3A5",
-    "accent": "#34C4B6",
-    "accent-hover": "#58D5C8",
-    "accent-pressed": "#28A89C",
-    "accent-fg": "#0B2523",
-    "accent-soft-bg": "#183B3A",
-    "accent-soft-fg": "#79DED2",
+    "bg-canvas": "#191B23",
+    "bg-layer": "#191B23",
+    "bg-surface": "#20222C",
+    "bg-sunken": "#16181F",
+    "bg-hover": "#2A2D3B",
+    "bg-pressed": "#343849",
+    "border-card": "#303342",
+    "border-subtle": "#393D50",
+    "border-strong": "#575F78",
+    "text-primary": "#F0F1F8",
+    "text-secondary": "#BBC0D2",
+    "text-muted": "#9CA5BC",
+    "accent": "#AFA9FF",
+    "accent-hover": "#C2BDFF",
+    "accent-pressed": "#968FF4",
+    "accent-fg": "#1D1948",
+    "accent-soft-bg": "#343153",
+    "accent-soft-fg": "#C7C4FF",
     "success": "#4ECB8C",
     "success-soft": "#142A20",
     "warn": "#E0A64A",
@@ -109,7 +109,7 @@ DARK_TOKENS = {
     "danger-soft": "#3A1B1E",
     "info": "#6FA8E8",
     "info-soft": "#14243A",
-    "focus-ring": "#34C4B6",
+    "focus-ring": "#AFA9FF",
 }
 
 TOKENS_BY_SCHEME = {
@@ -266,6 +266,12 @@ def apply_theme(app: object, config_value: object) -> None:
         return
     try:
         setter(stylesheet)
+        if sys.platform == "win32" and app.platformName() == "windows":
+            from .ui.windows_frame import apply_frame
+
+            for window in app.topLevelWindows():
+                if window.isVisible():
+                    apply_frame(window)
     except Exception:
         # 样式是装饰。它不该成为启动排练失败的理由。
         return

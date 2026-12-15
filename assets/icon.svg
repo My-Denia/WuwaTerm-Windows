@@ -1,4 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#ea580c"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">WW</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="ink" x2="0.8" y2="1">
+      <stop stop-color="#6778ff"/>
+      <stop offset="1" stop-color="#3832b8"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="62" height="62" rx="15" fill="url(#ink)"/>
+  <path fill="#84f5da" d="M30 26h6l6 13 7-22h10L48 48H37Z"/>
+  <path fill="#fff" d="M6 17h10l7 22 7-17h10L29 48H17Z"/>
 </svg>

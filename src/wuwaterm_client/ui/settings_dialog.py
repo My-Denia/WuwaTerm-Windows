@@ -171,23 +171,27 @@ class SettingsDialog(QDialog):
         self._mode_group = QButtonGroup(self)
         self._mode_group.addButton(self.mode_direct_radio)
         self._mode_group.addButton(self.mode_remote_radio)
-        mode_layout.addWidget(self.mode_direct_radio)
-        mode_layout.addWidget(self.mode_remote_radio)
+        modes = QHBoxLayout()
+        modes.addWidget(self.mode_direct_radio)
+        modes.addWidget(self.mode_remote_radio)
+        modes.addStretch(1)
+        mode_layout.addLayout(modes)
 
         # Privacy authorization (default off, see ClientConfig): only an
         # explicit tick lets matched personal-glossary entries and confirmed
         # memory pairs leave this machine, and only when the serving side
         # lists user-memory-context-v1.
+        memory_card, memory_layout = _card(strings.SETTINGS_MEMORY_TITLE, self)
         self.memory_send_check = QCheckBox(
-            strings.SETTINGS_USER_MEMORY_SEND_LABEL, mode_card
+            strings.SETTINGS_USER_MEMORY_SEND_LABEL, memory_card
         )
         self.memory_send_check.setChecked(config.send_user_memory_references)
         self.memory_send_check.setToolTip(strings.USER_MEMORY_SEND_TOOLTIP)
-        mode_layout.addWidget(self.memory_send_check)
-        memory_send_note = QLabel(strings.SETTINGS_USER_MEMORY_SEND_NOTE, mode_card)
+        memory_layout.addWidget(self.memory_send_check)
+        memory_send_note = QLabel(strings.SETTINGS_USER_MEMORY_SEND_NOTE, memory_card)
         memory_send_note.setObjectName("captionText")
         memory_send_note.setWordWrap(True)
-        mode_layout.addWidget(memory_send_note)
+        memory_layout.addWidget(memory_send_note)
 
         # Direct-mode LLM settings card
         self.direct_settings_card, direct_layout = _card(
@@ -533,7 +537,7 @@ class SettingsDialog(QDialog):
         )
         # Page 1: Mode & Connection (both direct and remote cards live here)
         self._add_category_page(
-            (mode_card, self.direct_settings_card, self.connection_card),
+            (mode_card, self.direct_settings_card, self.connection_card, memory_card),
             strings.SETTINGS_CONNECTION_DESCRIPTION,
         )
         # Page 2: Credentials
@@ -581,9 +585,11 @@ class SettingsDialog(QDialog):
             )
             sidebar_layout.addWidget(button)
             self.category_buttons.append(button)
-            self.category_combo.addItem(label)
+            self.category_combo.addItem(label, index)
         sidebar_layout.addStretch(1)
-        self.category_combo.currentIndexChanged.connect(self._select_category)
+        self.category_combo.currentIndexChanged.connect(
+            lambda _: self._select_category(self.category_combo.currentData())
+        )
 
         body = QHBoxLayout()
         body.setSpacing(12)
@@ -653,7 +659,7 @@ class SettingsDialog(QDialog):
         for number, button in enumerate(self.category_buttons):
             button.setChecked(number == index)
         self.category_combo.blockSignals(True)
-        self.category_combo.setCurrentIndex(index)
+        self.category_combo.setCurrentIndex(self.category_combo.findData(index))
         self.category_combo.blockSignals(False)
         self.scroll_area.verticalScrollBar().setValue(0)
         if index == 3:
@@ -775,6 +781,12 @@ class SettingsDialog(QDialog):
     def _apply_mode_visibility(self) -> None:
         is_direct = self.selected_mode() == MODE_DIRECT
         self.direct_settings_card.setVisible(is_direct)
+        self.category_buttons[2].setVisible(not is_direct)
+        token_index = self.category_combo.findData(2)
+        if is_direct and token_index >= 0:
+            self.category_combo.removeItem(token_index)
+        elif not is_direct and token_index < 0:
+            self.category_combo.insertItem(2, strings.SETTINGS_CREDENTIAL_SECTION_TITLE, 2)
         # Remote connection card stays visible when remote mode is selected, or
         # when it is currently reporting a validation error.
         self.connection_card.setVisible((not is_direct) or self.base_url_error.is_showing())
