@@ -1309,77 +1309,6 @@ def test_translation_context_accepts_the_long_document_anchor_and_its_bounds() -
         )
 
 
-class _FakeSectionPathTracker:
-    """Test double for Core's tracker: one heading level, no segment window."""
-
-    def __init__(self) -> None:
-        self._path: tuple[str, ...] = ()
-
-    @property
-    def path(self) -> tuple[str, ...]:
-        return self._path
-
-    def feed(self, segment: str) -> tuple[str, ...]:
-        for line in segment.splitlines():
-            if line.startswith("#"):
-                self._path = (line.lstrip("#").strip(),)
-        return self._path
-
-
-class _FakeAnchorModule:
-    """Stand-in for ``wuwaterm.document_anchor`` with the wide contract.
-
-    Windows CI pins Core v0.24.0, so the long-document branches are exercised
-    through this seam instead of depending on whichever Core is installed.
-    """
-
-    MAX_DOCUMENT_ANCHOR_ESTABLISHED_RENDERINGS = knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS
-    SectionPathTracker = _FakeSectionPathTracker
-
-    def __init__(self) -> None:
-        self.calls: list[dict[str, Any]] = []
-
-    def extract_document_anchor(
-        self,
-        segments,
-        index,
-        *,
-        established_renderings=(),
-        section_path=(),
-        entity_profiles=(),
-    ):
-        from types import SimpleNamespace
-
-        self.calls.append(
-            {
-                "index": index,
-                "established_renderings": tuple(established_renderings),
-                "section_path": tuple(section_path),
-                "entity_profiles": tuple(entity_profiles),
-            }
-        )
-        renderings = []
-        for item in established_renderings:
-            if isinstance(item, dict):
-                renderings.append(dict(item))
-            elif isinstance(item, (tuple, list)) and len(item) == 3:
-                renderings.append(
-                    {"source": item[0], "target": item[1], "authority": item[2]}
-                )
-            elif isinstance(item, (tuple, list)) and len(item) == 2:
-                renderings.append({"source": item[0], "target": item[1]})
-        return SimpleNamespace(
-            as_prompt_dict=lambda: {
-                "topic": "",
-                "section_heading": "第八章",
-                "active_entities": [],
-                "established_renderings": renderings,
-                "section_path": list(section_path),
-                "entity_profiles": [dict(profile) for profile in entity_profiles],
-            }
-        )
-
-
 def _anchor_runner():
     from types import SimpleNamespace
 
@@ -1400,13 +1329,9 @@ def _anchor_runner():
     )
 
 
-def test_long_doc_anchor_keeps_the_breadcrumb_across_fifteen_segments(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_long_doc_anchor_keeps_the_breadcrumb_across_fifteen_segments() -> None:
     from wuwaterm_client.services import translation_runner as runner_module
 
-    fake = _FakeAnchorModule()
-    monkeypatch.setattr(runner_module, "_core_anchor_module", lambda: fake)
     runner = _anchor_runner()
     segments = ["# 卷一"] + [f"第{index}段。" for index in range(1, 15)] + ["尾段。"]
     paths = runner._section_paths(segments)
@@ -1440,6 +1365,7 @@ def test_long_doc_anchor_keeps_the_breadcrumb_across_fifteen_segments(
     )
     assert ctx is not None
     anchor = ctx["document_anchor"]
+    assert anchor["topic"] == "卷一"
     assert anchor["section_path"] == ["卷一"]
     assert "section_heading" not in anchor
     assert anchor["established_renderings"][0] == {
@@ -1449,17 +1375,11 @@ def test_long_doc_anchor_keeps_the_breadcrumb_across_fifteen_segments(
     }
     assert len(anchor["established_renderings"]) == knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS
     assert anchor["entity_profiles"][0]["pronoun"] == "she"
-    assert fake.calls[-1]["section_path"] == ("卷一",)
-    assert fake.calls[-1]["entity_profiles"]
 
 
-def test_anchor_degrades_without_the_long_doc_capability(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_anchor_degrades_without_the_long_doc_capability() -> None:
     from wuwaterm_client.services import translation_runner as runner_module
 
-    fake = _FakeAnchorModule()
-    monkeypatch.setattr(runner_module, "_core_anchor_module", lambda: fake)
     runner = _anchor_runner()
     segments = ["# 卷一", "# 第一章", "正文。"]
     ledger = tuple(
@@ -1499,42 +1419,10 @@ def test_anchor_degrades_without_the_long_doc_capability(
     assert anchor["established_renderings"][0] == {"source": "岁主", "target": "Sentinel"}
 
 
-class _FakeLegacyAnchorModule:
-    """Stand-in for Core v0.24.0's anchor module: no breadcrumb, no grades."""
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[Any, ...]] = []
-
-    def extract_document_anchor(self, segments, index, *, established_renderings=()):
-        from types import SimpleNamespace
-
-        self.calls.append(tuple(established_renderings))
-        return SimpleNamespace(
-            as_prompt_dict=lambda: {
-                "topic": "今州",
-                "section_heading": "第八章",
-                "active_entities": ["今汐"],
-                "established_renderings": [
-                    {"source": source, "target": target}
-                    for source, target in established_renderings
-                ],
-            }
-        )
-
-
-def test_a_remote_long_doc_backend_gets_the_wide_anchor_from_an_old_local_core(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The target backend decides the wire shape, not the embedded Core.
-
-    Windows embeds Core v0.24.0 while a remote v0.25.0 server already accepts
-    long-doc-ledger-v1; the old local extractor may only supply the document
-    fields, and the ledger projection must still go out graded and wide.
-    """
+def test_a_remote_long_doc_backend_gets_the_wide_anchor() -> None:
+    """The backend capability selects the wide shape, independent of Core."""
     from wuwaterm_client.services import translation_runner as runner_module
 
-    fake = _FakeLegacyAnchorModule()
-    monkeypatch.setattr(runner_module, "_core_anchor_module", lambda: fake)
     runner = _anchor_runner()
     segments = ["# 卷一", "# 第八章", "正文。"]
     ledger = tuple(
@@ -1562,10 +1450,9 @@ def test_a_remote_long_doc_backend_gets_the_wide_anchor_from_an_old_local_core(
     )
     assert ctx is not None
     anchor = ctx["document_anchor"]
-    # The old extractor never sees pairs; the projection fills them in after.
-    assert fake.calls == [()]
-    assert "section_path" not in anchor
-    assert anchor["section_heading"] == "第八章"
+    assert anchor["topic"] == "卷一"
+    assert anchor["section_path"] == ["卷一", "第八章"]
+    assert "section_heading" not in anchor
     assert anchor["entity_profiles"][0]["pronoun"] == "she"
     assert len(anchor["established_renderings"]) == knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS
     assert all(
@@ -1573,7 +1460,7 @@ def test_a_remote_long_doc_backend_gets_the_wide_anchor_from_an_old_local_core(
     )
     total = (
         len(anchor["topic"])
-        + len(anchor["section_heading"])
+        + sum(len(level) for level in anchor["section_path"])
         + sum(len(entity) for entity in anchor["active_entities"])
         + sum(
             len(pair["source"]) + len(pair["target"])
