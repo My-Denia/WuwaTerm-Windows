@@ -1,10 +1,10 @@
 {
   "core": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "84fa618d3c68ccd64092852880387338bc5f4b75",
+    "commit": "3b108cf54a92b8d8c459b71ea917b70ca5918cc1",
     "files": {
       "src/wuwaterm_api/__init__.py": "899c04b074cc81c315c5d97c951bc26046d23abd10d0fb0f7ebb3dfed0dc47c6",
-      "docs/api/openapi.json": "5f766bd5c9c6e809eee360d324c9268eb5701046c3b67b16ba34447b1e67cb9e",
+      "docs/api/openapi.json": "1789d78d7438d6ad02a284f5183ce5b63bfb29ddda46b0cf1d8f59b413ac63cf",
       "contracts/established-renderings-v1.json": "0ad431f3fd22ea6171c8e3bba1a32c306f02368ee1654eb70772b1d22f6fd787",
       "contracts/segmentation-v1.json": "23886d22236e69ac44c2d824ac95d0c0d24a137596015fa3715b9567a425ab8a",
       "contracts/structured-formats-v1/cases.json": "632804d84fc340dd7162e618925d288c2ce993226d53862b29d2cc188f955d16",
@@ -34,12 +34,12 @@
   },
   "web": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "ec166b8bfb7a96c0631725817a7647eefd294d17",
+    "commit": "3b108cf54a92b8d8c459b71ea917b70ca5918cc1",
     "subdirectory": "web",
     "files": {
       "contracts/workbench-state/cases.json": "226368210e557d061f02fbb0fb1a48e215d050668a5cdb2fa42329c4af71e8c2",
       "contracts/workbench-state/duplicate-attribution.json": "9b8d6211a4bb9fc10c17b4ba0ee419397810a4410263e95f7d1e97fe9be1d2f4",
-      "package.json": "e58db5ed28a019fa3b01b793474dbd8223d2d51d55e378b5390e283d796615cb",
+      "package.json": "8a213bb1068b0206fdee963d366beb07be38991ad56d33332a48edd578235721",
       "lib/manuscript.js": "7b78463ffb214a6a98f040373bbac0b93b3e2702dcc2445e524d6e7f717c7efc",
       "lib/review-report.js": "2ad58e12d35a635893f2c3e4c293b32e5c8fe78fdf98abe2ed449ebb5d0b2aff",
       "lib/semantic-review.js": "4884159e64bab6d2660439ee2ae5207db8616714103bc139384178b67da819bf",
@@ -151,7 +151,7 @@
       "contracts/termbase-v1/cases.json": "b7096ac2d55547e73709c8caca51fdc6fa12b4c1d5886d03a103cbf86ea88bcf",
       "contracts/termbase-v1/schema.json": "4f68fa1fce410efd8df197d8fe6039540339cd7e5a0207f262d0a31cb78d6cbb",
       "contracts/generated/termbase_contract.py": "ecf2710f2761f72876adcacd7e6b687f4273ef402cce5dd045f652f10b6b5d59",
-      "lib/termbase.ts": "e916322883ce36003091e2f31ef0f178bc19bb144eec39ea96c25219dbc915f3",
+      "lib/termbase.ts": "019244824e5493dc96937be562095803cbd0f009f7e64e25aacb64af6996ab4c",
       "contracts/termbase-v1/fixtures/invalid-calendar-day.json": "72d9e3a538650ba9cb107a5c5999ea3f8f4c44133c10031ae36fdfac5bb86311",
       "contracts/termbase-v1/fixtures/invalid-comment.json": "fab882335b8c61d606bba05c9e30a779d983d1f960becdcda5da974a6be8084d",
       "contracts/termbase-v1/fixtures/invalid-constructor-key-nested.json": "591e6c2daaf5da4d224085f5ce7156e33576130c9a3ee6d04fdd0c7796598058",
