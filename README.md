@@ -22,8 +22,8 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ### 0.23.1 的变化
 
-- 随包提供 [Core 0.32.1](https://github.com/My-Denia/WuwaTerm/releases/tag/v0.32.1)，共享文本内核仍为 `0.4.0`（原生 wheel 版本 `0.4.2`），词库格式仍为 schema 3。知识库构建版本从 3 升到 6：升级后在新版里执行一次普通词库更新，会重建旧知识库，并一次性重建此前缺少原生繁中词面的 schema 3 旧词库；再次更新不会重复重建。更新后的词库可直接按原生繁体中文（`zh-Hant`）官方词面查词；Core 0.32.x 还会在翻译与审校中按出现位置应用官方术语参考，并优先保留完整可靠的官方词对与提示预算。
-- Core 与 Web 契约源码同步到 `50507999`（Core `v0.32.1`、`web-v0.18.4`）。这是整包升级：用 0.23.1 便携包替换 0.23.0 即可继续使用同一用户目录（`%APPDATA%\WuwaTerm` 的设置、稿件、个人术语、翻译记忆与本地词库，以及 `%LOCALAPPDATA%\WuwaTerm` 的 Core 版本记录均保留）。旧词库在显式更新前仍可继续查询；更新失败时保留当前可用修订与用户设置。内置 Core 知识库构建版本不同的版本（例如 0.23.0 的 Core 0.31.0 builder 3 与 0.23.1 的 builder 6）不会在「设置 → 本地词库与 Core」里被单独安装、选中或回退，0.23.0 也不能独立升级到 builder 6；换回 0.23.0 只是换程序，旧版对 builder 6 知识库只告警并继续使用可读部分，普通更新不保证重建，也不会自动恢复旧的活动指针，查询结果不保证一致。
+- 随包提供 [Core 0.32.2](https://github.com/My-Denia/WuwaTerm/releases/tag/v0.32.2)，共享文本内核仍为 `0.4.0`（原生 wheel 版本 `0.4.3`），词库格式仍为 schema 3。知识库构建版本从 3 升到 6：升级后在新版里执行一次普通词库更新，会重建旧知识库，并一次性重建此前缺少原生繁中词面的 schema 3 旧词库；再次更新不会重复重建。更新后的词库可直接按原生繁体中文（`zh-Hant`）官方词面查词；Core 0.32.x 还会在翻译与审校中按出现位置应用官方术语参考，并优先保留完整可靠的官方词对与提示预算。
+- Core 与 Web 契约源码同步到 `2b0ebca3`（Core `v0.32.2`、`web-v0.18.5`）。这是整包升级：用 0.23.1 便携包替换 0.23.0 即可继续使用同一用户目录（`%APPDATA%\WuwaTerm` 的设置、稿件、个人术语、翻译记忆与本地词库，以及 `%LOCALAPPDATA%\WuwaTerm` 的 Core 版本记录均保留）。旧词库在显式更新前仍可继续查询；更新失败时保留当前可用修订与用户设置。内置 Core 知识库构建版本不同的版本（例如 0.23.0 的 Core 0.31.0 builder 3 与 0.23.1 的 builder 6）不会在「设置 → 本地词库与 Core」里被单独安装、选中或回退，0.23.0 也不能独立升级到 builder 6；换回 0.23.0 只是换程序，旧版对 builder 6 知识库只告警并继续使用可读部分，普通更新不保证重建，也不会自动恢复旧的活动指针，查询结果不保证一致。
 
 ### 历史版本
 
@@ -56,7 +56,7 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ### 接口与稿件格式
 
-`contracts/sources.json` 固定 Core `50507999`（`v0.32.1`）与 Web `50507999`（`web-v0.18.4` 下的 `web/`）。本地控制协议为 `local-v1`，共享文本内核为 `0.4.0`（原生 wheel `0.4.2`）。客户端仅在用户显式开启个人记忆发送（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考（这是客户端的发送预算：记忆参考至多 3 条、各侧至多 400 标量、合计至多 1200 标量）；文档锚点由当前稿件自身构成，随语境传输与能力开关发送；服务端未列出能力时自动剥离这三个字段。
+`contracts/sources.json` 固定 Core `2b0ebca3`（`v0.32.2`）与 Web `2b0ebca3`（`web-v0.18.5` 下的 `web/`）。本地控制协议为 `local-v1`，共享文本内核为 `0.4.0`（原生 wheel `0.4.3`）。客户端仅在用户显式开启个人记忆发送（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考（这是客户端的发送预算：记忆参考至多 3 条、各侧至多 400 标量、合计至多 1200 标量）；文档锚点由当前稿件自身构成，随语境传输与能力开关发送；服务端未列出能力时自动剥离这三个字段。
 
 单机直连模式通过本机 HTTP 接口查词、翻译与审校，只有需要模型的步骤会请求你在引导或设置里填写的 LLM 端点。远程模式下，这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
 `GET /v1/meta` 回复里的 `api_version` 字段。稿件审校还需要服务端支持 `review-v2`;语义审校和翻译
@@ -130,7 +130,7 @@ Get-FileHash .\WuwaTerm-0.23.1-windows-x64.zip -Algorithm SHA256
 
 要手动切换，可点「恢复内置」，有上一版本时也可点「回退到 <版本号>」。选择会立即保存，下次启动客户端时生效。恢复内置会保留已下载的版本。版本文件和选择记录分别保存在 `%LOCALAPPDATA%\WuwaTerm\core-versions\` 和 `%LOCALAPPDATA%\WuwaTerm\core-selection.json`。
 
-跨知识库构建版本的 Core（例如 0.23.0 的 Core 0.31.0 builder 3 与 0.23.1 的 Core 0.32.1 builder 6）不能通过这里的独立安装、选中或回退互相切换；从 0.23.0 升级到 0.23.1 请整包替换便携包，程序会继续使用同一用户目录，首次普通「更新本地词库」会完成旧词库与知识库的一次性重建。
+跨知识库构建版本的 Core（例如 0.23.0 的 Core 0.31.0 builder 3 与 0.23.1 的 Core 0.32.2 builder 6）不能通过这里的独立安装、选中或回退互相切换；从 0.23.0 升级到 0.23.1 请整包替换便携包，程序会继续使用同一用户目录，首次普通「更新本地词库」会完成旧词库与知识库的一次性重建。
 
 设置环境变量 `WUWATERM_CORE_EXECUTABLE` 指向兼容的 Core 可执行文件后，单机模式优先使用它，版本信息只读，需自行更新。直接运行源码且未指定该变量时使用进程内引擎。远程模式下由服务器管理员更新 Core。
 
@@ -698,7 +698,7 @@ Windows 凭据,找到 WuwaTerm 条目并删除(每个服务器地址一条)。
 - `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：先从 `core-lock.json` 下载并校验预编译的 `wuwaterm` 与 manylinux 版 `_wuwaterm_text_kernel` wheel（无需 Rust 工具链），再检出固定的 Core、Web 源码并运行纯稿件与契约测试文件。
 - `Windows build and contracts`（`windows-build.yml`）：由 `core-wheels` 作业按 `core-lock.json` 下载并校验预编译的 Core 与 `win_amd64` 原生内核 wheel，随后并行运行 `test (1/2)` 与 `test (2/2)`（`windows-latest`、`uv sync --locked`、安装校验后的 Core wheel 与完整 `pytest` 套件）、`screenshots`（离屏工作台截图）、`package`（`uv build --no-cache` 与制品检查、`build.ps1` PyInstaller 打包、ZIP 校验与解压自检、构建残留检查），并由汇总门禁 `build and test` 确认全部通过。
 
-下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再按 `core-lock.json` 下载并校验预编译的匹配 `cp311-abi3-win_amd64` 原生内核 wheel 与 Core Python wheel（两者锁定同一 Core 发布版本，当前为 Core `v0.32.1`、内核 wheel `0.4.2`（运行时报告 `0.4.0`）；固定 Core 提交见 `core-lock.json` 与 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `50507999b4a3f3382669850341903092da461a06`；无需 Rust 工具链）：
+下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再按 `core-lock.json` 下载并校验预编译的匹配 `cp311-abi3-win_amd64` 原生内核 wheel 与 Core Python wheel（两者锁定同一 Core 发布版本，当前为 Core `v0.32.2`、内核 wheel `0.4.3`（运行时报告 `0.4.0`）；固定 Core 提交见 `core-lock.json` 与 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `2b0ebca3a2029d83577cc52067f2fa9036e2ba51`；无需 Rust 工具链）：
 
 ```powershell
 uv sync --locked --python 3.12 --extra dev --extra build

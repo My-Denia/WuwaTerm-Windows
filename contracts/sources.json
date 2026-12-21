@@ -1,10 +1,10 @@
 {
   "core": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "50507999b4a3f3382669850341903092da461a06",
+    "commit": "2b0ebca3a2029d83577cc52067f2fa9036e2ba51",
     "files": {
       "src/wuwaterm_api/__init__.py": "899c04b074cc81c315c5d97c951bc26046d23abd10d0fb0f7ebb3dfed0dc47c6",
-      "docs/api/openapi.json": "b3dbe57677c43ef84ff7be49bdb2264060cf3dd4d04f9f87f300089539daa588",
+      "docs/api/openapi.json": "7d78b0a5eeaf74b29891a9bc6291585757e71132b4d89ef4015513e0c5af9f25",
       "contracts/established-renderings-v1.json": "0ad431f3fd22ea6171c8e3bba1a32c306f02368ee1654eb70772b1d22f6fd787",
       "contracts/segmentation-v1.json": "23886d22236e69ac44c2d824ac95d0c0d24a137596015fa3715b9567a425ab8a",
       "contracts/structured-formats-v1/cases.json": "632804d84fc340dd7162e618925d288c2ce993226d53862b29d2cc188f955d16",
@@ -34,12 +34,12 @@
   },
   "web": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "50507999b4a3f3382669850341903092da461a06",
+    "commit": "2b0ebca3a2029d83577cc52067f2fa9036e2ba51",
     "subdirectory": "web",
     "files": {
       "contracts/workbench-state/cases.json": "226368210e557d061f02fbb0fb1a48e215d050668a5cdb2fa42329c4af71e8c2",
       "contracts/workbench-state/duplicate-attribution.json": "9b8d6211a4bb9fc10c17b4ba0ee419397810a4410263e95f7d1e97fe9be1d2f4",
-      "package.json": "1e843cfc9e2d15b62610ca1da1813b17aa80470d3892d9c5ea8d8399aa34da17",
+      "package.json": "5ccc67a428372ecafbb30b7b5891a5f18b94a07482941e6906af4b893cadfe89",
       "lib/manuscript.js": "7b78463ffb214a6a98f040373bbac0b93b3e2702dcc2445e524d6e7f717c7efc",
       "lib/review-report.js": "2ad58e12d35a635893f2c3e4c293b32e5c8fe78fdf98abe2ed449ebb5d0b2aff",
       "lib/semantic-review.js": "4884159e64bab6d2660439ee2ae5207db8616714103bc139384178b67da819bf",
