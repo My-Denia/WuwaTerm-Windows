@@ -233,11 +233,11 @@ jobs:
           $env:QT_QPA_PLATFORM = 'offscreen'
           $check = Start-Process -FilePath $exe -ArgumentList '--self-check' -Wait -PassThru
           if ($check.ExitCode -ne 0) { throw "Extracted executable self-check failed: $($check.ExitCode)" }
-      - name: Import and query a synthetic dictionary with the extracted Core
+      - name: Import, query and migrate dictionaries with the extracted Core
         shell: pwsh
         run: |
           $env:WUWATERM_CORE_EXECUTABLE = "$env:RUNNER_TEMP/wuwaterm-extracted/WuwaTerm/core/wuwaterm-core.exe"
-          .venv/Scripts/python.exe -m pytest tests/test_packaging_entry.py::test_workbench_with_extracted_core
+          .venv/Scripts/python.exe -m pytest tests/test_packaging_entry.py::test_workbench_with_extracted_core tests/test_packaging_entry.py::test_extracted_core_migrates_old_generation_data_once
       - name: Build residue must be ignored
         shell: bash
         run: test -z "$(git status --porcelain)"

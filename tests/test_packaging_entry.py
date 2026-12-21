@@ -154,3 +154,292 @@ def test_workbench_with_extracted_core(tmp_path, monkeypatch):
 
     with qasync.QEventLoop(app) as loop:
         loop.run_until_complete(asyncio.wait_for(exercise(), timeout=120))
+
+
+def _write_old_generation_data(data_dir: Path) -> tuple[str, Path, Path]:
+    """Write a pre-zh-Hant schema-3 dictionary and builder-3 knowledge database."""
+    import hashlib
+    import json
+    import sqlite3
+
+    from test_dictionary_bootstrap import (
+        _write_minimal_terms_db,
+        _write_real_knowledge_db,
+    )
+    from wuwaterm.constants import ARIKATSU_REQUIRED_SOURCE_FILES, get_source_profile
+    from wuwaterm.db import compute_localized_terms_revision
+    from wuwaterm.knowledge_db import compute_terms_db_revision
+
+    profile = get_source_profile(None)
+    pinned = str(profile.pinned_commit)
+    revision = pinned
+    revision_dir = data_dir / "revisions" / revision
+    revision_dir.mkdir(parents=True)
+    source = revision_dir / "source"
+    source.mkdir()
+    role_id = 1603
+    role = {
+        "Id": role_id,
+        "Name": f"RoleInfo_{role_id}_Name",
+        "NickName": f"RoleInfo_{role_id}_NickName",
+        "Introduction": "",
+        "Tag": [],
+        "ElementId": 0,
+        "PartyId": 0,
+        "InitWeaponItemId": 0,
+    }
+    texts = {
+        "zh-Hans": {
+            f"RoleInfo_{role_id}_Name": "长离",
+            f"RoleInfo_{role_id}_NickName": "长离之剑",
+        },
+        "zh-Hant": {
+            f"RoleInfo_{role_id}_Name": "長離",
+            f"RoleInfo_{role_id}_NickName": "長離之劍",
+        },
+        "en": {
+            f"RoleInfo_{role_id}_Name": "Changli",
+            f"RoleInfo_{role_id}_NickName": "Changli Blade",
+        },
+        "ja": {
+            f"RoleInfo_{role_id}_Name": "长离日",
+            f"RoleInfo_{role_id}_NickName": "长离之剑日",
+        },
+        "ko": {
+            f"RoleInfo_{role_id}_Name": "长离韩",
+            f"RoleInfo_{role_id}_NickName": "长离之剑韩",
+        },
+    }
+    for relative in ARIKATSU_REQUIRED_SOURCE_FILES:
+        path = source / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if relative == "README.md":
+            body = (
+                "# WW_Data\n\n"
+                f"> Game Version: {profile.expected_game_version}\n"
+                f"> Resource Version: {profile.expected_resource_version}\n"
+                f"> Changelist: {profile.expected_changelist}\n"
+            )
+        elif relative.startswith("Textmaps/") and relative.endswith("/MultiText.json"):
+            if "multi_text_1sthalf" in relative:
+                body = "[]"
+            else:
+                rows = [
+                    {"Id": key, "Content": value}
+                    for key, value in texts.get(relative.split("/")[1], {}).items()
+                ]
+                body = json.dumps(rows, ensure_ascii=False)
+        elif relative == "BinData/role/roleinfo.json":
+            body = json.dumps([role], ensure_ascii=False)
+        else:
+            body = "[]"
+        path.write_text(body, encoding="utf-8")
+    files = {
+        path.relative_to(source).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(source.rglob("*"))
+        if path.is_file()
+    }
+    (source / ".wuwaterm-source.json").write_text(
+        json.dumps(
+            {
+                "format_version": 1,
+                "fetch_method": "http",
+                "profile": profile.name,
+                "repo_url": profile.repo_url,
+                "commit": pinned,
+                "files": files,
+            },
+            indent=2,
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    terms = revision_dir / "terms.db"
+    _write_minimal_terms_db(terms)
+    conn = sqlite3.connect(terms)
+    try:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute(
+            "CREATE TABLE term_localizations_legacy ("
+            "term_id INTEGER NOT NULL REFERENCES terms(id) ON DELETE CASCADE, "
+            "lang TEXT NOT NULL CHECK (lang IN ('ja', 'ko')), "
+            "surface TEXT NOT NULL, normalized TEXT NOT NULL, "
+            "PRIMARY KEY (term_id, lang)) WITHOUT ROWID"
+        )
+        conn.execute(
+            "INSERT INTO term_localizations_legacy"
+            "(term_id, lang, surface, normalized) "
+            "SELECT term_id, lang, surface, normalized FROM term_localizations"
+        )
+        conn.execute("DROP TABLE term_localizations")
+        conn.execute(
+            "ALTER TABLE term_localizations_legacy RENAME TO term_localizations"
+        )
+        conn.execute(
+            "CREATE INDEX idx_localizations_lookup "
+            "ON term_localizations(lang, normalized)"
+        )
+        metadata = {
+            "schema_version": "3",
+            "source_profile": profile.name,
+            "source_repo_url": profile.repo_url,
+            "source_commit": pinned,
+            "source_game_version": profile.expected_game_version or "",
+            "source_resource_version": profile.expected_resource_version or "",
+            "source_changelist": profile.expected_changelist or "",
+            "wutheringdata_commit": pinned,
+        }
+        conn.executemany(
+            "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
+            sorted(metadata.items()),
+        )
+        conn.execute("DELETE FROM metadata WHERE key = 'terms_builder_version'")
+        conn.execute(
+            "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
+            ("localized_terms_revision", compute_localized_terms_revision(conn)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    knowledge = revision_dir / "knowledge.db"
+    _write_real_knowledge_db(
+        knowledge, terms_db_revision=compute_terms_db_revision(terms)
+    )
+    conn = sqlite3.connect(knowledge)
+    try:
+        conn.execute(
+            "UPDATE kb_metadata SET value = '3' WHERE key = 'kb_builder_version'"
+        )
+        conn.execute(
+            "UPDATE kb_metadata SET value = ? WHERE key = 'kb_feature_fingerprint'",
+            ("f" * 64,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    (data_dir / "active.json").write_text(
+        json.dumps(
+            {
+                "format": 1,
+                "revision": revision,
+                "terms": True,
+                "knowledge": True,
+                "source_game_version": profile.expected_game_version,
+                "pinned_commit": pinned,
+            },
+            indent=2,
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    return revision, terms, knowledge
+
+
+@pytest.mark.skipif(not os.getenv("WUWATERM_CORE_EXECUTABLE"), reason="requires a release bundle")
+def test_extracted_core_migrates_old_generation_data_once(tmp_path):
+    """The packaged Core reads old schema-3/builder-3 data, upgrades once, then no-ops."""
+    import asyncio
+    import hashlib
+    import json
+    import sqlite3
+
+    from wuwaterm.constants import TERMS_BUILDER_VERSION
+    from wuwaterm.knowledge_db import KB_BUILDER_VERSION
+    from wuwaterm_client.core_manager import CoreManager
+
+    core = Path(os.environ["WUWATERM_CORE_EXECUTABLE"]).resolve()
+    manifest = json.loads((core.parent / "core-manifest.json").read_text(encoding="utf-8"))
+    data_dir = tmp_path / "data"
+    revision, old_terms, old_knowledge = _write_old_generation_data(data_dir)
+    old_terms_bytes = old_terms.read_bytes()
+    old_knowledge_bytes = old_knowledge.read_bytes()
+
+    async def exercise():
+        manager = CoreManager(
+            data_dir=data_dir, startup_timeout=60.0, shutdown_timeout=30.0
+        )
+        await manager.start()
+        try:
+            assert manager.handshake is not None
+            assert manager.handshake.core_version == manifest["version"]
+            status = manager.data_status
+            assert status is not None
+            assert (
+                status.state,
+                status.revision,
+                status.terms_ready,
+                status.knowledge_ready,
+            ) == ("ready", revision, True, True)
+            old = await manager.client.lookup_terms("测试")
+            assert old.matches and old.matches[0].en == "test"
+
+            assert await manager.request_dictionary_update(
+                force=False, protected_revisions=None
+            )
+            settled = await manager.wait_until_data_settles(timeout=240.0)
+            assert (settled.state, settled.terms_ready, settled.knowledge_ready) == (
+                "ready",
+                True,
+                True,
+            )
+            assert settled.revision and settled.revision != revision
+            new_revision = settled.revision
+            new_terms = data_dir / "revisions" / new_revision / "terms.db"
+            new_knowledge = data_dir / "revisions" / new_revision / "knowledge.db"
+            with sqlite3.connect(new_terms) as conn:
+                flag = conn.execute(
+                    "SELECT value FROM metadata WHERE key = 'terms_builder_version'"
+                ).fetchone()
+                hant_rows = conn.execute(
+                    "SELECT COUNT(*) FROM term_localizations WHERE lang = 'zh-Hant'"
+                ).fetchone()[0]
+            assert flag is not None and flag[0] == TERMS_BUILDER_VERSION
+            assert hant_rows > 0
+            with sqlite3.connect(new_knowledge) as conn:
+                kb_builder = conn.execute(
+                    "SELECT value FROM kb_metadata WHERE key = 'kb_builder_version'"
+                ).fetchone()
+                quick_check = [
+                    str(row[0]).strip().lower()
+                    for row in conn.execute("PRAGMA quick_check")
+                ]
+            assert kb_builder is not None and kb_builder[0] == KB_BUILDER_VERSION
+            assert quick_check == ["ok"]
+
+            zh_hant = await manager.client.lookup_terms("長離")
+            assert zh_hant.matches and (
+                zh_hant.matches[0].zh,
+                zh_hant.matches[0].en,
+            ) == ("长离", "Changli")
+            localized = await manager.client.lookup_localized_terms("長離", "zh")
+            assert localized.matches and localized.matches[0].en == "Changli"
+
+            revision_dirs = sorted(
+                entry.name
+                for entry in (data_dir / "revisions").iterdir()
+                if entry.is_dir()
+            )
+            new_terms_sha = hashlib.sha256(new_terms.read_bytes()).hexdigest()
+            new_knowledge_sha = hashlib.sha256(new_knowledge.read_bytes()).hexdigest()
+            assert await manager.request_dictionary_update(
+                force=False, protected_revisions=None
+            )
+            again = await manager.wait_until_data_settles(timeout=240.0)
+            assert again.state == "ready" and again.revision == new_revision
+            assert sorted(
+                entry.name
+                for entry in (data_dir / "revisions").iterdir()
+                if entry.is_dir()
+            ) == revision_dirs
+            assert hashlib.sha256(new_terms.read_bytes()).hexdigest() == new_terms_sha
+            assert (
+                hashlib.sha256(new_knowledge.read_bytes()).hexdigest()
+                == new_knowledge_sha
+            )
+            assert old_terms.read_bytes() == old_terms_bytes
+            assert old_knowledge.read_bytes() == old_knowledge_bytes
+        finally:
+            await manager.stop()
+        assert not manager.running
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=300.0))
