@@ -1465,7 +1465,9 @@ def test_schema3_ja_ko_only_terms_rebuild_once(tmp_path: Path) -> None:
     second = asyncio.run(service.update())
     assert second.state == STATE_READY
     assert second.revision != first.revision
-    assert asyncio.run(service.update()).revision == second.revision
+    third = asyncio.run(service.update())
+    assert third.state == STATE_READY
+    assert third.revision == second.revision
     assert builds["terms"] == 2
 
 

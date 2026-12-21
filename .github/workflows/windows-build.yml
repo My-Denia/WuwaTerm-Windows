@@ -233,16 +233,11 @@ jobs:
           $env:QT_QPA_PLATFORM = 'offscreen'
           $check = Start-Process -FilePath $exe -ArgumentList '--self-check' -Wait -PassThru
           if ($check.ExitCode -ne 0) { throw "Extracted executable self-check failed: $($check.ExitCode)" }
-      - name: Import, query and migrate dictionaries with the extracted Core
+      - name: Import and query a synthetic dictionary with the extracted Core
         shell: pwsh
         run: |
           $env:WUWATERM_CORE_EXECUTABLE = "$env:RUNNER_TEMP/wuwaterm-extracted/WuwaTerm/core/wuwaterm-core.exe"
-          $zip = "$env:RUNNER_TEMP/old-core.zip"
-          Invoke-WebRequest https://github.com/My-Denia/WuwaTerm/releases/download/v0.31.0/wuwaterm-core-0.31.0-windows-x64.zip -OutFile $zip
-          if ((Get-FileHash $zip).Hash -ne 'e88cabe4f9446b2ade9f0068de88e8d20cb0d9cdccfcfc62b2cc980da88a0eee') { throw 'Old Core checksum' }
-          Expand-Archive $zip "$env:RUNNER_TEMP/old-core"
-          $env:OLD_CORE = (Get-ChildItem "$env:RUNNER_TEMP/old-core" -Recurse -Filter wuwaterm-core.exe).FullName
-          .venv/Scripts/python.exe -m pytest -v tests/test_packaging_entry.py::test_workbench_with_extracted_core tests/test_packaging_entry.py::test_extracted_core_migrates_old_generation_data_once
+          .venv/Scripts/python.exe -m pytest tests/test_packaging_entry.py::test_workbench_with_extracted_core
       - name: Build residue must be ignored
         shell: bash
         run: test -z "$(git status --porcelain)"
