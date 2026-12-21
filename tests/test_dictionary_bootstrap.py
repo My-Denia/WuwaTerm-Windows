@@ -56,6 +56,7 @@ def _write_minimal_terms_db(
     *,
     schema_version: str | None = None,
     localized: bool = True,
+    pre_hant: bool = False,
 ) -> None:
     """A minimal real ``terms.db`` that Core's reader and revision hash can read.
 
@@ -73,7 +74,8 @@ def _write_minimal_terms_db(
     Path(path).unlink(missing_ok=True)
     conn = sqlite3.connect(path)
     try:
-        conn.executescript(SCHEMA)
+        schema = SCHEMA.replace(", 'zh-Hant'", "") if pre_hant else SCHEMA
+        conn.executescript(schema)
         conn.execute(
             "INSERT INTO metadata(key, value) VALUES ('schema_version', ?)",
             (SCHEMA_VERSION if schema_version is None else schema_version,),
@@ -1452,6 +1454,21 @@ def test_schema2_terms_db_rebuilds_in_candidate_and_switches(tmp_path: Path) -> 
     pointer = json.loads(service.active_path.read_text(encoding="utf-8"))
     assert pointer["revision"] == second.revision
     assert old_terms.is_file() and old_knowledge.is_file()
+
+
+def test_schema3_ja_ko_only_terms_rebuild_once(tmp_path: Path) -> None:
+    """A nonempty legacy localization table cannot store native zh-Hant."""
+    service, _, builds, first = _upgrade_service(tmp_path)
+    assert first.terms_db is not None
+    _write_minimal_terms_db(first.terms_db, pre_hant=True)
+
+    second = asyncio.run(service.update())
+    assert second.state == STATE_READY
+    assert second.revision != first.revision
+    third = asyncio.run(service.update())
+    assert third.state == STATE_READY
+    assert third.revision == second.revision
+    assert builds["terms"] == 2
 
 
 def test_schema3_terms_without_localized_rows_rebuilds(tmp_path: Path) -> None:
