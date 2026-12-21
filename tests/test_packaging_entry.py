@@ -48,6 +48,7 @@ def test_workbench_with_extracted_core(tmp_path, monkeypatch):
     """Exercise the extracted runtime with a synthetic dictionary, no model or download."""
     import asyncio
     import dataclasses
+    import json
 
     import qasync
     from PySide6.QtWidgets import QApplication
@@ -73,6 +74,9 @@ def test_workbench_with_extracted_core(tmp_path, monkeypatch):
             await window.drain_closing_clients()
             local = window.api_client
             assert isinstance(local, ManagedClient)
+            lock = json.loads((CLIENT_ROOT / "core-lock.json").read_text(encoding="utf-8"))
+            assert local.manager.handshake is not None
+            assert local.manager.handshake.core_version == lock["version"]
             assert local.manager.data_status.bootstrap_required
             assert local.current_origin is None
             dialog = window._new_settings_dialog()
