@@ -1236,14 +1236,10 @@ class DictionaryBootstrapService:
     def _terms_db_is_current(self, terms_db: Path) -> bool:
         """Whether the embedded Core can serve ``terms_db`` as its own build.
 
-        Two independent statements, both required:
-
-        * ``metadata.schema_version`` equals Core's ``SCHEMA_VERSION``. A
-          schema-2 file has no ``term_localizations`` table at all.
-        * when the pinned source carries Japanese/Korean MultiText, that table
-          is readable and non-empty. A schema-3 build of the old 33-file
-          source has the table and no rows, which is exactly the state that
-          would make the capability silently absent.
+        Core checks both the schema and the terms build contract, including
+        schema-3 databases whose localization table only accepts ja/ko.
+        The old 33-file source can also produce an empty localization table
+        even with a current builder, so check availability separately.
 
         An unreadable or unverifiable file is drift, not a hard failure: the
         caller rebuilds in a candidate revision and keeps the active one on
@@ -1251,18 +1247,17 @@ class DictionaryBootstrapService:
         """
         try:
             from wuwaterm.constants import get_source_profile
-            from wuwaterm.db import SCHEMA_VERSION
+            from wuwaterm.local_data import terms_database_is_current_build
             from wuwaterm.lookup import TermService
 
             service = TermService(terms_db)
             try:
-                schema_version = service.metadata().get("schema_version")
+                if not terms_database_is_current_build(terms_db, metadata=service.metadata()):
+                    return False
                 localized = bool(service.localized_terms_available())
             finally:
                 service.close()
         except Exception:  # noqa: BLE001 - unverifiable is drift
-            return False
-        if schema_version != SCHEMA_VERSION:
             return False
         if (
             get_source_profile(self._profile_name).layout == "arikatsu_textmaps"

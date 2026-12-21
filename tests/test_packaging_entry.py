@@ -48,6 +48,7 @@ def test_workbench_with_extracted_core(tmp_path, monkeypatch):
     """Exercise the extracted runtime with a synthetic dictionary, no model or download."""
     import asyncio
     import dataclasses
+    import json
 
     import qasync
     from PySide6.QtWidgets import QApplication
@@ -73,6 +74,9 @@ def test_workbench_with_extracted_core(tmp_path, monkeypatch):
             await window.drain_closing_clients()
             local = window.api_client
             assert isinstance(local, ManagedClient)
+            lock = json.loads((CLIENT_ROOT / "core-lock.json").read_text(encoding="utf-8"))
+            assert local.manager.handshake is not None
+            assert local.manager.handshake.core_version == lock["version"]
             assert local.manager.data_status.bootstrap_required
             assert local.current_origin is None
             dialog = window._new_settings_dialog()
@@ -162,13 +166,9 @@ def _write_old_generation_data(data_dir: Path) -> tuple[str, Path, Path]:
     import json
     import sqlite3
 
-    from test_dictionary_bootstrap import (
-        _write_minimal_terms_db,
-        _write_real_knowledge_db,
-    )
+    import shutil
     from wuwaterm.constants import ARIKATSU_REQUIRED_SOURCE_FILES, get_source_profile
-    from wuwaterm.db import compute_localized_terms_revision
-    from wuwaterm.knowledge_db import compute_terms_db_revision
+
 
     profile = get_source_profile(None)
     pinned = str(profile.pinned_commit)
@@ -254,69 +254,29 @@ def _write_old_generation_data(data_dir: Path) -> tuple[str, Path, Path]:
         ),
         encoding="utf-8",
     )
+    mirror = data_dir / "mirror" / pinned
+    shutil.copytree(source, mirror)
+    assert len(files) == 40
+    for name in list(files):
+        if "zh-Hant" in name or "1sthalf" in name or "flowstate.json" in name:
+            (source / name).unlink()
+            del files[name]
+    assert len(files) == 35
+    marker = source / ".wuwaterm-source.json"
+    payload = json.loads(marker.read_text())
+    payload["files"] = files
+    marker.write_text(json.dumps(payload), encoding="utf-8")
     terms = revision_dir / "terms.db"
-    _write_minimal_terms_db(terms)
-    conn = sqlite3.connect(terms)
-    try:
-        conn.execute("PRAGMA foreign_keys = OFF")
-        conn.execute(
-            "CREATE TABLE term_localizations_legacy ("
-            "term_id INTEGER NOT NULL REFERENCES terms(id) ON DELETE CASCADE, "
-            "lang TEXT NOT NULL CHECK (lang IN ('ja', 'ko')), "
-            "surface TEXT NOT NULL, normalized TEXT NOT NULL, "
-            "PRIMARY KEY (term_id, lang)) WITHOUT ROWID"
-        )
-        conn.execute(
-            "INSERT INTO term_localizations_legacy"
-            "(term_id, lang, surface, normalized) "
-            "SELECT term_id, lang, surface, normalized FROM term_localizations"
-        )
-        conn.execute("DROP TABLE term_localizations")
-        conn.execute(
-            "ALTER TABLE term_localizations_legacy RENAME TO term_localizations"
-        )
-        conn.execute(
-            "CREATE INDEX idx_localizations_lookup "
-            "ON term_localizations(lang, normalized)"
-        )
-        metadata = {
-            "schema_version": "3",
-            "source_profile": profile.name,
-            "source_repo_url": profile.repo_url,
-            "source_commit": pinned,
-            "source_game_version": profile.expected_game_version or "",
-            "source_resource_version": profile.expected_resource_version or "",
-            "source_changelist": profile.expected_changelist or "",
-            "wutheringdata_commit": pinned,
-        }
-        conn.executemany(
-            "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
-            sorted(metadata.items()),
-        )
-        conn.execute("DELETE FROM metadata WHERE key = 'terms_builder_version'")
-        conn.execute(
-            "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
-            ("localized_terms_revision", compute_localized_terms_revision(conn)),
-        )
-        conn.commit()
-    finally:
-        conn.close()
     knowledge = revision_dir / "knowledge.db"
-    _write_real_knowledge_db(
-        knowledge, terms_db_revision=compute_terms_db_revision(terms)
-    )
-    conn = sqlite3.connect(knowledge)
-    try:
-        conn.execute(
-            "UPDATE kb_metadata SET value = '3' WHERE key = 'kb_builder_version'"
-        )
-        conn.execute(
-            "UPDATE kb_metadata SET value = ? WHERE key = 'kb_feature_fingerprint'",
-            ("f" * 64,),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    exe = os.environ["OLD_CORE"]
+    for cmd, db, extra in [("build-db", terms, []), ("build-kb", knowledge, ["--terms-db", str(terms)])]:
+        subprocess.run([exe, cmd, "--data-dir", str(source), "--db", str(db),
+                        "--profile", "arikatsu", "--atomic", *extra], check=True, timeout=180)
+    with sqlite3.connect(terms) as conn:
+        assert "zh-Hant" not in conn.execute("SELECT sql FROM sqlite_master WHERE name='term_localizations'").fetchone()[0]
+        assert conn.execute("SELECT count(*) FROM term_localizations").fetchone()[0] > 0
+    with sqlite3.connect(knowledge) as conn:
+        assert conn.execute("SELECT value FROM kb_metadata WHERE key='kb_builder_version'").fetchone()[0] == "3"
     (data_dir / "active.json").write_text(
         json.dumps(
             {
@@ -336,7 +296,7 @@ def _write_old_generation_data(data_dir: Path) -> tuple[str, Path, Path]:
 
 
 @pytest.mark.skipif(not os.getenv("WUWATERM_CORE_EXECUTABLE"), reason="requires a release bundle")
-def test_extracted_core_migrates_old_generation_data_once(tmp_path):
+def test_extracted_core_migrates_old_generation_data_once(tmp_path, monkeypatch):
     """The packaged Core reads old schema-3/builder-3 data, upgrades once, then no-ops."""
     import asyncio
     import hashlib
@@ -345,12 +305,36 @@ def test_extracted_core_migrates_old_generation_data_once(tmp_path):
 
     from wuwaterm.constants import TERMS_BUILDER_VERSION
     from wuwaterm.knowledge_db import KB_BUILDER_VERSION
-    from wuwaterm_client.core_manager import CoreManager
+    import functools
+    import http.server
+    import ssl
+    import threading
+    from wuwaterm_client.core_manager import CoreManager, CoreManagerError
+
+    for key in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOME"):
+        directory = tmp_path / key
+        directory.mkdir()
+        monkeypatch.setenv(key, str(directory))
+    cert = tmp_path / "cert.pem"
+    keyfile = tmp_path / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", str(keyfile), "-out", str(cert), "-days", "1",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1"], check=True)
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
 
     core = Path(os.environ["WUWATERM_CORE_EXECUTABLE"]).resolve()
     manifest = json.loads((core.parent / "core-manifest.json").read_text(encoding="utf-8"))
     data_dir = tmp_path / "data"
     revision, old_terms, old_knowledge = _write_old_generation_data(data_dir)
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(data_dir / "mirror"))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, keyfile)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    prefix = f"https://127.0.0.1:{server.server_port}"
     old_terms_bytes = old_terms.read_bytes()
     old_knowledge_bytes = old_knowledge.read_bytes()
 
@@ -370,11 +354,20 @@ def test_extracted_core_migrates_old_generation_data_once(tmp_path):
                 status.terms_ready,
                 status.knowledge_ready,
             ) == ("ready", revision, True, True)
-            old = await manager.client.lookup_terms("测试")
-            assert old.matches and old.matches[0].en == "test"
+            old = await manager.client.lookup_terms("长离")
+            assert old.matches and old.matches[0].en == "Changli"
 
+            pointer = (data_dir / "active.json").read_bytes()
+            assert await manager.request_dictionary_update(force=False, base_url_prefix=prefix + "/missing")
+            with pytest.raises(CoreManagerError):
+                await manager.wait_until_data_settles(timeout=90)
+            assert manager.data_status.state == "error"
+            assert (data_dir / "active.json").read_bytes() == pointer
+            assert old_terms.read_bytes() == old_terms_bytes
+            assert old_knowledge.read_bytes() == old_knowledge_bytes
+            assert (await manager.client.lookup_terms("长离")).matches[0].en == "Changli"
             assert await manager.request_dictionary_update(
-                force=False, protected_revisions=None
+                force=False, base_url_prefix=prefix, protected_revisions=None
             )
             settled = await manager.wait_until_data_settles(timeout=240.0)
             assert (settled.state, settled.terms_ready, settled.knowledge_ready) == (
@@ -422,7 +415,7 @@ def test_extracted_core_migrates_old_generation_data_once(tmp_path):
             new_terms_sha = hashlib.sha256(new_terms.read_bytes()).hexdigest()
             new_knowledge_sha = hashlib.sha256(new_knowledge.read_bytes()).hexdigest()
             assert await manager.request_dictionary_update(
-                force=False, protected_revisions=None
+                force=False, base_url_prefix=prefix, protected_revisions=None
             )
             again = await manager.wait_until_data_settles(timeout=240.0)
             assert again.state == "ready" and again.revision == new_revision
@@ -442,4 +435,9 @@ def test_extracted_core_migrates_old_generation_data_once(tmp_path):
             await manager.stop()
         assert not manager.running
 
-    asyncio.run(asyncio.wait_for(exercise(), timeout=300.0))
+    try:
+        asyncio.run(asyncio.wait_for(exercise(), timeout=300.0))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
