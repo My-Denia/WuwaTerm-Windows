@@ -262,17 +262,18 @@ CLOSE_BUTTON = "关闭"
 RESULT_LABEL = "译文"
 RESULT_PLACEHOLDER = "翻译结果会显示在这里。"
 
-KIND_LABEL_EXACT = "词典精确匹配"
+KIND_LABEL_EXACT = "官方确认 · 词典精确匹配"
 KIND_LABEL_FUZZY = "词典模糊匹配"
 KIND_LABEL_LLM = "模型翻译"
 KIND_LABEL_NOOP = "无需翻译"
 
 DICTIONARY_MISS_NOTE = "未匹配到官方术语，该结果不具权威性。"
+MODEL_MISS_BADGE = "未收录 · 模型译法"
 DICTIONARY_MISS_BADGE = "未匹配官方术语"
 REQUEST_ID_LABEL = "请求 ID：{request_id}"
 REQUEST_ID_ROW_LABEL = "请求 ID"
 REQUEST_ID_PLACEHOLDER = "—"
-REQUEST_ID_COPY_BUTTON = "复制"
+REQUEST_ID_COPY_BUTTON = "复制排查编号"
 
 # -- Cancellation ----------------------------------------------------------
 # client/README.md pins the semantics in English: cancelling ends this
@@ -657,7 +658,7 @@ MANUSCRIPT_POSITION = "{side}位置：{start}–{end}"
 MANUSCRIPT_MANUAL_EDIT = "无法精确定位译文，请在译文中手动查看和修改。"
 MANUSCRIPT_DIAGNOSTICS = "诊断信息"
 MANUSCRIPT_FINDING_COUNT = "{current} / {total}"
-MANUSCRIPT_DETAILS = "更多操作"
+MANUSCRIPT_DETAILS = "更多操作与诊断详情"
 
 # -- Workbench navigation and details -------------------------------------
 WORKBENCH_ENDPOINT_CONFIGURED = "服务器已配置"
@@ -669,9 +670,10 @@ TERMS_DETAILS_PROMPT = "选择一条术语查看详情。"
 TERMS_COPY_ZH = "复制中文"
 TERMS_COPY_EN = "复制英文"
 TRANSLATE_COST_NOTE = "词典匹配不调用模型；需要模型时可能产生费用。"
-TRANSLATE_DIAGNOSTICS = "请求诊断"
+STATUS_CONNECTED = "服务已响应"
+TRANSLATE_DIAGNOSTICS = "诊断详情"
 SETTINGS_TOKEN_STATUS_UNKNOWN = "无法读取凭据存储；凭据状态未知。"
-MANUSCRIPT_SOURCE_PLACEHOLDER = "输入原文，或拖入文件"
+MANUSCRIPT_SOURCE_PLACEHOLDER = "输入短句、粘贴长文，或拖入稿件"
 MANUSCRIPT_TARGET_PLACEHOLDER = "在这里编辑译文"
 MANUSCRIPT_REVIEW_LIMIT = "超过 2,000 字的稿件按段审校；需要手动切分的段落会在“段落”列表中提示。"
 MANUSCRIPT_RULE_TERM_PAIR = "术语配对"
@@ -1393,7 +1395,7 @@ FIND_BAR_NO_MATCH = "当前没有可替换的匹配项。"
 # reference with its provenance; a changed number, another terms revision or
 # another game version is a reason to look again, not a certificate.
 TM_DIALOG_TITLE = "翻译记忆（已确认）"
-TM_BADGE = "只收已确认的译文（人工确认或导入确认）。匹配只是参考；默认不发送，授权后仅作翻译参考，不参与审校或词典结果。"
+TM_BADGE = "用户确认 · 只收已确认的译文（人工确认或导入确认）。匹配只是参考；默认不发送，授权后仅作翻译参考，不参与审校或词典结果。"
 TM_FILE_NOTE = "保存在本机用户配置目录的 SQLite 文件（tm.sqlite3），与设备凭据分开；不写入稿件。默认不发送；仅当你显式开启个人记忆发送后，已确认的句对才可能随翻译请求发送到你配置的模型端点或 API 服务端，作为只读参考。"
 TM_ENTRY_COUNT = "{n} 条"
 TM_FILTERED_COUNT = "{n} / {total} 条"
@@ -1589,7 +1591,8 @@ KNOWLEDGE_DECISION_REASON = {
     "homograph_suppressed": "命中普通词/同形词且缺少游戏语境，已抑制（homograph_suppressed）。",
 }
 KNOWLEDGE_DECISION_REASON_UNKNOWN = "未返回可靠知识依据（{reason}）。"
-KNOWLEDGE_LOCK_NOTE = "仅作参考 · 不自动锁词"
+KNOWLEDGE_LOCK_NOTE = "检索候选 · 不自动锁词"
+KNOWLEDGE_MATCH_TEXT = "命中原文  {text}"
 KNOWLEDGE_TRUST_TIER = {
     "official_authoritative": "官方权威",
     "official_derived": "官方衍生",
@@ -1721,7 +1724,8 @@ PROMPT_REFS_ITEM_CHANNEL = "通道：{channel}"
 # -- Direct mode (embedded Core), hot switching, and local dictionary ------
 
 MODE_DIRECT_LABEL = "本机"
-MODE_REMOTE_LABEL = "远程服务器"
+MODE_REMOTE_LABEL = "远程服务"
+ADVANCED_REMOTE = "远程服务（高级）"
 MODE_DIRECT_SHORT = "本机直连"
 MODE_REMOTE_SHORT = "远程服务器"
 

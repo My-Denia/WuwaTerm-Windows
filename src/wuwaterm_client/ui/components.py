@@ -210,6 +210,12 @@ class Banner(QFrame):
         id_row = QHBoxLayout(self._request_id_row)
         id_row.setContentsMargins(0, 0, 0, 0)
         id_row.setSpacing(8)
+        self._diagnostics = QPushButton(strings.TRANSLATE_DIAGNOSTICS, self)
+        self._diagnostics.setObjectName("linkButton")
+        self._diagnostics.setCheckable(True)
+        self._diagnostics.toggled.connect(self._request_id_label.setVisible)
+        self._request_id_label.hide()
+        id_row.addWidget(self._diagnostics)
         id_row.addWidget(self._request_id_label)
         id_row.addWidget(self._copy_button)
         id_row.addStretch(1)
@@ -299,6 +305,7 @@ class Banner(QFrame):
     def _apply_request_id(self, request_id: str | None) -> None:
         applicable = request_id is not NO_REQUEST
         self._request_id = request_id if applicable else None
+        self._diagnostics.setChecked(False)
         self._request_id_row.setVisible(applicable)
         if not applicable:
             return

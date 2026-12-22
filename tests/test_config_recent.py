@@ -40,7 +40,7 @@ def test_an_old_four_key_file_loads_and_resaves_with_the_same_four_values(tmp_pa
     # The four values survive; the address also migrates the file to remote
     # mode, and the direct-mode model settings are written with defaults.
     assert data == {"base_url": URL, "request_timeout_seconds": 7.0, "translate_timeout_seconds": 30.0,
-                    "appearance": "dark", "recent": [], "mode": "remote",
+                    "appearance": "dark", "zoom_percent": 100, "recent": [], "mode": "remote",
                     "llm_base_url": None, "llm_model": None, "llm_provider_preset": "deepseek",
                     "dictionary_mirror_prefix": None, "send_user_memory_references": False}
 

@@ -124,7 +124,7 @@ def test_a_translation_with_no_official_term_behind_it_says_so(qapp) -> None:
     assert view.kind_badge.current_kind == "llm"
     assert view.kind_badge.label_text == strings.KIND_LABEL_LLM
     assert view.miss_badge.isVisibleTo(view)
-    assert view.miss_badge.label_text == strings.DICTIONARY_MISS_BADGE
+    assert view.miss_badge.label_text == strings.MODEL_MISS_BADGE
     assert view.miss_note.text() == strings.DICTIONARY_MISS_NOTE
     assert view.miss_note.isVisibleTo(view)
 

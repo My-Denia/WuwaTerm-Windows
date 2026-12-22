@@ -780,7 +780,10 @@ class TranslateView(QWidget):
         self.kind_badge.set_kind(result.kind, _KIND_LABELS.get(result.kind, result.kind))
         self.kind_badge.setVisible(True)
 
-        self.miss_badge.set_kind(_MISS_BADGE_KIND, strings.DICTIONARY_MISS_BADGE)
+        self.miss_badge.set_kind(
+            _MISS_BADGE_KIND,
+            strings.MODEL_MISS_BADGE if result.kind == "llm" else strings.DICTIONARY_MISS_BADGE,
+        )
         self.miss_badge.setVisible(result.dictionary_miss)
         self.miss_note.setText(strings.DICTIONARY_MISS_NOTE)
         self.miss_note.setVisible(result.dictionary_miss)

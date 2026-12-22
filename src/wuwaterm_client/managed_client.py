@@ -10,7 +10,7 @@ from functools import wraps
 from pathlib import Path
 
 from . import core_updates
-from .api import ApiClient
+from .api import ApiClient, CAPABILITY_LONG_TEXT, CAPABILITY_PROTECTED
 from .config import ClientConfig, usable_base_url
 from .core_manager import (
     CORE_EXECUTABLE_ENV,
@@ -40,8 +40,8 @@ _MODEL_CAPABILITIES = frozenset({
     CAPABILITY_TRANSLATION_CONTEXT,
     CAPABILITY_USER_MEMORY_CONTEXT,
     CAPABILITY_LONG_DOC_LEDGER,
-    "long-text-translation-v1",
-    "protected-translation-v1",
+    CAPABILITY_LONG_TEXT,
+    CAPABILITY_PROTECTED,
 })
 
 

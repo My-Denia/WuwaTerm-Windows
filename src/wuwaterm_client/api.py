@@ -189,6 +189,46 @@ _REVISION_HEX64 = re.compile(r"[0-9a-f]{64}")
 # -- Response models (direct pass-through of the wire schema) --------------
 
 
+CAPABILITY_LONG_TEXT = "long-text-translation-v1"
+CAPABILITY_PROTECTED = "protected-translation-v1"
+PLAIN_TEXT_LIMIT = 2000
+PROTECTED_MAX_STRUCTURES = 256
+
+# Keep simple game placeholders and inline formatting on the device.
+# Never interpret arbitrary angle-bracket prose or nested expressions as markup.
+_BOUNDARY = re.compile(
+    r"((?<!\{)\{(?:[0-9]+|[A-Za-z_]\w*)\}(?!\})"
+    r"|</?(?:b|i|u|s|br|color|size)(?:=[#a-zA-Z0-9.]+)?\s*/?>)"
+)
+
+
+@dataclass(frozen=True)
+class ProtectedText:
+    segments: tuple[str, ...]
+    boundaries: tuple[str, ...]
+
+    @classmethod
+    def split(cls, text: str, capabilities: frozenset[str]) -> ProtectedText | None:
+        if CAPABILITY_PROTECTED not in capabilities:
+            return None
+        # v1 cannot combine protection with the higher plain-text limit.
+        parts = _BOUNDARY.split(text, maxsplit=PROTECTED_MAX_STRUCTURES + 1)
+        if len(parts) == 1 or len(parts) // 2 > PROTECTED_MAX_STRUCTURES:
+            return None
+        segments = tuple(parts[::2])
+        if sum(map(len, segments)) > PLAIN_TEXT_LIMIT:
+            return None
+        return cls(segments, tuple(parts[1::2]))
+
+    def restore(self, used: object, segments: object) -> str:
+        if (used is not True or not isinstance(segments, (list, tuple))
+                or len(segments) != len(self.segments)
+                or not all(isinstance(part, str) for part in segments)):
+            raise ValueError("invalid protected translation")
+        return "".join(part + boundary for part, boundary in
+                       zip(segments, (*self.boundaries, ""), strict=True))
+
+
 @dataclass(frozen=True)
 class TranslationResult:
     kind: str
@@ -723,7 +763,17 @@ class ApiClient:
         context: dict[str, Any] | None = None,
         include_prompt_references: bool = False,
     ) -> TranslationResult:
-        body: dict[str, Any] = {"text": text}
+        protected = ProtectedText.split(text, self.capabilities)
+        body: dict[str, Any]
+        if protected:
+            body = {"protected": {
+                "visible_segments": list(protected.segments),
+                "structures": [{} for _ in protected.boundaries],
+            }}
+        else:
+            body = {"text": text}
+            if len(text) > PLAIN_TEXT_LIMIT and CAPABILITY_LONG_TEXT in self.capabilities:
+                body["allow_long_text"] = True
         if to is not None:
             body["to"] = to
         if context is not None:
@@ -768,12 +818,17 @@ class ApiClient:
             json=body,
             timeout=self._translate_timeout,
         )
-        return self._parsed(
-            lambda payload: TranslationResult.from_json(
+
+        def parse(payload: dict[str, Any]) -> TranslationResult:
+            if protected:
+                payload["text"] = protected.restore(
+                    payload.get("protected_used"), payload.get("translated_segments")
+                )
+            return TranslationResult.from_json(
                 payload, expect_prompt_references=include_prompt_references
-            ),
-            self._json(response),
-        )
+            )
+
+        return self._parsed(parse, self._json(response))
 
     async def query_knowledge(
         self,

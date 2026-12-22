@@ -92,7 +92,8 @@ def run(argv: list[str] | None = None) -> int:
     # 只读一次配置,而且只为了取外观偏好:主窗口有它自己的配置生命周期,这里
     # 不介入。样式在构造主窗口之前下发,窗口第一次显示就是最终外观,不会先闪
     # 一下无样式。
-    theme.apply_theme(app, ClientConfig.load().appearance)
+    preferences = ClientConfig.load()
+    theme.apply_theme(app, preferences.appearance, zoom=preferences.zoom_percent)
     # 跟随系统是默认值,所以热切换在默认路径上就要工作;固定亮/暗时这个回调
     # 会用记下来的偏好重渲染,等于什么都没变。
     theme.follow_system_scheme(app)
