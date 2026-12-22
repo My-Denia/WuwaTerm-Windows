@@ -1279,3 +1279,36 @@ def test_translation_negotiates_long_text_and_restores_only_verified_boundaries(
     assert bodies[2] == {"text": "文" * 2001 + "{0}", "allow_long_text": True}
     assert bodies[3] == {"text": "字{0}" * 257}
     assert bodies[4] == {"protected": {"visible_segments": ["你好", "！"], "structures": [{}]}}
+
+
+def test_stream_terminal_only_and_no_replay_after_preview() -> None:
+    paths, previews = [], []
+    segment = {"start": 0, "end": 2, "text": "draft", "preview": True}
+
+    def handler(request):
+        paths.append(request.url.path)
+        if request.url.path == "/v1/translations":
+            return httpx.Response(200, json=_translation_payload())
+        events = ": keepalive\n\nevent: segment\ndata: " + json.dumps(segment) + "\n\n"
+        if len(paths) == 2:
+            events += "event: complete\ndata: " + json.dumps(_translation_payload()) + "\n\n"
+        return httpx.Response(200, text=events)
+
+    async def scenario():
+        client = _client(handler)
+        try:
+            async def run():
+                return await client.translate("🌊潮", on_preview=lambda *args: previews.append(args))
+
+            assert (await run()).text == "Rover"
+            assert not previews
+            client._capabilities = frozenset({"translation-stream-v1"})
+            assert (await run()).text == "Rover"
+            with pytest.raises(ClientError):
+                await run()
+            assert previews == [(0, 2, "draft")] * 2
+            assert paths == ["/v1/translations"] + ["/v1/translations/stream"] * 2
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())

@@ -45,6 +45,8 @@ from PySide6.QtWidgets import (
 
 from .. import knowledge, semantic, strings
 from ..api import ApiClient, TranslationResult
+from ..services.streaming import translate_with_preview
+from .stream_preview import StreamPreview
 from ..errors import ERROR_CANCELLED, ERROR_LLM_UNAVAILABLE, ClientError
 from ..client_factory import DirectClient
 from .components import (
@@ -285,6 +287,14 @@ class TranslateView(QWidget):
 
         self.retrieval_bar = RetrievalControlBar(self, show_local_only_note=False, compact=False)
 
+        self.open_manuscript = QPushButton("转入稿件", self)
+        self.open_manuscript.setEnabled(False)
+        self.input_edit.textChanged.connect(
+            lambda: self.open_manuscript.setEnabled(bool(self.input_edit.toPlainText().strip()))
+        )
+        self._completed_source = None
+        self._completed_direction = None
+
         def editor_surface(label: QLabel, editor: QPlainTextEdit) -> QFrame:
             surface = QFrame(self)
             surface.setObjectName("editorSurface")
@@ -300,6 +310,7 @@ class TranslateView(QWidget):
             if editor is self.result_edit:
                 header_row.addWidget(self.kind_badge)
                 header_row.addWidget(self.miss_badge)
+                header_row.addWidget(self.open_manuscript)
                 header_row.addWidget(self.copy_result_button)
             column.addWidget(header)
             column.addWidget(editor, 1)
@@ -386,6 +397,8 @@ class TranslateView(QWidget):
         layout.addWidget(self.banner)
         layout.addWidget(self.field_error)
         layout.addWidget(self.content_splitter, 1)
+        self.stream_preview = StreamPreview(self)
+        layout.addWidget(self.stream_preview)
         layout.addWidget(cost_note)
         layout.addWidget(self.miss_note)
         layout.addWidget(self.cancel_note)
@@ -487,6 +500,8 @@ class TranslateView(QWidget):
         so without this the cleared view would immediately be written over
         with the old request's ending.
         """
+        self.stream_preview.render(None)
+        self._completed_source = None
         self._cancel_in_flight()
         self._generation += 1
         self._task = None
@@ -504,6 +519,13 @@ class TranslateView(QWidget):
         self._set_idle()
 
     # -- request lifecycle -------------------------------------------------
+
+    def manuscript_draft(self):
+        source = self.input_edit.toPlainText()
+        direction = self._selected_direction()
+        if source == self._completed_source and direction in (None, self._completed_direction):
+            return source, self.result_edit.toPlainText(), self._completed_direction
+        return source, "", direction
 
     def _selected_direction(self) -> str | None:
         value = self.direction_combo.currentData()
@@ -604,15 +626,16 @@ class TranslateView(QWidget):
             else None
         )
         try:
+            def render(value):
+                if self._is_current(generation):
+                    self.stream_preview.render(value)
+
+            options = {}
             if context is not None or want_prompt_refs:
-                result = await self._api_client.translate(
-                    text,
-                    to=to,
-                    context=context,
-                    include_prompt_references=want_prompt_refs,
-                )
-            else:
-                result = await self._api_client.translate(text, to=to)
+                options.update(context=context, include_prompt_references=want_prompt_refs)
+            result = await translate_with_preview(
+                self._api_client, caps, render, text, to=to, **options,
+            )
         except ClientError as exc:
             if self._is_current(generation):
                 self._show_error(exc)
@@ -772,6 +795,8 @@ class TranslateView(QWidget):
         self.cancel_note.clear()
         self.cancel_note.setVisible(False)
 
+        self._completed_source = source_text
+        self._completed_direction = result.direction
         self.result_edit.setPlainText(result.text)
 
         # An unknown kind keeps the service's own word for it; only the shape

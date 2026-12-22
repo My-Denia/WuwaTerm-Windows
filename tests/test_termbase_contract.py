@@ -749,6 +749,8 @@ def test_only_the_termbase_screens_import_the_termbase() -> None:
         "termbase.py",
         "ui/termbase_dialog.py",
         "ui/manuscript_view.py",
+        "ui/inspector_panel.py",
+        "ui/context_popover.py",
         "ui/main_window.py",
         "ui/workbench_host_adapter.py",
         "services/translation_runner.py",

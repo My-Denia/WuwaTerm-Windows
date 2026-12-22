@@ -10,7 +10,7 @@ from functools import wraps
 from pathlib import Path
 
 from . import core_updates
-from .api import ApiClient, CAPABILITY_LONG_TEXT, CAPABILITY_PROTECTED
+from .api import ApiClient, CAPABILITY_STREAM, CAPABILITY_LONG_TEXT, CAPABILITY_PROTECTED
 from .config import ClientConfig, usable_base_url
 from .core_manager import (
     CORE_EXECUTABLE_ENV,
@@ -40,6 +40,7 @@ _MODEL_CAPABILITIES = frozenset({
     CAPABILITY_TRANSLATION_CONTEXT,
     CAPABILITY_USER_MEMORY_CONTEXT,
     CAPABILITY_LONG_DOC_LEDGER,
+    CAPABILITY_STREAM,
     CAPABILITY_LONG_TEXT,
     CAPABILITY_PROTECTED,
 })
@@ -424,6 +425,7 @@ class ManagedClient:
     lookup_terms = _forward(ApiClient.lookup_terms)
     lookup_localized_terms = _forward(ApiClient.lookup_localized_terms)
     lookup_official_collisions = _forward(ApiClient.lookup_official_collisions)
+    inspect_knowledge = _forward(ApiClient.inspect_knowledge)
     query_knowledge = _forward(ApiClient.query_knowledge)
     translate = _forward(ApiClient.translate, uses_model=True)
     review_pair = _forward(ApiClient.review_pair)

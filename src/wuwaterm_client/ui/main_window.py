@@ -267,6 +267,7 @@ class MainWindow(QMainWindow):
             on_open_settings=self._open_llm_settings,
             on_send_user_memory_toggled=self._on_workbench_memory_toggled,
         )
+        self.translate_view.open_manuscript.clicked.connect(self._continue_in_manuscript)
         self.manuscript_view.set_inspector_visible(False)
         self.manuscript_view.my_terms.set_expanded(False)
         self.manuscript_view.tm_panel.set_expanded(False)
@@ -1058,6 +1059,23 @@ class MainWindow(QMainWindow):
         title = self.manuscript_view.document_title
         dirty = " *" if self.manuscript_view.document_dirty else ""
         self.setWindowTitle(f"{title}{dirty} — {strings.APP_TITLE}")
+
+    def _continue_in_manuscript(self) -> None:
+        source, target, direction = self.translate_view.manuscript_draft()
+        view = self.manuscript_view
+        if not source.strip() or not view._input_ready():
+            return
+        if not view.source_edit.can_display(source) or not view.target_edit.can_display(target):
+            self.translate_view.status_label.set_text(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
+            return
+        if not view.new_document():
+            return
+        if direction in ("en", "zh"):
+            view.direction_combo.setCurrentIndex(view.direction_combo.findData(direction))
+        view._replace_side("source", source)
+        if target:
+            view._replace_side("target", target)
+        self.show_page(PAGE_MANUSCRIPT)
 
     def _on_lookup_requested(self, query: str) -> None:
         self.show_page(PAGE_TERMS)

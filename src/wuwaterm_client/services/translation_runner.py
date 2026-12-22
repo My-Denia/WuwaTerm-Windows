@@ -39,6 +39,7 @@ from ..segmentation import (
     segment_text,
 )
 from .review_coordinator import QUOTA_CODES
+from .streaming import translate_with_preview
 
 # The whole-run ledger of established renderings rides on the resume cursor,
 # so it is kept long; each segment request projects only a small bounded
@@ -305,17 +306,25 @@ class TranslationRunner:
 
     async def _call_translate(
         self,
+        capabilities,
         text: str,
         *,
         to: str,
         context: dict[str, Any] | None,
         include_prompt_references: bool,
     ) -> Any:
-        if include_prompt_references:
-            return await self._api_client.translate(
-                text, to=to, context=context, include_prompt_references=True
-            )
-        return await self._api_client.translate(text, to=to, context=context)
+        generation = self.translate_generation
+        show = getattr(self.host, "show_translation_preview", None)
+
+        def render(value):
+            if generation == self.translate_generation:
+                show(value)
+
+        options = {"include_prompt_references": True} if include_prompt_references else {}
+        return await translate_with_preview(
+            self._api_client, capabilities, render if show else None,
+            text, to=to, context=context, **options,
+        )
 
     def _segment_snapshot_for_start(self, source_start: int | None) -> tuple[int, str, str] | None:
         if source_start is None:
@@ -1394,7 +1403,7 @@ class TranslationRunner:
                     )
                     run.tm_model_calls += 1
                     result = await self._call_translate(
-                        core,
+                        capabilities, core,
                         to=run.direction,
                         context=context,
                         include_prompt_references=want_prompt_refs,
@@ -1661,7 +1670,7 @@ class TranslationRunner:
                     entity_profiles=entity_profiles,
                 )
                 result = await self._call_translate(
-                    core,
+                    capabilities, core,
                     to=run.direction,
                     context=context,
                     include_prompt_references=want_prompt_refs,
