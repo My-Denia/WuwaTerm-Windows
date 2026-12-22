@@ -1,5 +1,5 @@
 """Order previews by source scalar offsets. Only a terminal result leaves this call."""
-from ..api import CAPABILITY_STREAM
+from ..knowledge import CAPABILITY_STREAM
 
 
 async def translate_with_preview(client, capabilities, render, text, **options):

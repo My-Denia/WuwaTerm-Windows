@@ -306,6 +306,7 @@ class TranslationRunner:
 
     async def _call_translate(
         self,
+        run: Translation,
         capabilities,
         text: str,
         *,
@@ -313,11 +314,10 @@ class TranslationRunner:
         context: dict[str, Any] | None,
         include_prompt_references: bool,
     ) -> Any:
-        generation = self.translate_generation
         show = getattr(self.host, "show_translation_preview", None)
 
         def render(value):
-            if generation == self.translate_generation:
+            if run.generation == self.translate_generation and self.translation_basis_unchanged(run):
                 show(value)
 
         options = {"include_prompt_references": True} if include_prompt_references else {}
@@ -1403,7 +1403,7 @@ class TranslationRunner:
                     )
                     run.tm_model_calls += 1
                     result = await self._call_translate(
-                        capabilities, core,
+                        run, capabilities, core,
                         to=run.direction,
                         context=context,
                         include_prompt_references=want_prompt_refs,
@@ -1670,7 +1670,7 @@ class TranslationRunner:
                     entity_profiles=entity_profiles,
                 )
                 result = await self._call_translate(
-                    capabilities, core,
+                    run, capabilities, core,
                     to=run.direction,
                     context=context,
                     include_prompt_references=want_prompt_refs,
@@ -1826,6 +1826,9 @@ class TranslationRunner:
         *,
         quota: bool = False,
     ) -> None:
+        interrupt = getattr(self.host, "interrupt_translation_preview", None)
+        if interrupt:
+            interrupt()
         if run is None:
             self.translate_task = None
             self.provenance_task = None

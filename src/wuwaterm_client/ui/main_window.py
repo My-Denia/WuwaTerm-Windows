@@ -1491,7 +1491,7 @@ class MainWindow(QMainWindow):
             self._bootstrap_task.cancel()
             self._bootstrap_task = None
         self.manuscript_view.cancel_background_work(clear_recovery_draft=True)
-        self.translate_view.knowledge_panel.cancel_background_work()
+        self.translate_view.cancel_background_work()
         self.terms_view.knowledge_panel.cancel_background_work()
         self._schedule_client_close(self.api_client)
         super().closeEvent(event)

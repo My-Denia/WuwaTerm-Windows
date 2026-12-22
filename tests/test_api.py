@@ -1312,3 +1312,29 @@ def test_stream_terminal_only_and_no_replay_after_preview() -> None:
             await client.aclose()
 
     asyncio.run(scenario())
+
+
+def test_stream_accepts_zero_length_protected_noop() -> None:
+    def handler(request):
+        assert request.url.path == "/v1/translations/stream"
+        segment = {"start": 0, "end": 0, "text": "", "kind": "noop", "preview": True}
+        complete = _translation_payload(
+            kind="noop", text="", protected_used=True, translated_segments=["", ""],
+        )
+        return httpx.Response(200, text=(
+            f"event: segment\ndata: {json.dumps(segment)}\n\n"
+            f"event: complete\ndata: {json.dumps(complete)}\n\n"
+        ))
+
+    async def scenario():
+        client = _client(handler)
+        client._capabilities = frozenset({"translation-stream-v1", "protected-translation-v1"})
+        previews = []
+        try:
+            result = await client.translate("{0}", on_preview=lambda *args: previews.append(args))
+            assert previews == [(0, 0, "")]
+            assert result.text == "{0}"
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())

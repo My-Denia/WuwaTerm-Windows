@@ -893,6 +893,15 @@ class TranslationMemory:
         rows = self._rows("SELECT * FROM tm_entries WHERE id = ?", (int(entry_id),))
         return _entry_from_row(rows[0]) if rows else None
 
+    def sources_for_target(self, target: str, direction: str) -> list[str]:
+        """Reverse lookup for a selected translation, without loading the whole memory."""
+        rows = self._rows(
+            "SELECT source_text FROM tm_entries WHERE direction = ? AND target_text = ? "
+            "ORDER BY updated_at DESC, id DESC LIMIT 5",
+            (direction, target),
+        )
+        return [row[0] for row in rows]
+
     def entries(
         self,
         *,

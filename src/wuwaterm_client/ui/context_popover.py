@@ -20,7 +20,8 @@ async def evidence(client, surface, direction, excerpt):
     if CAPABILITY_INSPECT in await client.get_capabilities():
         return await client.inspect_knowledge(surface, direction, excerpt)
     terms = await client.lookup_terms(surface)
-    exact = next((m for m in terms.matches if surface in (m.zh, m.en)), None)
+    exact = next((m for m in terms.matches if m.reason == "exact" or
+                  surface.casefold() in (m.zh.casefold(), m.en.casefold())), None)
     candidates = [asdict(m) for m in terms.matches if m != exact]
     status = "unavailable"
     try:
@@ -39,15 +40,20 @@ async def evidence(client, surface, direction, excerpt):
     }
 
 
-def local_choices(view, surface, direction):
+def local_choices(view, surface, direction, from_target):
     store = view._termbase_store
     if store.usable:
         for entry in store.entries:
-            if entry["direction"] == direction and entry["source"] == surface:
-                yield surface if entry["kind"] == "do_not_translate" else entry["target"]
+            source = entry["source"]
+            target = source if entry["kind"] == "do_not_translate" else entry["target"]
+            if entry["direction"] == direction and (target if from_target else source) == surface:
+                yield source if from_target else target
     memory = view._translation_memory
-    if memory and memory.usable:
+    if memory is not None and memory.usable:
         try:
+            if from_target:
+                yield from memory.sources_for_target(surface, direction)
+                return
             matches = memory.lookup_segment(surface, direction)
         except ValueError:
             return
@@ -78,7 +84,10 @@ def inspect_selection(view):
         return
     start = editor.raw_offset_at_position(editor.textCursor().selectionStart())
     excerpt = editor.raw_text()[max(0, start - 100):start + 300]
-    direction = view._payload["direction"]
+    from_target = editor is view.target_edit
+    destination = view.source_edit if from_target else view.target_edit
+    document_direction = view._payload["direction"]
+    direction = ({"en": "zh", "zh": "en"}[document_direction] if from_target else document_direction)
     revision = view._controller.document_revision
     dialog = view.context_dialog = QDialog(view)
     dialog.setWindowTitle("查证选区")
@@ -96,7 +105,7 @@ def inspect_selection(view):
     layout.addWidget(choices)
     actions = QHBoxLayout()
     layout.addLayout(actions)
-    adopt = QPushButton("采用到译文", dialog)
+    adopt = QPushButton("采用到原文" if from_target else "采用到译文", dialog)
     save = QPushButton("加入个人术语表", dialog)
     for button in (adopt, save):
         button.setAutoDefault(False)
@@ -112,17 +121,18 @@ def inspect_selection(view):
             return
         dialog.accept()
         if save_term:
-            view.show_termbase_dialog(source=surface, target=target, direction=direction)
-        elif not view.target_edit.isReadOnly():
-            view.target_edit.insertPlainText(target)
-            view.target_edit.setFocus()
+            source, translation = (target, surface) if from_target else (surface, target)
+            view.show_termbase_dialog(source=source, target=translation, direction=document_direction)
+        elif not destination.isReadOnly():
+            destination.insertPlainText(target)
+            destination.setFocus()
 
     adopt.clicked.connect(lambda: apply(False))
     save.clicked.connect(lambda: apply(True))
 
     async def lookup():
         lines = [surface]
-        for target in dict.fromkeys(local_choices(view, surface, direction)):
+        for target in dict.fromkeys(local_choices(view, surface, document_direction, from_target)):
             lines.append("用户确认 · " + target)
             choices.addItem(target)
         try:
@@ -135,7 +145,8 @@ def inspect_selection(view):
                 lines.append("\n官方确认")
                 for key, label in zip(("zh", "en", "ja", "ko"), ("中", "英", "日", "韩")):
                     lines.append(f"{label}  {official.get(key) or '—'}")
-                choices.addItem(official[direction])
+                if choices.findText(official[direction]) < 0:
+                    choices.addItem(official[direction])
             elif state == "retrieval_candidate":
                 lines.append("检索候选")
             elif state == "unrecorded_model" and not choices.count():
@@ -156,7 +167,7 @@ def inspect_selection(view):
                             target = row.get("en_norm")
                         if target and choices.findText(target) < 0:
                             choices.addItem(target)
-            if not data.get("examples_available"):
+            if data.get("knowledge_status") != "unavailable" and not data.get("examples_available"):
                 lines.append("\n暂无双语语料")
             if data.get("truncated"):
                 lines.append("仅显示部分资料")
@@ -165,7 +176,7 @@ def inspect_selection(view):
         if view.context_dialog is dialog:
             report.setPlainText("\n".join(lines))
             choices.setEnabled(True)
-            adopt.setEnabled(not view.target_edit.isReadOnly())
+            adopt.setEnabled(not destination.isReadOnly())
             save.setEnabled(True)
 
     task = dialog.lookup_task = asyncio.ensure_future(lookup())

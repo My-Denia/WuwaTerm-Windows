@@ -669,11 +669,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.translate_button.setToolTip(translate_description)
         self.translate_button.setAccessibleName(strings.MANUSCRIPT_TRANSLATE)
         self.review_button.setToolTip(f"{strings.MANUSCRIPT_REVIEW}（Ctrl+Shift+R）")
-        self.inspect_button = QPushButton("查证选区", self.toolbar)
+        self.inspect_button = QPushButton(self.toolbar)
+        self.inspect_button.setAccessibleName("查证选区")
+        self.inspect_button.setIcon(icon("book-open"))
+        self.inspect_button.setProperty("iconName", "book-open")
+        self.inspect_button.setFixedWidth(34)
         self.inspect_button.setObjectName("commandButton")
         self.inspect_button.setToolTip("向当前 Core 查证选区及最多 400 字的上下文，不调用模型")
         self.inspect_button.clicked.connect(lambda: inspect_selection(self))
-        toolbar.addWidget(self.inspect_button)
         toolbar.addWidget(self.review_button)
         toolbar.addWidget(self.cancel_button)
         self.inspector_button = QPushButton(self.toolbar)
@@ -712,6 +715,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if editor is self.target_edit:
                 header_layout.addWidget(self.promote_editor_button)
             else:
+                header_layout.addWidget(self.inspect_button)
                 header_layout.addWidget(self.undo_button)
                 header_layout.addWidget(self.redo_button)
             column.addWidget(header)
@@ -733,6 +737,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         editor_pane_layout.addWidget(self.find_bar)
         editor_pane_layout.addWidget(self.editor_splitter, 1)
         self.stream_preview = StreamPreview(self.editor_pane)
+        editor_pane_layout.addWidget(self.stream_preview.reopen)
         editor_pane_layout.addWidget(self.stream_preview)
         self.context_dialog = None
 
@@ -3265,6 +3270,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.jump_mismatch_button.setEnabled(not composing)
         self._render_mismatch_prompt()
         self.lookup_button.setEnabled(not composing)
+        self.inspect_button.setEnabled(not composing)
         self.promote_term_button.setEnabled(not composing)
         self.promote_editor_button.setEnabled(not composing)
         self.replace_toggle.setEnabled(not composing)
@@ -3706,6 +3712,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _on_edit(self, *_args, edit: tuple | None = None) -> None:
         if self._updating:
             return
+        self.stream_preview.render(None)
         before = self._draft_snapshot()
         direction = self.direction_combo.currentData()
         if direction != before["direction"]:
@@ -3870,6 +3877,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _stop_translation(self) -> None:
         """Hard stop: nothing is written and nothing is offered afterwards."""
+        self.stream_preview.render(None)
         self._controller.stop_translation()
 
     def _resumable(self) -> _Translation | None:

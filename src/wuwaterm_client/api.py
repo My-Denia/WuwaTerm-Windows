@@ -49,6 +49,7 @@ from .localized_terms import (
 )
 from . import official_collisions, structure
 from .knowledge import (
+    CAPABILITY_STREAM as CAPABILITY_STREAM,
     CAPABILITY_KNOWLEDGE_RETRIEVAL,
     CAPABILITY_LONG_DOC_LEDGER,
     CAPABILITY_PROMPT_REFERENCES,
@@ -444,7 +445,6 @@ def _require_confidential_endpoint(base_url: str) -> None:
         raise ClientError(ERROR_INSECURE_ENDPOINT)
 
 
-CAPABILITY_STREAM = "translation-stream-v1"
 CAPABILITY_INSPECT = "knowledge-inspect-v1"
 Preview = Callable[[int, int, str], None]
 
@@ -472,7 +472,7 @@ async def _read_stream(response: httpx.Response, length: int, preview: Preview) 
                         )
                     start, end = item["start"], item["end"]
                     if (item["preview"] is not True or type(start) is not int
-                            or type(end) is not int or not 0 <= start < end <= length):
+                            or type(end) is not int or not 0 <= start <= end <= length):
                         raise ValueError
                     text = _as_str(item["text"], "text")
                 except (KeyError, TypeError, ValueError):

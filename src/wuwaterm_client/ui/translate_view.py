@@ -398,6 +398,7 @@ class TranslateView(QWidget):
         layout.addWidget(self.field_error)
         layout.addWidget(self.content_splitter, 1)
         self.stream_preview = StreamPreview(self)
+        layout.addWidget(self.stream_preview.reopen)
         layout.addWidget(self.stream_preview)
         layout.addWidget(cost_note)
         layout.addWidget(self.miss_note)
@@ -534,6 +535,7 @@ class TranslateView(QWidget):
         return value
 
     def _on_input_changed(self) -> None:
+        self.stream_preview.render(None)
         if self.field_error.is_showing():
             self.field_error.clear()
             mark_field_invalid(self.input_edit, False)
@@ -576,8 +578,15 @@ class TranslateView(QWidget):
         task = self._task
         if task is None or task.done():
             return
+        self.stream_preview.interrupt()
         self._cancel_in_flight()
         self._enter_cancelling()
+
+    def cancel_background_work(self) -> None:
+        self._generation += 1
+        self._cancel_in_flight()
+        self.stream_preview.render(None)
+        self.knowledge_panel.cancel_background_work()
 
     def _cancel_in_flight(self) -> None:
         """The one place a running translation is stopped. Shared with the
@@ -627,7 +636,8 @@ class TranslateView(QWidget):
         )
         try:
             def render(value):
-                if self._is_current(generation):
+                if (self._is_current(generation) and self.input_edit.toPlainText() == text
+                        and not asyncio.current_task().cancelling()):
                     self.stream_preview.render(value)
 
             options = {}
@@ -728,6 +738,7 @@ class TranslateView(QWidget):
         source text is deliberately not part of this: it is the owner's own
         input, and a failed request is exactly when they need it kept.
         """
+        self.stream_preview.render(None)
         self.banner.clear()
         self.field_error.clear()
         mark_field_invalid(self.input_edit, False)
@@ -841,6 +852,7 @@ class TranslateView(QWidget):
         self.status_label.set_text(strings.STATUS_BAR_DONE)
 
     def _show_error(self, exc: ClientError) -> None:
+        self.stream_preview.interrupt()
         presentation = presentation_for(exc.code)
         self.result_edit.setPlainText("")
         self.kind_badge.setVisible(False)
