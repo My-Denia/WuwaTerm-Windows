@@ -1281,6 +1281,65 @@ def test_translation_negotiates_long_text_and_restores_only_verified_boundaries(
     assert bodies[4] == {"protected": {"visible_segments": ["你好", "！"], "structures": [{}]}}
 
 
+def test_stream_preserves_unicode_separators_across_chunks() -> None:
+    text = "潮\u2028声\u2029回\u0085响"
+    segment = {"start": 0, "end": 1, "text": text, "preview": True}
+    events = (
+        ": keepalive\r\nevent: segment\r\ndata: " + json.dumps(segment, ensure_ascii=False)
+        + "\r\n\r\nevent: complete\ndata: "
+        + json.dumps(_translation_payload(text=text), ensure_ascii=False) + "\r\r"
+    )
+
+    class Chunks(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for byte in events.encode():
+                yield bytes([byte])
+
+    async def scenario():
+        client = _client(lambda request: httpx.Response(200, stream=Chunks()))
+        client._capabilities = frozenset({"translation-stream-v1"})
+        previews = []
+        try:
+            result = await client.translate("潮", on_preview=lambda *args: previews.append(args))
+            assert result.text == text
+            assert previews == [(0, 1, text)]
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_missing_stream_route_disables_streaming_without_replaying_broken_streams() -> None:
+    paths = []
+
+    def handler(request):
+        paths.append(request.url.path)
+        if request.url.path == "/v1/translations":
+            return httpx.Response(200, json=_translation_payload())
+        if len(paths) == 1:
+            return httpx.Response(200, text=": keepalive\n\n")
+        return httpx.Response(404)
+
+    async def scenario():
+        client = _client(handler)
+        client._capabilities = frozenset({"translation-stream-v1", "translation-context-v1"})
+        try:
+            async def run():
+                return await client.translate("潮", on_preview=lambda *args: pytest.fail("unexpected preview"))
+
+            with pytest.raises(ClientError) as exc:
+                await run()
+            assert exc.value.code == errors.ERROR_OFFLINE
+            assert (await run()).text == "Rover"
+            assert client.capabilities == {"translation-context-v1"}
+            assert (await run()).text == "Rover"
+            assert paths == ["/v1/translations/stream"] * 2 + ["/v1/translations"] * 2
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())
+
+
 def test_stream_terminal_only_and_no_replay_after_preview() -> None:
     paths, previews = [], []
     segment = {"start": 0, "end": 2, "text": "draft", "preview": True}

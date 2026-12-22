@@ -13,7 +13,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -449,10 +449,32 @@ CAPABILITY_INSPECT = "knowledge-inspect-v1"
 Preview = Callable[[int, int, str], None]
 
 
+async def _sse_lines(response: httpx.Response) -> AsyncIterator[str]:
+    # httpx.aiter_lines also splits on Unicode separators inside JSON strings.
+    fragments: list[str] = []
+    after_cr = False
+    async for chunk in response.aiter_text():
+        if not chunk:
+            continue
+        if after_cr:
+            chunk = chunk.removeprefix("\n")
+        after_cr = chunk.endswith("\r")
+        start = 0
+        for boundary in re.finditer(r"\r\n?|\n", chunk):
+            fragments.append(chunk[start:boundary.start()])
+            yield "".join(fragments)
+            fragments.clear()
+            start = boundary.end()
+        if start < len(chunk):
+            fragments.append(chunk[start:])
+    if fragments:
+        yield "".join(fragments)
+
+
 async def _read_stream(response: httpx.Response, length: int, preview: Preview) -> dict:
     event = ""
     data = []
-    async for line in response.aiter_lines():
+    async for line in _sse_lines(response):
         if line.startswith("event:"):
             event = line[6:].strip()
         elif line.startswith("data:"):
@@ -853,10 +875,11 @@ class ApiClient:
                 body["context"] = validated_context
         if include_prompt_references:
             body["include_prompt_references"] = True
+        data = None
         if on_preview and CAPABILITY_STREAM in self.capabilities:
             length = sum(map(len, protected.segments)) if protected else len(text)
             data = await self._stream_translation(body, length, on_preview)
-        else:
+        if data is None:
             response = await self._request(
                 "POST", "/v1/translations", json=body, timeout=self._translate_timeout,
             )
@@ -873,7 +896,7 @@ class ApiClient:
 
         return self._parsed(parse, data)
 
-    async def _stream_translation(self, body: dict, length: int, preview: Preview) -> dict:
+    async def _stream_translation(self, body: dict, length: int, preview: Preview) -> dict | None:
         url = "/v1/translations/stream"
         if not self._configured:
             raise ClientError(ERROR_NOT_CONFIGURED)
@@ -882,6 +905,10 @@ class ApiClient:
             async with self._client.stream(
                 "POST", url, json=body, headers=self._headers(), timeout=self._translate_timeout,
             ) as response:
+                # Only a missing route before reading any events permits fallback.
+                if response.status_code == 404:
+                    self._capabilities = self.capabilities - {CAPABILITY_STREAM}
+                    return None
                 if response.status_code >= 400:
                     await response.aread()
                     raise self._error_from_response(response)
