@@ -52,4 +52,4 @@ pythonpath = ["src", "."]
 addopts = "-q --strict-config --strict-markers"
 
 [tool.setuptools.package-data]
-wuwaterm_client = ["resources/*.ico", "resources/*.qss", "resources/icons/*"]
+wuwaterm_client = ["resources/*.ico", "resources/*.qss", "resources/*.svg", "resources/icons/*"]

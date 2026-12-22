@@ -923,9 +923,7 @@ class MainWindow(QMainWindow):
         """The dictionary this window last heard of, per active mode."""
         if self.config.is_direct_mode:
             snap = self.dictionary_bootstrap.snapshot()
-            short = (snap.revision or strings.STATUS_UNKNOWN_VALUE)[:12]
             tooltip = strings.STATUS_BAR_LOCAL_DICT_TOOLTIP.format(
-                revision=snap.revision or strings.STATUS_UNKNOWN_VALUE,
                 game_version=snap.source_game_version or strings.STATUS_UNKNOWN_VALUE,
                 terms_status=(
                     strings.STATUS_BAR_LOCAL_DICT_READY_WORD
@@ -943,31 +941,28 @@ class MainWindow(QMainWindow):
             if snap.state == STATE_BUILDING_TERMS:
                 return strings.STATUS_BAR_LOCAL_DICT_BUILDING_TERMS, tooltip
             if snap.state == STATE_BUILDING_KNOWLEDGE:
-                return strings.STATUS_BAR_LOCAL_DICT_BUILDING_KNOWLEDGE.format(version=short), tooltip
+                return strings.STATUS_BAR_LOCAL_DICT_BUILDING_KNOWLEDGE, tooltip
             if snap.state == STATE_READY:
-                return strings.STATUS_BAR_LOCAL_DICT_READY.format(version=short), tooltip
+                return strings.STATUS_BAR_LOCAL_DICT_READY, tooltip
             if snap.state == STATE_READY_TERMS_ONLY:
-                return strings.STATUS_BAR_LOCAL_DICT_TERMS_ONLY.format(version=short), tooltip
+                return strings.STATUS_BAR_LOCAL_DICT_TERMS_ONLY, tooltip
             if snap.state == STATE_ERROR:
                 if snap.terms_ready:
-                    return strings.STATUS_BAR_LOCAL_DICT_TERMS_ONLY.format(version=short), tooltip
+                    return strings.STATUS_BAR_LOCAL_DICT_TERMS_ONLY, tooltip
                 return strings.STATUS_BAR_LOCAL_DICT_ERROR, tooltip
             return strings.STATUS_BAR_LOCAL_DICT_UNREADY, tooltip
 
         if self._meta is not None:
-            commit, schema, count = self._meta.source_commit, self._meta.schema_version, self._meta.term_count
+            count = self._meta.term_count
         else:
             dictionary = self.manuscript_view.status_summary().get("dictionary") if hasattr(
                 self, "manuscript_view") else None
             if not dictionary:
                 return strings.STATUS_BAR_DICTIONARY_UNKNOWN, strings.STATUS_BAR_DICTIONARY_UNKNOWN_TOOLTIP
-            commit, schema, count = (dictionary.get("source_commit"), dictionary.get("schema_version"),
-                                     dictionary.get("term_count"))
-        unknown = strings.STATUS_UNKNOWN_VALUE
-        short = (commit or unknown)[:12]
-        return (strings.STATUS_BAR_DICTIONARY.format(version=short),
-                strings.STATUS_BAR_DICTIONARY_TOOLTIP.format(commit=commit or unknown, schema=schema or unknown,
-                                                             count=unknown if count is None else count))
+            count = dictionary.get("term_count")
+        return strings.STATUS_BAR_DICTIONARY, strings.STATUS_BAR_DICTIONARY_TOOLTIP.format(
+            count=strings.STATUS_UNKNOWN_VALUE if count is None else count
+        )
 
     def _refresh_status_bar(self) -> None:
         """Restate the status bar from the views; it never asks the service."""

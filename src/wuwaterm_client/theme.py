@@ -185,6 +185,9 @@ def load_stylesheet(scheme: object, zoom: int = 100) -> str:
     # 认不出的占位符原样留下,不是被吞掉:test_theme_resources.py 断言渲染结果
     # 里没有残留占位符,所以一个写错的令牌名会在 CI 里变红,而不是变成一条
     # 悄悄失效的规则。
+    # Qt resolves relative image URLs against the working directory.
+    check = path.with_name(f"check-{key}.svg")
+    template = template.replace('url("check.svg")', f'url("{check.as_posix()}")')
     return _PLACEHOLDER.sub(lambda match: tokens.get(match.group(1), match.group(0)), template)
 
 
@@ -242,6 +245,11 @@ def resolve_scheme(config_value: object) -> str:
     if config_value == SCHEME_LIGHT:
         return SCHEME_LIGHT
     return _system_scheme()
+
+
+def current_preference() -> str:
+    """Keep system-following distinct from a fixed preview color."""
+    return _preference
 
 
 def current_scheme() -> str:

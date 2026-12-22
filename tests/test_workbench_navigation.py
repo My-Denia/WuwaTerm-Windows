@@ -407,8 +407,6 @@ def test_the_status_bar_counts_the_manuscript_switches_scroll_sync_and_opens_the
         value = empty_workfile()
         value.update(source="甲 乙\n\n丙", target="One two\n\nThree", direction="en")
         window.manuscript_view._set_payload(value)
-        window.manuscript_view._current_pairs()
-        window._refresh_status_bar()
         text = window.document_stats_label.full_text()
         assert strings.STATUS_BAR_CHARS.format(source="3", target="11") in text
         # Default mode is direct: uninitialized local dictionary reports its direct status.

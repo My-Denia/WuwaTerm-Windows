@@ -180,7 +180,11 @@ def test_global_save_shortcut_respects_active_input_method(qapp, tmp_path):
 
 def test_settings_categories_and_validation_remain_reachable(qapp, monkeypatch):
     previews = []
+    monkeypatch.setattr(settings_dialog.theme, "current_preference", lambda: "system")
+    untouched = SettingsDialog(ClientConfig(appearance="light"))
     monkeypatch.setattr(settings_dialog.theme, "apply_theme", lambda _app, value: previews.append(value))
+    untouched.reject()
+    assert previews == []
     dialog = SettingsDialog(ClientConfig(base_url="https://example.invalid", appearance="light"))
     dialog.resize(760, 560)
     dialog.show()
@@ -198,7 +202,7 @@ def test_settings_categories_and_validation_remain_reachable(qapp, monkeypatch):
     dialog.category_buttons[0].click()
     dialog.theme_dark_radio.setChecked(True)
     dialog.reject()
-    assert previews[-2:] == ["dark", "light"]
+    assert previews == ["dark", "system"]
 
 
 def test_small_settings_switch_categories_and_keep_decisions_reachable(qapp):

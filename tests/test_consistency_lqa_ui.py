@@ -809,7 +809,6 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
                 total=4,
                 count=0,
                 not_evaluated=0,
-                truncated=strings.STATUS_NO,
             )
             assert not view.report_label.text().startswith("当前报告：")
 
@@ -829,7 +828,6 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
             assert view.report_label.text() == strings.MANUSCRIPT_CURRENT_REPORT.format(
                 count=0,
                 not_evaluated=0,
-                truncated=strings.STATUS_NO,
             )
 
             # With valid history already present on all 4 segments, modify ONLY segment 3 and run scoped
@@ -861,7 +859,6 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
                 total=4,
                 count=0,
                 not_evaluated=0,
-                truncated=strings.STATUS_NO,
             )
             assert not view.report_label.text().startswith("当前报告：")
 
@@ -878,7 +875,6 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
             assert view.report_label.text() == strings.MANUSCRIPT_CURRENT_REPORT.format(
                 count=0,
                 not_evaluated=0,
-                truncated=strings.STATUS_NO,
             )
         finally:
             view.cancel_background_work(clear_recovery_draft=True)
@@ -1027,7 +1023,6 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
                 total=3,
                 count=0,
                 not_evaluated=0,
-                truncated=strings.STATUS_NO,
             )
 
             # Part A2: short manuscript (1801..2000 chars, still <= DOCUMENT_REVIEW_LIMIT) with 2 ready pairs
@@ -1068,7 +1063,6 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
                 total=2,
                 count=0,
                 not_evaluated=0,
-                truncated=strings.STATUS_NO,
             )
 
             # Part B: short manuscript with NO split (1 whole-doc pair) -> truthful whole-doc label
@@ -1095,7 +1089,6 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
             assert view.report_label.text() == strings.MANUSCRIPT_CURRENT_REPORT.format(
                 count=0,
                 not_evaluated=0,
-                truncated=strings.STATUS_NO,
             )
             assert "局部复核" not in view.report_label.text()
         finally:
