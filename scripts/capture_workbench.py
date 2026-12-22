@@ -21,6 +21,7 @@ import sys
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
+from unittest.mock import patch
 
 
 def _parse() -> argparse.Namespace:
@@ -67,10 +68,11 @@ from keyring.backend import KeyringBackend
 from PySide6.QtGui import QFont, QFontDatabase, QRawFont
 from PySide6.QtWidgets import QApplication, QPlainTextEdit
 
-from wuwaterm_client import semantic, theme
+from wuwaterm_client import semantic, strings, theme
 from wuwaterm_client import structured_formats as sf
 from wuwaterm_client.api import CAPABILITY_INSPECT, ApiClient
 from wuwaterm_client.config import ClientConfig
+from wuwaterm_client.credentials import store_token
 from wuwaterm_client.errors import ERROR_OFFLINE, ClientError
 from wuwaterm_client.manuscript import empty_workfile, save_workfile
 from wuwaterm_client.services.workspace_io import format_envelope_payload
@@ -94,6 +96,8 @@ class _MemoryKeyring(KeyringBackend):
         self.values.pop((service, username), None)
 
 
+CAPTURE_ORIGIN = "https://wuwaterm.example.invalid"
+CAPTURE_TOKEN = "capture-token"
 HEX = "c" * 64
 SOURCE = (
     "共鸣者在第三天清晨不会出发，而是留在今州城等候消息。\n\n"
@@ -531,11 +535,11 @@ class _Server:
 
 def _window(server: Callable[[httpx.Request], httpx.Response], configured: bool = True):
     def factory(config):
-        return ApiClient(config.base_url, token_provider=lambda: "capture-token",
+        return ApiClient(config.base_url, token_provider=lambda: CAPTURE_TOKEN,
                          _test_transport=httpx.MockTransport(server))
     ApiClient.from_config = staticmethod(factory)  # type: ignore[method-assign]
     config = (
-        ClientConfig(mode="remote", base_url="https://wuwaterm.example.invalid")
+        ClientConfig(mode="remote", base_url=CAPTURE_ORIGIN)
         if configured
         else ClientConfig(mode="direct")
     )
@@ -859,7 +863,6 @@ def _first_run():
 
 def _core_settings():
     from types import SimpleNamespace
-    from unittest.mock import patch
 
     from wuwaterm_client import core_updates
     from wuwaterm_client.managed_client import ManagedDictionary
@@ -931,8 +934,11 @@ def _states(semantic: bool):
         return window
 
     def short_translation(interrupted=False):
+        store_token(CAPTURE_TOKEN, origin=CAPTURE_ORIGIN)
         window = _window(_Server(False))
         window.show_page(main_window_module.PAGE_TRANSLATE)
+        if window.setup_card.isVisible() or window.endpoint_button.text() != strings.WORKBENCH_ENDPOINT_CONFIGURED:
+            raise AssertionError("short translation requires a configured server")
         view = window.translate_view
         view.prefill("漂泊者提醒众人，声骸的频率仍不稳定。")
         view._set_busy(True)
@@ -1249,7 +1255,8 @@ def _configure_capture_fonts(app: QApplication) -> str | None:
 
 
 def main() -> int:
-    keyring.set_keyring(_MemoryKeyring())
+    memory = _MemoryKeyring()
+    keyring.set_keyring(memory)
     app = QApplication.instance() or QApplication([sys.argv[0]])
     app.setStyle("Fusion")
     sc_family = _configure_capture_fonts(app)
@@ -1271,8 +1278,10 @@ def main() -> int:
             os.environ["APPDATA"] = str(profile)
             for name, build in _states(with_semantic):
                 path = ARGS.out / f"{mode}-{name}-{scheme}-{scale_tag}x.png"
-                if not _capture(app, build, path):
-                    return 1
+                # Keep simulated credentials alive through grab and close, then restore them.
+                with patch.dict(memory.values):
+                    if not _capture(app, build, path):
+                        return 1
     return 0
 
 
