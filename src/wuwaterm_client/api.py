@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import math
 import re
 from collections.abc import Collection, Mapping, Sequence
@@ -48,6 +49,7 @@ from .localized_terms import (
 )
 from . import official_collisions, structure
 from .knowledge import (
+    CAPABILITY_STREAM as CAPABILITY_STREAM,
     CAPABILITY_KNOWLEDGE_RETRIEVAL,
     CAPABILITY_LONG_DOC_LEDGER,
     CAPABILITY_PROMPT_REFERENCES,
@@ -443,6 +445,44 @@ def _require_confidential_endpoint(base_url: str) -> None:
         raise ClientError(ERROR_INSECURE_ENDPOINT)
 
 
+CAPABILITY_INSPECT = "knowledge-inspect-v1"
+Preview = Callable[[int, int, str], None]
+
+
+async def _read_stream(response: httpx.Response, length: int, preview: Preview) -> dict:
+    event = ""
+    data = []
+    async for line in response.aiter_lines():
+        if line.startswith("event:"):
+            event = line[6:].strip()
+        elif line.startswith("data:"):
+            data.append(line[5:].lstrip())
+        elif not line:
+            if data and event in ("segment", "complete", "error"):
+                try:
+                    item = json.loads("\n".join(data))
+                    if not isinstance(item, dict):
+                        raise ValueError
+                    if event == "complete":
+                        return item
+                    if event == "error":
+                        raise ClientError(
+                            _as_str(item["code"], "code"),
+                            request_id=_as_optional_str(item.get("request_id"), "request_id"),
+                        )
+                    start, end = item["start"], item["end"]
+                    if (item["preview"] is not True or type(start) is not int
+                            or type(end) is not int or not 0 <= start <= end <= length):
+                        raise ValueError
+                    text = _as_str(item["text"], "text")
+                except (KeyError, TypeError, ValueError):
+                    raise ClientError(ERROR_UNKNOWN) from None
+                preview(start, end, text)
+            event, data = "", []
+    # Never replay a request after a broken stream.
+    raise ClientError(ERROR_OFFLINE)
+
+
 class ApiClient:
     """Bearer-authenticated async client for the wuwaterm HTTP API.
 
@@ -762,6 +802,7 @@ class ApiClient:
         to: str | None = None,
         context: dict[str, Any] | None = None,
         include_prompt_references: bool = False,
+        on_preview: Preview | None = None,
     ) -> TranslationResult:
         protected = ProtectedText.split(text, self.capabilities)
         body: dict[str, Any]
@@ -812,12 +853,14 @@ class ApiClient:
                 body["context"] = validated_context
         if include_prompt_references:
             body["include_prompt_references"] = True
-        response = await self._request(
-            "POST",
-            "/v1/translations",
-            json=body,
-            timeout=self._translate_timeout,
-        )
+        if on_preview and CAPABILITY_STREAM in self.capabilities:
+            length = sum(map(len, protected.segments)) if protected else len(text)
+            data = await self._stream_translation(body, length, on_preview)
+        else:
+            response = await self._request(
+                "POST", "/v1/translations", json=body, timeout=self._translate_timeout,
+            )
+            data = self._json(response)
 
         def parse(payload: dict[str, Any]) -> TranslationResult:
             if protected:
@@ -828,7 +871,33 @@ class ApiClient:
                 payload, expect_prompt_references=include_prompt_references
             )
 
-        return self._parsed(parse, self._json(response))
+        return self._parsed(parse, data)
+
+    async def _stream_translation(self, body: dict, length: int, preview: Preview) -> dict:
+        url = "/v1/translations/stream"
+        if not self._configured:
+            raise ClientError(ERROR_NOT_CONFIGURED)
+        self._guard_request_target(url)
+        try:
+            async with self._client.stream(
+                "POST", url, json=body, headers=self._headers(), timeout=self._translate_timeout,
+            ) as response:
+                if response.status_code >= 400:
+                    await response.aread()
+                    raise self._error_from_response(response)
+                return await _read_stream(response, length, preview)
+        except asyncio.CancelledError:
+            raise ClientError(ERROR_CANCELLED) from None
+        except httpx.TimeoutException as exc:
+            raise ClientError(ERROR_TIMEOUT) from exc
+        except httpx.HTTPError as exc:
+            raise ClientError(ERROR_OFFLINE) from exc
+
+    async def inspect_knowledge(self, surface: str, direction: str, context_excerpt: str) -> dict:
+        response = await self._request("POST", "/v1/knowledge/inspect", json={
+            "surface": surface, "direction": direction, "context_excerpt": context_excerpt,
+        })
+        return self._json(response)
 
     async def query_knowledge(
         self,

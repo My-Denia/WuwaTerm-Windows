@@ -539,3 +539,120 @@ def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp
 
     asyncio.run(check_cancel())
     view.close()
+
+
+def test_stream_preview_cannot_replace_manual_edit(qapp) -> None:
+    class Events(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'event: segment\ndata: {"start":0,"end":2,"preview":true,"text":"draft"}\n\n'
+            assert "draft" in view.stream_preview.toPlainText()
+            assert view._payload["target"] == ""
+            view.target_edit.insertPlainText("manual")
+            yield b'event: complete\ndata: {"text":"late","kind":"exact","direction":"en","request_id":"r","dictionary_miss":false}\n\n'
+
+    def handler(request):
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={
+                "api_version": "v1", "request_id": "c", "capabilities": ["translation-stream-v1"],
+            })
+        assert request.url.path == "/v1/translations/stream"
+        return httpx.Response(200, stream=Events())
+
+    client = _client(handler)
+    view = ManuscriptView(client)
+    view._set_payload(dict(empty_workfile(), source="今汐", direction="en"))
+
+    async def run():
+        view._translate()
+        await view._translate_task
+        await client.aclose()
+
+    asyncio.run(run())
+    assert view._payload["target"] == view.target_edit.raw_text() == "manual"
+    view.close()
+
+
+def test_selection_inspection_keeps_personal_translation_local(qapp, tmp_path) -> None:
+    from PySide6.QtWidgets import QPlainTextEdit
+
+    from wuwaterm_client.termbase import TermbaseStore
+
+    store = TermbaseStore(tmp_path / "terms.json")
+    store.add(source="今汐", target="Personal spelling", direction="en", kind="preferred_term")
+
+    def handler(request):
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={
+                "api_version": "v1", "request_id": "c", "capabilities": ["knowledge-inspect-v1"],
+            })
+        assert request.url.path == "/v1/knowledge/inspect"
+        assert json.loads(request.content) == {
+            "surface": "今汐", "context_excerpt": "今汐", "direction": "en",
+        }
+        return httpx.Response(200, json={
+            "surface": "今汐", "provenance": "retrieval_candidate",
+            "knowledge_status": "corpus_free", "examples_available": False,
+            "dossiers": [{"zh": "今汐", "en": "Jinhsi"}],
+        })
+
+    client = _client(handler)
+    view = ManuscriptView(client, termbase_store=store)
+    view._set_payload(dict(empty_workfile(), source="今汐", direction="en"))
+    view.source_edit.selectAll()
+
+    async def run():
+        view.inspect_button.click()
+        dialog = view.context_dialog
+        await dialog.lookup_task
+        text = dialog.findChild(QPlainTextEdit).toPlainText()
+        assert "用户确认 · Personal spelling" in text
+        assert "检索候选" in text and "Jinhsi" in text and "官方确认" not in text
+        assert "暂无双语语料" in text
+        dialog.reject()
+        await client.aclose()
+
+    asyncio.run(run())
+    view.close()
+
+
+def test_target_inspection_reverses_lookup_but_preserves_glossary_direction(qapp, tmp_path):
+    from PySide6.QtWidgets import QComboBox, QPlainTextEdit, QPushButton
+
+    from wuwaterm_client.termbase import TermbaseStore
+
+    store = TermbaseStore(tmp_path / "terms.json")
+    store.add(source="今汐", target="Jinhsi", direction="en", kind="preferred_term")
+
+    def handler(request):
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={
+                "api_version": "v1", "request_id": "c", "capabilities": ["knowledge-inspect-v1"],
+            })
+        assert request.url.path == "/v1/knowledge/inspect"
+        assert json.loads(request.content)["direction"] == "zh"
+        return httpx.Response(200, json={
+            "official": {"zh": "今汐", "en": "Jinhsi"}, "provenance": "official_confirmed",
+            "knowledge_status": "unavailable", "examples_available": False,
+        })
+
+    client = _client(handler)
+    view = ManuscriptView(client, termbase_store=store)
+    view._set_payload(dict(empty_workfile(), source="今汐", target="Jinhsi", direction="en"))
+    view.target_edit.selectAll()
+    saved = []
+    view.show_termbase_dialog = lambda **fields: saved.append(fields)
+
+    async def run():
+        view.inspect_button.click()
+        dialog = view.context_dialog
+        await dialog.lookup_task
+        text = dialog.findChild(QPlainTextEdit).toPlainText()
+        assert "用户确认 · 今汐" in text and "官方确认" in text
+        assert "知识库暂不可用" in text and "暂无双语语料" not in text
+        assert dialog.findChild(QComboBox).count() == 1
+        next(b for b in dialog.findChildren(QPushButton) if b.text() == "加入个人术语表").click()
+        assert saved == [{"source": "今汐", "target": "Jinhsi", "direction": "en"}]
+        await client.aclose()
+
+    asyncio.run(run())
+    view.close()

@@ -25,6 +25,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
+CAPABILITY_STREAM = "translation-stream-v1"
 CAPABILITY_KNOWLEDGE_RETRIEVAL = "knowledge-retrieval-v1"
 CAPABILITY_PROMPT_REFERENCES = "prompt-references-v1"
 CAPABILITY_USER_MEMORY_CONTEXT = "user-memory-context-v1"

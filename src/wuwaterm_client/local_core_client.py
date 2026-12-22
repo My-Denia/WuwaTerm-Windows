@@ -40,6 +40,7 @@ from typing import Any
 
 from . import official_collisions, structure
 from .api import (
+    CAPABILITY_STREAM, Preview,
     CAPABILITY_LONG_TEXT,
     CAPABILITY_PROTECTED,
     ProtectedText,
@@ -683,6 +684,7 @@ class LocalCoreClient:
         to: str | None = None,
         context: dict[str, Any] | None = None,
         include_prompt_references: bool = False,
+        on_preview: Preview | None = None,
     ) -> TranslationResult:
         if to not in (None, "zh", "en"):
             raise ClientError(ERROR_INVALID_REQUEST)
@@ -710,6 +712,14 @@ class LocalCoreClient:
                 job = application.TranslationJob(text=text, **options)
                 # Match the v1 server default for an in-process Core.
                 limits = {"input_limit": 4096 if long_text else application.LLM_INPUT_CHAR_LIMIT}
+            if long_text and on_preview and CAPABILITY_STREAM in runtime.capabilities:
+                def emit(segment, translated):
+                    if segment.core_start != segment.core_end:
+                        translated = (text[segment.start:segment.core_start] + translated
+                                      + text[segment.core_end:segment.end])
+                    on_preview(segment.start, segment.end, translated)
+
+                limits["on_segment"] = emit
             collector_cm = (
                 application.collect_prompt_references()
                 if include_prompt_references
@@ -933,6 +943,18 @@ class LocalCoreClient:
             return runtime.revision, hits
 
     @_cancellation_as_error
+    async def inspect_knowledge(self, surface: str, direction: str, context_excerpt: str) -> dict:
+        async with self._slot() as runtime:
+            try:
+                result = await asyncio.to_thread(
+                    _application().inspect_knowledge, runtime.service,
+                    runtime.translator.knowledge_runtime, surface,
+                    direction=direction, context_excerpt=context_excerpt,
+                )
+                return dataclasses.asdict(result)
+            except Exception as exc:
+                raise self._client_error(exc) from exc
+
     async def query_knowledge(
         self,
         query: str,
