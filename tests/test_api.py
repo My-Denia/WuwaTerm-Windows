@@ -1264,6 +1264,8 @@ def test_translation_negotiates_long_text_and_restores_only_verified_boundaries(
             await client.translate("你好{name}！")
             await client.get_capabilities()
             await client.translate("文" * 2001)
+            await client.translate("文" * 2001 + "{0}")
+            await client.translate("字{0}" * 257)
             result = await client.translate("你好{name}！")
             assert result.text == "Hello {name}!"
             with pytest.raises(ClientError):
@@ -1274,4 +1276,6 @@ def test_translation_negotiates_long_text_and_restores_only_verified_boundaries(
     asyncio.run(exercise())
     assert bodies[0] == {"text": "你好{name}！"}
     assert bodies[1] == {"text": "文" * 2001, "allow_long_text": True}
-    assert bodies[2] == {"protected": {"visible_segments": ["你好", "！"], "structures": [{}]}}
+    assert bodies[2] == {"text": "文" * 2001 + "{0}", "allow_long_text": True}
+    assert bodies[3] == {"text": "字{0}" * 257}
+    assert bodies[4] == {"protected": {"visible_segments": ["你好", "！"], "structures": [{}]}}

@@ -192,6 +192,7 @@ _REVISION_HEX64 = re.compile(r"[0-9a-f]{64}")
 CAPABILITY_LONG_TEXT = "long-text-translation-v1"
 CAPABILITY_PROTECTED = "protected-translation-v1"
 PLAIN_TEXT_LIMIT = 2000
+PROTECTED_MAX_STRUCTURES = 256
 
 # Keep simple game placeholders and inline formatting on the device.
 # Never interpret arbitrary angle-bracket prose or nested expressions as markup.
@@ -210,10 +211,14 @@ class ProtectedText:
     def split(cls, text: str, capabilities: frozenset[str]) -> ProtectedText | None:
         if CAPABILITY_PROTECTED not in capabilities:
             return None
-        parts = _BOUNDARY.split(text)
-        if len(parts) == 1:
+        # v1 cannot combine protection with the higher plain-text limit.
+        parts = _BOUNDARY.split(text, maxsplit=PROTECTED_MAX_STRUCTURES + 1)
+        if len(parts) == 1 or len(parts) // 2 > PROTECTED_MAX_STRUCTURES:
             return None
-        return cls(tuple(parts[::2]), tuple(parts[1::2]))
+        segments = tuple(parts[::2])
+        if sum(map(len, segments)) > PLAIN_TEXT_LIMIT:
+            return None
+        return cls(segments, tuple(parts[1::2]))
 
     def restore(self, used: object, segments: object) -> str:
         if (used is not True or not isinstance(segments, (list, tuple))

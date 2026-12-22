@@ -175,9 +175,9 @@ class SettingsDialog(QDialog):
         self.advanced_remote = QPushButton(strings.ADVANCED_REMOTE, mode_card)
         self.advanced_remote.setObjectName("linkButton")
         self.advanced_remote.clicked.connect(self.mode_remote_radio.click)
-        modes.addWidget(self.advanced_remote)
         modes.addWidget(self.mode_direct_radio)
         modes.addWidget(self.mode_remote_radio)
+        modes.addWidget(self.advanced_remote)
         modes.addStretch(1)
         mode_layout.addLayout(modes)
 
