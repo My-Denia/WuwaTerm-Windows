@@ -160,21 +160,6 @@ class LayersCardWidget(QFrame):
         self.consistency_overview.setWordWrap(True)
         layout.addWidget(self.consistency_overview)
 
-        self.l3_title = QLabel(strings.MANUSCRIPT_L3_TITLE, self)
-        self.l3_title.setObjectName("statusText")
-        self.l3_title.setWordWrap(True)
-        layout.addWidget(self.l3_title)
-
-        self.l3_check = QCheckBox(strings.MANUSCRIPT_L3_TOGGLE, self)
-        self.l3_check.setChecked(False)
-        self.l3_check.setAccessibleName(strings.MANUSCRIPT_L3_TITLE)
-        layout.addWidget(self.l3_check)
-
-        self.l3_note = QLabel(strings.MANUSCRIPT_L3_OFF, self)
-        self.l3_note.setObjectName("secondaryText")
-        self.l3_note.setWordWrap(True)
-        layout.addWidget(self.l3_note)
-
 
 class TermsTrackWidget(QWidget):
     """Term review sub-track: grouped/ordered ModelListViews, ambiguous names, details & replace."""

@@ -723,6 +723,7 @@ def _srt_qa_window(source_srt: str, target: str):
         alignments=parsed.alignments,
     )
     view._replace_document(value, None)
+    view.set_inspector_visible(True)
     view._workspace.mark_structured(parsed.envelope)
     view._payload["format_envelope"] = format_envelope_payload(parsed.envelope)
     view._set_review_state("none")
@@ -846,6 +847,14 @@ def _terms_localized_manuscript_adopt():
     return window
 
 
+def _first_run():
+    from wuwaterm_client.ui.first_run_dialog import FirstRunDialog
+
+    dialog = FirstRunDialog(initial_mode="direct")
+    dialog.show()
+    return dialog
+
+
 def _core_settings():
     from types import SimpleNamespace
     from unittest.mock import patch
@@ -895,7 +904,7 @@ def _states(semantic: bool):
         window = drafted()
         _review(window)
         window.manuscript_view._show_track(0)
-        window.manuscript_view.findings.setCurrentRow(1)
+        window.manuscript_view.findings.setCurrentRow(-1)  # Visible results, no selection.
         return window
 
     def semantic_issue():
@@ -1097,7 +1106,8 @@ def _states(semantic: bool):
                 ("20-term-correction-preview", _term_correction_preview),
                 ("21-term-correction-applied-review", _term_correction_applied_review),
                 ("22-terms-localized-manuscript-adopt", _terms_localized_manuscript_adopt),
-                ("23-core-settings", _core_settings)]
+                ("23-core-settings", _core_settings),
+                ("24-first-run", _first_run)]
     else:
         states = [("04-terms", terms), ("05-semantic-issue", semantic_issue),
                   ("06-quota-paused", quota), ("07-segments", segments),
@@ -1111,6 +1121,11 @@ def _states(semantic: bool):
 
 def _capture(app, build, path: Path) -> bool:
     window = build()
+    view = getattr(window, "manuscript_view", None)
+    if view is not None and view._derived_timer.isActive():
+        # processEvents alone does not advance the segmentation debounce.
+        view._derived_timer.stop()
+        view._refresh_derived()
     for _ in range(5):
         app.processEvents()
     image = window.grab()
@@ -1203,6 +1218,9 @@ def main() -> int:
                 )
         modes = [item for item in (("plain", False), ("semantic", True)) if item[0] in ARGS.modes.split(",")]
         for mode, with_semantic in modes:
+            profile = _screen.parent / f"{scheme}-{mode}"
+            profile.mkdir(exist_ok=True)
+            os.environ["APPDATA"] = str(profile)
             for name, build in _states(with_semantic):
                 path = ARGS.out / f"{mode}-{name}-{scheme}-{scale_tag}x.png"
                 if not _capture(app, build, path):

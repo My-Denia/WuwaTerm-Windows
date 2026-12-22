@@ -755,6 +755,7 @@ QCheckBox::indicator:hover {
 }
 
 QCheckBox::indicator:checked {
+    image: url("check.svg");
     background-color: @accent@;
     border: 1px solid @accent@;
 }
