@@ -19,6 +19,7 @@ import json
 import os
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 
@@ -64,12 +65,13 @@ import httpx
 import keyring
 from keyring.backend import KeyringBackend
 from PySide6.QtGui import QFont, QFontDatabase, QRawFont
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QPlainTextEdit
 
 from wuwaterm_client import semantic, theme
 from wuwaterm_client import structured_formats as sf
-from wuwaterm_client.api import ApiClient
+from wuwaterm_client.api import CAPABILITY_INSPECT, ApiClient
 from wuwaterm_client.config import ClientConfig
+from wuwaterm_client.errors import ERROR_OFFLINE, ClientError
 from wuwaterm_client.manuscript import empty_workfile, save_workfile
 from wuwaterm_client.services.workspace_io import format_envelope_payload
 from wuwaterm_client.ui import main_window as main_window_module
@@ -527,7 +529,7 @@ class _Server:
         raise AssertionError(path)
 
 
-def _window(server: _Server, configured: bool = True):
+def _window(server: Callable[[httpx.Request], httpx.Response], configured: bool = True):
     def factory(config):
         return ApiClient(config.base_url, token_provider=lambda: "capture-token",
                          _test_transport=httpx.MockTransport(server))
@@ -900,6 +902,46 @@ def _states(semantic: bool):
         _load(window, SOURCE, TARGET)
         return window
 
+    def selection_evidence():
+        def inspect(request):
+            if request.url.path == "/v1/capabilities":
+                return httpx.Response(200, json={
+                    "api_version": "v1", "request_id": "caps", "capabilities": [CAPABILITY_INSPECT],
+                })
+            assert request.url.path == "/v1/knowledge/inspect"
+            return httpx.Response(200, json={
+                "provenance": "official_confirmed", "official": {"zh": "声骸", "en": "Echo"},
+                "candidates": [{"zh": "声骸技能", "en": "Echo Skill", "context_gloss": "装备声骸后可使用的技能"}],
+                "examples_available": True, "examples": [{"zh": "装备声骸", "en": "Equip an Echo"}],
+            })
+
+        window = _window(inspect)
+        _load(window, SOURCE, TARGET)
+        view = window.manuscript_view
+        view.source_edit.select_raw_span(_span(SOURCE, "声骸"))
+
+        async def lookup():
+            view.inspect_button.click()
+            await view.context_dialog.lookup_task
+
+        asyncio.run(lookup())
+        report = view.context_dialog.findChild(QPlainTextEdit).toPlainText()
+        if "官方确认" not in report or "检索候选" not in report:
+            raise AssertionError("selection evidence did not load")
+        return window
+
+    def short_translation(interrupted=False):
+        window = _window(_Server(False))
+        window.show_page(main_window_module.PAGE_TRANSLATE)
+        view = window.translate_view
+        view.prefill("漂泊者提醒众人，声骸的频率仍不稳定。")
+        view._set_busy(True)
+        view.stream_preview.render("The Rover reminded everyone that the Echoes’ frequency")
+        if interrupted:
+            view._show_error(ClientError(ERROR_OFFLINE))
+            view._set_busy(False)
+        return window
+
     def terms():
         window = drafted()
         _review(window)
@@ -1107,7 +1149,10 @@ def _states(semantic: bool):
                 ("21-term-correction-applied-review", _term_correction_applied_review),
                 ("22-terms-localized-manuscript-adopt", _terms_localized_manuscript_adopt),
                 ("23-core-settings", _core_settings),
-                ("24-first-run", _first_run)]
+                ("24-first-run", _first_run),
+                ("25-selection-evidence", selection_evidence),
+                ("26-translate-stream", short_translation),
+                ("27-translate-interrupted", lambda: short_translation(interrupted=True))]
     else:
         states = [("04-terms", terms), ("05-semantic-issue", semantic_issue),
                   ("06-quota-paused", quota), ("07-segments", segments),
@@ -1128,7 +1173,10 @@ def _capture(app, build, path: Path) -> bool:
         view._refresh_derived()
     for _ in range(5):
         app.processEvents()
-    image = window.grab()
+    dialog = getattr(view, "context_dialog", None)
+    image = (dialog or window).grab()
+    if dialog is not None:
+        dialog.close()
     saved = image.save(str(path))
     print(f"{path.name} {image.width()}x{image.height()} px" if saved else f"failed to save {path}")
     sheet = getattr(window, "_shortcut_sheet", None)
