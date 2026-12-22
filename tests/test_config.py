@@ -42,6 +42,7 @@ def test_config_file_never_contains_the_credential(tmp_path: Path) -> None:
         "request_timeout_seconds",
         "translate_timeout_seconds",
         "appearance",
+        "zoom_percent",
         "recent",
         "mode",
         "llm_base_url",
@@ -150,11 +151,12 @@ def test_a_base_url_of_the_wrong_type_leaves_the_client_unconfigured(tmp_path) -
 def test_the_appearance_preference_survives_a_round_trip(tmp_path: Path) -> None:
     """The reason the key set above grew: "follow the system" is the default,
     and an owner who pins dark has to still have it pinned next launch."""
-    ClientConfig(base_url="https://api.example.invalid", appearance=APPEARANCE_DARK).save(
+    ClientConfig(base_url="https://api.example.invalid", appearance=APPEARANCE_DARK, zoom_percent=130).save(
         base_dir=tmp_path
     )
 
     assert ClientConfig.load(tmp_path).appearance == APPEARANCE_DARK
+    assert ClientConfig.load(tmp_path).zoom_percent == 130
 
 
 def test_an_appearance_value_the_client_does_not_know_falls_back(tmp_path) -> None:

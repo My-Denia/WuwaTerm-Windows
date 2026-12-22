@@ -1239,3 +1239,39 @@ def test_official_collisions_map_target_direction_to_source_and_project_hits() -
     }
     # A reply on the wrong side is not a collision answer for this request.
     assert refusal.code == ERROR_UNKNOWN
+
+
+def test_translation_negotiates_long_text_and_restores_only_verified_boundaries() -> None:
+    bodies = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={
+                "api_version": "v1", "request_id": "caps",
+                "capabilities": ["long-text-translation-v1", "protected-translation-v1"],
+            })
+        body = json.loads(request.content)
+        bodies.append(body)
+        if "protected" in body:
+            return httpx.Response(200, json=_translation_payload(
+                protected_used=True, translated_segments=["Hello ", "!"],
+            ))
+        return httpx.Response(200, json=_translation_payload())
+
+    async def exercise() -> None:
+        client = _client(handler)
+        try:
+            await client.translate("你好{name}！")
+            await client.get_capabilities()
+            await client.translate("文" * 2001)
+            result = await client.translate("你好{name}！")
+            assert result.text == "Hello {name}!"
+            with pytest.raises(ClientError):
+                await client.translate("<b>你好</b>")
+        finally:
+            await client.aclose()
+
+    asyncio.run(exercise())
+    assert bodies[0] == {"text": "你好{name}！"}
+    assert bodies[1] == {"text": "文" * 2001, "allow_long_text": True}
+    assert bodies[2] == {"protected": {"visible_segments": ["你好", "！"], "structures": [{}]}}

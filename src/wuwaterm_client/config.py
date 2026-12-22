@@ -540,6 +540,7 @@ class ClientConfig:
     # positional constructions keep their meaning; a config file without it
     # loads as False.
     send_user_memory_references: bool = False
+    zoom_percent: int = 100
 
     def __post_init__(self) -> None:
         if not self.mode:
@@ -642,6 +643,9 @@ class ClientConfig:
         filtered["send_user_memory_references"] = (
             filtered.get("send_user_memory_references") is True
         )
+        zoom = filtered.get("zoom_percent")
+        if type(zoom) is not int or zoom not in range(90, 151, 10):
+            filtered["zoom_percent"] = 100
         if "appearance" in filtered:
             filtered["appearance"] = _stored_appearance(filtered["appearance"])
         # Sanitised before construction: a hostile `recent` must not cost the

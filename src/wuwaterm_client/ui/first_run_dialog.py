@@ -350,6 +350,10 @@ class FirstRunDialog(QDialog):
         self._mode_group.addButton(self.remote_mode_radio)
         mode_layout.addWidget(mode_caption)
         mode_layout.addStretch(1)
+        self.advanced_remote = QPushButton(strings.ADVANCED_REMOTE, mode_card)
+        self.advanced_remote.setObjectName("linkButton")
+        self.advanced_remote.clicked.connect(self.remote_mode_radio.click)
+        mode_layout.addWidget(self.advanced_remote)
         mode_layout.addWidget(self.direct_mode_radio)
         mode_layout.addWidget(self.remote_mode_radio)
 
@@ -746,6 +750,8 @@ class FirstRunDialog(QDialog):
 
     def _apply_mode_ui(self) -> None:
         is_remote = self.selected_mode() == MODE_REMOTE
+        self.advanced_remote.setVisible(not is_remote)
+        self.remote_mode_radio.setVisible(is_remote)
         configure_model = self.model_toggle.isChecked()
         self.model_fields.setVisible(configure_model)
         self.model_toggle.setText(strings.FIRST_RUN_MODEL_HIDE if configure_model else strings.FIRST_RUN_MODEL_OPTION)

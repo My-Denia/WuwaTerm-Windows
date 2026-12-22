@@ -355,6 +355,11 @@ class PromptReferencesPanel(QFrame):
         self._calls_layout.setContentsMargins(8, 6, 8, 6)
         self._calls_layout.setSpacing(3)
         self.calls_card.hide()
+        self.diagnostics = QPushButton(strings.TRANSLATE_DIAGNOSTICS, self._body)
+        self.diagnostics.setObjectName("linkButton")
+        self.diagnostics.setCheckable(True)
+        self.diagnostics.toggled.connect(self._show_diagnostics)
+        body.addWidget(self.diagnostics, 0, Qt.AlignmentFlag.AlignLeft)
         body.addWidget(self.calls_card)
 
         # Groups container (one section per prompt-reference kind)
@@ -470,6 +475,8 @@ class PromptReferencesPanel(QFrame):
         self.stale_banner.setVisible(self._stale)
         self.truncated_banner.hide()
         self.no_model_card.hide()
+        self.diagnostics.setChecked(False)
+        self.diagnostics.hide()
         self.calls_card.hide()
         self.request_id_label.hide()
 
@@ -540,7 +547,7 @@ class PromptReferencesPanel(QFrame):
                 revs_line.setObjectName("monoLabel")
                 revs_line.setToolTip(", ".join(refs.knowledge_revisions))
                 self._calls_layout.addWidget(revs_line)
-            self.calls_card.show()
+            self.diagnostics.show()
 
             # Five grouped sections in ADR 0025 kind order
             grouped = refs.items_by_kind()
@@ -568,7 +575,11 @@ class PromptReferencesPanel(QFrame):
 
         if record.request_id:
             self.request_id_label.setText(strings.REQUEST_ID_LABEL.format(request_id=record.request_id))
-            self.request_id_label.show()
+            self.diagnostics.show()
+
+    def _show_diagnostics(self, expanded: bool) -> None:
+        self.calls_card.setVisible(expanded and self._calls_layout.count() > 0)
+        self.request_id_label.setVisible(bool(expanded and self._record and self._record.request_id))
 
     def _build_item_card(self, item: knowledge.PromptReferenceItem, parent: QWidget) -> QFrame:
         card = QFrame(parent)

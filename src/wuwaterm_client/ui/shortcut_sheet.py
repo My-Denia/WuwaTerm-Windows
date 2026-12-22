@@ -39,6 +39,8 @@ SHORTCUTS: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
     ("Enter / Shift+Enter", (), "下一个 / 上一个匹配（查找栏内）", "Next / previous match (in find bar)"),
     ("Esc", (), "关闭查找栏", "Close find bar"),
     ("Ctrl+K", ("Ctrl+K",), "聚焦当前区域的输入框", "Focus the current input"),
+    ("Ctrl+= / Ctrl+- / Ctrl+0", ("Ctrl+=", "Ctrl+-", "Ctrl+0"),
+     "放大 / 缩小 / 恢复字号", "Larger / smaller / reset text size"),
     ("F1", ("F1",), "打开本速查表", "Open this sheet"),
 )
 

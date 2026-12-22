@@ -152,6 +152,15 @@ class StatusView(QWidget):
             strings.STATUS_MODEL_CONFIGURED_LABEL, self.model_configured_value
         )
         service_layout.addLayout(service_form)
+        diagnostics = QPushButton(strings.TRANSLATE_DIAGNOSTICS, service_card)
+        diagnostics.setObjectName("linkButton")
+        diagnostics.setCheckable(True)
+        service_layout.addWidget(diagnostics)
+        for field in (self.service_version_value, self.data_profile_value, self.data_commit_value):
+            service_form.setRowVisible(field, False)
+            diagnostics.toggled.connect(
+                lambda visible, row=field: service_form.setRowVisible(row, visible)
+            )
 
         credential_card, credential_layout = _card(
             strings.SETTINGS_CREDENTIAL_SECTION_TITLE, self
