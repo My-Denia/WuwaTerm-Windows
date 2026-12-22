@@ -65,6 +65,12 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         self._view._group_row_id_by_finding = {}
         self._view.findings.clear()
 
+    def interrupt_translation_preview(self) -> None:
+        self._view.stream_preview.interrupt()
+
+    def show_translation_preview(self, text: str | None) -> None:
+        self._view.stream_preview.render(text)
+
     def report_status(self, text: str) -> None:
         self._view.status_label.setText(text)
 
