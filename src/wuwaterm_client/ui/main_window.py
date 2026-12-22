@@ -17,6 +17,7 @@ from collections.abc import Callable
 from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -30,7 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import __version__, recent, strings
+from .. import __version__, recent, strings, theme
 from ..recovery import default_recovery_path
 from ..translation_memory import TmError, TranslationMemory, default_tm_path
 from ..api import CAPABILITY_DICTIONARY_IDENTITY, ApiClient, DictionaryIdentityResult
@@ -356,6 +357,11 @@ class MainWindow(QMainWindow):
         self.scroll_sync_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         footer_layout.addWidget(self.mode_switch_button)
         footer_layout.addWidget(self.endpoint_button)
+        self.status_button = QPushButton(strings.STATUS_TAB_TITLE, footer)
+        self.status_button.setObjectName("statusChip")
+        self.status_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.status_button.clicked.connect(lambda: self.show_page(PAGE_STATUS))
+        footer_layout.addWidget(self.status_button)
         footer_layout.addWidget(self.dictionary_label, 1)
         footer_layout.addWidget(self.document_stats_label, 3)
         footer_layout.addWidget(self.scroll_sync_button)
@@ -647,9 +653,23 @@ class MainWindow(QMainWindow):
             shortcut = QShortcut(QKeySequence(sequence), self)
             shortcut.activated.connect(lambda target=page: self.show_page(target))
             self._shortcuts.append(shortcut)
+        for sequence, delta in (("Ctrl+=", 10), ("Ctrl+-", -10), ("Ctrl+0", 0)):
+            shortcut = QShortcut(QKeySequence(sequence), self)
+            shortcut.activated.connect(lambda step=delta: self._zoom(step))
+            self._shortcuts.append(shortcut)
         focus_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
         focus_shortcut.activated.connect(self.focus_current_input)
         self._shortcuts.append(focus_shortcut)
+
+    def _zoom(self, step: int) -> None:
+        zoom = min(150, max(90, self.config.zoom_percent + step)) if step else 100
+        if zoom == self.config.zoom_percent:
+            return
+        self.config = dataclasses.replace(self.config, zoom_percent=zoom)
+        theme.apply_theme(QApplication.instance(), self.config.appearance, zoom=zoom)
+        if stored_file_is_replaceable():
+            with contextlib.suppress(OSError):
+                self.config.save()
 
     def _connect_translate_bridge(self) -> None:
         """Carry a term-lookup query over to translation, if the lookup area
@@ -952,6 +972,9 @@ class MainWindow(QMainWindow):
         """Restate the status bar from the views; it never asks the service."""
         if not hasattr(self, "dictionary_label"):
             return
+        self.status_button.setText(
+            strings.STATUS_CONNECTED if self._meta is not None else strings.STATUS_TAB_TITLE
+        )
         text, tooltip = self._dictionary_facts()
         self.dictionary_label.set_full_text(text, tooltip)
         self.dictionary_label.setVisible(

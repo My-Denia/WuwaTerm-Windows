@@ -89,6 +89,7 @@ def test_a_saved_configuration_is_really_on_disk(tmp_path: Path) -> None:
         "request_timeout_seconds": 11.0,
         "translate_timeout_seconds": 45.0,
         "appearance": "dark",
+        "zoom_percent": 100,
         "recent": [],
         "mode": "remote",
         "llm_base_url": None,

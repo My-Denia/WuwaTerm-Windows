@@ -160,7 +160,7 @@ def resource_path(file_name: str) -> Path | None:
     return None
 
 
-def load_stylesheet(scheme: object) -> str:
+def load_stylesheet(scheme: object, zoom: int = 100) -> str:
     """渲染好的样式表整串,资源缺失时是空串。永不抛异常。
 
     未知的 scheme 按亮色处理:这是显示层的降级,不是安全判断,给不出样式远
@@ -170,6 +170,11 @@ def load_stylesheet(scheme: object) -> str:
     # 列表传进来会在这里抛 TypeError,而这个函数的契约是永不抛异常。
     key = scheme if isinstance(scheme, str) and scheme in TOKENS_BY_SCHEME else SCHEME_LIGHT
     tokens = TOKENS_BY_SCHEME[key]
+    if zoom != 100:
+        tokens = {
+            name: f"{float(value[:-2]) * zoom / 100:g}pt" if name.startswith("font-size-") else value
+            for name, value in tokens.items()
+        }
     path = resource_path(STYLESHEET_FILE_NAMES[key])
     if path is None:
         return ""
@@ -250,17 +255,22 @@ def _normalized_preference(config_value: object) -> str:
     return SCHEME_SYSTEM
 
 
-def apply_theme(app: object, config_value: object) -> None:
+_zoom = 100
+
+
+def apply_theme(app: object, config_value: object, *, zoom: int | None = None) -> None:
     """按偏好渲染并下发样式表,同时记住这个偏好。永不抛异常。
 
     记住偏好是为了 `follow_system_scheme`:系统主题变了要重渲染,而重渲染成
     哪一套取决于用户选的是跟随系统还是固定亮/暗。设置里改了主题的调用点只要
     再调一次本函数即可,不需要另外通知谁。
     """
-    global _preference, _system_scheme_cache
+    global _preference, _system_scheme_cache, _zoom
+    if zoom is not None:
+        _zoom = zoom
     _preference = _normalized_preference(config_value)
     _system_scheme_cache = None
-    stylesheet = load_stylesheet(resolve_scheme(_preference))
+    stylesheet = load_stylesheet(resolve_scheme(_preference), _zoom)
     setter = getattr(app, "setStyleSheet", None)
     if setter is None:
         return

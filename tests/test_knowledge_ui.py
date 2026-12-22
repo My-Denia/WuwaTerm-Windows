@@ -206,6 +206,9 @@ def test_knowledge_panel_displays_k1_hit_and_expands_evidence(qapp) -> None:
     assert card.trust_badge.property("trustTier") == "official_authoritative"
     assert card.source_label is not None and "RoleInfo.json" in card.source_label.text()
     assert card.match_reason_frame is not None
+    assert any(label.text() == strings.KNOWLEDGE_MATCH_TEXT.format(text="今汐")
+               for label in card.match_reason_frame.findChildren(QLabel))
+    assert panel.request_id_label.isHidden()
 
     # Collapsible gloss, contexts and relations start collapsed and expand on toggle
     assert card.gloss_toggle is not None

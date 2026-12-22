@@ -104,7 +104,7 @@ class KnowledgeHitCard(QFrame):
 
     copied = Signal(str)
 
-    def __init__(self, hit: knowledge.KnowledgeHit, parent: QWidget | None = None) -> None:
+    def __init__(self, hit: knowledge.KnowledgeHit, parent: QWidget | None = None, *, query: str = "") -> None:
         super().__init__(parent)
         self.hit = hit
         self.setObjectName("knowledgeHitCard")
@@ -234,15 +234,28 @@ class KnowledgeHitCard(QFrame):
             mr_summary.setObjectName("secondaryText")
             mr_layout.addWidget(mr_summary)
             if reason.matched_spans:
+                excerpts = dict.fromkeys(
+                    query[span.start:span.end] for span in reason.matched_spans
+                    if span.end <= len(query)
+                )
+                if excerpts:
+                    matched = _wrap_label(QLabel(mr_frame))
+                    matched.setObjectName("findingTitle")
+                    matched.setText(strings.KNOWLEDGE_MATCH_TEXT.format(
+                        text=strings.LIST_SEPARATOR.join(excerpts)
+                    ))
+                    mr_layout.addWidget(matched)
                 spans_text = strings.LIST_SEPARATOR.join(
                     strings.KNOWLEDGE_MATCH_SPAN_ITEM.format(start=span.start, end=span.end)
                     for span in reason.matched_spans
                 )
-                spans_label = _wrap_label(
-                    QLabel(strings.KNOWLEDGE_MATCH_SPANS.format(spans=spans_text), mr_frame)
-                )
-                spans_label.setObjectName("captionText")
-                mr_layout.addWidget(spans_label)
+                positions = strings.KNOWLEDGE_MATCH_SPANS.format(spans=spans_text)
+                if excerpts:
+                    matched.setToolTip(positions)
+                else:
+                    spans_label = _wrap_label(QLabel(positions, mr_frame))
+                    spans_label.setObjectName("captionText")
+                    mr_layout.addWidget(spans_label)
             graph_text = (
                 strings.KNOWLEDGE_MATCH_GRAPH_YES.format(
                     anchors=strings.LIST_SEPARATOR.join(reason.anchor_entity_ids)
@@ -600,6 +613,13 @@ class KnowledgePanel(QFrame):
         self.request_id_label.setObjectName("monoLabel")
         self.request_id_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         prov_layout.addWidget(prov_heading)
+        diagnostics = QPushButton(strings.TRANSLATE_DIAGNOSTICS, self.provenance_card)
+        diagnostics.setObjectName("linkButton")
+        diagnostics.setCheckable(True)
+        prov_layout.addWidget(diagnostics, 0, Qt.AlignmentFlag.AlignLeft)
+        for label in (self.provenance_rev_label, self.provenance_detail_label, self.request_id_label):
+            label.hide()
+            diagnostics.toggled.connect(label.setVisible)
         prov_layout.addWidget(self.provenance_rev_label)
         prov_layout.addWidget(self.provenance_detail_label)
         prov_layout.addWidget(self.request_id_label)
@@ -724,7 +744,7 @@ class KnowledgePanel(QFrame):
             return
         else:
             if generation == self._generation:
-                self.render_response(response)
+                self.render_response(response, query=query)
         finally:
             if generation == self._generation:
                 self.progress_line.stop()
@@ -733,7 +753,7 @@ class KnowledgePanel(QFrame):
 
     # -- rendering ---------------------------------------------------------
 
-    def render_response(self, response: knowledge.KnowledgeQueryResponse) -> None:
+    def render_response(self, response: knowledge.KnowledgeQueryResponse, *, query: str = "") -> None:
         self._clear_results()
         self._last_response = response
         self.banner.clear()
@@ -755,7 +775,7 @@ class KnowledgePanel(QFrame):
             self.status_label.setText(strings.KNOWLEDGE_SUMMARY_HITS.format(n=len(response.hits)))
             self.status_label.show()
             for hit in response.hits:
-                card = KnowledgeHitCard(hit, self._hits_host)
+                card = KnowledgeHitCard(hit, self._hits_host, query=query)
                 card.copied.connect(lambda _text: self.status_label.setText(strings.STATUS_COPIED))
                 self._hits_layout.addWidget(card)
                 self.hit_cards.append(card)

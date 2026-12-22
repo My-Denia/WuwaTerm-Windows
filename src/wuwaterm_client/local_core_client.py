@@ -40,6 +40,9 @@ from typing import Any
 
 from . import official_collisions, structure
 from .api import (
+    CAPABILITY_LONG_TEXT,
+    CAPABILITY_PROTECTED,
+    ProtectedText,
     DictionaryIdentityResult,
     MetaResult,
     TermMatch,
@@ -98,11 +101,6 @@ from .targeted_review import (
     build_targets_request,
 )
 from .translation_memory import normalize_provenance_value
-
-# Capabilities this adapter deliberately does not announce even though Core's
-# service-level list contains them: the direct adapter translates plain text
-# only, so the protected-segment endpoint stays unserved.
-_UNSERVED_CAPABILITIES = frozenset({"protected-translation-v1"})
 
 # The local service speaks the same v1 application contract as the HTTP API.
 LOCAL_API_VERSION = "v1"
@@ -181,6 +179,7 @@ class _CoreRuntime:
         self.service = service
         self.translator = translator
         self.llm_config = llm_config
+        self.capabilities: frozenset[str] = frozenset()
         self.in_flight = 0
         self.retired = False
         self.closing = False
@@ -690,15 +689,27 @@ class LocalCoreClient:
         validated = validate_translation_context(context) if context is not None else None
         application = _application()
         async with self._slot() as runtime:
-            job = application.TranslationJob(
-                text=text,
+            protected = ProtectedText.split(text, runtime.capabilities)
+            long_text = (not protected and len(text) > application.LLM_INPUT_CHAR_LIMIT
+                         and CAPABILITY_LONG_TEXT in runtime.capabilities)
+            options = dict(
                 forced_to_chinese=True if to == "zh" else (False if to == "en" else None),
                 context=self._translation_context(validated),
             )
-            # Mirror the HTTP route: the collector exists only when the caller
-            # asked for prompt references, and the snapshot is projected with
-            # the same response-bounded shape (this adapter never serves
-            # long-text requests, so the base-response ceiling applies).
+            if protected:
+                translate = application.translate_protected_request_async
+                job = application.ProtectedTranslationJob(
+                    visible_segments=protected.segments,
+                    structures=tuple(application.ProtectedStructure(original="", visible_context="")
+                                     for _ in protected.boundaries),
+                    **options,
+                )
+                limits = {}
+            else:
+                translate = application.translate_request_async
+                job = application.TranslationJob(text=text, **options)
+                # Match the v1 server default for an in-process Core.
+                limits = {"input_limit": 4096 if long_text else application.LLM_INPUT_CHAR_LIMIT}
             collector_cm = (
                 application.collect_prompt_references()
                 if include_prompt_references
@@ -706,11 +717,11 @@ class LocalCoreClient:
             )
             try:
                 with collector_cm as collector:
-                    outcome = await application.translate_request_async(
+                    outcome = await translate(
                         runtime.service,
                         runtime.translator,
                         job,
-                        input_limit=application.LLM_INPUT_CHAR_LIMIT,
+                        **limits,
                         offload=asyncio.to_thread,
                         retrieval_mode=(validated or {}).get("retrieval_mode") or "auto",
                         llm_config=runtime.llm_config,
@@ -731,24 +742,35 @@ class LocalCoreClient:
             request_id = _request_id()
             prompt_references = None
             if prompt_snapshot is not None:
-                projected = application.project_prompt_references(
-                    prompt_snapshot,
-                    base_response={
-                        "kind": outcome.kind,
-                        "text": outcome.text,
-                        "direction": outcome.direction,
-                        "dictionary_miss": outcome.dictionary_miss,
-                        "request_id": request_id,
-                    },
-                    max_response_bytes=application.PROMPT_REFERENCES_MAX_RESPONSE_BYTES,
-                )
+                if protected or long_text:
+                    projected = application.project_prompt_references(
+                        prompt_snapshot,
+                        max_attachment_bytes=application.PROMPT_REFERENCES_MAX_ATTACHMENT_BYTES,
+                    )
+                else:
+                    projected = application.project_prompt_references(
+                        prompt_snapshot,
+                        base_response={
+                            "kind": outcome.kind,
+                            "text": outcome.text,
+                            "direction": outcome.direction,
+                            "dictionary_miss": outcome.dictionary_miss,
+                            "request_id": request_id,
+                        },
+                        max_response_bytes=application.PROMPT_REFERENCES_MAX_RESPONSE_BYTES,
+                    )
                 try:
                     prompt_references = PromptReferences.from_json(projected)
                 except (ValueError, KeyError, TypeError) as exc:
                     raise ClientError(ERROR_UNKNOWN) from exc
+            try:
+                translated = (protected.restore(outcome.protected_used, outcome.translated_segments)
+                              if protected else outcome.text)
+            except ValueError as exc:
+                raise ClientError(ERROR_UNKNOWN) from exc
             return TranslationResult(
                 kind=outcome.kind,
-                text=outcome.text,
+                text=translated,
                 direction=outcome.direction,
                 dictionary_miss=outcome.dictionary_miss,
                 request_id=request_id,
@@ -1270,7 +1292,9 @@ class LocalCoreClient:
             candidates_supported = _localized_candidates_supported(
                 application, runtime.service
             )
-        served = frozenset(capabilities) - _UNSERVED_CAPABILITIES
+        served = frozenset(capabilities)
+        if not hasattr(application, "translate_protected_request_async"):
+            served -= {CAPABILITY_PROTECTED}
         if CAPABILITY_LOCALIZED_TERMS_CANDIDATES in served and (
             CAPABILITY_LOCALIZED_TERMS not in served or not candidates_supported
         ):
@@ -1278,6 +1302,7 @@ class LocalCoreClient:
             # it must not advertise it: the UI would send match=candidates to
             # a service that has no candidate lookup.
             served = served - {CAPABILITY_LOCALIZED_TERMS_CANDIDATES}
+        runtime.capabilities = served
         return served
 
     # -- Error mapping -----------------------------------------------------

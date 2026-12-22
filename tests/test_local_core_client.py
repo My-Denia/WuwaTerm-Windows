@@ -547,7 +547,7 @@ def test_direct_translate_returns_prompt_references_only_when_requested(tmp_path
     assert with_refs.text == "Jinzhou"
 
 
-def test_direct_capabilities_announce_user_memory_only_with_a_model(tmp_path: Path) -> None:
+def _model_client(tmp_path: Path) -> LocalCoreClient:
     from wuwaterm_client.services.dictionary_bootstrap import DictionarySnapshot
 
     terms_db = tmp_path / "data" / "revisions" / "test" / "terms.db"
@@ -555,7 +555,7 @@ def test_direct_capabilities_announce_user_memory_only_with_a_model(tmp_path: Pa
     snapshot = DictionarySnapshot(
         state="ready_terms_only", revision="test", terms_db=terms_db
     )
-    client = LocalCoreClient(
+    return LocalCoreClient(
         ClientConfig(
             mode="direct",
             llm_base_url="https://models.example.invalid/v1",
@@ -564,6 +564,43 @@ def test_direct_capabilities_announce_user_memory_only_with_a_model(tmp_path: Pa
         bootstrap=_StaticBootstrap(snapshot),  # type: ignore[arg-type]
         llm_key_reader=lambda *, origin: "sk-test",
     )
+
+
+def test_direct_translation_uses_protected_limits_before_long_text(tmp_path: Path, monkeypatch) -> None:
+    from wuwaterm import application
+
+    client = _model_client(tmp_path)
+    source = "文" * 2000 + "{0}" * 256
+
+    async def protected(service, translator, job, **kwargs):
+        assert len(job.structures) == 256
+        assert job.visible_segments == ("文" * 2000,) + ("",) * 256
+        return application.ProtectedTranslationOutcome(
+            kind="llm", text="Text", translated_segments=("Text",) + ("",) * 256,
+            protected_used=True,
+        )
+
+    async def plain(service, translator, job, *, input_limit, **kwargs):
+        assert job.text == "文" + source
+        assert input_limit == 4096
+        return application.TranslationOutcome(kind="llm", text="Long")
+
+    monkeypatch.setattr(application, "translate_protected_request_async", protected)
+    monkeypatch.setattr(application, "translate_request_async", plain)
+
+    async def exercise():
+        try:
+            await client.get_capabilities()
+            assert (await client.translate(source)).text == "Text" + "{0}" * 256
+            assert (await client.translate("文" + source)).text == "Long"
+        finally:
+            await client.aclose()
+
+    asyncio.run(exercise())
+
+
+def test_direct_capabilities_announce_user_memory_only_with_a_model(tmp_path: Path) -> None:
+    client = _model_client(tmp_path)
 
     async def exercise():
         capabilities = await client.get_capabilities()

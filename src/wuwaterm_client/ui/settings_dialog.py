@@ -172,8 +172,12 @@ class SettingsDialog(QDialog):
         self._mode_group.addButton(self.mode_direct_radio)
         self._mode_group.addButton(self.mode_remote_radio)
         modes = QHBoxLayout()
+        self.advanced_remote = QPushButton(strings.ADVANCED_REMOTE, mode_card)
+        self.advanced_remote.setObjectName("linkButton")
+        self.advanced_remote.clicked.connect(self.mode_remote_radio.click)
         modes.addWidget(self.mode_direct_radio)
         modes.addWidget(self.mode_remote_radio)
+        modes.addWidget(self.advanced_remote)
         modes.addStretch(1)
         mode_layout.addLayout(modes)
 
@@ -808,6 +812,8 @@ class SettingsDialog(QDialog):
     def _apply_mode_visibility(self) -> None:
         is_direct = self.selected_mode() == MODE_DIRECT
         self.direct_settings_card.setVisible(is_direct)
+        self.advanced_remote.setVisible(is_direct)
+        self.mode_remote_radio.setVisible(not is_direct)
         self.category_buttons[2].setVisible(not is_direct)
         token_index = self.category_combo.findData(2)
         if is_direct and token_index >= 0:

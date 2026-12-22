@@ -1105,6 +1105,19 @@ QDialogButtonBox {
     border-color: @focus-ring@;
 }
 
+#workspaceStatus #statusChip {
+    background-color: @accent-soft-bg@;
+    color: @accent-soft-fg@;
+    font-size: @font-size-secondary@;
+    border-radius: 12px;
+    min-height: 24px;
+    padding: 1px 10px;
+}
+
+#workspaceStatus #statusChip:hover, #workspaceStatus #statusChip:focus {
+    border: 1px solid @accent-soft-fg@;
+}
+
 #workspaceStatus {
     background-color: @bg-layer@;
     border-top: 1px solid @border-card@;
