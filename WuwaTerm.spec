@@ -81,6 +81,8 @@ RESOURCES_DIR = SRC_ROOT / "wuwaterm_client" / "resources"
 RESOURCES_TARGET = "resources"
 RESOURCE_FILES = (
     "app.ico",
+    "check-light.svg",
+    "check-dark.svg",
     "theme_light.qss",
     "theme_dark.qss",
 )

@@ -1682,6 +1682,7 @@ def test_replacing_one_occurrence_never_leaves_a_header_claiming_the_term_is_set
         # Default "仅看未处理" filter hides confirmed groups until switched to "all".
         assert view.term_filter_combo.currentData() == "unhandled"
         assert view.term_groups.count() == 0
+        assert view.finding_title.text() == strings.MANUSCRIPT_TERM_FILTER_UNHANDLED_EMPTY.format(count=2)
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
         qapp.processEvents()
 
@@ -1709,7 +1710,7 @@ def test_replacing_one_occurrence_never_leaves_a_header_claiming_the_term_is_set
         assert all(record["status"] == "done" for i, record in enumerate(parts.segments) if i != 1)
 
         rows = [view.term_groups.item(r).text() for r in range(view.term_groups.count())]
-        headers = [row for row in rows if row.startswith("▸")]
+        headers = [row for row in rows if row.startswith(">")]
         assert len(headers) == 1, rows
         # The header may not call the term settled while segment #2 owes a check.
         assert "已核" not in headers[0], headers[0]
@@ -1756,7 +1757,7 @@ def _one_place_term_handler(candidate: dict, *, verdict: str, matcher: dict,
 
 def _term_rows(view) -> tuple[list[str], list[str]]:
     rows = [view.term_groups.item(r).text() for r in range(view.term_groups.count())]
-    return [row for row in rows if row.startswith("▸")], [row for row in rows if row.startswith("  #")]
+    return [row for row in rows if row.startswith(">")], [row for row in rows if row.startswith("  #")]
 
 
 def _run_review(view) -> None:
@@ -2910,6 +2911,8 @@ def test_term_group_header_height_expands_on_incremental_multiline_update(qapp) 
 
 
 def test_order_mode_filter_switch_from_top_keeps_selected_finding_in_viewport(qapp) -> None:
+    from wuwaterm_client import strings
+
     view = ManuscriptView(ApiClient(None))
     try:
         view.resize(1280, 520)
@@ -2961,6 +2964,9 @@ def test_order_mode_filter_switch_from_top_keeps_selected_finding_in_viewport(qa
         assert view._effective_term_view() == "order"
         assert view.term_filter_combo.currentData() == "unhandled"
         assert view.findings.count() == 3
+        view.findings.setCurrentRow(-1)
+        assert view.finding_title.text() == strings.MANUSCRIPT_FINDING_PROMPT
+        view.findings.setCurrentRow(0)
         assert view.findings.verticalScrollBar().value() == 0
         assert view.current_finding_index() == 6
 

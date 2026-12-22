@@ -3,7 +3,7 @@
 Requests go through the real ApiClient and an httpx MockTransport, so the
 report validation, the pairing and the apply paths are the shipped code.
 Layer 1 is the deterministic structure check (``/v1/structure-checks``),
-Layer 2 the experimental semantic review, Layer 3 a reserved switch; the term
+Layer 2 the experimental semantic review; the term
 track lists ambiguous one-character names (``ambiguous-mention-v1``) apart.
 """
 from __future__ import annotations
@@ -368,20 +368,6 @@ def test_closing_the_window_cancels_a_structure_check_in_flight(
     asyncio.run(scenario())
 
 
-def test_layer_three_is_off_by_default_and_sends_or_stores_nothing(qapp) -> None:
-    server = Server(capabilities=(STRUCTURE,))
-    view = make_view(server, NUMBER_SOURCE, NUMBER_TARGET)
-    before = serialize_workfile(view._payload)
-    assert view.l3_title.text() == strings.MANUSCRIPT_L3_TITLE
-    assert view.l3_check.text() == strings.MANUSCRIPT_L3_TOGGLE
-    assert not view.l3_check.isChecked() and view.l3_note.text() == strings.MANUSCRIPT_L3_OFF
-    view.l3_check.click()
-    assert view.l3_check.isChecked() and view.l3_note.text() == strings.MANUSCRIPT_L3_ON
-    view.l3_check.click()
-    assert server.requests == []
-    assert serialize_workfile(view._payload) == before and not view.document_dirty
-
-
 AMBIGUOUS_SOURCE = "椿和今汐在城楼上。椿看着远方。"
 AMBIGUOUS_TARGET = "Camellya and Jinhsi stood on the tower. She looked afar."
 
@@ -515,7 +501,7 @@ def test_the_new_text_meets_contrast_in_both_themes(qapp, scheme) -> None:
     tokens = theme.TOKENS_BY_SCHEME[scheme]
     view = make_view(Server(), NUMBER_SOURCE, NUMBER_TARGET)
     names = {widget.objectName() for widget in (
-        view.layers_title, view.l1_title, view.l1_note, view.l1_status, view.l2_overview, view.l3_title, view.l3_note,
+        view.layers_title, view.l1_title, view.l1_note, view.l1_status, view.l2_overview,
         view.l2_title, view.l2_note, view.l2_covered, view.low_toggle, view.ambiguous_toggle, view.ambiguous_note,
         view.ambiguous_state)}
     colour = {"sectionTitle": "text-secondary", "statusText": "text-primary", "secondaryText": "text-secondary",
@@ -549,7 +535,6 @@ def test_every_layer_open_never_widens_the_inspector(qapp, scheme, font_scale) -
         await settle(view)
         view.l1_run_button.click()
         await settle(view)
-        view.l3_check.setChecked(True)
         view.ambiguous_toggle.setChecked(True)
         view.ambiguous_list.setCurrentRow(0)
         view.low_toggle.setChecked(True)

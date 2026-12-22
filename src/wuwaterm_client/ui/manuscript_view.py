@@ -1069,19 +1069,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.l1_list = card.l1_list
         self.l1_list.currentRowChanged.connect(self._select_l1_row)
         self.l2_overview = card.l2_overview
-        self.l3_title = card.l3_title
-        self.l3_check = card.l3_check
-        self.l3_check.toggled.connect(self._style_toggled)
-        self.l3_note = card.l3_note
         self.consistency_overview = card.consistency_overview
         self.consistency_card = ConsistencyLqaCard(self)
         self.subtitle_qa_card = SubtitleQaCard(self)
         self.subtitle_qa_card.presetChanged.connect(self._on_subtitle_qa_preset_changed)
         self.subtitle_qa_card.exportRequested.connect(lambda: self.export_proofsheet())
-
-    def _style_toggled(self, on: bool) -> None:
-        """Layer 3 is a reserved place: switching it on sends and stores nothing."""
-        self.l3_note.setText(strings.MANUSCRIPT_L3_ON if on else strings.MANUSCRIPT_L3_OFF)
 
     # -- Layer 1: deterministic structure checks -------------------------------
     def _run_structure_check(self) -> None:
@@ -2844,12 +2836,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._render_inspector_hint()
         self._render_choice(index if finding is not None else -1)
         if finding is None:
-            if total > 0 and self._term_filter == "unhandled":
-                prompt = strings.MANUSCRIPT_TERM_FILTER_UNHANDLED_EMPTY.format(count=total)
-            elif total > 0 and self._term_filter != "all":
-                prompt = strings.MANUSCRIPT_TERM_FILTER_EMPTY
-            elif total > 0:
+            if not self.findings.isHidden() or not self.term_groups.isHidden():
                 prompt = strings.MANUSCRIPT_FINDING_PROMPT
+            elif total and self._term_filter == "unhandled":
+                hidden = sum("confirmed" in keys for keys in self._finding_group_status)
+                prompt = (strings.MANUSCRIPT_TERM_FILTER_UNHANDLED_EMPTY.format(count=hidden)
+                          if hidden else strings.MANUSCRIPT_TERM_FILTER_EMPTY)
+            elif total:
+                prompt = strings.MANUSCRIPT_TERM_FILTER_EMPTY
             elif report is not None:
                 prompt = strings.MANUSCRIPT_NO_FINDINGS
             else:
@@ -3332,18 +3326,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             scope = report.get("scope") if isinstance(report, Mapping) else None
             checked_segments = int(scope.get("checked_segments", 0)) if isinstance(scope, Mapping) else 0
             total_segments = int(scope.get("total_segments", 0)) if isinstance(scope, Mapping) else 0
-            truncated_text = (
-                strings.STATUS_YES
-                if report["truncated"] or any(f["candidates_truncated"] for f in report["findings"])
-                else strings.STATUS_NO
-            )
             if total_segments > 0 and 0 <= checked_segments < total_segments:
                 label = strings.MANUSCRIPT_SCOPED_REPORT.format(
                     checked=checked_segments,
                     total=total_segments,
                     count=len(report["findings"]),
                     not_evaluated=report["coverage"]["not_evaluated"],
-                    truncated=truncated_text,
                 )
                 tooltip = strings.MANUSCRIPT_SCOPED_REPORT_NOTE.format(
                     checked=checked_segments,
@@ -3353,8 +3341,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 label = strings.MANUSCRIPT_CURRENT_REPORT.format(
                     count=len(report["findings"]),
                     not_evaluated=report["coverage"]["not_evaluated"],
-                    truncated=truncated_text,
                 )
+            if report["truncated"] or any(f["candidates_truncated"] for f in report["findings"]):
+                label += strings.MANUSCRIPT_REPORT_TRUNCATED
             if any(self._finding_recheck):
                 label += strings.MANUSCRIPT_REPORT_RECHECK.format(count=sum(self._finding_recheck))
         else:
@@ -4062,7 +4051,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         finally:
             self._updating = False
         self._hide_tm_promote_bar()
-        # The status bar's counts follow a replaced text after the same pause.
+        # Programmatic replacements bypass typing signals. Keep caret tracking deferred.
+        self.workbenchStatusChanged.emit()
         self._caret_timer.start()
         self._my_terms_timer.start()
         self._tm_timer.start()

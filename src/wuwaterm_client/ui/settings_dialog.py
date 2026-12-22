@@ -502,12 +502,13 @@ class SettingsDialog(QDialog):
                 )
             )
 
-        self._initial_appearance = (
+        self._preview_restore: str | None = None
+        initial_appearance = (
             config.appearance
             if config.appearance in APPEARANCE_VALUES
             else DEFAULT_APPEARANCE
         )
-        initial_button = self._appearance_buttons[self._initial_appearance]
+        initial_button = self._appearance_buttons[initial_appearance]
         was_blocked = initial_button.blockSignals(True)
         initial_button.setChecked(True)
         initial_button.blockSignals(was_blocked)
@@ -1239,10 +1240,14 @@ class SettingsDialog(QDialog):
     def _on_appearance_toggled(self, checked: bool, chosen: str) -> None:
         if not checked:
             return
+        if self._preview_restore is None:
+            self._preview_restore = theme.current_preference()
         theme.apply_theme(QApplication.instance(), chosen)
 
     def _restore_initial_appearance(self) -> None:
-        theme.apply_theme(QApplication.instance(), self._initial_appearance)
+        if self._preview_restore is not None:
+            theme.apply_theme(QApplication.instance(), self._preview_restore)
+            self._preview_restore = None
 
     def _on_enter_token_clicked(self) -> None:
         origin = self._credential_origin()
