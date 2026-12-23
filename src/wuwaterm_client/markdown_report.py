@@ -33,23 +33,22 @@ CONTEXT_RADIUS = 48
 _HEX = re.compile(r"^[a-f0-9]{64}$")
 
 MD = {
-    "title": "WuwaTerm 术语审校报告",
-    "snapshotLine": "本文件是只读本地快照，由工作台当前状态生成，不发起任何请求；不构成任何认证。",
+    "title": "WuwaTerm 术语检查报告",
     "currencyHeading": "报告当前性",
-    "currencyCurrent": "当前报告：与当前文本、方向和已提交的局部选择一致。",
-    "currencyStale": "需要重新核对：报告与当前文本或选择已不一致（编辑后尚未重新核对）。",
-    "currencyImported": "导入的历史报告：来自稿件文件，未经本次会话验证，不是当前认证。",
+    "currencyCurrent": "结果是最新的。",
+    "currencyStale": "报告已过期：内容改过，还没重新检查。",
+    "currencyImported": "导入的旧报告，没有重新检查。",
     "directionLabel": "翻译方向",
     "directionToEn": "中文 → 英文（译文为英文）",
     "directionToZh": "英文 → 中文（译文为中文）",
     "reportDirectionLabel": "报告翻译方向（来自报告本身）",
-    "directionChangedNote": "注意：当前稿件方向已改为 {direction}，与该报告不一致；报告内容未经重新核对。",
+    "directionChangedNote": "注意：稿件方向已改为 {direction}，本报告没有重新检查。",
     "basisHeading": "报告依据（来自报告本身，非当前应用版本）",
     "ruleLabel": "规则版本",
     "revisionLabel": "词典 revision",
     "commitLabel": "词典来源提交",
     "schemaLabel": "数据库结构版本",
-    "termCountLabel": "词条数",
+    "termCountLabel": "术语数",
     "requestIdLabel": "请求编号",
     "sourceRevisionLabel": "原文修订（SHA-256）",
     "targetRevisionLabel": "译文修订（SHA-256）",
@@ -59,14 +58,14 @@ MD = {
     "notEvaluatedLabel": "未评估",
     "notEvaluatedReasonLabel": "未评估原因",
     "rulesLabel": "适用规则",
-    "zeroCoverageLine": "零覆盖：没有任何内容被评估。零发现不等于翻译通过。",
-    "truncatedLine": "报告已截断：以下不是一次完整核对。",
+    "zeroCoverageLine": "没有检查到任何内容。",
+    "truncatedLine": "报告不完整：只列出部分问题。",
     "summaryHeading": "结论摘要",
     "sourceHeading": "原文",
     "targetHeading": "译文",
     "findingsHeading": "术语发现",
-    "noReportLine": "当前没有审校报告；以下仅包含稿件文本与本地选择。",
-    "zeroFindingsLine": "本次没有术语发现；零发现不等于翻译通过，整句语义未被评估。",
+    "noReportLine": "还没有检查结果，以下只有稿件和术语选择。",
+    "zeroFindingsLine": "没有术语发现。",
     "spanLabel": "原文位置 {start}–{end}",
     "targetSpanLabel": "译文位置 {start}–{end}",
     "noTargetSpan": "无对应译文位置。",
@@ -75,7 +74,7 @@ MD = {
     "ruleLabelShort": "规则",
     "candidatesHeading": "官方候选词对",
     "noCandidates": "无候选词对。",
-    "candidatesTruncatedLine": "候选词对已截断：可能仍有未显示的官方候选。",
+    "candidatesTruncatedLine": "官方词对没有全部列出。",
     "sourceRecordsLabel": "来源记录",
     "decisionsHeading": "随本报告提交的局部决定",
     "noDecisions": "本报告未随附任何局部决定。",
@@ -83,20 +82,17 @@ MD = {
     "decisionNotTerm": "标记为不是术语",
     "choicesHeading": "本地保留的局部选择",
     "noChoices": "没有保留的局部选择。",
-    "choiceApplicable": "可沿用，需纳入下次核对",
+    "choiceApplicable": "可沿用，下次检查生效",
     "choicePending": "待确认",
     "basisLine": "依据：规则 {rule} · 词典 revision {rev} · 来源提交 {commit}",
     "comparisonHeading": "与上一份报告比较",
     "comparisonSingle": "只有一份报告，没有可比较的上一份。",
     "comparisonNone": "尚未取得报告，无法比较。",
-    "comparisonNote": "发现消失不代表问题解决；通过术语约束也不代表整句语义正确。",
-    "notCertifiedLine": "本报告不包含整句质量评分，也不构成对整句语义的认证。",
-    "semanticHeading": "语义疑点（模型，可能有误、请自行判断）",
-    "segmentTermsHeading": "逐段术语核对（{n} 段）",
-    "segmentTermsNote": ("长稿按段核对的术语结果；位置为全文中的字符位置。这份报告只是快照，不能导入续作；"
-                         "逐段结果与术语选择随「保存稿件」写入稿件文件。"),
+    "semanticHeading": "AI 检查（模型给出，可能有误）",
+    "segmentTermsHeading": "逐段术语检查（{n} 段）",
+    "segmentTermsNote": "位置按全文字符计。本报告不能导入。",
     "segmentTermsLabel": "第 {n} 段",
-    "segmentTermsStale": "需重新核对：文字、对应方式、选择或服务依据已变化",
+    "segmentTermsStale": "需重新检查",
     "segmentTermsSaved": "来自已保存的稿件，尚未与当前服务确认",
     "segmentTermsNone": "此段没有术语发现。",
     # Windows addition: the segment's term choices.
@@ -108,9 +104,9 @@ MD = {
     # A pending segment's choices wait for its check, which realigns them (the Web's ``choiceWaiting``).
     "segmentChoiceWaiting": "等待此段核对后生效",
     "segmentChoiceHistory": "选择历史：{n} 条（原位置已不在任何段落中，不会应用；保留在稿件中）。",
-    "semanticCoverage": "已审校段落：{reviewed} / {total}",
-    "semanticResolved": "已处理 {n} 条；这不代表整句语义已认证。",
-    "semanticNone": "没有语义疑点记录。",
+    "semanticCoverage": "AI 检查段落：{reviewed} / {total}",
+    "semanticResolved": "已处理 {n} 条。",
+    "semanticNone": "没有 AI 检查问题。",
     "semanticSegment": "第 {n} 段",
     "semanticSourceLabel": "原文",
     "semanticTargetLabel": "译文",
@@ -130,8 +126,8 @@ SEMANTIC_STATUSES = {
     "pending": "待处理", "accepted": "已采纳", "adjusted": "已调整后采纳", "ignored": "已忽略",
     "needs_reconfirmation": "需重新确认", "previously_applied": "此前已应用", "stale": "文本已变，已失效",
 }
-VERDICTS = {"verified_constraint": "术语约束已核", "confirmed_conflict": "与所选词对冲突",
-            "needs_review": "需要核对", "not_evaluated": "未评估"}
+VERDICTS = {"verified_constraint": "术语通过", "confirmed_conflict": "与所选词对冲突",
+            "needs_review": "待确认", "not_evaluated": "未评估"}
 NOT_EVALUATED_REASONS = {
     "not_a_term": "判定此处不是术语",
     "ordinary_word": "按普通词语处理",
@@ -145,17 +141,17 @@ NOT_TERM = "这里不是术语"
 CATEGORY = "类别"
 CHOICE_REASONS = {
     "direction_changed": "翻译方向已变化，请重新选择",
-    "source_block_changed": "原文段落已改变、删除或重复，不能迁移位置",
+    "source_block_changed": "原段落改过，无法沿用",
     "scope_changed": "分段对应已变化，请重新确认",
     "awaiting_fresh_basis": "等待当前原文的新依据",
     "basis_changed": "词典或规则依据已变化，请重新确认",
-    "finding_missing_or_truncated": "本次发现缺失或报告截断，请重新确认",
-    "imported_not_a_term": "文件中的“不是术语”是历史决定，请重新确认",
+    "finding_missing_or_truncated": "这次结果里没有这处，请重新确认",
+    "imported_not_a_term": "文件里的「不是术语」需重新确认",
     "user_not_a_term": "用户决定；此处不评估术语",
-    "candidate_gone": "原词对或其来源已不在当前候选中",
-    "candidate_partial_visible": "展示来源不完整；具体词对身份与当前依据一致，提交时由服务端复核",
+    "candidate_gone": "原来的词对已不在候选里",
+    "candidate_partial_visible": "来源未全部列出，提交时会再检查",
     "position_basis_match": "位置与当前官方候选依据一致",
-    "duplicate_position": "多份历史选择汇聚到同一位置，请移除冲突记录后重新选择",
+    "duplicate_position": "多条选择指向同一处，请删掉多余的",
     # Windows: short manuscripts keep a file's choices but never submit them.
     "desktop_not_submitted": "桌面端的短稿核对不提交文件中的选择；它保留在稿件中，可在 Web 中确认",
 }
@@ -164,24 +160,26 @@ COMPARISON_LABELS = (("new", "新发现"), ("resolved", "已解决的术语约�
 COMPARISON_MENTION = "{text}（原文 {n}）"
 COMPARISON_MENTION_HISTORICAL = "{text}（历史原文 {n}）"
 COMPARISON_REASONS = {
-    "imported_history_unverified": "导入的历史报告未经本次验证",
-    "decision_changed_or_unknown": "前后选择不同或选择记录未知，不能视为同一约束已解决",
-    "scope_position_incomparable": "位置、依据、覆盖或对应范围不可比；消失不代表解决",
-    "resolved_same_constraint": "同一可比位置的新检查确认术语约束已满足，未评估句意",
-    "still_needs_review": "本次仍需人工核对",
+    "imported_history_unverified": "导入的旧报告，没有重新检查",
+    "decision_changed_or_unknown": "选择不同，无法对比",
+    "scope_position_incomparable": "范围不同，无法对比",
+    "resolved_same_constraint": "同一处现在通过",
+    "still_needs_review": "仍待确认",
     "new_finding": "本次发现；没有可比的旧位置",
 }
 SUMMARY = {
-    "prefix": "本次检查：词典术语与基础结构；", "verified": "约束已核 {n}", "conflicts": "冲突 {n}",
-    "needs": "需核对 {n}", "notEvaluated": "未评估 {n}", "truncated": "结果已截断，不能当作完整核对",
-    "zeroCoverage": "零覆盖", "noSentenceMeaning": "未评估完整句意", "suffix": "。",
-    "headlineFail": "未通过", "headlineNeedsCheck": "需核对", "headlinePartial": "部分已核",
+    "prefix": "本次检查：", "verified": "术语通过 {n}", "conflicts": "冲突 {n}",
+    "needs": "待确认 {n}", "notEvaluated": "未评估 {n}", "truncated": "结果已截断",
+    "zeroCoverage": "没检查到内容", "suffix": "。",
+    "headlineFail": "未通过", "headlineNeedsCheck": "待确认", "headlinePartial": "部分通过",
 }
 COLON, SEMICOLON = "：", "；"
 
 
-# The report title in the Web's two languages (lib/messages.ts ``md.title``).
-REPORT_TITLES = ("WuwaTerm 术语审校报告", "WuwaTerm terminology review report")
+# Keep both old titles so workspace_io recognizes files users exported before Web 0.21.0
+# and prevents them from replacing a manuscript during import.
+REPORT_TITLES = (MD["title"], "WuwaTerm term check report",
+                 "WuwaTerm 术语审校报告", "WuwaTerm terminology review report")
 
 
 def is_report_export(text: str) -> bool:
@@ -256,7 +254,6 @@ def _summary_sentence(parts: Mapping) -> str:
         segments.append(SUMMARY["truncated"])
     if parts["zeroCoverage"]:
         segments.append(SUMMARY["zeroCoverage"])
-    segments.append(SUMMARY["noSentenceMeaning"])
     return SUMMARY["prefix"] + SEMICOLON.join(segments) + SUMMARY["suffix"]
 
 
@@ -488,7 +485,6 @@ def render(data: Mapping[str, Any]) -> str:
         out.extend([text, ""])
 
     out.extend(["# " + MD["title"], ""])
-    paragraph(MD["snapshotLine"])
     latest, draft = data.get("latest"), data["draft"]
     report = latest["report"] if latest else None
     parts = summarize(report)
@@ -628,7 +624,6 @@ def render(data: Mapping[str, Any]) -> str:
                 lines.append(before + inline(mention["text"]) + fill(after, n=mention["start"] + 1) + COLON
                              + COMPARISON_REASONS[item["code"]])
             out.extend([*_bullets(lines), ""])
-        paragraph(MD["comparisonNote"])
 
     segment_terms = data.get("segment_terms")
     if segment_terms:
@@ -693,7 +688,6 @@ def render(data: Mapping[str, Any]) -> str:
                 MD["semanticStatusLabel"] + COLON + SEMANTIC_STATUSES.get(item["status"], inline(item["status"])),
             ]), ""])
 
-    paragraph(MD["notCertifiedLine"])
     # Only structural spacing is normalized: a run of empty entries becomes one
     # blank line. A fenced block's text is one entry and keeps its blank lines,
     # so the report stays an exact snapshot of the manuscript (the Web's rule).

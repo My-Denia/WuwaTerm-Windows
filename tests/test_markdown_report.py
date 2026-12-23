@@ -137,7 +137,8 @@ def test_the_report_matches_the_web_renderer_line_for_line(contract_source) -> N
     data = sample()
     long = truncated_long_sample()
     reason = reason_sample()
-    heads = [mdr.render(data), "\ufeff# WuwaTerm terminology review report\r\nx", "# WuwaTerm 术语审校报告 \n",
+    heads = [mdr.render(data), "# WuwaTerm term check report", "# WuwaTerm 术语审校报告",
+             "\ufeff# WuwaTerm terminology review report\r\nx", "# WuwaTerm 术语审校报告 \n",
              "正文\n# WuwaTerm 术语审校报告", ""]
     program = """
       import { readFileSync } from 'node:fs';
@@ -160,11 +161,7 @@ def test_the_report_matches_the_web_renderer_line_for_line(contract_source) -> N
     web = json.loads(result.stdout)
     for rendered, theirs in ((mdr.render(data), web["markdown"]), (mdr.render(long), web["long"]),
                              (mdr.render(reason), web["reason"])):
-        ours, theirs = rendered.split("\n"), theirs.split("\n")
-        assert len(ours) == len(theirs)
-        # The one wording change: a desktop window, not a web page, makes the snapshot.
-        different = [i for i, (a, b) in enumerate(zip(ours, theirs)) if a != b]
-        assert different == [2] and ours[2] == mdr.MD["snapshotLine"]
+        assert rendered == theirs
     text = mdr.render(long)
     assert "```\nfirst\n\n\n\nsecond 甲术\n```" in text and "one\n\n\ntwo" in text, "fenced text is exact"
     assert text.count(mdr.MD["truncatedLine"]) == 2 and " · " + mdr.MD["candidatesTruncatedLine"] in text
@@ -175,7 +172,7 @@ def test_the_report_matches_the_web_renderer_line_for_line(contract_source) -> N
             < ordered.index(mdr.MD["notEvaluatedReasonLabel"]))
     assert web["reconciled"] == [[r["status"], r["code"]] for r in data["reconciled"]]
     assert web["comparison"] == data["comparison"]
-    assert web["reports"] == [mdr.is_report_export(head) for head in heads] == [True, True, False, False, False]
+    assert web["reports"] == [mdr.is_report_export(head) for head in heads] == [True, True, True, True, False, False, False]
 
 
 def test_a_desktop_short_manuscript_never_reports_a_file_choice_as_applicable() -> None:
