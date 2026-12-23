@@ -694,8 +694,20 @@ class CoreManager:
             "--parent-pid",
             str(os.getpid()),
         ]
+        # A separately frozen executable must use its own Python runtime.
+        env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
         creationflags = 0
         if os.name == "nt":
+            # Like CPython multiprocessing (bpo-35797), start the interpreter
+            # directly. A venv redirector would own the PID we authenticate,
+            # while its child would report a different PID in the handshake.
+            if (
+                not getattr(sys, "frozen", False)
+                and argv[0] == sys.executable
+                and sys.executable != sys._base_executable
+            ):
+                argv[0] = sys._base_executable
+                env["__PYVENV_LAUNCHER__"] = sys.executable
             # The GUI has no console and the child must not open one.
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self._process = await asyncio.create_subprocess_exec(
@@ -708,8 +720,7 @@ class CoreManager:
             cwd=str(self._data_dir),
             limit=HANDSHAKE_MAX_CHARS,
             creationflags=creationflags,
-            # A separately frozen executable must use its own Python runtime.
-            env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"},
+            env=env,
         )
         process = self._process
         _bind_kill_on_close_job(process.pid)

@@ -127,6 +127,10 @@ def test_core_manager_launch_contract_and_failure_cleanup(tmp_path, monkeypatch)
     ):
         manager, error = asyncio.run(attempt(mode))
         assert isinstance(error, expected), (mode, error)
+        if mode == "ok":
+            # A venv launcher PID mismatch must not pass as the expected
+            # connection refusal after a successful handshake.
+            assert "health probe" in str(error)
         # Every failure leaves no child behind and no half-running manager.
         assert not manager.running
         assert manager.exit_code is not None
