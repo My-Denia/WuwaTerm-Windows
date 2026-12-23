@@ -107,7 +107,7 @@ from ..termbase import (
     extract_term_promotion_candidate,
 )
 from . import review_states
-from .components import Banner, ChevronComboBox
+from .components import Banner, ChevronComboBox, TranslationPreview
 from .entity_profiles_dialog import EntityProfilesDialog
 from .editor_widget import (
     LosslessEditor,
@@ -121,7 +121,6 @@ from .find_bar import FindReplaceBar
 from .icons import icon
 from .context_popover import inspect_selection
 from .inspector_panel import InspectorPanelMixin, PRECEDENTS_DEFAULT_ON as PRECEDENTS_DEFAULT_ON
-from .stream_preview import StreamPreview
 from .review_models import AUX_ROLE, ModelListView, ReviewRow
 from .review_tracks import (
     ConsistencyLqaCard,
@@ -719,6 +718,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 header_layout.addWidget(self.undo_button)
                 header_layout.addWidget(self.redo_button)
             column.addWidget(header)
+            if editor is self.target_edit:
+                self.preview = TranslationPreview(editor, label)
             column.addWidget(editor, 1)
             self.editor_splitter.addWidget(surface)
         self.editor_splitter.setStretchFactor(0, 1)
@@ -736,9 +737,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         editor_pane_layout.setSpacing(6)
         editor_pane_layout.addWidget(self.find_bar)
         editor_pane_layout.addWidget(self.editor_splitter, 1)
-        self.stream_preview = StreamPreview(self.editor_pane)
-        editor_pane_layout.addWidget(self.stream_preview.reopen)
-        editor_pane_layout.addWidget(self.stream_preview)
         self.context_dialog = None
 
         self.work_splitter = QSplitter(Qt.Orientation.Horizontal, self)
@@ -3288,7 +3286,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._update_ambiguous_actions()
         source_language, target_language = (("EN", "ZH") if self._payload["direction"] == "zh" else ("ZH", "EN"))
         self.source_header_label.setText(f"{strings.INPUT_LABEL} · {source_language}")
-        self.target_header_label.setText(f"{strings.RESULT_LABEL} · {target_language}")
+        if self.preview.isHidden():
+            self.target_header_label.setText(f"{strings.RESULT_LABEL} · {target_language}")
+        elif self._translate_state in ("paused", "failed"):
+            self.target_header_label.setText(strings.TRANSLATION_INTERRUPTED)
         self.limit_label.setVisible(any(len(self._payload[key]) > _DOCUMENT_REVIEW_LIMIT for key in ("source", "target")))
         self.document_label.set_full_text(self.document_title + (" *" if self.document_dirty else ""))
         state = (self._path, self.document_dirty, self._document_revision, self._payload["direction"])
@@ -3394,6 +3395,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         controller), so this only says so: the direction's results are gone,
         the listed report is stale, the rows and the buttons follow.
         """
+        self.preview.display(None)
         self._hide_tm_promote_bar()
         self._consistency_feedback = ""
         self._last_applied_review_segments = ()
@@ -3660,7 +3662,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._update_controls()
 
     def _clear_transient_views(self):
-        self.stream_preview.render(None)
+        self.preview.display(None)
         if self.context_dialog is not None:
             self.context_dialog.reject()
 
@@ -3698,7 +3700,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _on_edit(self, *_args, edit: tuple | None = None) -> None:
         if self._updating:
             return
-        self.stream_preview.render(None)
+        self.preview.display(None)
         before = self._draft_snapshot()
         direction = self.direction_combo.currentData()
         if direction != before["direction"]:
@@ -3863,7 +3865,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _stop_translation(self) -> None:
         """Hard stop: nothing is written and nothing is offered afterwards."""
-        self.stream_preview.render(None)
+        self.preview.display(None)
         self._controller.stop_translation()
 
     def _resumable(self) -> _Translation | None:
@@ -3913,12 +3915,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 self._show_dictionary_hint()
             return
         if self._translate_ready():
+            self.preview.display(None)
             self._controller.start_translation()
 
     def _translate_segment(self) -> None:
         """Translate the selected untranslated segment or re-translate a ready one."""
         if not self._input_ready() or not self._translate_ready():
             return
+        self.preview.display(None)
         self._controller.start_translation(single_segment=True)
 
     def _render_mismatch_prompt(self) -> None:

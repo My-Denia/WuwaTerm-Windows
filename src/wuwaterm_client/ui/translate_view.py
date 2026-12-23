@@ -46,7 +46,6 @@ from PySide6.QtWidgets import (
 from .. import knowledge, semantic, strings
 from ..api import ApiClient, TranslationResult
 from ..services.streaming import translate_with_preview
-from .stream_preview import StreamPreview
 from ..errors import ERROR_CANCELLED, ERROR_LLM_UNAVAILABLE, ClientError
 from ..client_factory import DirectClient
 from .components import (
@@ -57,6 +56,7 @@ from .components import (
     NO_REQUEST,
     ProgressLine,
     StatusStrip,
+    TranslationPreview,
     mark_field_invalid,
 )
 from .icons import icon
@@ -252,7 +252,7 @@ class TranslateView(QWidget):
 
         input_label = QLabel(strings.INPUT_LABEL, self)
         direction_label = QLabel(strings.DIRECTION_LABEL, self)
-        result_label = QLabel(strings.RESULT_LABEL, self)
+        self.result_label = QLabel(strings.RESULT_LABEL, self)
         # A label placed NEXT TO a control is not attached to it: assistive
         # technology reads the two as unrelated, so the editor still announces
         # itself as an unnamed text area. `setBuddy` is the association, and it
@@ -260,7 +260,7 @@ class TranslateView(QWidget):
         # reviewer had only reported the lookup area, which had no label at all.
         input_label.setBuddy(self.input_edit)
         direction_label.setBuddy(self.direction_combo)
-        result_label.setBuddy(self.result_edit)
+        self.result_label.setBuddy(self.result_edit)
         request_id_row_label = QLabel(strings.REQUEST_ID_ROW_LABEL, self)
 
         self.knowledge_toggle_button = QPushButton(strings.KNOWLEDGE_PANEL_TOGGLE_BUTTON, self)
@@ -289,9 +289,6 @@ class TranslateView(QWidget):
 
         self.open_manuscript = QPushButton("转入稿件", self)
         self.open_manuscript.setEnabled(False)
-        self.input_edit.textChanged.connect(
-            lambda: self.open_manuscript.setEnabled(bool(self.input_edit.toPlainText().strip()))
-        )
         self._completed_source = None
         self._completed_direction = None
 
@@ -314,12 +311,14 @@ class TranslateView(QWidget):
                 header_row.addWidget(self.copy_result_button)
             column.addWidget(header)
             column.addWidget(editor, 1)
+            if editor is self.result_edit:
+                self.preview = TranslationPreview(editor, label)
             return surface
 
         self.editor_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.editor_splitter.setChildrenCollapsible(False)
         self.editor_splitter.addWidget(editor_surface(input_label, self.input_edit))
-        self.editor_splitter.addWidget(editor_surface(result_label, self.result_edit))
+        self.editor_splitter.addWidget(editor_surface(self.result_label, self.result_edit))
         self.editor_splitter.setStretchFactor(0, 1)
         self.editor_splitter.setStretchFactor(1, 1)
 
@@ -397,9 +396,6 @@ class TranslateView(QWidget):
         layout.addWidget(self.banner)
         layout.addWidget(self.field_error)
         layout.addWidget(self.content_splitter, 1)
-        self.stream_preview = StreamPreview(self)
-        layout.addWidget(self.stream_preview.reopen)
-        layout.addWidget(self.stream_preview)
         layout.addWidget(cost_note)
         layout.addWidget(self.miss_note)
         layout.addWidget(self.cancel_note)
@@ -501,8 +497,6 @@ class TranslateView(QWidget):
         so without this the cleared view would immediately be written over
         with the old request's ending.
         """
-        self.stream_preview.render(None)
-        self._completed_source = None
         self._cancel_in_flight()
         self._generation += 1
         self._task = None
@@ -534,8 +528,12 @@ class TranslateView(QWidget):
             return None
         return value
 
+    def _show_preview(self, text: str | None) -> None:
+        self.open_manuscript.setEnabled(not text and bool(self.input_edit.toPlainText().strip()))
+        self.preview.display(text)
+
     def _on_input_changed(self) -> None:
-        self.stream_preview.render(None)
+        self._show_preview(None)
         if self.field_error.is_showing():
             self.field_error.clear()
             mark_field_invalid(self.input_edit, False)
@@ -578,14 +576,13 @@ class TranslateView(QWidget):
         task = self._task
         if task is None or task.done():
             return
-        self.stream_preview.interrupt()
         self._cancel_in_flight()
         self._enter_cancelling()
 
     def cancel_background_work(self) -> None:
         self._generation += 1
         self._cancel_in_flight()
-        self.stream_preview.render(None)
+        self._show_preview(None)
         self.knowledge_panel.cancel_background_work()
 
     def _cancel_in_flight(self) -> None:
@@ -638,7 +635,7 @@ class TranslateView(QWidget):
             def render(value):
                 if (self._is_current(generation) and self.input_edit.toPlainText() == text
                         and not asyncio.current_task().cancelling()):
-                    self.stream_preview.render(value)
+                    self._show_preview(value)
 
             options = {}
             if context is not None or want_prompt_refs:
@@ -738,7 +735,8 @@ class TranslateView(QWidget):
         source text is deliberately not part of this: it is the owner's own
         input, and a failed request is exactly when they need it kept.
         """
-        self.stream_preview.render(None)
+        self._completed_source = None
+        self._show_preview(None)
         self.banner.clear()
         self.field_error.clear()
         mark_field_invalid(self.input_edit, False)
@@ -852,7 +850,8 @@ class TranslateView(QWidget):
         self.status_label.set_text(strings.STATUS_BAR_DONE)
 
     def _show_error(self, exc: ClientError) -> None:
-        self.stream_preview.interrupt()
+        if not self.preview.isHidden():
+            self.result_label.setText(strings.TRANSLATION_INTERRUPTED)
         presentation = presentation_for(exc.code)
         self.result_edit.setPlainText("")
         self.kind_badge.setVisible(False)

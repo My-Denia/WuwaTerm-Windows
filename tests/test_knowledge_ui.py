@@ -541,11 +541,29 @@ def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp
     view.close()
 
 
+def test_interrupted_short_translation_is_visible_but_not_a_result(qapp) -> None:
+    from wuwaterm_client.errors import ERROR_CANCELLED, ClientError
+
+    view = TranslateView(_client(lambda _: pytest.fail("unexpected request")))
+    view.input_edit.setPlainText("今汐")
+    view._show_preview("draft")
+    view._show_error(ClientError(ERROR_CANCELLED))
+    assert view.preview.isVisibleTo(view) and view.preview.toPlainText() == "draft"
+    assert not view.result_edit.toPlainText() and not view.copy_result_button.isEnabled()
+    assert not view.open_manuscript.isEnabled() and not view.manuscript_draft()[1]
+    view.input_edit.clear()
+    assert view.preview.isHidden() and view.result_edit.isVisibleTo(view)
+    view.close()
+
+
 def test_stream_preview_cannot_replace_manual_edit(qapp) -> None:
     class Events(httpx.AsyncByteStream):
         async def __aiter__(self):
             yield b'event: segment\ndata: {"start":0,"end":2,"preview":true,"text":"draft"}\n\n'
-            assert "draft" in view.stream_preview.toPlainText()
+            view.preview.selectAll()
+            yield b'event: segment\ndata: {"start":0,"end":2,"preview":true,"text":"draft extended"}\n\n'
+            assert view.preview.toPlainText() == "draft extended"
+            assert view.preview.textCursor().selectedText() == "draft"
             assert view._payload["target"] == ""
             view.target_edit.insertPlainText("manual")
             yield b'event: complete\ndata: {"text":"late","kind":"exact","direction":"en","request_id":"r","dictionary_miss":false}\n\n'
@@ -568,6 +586,7 @@ def test_stream_preview_cannot_replace_manual_edit(qapp) -> None:
         await client.aclose()
 
     asyncio.run(run())
+    assert view.preview.isHidden()
     assert view._payload["target"] == view.target_edit.raw_text() == "manual"
     view.close()
 

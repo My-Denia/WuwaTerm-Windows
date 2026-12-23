@@ -21,7 +21,7 @@ import math
 from collections.abc import Callable, Sequence
 
 from PySide6.QtCore import QEvent, QMargins, QObject, QPoint, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QGuiApplication, QIcon, QPainter
+from PySide6.QtGui import QGuiApplication, QIcon, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyleOptionComboBox,
     QStyleOptionSpinBox,
+    QPlainTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -990,6 +991,68 @@ def clamp_to_workspace(
         min(budget[i], max(default_size[i], minimum[i])) for i in range(2)
     )
     return minimum, size
+
+
+class TranslationPreview(QPlainTextEdit):
+    """Display a draft over the editor without modifying its document or undo stack."""
+
+    def __init__(self, editor, label):
+        super().__init__(editor)
+        self.editor = editor
+        self.label = label
+        self.setReadOnly(True)
+        self.setUndoRedoEnabled(False)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAccessibleName(strings.TRANSLATION_PREVIEW)
+        editor.installEventFilter(self)
+        self.hide()
+
+    def eventFilter(self, obj, event):
+        if obj is self.editor and event.type() == QEvent.Type.Resize:
+            self.setGeometry(obj.rect())
+        return False
+
+    def mousePressEvent(self, event):
+        if not self.editor.isReadOnly():
+            self.display(None)
+            self.editor.setFocus()
+        else:
+            super().mousePressEvent(event)
+
+    def display(self, text: str | None, start=0, end=0):
+        if text is None:
+            if not self.isHidden():
+                self.hide()
+                self.clear()
+                self.label.setText(self._heading)
+            return
+        first = self.isHidden()
+        if first:
+            self._heading = self.label.text()
+            self.label.setText(strings.TRANSLATION_PREVIEW)
+            self.setGeometry(self.editor.rect())
+            self.setPlainText(self.editor.toPlainText())
+            self._span = QTextCursor(self.document())
+            if end or start:
+                self._span.setPosition(self.editor.position_of_raw_offset(start))
+                self._span.setPosition(self.editor.position_of_raw_offset(end), QTextCursor.MoveMode.KeepAnchor)
+            self.show()
+            self.raise_()
+        # Each event replaces this range. The surrounding manuscript stays in place.
+        scroll = self.verticalScrollBar().value()
+        cursor = self.textCursor()
+        anchor, position = cursor.anchor(), cursor.position()
+        left = self._span.selectionStart()
+        self._span.insertText(text)
+        self._span.setPosition(left, QTextCursor.MoveMode.KeepAnchor)
+        if first:
+            self.verticalScrollBar().setValue(self.editor.verticalScrollBar().value())
+        else:
+            limit = self.document().characterCount() - 1
+            cursor.setPosition(min(anchor, limit))
+            cursor.setPosition(min(position, limit), QTextCursor.MoveMode.KeepAnchor)
+            self.setTextCursor(cursor)
+            self.verticalScrollBar().setValue(scroll)
 
 
 class ChevronComboBox(QComboBox):

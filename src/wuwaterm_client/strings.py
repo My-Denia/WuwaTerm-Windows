@@ -249,6 +249,8 @@ TRANSLATE_BUTTON = "翻译"
 CANCEL_BUTTON = "取消"
 CLOSE_BUTTON = "关闭"
 RESULT_LABEL = "译文"
+TRANSLATION_PREVIEW = "草稿 · 校验后写入"
+TRANSLATION_INTERRUPTED = "未完成 · 可重试"
 RESULT_PLACEHOLDER = "翻译结果会显示在这里。"
 
 KIND_LABEL_EXACT = "官方确认 · 词典精确匹配"

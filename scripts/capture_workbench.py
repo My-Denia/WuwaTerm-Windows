@@ -957,7 +957,7 @@ def _states(semantic: bool):
         view = window.translate_view
         view.prefill("漂泊者提醒众人，声骸的频率仍不稳定。")
         view._set_busy(True)
-        view.stream_preview.render("The Rover reminded everyone that the Echoes’ frequency")
+        view._show_preview("The Rover reminded everyone that the Echoes’ frequency")
         if interrupted:
             view._show_error(ClientError(ERROR_OFFLINE))
             view._set_busy(False)
