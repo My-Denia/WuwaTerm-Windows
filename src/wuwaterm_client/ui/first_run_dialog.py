@@ -69,7 +69,6 @@ from ..services.dictionary_bootstrap import (
     STATE_DOWNLOADING,
     STATE_ERROR,
     STATE_READY,
-    STATE_READY_TERMS_ONLY,
     STATE_UNREADY,
     BootstrapProgress,
     DictionaryImportError,
@@ -305,15 +304,16 @@ def describe_dictionary_snapshot(
         return strings.DICTIONARY_STATE_BUILDING_TERMS
     if snapshot.state == STATE_BUILDING_KNOWLEDGE:
         return strings.DICTIONARY_STATE_BUILDING_KNOWLEDGE
-    if snapshot.state == STATE_READY:
-        return strings.DICTIONARY_STATE_READY
-    if snapshot.state == STATE_READY_TERMS_ONLY:
-        return strings.DICTIONARY_STATE_READY_TERMS_ONLY
     if snapshot.state == STATE_ERROR:
         error = _dictionary_failure_detail(snapshot.error)
         if snapshot.terms_ready:
             return strings.DICTIONARY_STATE_ERROR_KEEPING_ACTIVE.format(error=error)
         return strings.DICTIONARY_STATE_ERROR.format(error=error)
+    # Cancellation describes the attempt, not the published revision.
+    if snapshot.knowledge_ready:
+        return strings.DICTIONARY_STATE_READY
+    if snapshot.terms_ready:
+        return strings.DICTIONARY_STATE_READY_TERMS_ONLY
     return strings.DICTIONARY_STATE_UNREADY
 
 

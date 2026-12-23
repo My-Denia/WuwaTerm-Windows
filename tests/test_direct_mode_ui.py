@@ -506,6 +506,59 @@ def test_dictionary_guidance_only_attributes_explicit_network_errors_to_connecti
     assert strings.ERROR_MSG_UNSUPPORTED_CORE in describe_dictionary_snapshot(local)
 
 
+def test_cancelled_update_keeps_the_active_dictionary_status(qapp, tmp_path, memory_vault):
+    from dataclasses import replace
+
+    feed = _make_bootstrap(tmp_path)
+    feed.publish(_READY)
+    dialog = SettingsDialog(ClientConfig(), dictionary_bootstrap=feed)
+    try:
+        before = dialog.dictionary_status_value.text()
+        feed.publish(replace(_READY, state="cancelled"))
+        assert dialog.dictionary_status_value.text() == before
+    finally:
+        dialog.close()
+    reopened = SettingsDialog(ClientConfig(), dictionary_bootstrap=feed)
+    try:
+        assert reopened.dictionary_status_value.text() == before
+        feed.publish(replace(_READY, state="cancelled", knowledge_ready=False))
+        assert reopened.dictionary_status_value.text() == strings.DICTIONARY_STATE_READY_TERMS_ONLY
+    finally:
+        reopened.close()
+
+
+def test_dictionary_feedback_visible_next_to_actions(qapp, tmp_path, managed_core, memory_vault, preserve_theme, monkeypatch):
+    from dataclasses import replace
+    from PySide6.QtWidgets import QFileDialog
+    from wuwaterm_client import theme
+    from wuwaterm_client.core_manager import CoreManagerError
+
+    theme.apply_theme(qapp, "light")
+    feed = _make_bootstrap(tmp_path)
+    dialog = SettingsDialog(ClientConfig(), dictionary_bootstrap=feed)
+    try:
+        dialog._select_category(3)
+        dialog.show()
+        qapp.processEvents()
+        dialog.resize(600, 420)
+        qapp.processEvents()
+        viewport = dialog.scroll_area.viewport()
+        banner = dialog.dictionary_banner
+        managed_core.import_dictionary.side_effect = CoreManagerError("invalid")
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(tmp_path / "invalid.db"), ""))
+        dialog.import_dictionary_button.setFocus()
+        dialog.import_dictionary_button.click()
+        qapp.processEvents()
+        assert banner.isVisible() and viewport.rect().contains(banner.mapTo(viewport, banner.rect().bottomLeft()))
+        feed.publish(replace(_READY, state="cancelled"))
+        qapp.processEvents()
+        assert banner.message_text == strings.DICTIONARY_STATE_CANCELLED
+        assert viewport.rect().contains(banner.mapTo(viewport, banner.rect().bottomLeft()))
+        assert dialog.scroll_area.verticalScrollBar().value() == 0
+    finally:
+        dialog.close()
+
+
 def test_knowledge_build_failure_keeps_direct_terms_usable(
     qapp, tmp_path: Path, memory_vault
 ) -> None:
