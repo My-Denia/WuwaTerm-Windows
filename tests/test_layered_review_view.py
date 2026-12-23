@@ -67,23 +67,6 @@ def term_report(source: str, target: str, resolutions=None, *, ambiguous: bool =
             "findings": findings, "truncated": False}
 
 
-def structure_answer(body: dict) -> dict:
-    """number_missing for every 100 a source has and its target lacks."""
-    segments = []
-    for index, seg in enumerate(body["segments"]):
-        findings = []
-        at = seg["source"].find("100")
-        if at >= 0 and "100" not in seg["target"]:
-            findings.append({"rule_id": "number_missing", "source_span": {"start": at, "end": at + 3, "text": "100"},
-                             "target_span": None})
-        segments.append({"index": index, "segment_id": seg["segment_id"], "findings": findings,
-                         "omitted_findings": 0,
-                         "layout": {"source_paragraphs": 1, "target_paragraphs": 1, "source_lines": 1,
-                                    "target_lines": 1}})
-    return {"request_id": "l1", "check_version": STRUCTURE, "checks": ["empty_target", "numbers", "placeholders",
-                                                                         "paragraphs"], "segments": segments}
-
-
 class Server:
     def __init__(self, capabilities=(), issues=None):
         self.capabilities = capabilities
@@ -101,8 +84,6 @@ class Server:
             features = request.headers.get("x-wuwaterm-review-features", "")
             return httpx.Response(200, json=term_report(body["source"], body["target"], body.get("resolutions"),
                                                         ambiguous=AMB in features))
-        if path == "/v1/structure-checks":
-            return httpx.Response(200, json=structure_answer(body))
         if path == "/v1/semantic-reviews":
             return httpx.Response(200, json=semantic_report(body["source"], body["target"],
                                                             self.issues(body["source"], body["target"])))
@@ -189,7 +170,7 @@ def test_layer_one_runs_when_pressed_locates_and_is_never_written(qapp, tmp_path
     asyncio.run(scenario())
 
 
-def test_layer_one_says_when_the_service_does_not_offer_it(qapp, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_layer_one_reports_missing_local_kernel(qapp, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delattr(segmentation._native_kernel, "check_segments_batch", raising=False)
 
     async def scenario():
@@ -197,7 +178,7 @@ def test_layer_one_says_when_the_service_does_not_offer_it(qapp, monkeypatch: py
         view = make_view(server, NUMBER_SOURCE, NUMBER_TARGET)
         view.l1_run_button.click()
         await settle(view)
-        assert server.paths() == ["/v1/capabilities"]
+        assert server.paths() == []
         assert strings.MANUSCRIPT_L1_UNAVAILABLE in view.l1_status.text()
         assert not view.l1_run_button.isEnabled() and view.l1_run_button.isHidden()
         assert view.l1_note.isHidden() and view.l1_list.isHidden()
@@ -324,23 +305,11 @@ def test_layer_one_leaves_out_a_low_confidence_issue_while_every_issue_is_folded
 
 
 def test_closing_the_window_cancels_a_structure_check_in_flight(
-    qapp, monkeypatch: pytest.MonkeyPatch
+    qapp, hold_native_check
 ) -> None:
-    monkeypatch.delattr(segmentation._native_kernel, "check_segments_batch", raising=False)
-
     async def scenario():
-        server = Server(capabilities=(STRUCTURE,))
-        gate = asyncio.Event()
-        seen: list[str] = []
-
-        async def held(request: httpx.Request) -> httpx.Response:
-            seen.append(request.url.path)
-            if request.url.path == "/v1/structure-checks":
-                await gate.wait()
-            return server(request)
-
-        client = ApiClient("https://example.invalid", token_provider=lambda: "test-token",
-                           _test_transport=httpx.MockTransport(held))
+        started, gate = hold_native_check()
+        client = ApiClient("https://example.invalid")
         view = ManuscriptView(client)
         value = empty_workfile()
         value.update(source=NUMBER_SOURCE, target=NUMBER_TARGET)
@@ -349,10 +318,7 @@ def test_closing_the_window_cancels_a_structure_check_in_flight(
         view._refresh_derived()
         controller = view._controller
         view.l1_run_button.click()
-        for _ in range(200):
-            await asyncio.sleep(0)
-            if "/v1/structure-checks" in seen:
-                break
+        await asyncio.wait_for(started.wait(), timeout=2)
         assert controller.structure_running()
         renders: list[str] = []
         view._render_structure = lambda: renders.append("render")

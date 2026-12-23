@@ -57,7 +57,8 @@ def test_capabilities_listed_and_unknown_names_kept() -> None:
 
 def test_capabilities_404_means_an_older_server() -> None:
     client = _client(lambda request: httpx.Response(404, json={"detail": "Not Found"}))
-    assert _run(client, lambda c: c.get_capabilities()) == frozenset()
+    with pytest.raises(ClientError, match="0.32.0"):
+        _run(client, lambda c: c.get_capabilities())
 
 
 def test_capabilities_other_errors_propagate() -> None:

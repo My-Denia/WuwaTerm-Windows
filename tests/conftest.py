@@ -210,3 +210,30 @@ def make_windows_core_release():
         return SimpleNamespace(manifest=manifest, name=name, data=data, files=files, fetch=fetch)
 
     return build
+
+
+@pytest.fixture
+def hold_native_check(monkeypatch):
+    """Pause a real native check so edits can race with its completion."""
+    import asyncio
+    import threading
+    from wuwaterm_client import structure
+
+    def hold(*, fail=False):
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        check = structure.check_batch_native
+
+        def blocked(body):
+            loop.call_soon_threadsafe(started.set)
+            if not release.wait(timeout=5):
+                raise TimeoutError("test did not release native check")
+            if fail:
+                raise RuntimeError("kernel failure")
+            return check(body)
+
+        monkeypatch.setattr(structure, "check_batch_native", blocked)
+        return started, release
+
+    return hold

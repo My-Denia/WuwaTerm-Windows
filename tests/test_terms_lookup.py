@@ -1,21 +1,4 @@
-"""What the lookup area adds on top of the behaviours it inherited.
-
-The inherited ones - submit-driven requests, the in-flight guard, a cleared
-table on failure and on an address change - live in
-``test_view_parity_with_main.py``, which states them as a list derived from
-the previous implementation. This file holds only what the redesign
-introduced and is answerable for on its own:
-
-* refusing to send when there is no address, and saying so in the area rather
-  than repeating the window's setup checklist;
-* refusing to send a SENTENCE, and handing it to the area that can translate
-  it instead of answering with an empty dictionary table;
-* the request-id row's three states - shown for any completed request, absent
-  when no request has happened at all.
-
-None of the three needs a timer, which is why they survived the withdrawal of
-search-as-you-type: each is decided at the moment the owner submits.
-"""
+"""Lookup submission, result lifetime and field errors."""
 
 from __future__ import annotations
 
@@ -29,7 +12,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
 
 from wuwaterm_client import strings  # noqa: E402
-from wuwaterm_client.api import ApiClient, TermsResult  # noqa: E402
+from wuwaterm_client.api import ApiClient, TermMatch, TermsResult  # noqa: E402
 from wuwaterm_client.errors import ClientError  # noqa: E402
 from wuwaterm_client.ui import terms_view as terms_view_module  # noqa: E402
 from wuwaterm_client.ui.terms_view import TermsView  # noqa: E402
@@ -185,7 +168,9 @@ def test_editing_the_query_drops_a_stale_field_rejection(qapp) -> None:
     service = _Service()
     view = TermsView(_client(service))
 
+    view.search_button.setFocus()
     view._render_error(ClientError("input_too_long", request_id="req-field"))
+    assert view.focusWidget() is view.query_edit
     assert view.field_error.is_showing() is True
     assert view.query_edit.property("invalid") is True
 
@@ -248,6 +233,8 @@ def test_a_completed_lookup_leaves_the_search_button_usable(qapp) -> None:
     async def scenario() -> None:
         view.query_edit.setText("Jinhsi")
         view._on_search_clicked()
+        assert not view.search_button.isEnabled()
+        view._on_search_clicked()
         task = view._task
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
@@ -257,3 +244,12 @@ def test_a_completed_lookup_leaves_the_search_button_usable(qapp) -> None:
     assert service.queries == ["Jinhsi"]
     assert view.search_button.isEnabled() is True
     assert view._task is None
+
+
+def test_failed_lookup_clears_previous_matches(qapp):
+    view = TermsView(_client(_Service()))
+    hit = TermMatch(zh="今汐", en="Jinhsi", category="resonator", score=100.0, reason="exact")
+    view._render_result(TermsResult(query="今汐", matches=(hit,), request_id="req-ok"))
+    assert view.table.rowCount() == 1
+    view._render_error(ClientError("offline"))
+    assert view.table.rowCount() == 0

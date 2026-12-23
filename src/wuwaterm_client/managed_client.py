@@ -17,10 +17,11 @@ from .core_manager import (
     CoreDataStatus,
     CoreManager,
     CoreManagerError,
+    CoreTooOldError,
     _valid_revision_name,
 )
 from .credentials import CredentialStoreUnavailable, credential_origin, read_llm_api_key
-from .errors import ERROR_LLM_UNAVAILABLE, ERROR_OFFLINE, ClientError
+from .errors import ERROR_LLM_UNAVAILABLE, ERROR_OFFLINE, ERROR_UNSUPPORTED_CORE, ClientError
 from .knowledge import CAPABILITY_LONG_DOC_LEDGER, CAPABILITY_USER_MEMORY_CONTEXT
 from .official_collisions import OfficialCollisionSource
 from .semantic import CAPABILITY_SEMANTIC_REVIEW, CAPABILITY_TRANSLATION_CONTEXT
@@ -277,6 +278,12 @@ class ManagedClient:
                     else:
                         result = await self.manager.update_llm_config(**fields)
                         configured = result["configured"]
+                except CoreTooOldError:
+                    error = ClientError(ERROR_UNSUPPORTED_CORE)
+                    if self.active:
+                        self._configured = False
+                        self.bootstrap._report(STATE_ERROR, error=error.message)
+                    raise error from None
                 except (CoreManagerError, ClientError):
                     if not self.manager.running:
                         self._offline()
@@ -425,7 +432,6 @@ class ManagedClient:
     query_knowledge = _forward(ApiClient.query_knowledge)
     translate = _forward(ApiClient.translate, uses_model=True)
     review_pair = _forward(ApiClient.review_pair)
-    structure_check = _forward(ApiClient.structure_check)
     semantic_review = _forward(ApiClient.semantic_review, uses_model=True)
     review_targets = _forward(ApiClient.review_targets)
     review_repair_preview = _forward(ApiClient.review_repair_preview)

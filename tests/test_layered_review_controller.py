@@ -57,27 +57,6 @@ def ambiguous_report(call: dict) -> dict:
             "findings": [finding], "truncated": False}
 
 
-def structure_answer(findings_for):
-    def answer(body: dict) -> dict:
-        return {"request_id": "l1", "check_version": STRUCTURE,
-                "checks": ["empty_target", "numbers", "placeholders", "paragraphs"],
-                "segments": [{"index": i, "segment_id": seg["segment_id"], "findings": findings_for(seg),
-                              "omitted_findings": 0,
-                              "layout": {"source_paragraphs": 1, "target_paragraphs": 1, "source_lines": 1,
-                                         "target_lines": 1}}
-                             for i, seg in enumerate(body["segments"])]}
-    return answer
-
-
-def missing_number(seg: dict) -> list[dict]:
-    """A number_missing finding on every segment whose source holds 段0."""
-    at = seg["source"].find("段0")
-    if at < 0:
-        return []
-    return [{"rule_id": "number_missing", "source_span": {"start": at + 1, "end": at + 2, "text": "0"},
-             "target_span": None}]
-
-
 # -- Layer 1 -------------------------------------------------------------------
 
 def test_the_structure_check_runs_locally_with_zero_http_requests(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -92,7 +71,7 @@ def test_the_structure_check_runs_locally_with_zero_http_requests(monkeypatch: p
         assert not controller.structure_known_unavailable()
         assert controller.start_structure_check()
         await settle(controller)
-        assert offline_client.capability_calls == 0 and offline_client.structure_calls == []
+        assert offline_client.capability_calls == 0
         assert controller.structure.phase == "done"
         views = controller.structure_views()
         assert [v.flagged for v in views] == [True]
@@ -106,7 +85,7 @@ def test_the_structure_check_runs_locally_with_zero_http_requests(monkeypatch: p
         assert not controller2.structure_known_unavailable()
         assert controller2.start_structure_check()
         await settle(controller2)
-        assert client2.capability_calls == 0 and client2.structure_calls == []
+        assert client2.capability_calls == 0
         assert controller2.structure.phase == "done"
 
     asyncio.run(scenario())
@@ -132,26 +111,6 @@ def test_local_native_structure_check_error_transitions_to_failed(monkeypatch: p
     asyncio.run(scenario())
 
 
-def test_the_structure_check_falls_back_to_http_when_native_kernel_lacks_batch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delattr(dc.structure.segmentation._native_kernel, "check_segments_batch", raising=False)
-
-    async def scenario() -> None:
-        client = FakeClient(capabilities=())
-        controller, client, host = make(client, short_payload())
-        assert controller.capabilities is None and client.capability_calls == 0
-        assert controller.start_structure_check()
-        await settle(controller)
-        # The server does not list the capability: nothing is sent, and it says so.
-        assert client.capability_calls == 1 and client.structure_calls == []
-        assert controller.structure.phase == "failed"
-        assert controller.structure.error == (strings.MANUSCRIPT_L1_UNAVAILABLE, None)
-        assert controller.structure_known_unavailable()
-        assert not controller.start_structure_check()
-    asyncio.run(scenario())
-
-
 def test_structure_results_follow_the_text_and_never_reach_the_manuscript() -> None:
     async def scenario() -> None:
         client = FakeClient(capabilities=(STRUCTURE,))
@@ -164,7 +123,7 @@ def test_structure_results_follow_the_text_and_never_reach_the_manuscript() -> N
         assert controller.start_structure_check()
         await settle(controller)
         assert controller.structure.phase == "done"
-        assert client.capability_calls == 0 and client.structure_calls == []
+        assert client.capability_calls == 0
         views = controller.structure_views()
         assert [v.flagged for v in views] == [True, True, True]
         # Nothing of it is in the manuscript, the undo history or the written bytes.
@@ -186,28 +145,12 @@ def test_structure_results_follow_the_text_and_never_reach_the_manuscript() -> N
 def test_a_new_document_drops_the_structure_results() -> None:
     async def scenario() -> None:
         client = FakeClient(capabilities=(STRUCTURE,))
-        client.structure = structure_answer(missing_number)
         controller, client, _host = make(client, {**empty_workfile(), **manuscript()})
         controller.start_structure_check()
         await settle(controller)
         assert controller.structure.results
         controller.reset_term_session()
         assert controller.structure.results == {} and controller.structure.phase == "idle"
-    asyncio.run(scenario())
-
-
-def test_a_failed_batch_reports_the_service_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delattr(dc.structure.segmentation._native_kernel, "check_segments_batch", raising=False)
-
-    async def scenario() -> None:
-        client = FakeClient(capabilities=(STRUCTURE,))
-        client.fail["structure_check"] = [ClientError("rate_limited", request_id="rid", status_code=429)]
-        controller, client, _host = make(client, {**empty_workfile(), **manuscript()})
-        controller.start_structure_check()
-        await settle(controller)
-        assert controller.structure.phase == "failed"
-        assert controller.structure.error[1] == "rid"
-        assert controller.structure.results == {}
     asyncio.run(scenario())
 
 

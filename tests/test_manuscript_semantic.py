@@ -100,8 +100,6 @@ class Server:
         body = json.loads(request.content) if request.content else None
         self.requests.append((request.url.path, body))
         if request.url.path == "/v1/capabilities":
-            if self.capabilities is None:
-                return httpx.Response(404, json={"error": {"code": "invalid_request", "message": "x"}, "request_id": "r"})
             return httpx.Response(200, json={"api_version": "v1", "capabilities": list(self.capabilities),
                                              "request_id": "caps"})
         if request.url.path == "/v1/reviews":
@@ -158,9 +156,9 @@ def two_issues(source, target):
     ]
 
 
-def test_old_core_keeps_the_term_review_only(qapp) -> None:
+def test_empty_capabilities_keep_the_term_review_only(qapp) -> None:
     async def scenario():
-        server = Server(capabilities=None)
+        server = Server(capabilities=())
         view = make_view(server, SOURCE, TARGET)
         view._start_review()
         await settle(view)
@@ -654,7 +652,7 @@ LONG_TARGET = "\n\n".join(["One. " * 300, "Two. " * 300, "Three. " * 300])
 
 def test_reviewing_an_unchanged_long_manuscript_again_keeps_its_term_results(qapp) -> None:
     async def scenario():
-        server = Server(capabilities=None)
+        server = Server(capabilities=())
         view = make_view(server, LONG_SOURCE, LONG_TARGET)
         view._start_review()
         await settle(view)
@@ -698,7 +696,7 @@ def repeated_issues(s, t):
 
 def test_identical_paragraphs_are_each_reviewed_once(qapp) -> None:
     async def scenario():
-        for capabilities in (("semantic-review-v1",), None):
+        for capabilities in (("semantic-review-v1",), ()):
             server = Server(capabilities=capabilities, issues=repeated_issues)
             view = make_view(server, REPEATED_SOURCE, REPEATED_TARGET)
             assert len([p for p in view._current_pairs() if p.status == "ready"]) == 3
@@ -883,7 +881,7 @@ def test_re_reviewing_an_edited_segment_replaces_its_old_issues(qapp) -> None:
 def test_segmented_term_review_keeps_the_owners_alignment_choice(qapp) -> None:
     async def scenario():
         for alignments, expected in ((None, None), ([], [])):
-            server = Server(capabilities=None)
+            server = Server(capabilities=())
             view = make_view(server, LONG_SOURCE, LONG_TARGET)
             view._payload["alignments"] = alignments
             view._start_review()
@@ -974,7 +972,7 @@ def test_an_edit_that_merges_two_segments_leaves_no_duplicate_issues(qapp) -> No
 
 def test_term_only_segments_get_a_semantic_request_once_the_server_offers_it(qapp) -> None:
     async def scenario():
-        server = Server(capabilities=None)
+        server = Server(capabilities=())
         view = make_view(server, LONG_SOURCE, LONG_TARGET)
         view._start_review()
         await settle(view)
@@ -1123,7 +1121,7 @@ def test_alignments_with_surrounding_whitespace_reach_the_segment_term_requests(
                    "target": _span(ALIGNED_TARGET, 1203, len(ALIGNED_TARGET))}]
 
     async def scenario():
-        server = Server(capabilities=None)
+        server = Server(capabilities=())
         view = make_view(server, ALIGNED_SOURCE, ALIGNED_TARGET)
         view._payload["alignments"] = alignments
         view._start_review()
@@ -1169,7 +1167,7 @@ def test_a_workfile_with_float_alignment_offsets_reviews_in_segments(qapp, tmp_p
     path.write_text(json.dumps(draft, ensure_ascii=False), encoding="utf-8")
 
     async def scenario():
-        server = Server(capabilities=None)
+        server = Server(capabilities=())
         view = _reopen(path, server, monkeypatch)
         assert type(view._payload["alignments"][0]["source"]["end"]) is int
         view._start_review()

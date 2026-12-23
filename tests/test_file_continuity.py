@@ -403,7 +403,7 @@ def test_a_copied_file_path_never_reaches_a_review_request(qapp, tmp_path) -> No
         path = tmp_path / "private-directory" / "draft.txt"
         path.parent.mkdir()
         path.write_text("body", encoding="utf-8")
-        server = Server(capabilities=None)
+        server = Server(capabilities=())
         view = make_view(server, SOURCE, TARGET)
         mime = QMimeData()
         mime.setUrls([QUrl.fromLocalFile(str(path))])

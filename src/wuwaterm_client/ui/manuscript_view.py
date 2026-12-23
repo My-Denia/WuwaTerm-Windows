@@ -1079,8 +1079,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _run_structure_check(self) -> None:
         if not self._input_ready():
             return
-        if not self._api_client.is_configured and not l1.native_check_available():
-            return
         if self._controller.start_structure_check():
             self.status_label.setText(strings.MANUSCRIPT_L1_RUNNING)
             self._controller.note_structure_progress(strings.MANUSCRIPT_L1_RUNNING)
@@ -1104,7 +1102,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 self.l1_list.clear()
                 self.l1_list.hide()
             return
-        configured = self._api_client.is_configured or l1.native_check_available()
         unavailable = controller.structure_known_unavailable()
         lines: list[str] = []
         items, batches, skipped = controller.structure_plan()
@@ -1118,7 +1115,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.l1_run_button.setText((strings.MANUSCRIPT_L1_RERUN if summary.checked else strings.MANUSCRIPT_L1_RUN)
                                        .format(count=sendable))
         self._l1_sendable = bool(batches)
-        self.l1_run_button.setEnabled(configured and not running and not unavailable and bool(batches)
+        self.l1_run_button.setEnabled(not running and not unavailable and bool(batches)
                                       and not self._translating())
         if unavailable:
             lines.append(strings.MANUSCRIPT_L1_UNAVAILABLE)
@@ -1138,14 +1135,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 lines.append(strings.MANUSCRIPT_L1_UNCHECKED.format(count=summary.unchecked))
         elif not running and not unavailable and state.phase != "failed":
             lines.append(strings.MANUSCRIPT_L1_NOT_RUN)
-        if batches and not running and not unavailable and not summary.checked and not l1.native_check_available():
-            lines.append(strings.MANUSCRIPT_L1_COST.format(count=len(batches)))
         if skipped:
             lines.append(strings.MANUSCRIPT_L1_SKIPPED.format(count=len(skipped)))
         self.l1_status.setText("\n".join(lines))
         self.l1_status.setVisible(bool(lines))
-        # A service that does not offer the check: the feature is hidden
-        # (ADR 0022), and only the line saying so stays.
         self.l1_note.setVisible(not unavailable)
         self.l1_run_button.setVisible(not unavailable)
         rows: list[tuple[int, dict]] = []
@@ -3285,7 +3278,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._update_choice_actions()
         self._update_segment_actions()
         self.l1_run_button.setEnabled(bool(
-            self._l1_sendable and (self._api_client.is_configured or l1.native_check_available())
+            self._l1_sendable
             and not composing and not self._translating()
             and not self._controller.structure_running() and not self._controller.structure_known_unavailable()))
         self._update_ambiguous_actions()
@@ -5978,14 +5971,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._capture_tm_promote_baselines(written)
         self._tm_fill_plan = []
         self.tm_panel.clear_reuse()
-        can_l1 = self._api_client.is_configured or l1.native_check_available()
-        l1_started = self._controller.start_structure_check(restart=True) if can_l1 else False
+        l1_started = self._controller.start_structure_check(restart=True)
         if l1_started:
             progress = strings.TM_PANEL_CHECK_FILLED_CHECKING.format(n=len(plan))
             self.status_label.setText(progress)
             self._controller.note_structure_progress(progress)
-        elif not can_l1:
-            self.status_label.setText(strings.TM_PANEL_CHECK_FILLED_OFFLINE.format(n=len(plan)))
         elif self._controller.structure_known_unavailable():
             self.status_label.setText(strings.TM_PANEL_CHECK_FILLED_UNAVAILABLE.format(n=len(plan)))
         else:

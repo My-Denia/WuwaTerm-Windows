@@ -1,6 +1,6 @@
 """Layer 1 of the layered review: deterministic structure checks.
 
-Core ``POST /v1/structure-checks`` (``structure-check-v1``, ADR 0022) checks
+The local kernel (``structure-check-v1``, ADR 0022) checks
 paired segments for an empty target, numbers, placeholders and markup tags, and
 paragraph and line layout. No model is called and the same texts always give
 the same findings. This module holds the wire rules (strict request and
@@ -576,17 +576,13 @@ def _native_span(span: tuple[int, int, str] | None) -> dict[str, Any] | None:
     return {"start": int(span[0]), "end": int(span[1]), "text": str(span[2])}
 
 
-def check_batch_native(body: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Run one ``structure-check-v1`` batch via ``_wuwaterm_text_kernel`` (0 HTTP).
-
-    Returns ``None`` when the loaded kernel lacks ``check_segments_batch`` so the
-    caller can fall back to ``POST /v1/structure-checks``.
-    """
+def check_batch_native(body: Mapping[str, Any]) -> dict[str, Any]:
+    """Run a validated batch on the required local kernel."""
     if not valid_request(body):
         raise ValueError("not a structure-check-v1 request")
     mod = _native_structure_module()
     if mod is None:
-        return None
+        raise RuntimeError("native structure check unavailable")
     sent_segments = body["segments"]
     pairs = [(seg["source"], seg["target"]) for seg in sent_segments]
     raw_reports = mod.check_segments_batch(pairs)
@@ -632,8 +628,5 @@ def verify_native_structure_check() -> None:
         "check_version": STRUCTURE_CHECK_VERSION,
         "segments": [{"segment_id": "s0", "source": "价格 100", "target": "Price"}],
     })
-    if (
-        response is None
-        or [f["rule_id"] for f in response["segments"][0]["findings"]] != ["number_missing"]
-    ):
+    if [f["rule_id"] for f in response["segments"][0]["findings"]] != ["number_missing"]:
         raise RuntimeError("_wuwaterm_text_kernel check_segments_batch self-check failed")

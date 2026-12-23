@@ -54,9 +54,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .api import SUPPORTED_API_VERSIONS, ApiClient
+from .api import SUPPORTED_API_VERSIONS, ApiClient, core_version_too_old
 from .config import app_data_dir
-from .errors import ERROR_CANCELLED, ERROR_RATE_LIMITED, ERROR_UNKNOWN, ClientError
+from .errors import ERROR_CANCELLED, ERROR_RATE_LIMITED, ERROR_UNKNOWN, ERROR_UNSUPPORTED_CORE, ClientError
 
 # The control surface's own version, independent of ``/v1``: a client
 # negotiates both, and a change to ``/v1/local/*`` must not look like a change
@@ -113,6 +113,10 @@ class CoreStartError(CoreManagerError):
 
 class CoreIncompatibleError(CoreStartError):
     """The child speaks a different API or control-surface version."""
+
+
+class CoreTooOldError(CoreIncompatibleError):
+    """The managed runtime predates the supported Core release."""
 
 
 # --------------------------------------------------------------------------
@@ -786,6 +790,8 @@ class CoreManager:
             raise CoreIncompatibleError(
                 "the managed Core handshake names another process"
             )
+        if core_version_too_old(handshake.core_version):
+            raise CoreTooOldError("the managed Core needs an upgrade")
         if handshake.api_version not in SUPPORTED_API_VERSIONS:
             raise CoreIncompatibleError("the managed Core speaks another API version")
         if handshake.local_control_version != LOCAL_CONTROL_VERSION:
@@ -805,6 +811,8 @@ class CoreManager:
                 try:
                     return await call
                 except ClientError as exc:
+                    if exc.code == ERROR_UNSUPPORTED_CORE:
+                        raise CoreTooOldError("the managed Core needs an upgrade") from None
                     raise CoreStartError(
                         f"the managed Core refused the {label} probe ({exc.code})"
                     ) from None

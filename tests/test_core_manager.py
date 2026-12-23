@@ -65,7 +65,7 @@ print(
             "host": "0.0.0.0" if mode == "bad-host" else "127.0.0.1",
             "port": int(os.environ.get("FAKE_CORE_PORT", "9")),
             "pid": os.getpid(),
-            "core_version": "fake",
+            "core_version": "0.31.2" if mode == "old-core" else "fake",
             "api_version": "v1",
             "local_control_version": (
                 "local-v0" if mode == "old-control" else "local-v1"
@@ -170,6 +170,34 @@ def test_core_manager_launch_contract_and_failure_cleanup(tmp_path, monkeypatch)
     else:
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
+
+
+def test_old_managed_core_reports_upgrade_before_dictionary_setup(tmp_path, monkeypatch):
+    from wuwaterm_client.config import ClientConfig
+    from wuwaterm_client.errors import ERROR_UNSUPPORTED_CORE
+    from wuwaterm_client.managed_client import ManagedClient, ManagedDictionary
+
+    script = tmp_path / "fake_core.py"
+    script.write_text(_FAKE_CORE, encoding="utf-8")
+    monkeypatch.setenv("FAKE_CORE_MODE", "old-core")
+    monkeypatch.setenv("FAKE_CORE_RECORD", str(tmp_path / "record.json"))
+    feed = ManagedDictionary(data_dir=tmp_path / "data")
+    client = ManagedClient(ClientConfig(), feed)
+    client.manager = CoreManager(data_dir=feed.data_dir, command=(sys.executable, str(script)))
+
+    async def exercise():
+        try:
+            with pytest.raises(ClientError) as caught:
+                await client.connect()
+            assert caught.value.code == ERROR_UNSUPPORTED_CORE
+            assert "需要 Core 0.32.0 或更高版本" in caught.value.message
+            assert feed.snapshot().error == caught.value.message
+            assert not client.manager.running
+            assert client.manager.data_status is None
+        finally:
+            await client.aclose()
+
+    asyncio.run(exercise())
 
 
 def test_exit_after_final_probe_is_not_a_successful_start(tmp_path, monkeypatch):

@@ -139,16 +139,8 @@ class FakeClient:
         self.review_calls: list[dict] = []
         self.semantic_calls: list[dict] = []
         self.translation_calls: list[dict] = []
-        self.structure_calls: list[dict] = []
         self.target_calls: list[dict] = []
         self.repair_preview_calls: list[dict] = []
-        self.structure = lambda body: {"request_id": "l1", "check_version": "structure-check-v1",
-                                       "checks": ["empty_target", "numbers", "placeholders", "paragraphs"],
-                                       "segments": [{"index": i, "segment_id": seg.get("segment_id"), "findings": [],
-                                                     "omitted_findings": 0,
-                                                     "layout": {"source_paragraphs": 1, "target_paragraphs": 1,
-                                                                "source_lines": 1, "target_lines": 1}}
-                                                    for i, seg in enumerate(body["segments"])]}
         self.targets = lambda call: tr.TargetedReviewResult(
             request_id="targets-1",
             targets_version=tr.TARGETS_VERSION,
@@ -187,11 +179,6 @@ class FakeClient:
         self.review_calls.append(call)
         await self._before("review_pair")
         return self.term(call)
-
-    async def structure_check(self, body) -> dict:
-        self.structure_calls.append(body)
-        await self._before("structure_check")
-        return self.structure(body)
 
     async def semantic_review(self, source, target, direction, *, before=None, precedents=None) -> dict:
         call = {"source": source, "target": target, "direction": direction, "before": before,
@@ -752,7 +739,6 @@ def test_the_client_protocol_names_exactly_the_calls_the_runs_make() -> None:
         "review_repair_preview",
         "review_targets",
         "semantic_review",
-        "structure_check",
         "translate",
     }
 
@@ -1336,7 +1322,6 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
             original_targets[5],
         ]
         # Layer 1 structure check ran locally (0 HTTP calls) after incremental translation.
-        assert client.structure_calls == []
         assert controller.structure.phase == "done"
 
         summary = controller.last_tm_translation_summary
@@ -1374,7 +1359,6 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
 
         assert client2.translation_calls == []
         assert c2.payload["target"] == "\n\n".join(original_targets)
-        assert client2.structure_calls == []
         assert c2.structure.phase == "done"
         assert c2.last_tm_translation_summary["reused_segments"] == 6
         assert c2.last_tm_translation_summary["model_calls"] == 0

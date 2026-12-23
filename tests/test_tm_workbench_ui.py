@@ -819,35 +819,9 @@ def test_fill_from_memory_triggers_layer_one_structure_check_and_restarts_inflig
                    terms_db_revision=REVISION)
 
         requests: list[tuple[str, dict | None]] = []
-        hold_first_l1 = asyncio.Event()
-        l1_calls = 0
 
         def handler(request: httpx.Request) -> httpx.Response:
-            nonlocal l1_calls
-            body = json.loads(request.content) if request.content else None
-            requests.append((request.url.path, body))
-            if request.url.path == "/v1/capabilities":
-                return httpx.Response(200, json={
-                    "api_version": "v1",
-                    "capabilities": ["structure-check-v1"],
-                    "request_id": "caps",
-                })
-            if request.url.path == "/v1/structure-checks":
-                l1_calls += 1
-                if l1_calls == 1:
-                    # Simulate a stale in-flight L1 check before fill; the client cancels it via generation.
-                    pass
-                return httpx.Response(200, json={
-                    "request_id": f"l1-{l1_calls}",
-                    "check_version": "structure-check-v1",
-                    "checks": ["empty_target", "numbers", "placeholders", "paragraphs"],
-                    "segments": [
-                        {"index": i, "segment_id": seg["segment_id"], "findings": [], "omitted_findings": 0,
-                         "layout": {"source_paragraphs": 1, "target_paragraphs": 1,
-                                    "source_lines": 1, "target_lines": 1}}
-                        for i, seg in enumerate(body["segments"])
-                    ],
-                })
+            requests.append((request.url.path, None))
             raise AssertionError(request.url.path)
 
         client = ApiClient(
@@ -930,11 +904,8 @@ def test_confirming_segment_beside_overlong_neighbour_stores_no_context(qapp, me
 
 
 def test_undoing_fill_during_inflight_layer_one_does_not_report_zero_checked(
-    qapp, memory, monkeypatch: pytest.MonkeyPatch
+    qapp, memory, hold_native_check
 ) -> None:
-    from wuwaterm_client import segmentation
-
-    monkeypatch.delattr(segmentation._native_kernel, "check_segments_batch", raising=False)
 
     async def scenario() -> None:
         source = "First line. Second line."
@@ -943,38 +914,8 @@ def test_undoing_fill_during_inflight_layer_one_does_not_report_zero_checked(
         memory.add("Second line.", "乙句。", "en", prev_source="First line.", origin="human_confirmed",
                    terms_db_revision=REVISION)
 
-        l1_started = asyncio.Event()
-        release_l1 = asyncio.Event()
-
-        async def handler(request: httpx.Request) -> httpx.Response:
-            body = json.loads(request.content) if request.content else None
-            if request.url.path == "/v1/capabilities":
-                return httpx.Response(200, json={
-                    "api_version": "v1",
-                    "capabilities": ["structure-check-v1"],
-                    "request_id": "caps",
-                })
-            if request.url.path == "/v1/structure-checks":
-                l1_started.set()
-                await release_l1.wait()
-                return httpx.Response(200, json={
-                    "request_id": "l1-held",
-                    "check_version": "structure-check-v1",
-                    "checks": ["empty_target", "numbers", "placeholders", "paragraphs"],
-                    "segments": [
-                        {"index": i, "segment_id": seg["segment_id"], "findings": [], "omitted_findings": 0,
-                         "layout": {"source_paragraphs": 1, "target_paragraphs": 1,
-                                    "source_lines": 1, "target_lines": 1}}
-                        for i, seg in enumerate(body["segments"])
-                    ],
-                })
-            raise AssertionError(request.url.path)
-
-        client = ApiClient(
-            "https://example.invalid",
-            token_provider=lambda: "test-token",
-            _test_transport=httpx.MockTransport(handler),
-        )
+        l1_started, release_l1 = hold_native_check()
+        client = ApiClient("https://example.invalid")
         view = ManuscriptView(client, translation_memory=memory)
         try:
             view._record_live_review_dictionary({"revision": REVISION})
@@ -1004,11 +945,8 @@ def test_undoing_fill_during_inflight_layer_one_does_not_report_zero_checked(
 
 
 def test_editing_during_inflight_layer_one_clears_running_status_when_stale_response_returns(
-    qapp, memory, monkeypatch: pytest.MonkeyPatch
+    qapp, memory, hold_native_check
 ) -> None:
-    from wuwaterm_client import segmentation
-
-    monkeypatch.delattr(segmentation._native_kernel, "check_segments_batch", raising=False)
 
     async def scenario() -> None:
         source = "First line. Second line."
@@ -1017,38 +955,8 @@ def test_editing_during_inflight_layer_one_clears_running_status_when_stale_resp
         memory.add("Second line.", "乙句。", "en", prev_source="First line.", origin="human_confirmed",
                    terms_db_revision=REVISION)
 
-        l1_started = asyncio.Event()
-        release_l1 = asyncio.Event()
-
-        async def handler(request: httpx.Request) -> httpx.Response:
-            body = json.loads(request.content) if request.content else None
-            if request.url.path == "/v1/capabilities":
-                return httpx.Response(200, json={
-                    "api_version": "v1",
-                    "capabilities": ["structure-check-v1"],
-                    "request_id": "caps",
-                })
-            if request.url.path == "/v1/structure-checks":
-                l1_started.set()
-                await release_l1.wait()
-                return httpx.Response(200, json={
-                    "request_id": "l1-held",
-                    "check_version": "structure-check-v1",
-                    "checks": ["empty_target", "numbers", "placeholders", "paragraphs"],
-                    "segments": [
-                        {"index": i, "segment_id": seg["segment_id"], "findings": [], "omitted_findings": 0,
-                         "layout": {"source_paragraphs": 1, "target_paragraphs": 1,
-                                    "source_lines": 1, "target_lines": 1}}
-                        for i, seg in enumerate(body["segments"])
-                    ],
-                })
-            raise AssertionError(request.url.path)
-
-        client = ApiClient(
-            "https://example.invalid",
-            token_provider=lambda: "test-token",
-            _test_transport=httpx.MockTransport(handler),
-        )
+        l1_started, release_l1 = hold_native_check()
+        client = ApiClient("https://example.invalid")
         view = ManuscriptView(client, translation_memory=memory)
         try:
             view._record_live_review_dictionary({"revision": REVISION})
@@ -1079,12 +987,9 @@ def test_editing_during_inflight_layer_one_clears_running_status_when_stale_resp
     asyncio.run(scenario())
 
 
-def test_undoing_fill_during_inflight_layer_one_503_keeps_undo_status(
-    qapp, memory, monkeypatch: pytest.MonkeyPatch
+def test_undoing_fill_during_inflight_layer_one_failure_keeps_undo_status(
+    qapp, memory, hold_native_check
 ) -> None:
-    from wuwaterm_client import segmentation
-
-    monkeypatch.delattr(segmentation._native_kernel, "check_segments_batch", raising=False)
 
     async def scenario() -> None:
         source = "First line. Second line."
@@ -1093,30 +998,8 @@ def test_undoing_fill_during_inflight_layer_one_503_keeps_undo_status(
         memory.add("Second line.", "乙句。", "en", prev_source="First line.", origin="human_confirmed",
                    terms_db_revision=REVISION)
 
-        l1_started = asyncio.Event()
-        release_l1 = asyncio.Event()
-
-        async def handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/v1/capabilities":
-                return httpx.Response(200, json={
-                    "api_version": "v1",
-                    "capabilities": ["structure-check-v1"],
-                    "request_id": "caps",
-                })
-            if request.url.path == "/v1/structure-checks":
-                l1_started.set()
-                await release_l1.wait()
-                return httpx.Response(503, json={
-                    "error": {"code": "service_unavailable", "message": "Service unavailable"},
-                    "request_id": "l1-503",
-                })
-            raise AssertionError(request.url.path)
-
-        client = ApiClient(
-            "https://example.invalid",
-            token_provider=lambda: "test-token",
-            _test_transport=httpx.MockTransport(handler),
-        )
+        l1_started, release_l1 = hold_native_check(fail=True)
+        client = ApiClient("https://example.invalid")
         view = ManuscriptView(client, translation_memory=memory)
         try:
             view._record_live_review_dictionary({"revision": REVISION})
@@ -1156,7 +1039,7 @@ def _meta_payload(
     request_id: str = "req-meta",
 ) -> dict:
     payload = {
-        "service_version": "0.4.0",
+        "service_version": "0.32.0",
         "api_version": "v1",
         "schema_version": schema_version,
         "source_profile": "official",
