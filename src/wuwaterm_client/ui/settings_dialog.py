@@ -419,6 +419,7 @@ class SettingsDialog(QDialog):
             strings.SETTINGS_DICTIONARY_UPDATE_BUTTON, dictionary_card
         )
         self.update_dictionary_button.setObjectName("primaryButton")
+        self.update_dictionary_button.clicked.connect(self._focus_dictionary_page)
         self.update_dictionary_button.clicked.connect(
             lambda: self._on_update_dictionary_clicked(force=False)
         )
@@ -426,6 +427,7 @@ class SettingsDialog(QDialog):
             strings.SETTINGS_DICTIONARY_REBUILD_BUTTON, dictionary_card
         )
         self.rebuild_dictionary_button.setObjectName("secondaryButton")
+        self.rebuild_dictionary_button.clicked.connect(self._focus_dictionary_page)
         self.rebuild_dictionary_button.clicked.connect(
             lambda: self._on_update_dictionary_clicked(force=True)
         )
@@ -434,12 +436,14 @@ class SettingsDialog(QDialog):
         )
         self.cancel_dictionary_button.setObjectName("secondaryButton")
         self.cancel_dictionary_button.setVisible(False)
+        self.cancel_dictionary_button.clicked.connect(self._focus_dictionary_page)
         self.cancel_dictionary_button.clicked.connect(self._on_cancel_dictionary_clicked)
 
         self.import_dictionary_button = QPushButton(
             strings.SETTINGS_DICTIONARY_IMPORT_BUTTON, dictionary_card
         )
         self.import_dictionary_button.setObjectName("secondaryButton")
+        self.import_dictionary_button.clicked.connect(self._focus_dictionary_page)
         self.import_dictionary_button.clicked.connect(self._on_import_dictionary_clicked)
 
         dict_actions = QFormLayout()
@@ -1076,6 +1080,11 @@ class SettingsDialog(QDialog):
             return False, None
         return True, normalize_mirror_prefix(raw)
 
+    def _focus_dictionary_page(self) -> None:
+        # Disabling the focused action otherwise tabs into the mirror field
+        # and scrolls the retry controls out of view on small windows.
+        self.scroll_area.setFocus(Qt.FocusReason.OtherFocusReason)
+
     def _on_update_dictionary_clicked(self, *, force: bool) -> None:
         if self._dict_task is not None:
             return
@@ -1091,9 +1100,6 @@ class SettingsDialog(QDialog):
         ok, mirror_prefix = self._validate_mirror_prefix()
         if not ok:
             return
-        # Disabling the focused action otherwise tabs into the mirror field
-        # and scrolls the retry controls out of view on small windows.
-        self.scroll_area.setFocus(Qt.FocusReason.OtherFocusReason)
         self.dictionaryUpdateRequested.emit()
         self.dictionary_banner.clear()
         self.dictionary_progress.start()

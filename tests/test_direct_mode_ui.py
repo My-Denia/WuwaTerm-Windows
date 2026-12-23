@@ -72,6 +72,7 @@ def managed_core(monkeypatch):
     """Keep the real managed client and replace only its process boundary."""
     manager = Mock(
         running=True,
+        handshake=SimpleNamespace(core_version="0.37.0"),
         data_status=CoreDataStatus("unready", None, False, False, False),
         client=Mock(spec=ApiClient),
         stop=AsyncMock(),
@@ -580,6 +581,22 @@ def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_updat
         if imported.y() >= first.y() + button.height():
             assert imported.x() == first.x()
         assert strings.DICTIONARY_BUSY_RETRY in dialog.dictionary_status_value.text()
+
+        # Disabling a focused action must not tab into the mirror field
+        # and scroll the retry controls out of the viewport.
+        from PySide6.QtWidgets import QFileDialog
+        from wuwaterm_client.services.dictionary_bootstrap import DictionaryImportError
+
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(tmp_path / "terms.db"), ""))
+        monkeypatch.setattr(feed, "import_terms_db", AsyncMock(side_effect=DictionaryImportError("invalid")))
+        dialog.import_dictionary_button.setFocus()
+        qapp.processEvents()
+        scroll.setValue(0)
+        dialog.import_dictionary_button.click()
+        qapp.processEvents()
+        feed.import_terms_db.assert_awaited_once()
+        assert not dialog.mirror_prefix_edit.hasFocus()
+        assert scroll.value() == 0
 
         async def resume():
             from wuwaterm.constants import get_source_profile
