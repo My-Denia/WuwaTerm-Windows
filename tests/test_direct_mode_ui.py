@@ -559,6 +559,48 @@ def test_dictionary_feedback_visible_next_to_actions(qapp, tmp_path, managed_cor
         dialog.close()
 
 
+def test_failed_import_after_settings_disposal_remains_visible(
+    qapp, tmp_path, managed_core, memory_vault
+):
+    from PySide6.QtCore import QEvent
+
+    from wuwaterm_client.core_manager import CoreManagerError
+
+    feed = ManagedDictionary(data_dir=tmp_path)
+    window = MainWindow(ClientConfig(), dictionary_bootstrap=feed)
+    feed.publish(_READY)
+
+    async def exercise():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def reject(*args, **kwargs):
+            started.set()
+            await release.wait()
+            raise CoreManagerError("invalid")
+
+        managed_core.import_dictionary.side_effect = reject
+        dialog = window._new_settings_dialog()
+        dialog.import_dictionary_file(tmp_path / "terms.db")
+        task = dialog._dict_task
+        await asyncio.wait_for(started.wait(), timeout=2)
+        dialog.reject()
+        dialog.dispose()
+        qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        release.set()
+        await task
+
+    try:
+        asyncio.run(exercise())
+        assert feed.snapshot().state == STATE_ERROR
+        assert window.terms_view.search_button.isEnabled()
+        assert window._dictionary_facts()[0] == strings.STATUS_BAR_LOCAL_DICT_READY
+        reopened = window._new_settings_dialog()
+        assert "导入" in reopened.dictionary_status_value.text()
+        reopened.dispose()
+    finally:
+        window.close()
+
+
 def test_knowledge_build_failure_keeps_direct_terms_usable(
     qapp, tmp_path: Path, memory_vault
 ) -> None:

@@ -262,6 +262,7 @@ def _dictionary_failure_detail(error: str | None) -> str:
     # The managed endpoint supplies Core's fixed labels, optionally suffixed
     # with a resource name. Do not infer connectivity from a generic failure.
     if error in (
+        strings.DICTIONARY_IMPORT_RETRY,
         strings.DICTIONARY_CORE_DISCONNECTED,
         strings.DICTIONARY_DIRECT_REQUIRED,
         strings.ERROR_MSG_UNSUPPORTED_CORE,

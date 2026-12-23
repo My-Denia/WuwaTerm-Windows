@@ -43,7 +43,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -123,6 +123,7 @@ _LOCALIZED_CANDIDATE_COLUMNS = (
 )
 
 # Which language a localized table column carries, for per-language copy.
+_KOREAN_FONT = "Malgun Gothic"
 _LOCALIZED_COLUMN_LANGS = {0: "zh", 1: "en", 2: "ja", 3: "ko"}
 
 _LOCALIZED_LANG_LABELS = {
@@ -388,7 +389,7 @@ class TermsView(QWidget):
         self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
 
         self._request_id_label = QLabel(self)
-        self._request_id_label.setObjectName("monoLabel")
+        self._request_id_label.setObjectName("captionText")
         self._request_id_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
@@ -440,8 +441,22 @@ class TermsView(QWidget):
         # detail panel is exactly what it was.
         self.detail_ja = QLabel(self.detail_panel)
         self.detail_ja.setObjectName("findingPair")
-        self.detail_ko = QLabel(self.detail_panel)
-        self.detail_ko.setObjectName("findingPair")
+        # Framed labels otherwise add a font-dependent half-x indent
+        # on top of the same findingPair padding used by the Korean row.
+        self.detail_zh.setIndent(0)
+        self.detail_ja.setIndent(0)
+        # Malgun Gothic has Hangul but lacks the simplified 韩 in the
+        # caption. Keep the caption in the body font to avoid another fallback.
+        self.detail_ko_row = QFrame(self.detail_panel)
+        self.detail_ko_row.setObjectName("findingPair")
+        ko_layout = QHBoxLayout(self.detail_ko_row)
+        ko_layout.setContentsMargins(0, 0, 0, 0)
+        ko_layout.setSpacing(0)
+        self.detail_ko_label = QLabel(self.detail_ko_row)
+        self.detail_ko = QLabel(self.detail_ko_row)
+        self.detail_ko.setTextFormat(Qt.TextFormat.PlainText)
+        ko_layout.addWidget(self.detail_ko_label, 0, Qt.AlignmentFlag.AlignTop)
+        ko_layout.addWidget(self.detail_ko, 1)
         self.detail_category = QLabel(self.detail_panel)
         self.detail_score = QLabel(self.detail_panel)
         self.detail_reason = QLabel(self.detail_panel)
@@ -527,7 +542,7 @@ class TermsView(QWidget):
         detail_layout.addWidget(self.detail_en)
         detail_layout.addWidget(self.detail_zh)
         detail_layout.addWidget(self.detail_ja)
-        detail_layout.addWidget(self.detail_ko)
+        detail_layout.addWidget(self.detail_ko_row)
         detail_layout.addSpacing(10)
         detail_layout.addWidget(self.detail_metadata)
         detail_layout.addWidget(self.detail_candidate_note)
@@ -783,7 +798,7 @@ class TermsView(QWidget):
         )
         for widget in (
             self.detail_ja,
-            self.detail_ko,
+            self.detail_ko_row,
             self.copy_ja_button,
             self.copy_ko_button,
         ):
@@ -1072,6 +1087,7 @@ class TermsView(QWidget):
         self._rebuild_category_filter()
         self.table.setRowCount(len(result.matches))
         missing = strings.TERMS_MISSING_SURFACE
+        korean_font = QFont(_KOREAN_FONT)
         for row, match in enumerate(result.matches):
             values: tuple[str, ...] = (
                 match.zh,
@@ -1084,6 +1100,8 @@ class TermsView(QWidget):
                 values = (*values, _match_kind_label(_localized_match_kind(match)))
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
+                if _LOCALIZED_COLUMN_LANGS.get(column) == "ko" and match.ko:
+                    item.setFont(korean_font)
                 item.setToolTip(value)
                 self.table.setItem(row, column, item)
         self.table.resizeRowsToContents()
@@ -1184,6 +1202,9 @@ class TermsView(QWidget):
         row = selected[0].row() if selected else -1
         match = self._matches[row] if 0 <= row < len(self._matches) else None
         self.detail_prompt.setVisible(match is None)
+        self.detail_ko_label.setText(
+            f"{strings.TERMS_COLUMN_KO}：" if isinstance(match, LocalizedTermMatch) else ""
+        )
         self.detail_zh.setText(match.zh if match else "")
         self.detail_en.setText(match.en if match else "")
         self.detail_category.setText(_category_label(match.category) if match else "")
@@ -1196,9 +1217,8 @@ class TermsView(QWidget):
             self.detail_ja.setText(
                 f"{strings.TERMS_COLUMN_JA}：{match.ja or strings.TERMS_MISSING_SURFACE}"
             )
-            self.detail_ko.setText(
-                f"{strings.TERMS_COLUMN_KO}：{match.ko or strings.TERMS_MISSING_SURFACE}"
-            )
+            self.detail_ko.setStyleSheet(f'font-family: "{_KOREAN_FONT}";' if match.ko else "")
+            self.detail_ko.setText(match.ko or strings.TERMS_MISSING_SURFACE)
             self.detail_score.setText("")
             self.detail_reason.setText("")
             if isinstance(match, LocalizedTermCandidateMatch):

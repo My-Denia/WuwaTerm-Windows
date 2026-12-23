@@ -37,10 +37,8 @@ STYLESHEET_FILE_NAMES = {
 # 字体与字号在两套配色里取值相同,但仍然是令牌:模板里不出现字面值,是
 # "亮暗两份占位符集合必须完全一致"这条测试能成立的前提。
 _TYPOGRAPHY_TOKENS = {
-    "font-family": (
-        '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'
-    ),
-    "font-family-mono": '"Cascadia Mono", "Consolas", "Courier New", monospace',
+    # Multiple families make Qt load the fallback chain on first paint.
+    "font-family": '"Microsoft YaHei UI"',
     "font-size-display": "18pt",
     "font-size-title": "14pt",
     "font-size-section": "12pt",
@@ -283,6 +281,15 @@ def apply_theme(app: object, config_value: object, *, zoom: int | None = None) -
     if setter is None:
         return
     try:
+        if hasattr(app, "font"):
+            from PySide6.QtGui import QFontDatabase
+
+            # Select one installed Chinese family on hosts without YaHei UI.
+            if not QFontDatabase.hasFamily("Microsoft YaHei UI"):
+                for family in ("Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", "SimSun", "WenQuanYi Zen Hei"):
+                    if QFontDatabase.hasFamily(family):
+                        stylesheet = stylesheet.replace('"Microsoft YaHei UI"', f'"{family}"')
+                        break
         setter(stylesheet)
         if sys.platform == "win32" and app.platformName() == "windows":
             from .ui.windows_frame import apply_frame

@@ -57,7 +57,6 @@ OBJECT_NAMES = (
     "statusStrip",
     "searchField",
     "progressLine",
-    "monoLabel",
     "primaryButton",
     "secondaryButton",
     "linkButton",

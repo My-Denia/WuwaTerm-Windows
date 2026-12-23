@@ -192,7 +192,8 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[*SOURCE_ONLY, "setuptools"],
+    # HTTPX's optional CLI imports these. Core ships in its own bundle.
+    excludes=[*SOURCE_ONLY, "setuptools", "click", "pygments"],
     noarchive=False,
     cipher=block_cipher,
 )

@@ -372,7 +372,7 @@ class PromptReferencesPanel(QFrame):
         body.addWidget(self._groups_host)
 
         self.request_id_label = _wrap_label(QLabel(self._body))
-        self.request_id_label.setObjectName("monoLabel")
+        self.request_id_label.setObjectName("captionText")
         self.request_id_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.request_id_label.hide()
         body.addWidget(self.request_id_label)
@@ -544,7 +544,7 @@ class PromptReferencesPanel(QFrame):
                         self.calls_card,
                     )
                 )
-                revs_line.setObjectName("monoLabel")
+                revs_line.setObjectName("captionText")
                 revs_line.setToolTip(", ".join(refs.knowledge_revisions))
                 self._calls_layout.addWidget(revs_line)
             self.diagnostics.show()
