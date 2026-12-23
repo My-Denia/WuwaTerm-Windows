@@ -441,6 +441,10 @@ class TermsView(QWidget):
         # detail panel is exactly what it was.
         self.detail_ja = QLabel(self.detail_panel)
         self.detail_ja.setObjectName("findingPair")
+        # Framed labels otherwise add a font-dependent half-x indent
+        # on top of the same findingPair padding used by the Korean row.
+        self.detail_zh.setIndent(0)
+        self.detail_ja.setIndent(0)
         # Malgun Gothic has Hangul but lacks the simplified 韩 in the
         # caption. Keep the caption in the body font to avoid another fallback.
         self.detail_ko_row = QFrame(self.detail_panel)

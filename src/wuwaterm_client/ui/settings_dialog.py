@@ -1207,11 +1207,16 @@ class SettingsDialog(QDialog):
     async def _run_dictionary_import(
         self, bootstrap: ManagedDictionary, source: Path
     ) -> None:
+        owner = bootstrap.owner
         try:
             snapshot = await bootstrap.import_terms_db(source)
         except (DictionaryImportError, OSError) as exc:
             if not self._disposed:
                 self._finish_dictionary_import_error(exc)
+            elif owner is not None and owner.active and owner.manager.running:
+                # A rejected import has no Core status event. Keep the
+                # failure available when settings are opened again.
+                bootstrap.fail(strings.DICTIONARY_IMPORT_RETRY)
         else:
             if not self._disposed:
                 self._finish_dictionary_import(snapshot)
