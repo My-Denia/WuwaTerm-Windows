@@ -21,6 +21,10 @@ STATE_READY_TERMS_ONLY = "ready_terms_only"
 STATE_BUILDING_KNOWLEDGE = "building_knowledge"
 STATE_READY = "ready"
 STATE_ERROR = "error"
+BUSY_ERRORS = frozenset({
+    "another instance is writing the local data directory",
+    "another local data write is in progress",
+})
 STATE_CANCELLED = "cancelled"
 
 DATA_DIR_NAME = "data"
