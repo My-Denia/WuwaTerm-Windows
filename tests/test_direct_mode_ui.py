@@ -561,17 +561,9 @@ def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_updat
             dialog._select_category(index)
             qapp.processEvents()
             area = dialog.scroll_area
-            if area.horizontalScrollBar().maximum():
-                from PySide6.QtWidgets import QWidget
-
-                print("category", index, "viewport", area.viewport().width(),
-                      "content minimum", area.widget().minimumSizeHint().width())
-                for widget in area.widget().findChildren(QWidget):
-                    if widget.isVisible():
-                        print(type(widget).__name__, widget.objectName(),
-                              widget.minimumSizeHint().width(), widget.width(),
-                              next((k for k,v in vars(dialog).items() if v is widget), ""))
-            assert area.horizontalScrollBar().maximum() == 0
+            assert area.horizontalScrollBar().maximum() == 0, (
+                index, area.viewport().width(), area.widget().minimumSizeHint().width()
+            )
             scroll = dialog.scroll_area.verticalScrollBar()
             assert scroll.value() == 0
             if index in (0, 2):

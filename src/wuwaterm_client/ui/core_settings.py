@@ -113,6 +113,9 @@ class CoreSettings(QFrame):
         layout.addLayout(header)
 
         form = QFormLayout()
+        # The version can fit the viewport but not the remaining width
+        # beside its caption. Give long values a full line when necessary.
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.setContentsMargins(0, 0, 0, 0)
         form.setHorizontalSpacing(16)
         form.setVerticalSpacing(6)
