@@ -65,11 +65,8 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         self._view._group_row_id_by_finding = {}
         self._view.findings.clear()
 
-    def interrupt_translation_preview(self) -> None:
-        self._view.stream_preview.interrupt()
-
-    def show_translation_preview(self, text: str | None) -> None:
-        self._view.stream_preview.render(text)
+    def show_translation_preview(self, text: str | None, start: int = 0, end: int = 0, *, prefix="", suffix="") -> None:
+        self._view.preview.display(text, start, end, prefix=prefix, suffix=suffix)
 
     def report_status(self, text: str) -> None:
         self._view.status_label.setText(text)
@@ -86,6 +83,7 @@ class _WorkbenchHostAdapter(WorkbenchHost):
 
     def report_translation_complete(self, mismatched: int) -> None:
         view = self._view
+        view.preview.display(None)
         view._mismatch_prompt_active = bool(mismatched)
         view.status_label.setText(strings.MANUSCRIPT_TRANSLATED_MISMATCH.format(count=mismatched) if mismatched
                                   else strings.MANUSCRIPT_TRANSLATED)
@@ -152,6 +150,7 @@ class _WorkbenchHostAdapter(WorkbenchHost):
     ) -> bool:
         view = self._view
         if not view.target_edit.can_display(changed):
+            view.preview.display(None)
             return False
         value = view._draft_snapshot()
         value["target"] = changed

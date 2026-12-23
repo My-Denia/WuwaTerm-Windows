@@ -249,6 +249,7 @@ TRANSLATE_BUTTON = "翻译"
 CANCEL_BUTTON = "取消"
 CLOSE_BUTTON = "关闭"
 RESULT_LABEL = "译文"
+TRANSLATION_PREVIEW = "草稿 · 校验后写入"
 RESULT_PLACEHOLDER = "翻译结果会显示在这里。"
 
 KIND_LABEL_EXACT = "官方确认 · 词典精确匹配"
@@ -797,6 +798,8 @@ MANUSCRIPT_TRANSLATE_FAILED = "第 {index}/{total} 段翻译失败：{reason} �
 # A single-segment run writes its pieces only when the whole segment is done.
 MANUSCRIPT_TRANSLATE_SEGMENT_PAUSED = "翻译已暂停，这一段已译好 {done}/{total} 部分，尚未写入译文；继续翻译完成后一起写入。"
 MANUSCRIPT_TRANSLATE_SEGMENT_QUOTA = "服务暂时限额，翻译已暂停，这一段已译好 {done}/{total} 部分，尚未写入译文；稍后可以继续。"
+MANUSCRIPT_RETRANSLATE_FAILED = "重译失败：{reason} 原译文没有改动，可以重试。"
+MANUSCRIPT_TRANSLATE_SEGMENT_EMPTY_FAILED = "此段翻译失败：{reason} 可以重试。"
 MANUSCRIPT_TRANSLATE_SEGMENT_FAILED = "这一段第 {index}/{total} 部分翻译失败：{reason} 已译好的 {done} 部分已保留、尚未写入译文，可以重试。"
 MANUSCRIPT_TRANSLATE_CONTINUE = "继续翻译"
 MANUSCRIPT_TRANSLATE_RETRY = "重试"

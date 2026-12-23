@@ -7,6 +7,7 @@ async def translate_with_preview(client, capabilities, render, text, **options):
         parts = {}
 
         def preview(start, end, translated):
+            # Drafts (including shorter retries) and checked segments share one source span.
             parts[start, end] = translated
             render("".join(parts[key] for key in sorted(parts)))
 

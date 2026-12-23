@@ -310,15 +310,25 @@ class TranslationRunner:
         capabilities,
         text: str,
         *,
+        pair: Any,
+        completed: list[str],
+        leading: str,
         to: str,
         context: dict[str, Any] | None,
         include_prompt_references: bool,
     ) -> Any:
         show = getattr(self.host, "show_translation_preview", None)
+        prefix = None
 
         def render(value):
+            nonlocal prefix
             if run.generation == self.translate_generation and self.translation_basis_unchanged(run):
-                show(value)
+                # A request ends at a piece boundary, not necessarily at a document write.
+                if value is not None:
+                    start, end, left, right = self._target_range(run, pair)
+                    if prefix is None:
+                        prefix = left + "".join(completed) + leading
+                    show(value, start, end, prefix=prefix, suffix=right)
 
         options = {"include_prompt_references": True} if include_prompt_references else {}
         return await translate_with_preview(
@@ -1401,6 +1411,7 @@ class TranslationRunner:
                     run.tm_model_calls += 1
                     result = await self._call_translate(
                         run, capabilities, core,
+                        pair=pair, completed=translated_parts, leading=pair_source[piece.start:piece.core_start],
                         to=run.direction,
                         context=context,
                         include_prompt_references=want_prompt_refs,
@@ -1667,6 +1678,7 @@ class TranslationRunner:
                 )
                 result = await self._call_translate(
                     run, capabilities, core,
+                    pair=pair, completed=run.out, leading=text[piece.start:piece.core_start],
                     to=run.direction,
                     context=context,
                     include_prompt_references=want_prompt_refs,
@@ -1767,51 +1779,38 @@ class TranslationRunner:
             and payload["target"] == run.target
         )
 
-    def write_translation(self, run: Translation, added: str, pair: Any = None) -> bool:
+    @staticmethod
+    def _target_range(run: Translation, pair: Any) -> tuple[int, int, str, str]:
+        """The same replacement span and separators for a draft and its final write."""
         target = run.target
-        payload = self._edits.payload
-        current_alignments = payload["alignments"]
-        source = payload["source"]
         if pair is None:
             if run.append_start is not None and not run.written:
-                inserted = run.append_prefix + added
-                changed = target[:run.append_start] + inserted
-                edit = ("target", run.append_start, len(target), len(inserted))
-            else:
-                start = len(target) if run.written else 0
-                changed = (target if run.written else "") + added
-                edit = ("target", start, len(target), len(added))
-            remap = AlignmentRemap(None if current_alignments is None else [])
-        elif run.retranslate:
-            start, end = pair.target.core_start, pair.target.core_end
-            changed = target[:start] + added + target[end:]
-            edit = ("target", start, end, len(added))
-            remap = remap_splice(current_alignments, "target", source, changed, start, end, len(added))
+                return run.append_start, len(target), run.append_prefix, ""
+            return len(target) if run.written else 0, len(target), "", ""
+        position = pair.target.core_start
+        if run.retranslate:
+            return position, pair.target.core_end, "", ""
+        left = "\n\n" if position > 0 and target[position - 1] not in WHITESPACE else ""
+        right = "\n\n" if position < len(target) and target[position] not in WHITESPACE else ""
+        return position, position, left, right
+
+    def write_translation(self, run: Translation, added: str, pair: Any = None) -> bool:
+        start, end, left, right = self._target_range(run, pair)
+        inserted = left + added + right
+        changed = run.target[:start] + inserted + run.target[end:]
+        edit = ("target", start, end, len(inserted))
+        payload = self._edits.payload
+        alignments = payload["alignments"]
+        if pair is None:
+            remap = AlignmentRemap(None if alignments is None else [])
+        elif run.retranslate or not added:
+            remap = remap_splice(alignments, "target", payload["source"], changed, start, end, len(inserted))
         else:
-            position = pair.target.core_start
-            left = "\n\n" if position > 0 and target[position - 1] not in WHITESPACE else ""
-            right = "\n\n" if position < len(target) and target[position] not in WHITESPACE else ""
-            inserted = left + added + right
-            changed = target[:position] + inserted + target[position:]
-            edit = ("target", position, position, len(inserted))
-            fill_start = position + len(left)
-            fill_end = fill_start + len(added)
-            if fill_end > fill_start:
-                remap = remap_for_target_fill(
-                    current_alignments,
-                    source,
-                    changed,
-                    pair.source.start,
-                    pair.source.end,
-                    position,
-                    fill_start,
-                    fill_end,
-                    len(inserted),
-                )
-            else:
-                remap = remap_splice(
-                    current_alignments, "target", source, changed, position, position, len(inserted)
-                )
+            fill_start = start + len(left)
+            remap = remap_for_target_fill(
+                alignments, payload["source"], changed, pair.source.start, pair.source.end,
+                start, fill_start, fill_start + len(added), len(inserted),
+            )
         return self.host.apply_target_write(changed, edit, remap=remap)
 
     def translation_stopped(
@@ -1822,9 +1821,6 @@ class TranslationRunner:
         *,
         quota: bool = False,
     ) -> None:
-        interrupt = getattr(self.host, "interrupt_translation_preview", None)
-        if interrupt:
-            interrupt()
         if run is None:
             self.translate_task = None
             self.provenance_task = None
@@ -1834,6 +1830,9 @@ class TranslationRunner:
             self._translation_ui()
             return
         self.translate_task = None
+        show = getattr(self.host, "show_translation_preview", None)
+        if show:
+            show(None)
         if not self.translation_basis_unchanged(run):
             self.translate_run, self.translate_state = None, TRANSLATION_IDLE
             self.host.report_status(strings.MANUSCRIPT_TRANSLATE_CHANGED)
@@ -1853,7 +1852,11 @@ class TranslationRunner:
                     run.append_start = None
                     run.append_prefix = ""
             run.out = []
-        if state == "failed":
+        if state == "failed" and segment and not run.done:
+            template = (strings.MANUSCRIPT_RETRANSLATE_FAILED if run.retranslate
+                        else strings.MANUSCRIPT_TRANSLATE_SEGMENT_EMPTY_FAILED)
+            text = template.format(reason=reason)
+        elif state == "failed":
             text = (
                 strings.MANUSCRIPT_TRANSLATE_SEGMENT_FAILED if segment else strings.MANUSCRIPT_TRANSLATE_FAILED
             ).format(index=run.done + 1, total=run.count, done=run.done, reason=reason)
