@@ -65,12 +65,12 @@ runs:
         sparse-checkout: ${{ steps.pins.outputs.web_dir }}
     - name: Install uv
       shell: bash
-      run: python -m pip install uv==0.11.3
+      run: python -m pip install uv==0.14.0
     - uses: actions/cache@v6
       if: inputs.use-cache == 'true'
       with:
         path: ${{ runner.temp }}/uv-cache
-        key: ${{ runner.os }}-uv-0.11.3-${{ hashFiles('uv.lock') }}
+        key: ${{ runner.os }}-uv-0.14.0-${{ hashFiles('uv.lock') }}
     - name: Sync dependencies
       shell: bash
       env:
@@ -81,11 +81,12 @@ runs:
         set -euo pipefail
         if [ "$USE_CACHE" = "true" ]; then
           # shellcheck disable=SC2086
-          uv sync --locked --python 3.12 $EXTRAS
+          uv sync --locked --managed-python --python 3.12.16 $EXTRAS
         else
           # shellcheck disable=SC2086
-          uv sync --locked --no-cache --python 3.12 $EXTRAS
+          uv sync --locked --no-cache --managed-python --python 3.12.16 $EXTRAS
         fi
+        .venv/Scripts/python.exe -c 'import ssl, sys; print(sys.version, ssl.OPENSSL_VERSION)'
     - name: Install verified Core wheels
       if: inputs.core-wheel-dir != ''
       shell: bash

@@ -506,6 +506,7 @@ class CoreManager:
         self._startup_timeout = startup_timeout
         self._shutdown_timeout = shutdown_timeout
         self._on_exit = on_exit
+        self.first_spawn = asyncio.Event()
         self._process: asyncio.subprocess.Process | None = None
         self._client: ApiClient | None = None
         self._handshake: CoreHandshake | None = None
@@ -738,6 +739,7 @@ class CoreManager:
         if self._provider_preset:
             bootstrap["provider_preset"] = self._provider_preset
         await self._write_bootstrap(process, bootstrap)
+        self.first_spawn.set()
 
     @staticmethod
     async def _write_bootstrap(

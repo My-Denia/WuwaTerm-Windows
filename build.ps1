@@ -36,7 +36,7 @@ if (-not (Test-Path $VenvPython)) {
     Write-Error @"
 Client virtual environment not found at: $VenvPython
 Create it first, from the product directory:
-  uv sync --locked --python 3.12 --extra dev --extra build
+  uv sync --locked --managed-python --python 3.12.16 --extra dev --extra build
 Then download and install the Core and native kernel wheels pinned by core-lock.json (see README.md).
 "@
     exit 1

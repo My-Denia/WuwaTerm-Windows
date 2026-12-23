@@ -13,6 +13,7 @@ import dataclasses
 import inspect
 import os
 from collections.abc import Callable
+from pathlib import Path
 
 from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
@@ -196,16 +197,42 @@ class _WindowBootstrapBridge(QObject):
 
 
 class MainWindow(QMainWindow):
+    @classmethod
+    async def launch(cls, config: ClientConfig, *, data_dir: Path | None = None) -> MainWindow:
+        """Let the local process initialize while Qt constructs the workbench."""
+        if not config.is_direct_mode:
+            return cls(config)
+        feed = create_dictionary_service(config, data_dir=data_dir)
+        client = create_api_client(config, bootstrap=feed)
+        assert isinstance(client, ManagedClient)
+        startup = client.start_background()
+        # Wait only for the stdin handoff, never the handshake. A slow
+        # credential store or spawn must not hold back the local editor.
+        spawned = asyncio.create_task(client.manager.first_spawn.wait())
+        try:
+            await asyncio.wait((startup, spawned), timeout=0.1, return_when=asyncio.FIRST_COMPLETED)
+            window = cls(config, starting_client=client)
+            window._track_closing_task(startup)
+            return window
+        except BaseException:
+            await client.aclose()
+            raise
+        finally:
+            spawned.cancel()
+
     def __init__(
         self,
         config: ClientConfig | None = None,
         parent: QWidget | None = None,
         *,
         dictionary_bootstrap: ManagedDictionary | None = None,
+        starting_client: ManagedClient | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(strings.APP_TITLE)
         self.config = config if config is not None else ClientConfig.load()
+        if starting_client is not None:
+            dictionary_bootstrap = starting_client.bootstrap
         self.dictionary_bootstrap = (
             dictionary_bootstrap
             if dictionary_bootstrap is not None
@@ -226,7 +253,7 @@ class MainWindow(QMainWindow):
         self._last_dictionary_knowledge_ready: bool = (
             self.dictionary_bootstrap.snapshot().knowledge_ready
         )
-        self.api_client = create_api_client(
+        self.api_client = starting_client or create_api_client(
             self.config, bootstrap=self.dictionary_bootstrap
         )
         if self.api_client.current_origin is not None:
@@ -419,16 +446,17 @@ class MainWindow(QMainWindow):
         self.show_page(PAGE_MANUSCRIPT)
         self._refresh_endpoint_state()
         self._fit_to_workspace()
-        self._start_managed_client()
+        if starting_client is None:
+            self._start_managed_client()
         self._schedule_initial_meta_refresh()
 
     def _start_managed_client(self) -> None:
         if isinstance(self.api_client, ManagedClient):
             try:
-                loop = asyncio.get_running_loop()
+                asyncio.get_running_loop()
             except RuntimeError:
                 return
-            self._track_closing_task(loop.create_task(self.api_client.start()))
+            self._track_closing_task(self.api_client.start_background())
 
     # -- construction ------------------------------------------------------
 

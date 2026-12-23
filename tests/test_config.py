@@ -230,7 +230,7 @@ def test_default_translate_timeout_exceeds_core_request_budget() -> None:
     assert DEFAULT_TRANSLATE_TIMEOUT_SECONDS == 100.0
 
 
-# -- mode and direct-mode model settings (embedded Core) -------------------
+# -- mode and direct-mode model settings (managed Core) --------------------
 
 
 def test_an_old_file_with_an_address_is_migrated_to_remote(tmp_path) -> None:
