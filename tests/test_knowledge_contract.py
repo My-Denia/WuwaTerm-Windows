@@ -405,18 +405,9 @@ def test_lock_eligible_true_is_rejected_in_wire_and_model() -> None:
         knowledge.KnowledgeQueryResponse.from_json(payload, query="今汐")
 
     with pytest.raises(ValueError, match="lock_eligible"):
-        knowledge.KnowledgeHit(
-            entity_id="ent-1",
-            source_surface="今汐",
-            zh="今汐",
-            en="Jinhsi",
-            entity_type="resonator",
-            trust_tier="official_authoritative",
-            retrieval_channel="lexical_alias",
-            score=1.0,
-            context_gloss="",
-            lock_eligible=True,  # type: ignore[arg-type]
-        )
+        from dataclasses import replace
+
+        replace(knowledge.KnowledgeHit.from_json(_k1_hit()), lock_eligible=True)
 
 
 # -- retrieval_mode rejects hybrid -----------------------------------------

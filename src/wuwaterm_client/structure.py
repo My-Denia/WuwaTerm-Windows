@@ -1,6 +1,6 @@
 """Layer 1 of the layered review: deterministic structure checks.
 
-Core ``POST /v1/structure-checks`` (``structure-check-v1``, ADR 0022) checks
+The local kernel (``structure-check-v1``, ADR 0022) checks
 paired segments for an empty target, numbers, placeholders and markup tags, and
 paragraph and line layout. No model is called and the same texts always give
 the same findings. This module holds the wire rules (strict request and
@@ -628,8 +628,5 @@ def verify_native_structure_check() -> None:
         "check_version": STRUCTURE_CHECK_VERSION,
         "segments": [{"segment_id": "s0", "source": "价格 100", "target": "Price"}],
     })
-    if (
-        response is None
-        or [f["rule_id"] for f in response["segments"][0]["findings"]] != ["number_missing"]
-    ):
+    if [f["rule_id"] for f in response["segments"][0]["findings"]] != ["number_missing"]:
         raise RuntimeError("_wuwaterm_text_kernel check_segments_batch self-check failed")

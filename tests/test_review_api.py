@@ -76,30 +76,6 @@ def test_review_sends_v2_basis_and_accepts_current_spans() -> None:
     }
 
 
-def test_review_v1_omits_v2_feature_and_matcher_headers() -> None:
-    seen = []
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
-        v1 = copy.deepcopy(report())
-        v1["rule_version"] = "review-v1"
-        del v1["matcher_revision"]
-        del v1["dictionary"]["revision"]
-        del v1["findings"][0]["candidates"][0]["candidate_id"]
-        return httpx.Response(200, json=v1)
-
-    async def scenario() -> None:
-        client = make_client(handler)
-        try:
-            await client.review_pair(SOURCE, TARGET, "en", review_version="review-v1")
-        finally:
-            await client.aclose()
-
-    asyncio.run(scenario())
-    assert "x-wuwaterm-matcher-basis" not in seen[0].headers
-    assert "x-wuwaterm-review-features" not in seen[0].headers
-
-
 def test_review_accepts_dense_128_findings_and_not_evaluated_reasons() -> None:
     dense_source = " ".join(f"椿{i:03d}" for i in range(128))
     dense_target = " ".join(f"Camellya{i:03d}" for i in range(128))

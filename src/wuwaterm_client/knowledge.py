@@ -157,10 +157,13 @@ _HIT_KEYS = frozenset(
         "score",
         "context_gloss",
         "lock_eligible",
+        "source_file",
+        "source_id",
+        "match_reason",
+        "contexts",
+        "relations",
     }
 )
-_K1_HIT_EXTRA_KEYS = frozenset({"source_file", "source_id", "match_reason", "contexts", "relations"})
-_K1_HIT_KEYS = _HIT_KEYS | _K1_HIT_EXTRA_KEYS
 _MATCH_REASON_KEYS = frozenset(
     {
         "primary_channel",
@@ -949,9 +952,9 @@ class KnowledgeHit:
     retrieval_channel: str
     score: float
     context_gloss: str
-    source_file: str | None = None
-    source_id: str | None = None
-    match_reason: KnowledgeMatchReason | None = None
+    source_file: str
+    source_id: str
+    match_reason: KnowledgeMatchReason
     contexts: tuple[KnowledgeContext, ...] = ()
     relations: tuple[KnowledgeRelation, ...] = ()
     lock_eligible: Literal[False] = False
@@ -967,7 +970,7 @@ class KnowledgeHit:
         *,
         query_scalars: int | None = None,
     ) -> "KnowledgeHit":
-        obj = _require_exact_keys(data, _K1_HIT_KEYS, "hit")
+        obj = _require_exact_keys(data, _HIT_KEYS, "hit")
         if obj["lock_eligible"] is not False:
             raise ValueError("knowledge hit lock_eligible must be false")
         raw_score = obj["score"]
@@ -1015,9 +1018,9 @@ class KnowledgeQueryResponse:
     knowledge_revision: str
     mode_used: str
     hits: tuple[KnowledgeHit, ...]
+    source_provenance: KnowledgeSourceProvenance
     abstained: bool = False
     decision_reason: str = "matched"
-    source_provenance: KnowledgeSourceProvenance | None = None
 
     @classmethod
     def from_json(

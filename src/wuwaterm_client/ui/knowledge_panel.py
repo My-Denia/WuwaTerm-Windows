@@ -4,7 +4,7 @@ Implements the ADR 0025 lookup surface:
 * Submits explicit user-triggered queries with fixed ``mode="lexical"``.
 * Never auto-locks terms and never writes hits into manuscript files, local
   user glossaries, or translation memory.
-* Renders Core ``v0.17.0`` flat hits, Core ``main`` K1 evidence fields
+* Renders knowledge evidence fields
   (``source_provenance``, ``match_reason``, collapsible ``contexts`` and
   ``relations``), and Wave 1 abstention metadata (``abstained`` +
   ``decision_reason``).
@@ -206,68 +206,65 @@ class KnowledgeHitCard(QFrame):
                 gloss_layout.addWidget(self.gloss_toggle, 0, Qt.AlignmentFlag.AlignLeft)
             layout.addWidget(gloss_box)
 
-        # Match reason block (K1)
-        self.match_reason_frame: QFrame | None = None
-        if hit.match_reason is not None:
-            reason = hit.match_reason
-            mr_frame = QFrame(self)
-            mr_frame.setObjectName("knowledgeSubCard")
-            mr_layout = QVBoxLayout(mr_frame)
-            mr_layout.setContentsMargins(8, 6, 8, 6)
-            mr_layout.setSpacing(3)
-            mr_heading = _wrap_label(QLabel(strings.KNOWLEDGE_MATCH_REASON_HEADING, mr_frame))
-            mr_heading.setObjectName("captionText")
-            mr_layout.addWidget(mr_heading)
-            evidence_text = strings.KNOWLEDGE_EVIDENCE_KIND.get(reason.evidence_kind, reason.evidence_kind)
-            channels_text = strings.LIST_SEPARATOR.join(
-                strings.KNOWLEDGE_CHANNEL.get(ch, ch) for ch in reason.channels
+        reason = hit.match_reason
+        mr_frame = QFrame(self)
+        mr_frame.setObjectName("knowledgeSubCard")
+        mr_layout = QVBoxLayout(mr_frame)
+        mr_layout.setContentsMargins(8, 6, 8, 6)
+        mr_layout.setSpacing(3)
+        mr_heading = _wrap_label(QLabel(strings.KNOWLEDGE_MATCH_REASON_HEADING, mr_frame))
+        mr_heading.setObjectName("captionText")
+        mr_layout.addWidget(mr_heading)
+        evidence_text = strings.KNOWLEDGE_EVIDENCE_KIND.get(reason.evidence_kind, reason.evidence_kind)
+        channels_text = strings.LIST_SEPARATOR.join(
+            strings.KNOWLEDGE_CHANNEL.get(ch, ch) for ch in reason.channels
+        )
+        mr_summary = _wrap_label(
+            QLabel(
+                strings.KNOWLEDGE_MATCH_REASON_SUMMARY.format(
+                    evidence_kind=evidence_text,
+                    channels=channels_text,
+                ),
+                mr_frame,
             )
-            mr_summary = _wrap_label(
-                QLabel(
-                    strings.KNOWLEDGE_MATCH_REASON_SUMMARY.format(
-                        evidence_kind=evidence_text,
-                        channels=channels_text,
-                    ),
-                    mr_frame,
-                )
+        )
+        mr_summary.setObjectName("secondaryText")
+        mr_layout.addWidget(mr_summary)
+        if reason.matched_spans:
+            excerpts = dict.fromkeys(
+                query[span.start:span.end] for span in reason.matched_spans
+                if span.end <= len(query)
             )
-            mr_summary.setObjectName("secondaryText")
-            mr_layout.addWidget(mr_summary)
-            if reason.matched_spans:
-                excerpts = dict.fromkeys(
-                    query[span.start:span.end] for span in reason.matched_spans
-                    if span.end <= len(query)
-                )
-                if excerpts:
-                    matched = _wrap_label(QLabel(mr_frame))
-                    matched.setObjectName("findingTitle")
-                    matched.setText(strings.KNOWLEDGE_MATCH_TEXT.format(
-                        text=strings.LIST_SEPARATOR.join(excerpts)
-                    ))
-                    mr_layout.addWidget(matched)
-                spans_text = strings.LIST_SEPARATOR.join(
-                    strings.KNOWLEDGE_MATCH_SPAN_ITEM.format(start=span.start, end=span.end)
-                    for span in reason.matched_spans
-                )
-                positions = strings.KNOWLEDGE_MATCH_SPANS.format(spans=spans_text)
-                if excerpts:
-                    matched.setToolTip(positions)
-                else:
-                    spans_label = _wrap_label(QLabel(positions, mr_frame))
-                    spans_label.setObjectName("captionText")
-                    mr_layout.addWidget(spans_label)
-            graph_text = (
-                strings.KNOWLEDGE_MATCH_GRAPH_YES.format(
-                    anchors=strings.LIST_SEPARATOR.join(reason.anchor_entity_ids)
-                )
-                if reason.graph_boosted
-                else strings.KNOWLEDGE_MATCH_GRAPH_NO
+            if excerpts:
+                matched = _wrap_label(QLabel(mr_frame))
+                matched.setObjectName("findingTitle")
+                matched.setText(strings.KNOWLEDGE_MATCH_TEXT.format(
+                    text=strings.LIST_SEPARATOR.join(excerpts)
+                ))
+                mr_layout.addWidget(matched)
+            spans_text = strings.LIST_SEPARATOR.join(
+                strings.KNOWLEDGE_MATCH_SPAN_ITEM.format(start=span.start, end=span.end)
+                for span in reason.matched_spans
             )
-            graph_label = _wrap_label(QLabel(graph_text, mr_frame))
-            graph_label.setObjectName("captionText")
-            mr_layout.addWidget(graph_label)
-            self.match_reason_frame = mr_frame
-            layout.addWidget(mr_frame)
+            positions = strings.KNOWLEDGE_MATCH_SPANS.format(spans=spans_text)
+            if excerpts:
+                matched.setToolTip(positions)
+            else:
+                spans_label = _wrap_label(QLabel(positions, mr_frame))
+                spans_label.setObjectName("captionText")
+                mr_layout.addWidget(spans_label)
+        graph_text = (
+            strings.KNOWLEDGE_MATCH_GRAPH_YES.format(
+                anchors=strings.LIST_SEPARATOR.join(reason.anchor_entity_ids)
+            )
+            if reason.graph_boosted
+            else strings.KNOWLEDGE_MATCH_GRAPH_NO
+        )
+        graph_label = _wrap_label(QLabel(graph_text, mr_frame))
+        graph_label.setObjectName("captionText")
+        mr_layout.addWidget(graph_label)
+        self.match_reason_frame = mr_frame
+        layout.addWidget(mr_frame)
 
         # Collapsible contexts (K1)
         self.contexts_toggle: QPushButton | None = None
@@ -787,19 +784,16 @@ class KnowledgePanel(QFrame):
             )
         )
         self.provenance_rev_label.setToolTip(response.knowledge_revision)
-        if response.source_provenance is None:
-            self.provenance_detail_label.setText(strings.KNOWLEDGE_PROVENANCE_LEGACY_NOTE)
-        else:
-            prov = response.source_provenance
-            none_text = strings.KNOWLEDGE_PROVENANCE_NOT_PROVIDED
-            self.provenance_detail_label.setText(
-                strings.KNOWLEDGE_PROVENANCE_DETAILS.format(
-                    game=prov.source_game_version or none_text,
-                    commit=_short_revision(prov.source_commit),
-                    terms_rev=_short_revision(prov.terms_db_revision),
-                )
+        prov = response.source_provenance
+        none_text = strings.KNOWLEDGE_PROVENANCE_NOT_PROVIDED
+        self.provenance_detail_label.setText(
+            strings.KNOWLEDGE_PROVENANCE_DETAILS.format(
+                game=prov.source_game_version or none_text,
+                commit=_short_revision(prov.source_commit),
+                terms_rev=_short_revision(prov.terms_db_revision),
             )
-            self.provenance_detail_label.setToolTip(prov.terms_db_revision)
+        )
+        self.provenance_detail_label.setToolTip(prov.terms_db_revision)
         self.request_id_label.setText(
             strings.REQUEST_ID_LABEL.format(request_id=response.request_id)
         )

@@ -975,17 +975,16 @@ MANUSCRIPT_NOT_EVALUATED_UNKNOWN = "未评估原因：{reason}"
 # Layer 1 is deterministic and never saved; layer 2 is the experimental model
 # review; layer 3 is a reserved place that sends and stores nothing.
 MANUSCRIPT_LAYERS_TITLE = "快速核查"
-MANUSCRIPT_L1_TITLE = "格式与结构核查（本机优先、不改稿件）"
+MANUSCRIPT_L1_TITLE = "格式与结构核查（本机核查、不改稿件）"
 MANUSCRIPT_L1_NOTE = "逐段检查空译文、数字、占位符与标签、段落和换行；某段改动后，这一段的结果随即失效。"
 MANUSCRIPT_L1_NOTE_DETAIL = (
-    "确定性结构核查（优先在本机核查，离线可用且不消耗审校额度；仅当本机内核缺少批量核查功能时才按需向服务分批核查当前稿件中符合条件的各段，不调用模型）："
+    "确定性结构核查（在本机分批核查当前稿件中符合条件的各段，离线可用，不调用模型或消耗审校额度）："
     "逐段检查空译文、数字、占位符与标签、段落和换行。同样的文本每次得到同样的结果。"
     "结果只在本次打开时显示，不写入稿件文件、导出或撤销历史；某段文本改动后，这一段的结果随即失效。"
 )
 MANUSCRIPT_L1_RUN = "运行格式核查（{count} 段）"
 MANUSCRIPT_L1_RERUN = "重新核查（{count} 段）"
 MANUSCRIPT_L1_RUNNING = "正在核查…"
-MANUSCRIPT_L1_COST = "每批最多 64 段，每批计 1 次审校额度；这次共 {count} 批。"
 MANUSCRIPT_L1_NOT_RUN = "尚未核查。"
 MANUSCRIPT_L1_CLEAN = "已核查 {checked} 段，没有发现格式与数字问题。"
 MANUSCRIPT_L1_SUMMARY = "已核查 {checked} 段：{segments} 段有问题，共 {count} 条。"
@@ -1524,8 +1523,7 @@ TM_PANEL_CHECK_SKIPPED = "有 {n} 段原文为空或超过 {max} 字，未查询
 TM_PANEL_CHECK_FILL = "按可信复用填入 {n} 段空译文（可撤销）"
 TM_PANEL_CHECK_FILLED = "已按可信复用填入 {n} 段空译文；Ctrl+Z 可以撤销。"
 TM_PANEL_CHECK_FILLED_CHECKING = "已按可信复用填入 {n} 段空译文；正在自动运行格式与数字核查。可以撤销。"
-TM_PANEL_CHECK_FILLED_OFFLINE = "已按可信复用填入 {n} 段空译文；当前未连接服务，请连线后运行格式与数字核查。可以撤销。"
-TM_PANEL_CHECK_FILLED_UNAVAILABLE = "已按可信复用填入 {n} 段空译文；当前服务不支持格式与数字核查。可以撤销。"
+TM_PANEL_CHECK_FILLED_UNAVAILABLE = "已按可信复用填入 {n} 段空译文；本机缺少格式与数字核查组件。可以撤销。"
 TM_PANEL_CHECK_NOTHING = "没有可以填入的段落：只填译文为空的段落，且只填上下文一致且版本已核验的可信匹配。"
 # After a segment is confirmed into translation memory, one clean word-level
 # change in the person's edit is offered for the personal termbase here. The
@@ -1544,8 +1542,8 @@ MANUSCRIPT_TRANSLATE_TM_SUMMARY = "增量翻译完成：记忆复用 {reused}/{t
 MANUSCRIPT_TRANSLATE_TM_SUMMARY_NO_SAVING = "增量翻译完成：已从记忆复用 {reused}/{total} 段，其余 {translated} 段分 {actual} 次发送（未减少模型请求数，基线 {baseline} 次；词库 {revision}）。{l1_note}{tail_note}"
 MANUSCRIPT_TRANSLATE_TM_ALL_REUSED = "已从记忆可信复用全部 {reused} 段（{baseline}→0 次模型请求，节省 100% 请求；词库 {revision}）。{l1_note}{tail_note}"
 MANUSCRIPT_TRANSLATE_TM_L1_RUNNING = "正在运行格式与数字核查。"
-MANUSCRIPT_TRANSLATE_TM_L1_OFFLINE = "当前未连接服务，请连线后运行格式与数字核查。"
-MANUSCRIPT_TRANSLATE_TM_L1_UNAVAILABLE = "当前服务不支持格式与数字核查。"
+MANUSCRIPT_TRANSLATE_TM_L1_OFFLINE = "本机缺少格式与数字核查组件。"
+MANUSCRIPT_TRANSLATE_TM_L1_UNAVAILABLE = "本机缺少格式与数字核查组件。"
 MANUSCRIPT_TRANSLATE_TM_MISMATCH_NOTE = " 另有 {count} 段因两侧段落或句数不一致需手动切分。"
 MANUSCRIPT_TRANSLATE_TM_PENDING_NOTE = " 另有 {count} 段待处理。"
 
@@ -1634,7 +1632,6 @@ KNOWLEDGE_COPY_ZH = "复制中文"
 KNOWLEDGE_COPY_EN = "复制英文"
 KNOWLEDGE_COPY_PAIR = "复制词对"
 KNOWLEDGE_PROVENANCE_HEADING = "来源版本"
-KNOWLEDGE_PROVENANCE_LEGACY_NOTE = "旧版服务响应未返回来源版本明细，仅列出知识库修订号。"
 KNOWLEDGE_PROVENANCE_KNOWLEDGE_REV = "知识库修订：{rev}"
 KNOWLEDGE_PROVENANCE_DETAILS = "游戏版本：{game} · 提交：{commit} · 词库修订：{terms_rev}"
 KNOWLEDGE_PROVENANCE_NOT_PROVIDED = "未提供"

@@ -380,7 +380,7 @@ class DictionaryIdentityResult:
 
 
 def _review_report(
-    data: Any, source: str, target: str, *, review_version: str = "review-v2", ambiguous: bool = False,
+    data: Any, source: str, target: str, *, ambiguous: bool = False,
 ) -> ReviewReport:
     """Accept a report only for the exact text and locations submitted.
 
@@ -389,18 +389,17 @@ def _review_report(
     An ``ambiguous_mention`` finding is accepted only when the request asked
     for ``ambiguous-mention-v1`` (``ambiguous``).
     """
-    v2 = review_version == "review-v2"
-    if not valid_report(data, source, target, v4=v2, v5=v2 and ambiguous):
+    if not valid_report(data, source, target, v4=True, v5=ambiguous):
         raise ValueError("review is not a supported report")
     for side, text in (("source", source), ("target", target)):
         revision = hashlib.sha256(text.encode("utf-8")).hexdigest()
         if data[f"{side}_revision"] != revision:
             raise ValueError(f"{side} revision does not match")
-    if data["rule_version"] != review_version:
+    if data["rule_version"] != "review-v2":
         raise ValueError("unexpected review version")
     # The v2 matcher basis is essential to bind a report to the algorithm
     # that produced it, and the requested capability guarantees this field.
-    if v2 and "matcher_revision" not in data:
+    if "matcher_revision" not in data:
         raise ValueError("missing matcher revision")
     return data
 
@@ -1030,7 +1029,6 @@ class ApiClient:
         alignments: list[dict[str, Any]] | None = None,
         resolutions: list[dict[str, Any]] | None = None,
         resolution_context: dict[str, str] | None = None,
-        review_version: str = "review-v2",
         features: Any = (),
     ) -> ReviewReport:
         """One term check. ``resolutions`` and ``resolution_context`` go out
@@ -1042,21 +1040,20 @@ class ApiClient:
             raise ValueError("resolutions need a resolution_context")
         body: dict[str, Any] = {
             "source": source, "target": target, "direction": direction,
-            "review_version": review_version,
+            "review_version": "review-v2",
         }
         if alignments is not None:
             body["alignments"] = alignments
         if resolutions:
             body["resolutions"] = list(resolutions)
             body["resolution_context"] = resolution_context
-        v2 = review_version == "review-v2"
-        ambiguous = v2 and REVIEW_FEATURE_AMBIGUOUS_MENTION in tuple(features or ())
-        extra_headers = {"X-WuwaTerm-Review-Features": review_feature_header(features)} if v2 else None
+        ambiguous = REVIEW_FEATURE_AMBIGUOUS_MENTION in tuple(features or ())
+        extra_headers = {"X-WuwaTerm-Review-Features": review_feature_header(features)}
         response = await self._request(
-            "POST", "/v1/reviews", json=body, matcher_basis=v2, headers=extra_headers,
+            "POST", "/v1/reviews", json=body, matcher_basis=True, headers=extra_headers,
         )
         return self._parsed(
-            lambda data: _review_report(data, source, target, review_version=review_version, ambiguous=ambiguous),
+            lambda data: _review_report(data, source, target, ambiguous=ambiguous),
             self._json(response),
         )
 
