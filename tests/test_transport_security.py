@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import ssl
+import threading
 
 import httpx
 import pytest
@@ -190,49 +191,50 @@ def test_a_stored_configuration_can_never_carry_a_refused_address(tmp_path) -> N
         _close(client)
 
 
-def test_certificate_verification_is_on_for_the_client_it_actually_builds(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Inspect the real SSL context built for the normal HTTPX transport."""
+def test_loopback_skips_ca_and_switching_to_https_verifies_off_thread(monkeypatch):
+    from wuwaterm_client import api
+
+    monkeypatch.setattr(api, "_tls_context", None)
     original = ssl.create_default_context
-    contexts: list[ssl.SSLContext] = []
+    loads = []
+    contexts = []
+    init = httpx.AsyncHTTPTransport.__init__
 
     def record_context(*args, **kwargs):
-        context = original(*args, **kwargs)
-        contexts.append(context)
-        return context
+        loads.append(threading.get_ident())
+        return original(*args, **kwargs)
+
+    def record_pool(self, **kwargs):
+        assert kwargs["trust_env"] is False
+        contexts.append(kwargs["verify"])
+        init(self, **kwargs)
+
+    async def respond(self, request):
+        return httpx.Response(200)
 
     monkeypatch.setattr(ssl, "create_default_context", record_context)
-    client = ApiClient("https://api.example.com", token_provider=lambda: None)
-    try:
-        assert contexts
-        assert all(context.verify_mode is ssl.CERT_REQUIRED for context in contexts)
-        assert all(context.check_hostname for context in contexts)
-    finally:
-        _close(client)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "__init__", record_pool)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
 
+    async def exercise():
+        client = ApiClient(LOOPBACK, token_provider=lambda: "example-token")
+        other = ApiClient("https://other.example", token_provider=lambda: "example-token")
+        try:
+            assert not client._client.trust_env and not client._client.follow_redirects
+            await client._request("GET", "/v1/meta")
+            assert not loads
+            client.update_base_url("https://api.example.com")
+            await asyncio.gather(*(c._request("GET", "/v1/meta") for c in (client, other)))
+            assert len(loads) == 1 and loads[0] != threading.get_ident()
+            assert len(contexts) == 3 and contexts[1] is contexts[2]
+            assert contexts[1].get_ca_certs()
+            assert contexts[1].verify_mode == ssl.CERT_REQUIRED
+            assert contexts[1].check_hostname
+        finally:
+            await client.aclose()
+            await other.aclose()
 
-def test_the_client_asks_for_verification_explicitly() -> None:
-    """The httpx default is verification, and this pins that the client does
-    not rely on that default staying what it is today."""
-    recorded: dict[str, object] = {}
-    original = httpx.AsyncClient
-
-    class _Recording(original):  # type: ignore[misc, valid-type]
-        def __init__(self, *args, **kwargs):
-            recorded.update(kwargs)
-            super().__init__(*args, **kwargs)
-
-    httpx.AsyncClient = _Recording  # type: ignore[misc]
-    try:
-        client = ApiClient("https://api.example.com", token_provider=lambda: None)
-    finally:
-        httpx.AsyncClient = original  # type: ignore[misc]
-    _close(client)
-
-    assert recorded["verify"] is True
-    assert recorded["trust_env"] is False
-    assert recorded["transport"] is None
+    asyncio.run(exercise())
 
 
 def test_the_client_exposes_no_public_verification_toggle() -> None:

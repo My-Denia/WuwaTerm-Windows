@@ -206,6 +206,7 @@ class ManagedClient:
         self._applied = -1
         self._failed = -1
         self._configured = False
+        self._startup: asyncio.Task | None = None
         self.update_task: asyncio.Task | None = None
         self.waiters = 0
         self.cancel_requested = False
@@ -377,6 +378,11 @@ class ManagedClient:
         result = await self.manager.update_llm_config(**fields)
         return result["configured"]
 
+    def start_background(self) -> asyncio.Task:
+        if self._startup is None or self._startup.done():
+            self._startup = asyncio.create_task(self.start())
+        return self._startup
+
     async def start(self):
         with contextlib.suppress(ClientError):
             await self.connect(refresh_model=True)
@@ -468,6 +474,11 @@ class ManagedClient:
 
     async def aclose(self):
         self.detach()
+        # A window closed during launch must not wait for a silent child's
+        # handshake deadline. CoreManager.start reaps on cancellation.
+        if self._startup is not None and not self._startup.done():
+            self._startup.cancel()
+            await asyncio.gather(self._startup, return_exceptions=True)
         if self.update_task is not None:
             self.update_task.cancel()
             await asyncio.gather(self.update_task, return_exceptions=True)

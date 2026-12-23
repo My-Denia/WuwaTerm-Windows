@@ -162,10 +162,12 @@ async def _default_test_llm_connection(
         "Accept": "application/json",
     }
     try:
+        # Match Core's environment/system proxy selection for model requests.
+        context = await asyncio.to_thread(httpx.create_ssl_context)
         async with httpx.AsyncClient(
             timeout=15.0,
             follow_redirects=False,
-            verify=True,
+            verify=context,
             transport=_test_transport,
         ) as client:
             response = await client.get(f"{root}/models", headers=headers)

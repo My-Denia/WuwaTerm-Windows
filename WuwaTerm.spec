@@ -192,7 +192,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=SOURCE_ONLY,
+    excludes=[*SOURCE_ONLY, "setuptools"],
     noarchive=False,
     cipher=block_cipher,
 )
