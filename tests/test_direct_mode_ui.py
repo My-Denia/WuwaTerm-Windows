@@ -524,10 +524,13 @@ def test_knowledge_build_failure_keeps_direct_terms_usable(
 
 
 def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_update(
-    qapp, tmp_path, monkeypatch, managed_core, memory_vault
+    qapp, tmp_path, monkeypatch, managed_core, memory_vault, preserve_theme
 ):
     from PySide6.QtCore import QPoint, Qt
-    from wuwaterm_client import core_updates
+    from PySide6.QtWidgets import QPushButton
+    from wuwaterm_client import core_updates, theme
+
+    theme.apply_theme(qapp, "light")
 
     runtime = core_updates.RuntimeChoice(None, None, "source")
     monkeypatch.setattr(core_updates, "session_runtime", lambda: runtime)
@@ -542,14 +545,18 @@ def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_updat
                          source_game_version=None, pinned_commit=None))
     window.show_page(main_window_module.PAGE_TERMS)
     assert window.terms_view.empty_card._subtitle.text() == strings.DICTIONARY_PEER_PREPARING
+    assert any(button.text() == strings.ACTION_OPEN_DICTIONARY_SETTINGS
+               for button in window.terms_view.empty_card.findChildren(QPushButton))
+    assert window.manuscript_view._dictionary_hint()[1] == strings.ACTION_OPEN_DICTIONARY_SETTINGS
     managed_core.data_status = busy
     feed.publish(busy)
     dialog = window._new_settings_dialog()
     try:
         assert window._dictionary_facts()[0] == strings.STATUS_BAR_LOCAL_DICT_READY
         dialog._select_category(3)
-        dialog.resize(600, 420)
         dialog.show()
+        qapp.processEvents()
+        dialog.resize(600, 420)
         for index in (3, 0, 1, 2, 3):
             dialog._select_category(index)
             qapp.processEvents()
@@ -633,6 +640,7 @@ def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_updat
             async def adopt(*, on_status):
                 # Core continues to serve the old revision during the swap.
                 on_status(replace(busy, state=STATE_READY, error=None, updating=True))
+                assert window._dictionary_facts()[0] == strings.STATUS_BAR_LOCAL_DICT_READY
                 assert not window.global_banner.is_showing()
                 on_status(replace(_READY, revision="new", pinned_commit=published["pinned_commit"],
                                   source_game_version="4.0.0"))

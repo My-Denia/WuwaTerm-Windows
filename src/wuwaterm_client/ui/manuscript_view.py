@@ -1896,7 +1896,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _dictionary_hint(self) -> tuple[str, str | None]:
         snapshot = self._api_client.bootstrap.snapshot()
         if snapshot.waiting_for_peer:
-            return strings.DICTIONARY_PEER_PREPARING, None
+            return strings.DICTIONARY_PEER_PREPARING, strings.ACTION_OPEN_DICTIONARY_SETTINGS
         if snapshot.preparing:
             return strings.WORKBENCH_DIRECT_BOOTSTRAPPING, None
         if snapshot.state == STATE_ERROR:
@@ -1929,7 +1929,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._refresh_my_terms()
         if self.llm_hint_banner.message_text in (
             strings.MANUSCRIPT_PREPARE_DICTIONARY, strings.WORKBENCH_DIRECT_BOOTSTRAPPING,
-            strings.STATUS_BAR_LOCAL_DICT_ERROR,
+            strings.STATUS_BAR_LOCAL_DICT_ERROR, strings.DICTIONARY_PEER_PREPARING,
         ) and isinstance(self._api_client, DirectClient):
             if ready:
                 self.clear_llm_hint_banner()

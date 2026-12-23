@@ -74,8 +74,6 @@ from ..services.dictionary_bootstrap import (
     STATE_BUILDING_TERMS,
     STATE_DOWNLOADING,
     STATE_ERROR,
-    STATE_READY,
-    STATE_READY_TERMS_ONLY,
     BootstrapProgress,
     DictionaryImportError,
     DictionarySnapshot,
@@ -962,15 +960,11 @@ class MainWindow(QMainWindow):
                 return strings.STATUS_BAR_LOCAL_DICT_BUILDING_TERMS, tooltip
             if snap.state == STATE_BUILDING_KNOWLEDGE:
                 return strings.STATUS_BAR_LOCAL_DICT_BUILDING_KNOWLEDGE, tooltip
-            if snap.state == STATE_READY:
+            if snap.knowledge_ready:
                 return strings.STATUS_BAR_LOCAL_DICT_READY, tooltip
-            if snap.state == STATE_READY_TERMS_ONLY:
+            if snap.terms_ready:
                 return strings.STATUS_BAR_LOCAL_DICT_TERMS_ONLY, tooltip
             if snap.state == STATE_ERROR:
-                if snap.knowledge_ready:
-                    return strings.STATUS_BAR_LOCAL_DICT_READY, tooltip
-                if snap.terms_ready:
-                    return strings.STATUS_BAR_LOCAL_DICT_TERMS_ONLY, tooltip
                 return strings.STATUS_BAR_LOCAL_DICT_ERROR, tooltip
             return strings.STATUS_BAR_LOCAL_DICT_UNREADY, tooltip
 

@@ -184,7 +184,7 @@ class SettingsDialog(QDialog):
         # lists user-memory-context-v1.
         memory_card, memory_layout = _card(strings.SETTINGS_MEMORY_TITLE, self)
         self.memory_send_check = QCheckBox(
-            strings.SETTINGS_USER_MEMORY_SEND_LABEL, memory_card
+            strings.USER_MEMORY_SEND_TOGGLE, memory_card
         )
         self.memory_send_check.setChecked(config.send_user_memory_references)
         self.memory_send_check.setToolTip(strings.USER_MEMORY_SEND_TOOLTIP)
@@ -446,7 +446,7 @@ class SettingsDialog(QDialog):
         dict_actions.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         dict_actions.setVerticalSpacing(8)
         dict_actions.setHorizontalSpacing(0)
-        primary_buttons = QWidget(dictionary_card)
+        primary_buttons = QFrame(dictionary_card)
         primary = QHBoxLayout(primary_buttons)
         primary.setContentsMargins(0, 0, 8, 0)
         primary.addWidget(self.update_dictionary_button)
@@ -693,7 +693,7 @@ class SettingsDialog(QDialog):
         required = (self.category_sidebar.sizeHint().width() + self._body.spacing()
                     + widest
                     + self.scroll_area.verticalScrollBar().sizeHint().width())
-        compact = self.width() < max(560, required + margins.left() + margins.right())
+        compact = self.width() < required + margins.left() + margins.right()
         self.category_sidebar.setVisible(not compact)
         self.category_combo.setVisible(compact)
 
@@ -1091,6 +1091,9 @@ class SettingsDialog(QDialog):
         ok, mirror_prefix = self._validate_mirror_prefix()
         if not ok:
             return
+        # Disabling the focused action otherwise tabs into the mirror field
+        # and scrolls the retry controls out of view on small windows.
+        self.scroll_area.setFocus(Qt.FocusReason.OtherFocusReason)
         self.dictionaryUpdateRequested.emit()
         self.dictionary_banner.clear()
         self.dictionary_progress.start()
