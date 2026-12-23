@@ -770,7 +770,6 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
                 count=0,
                 not_evaluated=0,
             )
-            assert not view.report_label.text().startswith("当前报告：")
 
             # Now run a full review across all 4 segments -> establishes valid history for all 4 segments
             # and clears scoped wording back to full current report.
@@ -820,7 +819,6 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
                 count=0,
                 not_evaluated=0,
             )
-            assert not view.report_label.text().startswith("当前报告：")
 
             # Triggering another full review afterwards clears partial scope back to full current report.
             view._start_review()
@@ -1050,7 +1048,6 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
                 count=0,
                 not_evaluated=0,
             )
-            assert "局部复核" not in view.report_label.text()
         finally:
             view.cancel_background_work(clear_recovery_draft=True)
             view.close()

@@ -700,9 +700,6 @@ def test_a_segment_jump_shows_the_start_of_a_segment_taller_than_the_editor(qapp
     view.close()
 
 
-WAITING = "等待此段核对后生效"  # the Web's ``choiceWaiting`` (lib/semantic-messages.ts)
-
-
 def choice_labels(view: ManuscriptView, index: int) -> tuple[str, list[str]]:
     """Segment ``index``'s row in the segment list and its choice rows, freshly rendered."""
     view._refresh_derived()
@@ -729,8 +726,10 @@ def test_choices_of_a_pending_segment_wait_for_its_check_and_are_not_raised_for_
             record = view._payload["segments"][1]
             assert record["status"] == "pending" and [c["confirmed"] for c in record["choices"]] == confirmed
             row, items = choice_labels(view, 1)
-            assert WAITING in row and "待重新确认" not in row
-            assert items == [f"甲术 · {view._describe_choice(record['choices'][0])}（{WAITING}）"]
+            assert strings.MANUSCRIPT_SEGMENT_WAITING_MARK in row and "待重新确认" not in row
+            assert items == [strings.MANUSCRIPT_SEGMENT_CHOICE_WAITING.format(
+                text="甲术", choice=view._describe_choice(record["choices"][0]),
+            )]
             view.segment_choices.setCurrentRow(0)
             assert not view.segment_choice_action.isEnabled()
 
@@ -741,7 +740,7 @@ def test_choices_of_a_pending_segment_wait_for_its_check_and_are_not_raised_for_
         record = view._payload["segments"][1]
         assert record["status"] == "done" and [c["confirmed"] for c in record["choices"]] == [True]
         row, items = choice_labels(view, 1)
-        assert WAITING not in row and "待重新确认" not in row
+        assert strings.MANUSCRIPT_SEGMENT_WAITING_MARK not in row and "待重新确认" not in row
         assert items == [strings.MANUSCRIPT_SEGMENT_CHOICE_ITEM.format(
             text="甲术", choice=view._describe_choice(record["choices"][0]))]
     asyncio.run(scenario())
@@ -767,7 +766,8 @@ def test_an_unconfirmed_choice_of_a_checked_segment_still_asks_for_reconfirmatio
             assert statuses(view)[1] == status and record["status"] == "done"
             assert [c["confirmed"] for c in record["choices"]] == [False]
             row, items = choice_labels(view, 1)
-            assert strings.MANUSCRIPT_SEGMENT_RECONFIRM_MARK.format(count=1) in row and WAITING not in row
+            assert strings.MANUSCRIPT_SEGMENT_RECONFIRM_MARK.format(count=1) in row
+            assert strings.MANUSCRIPT_SEGMENT_WAITING_MARK not in row
             assert items == [strings.MANUSCRIPT_SEGMENT_CHOICE_UNCONFIRMED.format(
                 text="甲术", choice=view._describe_choice(record["choices"][0]))]
 

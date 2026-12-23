@@ -650,7 +650,7 @@ def test_target_inspection_reverses_lookup_but_preserves_glossary_direction(qapp
         assert "用户确认 · 今汐" in text and "官方确认" in text
         assert "知识库暂不可用" in text and "暂无双语语料" not in text
         assert dialog.findChild(QComboBox).count() == 1
-        next(b for b in dialog.findChildren(QPushButton) if b.text() == "加入个人术语表").click()
+        next(b for b in dialog.findChildren(QPushButton) if b.text() == strings.TERMBASE_PROMOTE_BUTTON).click()
         assert saved == [{"source": "今汐", "target": "Jinhsi", "direction": "en"}]
         await client.aclose()
 

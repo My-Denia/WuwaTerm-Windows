@@ -351,7 +351,7 @@ def test_full_import_edit_undo_save_review_and_endpoint_lifecycle(qapp, tmp_path
         view.open_document()
         assert view._payload == view._saved_payload == value
         assert view._report is None
-        assert "待核对" in view.history_label.text() and "历史报告" in view.history_label.text()
+        assert view.history_label.text() == strings.MANUSCRIPT_SAVED_DETAILS.format(choices=1, history=1)
         cursor = view.source_edit.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         cursor.insertText("!")
@@ -1174,7 +1174,7 @@ def test_delayed_review_cannot_leave_busy_state_or_overwrite_new_state(qapp, ope
         view._start_review()
         old_task = view._task
         await started.wait()
-        assert view._review_state == "reviewing" and "正在审校" in view.report_label.text()
+        assert view._review_state == "reviewing" and strings.MANUSCRIPT_REVIEWING in view.report_label.text()
         if operation == "edit":
             cursor = view.source_edit.textCursor()
             cursor.movePosition(QTextCursor.MoveOperation.End)
@@ -1200,7 +1200,7 @@ def test_delayed_review_cannot_leave_busy_state_or_overwrite_new_state(qapp, ope
             await view._task
             await asyncio.sleep(0)
             assert view._review_state == "current" and view._report["request_id"] == "new-request"
-        assert "正在审校" not in view.report_label.text()
+        assert strings.MANUSCRIPT_REVIEWING not in view.report_label.text()
         assert not view.cancel_button.isEnabled()
         expected_payload = copy.deepcopy(view._payload)
         expected_saved = copy.deepcopy(view._saved_payload)
@@ -1364,7 +1364,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             view._path = saved_file
             assert view.save_document()
 
-            # 3) "stale" (after editing target): stale ("待复核"), progress 0/1
+            # 3) "stale" (after editing target): stale ("需重新检查"), progress 0/1
             cursor = view.target_edit.textCursor()
             cursor.movePosition(QTextCursor.MoveOperation.End)
             cursor.insertText(" ")
@@ -1608,7 +1608,7 @@ def _two_paragraph_term_case(term: str, first: str, second: str, verdicts: tuple
 def test_pending_filter_shows_an_inconsistent_group_that_holds_a_place_to_check(qapp) -> None:
     """Invariant 1 (filter clarity): a group whose status word is 不一致 because two
     renderings disagree is still unresolved work. Filtering by 待处理 must show it —
-    an actionable 需要核对 place inside it may never disappear behind the status."""
+    an actionable 待确认 place inside it may never disappear behind the status."""
     from wuwaterm_client import strings
 
     candidate = {"candidate_id": "1" * 64, "zh": "椿", "en": "Camellya", "category": "resonator", "sources": []}
@@ -1640,10 +1640,10 @@ def test_pending_filter_shows_an_inconsistent_group_that_holds_a_place_to_check(
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("pending"))
         qapp.processEvents()
         rows = [view.term_groups.item(r).text() for r in range(view.term_groups.count())]
-        assert rows, "the 待处理 filter must not be empty while a 需要核对 place exists"
+        assert rows, "the 待处理 filter must not be empty while a 待确认 place exists"
         assert strings.MANUSCRIPT_TERM_FILTER_EMPTY not in view.finding_title.text()
         assert any("椿（2 处）" in row for row in rows)
-        assert any("需要核对" in row and "#2" in row for row in rows)
+        assert any(strings.MANUSCRIPT_VERDICT_NEEDS_REVIEW in row and "#2" in row for row in rows)
     finally:
         view.close()
         asyncio.run(client.aclose())
@@ -1651,7 +1651,7 @@ def test_pending_filter_shows_an_inconsistent_group_that_holds_a_place_to_check(
 
 def test_replacing_one_occurrence_never_leaves_a_header_claiming_the_term_is_settled(qapp) -> None:
     """Invariant 2 (post-edit honesty): a single-occurrence replace invalidates its
-    segment, so the group header and the review bar may not go on saying 已核 /
+    segment, so the group header and the review bar may not go on saying 已确认 /
     已完成 across a manuscript whose ready segment still owes a check."""
     from wuwaterm_client import segment_records as sr
     from wuwaterm_client import strings
@@ -1712,9 +1712,9 @@ def test_replacing_one_occurrence_never_leaves_a_header_claiming_the_term_is_set
         headers = [row for row in rows if row.startswith(">")]
         assert len(headers) == 1, rows
         # The header may not call the term settled while segment #2 owes a check.
-        assert "已核" not in headers[0], headers[0]
-        assert "待处理" in headers[0], headers[0]
-        assert "另有 1 段待复核：#2" in headers[0], headers[0]
+        assert strings.MANUSCRIPT_TERM_GROUP_STATUS["confirmed"] not in headers[0], headers[0]
+        assert strings.MANUSCRIPT_TERM_FILTER_PENDING in headers[0], headers[0]
+        assert strings.MANUSCRIPT_TERM_GROUP_UNVERIFIED.format(count=1, segments="#2") in headers[0], headers[0]
 
         status = view.semantic_progress.text()
         assert strings.MANUSCRIPT_SEGMENTS_FINISHED.format(count=2) not in status
@@ -1724,7 +1724,7 @@ def test_replacing_one_occurrence_never_leaves_a_header_claiming_the_term_is_set
         asyncio.run(client.aclose())
 
 
-# ---- P2 #2: a reopened saved manuscript's term results are not 已核 ----
+# ---- P2 #2: a reopened saved manuscript's term results are not 已确认 ----
 
 def _one_place_term_manuscript() -> tuple[str, str]:
     """A long manuscript whose 椿 appears exactly once, so its group has one place."""
@@ -1782,8 +1782,8 @@ def _reopen_saved(view, tmp_path: Path, name: str) -> None:
 
 def test_a_reopened_saved_manuscript_shows_its_terms_as_pending_not_confirmed(qapp, tmp_path) -> None:
     """P2 #2: a saved v3/v4 result is still listed — 按术语分组 and 按出现顺序, with its
-    translation — but never as 已核 before the session checks the live basis; its
-    places are 待处理 work and a later basis makes them 待复核, not 已核."""
+    translation — but never as 已确认 before the session checks the live basis; its
+    places are 待处理 work and a later basis makes them 需重新检查, not 已确认."""
     from wuwaterm_client import strings
     from wuwaterm_client.ui.manuscript_view import TRACK_TERMS
 
@@ -1800,11 +1800,11 @@ def test_a_reopened_saved_manuscript_shows_its_terms_as_pending_not_confirmed(qa
         qapp.processEvents()
         headers, places = _term_rows(view)
         assert len(headers) == 1 and len(places) == 1
-        assert "已核" in headers[0] and "Camellya ×1" in headers[0]
+        assert strings.MANUSCRIPT_TERM_GROUP_STATUS["confirmed"] in headers[0] and "Camellya ×1" in headers[0]
         assert strings.MANUSCRIPT_TERM_SAVED_NOTE not in headers[0]
-        assert "约束已核" in places[0]
+        assert strings.MANUSCRIPT_VERDICT_VERIFIED in places[0]
 
-        # 2) Reopened before any check: saved results, listed under default "unhandled", and never 已核.
+        # 2) Reopened before any check: saved results, listed under default "unhandled", and never 已确认.
         _reopen_saved(view, tmp_path, "saved-terms.json")
         assert view._term_basis is None
         qapp.processEvents()
@@ -1817,11 +1817,11 @@ def test_a_reopened_saved_manuscript_shows_its_terms_as_pending_not_confirmed(qa
         assert "椿（1 处）" in headers[0] and "Camellya ×1" in headers[0]
         assert strings.MANUSCRIPT_TERM_GROUP_STATUS_SAVED in headers[0], headers[0]
         assert strings.MANUSCRIPT_TERM_SAVED_NOTE in headers[0], headers[0]
-        assert "已核" not in headers[0], headers[0]
+        assert strings.MANUSCRIPT_TERM_GROUP_STATUS["confirmed"] not in headers[0], headers[0]
         assert strings.MANUSCRIPT_TERM_SAVED_NOTE in places[0], places[0]
-        assert "约束已核" not in places[0], places[0]
+        assert strings.MANUSCRIPT_VERDICT_VERIFIED not in places[0], places[0]
 
-        # The 已核 filter cannot reach it; 待处理 must, or the places would vanish.
+        # The 已确认 filter cannot reach it; 待处理 must, or the places would vanish.
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("confirmed"))
         qapp.processEvents()
         assert view.term_groups.count() == 0
@@ -1840,31 +1840,31 @@ def test_a_reopened_saved_manuscript_shows_its_terms_as_pending_not_confirmed(qa
         assert view.findings.isVisible() and not view.term_groups.isVisible()
         row_text = view.findings.item(0).text()
         assert "Camellya" in row_text and strings.MANUSCRIPT_TERM_SAVED_NOTE in row_text, row_text
-        assert "约束已核" not in row_text, row_text
-        # The occurrence detail names the check, not 约束已核.
+        assert strings.MANUSCRIPT_VERDICT_VERIFIED not in row_text, row_text
+        # The occurrence detail names the check, not 术语通过.
         assert view.finding_verdict.text() == strings.MANUSCRIPT_TERM_GROUP_STATUS_SAVED
 
-        # 3) The live check restores 已核: hidden under "unhandled", shown under "all".
+        # 3) The live check restores 已确认: hidden under "unhandled", shown under "all".
         _run_review(view)
         qapp.processEvents()
         assert view._term_basis is not None
         headers, places = _term_rows(view)
-        assert "已核" in headers[0], headers[0]
+        assert strings.MANUSCRIPT_TERM_GROUP_STATUS["confirmed"] in headers[0], headers[0]
         assert strings.MANUSCRIPT_TERM_SAVED_NOTE not in headers[0]
         row_text = view.findings.item(0).text()
-        assert "约束已核" in row_text and strings.MANUSCRIPT_TERM_SAVED_NOTE not in row_text
+        assert strings.MANUSCRIPT_VERDICT_VERIFIED in row_text and strings.MANUSCRIPT_TERM_SAVED_NOTE not in row_text
         assert view.finding_verdict.text() == strings.MANUSCRIPT_VERDICT_VERIFIED
 
-        # 4) A basis the records were not computed under: 待复核, still not 已核.
+        # 4) A basis the records were not computed under: 需重新检查, still not 已确认.
         view._term_basis = {**view._term_basis, "matcher_revision": "e" * 64}
         view._show_segment_term_report()
         qapp.processEvents()
         assert [g["status"] for g in view._term_groups_data] == ["pending"]
         headers, places = _term_rows(view)
-        assert "已核" not in headers[0] and "待处理" in headers[0], headers[0]
+        assert strings.MANUSCRIPT_TERM_GROUP_STATUS["confirmed"] not in headers[0] and strings.MANUSCRIPT_TERM_FILTER_PENDING in headers[0], headers[0]
         assert strings.MANUSCRIPT_TERM_SAVED_NOTE not in headers[0]
-        assert strings.MANUSCRIPT_FINDING_RECHECK in places[0] and "约束已核" in places[0], places[0]
-        # The same place in order view carries 待复核 next to the saved verdict.
+        assert strings.MANUSCRIPT_FINDING_RECHECK in places[0] and strings.MANUSCRIPT_VERDICT_VERIFIED in places[0], places[0]
+        # The same place in order view carries 需重新检查 next to the saved verdict.
         row_text = view.findings.item(0).text()
         assert strings.MANUSCRIPT_FINDING_RECHECK in row_text, row_text
         assert strings.MANUSCRIPT_TERM_SAVED_NOTE not in row_text, row_text
@@ -1873,9 +1873,9 @@ def test_a_reopened_saved_manuscript_shows_its_terms_as_pending_not_confirmed(qa
         asyncio.run(client.aclose())
 
 
-def test_a_saved_not_a_term_choice_is_recorded_but_never_已核_before_the_check(qapp, tmp_path) -> None:
+def test_a_saved_not_a_term_choice_is_recorded_but_never_confirmed_before_the_check(qapp, tmp_path) -> None:
     """A confirmed 不是术语 choice settles the place only under a checked basis.
-    Reopened, the place keeps its choice and reads 待核对依据, not 已核."""
+    Reopened, the place keeps its choice and reads 已保存，待确认, not 已确认."""
     from wuwaterm_client import strings
 
     candidate = {"candidate_id": "1" * 64, "zh": "椿", "en": "Camellya", "category": "resonator", "sources": []}
@@ -1904,12 +1904,12 @@ def test_a_saved_not_a_term_choice_is_recorded_but_never_已核_before_the_check
         view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("grouped"))
         qapp.processEvents()
         headers, places = _term_rows(view)
-        assert "已核" in headers[0], headers[0]
+        assert strings.MANUSCRIPT_TERM_GROUP_STATUS["confirmed"] in headers[0], headers[0]
         assert strings.MANUSCRIPT_TERM_SAVED_NOTE not in headers[0] and places
         assert strings.MANUSCRIPT_FINDING_CHOSEN in places[0], places[0]
         assert "未评估（已标记为非术语）" in places[0], places[0]
 
-        # Reopened: the saved result keeps its recorded decision and is not 已核.
+        # Reopened: the saved result keeps its recorded decision and is not 已确认.
         _reopen_saved(view, tmp_path, "saved-not-a-term.json")
         qapp.processEvents()
         group = view._term_groups_data[0]
@@ -1918,10 +1918,10 @@ def test_a_saved_not_a_term_choice_is_recorded_but_never_已核_before_the_check
         headers, places = _term_rows(view)
         assert strings.MANUSCRIPT_TERM_GROUP_STATUS_SAVED in headers[0], headers[0]
         assert group["saved_count"] == 1
-        assert "已核" not in headers[0], headers[0]
+        assert strings.MANUSCRIPT_TERM_GROUP_STATUS["confirmed"] not in headers[0], headers[0]
         assert strings.MANUSCRIPT_TERM_SAVED_NOTE in places[0], places[0]
         assert strings.MANUSCRIPT_FINDING_CHOSEN in places[0], places[0]
-        assert "约束已核" not in places[0], places[0]
+        assert strings.MANUSCRIPT_VERDICT_VERIFIED not in places[0], places[0]
 
         view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
         qapp.processEvents()

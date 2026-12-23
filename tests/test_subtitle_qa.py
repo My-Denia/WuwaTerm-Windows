@@ -273,7 +273,7 @@ def test_proofsheet_notes_include_current_structure_check_and_drop_stale_ones(
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (str(first), ""))
         assert view.export_proofsheet()
         first_text = first.read_bytes().decode("utf-8-sig")
-        assert "格式核查" in first_text
+        assert strings.MANUSCRIPT_L1_TITLE in first_text
         assert "译文缺少数字" in first_text
 
         # Editing the target invalidates that segment's structure result, so
@@ -284,7 +284,7 @@ def test_proofsheet_notes_include_current_structure_check_and_drop_stale_ones(
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (str(second), ""))
         assert view.export_proofsheet()
         second_text = second.read_bytes().decode("utf-8-sig")
-        assert "格式核查" not in second_text
+        assert strings.MANUSCRIPT_L1_TITLE not in second_text
     finally:
         view.close()
 
