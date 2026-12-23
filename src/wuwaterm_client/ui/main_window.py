@@ -52,7 +52,6 @@ from ..credentials import (
     CredentialStoreUnavailable,
     call_with_origin,
     credential_origin,
-    has_llm_api_key,
     has_token,
     migrate_legacy_token,
     read_llm_api_key,
@@ -67,7 +66,7 @@ from ..errors import (
     ClientError,
     message_for,
 )
-from ..managed_client import ManagedClient
+from ..managed_client import ManagedClient, ManagedDictionary
 from ..services.dictionary_bootstrap import (
     STATE_BUILDING_KNOWLEDGE,
     STATE_BUILDING_TERMS,
@@ -76,7 +75,6 @@ from ..services.dictionary_bootstrap import (
     STATE_READY,
     STATE_READY_TERMS_ONLY,
     BootstrapProgress,
-    DictionaryBootstrapService,
     DictionaryImportError,
     DictionarySnapshot,
 )
@@ -203,7 +201,7 @@ class MainWindow(QMainWindow):
         config: ClientConfig | None = None,
         parent: QWidget | None = None,
         *,
-        dictionary_bootstrap: DictionaryBootstrapService | None = None,
+        dictionary_bootstrap: ManagedDictionary | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(strings.APP_TITLE)
@@ -699,17 +697,7 @@ class MainWindow(QMainWindow):
         self._shortcut_sheet.activateWindow()
 
     def _has_direct_llm_ready(self) -> bool:
-        if isinstance(self.api_client, ManagedClient):
-            return self.api_client.has_llm_configured()
-        if not self.config.is_direct_llm_configured:
-            return False
-        llm_url = self.config.llm_base_url
-        if llm_url is None:
-            return False
-        try:
-            return bool(has_llm_api_key(origin=llm_url))
-        except CredentialStoreUnavailable:
-            return False
+        return self.api_client.has_llm_configured()
 
     def _has_service_credential(self) -> bool:
         if self.config.is_direct_mode:
@@ -1836,9 +1824,7 @@ class MainWindow(QMainWindow):
             )
             self.config = new_config
             if isinstance(self.api_client, DirectClient):
-                if llm_changed or self._llm_credential_changed or (
-                    isinstance(self.api_client, ManagedClient) and self.api_client.model_failed
-                ):
+                if llm_changed or self._llm_credential_changed or self.api_client.model_failed:
                     self._track_closing_task(
                         self.api_client.invalidate_runtime(self.config)
                     )
@@ -1856,11 +1842,6 @@ class MainWindow(QMainWindow):
             self._refresh_endpoint_state()
             if (llm_changed or self._llm_credential_changed) and self._can_fetch_meta():
                 self._schedule_silent_meta_refresh()
-            if llm_changed and not isinstance(self.api_client, ManagedClient):
-                self.global_banner.show_message(
-                    strings.DIRECT_LLM_UPDATED_BANNER,
-                    error_presentation.SEVERITY_INFO,
-                )
 
         self.manuscript_view.set_send_user_memory_references(
             new_config.send_user_memory_references

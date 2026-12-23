@@ -1,9 +1,7 @@
 """Client side of Core's ``official-term-collisions-v1`` wire contract.
 
 The workbench checks a source surface against the *whole* official dictionary
-before it propagates a personal term across a manuscript. Two clients serve
-that check - the in-process adapter and the HTTP client - so the contract
-lives here once, free of Qt and of any transport, and both import it.
+before it propagates a personal term across a manuscript. Local and remote Core use the same HTTP contract.
 
 ``POST /v1/terms/official-collisions`` takes one direction and a bounded batch
 of source surfaces::

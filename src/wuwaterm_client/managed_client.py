@@ -27,7 +27,7 @@ from .semantic import CAPABILITY_SEMANTIC_REVIEW, CAPABILITY_TRANSLATION_CONTEXT
 from .services.dictionary_bootstrap import (
     STATE_DOWNLOADING,
     STATE_ERROR,
-    DictionaryBootstrapService,
+    DictionaryFeed,
     DictionaryImportError,
     DictionarySnapshot,
     _UNSET,
@@ -46,15 +46,11 @@ _MODEL_CAPABILITIES = frozenset({
 })
 
 
-class ManagedDictionary(DictionaryBootstrapService):
+class ManagedDictionary(DictionaryFeed):
     """One status feed for the window and both dialogs, across mode changes."""
 
     owner: ManagedClient | None = None
     retiring: asyncio.Event | None = None
-
-    def _read_active(self) -> DictionarySnapshot:
-        # Only the child can say whether it can serve an existing revision.
-        return DictionarySnapshot()
 
     def publish(self, status: CoreDataStatus) -> None:
         rev = status.revision

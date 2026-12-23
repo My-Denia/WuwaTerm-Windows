@@ -12,7 +12,6 @@ pytest.importorskip("PySide6")
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton  # noqa: E402
 
 from wuwaterm_client import consistency_lqa as clqa  # noqa: E402
-from wuwaterm_client import local_core_client as lcc  # noqa: E402
 from wuwaterm_client import strings  # noqa: E402
 from wuwaterm_client import termbase as tb  # noqa: E402
 from wuwaterm_client.api import ApiClient, TermMatch  # noqa: E402
@@ -138,45 +137,6 @@ def test_terms_view_lookup_matches_feed_official_hints_and_clear_on_doc_switch(q
         win.manuscript_view.cancel_background_work(clear_recovery_draft=True)
         win.hide()
         win.deleteLater()
-
-
-def test_local_core_lookup_official_collisions_prefers_established_and_folds_whitespace() -> None:
-    from wuwaterm.lookup import LookupCandidate, LookupResult, TermEntry
-
-    class _FakeService:
-        def lookup_exact(self, query: str, limit: int = 5) -> LookupResult:
-            assert limit > 100
-            if query.replace(" ", "").casefold() == "fortecircuit":
-                return LookupResult(
-                    query=query,
-                    exact=True,
-                    candidates=(
-                        LookupCandidate(
-                            entry=TermEntry(
-                                id=1, category="proper_noun", source_file="derived.json",
-                                source_id="tier-base:1", text_key="tier_base_1",
-                                zh="派生回路", en="Forte Circuit", pinyin="p", pinyin_abbrev="p",
-                            ),
-                            score=100.0, reason="exact",
-                        ),
-                        LookupCandidate(
-                            entry=TermEntry(
-                                id=2, category="proper_noun", source_file="RoleInfo.json",
-                                source_id="row:2", text_key="role_2",
-                                zh="共鸣回路", en="Forte Circuit", pinyin="g", pinyin_abbrev="g",
-                            ),
-                            score=100.0, reason="exact",
-                        ),
-                    ),
-                )
-            return LookupResult(query=query, exact=False, candidates=())
-
-    hits = lcc._lookup_official_collisions_sync(_FakeService(), (("Forte  Circuit", "zh"), ("Unknown", "zh")))
-    assert hits == {
-        ("Forte  Circuit", "zh"): {
-            "zh": "共鸣回路", "en": "Forte Circuit", "source": "Forte  Circuit", "direction": "zh",
-        }
-    }
 
 
 def test_async_collision_four_state_machine_revision_swap_and_cancel(qapp, tmp_path) -> None:

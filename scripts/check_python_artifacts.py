@@ -4,7 +4,7 @@
 Two things are refused here, and both are refusals rather than warnings:
 
 * a dependency this product must never carry - the retired Telegram bot, or
-  anything outside the reviewed set (the embedded shared Core is allowed: it
+  anything outside the reviewed set (the verified Core wheel is allowed: it
   is injected into the build environment, not fetched from an index);
 * any dictionary database. ``terms.db`` and ``knowledge.db`` are built on
   the owner's machine from licensed game data, so a ``.db`` file inside a
@@ -20,10 +20,11 @@ import zipfile
 from pathlib import Path
 
 DATABASE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
-# The embedded shared Core (``wuwaterm``) is allowed; everything else here is
-# what this product actually declares, and a new one is a reviewed change.
+# The release wheel is installed with --no-deps. Source mode runs its
+# managed API and dictionary builder with the dependencies declared here.
 ALLOWED_DEPENDENCIES = frozenset(
-    {"pyside6", "certifi", "httpx", "keyring", "qasync", "pypinyin", "wuwaterm"}
+    {"pyside6", "certifi", "httpx", "keyring", "qasync",
+     "pypinyin", "anyio", "fastapi", "uvicorn"}
 )
 
 

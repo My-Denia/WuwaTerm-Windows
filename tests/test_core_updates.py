@@ -344,6 +344,36 @@ def test_start_core_trials_once_then_reuses_the_session_choice(tmp_path, monkeyp
     assert manager.calls == [("start", FIELDS, (str(executable),))]
 
 
+def test_trial_cannot_drop_the_published_dictionary(tmp_path, monkeypatch):
+    _frozen(monkeypatch, tmp_path)
+    _runtime(tmp_path / "local", "1.2.3")
+    core_updates.write_selection(core_updates.CoreSelection(pending="1.2.3"))
+    client = _client(tmp_path)
+    data = client.bootstrap.data_dir
+    revision = data / "revisions" / "active"
+    revision.mkdir(parents=True)
+    (revision / "knowledge.db").touch()
+    pointer = data / "active.json"
+    empty = core_updates.ReadinessFloor(False, False)
+    pointer.write_text("{", encoding="utf-8")
+    assert core_updates.readiness_floor(data) == empty
+    pointer.write_text(json.dumps({
+        "format": 1, "revision": "active", "terms": True, "knowledge": True,
+    }), encoding="utf-8")
+    assert core_updates.readiness_floor(data) == empty
+    (revision / "terms.db").touch()
+    assert core_updates.readiness_floor(data) == core_updates.ReadinessFloor(True, True)
+
+    manager = _FakeManager(core_version="1.2.3", terms_ready=False, knowledge_ready=False)
+    client.manager = manager
+    assert asyncio.run(client._start_core(dict(FIELDS))) is True
+    assert [call[0] for call in manager.calls] == ["start", "stop", "start"]
+    assert manager.calls[-1] == ("start", FIELDS, None)
+    assert core_updates.session_runtime().fallback_from == "1.2.3"
+    assert core_updates.read_selection().pending is None
+    assert core_updates.read_selection().confirmed != "1.2.3"
+
+
 def test_start_core_falls_back_and_records_the_failure(tmp_path, monkeypatch):
     _frozen(monkeypatch, tmp_path)
     _runtime(tmp_path / "local", "1.0.0")
