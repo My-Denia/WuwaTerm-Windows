@@ -479,6 +479,7 @@ async def _sse_lines(response: httpx.Response) -> AsyncIterator[str]:
 
 
 async def _read_stream(response: httpx.Response, length: int, preview: Preview) -> dict:
+    checked = set()
     event = ""
     data = []
     async for line in _sse_lines(response):
@@ -487,7 +488,7 @@ async def _read_stream(response: httpx.Response, length: int, preview: Preview) 
         elif line.startswith("data:"):
             data.append(line[5:].lstrip())
         elif not line:
-            if data and event in ("segment", "complete", "error"):
+            if data and event in ("draft", "segment", "complete", "error"):
                 try:
                     item = json.loads("\n".join(data))
                     if not isinstance(item, dict):
@@ -500,13 +501,22 @@ async def _read_stream(response: httpx.Response, length: int, preview: Preview) 
                             request_id=_as_optional_str(item.get("request_id"), "request_id"),
                         )
                     start, end = item["start"], item["end"]
-                    if (item["preview"] is not True or type(start) is not int
-                            or type(end) is not int or not 0 <= start <= end <= length):
+                    if type(start) is not int or type(end) is not int or not 0 <= start <= end <= length:
+                        raise ValueError
+                    if event == "draft":
+                        if type(item["index"]) is not int or item["index"] < 0:
+                            raise ValueError
+                    elif item["preview"] is not True:
                         raise ValueError
                     text = _as_str(item["text"], "text")
                 except (KeyError, TypeError, ValueError):
-                    raise ClientError(ERROR_UNKNOWN) from None
-                preview(start, end, text)
+                    if event != "draft":
+                        raise ClientError(ERROR_UNKNOWN) from None
+                else:
+                    if event == "segment":
+                        checked.add((start, end))
+                    if event == "segment" or (start, end) not in checked:
+                        preview(start, end, text)
             event, data = "", []
     # Never replay a request after a broken stream.
     raise ClientError(ERROR_OFFLINE)
@@ -921,7 +931,7 @@ class ApiClient:
         data = None
         if on_preview and CAPABILITY_STREAM in self.capabilities:
             length = sum(map(len, protected.segments)) if protected else len(text)
-            data = await self._stream_translation(body, length, on_preview)
+            data = await self._stream_translation({**body, "include_drafts": True}, length, on_preview)
         if data is None:
             response = await self._request(
                 "POST", "/v1/translations", json=body, timeout=self._translate_timeout,

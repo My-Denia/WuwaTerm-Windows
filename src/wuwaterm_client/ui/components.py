@@ -21,13 +21,14 @@ import math
 from collections.abc import Callable, Sequence
 
 from PySide6.QtCore import QEvent, QMargins, QObject, QPoint, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QGuiApplication, QIcon, QPainter
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSizePolicy,
@@ -35,11 +36,12 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyleOptionComboBox,
     QStyleOptionSpinBox,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
-from .. import strings
+from .. import strings, theme
 from .icons import icon
 
 # How long the endpoint chip stays highlighted after the address changes.
@@ -990,6 +992,105 @@ def clamp_to_workspace(
         min(budget[i], max(default_size[i], minimum[i])) for i in range(2)
     )
     return minimum, size
+
+
+class TranslationPreview(QPlainTextEdit):
+    """Display a draft over the editor without modifying its document or undo stack."""
+
+    def __init__(self, editor, label):
+        super().__init__(editor)
+        self.editor = editor
+        self.label = label
+        self.setReadOnly(True)
+        self.setUndoRedoEnabled(False)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAccessibleName(strings.TRANSLATION_PREVIEW)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        self.setAcceptDrops(False)
+        self._dismissed = False
+        editor.installEventFilter(self)
+        if not editor.isReadOnly():
+            editor.viewport().installEventFilter(self)
+        editor.cursorPositionChanged.connect(self._return_to_editor)
+        self.verticalScrollBar().actionTriggered.connect(self._user_scrolled)
+        self.hide()
+
+    def eventFilter(self, obj, event):
+        if obj is self.editor and event.type() == QEvent.Type.Resize:
+            self.setGeometry(obj.rect())
+        elif (event.type() == QEvent.Type.MouseButtonPress and obj is self.editor.viewport()
+              and not self.editor.document().isEmpty()):
+            self._dismissed = True  # The user returned to the editor between two drafts.
+        return False
+
+    def dismiss(self):
+        self.display(None)
+        self._dismissed = True
+
+    def _return_to_editor(self):
+        if not self.isHidden() and not self.editor.isReadOnly() and not self.editor.document().isEmpty():
+            self.dismiss()
+
+    def mousePressEvent(self, event):
+        self._return_to_editor()
+        if not self.editor.isReadOnly():
+            self.editor.setFocus()
+        event.accept()
+
+    def _user_scrolled(self):
+        bar = self.verticalScrollBar()
+        self._follow = bar.sliderPosition() >= bar.maximum()
+
+    def display(self, text: str | None, start=0, end=0, *, prefix="", suffix=""):
+        if text is None:
+            self._dismissed = False
+            if not self.isHidden():
+                self.hide()
+                self.clear()
+                self._prefix = None
+                self.label.setText(self._heading)
+            return
+        if self._dismissed:
+            return
+        first = self.isHidden()
+        if first:
+            self._follow = True
+            self._heading = self.label.text()
+            self.label.setText(strings.TRANSLATION_PREVIEW)
+            self.setGeometry(self.editor.rect())
+            self.setPlainText(self.editor.toPlainText())
+            self._span = QTextCursor(self.document())
+            if end or start:
+                self._span.setPosition(self.editor.position_of_raw_offset(start))
+                self._span.setPosition(self.editor.position_of_raw_offset(end), QTextCursor.MoveMode.KeepAnchor)
+            self.show()
+            self.raise_()
+        # Each event replaces this range. The surrounding manuscript stays in place.
+        scroll = self.verticalScrollBar().value()
+        new_piece = first or self._prefix != prefix
+        if new_piece:
+            # Replace only the last draft. Rebuilding earlier lines shifts the viewport.
+            self._span.insertText(prefix if first else prefix[len(self._prefix):])
+            self._prefix = prefix
+            draft_start = self._span.position()
+            if first:
+                self._span.insertText(suffix)
+            self._span.setPosition(draft_start)
+        else:
+            draft_start = self._span.selectionStart()
+        self._span.insertText(text)
+        self._span.setPosition(draft_start, QTextCursor.MoveMode.KeepAnchor)
+        highlight = QTextEdit.ExtraSelection()
+        highlight.cursor = self._span
+        highlight.format.setBackground(QColor(theme.TOKENS_BY_SCHEME[theme.current_scheme()]["accent-soft-bg"]))
+        self.setExtraSelections([highlight])
+        if new_piece and self._follow:
+            cursor = self.textCursor()
+            cursor.setPosition(draft_start)
+            self.setTextCursor(cursor)
+            self.centerCursor()
+        else:
+            self.verticalScrollBar().setValue(scroll)
 
 
 class ChevronComboBox(QComboBox):

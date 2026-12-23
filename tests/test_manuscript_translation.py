@@ -359,8 +359,8 @@ def test_a_failed_single_segment_is_offered_again(qapp) -> None:
         view.translate_segment_button.click()
         await settle(view)
         assert view._translate_state == "failed" and view._payload["target"] == target
-        assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_SEGMENT_FAILED.format(
-            index=1, total=1, done=0, reason=strings.ERROR_MSG_INTERNAL)
+        assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_SEGMENT_EMPTY_FAILED.format(
+            reason=strings.ERROR_MSG_INTERNAL)
         assert view.translate_segment_button.text() == strings.MANUSCRIPT_TRANSLATE_RETRY
         view.translate_segment_button.click()
         await settle(view)
@@ -726,3 +726,131 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
             await client.aclose()
 
     asyncio.run(scenario())
+
+
+class InterruptedDraft(httpx.AsyncByteStream):
+    """Yield a real stream frame, then let the test interrupt it while it is visible."""
+
+    def __init__(self):
+        self.visible = asyncio.Event()
+        self.fail = asyncio.Event()
+
+    async def __aiter__(self):
+        yield b'event: draft\ndata: {"index":0,"start":0,"end":1200,"text":"Still translating"}\n\n'
+        self.visible.set()
+        await self.fail.wait()
+        yield b'event: error\ndata: {"code":"internal","request_id":"b"}\n\n'
+
+    def __call__(self, request):
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"api_version": "v1", "request_id": "caps",
+                                             "capabilities": ["translation-stream-v1"]})
+        return httpx.Response(200, stream=self)
+
+
+@pytest.mark.parametrize("pause", [True, False])
+def test_interrupted_second_piece_keeps_only_checked_prefix(qapp, pause) -> None:
+    first = "First line.\n" * 60
+    stream = InterruptedDraft()
+
+    def handler(request):
+        if request.url.path == "/v1/translations/stream" and json.loads(request.content)["text"] == CORES[0]:
+            events = [("segment", dict(index=0, start=0, end=len(CORES[0]), preview=True, text=first)),
+                      ("complete", dict(text=first, kind="llm", direction="en", dictionary_miss=False, request_id="a"))]
+            return httpx.Response(200, text="".join(f"event: {k}\ndata: {json.dumps(v)}\n\n" for k, v in events))
+        if request.url.path == "/v1/translations/stream":
+            assert view.preview.isVisible() and view.preview.toPlainText() == first
+        return stream(request)
+
+    view = make_view(handler, source="\n\n".join(CORES[:2]))
+    view.resize(900, 600)
+    view.show()
+
+    async def run():
+        view._translate()
+        await asyncio.wait_for(stream.visible.wait(), 2)
+        qapp.processEvents()
+        assert view.preview.isVisible() and view.preview.toPlainText().endswith("Still translating")
+        assert view.preview.viewport().rect().intersects(view.preview.cursorRect())
+        highlight, = view.preview.extraSelections()
+        assert highlight.cursor.selectedText() == "Still translating"
+        if pause:
+            view.cancel_button.click()
+        else:
+            stream.fail.set()
+        await settle(view)
+        await view._api_client.aclose()
+
+    try:
+        asyncio.run(run())
+        assert view.preview.isHidden() and view.target_edit.isVisible()
+        assert view.target_edit.toPlainText().strip() == first.strip()
+        expected = (strings.MANUSCRIPT_TRANSLATE_PAUSED.format(done=1, total=2) if pause else
+                    strings.MANUSCRIPT_TRANSLATE_FAILED.format(index=2, total=2, done=1, reason=strings.ERROR_MSG_INTERNAL))
+        assert view.status_label.text() == expected
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+def test_failed_segment_retranslation_reveals_original_without_undo(qapp) -> None:
+    stream = InterruptedDraft()
+    original = "\n\n".join(line * 100 for line in ("First line.", "Second line."))
+    view = make_view(stream, source="\n\n".join(CORES[:2]), target=original)
+    view.show()
+
+    async def run():
+        view._show_track(TRACK_SEGMENTS)
+        view.segment_list.setCurrentRow(1)
+        view._translate_segment()
+        await asyncio.wait_for(stream.visible.wait(), 2)
+        assert view.preview.isVisible() and "Still translating" in view.preview.toPlainText()
+        stream.fail.set()
+        await settle(view)
+        await view._api_client.aclose()
+
+    try:
+        asyncio.run(run())
+        assert view.preview.isHidden() and view.target_edit.isVisible()
+        assert view.target_edit.toPlainText() == original
+        assert view.status_label.text() == strings.MANUSCRIPT_RETRANSLATE_FAILED.format(
+            reason=strings.ERROR_MSG_INTERNAL)
+        assert not view._controller.can_undo()
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+def test_reading_earlier_draft_lines_keeps_the_first_visible_text_across_pieces(qapp) -> None:
+    from PySide6.QtCore import QPoint
+
+    view = make_view(Transport())
+    view.resize(900, 600)
+    view.show()
+    preview = view.preview
+    try:
+        qapp.processEvents()
+        pieces = ["\n\n".join(" ".join(f"word{i}.{j}.{k}" for k in range(40 + j)) for j in range(4)) + "\n\n"
+                  for i in range(6)]
+        for i in range(5):
+            preview.display(pieces[i], prefix="".join(pieces[:i]))
+            qapp.processEvents()
+        bar = preview.verticalScrollBar()
+        bar.setSliderPosition(bar.maximum())
+        bar.setSliderPosition(bar.maximum() // 2)
+        qapp.processEvents()
+
+        def top_text():
+            start = preview.cursorForPosition(QPoint(1, 1)).position()
+            return preview.toPlainText()[start:start + 60]
+
+        before = top_text()
+        preview.display(pieces[5], prefix="".join(pieces[:5]))
+        qapp.processEvents()
+        assert top_text() == before
+        bar.setSliderPosition(bar.maximum())
+        preview.display("Next", prefix="".join(pieces))
+        qapp.processEvents()
+        assert preview.viewport().rect().intersects(preview.cursorRect())
+    finally:
+        view.close()
