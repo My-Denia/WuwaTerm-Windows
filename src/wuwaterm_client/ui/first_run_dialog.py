@@ -1,4 +1,4 @@
-"""Dual-mode onboarding dialog: direct embedded Core (default) or remote Core pairing.
+"""Dual-mode onboarding dialog: direct managed Core (default) or remote Core pairing.
 
 Defaults to single-machine direct mode (DeepSeek / OpenAI / custom OpenAI-compatible
 endpoint, API key stored in its own ``llm-api-key@<origin>`` keyring slot, live
@@ -769,7 +769,7 @@ class FirstRunDialog(QDialog):
             self.setWindowTitle(strings.FIRST_RUN_DIRECT_HEADLINE)
             self._headline.setText(strings.FIRST_RUN_DIRECT_HEADLINE)
             self.test_connection_button.setText(
-                "测试模型连接" if isinstance(self._dictionary_bootstrap, ManagedDictionary)
+                "测试模型连接" if self._dictionary_bootstrap is not None
                 and self._dictionary_bootstrap.owner is None else strings.FIRST_RUN_DIRECT_TEST_BUTTON
             )
             self.continue_button.setText(strings.FIRST_RUN_DIRECT_CONTINUE_BUTTON)
@@ -1150,7 +1150,7 @@ class FirstRunDialog(QDialog):
         if bootstrap is None:
             return
         snap = bootstrap.snapshot()
-        if isinstance(bootstrap, ManagedDictionary) and (
+        if (
             bootstrap.owner is None or bootstrap.owner.manager.data_status is None
             or (snap.terms_ready and snap.state != STATE_ERROR)
         ):
@@ -1195,7 +1195,7 @@ class FirstRunDialog(QDialog):
         bootstrap = self._effective_bootstrap()
         if self._importing_dictionary or self._bootstrap_task is not None:
             return
-        if isinstance(bootstrap, ManagedDictionary) and bootstrap.owner is None:
+        if bootstrap.owner is None:
             self.pending_import = source
             self.dictionary_status_label.setText("已选择词库，确认进入本机直连模式后导入。")
             return
@@ -1301,7 +1301,7 @@ class FirstRunDialog(QDialog):
 
     def _render_dictionary_snapshot(self, snapshot: DictionarySnapshot) -> None:
         bootstrap = self._dictionary_bootstrap
-        if isinstance(bootstrap, ManagedDictionary) and bootstrap.owner is None:
+        if bootstrap is not None and bootstrap.owner is None:
             self.dictionary_status_label.setText("进入本机直连模式后检查已有词库，缺少时自动下载。")
             self.dictionary_retry_button.hide()
             self.dictionary_cancel_button.hide()
@@ -1325,11 +1325,11 @@ class FirstRunDialog(QDialog):
         self.dictionary_import_button.setEnabled(not busy)
         self.dictionary_cancel_button.setVisible(running)
         self.dictionary_retry_button.setText(
-            "重新连接" if isinstance(bootstrap, ManagedDictionary) and bootstrap.disconnected
+            "重新连接" if bootstrap is not None and bootstrap.disconnected
             else strings.FIRST_RUN_DIRECT_DICT_RETRY_BUTTON
         )
         retry = snapshot.state in (STATE_ERROR, STATE_CANCELLED) or (
-            isinstance(bootstrap, ManagedDictionary) and snapshot.state == STATE_UNREADY
+            bootstrap is not None and snapshot.state == STATE_UNREADY
         )
         self.dictionary_retry_button.setVisible(retry and not busy)
 
@@ -1337,7 +1337,7 @@ class FirstRunDialog(QDialog):
         bootstrap = self._dictionary_bootstrap
         if self._importing_dictionary or self._bootstrap_task is not None:
             return
-        if isinstance(bootstrap, ManagedDictionary) and bootstrap.disconnected:
+        if bootstrap is not None and bootstrap.disconnected:
             self._bootstrap_task = bootstrap.reconnect()
             if self._bootstrap_task is not None:
                 self.dictionary_banner.clear()

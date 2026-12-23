@@ -104,7 +104,7 @@ class CoreManagerError(RuntimeError):
 
 
 class CoreUnavailableError(CoreManagerError):
-    """This build has no managed Core to launch; the caller keeps direct mode."""
+    """No managed Core is available for direct mode."""
 
 
 class CoreStartError(CoreManagerError):

@@ -173,6 +173,34 @@ def test_cancelling_one_waiter_keeps_shared_update_alive(tmp_path, managed_core)
         assert (await second).terms_ready
         managed_core.request_dictionary_update.assert_awaited_once()
 
+        # Once the last waiter leaves, the next active status must cancel
+        # the child download and drain its terminal status before retrying.
+        started = asyncio.Event()
+        release.clear()
+        managed_core.cancel_dictionary_update = AsyncMock()
+
+        async def cancelling(*, on_status):
+            if managed_core.cancel_dictionary_update.await_count:
+                on_status(CoreDataStatus("cancelled", None, False, False, False))
+                return
+            started.set()
+            await release.wait()
+            on_status(CoreDataStatus("downloading", None, False, False, True))
+
+        managed_core.wait_until_data_settles = cancelling
+        last = asyncio.create_task(feed.update(force=True))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        update = feed.owner.update_task
+        last.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await last
+        release.set()
+        await asyncio.wait_for(update, timeout=2)
+        managed_core.cancel_dictionary_update.assert_awaited_once()
+        assert feed.snapshot().state == "cancelled"
+        managed_core.wait_until_data_settles = settle
+        assert (await feed.update()).state == STATE_READY
+
     asyncio.run(exercise())
 
 

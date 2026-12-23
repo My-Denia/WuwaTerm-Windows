@@ -1717,7 +1717,7 @@ PROMPT_REFS_ITEM_TYPE = "类型：{entity_type}"
 PROMPT_REFS_ITEM_TRUST = "可信度：{trust_tier}"
 PROMPT_REFS_ITEM_CHANNEL = "通道：{channel}"
 
-# -- Direct mode (embedded Core), hot switching, and local dictionary ------
+# -- Direct mode (managed Core), hot switching, and local dictionary ------
 
 MODE_DIRECT_LABEL = "本机"
 MODE_REMOTE_LABEL = "远程服务"
@@ -1746,7 +1746,6 @@ ENDPOINT_DIRECT_NOT_READY = "点击下载官方词库。已有词库可在设置
 GLOBAL_BANNER_DIRECT_NOT_READY = "本机直连模式尚未准备本地词库，请先完成首次引导或在设置中初始化词库。"
 MODE_SWITCHED_DIRECT_BANNER = "已切换到本机词库。"
 MODE_SWITCHED_REMOTE_BANNER = "已切换到远程服务器。"
-DIRECT_LLM_UPDATED_BANNER = "已更新本机直连模型设置，将在下一次请求生效。"
 
 LLM_PROVIDER_DEEPSEEK = "DeepSeek"
 LLM_PROVIDER_OPENAI = "OpenAI"

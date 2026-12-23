@@ -552,7 +552,7 @@ class SettingsDialog(QDialog):
         self.core_settings = None
         local_cards = (dictionary_card,)
         local_title = strings.SETTINGS_DICTIONARY_SECTION_TITLE
-        if isinstance(dictionary_bootstrap, ManagedDictionary) and dictionary_bootstrap.updates:
+        if dictionary_bootstrap is not None and dictionary_bootstrap.updates:
             self.core_settings = CoreSettings(dictionary_bootstrap, parent or self)
             local_cards = (self.core_settings, dictionary_card)
             local_title = strings.CORE_CATEGORY
@@ -994,12 +994,11 @@ class SettingsDialog(QDialog):
         else:
             self.dictionary_progress.stop()
         bootstrap = self._dictionary_bootstrap
-        managed = isinstance(bootstrap, ManagedDictionary)
-        available = not managed or bootstrap.owner is not None
+        available = bootstrap is not None and bootstrap.owner is not None
         if not available:
             self.dictionary_status_value.setText("切换到本机直连模式后可管理本地词库。")
         self.update_dictionary_button.setText(
-            "重新连接" if managed and bootstrap.disconnected else strings.SETTINGS_DICTIONARY_UPDATE_BUTTON
+            "重新连接" if bootstrap is not None and bootstrap.disconnected else strings.SETTINGS_DICTIONARY_UPDATE_BUTTON
         )
         self.update_dictionary_button.setEnabled(available and not busy)
         self.rebuild_dictionary_button.setEnabled(available and not busy)
@@ -1065,7 +1064,7 @@ class SettingsDialog(QDialog):
         if self._dict_task is not None:
             return
         bootstrap = self._effective_bootstrap()
-        if not force and isinstance(bootstrap, ManagedDictionary) and bootstrap.disconnected:
+        if not force and bootstrap.disconnected:
             self.dictionary_banner.clear()
             self._dict_task = bootstrap.reconnect()
             if self._dict_task is not None:
