@@ -504,18 +504,18 @@ def test_a_report_export_sends_nothing_changes_nothing_and_is_not_a_manuscript(q
         core = Core()
         view = make_view(core)
         await review(view)
-        assert "当前报告：与当前文本" in exported(view, tmp_path / "first.md", monkeypatch), "every segment current"
+        assert MD["currencyCurrent"] in exported(view, tmp_path / "first.md", monkeypatch), "every segment current"
         choose(view, 1, 0)  # 甲术 in segment 2: the official pair; the segment awaits its re-check
         view._path = tmp_path / "work.json"
         assert view.save_document()
         sent, saved = len(core.requests), view._saved_payload
         report = tmp_path / "report.md"
         text = exported(view, report, monkeypatch)
-        assert "需要重新核对：报告与当前文本或选择已不一致" in text
+        assert MD["currencyStale"] in text
         assert len(core.requests) == sent and view._saved_payload is saved and not view.document_dirty
         assert view.document_path == tmp_path / "work.json"
-        assert "## 逐段术语核对（3 段）" in text and "### 第 1 段\n" in text
-        assert "### 第 2 段 · 需重新核对：文字、对应方式、选择或服务依据已变化" in text
+        assert '## ' + MD["segmentTermsHeading"].format(n=3) in text and "### 第 1 段\n" in text
+        assert "### 第 2 段 · " + MD["segmentTermsStale"] in text
         start = SOURCE.index("甲术段02")
         assert f"- 术语选择 · `甲术` · 原文位置 {start + 1}–{start + 2} · `甲术` / `Alpha` · 已确认，随核对提交" in text
         # A report never opens or imports as a manuscript; the open document stays.
@@ -536,17 +536,17 @@ def test_a_short_manuscript_report_states_current_stale_or_imported(qapp, tmp_pa
         core = Core()
         view = make_view(core, "甲术在此。", "Alpha here.")
         report = tmp_path / "report.md"
-        assert "当前没有审校报告" in exported(view, report, monkeypatch)
+        assert MD["noReportLine"] in exported(view, report, monkeypatch)
         await review(view)
         text = exported(view, report, monkeypatch)
-        assert "当前报告：与当前文本、方向和已提交的局部选择一致。" in text and "### 1. 与所选词对冲突 · `甲术`" in text
+        assert MD["currencyCurrent"] in text and "### 1. 与所选词对冲突 · `甲术`" in text
         type_at(view.target_edit, 0, "x")
-        assert "需要重新核对：报告与当前文本或选择已不一致" in exported(view, report, monkeypatch)
+        assert MD["currencyStale"] in exported(view, report, monkeypatch)
         view._path = tmp_path / "short.json"
         assert view.save_document()
         view.new_document()
         assert view.open_path(tmp_path / "short.json")
-        assert "导入的历史报告：来自稿件文件，未经本次会话验证" in exported(view, report, monkeypatch)
+        assert MD["currencyImported"] in exported(view, report, monkeypatch)
     asyncio.run(scenario())
 
 
@@ -602,7 +602,7 @@ def test_a_long_manuscript_report_leaves_out_a_document_report_from_a_shorter_te
         type_at(view.source_edit, len("甲术在此。"), "\n\n" + "文" * 2100)
         view._refresh_derived()
         text = exported(view, tmp_path / "report.md", monkeypatch)
-        assert "## 结论摘要" not in text and "当前没有审校报告" in text
+        assert "## 结论摘要" not in text and MD["noReportLine"] in text
     asyncio.run(scenario())
 
 
@@ -621,16 +621,16 @@ def test_a_short_report_is_current_only_while_the_workbench_says_so(qapp, tmp_pa
         view = make_view(core, "甲术在此。", "Alpha here.")
         report = tmp_path / "report.md"
         await review(view)
-        assert "当前报告：与当前文本" in exported(view, report, monkeypatch)
+        assert MD["currencyCurrent"] in exported(view, report, monkeypatch)
         # Another service: the report was checked in this session, but not by it.
         view.reset_for_endpoint_change()
         assert view._review_state == "stale"
-        assert "需要重新核对：报告与当前文本或选择已不一致" in exported(view, report, monkeypatch)
+        assert MD["currencyStale"] in exported(view, report, monkeypatch)
         core.failing = True
         await review(view)
         assert view._review_state == "error"
         text = exported(view, report, monkeypatch)
-        assert "当前报告：与当前文本" not in text and "需要重新核对" in text
+        assert MD["currencyCurrent"] not in text and MD["currencyStale"] in text
     asyncio.run(scenario())
 
 
