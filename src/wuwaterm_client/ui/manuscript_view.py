@@ -3382,10 +3382,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return
         if self.status_label.text() == strings.MANUSCRIPT_SAVE_DONE:
             self.status_label.setText(strings.MANUSCRIPT_UNSAVED)
-        if not self.preview.isHidden():
-            self.preview.display(None)
         if editors:
-            self._set_payload(self._payload)
+            with self.scroll_sync.suspended():
+                self.preview.write_through(lambda: self._set_payload(self._payload, keep_view=True))
+        elif not self.preview.isHidden():
+            self.preview.display(None)
         self._after_edit(edit)
 
     def _after_edit(self, outcome: EditOutcome) -> None:
@@ -4043,12 +4044,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if hasattr(self, "find_bar") and self.find_bar.isVisible():
             self._refresh_find_matches(preserve_current=True)
 
-    def _set_payload(self, value: dict) -> None:
+    def _set_payload(self, value: dict, *, keep_view: bool = False) -> None:
         self._updating = True
         try:
             with self.scroll_sync.suspended():
-                self.source_edit.set_raw_text(value["source"])
-                self.target_edit.set_raw_text(value["target"])
+                self.source_edit.set_raw_text(value["source"], keep_view=keep_view)
+                self.target_edit.set_raw_text(value["target"], keep_view=keep_view)
             self.direction_combo.setCurrentIndex(self.direction_combo.findData(value["direction"]))
             self._payload = _normalize_semantic(_copy_payload(value))
             self._document_revision += 1

@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import strings, theme
+from .editor_widget import scroll_to_position, top_position
 from .icons import icon
 
 # How long the endpoint chip stays highlighted after the address changes.
@@ -1008,11 +1009,14 @@ class TranslationPreview(QPlainTextEdit):
         self.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
         self.setAcceptDrops(False)
         self._dismissed = False
+        self._follow = True
         editor.installEventFilter(self)
         if not editor.isReadOnly():
             editor.viewport().installEventFilter(self)
         editor.cursorPositionChanged.connect(self._return_to_editor)
         self.verticalScrollBar().actionTriggered.connect(self._user_scrolled)
+        # Between two drafts of one run the reader scrolls the editor itself.
+        editor.verticalScrollBar().actionTriggered.connect(self._user_scrolled)
         self.hide()
 
     def eventFilter(self, obj, event):
@@ -1038,27 +1042,27 @@ class TranslationPreview(QPlainTextEdit):
         event.accept()
 
     def _user_scrolled(self):
-        bar = self.verticalScrollBar()
+        bar = (self.editor if self.isHidden() else self).verticalScrollBar()
         self._follow = bar.sliderPosition() >= bar.maximum()
 
     def display(self, text: str | None, start=0, end=0, *, prefix="", suffix=""):
         if text is None:
+            # A run starts or ends here; what the reader chose during it is forgotten.
             self._dismissed = False
-            if not self.isHidden():
-                self.hide()
-                self.clear()
-                self._prefix = None
-                self.label.setText(self._heading)
+            self._follow = True
+            self._hide()
             return
         if self._dismissed:
             return
         first = self.isHidden()
         if first:
-            self._follow = True
             self._heading = self.label.text()
             self.label.setText(strings.TRANSLATION_PREVIEW)
             self.setGeometry(self.editor.rect())
             self.setPlainText(self.editor.toPlainText())
+            top = QTextCursor(self.document())
+            top.setPosition(top_position(self.editor) or 0)
+            top.setKeepPositionOnInsert(True)
             self._span = QTextCursor(self.document())
             if end or start:
                 self._span.setPosition(self.editor.position_of_raw_offset(start))
@@ -1089,8 +1093,32 @@ class TranslationPreview(QPlainTextEdit):
             cursor.setPosition(draft_start)
             self.setTextCursor(cursor)
             self.centerCursor()
+            # At the end of the document the scroll range grows a moment later.
+            QTimer.singleShot(0, self.ensureCursorVisible)
+        elif first:
+            scroll_to_position(self, top.position())
         else:
             self.verticalScrollBar().setValue(scroll)
+
+    def write_through(self, write) -> None:
+        """Hide the draft while ``write`` puts the checked text into the editor,
+        which takes over the reader's place. The run goes on."""
+        if self.isHidden():
+            write()
+            return
+        top, length = top_position(self) or 0, self.document().characterCount()
+        end = self._span.selectionEnd()
+        self._hide()
+        write()
+        if top >= end:
+            top += self.editor.document().characterCount() - length
+        scroll_to_position(self.editor, top)
+
+    def _hide(self):
+        if not self.isHidden():
+            self.hide()
+            self._prefix = None
+            self.label.setText(self._heading)
 
 
 class ChevronComboBox(QComboBox):

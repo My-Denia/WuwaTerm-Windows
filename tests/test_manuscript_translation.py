@@ -854,3 +854,104 @@ def test_reading_earlier_draft_lines_keeps_the_first_visible_text_across_pieces(
         assert preview.viewport().rect().intersects(preview.cursorRect())
     finally:
         view.close()
+
+
+def test_batch_fill_keeps_the_reading_place_between_drafts(qapp) -> None:
+    from PySide6.QtCore import QPoint
+
+    def translated(piece: int) -> str:  # every word differs, so a line of text names its place
+        return " ".join(f"w{piece}.{i}" for i in range(250))
+
+    requests: asyncio.Queue = asyncio.Queue()
+
+    class Held(httpx.AsyncByteStream):
+        """One streamed segment: the test releases its draft, then its checked text."""
+
+        def __init__(self, text: str) -> None:
+            self.length, self.text = len(text), translated(CORES.index(text))
+            self.draft, self.drafted, self.land = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def __aiter__(self):
+            span = {"index": 0, "start": 0, "end": self.length}
+            await self.draft.wait()
+            yield f"event: draft\ndata: {json.dumps({**span, 'text': 'Drafting'})}\n\n".encode()
+            self.drafted.set()
+            await self.land.wait()
+            done = {"text": self.text, "kind": "llm", "direction": "en", "dictionary_miss": False, "request_id": "r"}
+            for kind, value in (("segment", {**span, "preview": True, "text": self.text}), ("complete", done)):
+                yield f"event: {kind}\ndata: {json.dumps(value)}\n\n".encode()
+
+    async def handler(request):
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"api_version": "v1", "request_id": "caps",
+                                             "capabilities": ["translation-stream-v1"]})
+        stream = Held(json.loads(request.content)["text"])
+        requests.put_nowait(stream)
+        return httpx.Response(200, stream=stream)
+
+    # The first paragraph is translated; the other three are the blanks to fill.
+    alignments = [{"source": {"start": p.core_start, "end": p.core_end, "text": core}, "target": None}
+                  for p, core in zip(PIECES, CORES)]
+    alignments[0]["target"] = {"start": 0, "end": len(translated(0)), "text": translated(0)}
+    view = make_view(handler, target=translated(0), alignments=alignments)
+    view.resize(900, 600)
+    view.show()
+
+    def shown():
+        return view.preview if view.preview.isVisible() else view.target_edit
+
+    def top_text():
+        pane = shown()
+        start = pane.cursorForPosition(QPoint(1, 1)).position()
+        return pane.toPlainText()[start:start + 40]
+
+    def draft_on_screen():
+        highlight, = view.preview.extraSelections()
+        cursor = view.preview.textCursor()
+        cursor.setPosition(highlight.cursor.selectionStart())
+        return view.preview.viewport().rect().contains(view.preview.cursorRect(cursor).center())
+
+    async def next_request():
+        stream = await asyncio.wait_for(requests.get(), 2)
+        qapp.processEvents()
+        return stream
+
+    async def show_draft(stream):
+        stream.draft.set()
+        await asyncio.wait_for(stream.drafted.wait(), 2)
+        for _ in range(3):
+            await asyncio.sleep(0)
+            qapp.processEvents()
+
+    async def run():
+        view._translate()
+        first = await next_request()
+        await show_draft(first)
+        assert draft_on_screen()
+        reading = top_text()
+        first.land.set()
+        second = await next_request()
+        assert view.preview.isHidden() and top_text() == reading
+        await show_draft(second)
+        assert draft_on_screen()
+
+        bar = view.preview.verticalScrollBar()
+        bar.setSliderPosition(2)
+        qapp.processEvents()
+        reading = top_text()
+        second.land.set()
+        third = await next_request()
+        assert top_text() == reading
+        await show_draft(third)
+        assert view.preview.isVisible() and top_text() == reading
+        third.land.set()
+        await settle(view)
+        qapp.processEvents()
+        assert top_text() == reading
+        await view._api_client.aclose()
+
+    try:
+        asyncio.run(run())
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
