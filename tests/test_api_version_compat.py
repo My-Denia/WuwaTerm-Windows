@@ -65,6 +65,8 @@ class _MetaService:
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         self.asked.append(request.url.path)
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"api_version": "v1", "capabilities": [], "request_id": "c"})
         return httpx.Response(
             200,
             json={
@@ -324,7 +326,8 @@ def test_an_unconfigured_client_still_sends_nothing(qapp) -> None:
     assert view._banner.is_showing() is False
 
 
-def test_old_core_reports_upgrade_and_recovers_after_refresh(qapp):
+@pytest.mark.parametrize("version", ["0.33.0", "0.34.0rc1", "0.33.0.post1", "0.34.0.dev1", "unknown"])
+def test_old_core_reports_upgrade_and_rechecks_before_next_request(qapp, version):
     service = _MetaService()
     service.version = "0.31.9"
     view = _view(service)
@@ -333,6 +336,9 @@ def test_old_core_reports_upgrade_and_recovers_after_refresh(qapp):
         await _refresh(view)
         assert "0.32.0" in view._banner.message_text
         assert view.status_label.text() != strings.STATUS_LOADING
+        service.version = version
+        assert await view._api_client.get_capabilities() == frozenset()
+        assert service.asked == ["/v1/meta", "/v1/meta", "/v1/capabilities"]
         service.version = "0.32.0"
         await _refresh(view)
         assert view.service_version_value.text() == "0.32.0"

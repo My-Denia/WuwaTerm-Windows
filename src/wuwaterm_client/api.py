@@ -112,6 +112,12 @@ SUPPORTED_API_VERSIONS: tuple[str, ...] = ("v1",)
 REVIEW_FEATURES_V2 = "dense-128,reason-v1"
 
 
+def core_version_too_old(version: str) -> bool:
+    """Only a known release below the minimum proves incompatibility."""
+    match = re.match(r"v?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(?![0-9])", version)
+    return match is not None and tuple(map(int, match.groups())) < (0, 32, 0)
+
+
 def review_feature_header(features=()) -> str:
     """The ``X-WuwaTerm-Review-Features`` value of a review-v2 request: always
     ``dense-128`` and ``reason-v1``, then the session's recorded features.
@@ -704,9 +710,6 @@ class ApiClient:
         if not same_origin or not usable_base_url(origin):
             raise ClientError(ERROR_INSECURE_ENDPOINT)
 
-        if self._unsupported_core and url != "/v1/meta":
-            raise ClientError(ERROR_UNSUPPORTED_CORE)
-
     async def _request(
         self,
         method: str,
@@ -724,6 +727,8 @@ class ApiClient:
         if not self._configured:
             raise ClientError(ERROR_NOT_CONFIGURED)
         self._guard_request_target(url)
+        if self._unsupported_core and url != "/v1/meta":
+            await self._recheck_core_version()
         try:
             # Extra headers first, so they can never replace the credential.
             merged = dict(headers) if headers else {}
@@ -892,6 +897,8 @@ class ApiClient:
         if not self._configured:
             raise ClientError(ERROR_NOT_CONFIGURED)
         self._guard_request_target(url)
+        if self._unsupported_core:
+            await self._recheck_core_version()
         try:
             async with self._client.stream(
                 "POST", url, json=body, headers=self._headers(), timeout=self._translate_timeout,
@@ -1057,12 +1064,18 @@ class ApiClient:
             self._json(response),
         )
 
+    async def _recheck_core_version(self) -> None:
+        endpoint = self._client.base_url
+        await self.get_meta()
+        # Never forward a pending draft to an address selected during the probe.
+        if endpoint != self._client.base_url:
+            raise ClientError(ERROR_CANCELLED)
+
     async def get_meta(self) -> MetaResult:
         response = await self._request("GET", "/v1/meta")
         meta = self._parsed(MetaResult.from_json, self._json(response))
         # HTTP v1 spans multiple incompatible generations of Core.
-        version = re.fullmatch(r"v?(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:\+[^ ]+)?", meta.service_version)
-        unsupported = version is None or tuple(map(int, version.groups())) < (0, 32, 0)
+        unsupported = core_version_too_old(meta.service_version)
         if response.request.url == self._client.base_url.join("v1/meta"):
             self._unsupported_core = unsupported
         if unsupported:

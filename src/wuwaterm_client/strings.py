@@ -636,7 +636,7 @@ ERROR_MSG_LOCALIZED_TERMS_UNAVAILABLE = (
 ERROR_MSG_INTERNAL = "服务报告了一个内部错误。"
 ERROR_MSG_OFFLINE = "无法连接到服务器。请检查服务器地址与网络连接。"
 ERROR_MSG_TIMEOUT = "请求超时。"
-ERROR_MSG_UNSUPPORTED_CORE = "请升级到 Core 0.32.0 或更高版本，并确认服务器地址提供完整的 API v1。"
+ERROR_MSG_UNSUPPORTED_CORE = "需要 Core 0.32.0 或更高版本。请升级 Core，并确认服务器提供完整的 API v1。"
 ERROR_MSG_UNKNOWN = "发生了意料之外的错误。"
 ERROR_MSG_INSECURE_ENDPOINT = (
     "该服务器地址会把设备令牌在没有传输保护的情况下送往另一台机器，因此"
@@ -1542,7 +1542,6 @@ MANUSCRIPT_TRANSLATE_TM_SUMMARY = "增量翻译完成：记忆复用 {reused}/{t
 MANUSCRIPT_TRANSLATE_TM_SUMMARY_NO_SAVING = "增量翻译完成：已从记忆复用 {reused}/{total} 段，其余 {translated} 段分 {actual} 次发送（未减少模型请求数，基线 {baseline} 次；词库 {revision}）。{l1_note}{tail_note}"
 MANUSCRIPT_TRANSLATE_TM_ALL_REUSED = "已从记忆可信复用全部 {reused} 段（{baseline}→0 次模型请求，节省 100% 请求；词库 {revision}）。{l1_note}{tail_note}"
 MANUSCRIPT_TRANSLATE_TM_L1_RUNNING = "正在运行格式与数字核查。"
-MANUSCRIPT_TRANSLATE_TM_L1_OFFLINE = "本机缺少格式与数字核查组件。"
 MANUSCRIPT_TRANSLATE_TM_L1_UNAVAILABLE = "本机缺少格式与数字核查组件。"
 MANUSCRIPT_TRANSLATE_TM_MISMATCH_NOTE = " 另有 {count} 段因两侧段落或句数不一致需手动切分。"
 MANUSCRIPT_TRANSLATE_TM_PENDING_NOTE = " 另有 {count} 段待处理。"
