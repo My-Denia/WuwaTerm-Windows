@@ -18,17 +18,24 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ## 版本与接口兼容
 
-本仓库的 Windows 客户端版本为 **0.24.0**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
+本仓库的 Windows 客户端版本为 **0.25.0**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
 
-### 0.24.0 的变化
+### 0.25.0 的变化
 
-- 随包提供 [Core 0.33.0](https://github.com/My-Denia/WuwaTerm/releases/tag/v0.33.0)（其 Windows Core 包内附由同次 Core 发布构建生成的本地 Web 工作台 `0.19.0`），原生支持流式翻译（`POST /v1/translations/stream`，`translation-stream-v1`）与上下文知识查证（`POST /v1/knowledge/inspect`，`knowledge-inspect-v1`），并同步带入局部段落修补、三层实体作用域隔离、退役近名猜测拦截与低价值自动整段重译触发器，以及 Core 0.32.6 的作品名内碎片软审校修复。GUI 进程内嵌共享文本内核仍为 `0.4.0`、原生 wheel 仍为 `0.4.4`（按 Core `0.33.0` 提交重新构建并锁定）。
-- 桌面端同步带入 #138–#141 的改进：流式逐段译文预览（保护手工修改并保持 SSE Unicode 字符）、选区上下文知识查证弹窗与模块化右侧检查面板、精简启动引导与界面状态提示、界面缩放与长文本保护翻译支持。
-- 契约源码固定到 `87446af8`（Core `v0.33.0` 与 [`web-v0.19.0`](https://github.com/My-Denia/WuwaTerm/releases/tag/web-v0.19.0) 下的 `web/`）。词库格式保持 schema 3、知识库构建版本保持 6：从 0.23.2 或 0.23.1 整包升级直接复用既有词库与知识库，无需重建；从 0.23.0 直接整包升级仍需在首次普通词库更新中完成一次旧知识库与预繁中词库重建。
-- 既有独立更新用户的整包升级边界：整包替换不会覆盖 `%LOCALAPPDATA%\WuwaTerm\core-selection.json` 中的独立 Core 选择。若此前在 0.23.x 中已重启并确认使用独立 Core 0.33.0，升级 0.24.0 后因版本与内置一致会自动使用内置 Core 0.33.0；若仅安装了 0.33.0 尚待重启试用且旧的已确认独立 Core（如 0.32.5 或 0.32.6）仍兼容可用，或此前选用的就是兼容的较旧独立 Core，本地 Core 仍可能继续选用旧的已确认版本（此时流式翻译与上下文查证可能不可用），需在「设置 → 本地词库与 Core」点击「恢复内置」并重启以切换为内置 Core 0.33.0。
+- 内置 Core 0.35.0，支持《鸣潮》4.0 官方术语。启动时，窗口和本地 Core 同时准备。
+- 启动优化（#145）在同一台 Windows 11 电脑上实测，热启动从 4382 ms 降到 2061 ms，冷启动从 5515 ms 降到 2485 ms。这组数据未包含新 Core 0.35.0。
+- 源码版和便携版统一使用独立 Core。远程模式需要 Core 0.32.0 或更高版本。
+
+### 从 0.24.0 升级
+
+保存稿件并退出，解压到新目录后运行 `WuwaTerm.exe`。保留原有设置、稿件、个人术语和翻译记忆。
+
+- 一直使用内置 Core 的用户会直接运行 0.35.0。已有 3.8 词库时，点击窗口上方的「更新本地词库」即可升级。更新时仍能查旧词库，失败后可重试。
+- 曾单独更新 Core 的用户可能仍在运行兼容的旧版本。请在「设置 → 本地词库与 Core」查看「正在运行」。若仍是旧版，点击「恢复内置」，重启后再更新词库。
 
 ### 历史版本
 
+- **0.24.0**（#138–#142）：随包提供 Core 0.33.0，新增流式预览、选区知识查证、界面缩放与长文本保护翻译。
 - **0.23.2**（#137）：随包提供 [Core 0.32.5](https://github.com/My-Denia/WuwaTerm/releases/tag/v0.32.5)（内附本地 Web 工作台 `0.18.6`），GUI 内嵌共享文本内核仍为 `0.4.0`、原生 wheel 升至 `0.4.4`，修复本地结构检查漏报无前导零小数的问题并同步带入 Core 0.32.3–0.32.5 修复；契约源码固定到 Core `bfb32a75`（`v0.32.5`）与 Web `52e68421`（`web-v0.18.6`），词库 schema 3 与知识库构建版本 6 保持不变。
 
 - **0.23.1**（#135、#136）：随包提供 [Core 0.32.2](https://github.com/My-Denia/WuwaTerm/releases/tag/v0.32.2)，共享文本内核仍为 `0.4.0`（原生 wheel `0.4.3`），词库格式仍为 schema 3，知识库构建版本从 3 升至 6，缺少原生繁中词面的旧 schema 3 词库在首次普通更新中一次性重建；契约源码同步到 `2b0ebca3`（Core `v0.32.2`、`web-v0.18.5`）。跨知识库构建版本的 Core（0.23.0 的 builder 3 与 0.23.1 的 builder 6）不会在独立更新里互选或回退。
@@ -61,7 +68,7 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ### 接口与稿件格式
 
-`contracts/sources.json` 固定 Core `87446af8`（`v0.33.0`）与 Web `87446af8`（`web-v0.19.0` 下的 `web/`）；随包 Windows Core 压缩包自带的本地 Web 工作台 `0.19.0` 由同次发布构建生成。本地控制协议为 `local-v1`，共享文本内核为 `0.4.0`（原生 wheel `0.4.4`）。客户端仅在用户显式开启个人记忆发送（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考（这是客户端的发送预算：记忆参考至多 3 条、各侧至多 400 标量、合计至多 1200 标量）；文档锚点由当前稿件自身构成，随语境传输与能力开关发送；服务端未列出能力时自动剥离这三个字段。
+`contracts/sources.json` 固定 Core `88b995ca`（`v0.35.0`）与 Web `87446af8`（`web-v0.19.0` 下的 `web/`）。本地控制协议为 `local-v1`，共享文本内核为 `0.4.0`（原生 wheel `0.4.4`）。客户端仅在用户显式开启个人记忆发送（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考（这是客户端的发送预算：记忆参考至多 3 条、各侧至多 400 标量、合计至多 1200 标量）；文档锚点由当前稿件自身构成，随语境传输与能力开关发送；服务端未列出能力时自动剥离这三个字段。
 
 单机直连模式通过本机 HTTP 接口查词、翻译与审校，只有需要模型的步骤会请求你在引导或设置里填写的 LLM 端点。远程模式下，这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
 `GET /v1/meta` 回复里的 `api_version` 字段。稿件审校还需要服务端支持 `review-v2`;语义审校和翻译
@@ -87,11 +94,11 @@ Web 的 `contracts/manuscript-v6/SPEC.md` 定义),Windows 0.16.0、Web 0.13.0 �
 
 可从 [WuwaTerm Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载便携压缩包及同次发布的 `SHA256SUMS`；也可按下文自行构建。
 
-1. 下载对应版本的便携压缩包（例如 `WuwaTerm-0.24.0-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
+1. 下载对应版本的便携压缩包（例如 `WuwaTerm-0.25.0-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
 2. 核对校验和，再解压：
 
 ```powershell
-Get-FileHash .\WuwaTerm-0.24.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\WuwaTerm-0.25.0-windows-x64.zip -Algorithm SHA256
 ```
 
    将输出与 `SHA256SUMS` 中该文件的哈希比对，不一致时不要解压。
@@ -135,13 +142,13 @@ Get-FileHash .\WuwaTerm-0.24.0-windows-x64.zip -Algorithm SHA256
 
 要手动切换，可点「恢复内置」，有上一版本时也可点「回退到 <版本号>」。选择会立即保存，下次启动客户端时生效。恢复内置会保留已下载的版本。版本文件和选择记录分别保存在 `%LOCALAPPDATA%\WuwaTerm\core-versions\` 和 `%LOCALAPPDATA%\WuwaTerm\core-selection.json`。
 
-跨知识库构建版本的 Core（例如 0.23.0 的 Core 0.31.0 builder 3 与 0.24.0 的 Core 0.33.0 builder 6）不能通过这里的独立安装、选中或回退互相切换；从 0.23.0 升级到 0.24.0 请整包替换便携包，程序会继续使用同一用户目录，首次普通「更新本地词库」会完成旧词库与知识库的一次性重建。整包升级时，若 `%LOCALAPPDATA%\WuwaTerm\core-selection.json` 中已重启并确认使用的独立 Core 与新包内置版本相同（例如已重启并确认使用独立 Core 0.33.0），程序会自动改用内置版本；若该版本仅完成安装尚待试用而旧的已确认版本仍兼容可用，或当前确认的就是兼容的较旧独立 Core（例如从 0.23.x 独立更新到的 0.32.5 或 0.32.6），程序升级后仍可能继续选用旧的已确认版本，需在此页点击「恢复内置」并重启才会切换到新包内置的 Core。
+整包升级保留独立 Core 的选择。启动时先试用待确认版本，再选已确认版本。与内置版本相同、曾启动失败、缺失或不兼容的候选会跳过。没有可用候选时运行内置 0.35.0。若已确认的独立版本就是 0.35.0 且没有其他待试用版本，会直接使用内置版本。若待试用版本是 0.35.0 而仍有兼容的旧版已确认，则继续使用该旧版。词库更新取决于正在运行的 Core。
 
 设置环境变量 `WUWATERM_CORE_EXECUTABLE` 指向兼容的 Core 可执行文件后，单机模式优先使用它，版本信息只读，需自行更新。直接运行源码且未指定该变量时，用当前 Python 解释器启动 `-m wuwaterm.core_cli`，同样是独立进程。远程模式下由服务器管理员更新 Core。
 
 ## 它能做什么
 
-以下介绍 Windows 0.24.0 的功能。旧版支持范围请查看对应的发布说明。
+以下介绍 Windows 0.25.0 的功能。旧版支持范围请查看对应的发布说明。
 
 - **两种运行模式**：单机直连模式（默认）用本地 Core 和 `%APPDATA%\WuwaTerm\data\` 下的本地词库在本机查词、翻译与审校，只把需要模型的步骤发往你自己填写的 LLM API；远程模式通过 HTTP API 连接自托管的 Core 服务器。两种模式可在工作台内热切换，本地稿件与本机数据不随切换丢失。单机模式可在「设置 → 本地词库与 Core」检查、安装与切换兼容的 Core 版本，失败时回退到上次确认版本或内置版本。
 
@@ -165,7 +172,7 @@ Get-FileHash .\WuwaTerm-0.24.0-windows-x64.zip -Algorithm SHA256
 ## 界面怎么用
 
 - 快速翻译页点击「转入稿件」，可带着原文、方向和匹配当前原文的译文继续编辑。切换前会提示处理未保存的稿件。
-- 支持流式翻译的 Core（包括内置 Core 0.33.0）会逐段显示只读预览。中断后可重试，预览不会写入稿件或翻译记忆。未声明流式能力的远程服务或较旧独立 Core 仍使用普通翻译。
+- 支持流式翻译的 Core（包括内置 Core 0.35.0）会逐段显示只读预览。中断后可重试，预览不会写入稿件或翻译记忆。未声明流式能力的远程服务或较旧独立 Core 仍使用普通翻译。
 - 在稿件里选中词句，点击「查证选区」。支持查证的 Core 会收到选区和最多 400 字的上下文，旧版只收到选区。个人词条和确认记忆在本机叠加，查证不调用模型。选择译法后可插入译文或打开个人术语表保存。
 
 右上角可切换稿件、查词和短译，齿轮按钮打开设置。默认进入双栏稿件编辑器。
@@ -704,7 +711,7 @@ Windows 凭据,找到 WuwaTerm 条目并删除(每个服务器地址一条)。
 - `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：先从 `core-lock.json` 下载并校验预编译的 `wuwaterm` 与 manylinux 版 `_wuwaterm_text_kernel` wheel（无需 Rust 工具链），再检出固定的 Core、Web 源码并运行纯稿件与契约测试文件。
 - `Windows build and contracts`（`windows-build.yml`）：由 `core-wheels` 作业按 `core-lock.json` 下载并校验预编译的 Core 与 `win_amd64` 原生内核 wheel，随后并行运行 `test (1/2)` 与 `test (2/2)`（`windows-latest`、`uv sync --locked`、安装校验后的 Core wheel 与完整 `pytest` 套件）、`screenshots`（离屏工作台截图）、`package`（`uv build --no-cache` 与制品检查、`build.ps1` PyInstaller 打包、ZIP 校验与解压自检、构建残留检查），并由汇总门禁 `build and test` 确认全部通过。
 
-下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 0.14.0 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再按 `core-lock.json` 下载并校验预编译的匹配 `cp311-abi3-win_amd64` 原生内核 wheel 与 Core Python wheel（两者锁定同一 Core 发布版本，当前为 Core `v0.33.0`、内核 wheel `0.4.4`（运行时报告 `0.4.0`）；固定 Core 提交见 `core-lock.json` 与 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `87446af844f78b4470df29c31a961d6d39efeb14`；无需 Rust 工具链）：
+下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 0.14.0 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再按 `core-lock.json` 下载并校验预编译的匹配 `cp311-abi3-win_amd64` 原生内核 wheel 与 Core Python wheel（两者锁定同一 Core 发布版本，当前为 Core `v0.35.0`、内核 wheel `0.4.4`（运行时报告 `0.4.0`）；固定 Core 提交见 `core-lock.json` 与 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `88b995caae77606b8b2477f883386ed969148c36`；无需 Rust 工具链）：
 
 ```powershell
 uv sync --locked --managed-python --python 3.12.16 --extra dev --extra build
@@ -739,7 +746,7 @@ $env:PYTHONPATH = "src"
 python -m pytest tests/test_manuscript.py
 ```
 
-跨产品契约测试还需 Node 及 [固定的 Core 和 Web 源码](contracts/sources.json)，两者分别固定到 `My-Denia/WuwaTerm` 的对应发布提交（本版 Core 为 `v0.33.0`、Web 为 `web-v0.19.0`，两者均使用提交 `87446af8`）。`WUWATERM_CORE_ROOT` 指向固定 Core 提交的仓库根目录，`WUWATERM_WEB_ROOT` 指向固定 Web 提交下包含 `package.json`、`lib/` 和 `contracts/` 的 `web/` 目录。源码文件哈希与记录不符会失败；设置 `WUWATERM_CONTRACTS_REQUIRED=1` 后，缺少源码或 Node 也会失败。CI 强制执行 Core API 和 Web 双向稿件测试。
+跨产品契约测试还需 Node 及 [固定的 Core 和 Web 源码](contracts/sources.json)，两者分别固定到 `My-Denia/WuwaTerm` 的对应发布提交（Core 为 `v0.35.0` 的 `88b995ca`，Web 为 `web-v0.19.0` 的 `87446af8`）。`WUWATERM_CORE_ROOT` 指向固定 Core 提交的仓库根目录，`WUWATERM_WEB_ROOT` 指向固定 Web 提交下包含 `package.json`、`lib/` 和 `contracts/` 的 `web/` 目录。源码文件哈希与记录不符会失败；设置 `WUWATERM_CONTRACTS_REQUIRED=1` 后，缺少源码或 Node 也会失败。CI 强制执行 Core API 和 Web 双向稿件测试。
 
 离线性能基准脚本为 `scripts/benchmark_windows_perf.py` 与 `scripts/compare_perf_revisions.py`，重构前（`e6835f3`）与当前工作台架构（`bd239c7`）的 6 项量化性能对照结果见 [工作台性能对照基准报告](docs/benchmarks/workbench-before-after.md)；500 / 1000 / 2000 段大稿的后续两轮定向优化分别见 [D2 报告](docs/benchmarks/d2-before-after.md) 与 [D3 报告](docs/benchmarks/d3-before-after.md)。
 

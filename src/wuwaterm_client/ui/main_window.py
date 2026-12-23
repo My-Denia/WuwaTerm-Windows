@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import __version__, recent, strings, theme
+from .. import __version__, core_updates, recent, strings, theme
 from ..recovery import default_recovery_path
 from ..translation_memory import TmError, TranslationMemory, default_tm_path
 from ..api import CAPABILITY_DICTIONARY_IDENTITY, ApiClient, DictionaryIdentityResult
@@ -1292,6 +1292,21 @@ class MainWindow(QMainWindow):
                     action=error_presentation.ACTION_OPEN_SETTINGS,
                 )
                 return
+            if snap.terms_ready and (version := core_updates.session_runtime().dictionary_update_for(snap)):
+                if snap.preparing:
+                    self.global_banner.show_message(
+                        f"正在更新到 {version} 词库，仍可查询当前词库。", error_presentation.SEVERITY_INFO
+                    )
+                else:
+                    failed = snap.state == STATE_ERROR
+                    self.global_banner.show_message(
+                        f"更新失败，已保留当前词库。可重试更新到 {version}。" if failed
+                        else f"官方词库 {version} 可用。更新期间仍可查词。",
+                        error_presentation.SEVERITY_WARN if failed else error_presentation.SEVERITY_INFO,
+                        actions=((strings.SETTINGS_DICTIONARY_UPDATE_BUTTON,
+                                  lambda: self._finish_dictionary_setup(update_existing=True)),),
+                    )
+                return
             self.global_banner.clear()
             return
         if self.config.base_url is None:
@@ -1555,11 +1570,11 @@ class MainWindow(QMainWindow):
         self._apply_settings(dataclasses.replace(self.config, mode=target_mode))
         return client_mode(self.config) == target_mode
 
-    def _finish_dictionary_setup(self, dialog: QDialog | None = None) -> None:
+    def _finish_dictionary_setup(self, dialog: QDialog | None = None, *, update_existing: bool = False) -> None:
         bootstrap = self.dictionary_bootstrap
         client = self.api_client
         source = getattr(dialog, "pending_import", None)
-        if bootstrap.is_updating() or (source is None and bootstrap.snapshot().terms_ready):
+        if bootstrap.is_updating() or (not update_existing and source is None and bootstrap.snapshot().terms_ready):
             return
         if self._bootstrap_task is not None and not self._bootstrap_task.done():
             return
@@ -1578,7 +1593,7 @@ class MainWindow(QMainWindow):
                     if source is not None:
                         await bootstrap.import_terms_db(source)
                         return
-                    if not status.bootstrap_required or status.updating:
+                    if status.updating or not (update_existing or status.bootstrap_required):
                         return
                 if not bootstrap.is_updating():
                     await bootstrap.update()

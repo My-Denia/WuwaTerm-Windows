@@ -646,6 +646,55 @@ def test_default_llm_connection_tester_validates_models_list_honestly(monkeypatc
     asyncio.run(probe_proxy())
 
 
+def test_active_dictionary_update_uses_running_core_pin_and_one_click(
+    qapp, tmp_path, monkeypatch, managed_core, memory_vault
+):
+    from dataclasses import replace
+
+    from PySide6.QtWidgets import QPushButton
+
+    from wuwaterm_client import core_updates
+
+    runtime = core_updates.RuntimeChoice(tmp_path / "wuwaterm-core.exe", "1.0.0", "selected")
+    (tmp_path / "core-manifest.json").write_text(json.dumps({
+        "version": runtime.version, "platform": "windows-x64", "entrypoint": runtime.executable.name,
+        "api_protocol": {}, "data_contract": {"game_version": "4.0.0", "data_commit": "a" * 40},
+    }), encoding="utf-8")
+    monkeypatch.setattr(core_updates, "session_runtime", lambda: runtime)
+    feed = ManagedDictionary(data_dir=tmp_path)
+    window = MainWindow(ClientConfig(), dictionary_bootstrap=feed)
+    old = replace(_READY, source_game_version="3.8.0", pinned_commit="b" * 40)
+    managed_core.data_status = old
+    try:
+        feed.publish(old)
+        assert "4.0.0" in window.global_banner.message_text
+        managed_core.request_dictionary_update.assert_not_called()
+
+        async def settle(*, on_status):
+            on_status(replace(old, state="downloading", updating=True))
+            assert window.terms_view.search_button.isEnabled()
+            on_status(replace(old, source_game_version="4.0.0", pinned_commit="a" * 40))
+
+        async def update():
+            managed_core.wait_until_data_settles = settle
+            button = next(b for b in window.global_banner.findChildren(QPushButton)
+                          if b.text() == strings.SETTINGS_DICTIONARY_UPDATE_BUTTON)
+            button.click()
+            await window._bootstrap_task
+
+        asyncio.run(update())
+        managed_core.request_dictionary_update.assert_awaited_once_with(
+            force=False, base_url_prefix=None, protected_revisions=None
+        )
+        assert not window.global_banner.is_showing()
+        feed.publish(replace(old, source_game_version="4.0.0"))
+        assert "4.0.0" in window.global_banner.message_text
+        feed.publish(replace(old, source_game_version="4.1.0"))
+        assert not window.global_banner.is_showing()
+    finally:
+        window.close()
+
+
 def test_direct_mode_missing_dictionary_guides_to_local_dictionary_and_refreshes_on_ready(
     managed_core,
     qapp, tmp_path: Path, memory_vault
