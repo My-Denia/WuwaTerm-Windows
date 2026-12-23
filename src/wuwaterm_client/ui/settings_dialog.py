@@ -73,7 +73,6 @@ from ..services.dictionary_bootstrap import (
     STATE_DOWNLOADING,
     STATE_ERROR,
     BootstrapProgress,
-    DictionaryBootstrapService,
     DictionaryImportError,
     DictionarySnapshot,
 )
@@ -141,7 +140,7 @@ class SettingsDialog(QDialog):
         parent=None,
         validator: BaseUrlValidator | None = None,
         *,
-        dictionary_bootstrap: DictionaryBootstrapService | None = None,
+        dictionary_bootstrap: ManagedDictionary | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(strings.SETTINGS_TITLE)
@@ -934,9 +933,9 @@ class SettingsDialog(QDialog):
 
     # -- local dictionary internals ----------------------------------------
 
-    def _effective_bootstrap(self) -> DictionaryBootstrapService:
+    def _effective_bootstrap(self) -> ManagedDictionary:
         if self._dictionary_bootstrap is None:
-            self._dictionary_bootstrap = DictionaryBootstrapService()
+            self._dictionary_bootstrap = ManagedDictionary()
             self._dictionary_bootstrap.add_progress_listener(
                 self._bridge.progressReceived.emit
             )
@@ -1011,7 +1010,7 @@ class SettingsDialog(QDialog):
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            count = DictionaryBootstrapService.read_term_count(terms_db)
+            count = ManagedDictionary.read_term_count(terms_db)
             self.dictionary_term_count_value.setText(
                 str(count) if count is not None else strings.STATUS_UNKNOWN_VALUE
             )
@@ -1019,7 +1018,7 @@ class SettingsDialog(QDialog):
 
         async def _load() -> None:
             count = await asyncio.to_thread(
-                DictionaryBootstrapService.read_term_count, terms_db
+                ManagedDictionary.read_term_count, terms_db
             )
             self.dictionary_term_count_value.setText(
                 str(count) if count is not None else strings.STATUS_UNKNOWN_VALUE
@@ -1104,7 +1103,7 @@ class SettingsDialog(QDialog):
 
     async def _run_dictionary_update(
         self,
-        bootstrap: DictionaryBootstrapService,
+        bootstrap: ManagedDictionary,
         *,
         force: bool,
         base_url_prefix: str | None = None,
@@ -1146,7 +1145,7 @@ class SettingsDialog(QDialog):
         self.import_dictionary_file(Path(chosen))
 
     def import_dictionary_file(self, source: Path) -> None:
-        """Import a local ``terms.db`` read-only via ``DictionaryBootstrapService``."""
+        """Import a local ``terms.db`` read-only via ``ManagedDictionary``."""
         if self._dict_task is not None:
             return
         bootstrap = self._effective_bootstrap()
@@ -1170,7 +1169,7 @@ class SettingsDialog(QDialog):
             )
 
     async def _run_dictionary_import(
-        self, bootstrap: DictionaryBootstrapService, source: Path
+        self, bootstrap: ManagedDictionary, source: Path
     ) -> None:
         try:
             snapshot = await bootstrap.import_terms_db(source)

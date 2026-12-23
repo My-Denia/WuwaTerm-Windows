@@ -715,7 +715,7 @@ python scripts\core_lock.py download --platform win_amd64 --dest core-wheels
 uv pip install --python .venv\Scripts\python.exe --no-deps --force-reinstall (Get-Item core-wheels\wuwaterm-*.whl).FullName (Get-Item core-wheels\wuwaterm_text_kernel-*.whl).FullName
 ```
 
-`download` 在写入前校验 SHA-256 与 wheel 元数据，校验不符即拒绝安装；缓存目录用 `--reuse-verified` 复用时也会重新校验。历史 Core 源码验证仍由独立的 `legacy-core-validation.yml` 按需运行，常规构建与 CI 只消费 `core-lock.json` 锁定的 Core Release 资产。
+`download` 在写入前校验 SHA-256 与 wheel 元数据，校验不符即拒绝安装；缓存目录用 `--reuse-verified` 复用时也会重新校验。源码直连默认通过当前 Python 解释器运行 `-m wuwaterm.core_cli`，与安装版共用独立 Core 管理和词库更新流程。常规构建与 CI 只消费 `core-lock.json` 锁定的 Core Release 资产。
 
 安装完成后校验版本一致性，再运行测试与打包：
 

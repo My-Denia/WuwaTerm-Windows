@@ -2,11 +2,11 @@
 
 Defaults to single-machine direct mode (DeepSeek / OpenAI / custom OpenAI-compatible
 endpoint, API key stored in its own ``llm-api-key@<origin>`` keyring slot, live
-connectivity probe and staged ``DictionaryBootstrapService`` initialization). The
+connectivity probe and staged ``ManagedDictionary`` initialization). The
 advanced remote self-hosted Core one-step pairing flow stays intact alongside it.
 
 Cancelling the dialog propagates a real cancellation signal to
-``DictionaryBootstrapService`` when this dialog started a bootstrap task so no
+``ManagedDictionary`` when this dialog started a bootstrap task so no
 uncontrolled background build survives cancellation.
 """
 
@@ -70,7 +70,6 @@ from ..services.dictionary_bootstrap import (
     STATE_READY_TERMS_ONLY,
     STATE_UNREADY,
     BootstrapProgress,
-    DictionaryBootstrapService,
     DictionaryImportError,
     DictionarySnapshot,
 )
@@ -303,7 +302,7 @@ class FirstRunDialog(QDialog):
         validator: BaseUrlValidator | None = None,
         connection_tester: ConnectionTester | None = None,
         llm_connection_tester: LlmConnectionTester | None = None,
-        dictionary_bootstrap: DictionaryBootstrapService | None = None,
+        dictionary_bootstrap: ManagedDictionary | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(strings.FIRST_RUN_DIRECT_HEADLINE)
@@ -1135,9 +1134,9 @@ class FirstRunDialog(QDialog):
 
     # -- local dictionary bootstrap ----------------------------------------
 
-    def _effective_bootstrap(self) -> DictionaryBootstrapService:
+    def _effective_bootstrap(self) -> ManagedDictionary:
         if self._dictionary_bootstrap is None:
-            self._dictionary_bootstrap = DictionaryBootstrapService()
+            self._dictionary_bootstrap = ManagedDictionary()
             self._dictionary_bootstrap.add_progress_listener(
                 self._bridge.progressReceived.emit
             )
@@ -1221,7 +1220,7 @@ class FirstRunDialog(QDialog):
             )
 
     async def _run_dictionary_import(
-        self, bootstrap: DictionaryBootstrapService, source: Path
+        self, bootstrap: ManagedDictionary, source: Path
     ) -> None:
         try:
             snapshot = await bootstrap.import_terms_db(source)

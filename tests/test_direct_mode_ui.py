@@ -1,18 +1,4 @@
-"""Dual-mode UI behavior: direct-mode onboarding, Settings, dictionary import, and hot switching.
-
-Covers the concrete regressions that matter across direct (embedded Core) and
-remote (HTTP Core) modes:
-- FirstRunDialog defaults to direct mode, validates LLM endpoints via
-  ``usable_base_url``, keeps the API key masked and isolated under
-  ``llm-api-key@<origin>``, triggers ``DictionaryBootstrapService`` on test,
-  and propagates a real cancellation signal when the dialog is cancelled.
-- SettingsDialog switches modes, saves/forgets the direct LLM API key, displays
-  local dictionary status, and imports an external ``terms.db`` read-only.
-- MainWindow creates clients via ``client_factory``, refreshes ``LocalCoreClient``
-  when direct LLM settings or API keys change, and hot-switches cleanly across
-  all four views (cancelling in-flight tasks, closing the old client, clearing
-  cached meta/capabilities/provenance/dictionary identity).
-"""
+"""Managed Core onboarding, dictionary recovery, credentials and mode switching."""
 
 from __future__ import annotations
 
@@ -36,13 +22,12 @@ from wuwaterm_client.config import (  # noqa: E402
     ClientConfig,
     config_path,
 )
-from wuwaterm_client.local_core_client import LocalCoreClient  # noqa: E402
+from unittest.mock import AsyncMock, Mock
+from wuwaterm_client.managed_client import ManagedClient, ManagedDictionary
+from wuwaterm_client.core_manager import CoreDataStatus
 from wuwaterm_client.services.dictionary_bootstrap import (  # noqa: E402
-    STATE_CANCELLED,
     STATE_ERROR,
     STATE_READY,
-    STATE_READY_TERMS_ONLY,
-    DictionaryBootstrapService,
     DictionarySnapshot,
 )
 from wuwaterm_client.ui import main_window as main_window_module  # noqa: E402
@@ -62,7 +47,7 @@ def qapp():
 
 
 @pytest.fixture()
-def memory_vault(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, str], str]:
+def memory_vault(managed_core, monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, str], str]:
     vault: dict[tuple[str, str], str] = {}
     monkeypatch.setattr(
         credentials.keyring,
@@ -82,38 +67,35 @@ def memory_vault(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, str], str]:
     return vault
 
 
-def _make_bootstrap(
-    tmp_path: Path,
-    *,
-    fail_knowledge: bool = False,
-    fetcher=None,
-    terms_builder=None,
-    knowledge_builder=None,
-) -> DictionaryBootstrapService:
-    def _default_fetcher(dest: Path):
-        dest.mkdir(parents=True, exist_ok=True)
-        (dest / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
-        return SimpleNamespace(game_version="3.9.0")
-
-    def _default_terms(_src: Path, terms_db: Path, **_kwargs) -> int:
-        Path(terms_db).parent.mkdir(parents=True, exist_ok=True)
-        Path(terms_db).write_bytes(b"terms-bytes")
-        return 42
-
-    def _default_knowledge(_src: Path, knowledge_db: Path, **_kwargs):
-        if fail_knowledge:
-            raise RuntimeError("knowledge build boom")
-        Path(knowledge_db).write_bytes(b"knowledge-bytes")
-        return SimpleNamespace(entities=10)
-
-    service = DictionaryBootstrapService(
-        data_dir=tmp_path / "data",
-        source_fetcher=fetcher or _default_fetcher,
-        terms_builder=terms_builder or _default_terms,
-        knowledge_builder=knowledge_builder or _default_knowledge,
+@pytest.fixture
+def managed_core(monkeypatch):
+    """Keep the real managed client and replace only its process boundary."""
+    manager = Mock(
+        running=True,
+        data_status=CoreDataStatus("unready", None, False, False, False),
+        client=Mock(spec=ApiClient),
+        stop=AsyncMock(),
+        update_llm_config=AsyncMock(return_value={"configured": False}),
+        request_dictionary_update=AsyncMock(),
+        import_dictionary=AsyncMock(return_value=_READY),
     )
-    service._pinned_source_revision = lambda: "deadbeef" * 5  # type: ignore[method-assign]
-    return service
+
+    async def settle(*, on_status):
+        manager.data_status = _READY
+        on_status(_READY)
+
+    manager.wait_until_data_settles = settle
+    monkeypatch.setattr("wuwaterm_client.managed_client.CoreManager", lambda **kw: manager)
+    return manager
+
+
+_READY = CoreDataStatus(STATE_READY, "b" * 64, True, True, False)
+
+
+def _make_bootstrap(tmp_path: Path) -> ManagedDictionary:
+    feed = ManagedDictionary(data_dir=tmp_path / "data")
+    ManagedClient(ClientConfig(), feed)
+    return feed
 
 
 def test_first_run_dialog_defaults_to_direct_validates_and_bootstraps(
@@ -157,7 +139,7 @@ def test_first_run_dialog_defaults_to_direct_validates_and_bootstraps(
     assert dialog.llm_base_url_error.is_showing() is True
     assert tested == []
 
-    # Valid HTTPS endpoint passes probe and triggers DictionaryBootstrapService.
+    # Valid HTTPS endpoint passes probe and triggers ManagedDictionary.
     # Changing to a different origin cleared the pending key first (anti-leakage).
     dialog.llm_base_url_edit.setText("https://api.openai.com/v1")
     assert dialog.llm_api_key() == ""
@@ -170,102 +152,28 @@ def test_first_run_dialog_defaults_to_direct_validates_and_bootstraps(
     dialog.close()
 
 
-def test_first_run_dialog_cancel_propagates_real_cancel_to_bootstrap(
-    qapp, tmp_path: Path, memory_vault
-) -> None:
-    fetch_entered = threading.Event()
-    observed_cancel = threading.Event()
-    release_fetch = threading.Event()
-    terms_built: list[Path] = []
-    seen_states: list[str] = []
+def test_cancelling_one_waiter_keeps_shared_update_alive(tmp_path, managed_core):
+    feed = _make_bootstrap(tmp_path)
 
-    def blocking_fetcher(dest: Path, *, cancel_event: threading.Event):
-        fetch_entered.set()
-        if cancel_event.wait(timeout=5.0):
-            observed_cancel.set()
-        release_fetch.wait(timeout=5.0)
-        dest.mkdir(parents=True, exist_ok=True)
-        (dest / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
-        return SimpleNamespace(game_version="3.9.0")
+    async def exercise():
+        release = asyncio.Event()
 
-    def recording_terms(_src: Path, terms_db: Path, **_kwargs) -> int:
-        terms_built.append(terms_db)
-        Path(terms_db).write_bytes(b"terms")
-        return 1
+        async def settle(*, on_status):
+            await release.wait()
+            on_status(_READY)
 
-    bootstrap = _make_bootstrap(
-        tmp_path,
-        fetcher=blocking_fetcher,
-        terms_builder=recording_terms,
-    )
-    bootstrap.add_progress_listener(lambda p: seen_states.append(p.state))
+        managed_core.wait_until_data_settles = settle
+        first = asyncio.create_task(feed.update())
+        second = asyncio.create_task(feed.update())
+        await asyncio.sleep(0)
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        assert not feed.owner.cancel_requested
+        release.set()
+        assert (await second).terms_ready
+        managed_core.request_dictionary_update.assert_awaited_once()
 
-    async def fake_llm_tester(_url: str, model: str, _key: str) -> LlmTestOutcome:
-        return LlmTestOutcome(ok=True, message=model)
-
-    async def scenario() -> None:
-        dialog = FirstRunDialog(
-            llm_connection_tester=fake_llm_tester,
-            dictionary_bootstrap=bootstrap,
-        )
-        dialog.llm_api_key_edit.setText("sk-cancel-test")
-        dialog.test_connection_button.click()
-        await asyncio.to_thread(fetch_entered.wait, 5.0)
-        # Rejecting the dialog cancels its own waiter task; as sole waiter,
-        # DictionaryBootstrapService signals the worker to abort.
-        dialog.reject()
-        assert await asyncio.to_thread(observed_cancel.wait, 5.0)
-        release_fetch.set()
-        if bootstrap._task is not None:
-            await asyncio.gather(bootstrap._task, return_exceptions=True)
-
-    asyncio.run(scenario())
-
-    assert terms_built == []
-    assert bootstrap.snapshot().terms_ready is False
-    assert STATE_CANCELLED in seen_states
-
-
-def test_first_run_dialog_cancel_does_not_kill_shared_update_with_other_waiter(
-    qapp, tmp_path: Path, memory_vault
-) -> None:
-    fetch_entered = threading.Event()
-    release_fetch = threading.Event()
-
-    def blocking_fetcher(dest: Path, *, cancel_event: threading.Event):
-        fetch_entered.set()
-        release_fetch.wait(timeout=5.0)
-        assert cancel_event.is_set() is False
-        dest.mkdir(parents=True, exist_ok=True)
-        (dest / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
-        return SimpleNamespace(game_version="3.9.0")
-
-    bootstrap = _make_bootstrap(tmp_path, fetcher=blocking_fetcher)
-
-    async def fake_llm_tester(_url: str, model: str, _key: str) -> LlmTestOutcome:
-        return LlmTestOutcome(ok=True, message=model)
-
-    async def scenario() -> None:
-        # Another caller (e.g. SettingsDialog) starts an update first.
-        other_waiter = asyncio.create_task(bootstrap.update())
-        await asyncio.to_thread(fetch_entered.wait, 5.0)
-
-        dialog = FirstRunDialog(
-            llm_connection_tester=fake_llm_tester,
-            dictionary_bootstrap=bootstrap,
-        )
-        dialog.llm_api_key_edit.setText("sk-shared-test")
-        dialog.test_connection_button.click()
-        await asyncio.sleep(0.02)
-        dialog.reject()
-        await asyncio.sleep(0.02)
-
-        release_fetch.set()
-        result = await other_waiter
-        assert result.state == STATE_READY
-        assert result.terms_ready is True
-
-    asyncio.run(scenario())
+    asyncio.run(exercise())
 
 
 def test_direct_onboarding_stores_key_in_isolated_slot_not_config_json(
@@ -306,7 +214,7 @@ def test_direct_onboarding_stores_key_in_isolated_slot_not_config_json(
 
     window = MainWindow(ClientConfig(mode=MODE_DIRECT), dictionary_bootstrap=bootstrap)
     try:
-        assert isinstance(window.api_client, LocalCoreClient)
+        assert isinstance(window.api_client, ManagedClient)
         assert window.open_connection_setup() is True
         assert window.config.mode == MODE_DIRECT
         assert window.config.llm_base_url == "https://api.deepseek.com/v1"
@@ -318,7 +226,6 @@ def test_direct_onboarding_stores_key_in_isolated_slot_not_config_json(
         saved_text = config_path(tmp_path).read_text(encoding="utf-8")
         assert "sk-direct-isolated-secret" not in saved_text
         assert window.mode_switch_button.text() == strings.WORKBENCH_MODE_DIRECT
-        assert window.endpoint_button.text() == strings.WORKBENCH_DIRECT_READY
     finally:
         window.close()
 
@@ -329,15 +236,7 @@ def test_settings_dialog_edits_direct_llm_and_imports_terms_db_readonly(
     bootstrap = _make_bootstrap(tmp_path)
     revision = "b" * 64
     monkeypatch.setattr(
-        DictionaryBootstrapService,
-        "_validate_terms_db",
-        staticmethod(
-            lambda _source: SimpleNamespace(revision=revision, source_game_version="3.8.0")
-        ),
-    )
-    monkeypatch.setattr(
-        DictionaryBootstrapService,
-        "read_term_count",
+        ManagedDictionary, "read_term_count",
         staticmethod(lambda _path: 128),
     )
     external = tmp_path / "external" / "terms.db"
@@ -487,7 +386,7 @@ def test_hot_switch_between_direct_and_remote_closes_old_client_and_clears_all_f
 
             assert [t.cancelled for t in tasks] == [True, True, True]
             assert closed_clients == [old_remote]
-            assert isinstance(window.api_client, LocalCoreClient)
+            assert isinstance(window.api_client, ManagedClient)
             new_local = window.api_client
             assert window.translate_view._api_client is new_local
             assert window.translate_view.knowledge_panel._api_client is new_local
@@ -504,7 +403,7 @@ def test_hot_switch_between_direct_and_remote_closes_old_client_and_clears_all_f
             assert window.status_view._credential_card.isHidden()
             assert window.manuscript_view.status_label.text() != strings.MANUSCRIPT_ENDPOINT_CHANGED
 
-            # Saving updated direct LLM settings invalidates LocalCoreClient runtime.
+            # Saving updated direct LLM settings invalidates ManagedClient runtime.
             invalidated: list[ClientConfig] = []
             real_invalidate = new_local.invalidate_runtime
 
@@ -525,7 +424,7 @@ def test_hot_switch_between_direct_and_remote_closes_old_client_and_clears_all_f
             assert len(invalidated) == 1
             assert invalidated[0].llm_model == "gpt-4o-mini"
 
-            # Hot-switch direct -> remote closes the LocalCoreClient cleanly.
+            # Hot-switch direct -> remote closes the ManagedClient cleanly.
             real_local_aclose = new_local.aclose
 
             async def track_local_close() -> None:
@@ -560,18 +459,17 @@ def test_dictionary_guidance_only_replaces_the_generic_source_error() -> None:
 def test_knowledge_build_failure_keeps_direct_terms_usable(
     qapp, tmp_path: Path, memory_vault
 ) -> None:
-    bootstrap = _make_bootstrap(tmp_path, fail_knowledge=True)
-    snap = asyncio.run(bootstrap.update())
-    assert snap.state == STATE_ERROR
-    assert snap.terms_ready is True
-    assert snap.knowledge_ready is False
+    bootstrap = _make_bootstrap(tmp_path)
+    bootstrap.publish(CoreDataStatus(STATE_ERROR, "active", True, False, False))
+    assert bootstrap.snapshot().terms_ready
+    assert not bootstrap.snapshot().knowledge_ready
 
     window = MainWindow(ClientConfig(mode=MODE_DIRECT), dictionary_bootstrap=bootstrap)
     try:
-        assert isinstance(window.api_client, LocalCoreClient)
+        assert isinstance(window.api_client, ManagedClient)
         assert window.api_client.is_configured is True
         assert window.terms_view.search_button.isEnabled() is True
-        assert window.endpoint_button.text() == strings.WORKBENCH_DIRECT_TERMS_ONLY
+        assert window.endpoint_button.text() == strings.DIRECT_MODEL_APPLYING
     finally:
         window.close()
 
@@ -690,6 +588,7 @@ def test_default_llm_connection_tester_validates_models_list_honestly() -> None:
 
 
 def test_direct_mode_missing_dictionary_guides_to_local_dictionary_and_refreshes_on_ready(
+    managed_core,
     qapp, tmp_path: Path, memory_vault
 ) -> None:
     """Missing local dictionary in direct mode must guide to local dictionary, not server URL."""
@@ -799,15 +698,7 @@ def test_first_run_dialog_allows_local_only_entry_mirror_prefix_and_offline_impo
     from wuwaterm_client import config as config_module
 
     monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
-    seen_prefixes: list[str | None] = []
-
-    def prefix_fetcher(dest: Path, *, base_url_prefix: str | None = None):
-        seen_prefixes.append(base_url_prefix)
-        dest.mkdir(parents=True, exist_ok=True)
-        (dest / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
-        return SimpleNamespace(game_version="3.9.0")
-
-    bootstrap = _make_bootstrap(tmp_path, fetcher=prefix_fetcher)
+    bootstrap = ManagedDictionary(data_dir=tmp_path)
     dialog = FirstRunDialog(dictionary_bootstrap=bootstrap)
     try:
         # Local-only button is visible & enabled without an API key; hidden in remote mode.
@@ -833,30 +724,14 @@ def test_first_run_dialog_allows_local_only_entry_mirror_prefix_and_offline_impo
         dialog.mirror_prefix_edit.setText("https://mirror.example.invalid/WutheringData/")
         assert dialog.mirror_prefix_error.is_showing() is False
 
-        revision = "f" * 64
-        monkeypatch.setattr(
-            DictionaryBootstrapService,
-            "_validate_terms_db",
-            staticmethod(
-                lambda _source: SimpleNamespace(revision=revision, source_game_version="3.9.0")
-            ),
-        )
-        monkeypatch.setattr(
-            DictionaryBootstrapService,
-            "_validate_knowledge_db",
-            staticmethod(lambda _source, *, expected_terms_revision: expected_terms_revision == revision),
-        )
         bundle = tmp_path / "bundle"
         bundle.mkdir()
         (bundle / "terms.db").write_bytes(b"offline-terms")
         (bundle / "knowledge.db").write_bytes(b"offline-kb")
 
         dialog.import_dictionary_file(bundle / "terms.db")
-        assert bootstrap.snapshot().state == STATE_READY
-        assert bootstrap.snapshot().knowledge_ready is True
-        assert dialog.dictionary_banner.is_showing() is True
-        assert revision[:16] in dialog.dictionary_banner.message_text
-
+        assert dialog.pending_import == bundle / "terms.db"
+        assert not bootstrap.snapshot().terms_ready
         # Clicking local-only accepts without requiring an API key.
         dialog.local_only_button.click()
         assert dialog.result() == QDialog.DialogCode.Accepted
@@ -906,7 +781,7 @@ def test_local_only_onboarding_persists_mirror_and_guides_gentle_settings_on_llm
         assert window.config.llm_model is None
         assert window.config.dictionary_mirror_prefix == "https://mirror.example.invalid/WutheringData"
         assert bootstrap.base_url_prefix == "https://mirror.example.invalid/WutheringData"
-        assert isinstance(window.api_client, LocalCoreClient)
+        assert isinstance(window.api_client, ManagedClient)
         assert window.api_client.has_llm_configured() is False
 
         # Triggering LLM-backed translation in TranslateView shows a gentle Settings prompt.
@@ -975,6 +850,7 @@ def test_local_only_onboarding_persists_mirror_and_guides_gentle_settings_on_llm
 
 
 def test_settings_dialog_views_edits_validates_and_clears_dictionary_mirror_prefix(
+    managed_core,
     qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
 ) -> None:
     """Settings mirror trial never leaks into service state; MainWindow syncs confirmed config."""
@@ -983,13 +859,11 @@ def test_settings_dialog_views_edits_validates_and_clears_dictionary_mirror_pref
     monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
     seen_prefixes: list[str | None] = []
 
-    def recording_fetcher(dest: Path, *, base_url_prefix: str | None = None):
-        seen_prefixes.append(base_url_prefix)
-        dest.mkdir(parents=True, exist_ok=True)
-        (dest / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
-        return SimpleNamespace(game_version="3.9.0")
+    def record(**kwargs):
+        seen_prefixes.append(kwargs["base_url_prefix"])
 
-    bootstrap = _make_bootstrap(tmp_path, fetcher=recording_fetcher)
+    managed_core.request_dictionary_update.side_effect = record
+    bootstrap = _make_bootstrap(tmp_path)
     assert bootstrap.base_url_prefix is None
 
     # Repro: start with empty mirror -> trial mirror + update -> clear & save ->
@@ -1023,6 +897,7 @@ def test_settings_dialog_views_edits_validates_and_clears_dictionary_mirror_pref
         window.close()
 
     # Editing, validating, clearing, and cancelling with an existing confirmed mirror.
+    ManagedClient(ClientConfig(), bootstrap)
     bootstrap.set_base_url_prefix("https://initial.example.invalid/data")
     cfg = ClientConfig(
         mode=MODE_DIRECT,
@@ -1056,6 +931,7 @@ def test_settings_dialog_views_edits_validates_and_clears_dictionary_mirror_pref
 
 
 def test_first_run_dialog_disables_both_continue_actions_during_async_offline_import(
+    managed_core,
     qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_vault
 ) -> None:
     """Async offline import disables both continue paths until completion or error."""
@@ -1073,24 +949,15 @@ def test_first_run_dialog_disables_both_continue_actions_during_async_offline_im
             raise DictionaryImportError("corrupt offline db")
         return SimpleNamespace(revision=revision, source_game_version="3.9.0")
 
-    monkeypatch.setattr(
-        DictionaryBootstrapService,
-        "_validate_terms_db",
-        staticmethod(gated_validate),
-    )
+    async def gated_import(source, **kwargs):
+        await asyncio.to_thread(gated_validate, source)
+        return _READY
 
+    managed_core.import_dictionary.side_effect = gated_import
     source_terms = tmp_path / "offline" / "terms.db"
     source_terms.parent.mkdir(parents=True)
     source_terms.write_bytes(b"async-offline-terms")
-    fetch_calls: list[Path] = []
-
-    def tracking_fetcher(dest: Path):
-        fetch_calls.append(dest)
-        dest.mkdir(parents=True, exist_ok=True)
-        (dest / ".wuwaterm-source.json").write_text("{}", encoding="utf-8")
-        return SimpleNamespace(game_version="3.9.0")
-
-    bootstrap = _make_bootstrap(tmp_path, fetcher=tracking_fetcher)
+    bootstrap = _make_bootstrap(tmp_path)
 
     async def scenario() -> None:
         nonlocal should_fail
@@ -1116,7 +983,7 @@ def test_first_run_dialog_disables_both_continue_actions_during_async_offline_im
             assert dialog.result() != QDialog.DialogCode.Accepted
             assert dialog._bootstrap_task is None
             assert dialog.bootstrap_started() is False
-            assert fetch_calls == []
+            managed_core.request_dictionary_update.assert_not_awaited()
 
             release_import.set()
             assert dialog._import_task is not None

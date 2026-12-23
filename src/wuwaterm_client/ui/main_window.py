@@ -67,7 +67,7 @@ from ..errors import (
     ClientError,
     message_for,
 )
-from ..managed_client import ManagedClient
+from ..managed_client import ManagedClient, ManagedDictionary
 from ..services.dictionary_bootstrap import (
     STATE_BUILDING_KNOWLEDGE,
     STATE_BUILDING_TERMS,
@@ -76,7 +76,6 @@ from ..services.dictionary_bootstrap import (
     STATE_READY,
     STATE_READY_TERMS_ONLY,
     BootstrapProgress,
-    DictionaryBootstrapService,
     DictionaryImportError,
     DictionarySnapshot,
 )
@@ -203,7 +202,7 @@ class MainWindow(QMainWindow):
         config: ClientConfig | None = None,
         parent: QWidget | None = None,
         *,
-        dictionary_bootstrap: DictionaryBootstrapService | None = None,
+        dictionary_bootstrap: ManagedDictionary | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(strings.APP_TITLE)
