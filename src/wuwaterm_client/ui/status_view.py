@@ -35,7 +35,7 @@ from ..credentials import (
     call_with_origin,
     read_token,
 )
-from ..errors import ClientError
+from ..errors import ClientError, ERROR_UNSUPPORTED_CORE
 from ..managed_client import ManagedClient
 from . import error_presentation
 from .components import (
@@ -444,7 +444,7 @@ class StatusView(QWidget):
             # say, including about its own failure.
             if generation != self._generation:
                 return
-            if not self._active_silent:
+            if not self._active_silent or exc.code == ERROR_UNSUPPORTED_CORE:
                 self._show_error(exc)
             elif self.status_label.text() == strings.STATUS_LOADING:
                 self.status_label.clear()

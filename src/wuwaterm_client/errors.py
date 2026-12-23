@@ -37,6 +37,7 @@ ERROR_INTERNAL = "internal"
 ERROR_OFFLINE = "offline"
 ERROR_TIMEOUT = "timeout"
 ERROR_CANCELLED = "cancelled"
+ERROR_UNSUPPORTED_CORE = "unsupported_core"
 ERROR_UNKNOWN = "unknown"
 # Raised before any request is sent, in three situations, of which only the
 # first is worded into the message below and only the first is reachable by an
@@ -76,6 +77,7 @@ MESSAGE_BY_CODE: dict[str, str] = {
     ERROR_OFFLINE: strings.ERROR_MSG_OFFLINE,
     ERROR_TIMEOUT: strings.ERROR_MSG_TIMEOUT,
     ERROR_CANCELLED: strings.STATUS_CANCELLED,
+    ERROR_UNSUPPORTED_CORE: strings.ERROR_MSG_UNSUPPORTED_CORE,
     ERROR_UNKNOWN: strings.ERROR_MSG_UNKNOWN,
     ERROR_INSECURE_ENDPOINT: strings.ERROR_MSG_INSECURE_ENDPOINT,
     ERROR_NOT_CONFIGURED: strings.ERROR_MSG_NOT_CONFIGURED,

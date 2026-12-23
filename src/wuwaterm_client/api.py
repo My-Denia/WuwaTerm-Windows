@@ -36,6 +36,7 @@ from .errors import (
     ERROR_TIMEOUT,
     ERROR_UNAUTHORIZED,
     ERROR_UNKNOWN,
+    ERROR_UNSUPPORTED_CORE,
     ClientError,
 )
 from .localized_terms import (
@@ -47,14 +48,12 @@ from .localized_terms import (
     is_source_lang as is_localized_source_lang,
     valid_limit as valid_localized_limit,
 )
-from . import official_collisions, structure
+from . import official_collisions
 from .knowledge import (
     CAPABILITY_STREAM as CAPABILITY_STREAM,
     CAPABILITY_KNOWLEDGE_RETRIEVAL,
-    CAPABILITY_LONG_DOC_LEDGER,
     CAPABILITY_PROMPT_REFERENCES,
     CAPABILITY_USER_MEMORY_CONTEXT,
-    degrade_document_anchor,
     DEFAULT_TOP_K,
     KnowledgeQueryRequest,
     KnowledgeQueryResponse,
@@ -111,6 +110,12 @@ _BEARER_PREFIX = "Bearer "
 # StatusView._apply_api_version, reached from _show_meta.
 SUPPORTED_API_VERSIONS: tuple[str, ...] = ("v1",)
 REVIEW_FEATURES_V2 = "dense-128,reason-v1"
+
+
+def core_version_too_old(version: str) -> bool:
+    """Only a known release below the minimum proves incompatibility."""
+    match = re.match(r"v?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(?![0-9])", version)
+    return match is not None and tuple(map(int, match.groups())) < (0, 32, 0)
 
 
 def review_feature_header(features=()) -> str:
@@ -381,7 +386,7 @@ class DictionaryIdentityResult:
 
 
 def _review_report(
-    data: Any, source: str, target: str, *, review_version: str = "review-v2", ambiguous: bool = False,
+    data: Any, source: str, target: str, *, ambiguous: bool = False,
 ) -> ReviewReport:
     """Accept a report only for the exact text and locations submitted.
 
@@ -390,18 +395,17 @@ def _review_report(
     An ``ambiguous_mention`` finding is accepted only when the request asked
     for ``ambiguous-mention-v1`` (``ambiguous``).
     """
-    v2 = review_version == "review-v2"
-    if not valid_report(data, source, target, v4=v2, v5=v2 and ambiguous):
+    if not valid_report(data, source, target, v4=True, v5=ambiguous):
         raise ValueError("review is not a supported report")
     for side, text in (("source", source), ("target", target)):
         revision = hashlib.sha256(text.encode("utf-8")).hexdigest()
         if data[f"{side}_revision"] != revision:
             raise ValueError(f"{side} revision does not match")
-    if data["rule_version"] != review_version:
+    if data["rule_version"] != "review-v2":
         raise ValueError("unexpected review version")
     # The v2 matcher basis is essential to bind a report to the algorithm
     # that produced it, and the requested capability guarantees this field.
-    if v2 and "matcher_revision" not in data:
+    if "matcher_revision" not in data:
         raise ValueError("missing matcher revision")
     return data
 
@@ -537,6 +541,7 @@ class ApiClient:
         base_url = _normalized(base_url)
         if base_url is not None:
             _require_confidential_endpoint(base_url)
+        self._unsupported_core = False
         self._configured = base_url is not None
         # The last capability list ``get_capabilities`` actually returned.
         # ``translate`` reads it to keep user-memory-context-v1 fields off an
@@ -622,6 +627,7 @@ class ApiClient:
         _require_confidential_endpoint(base_url)
         self._client.base_url = httpx.URL(base_url)
         self._configured = True
+        self._unsupported_core = False
         # Capabilities are per-server: forget the old server's list so a
         # switch back to an older server cannot inherit user-memory fields
         # it would reject until its own list is fetched again.
@@ -721,6 +727,8 @@ class ApiClient:
         if not self._configured:
             raise ClientError(ERROR_NOT_CONFIGURED)
         self._guard_request_target(url)
+        if self._unsupported_core and url != "/v1/meta":
+            await self._recheck_core_version()
         try:
             # Extra headers first, so they can never replace the credential.
             merged = dict(headers) if headers else {}
@@ -859,18 +867,6 @@ class ApiClient:
                     "memory_references",
                 ):
                     validated_context.pop(key, None)
-            elif (
-                CAPABILITY_LONG_DOC_LEDGER not in self._capabilities
-                and validated_context.get("document_anchor") is not None
-            ):
-                # The backend speaks the pre-ledger anchor: keep the last
-                # heading level and the human-first 6-pair/420-scalar shape
-                # instead of sending fields it would reject as unknown.
-                degraded = degrade_document_anchor(validated_context["document_anchor"])
-                if degraded is None:
-                    validated_context.pop("document_anchor", None)
-                else:
-                    validated_context["document_anchor"] = degraded
             if validated_context:
                 body["context"] = validated_context
         if include_prompt_references:
@@ -901,6 +897,8 @@ class ApiClient:
         if not self._configured:
             raise ClientError(ERROR_NOT_CONFIGURED)
         self._guard_request_target(url)
+        if self._unsupported_core:
+            await self._recheck_core_version()
         try:
             async with self._client.stream(
                 "POST", url, json=body, headers=self._headers(), timeout=self._translate_timeout,
@@ -936,8 +934,7 @@ class ApiClient:
         """Read-only companion domain knowledge lookup (``POST /v1/knowledge/query``).
 
         Always sends ``mode="lexical"`` and refuses any hit claiming
-        ``lock_eligible=True``. Compatible with Core ``v0.17.0``, Core ``main``
-        (K1 evidence fields), and optional Wave 1 abstention metadata.
+        ``lock_eligible=True``.
         """
         request_model = KnowledgeQueryRequest.build(
             query, top_k=top_k, categories=categories
@@ -1039,7 +1036,6 @@ class ApiClient:
         alignments: list[dict[str, Any]] | None = None,
         resolutions: list[dict[str, Any]] | None = None,
         resolution_context: dict[str, str] | None = None,
-        review_version: str = "review-v2",
         features: Any = (),
     ) -> ReviewReport:
         """One term check. ``resolutions`` and ``resolution_context`` go out
@@ -1051,47 +1047,40 @@ class ApiClient:
             raise ValueError("resolutions need a resolution_context")
         body: dict[str, Any] = {
             "source": source, "target": target, "direction": direction,
-            "review_version": review_version,
+            "review_version": "review-v2",
         }
         if alignments is not None:
             body["alignments"] = alignments
         if resolutions:
             body["resolutions"] = list(resolutions)
             body["resolution_context"] = resolution_context
-        v2 = review_version == "review-v2"
-        ambiguous = v2 and REVIEW_FEATURE_AMBIGUOUS_MENTION in tuple(features or ())
-        extra_headers = {"X-WuwaTerm-Review-Features": review_feature_header(features)} if v2 else None
+        ambiguous = REVIEW_FEATURE_AMBIGUOUS_MENTION in tuple(features or ())
+        extra_headers = {"X-WuwaTerm-Review-Features": review_feature_header(features)}
         response = await self._request(
-            "POST", "/v1/reviews", json=body, matcher_basis=v2, headers=extra_headers,
+            "POST", "/v1/reviews", json=body, matcher_basis=True, headers=extra_headers,
         )
         return self._parsed(
-            lambda data: _review_report(data, source, target, review_version=review_version, ambiguous=ambiguous),
+            lambda data: _review_report(data, source, target, ambiguous=ambiguous),
             self._json(response),
         )
 
-    async def structure_check(self, body: dict[str, Any]) -> dict[str, Any]:
-        """One Layer 1 batch (``structure-check-v1``, Core ADR 0022): a body
-        from ``structure.batches``. The caller decides, from
-        ``get_capabilities()``, whether the server lists the capability. The
-        response is accepted only for exactly the segments sent."""
-        if not structure.valid_request(body):
-            raise ValueError("not a structure-check-v1 request")
-        response = await self._request(
-            "POST", "/v1/structure-checks",
-            content=structure.encode(body),
-            headers={"Content-Type": "application/json"},
-        )
-
-        def accept(data: Any) -> dict[str, Any]:
-            if not structure.valid_response(data, body):
-                raise ValueError("not a structure-check-v1 response for this request")
-            return data
-
-        return self._parsed(accept, self._json(response))
+    async def _recheck_core_version(self) -> None:
+        endpoint = self._client.base_url
+        await self.get_meta()
+        # Never forward a pending draft to an address selected during the probe.
+        if endpoint != self._client.base_url:
+            raise ClientError(ERROR_CANCELLED)
 
     async def get_meta(self) -> MetaResult:
         response = await self._request("GET", "/v1/meta")
-        return self._parsed(MetaResult.from_json, self._json(response))
+        meta = self._parsed(MetaResult.from_json, self._json(response))
+        # HTTP v1 spans multiple incompatible generations of Core.
+        unsupported = core_version_too_old(meta.service_version)
+        if response.request.url == self._client.base_url.join("v1/meta"):
+            self._unsupported_core = unsupported
+        if unsupported:
+            raise ClientError(ERROR_UNSUPPORTED_CORE, request_id=meta.request_id)
+        return meta
 
     async def get_dictionary(self) -> DictionaryIdentityResult | None:
         """The served dictionary's authoritative identity (``GET /v1/dictionary``).
@@ -1123,14 +1112,12 @@ class ApiClient:
         return identity
 
     async def get_capabilities(self) -> frozenset[str]:
-        """Optional capabilities the server lists. A server without the
-        endpoint (404) has none."""
+        """Optional features of a supported Core server."""
         try:
             response = await self._request("GET", "/v1/capabilities")
         except ClientError as exc:
             if exc.status_code == 404:
-                self._capabilities = frozenset()
-                return self._capabilities
+                raise ClientError(ERROR_UNSUPPORTED_CORE, status_code=404) from exc
             raise
         capabilities = self._parsed(parse_capabilities, self._json(response))
         self._capabilities = capabilities

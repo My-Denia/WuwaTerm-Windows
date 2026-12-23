@@ -93,29 +93,6 @@ _LONG_DOC_ANCHOR = {
 }
 
 
-def test_document_anchor_is_degraded_for_a_pre_ledger_backend() -> None:
-    captured: dict[str, object] = {}
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        captured["body"] = json.loads(request.content)
-        return httpx.Response(200, json=_translation_payload())
-
-    client = _client(handler)
-    client._capabilities = frozenset({"translation-context-v1", "user-memory-context-v1"})
-
-    async def scenario() -> None:
-        await client.translate("test text", context={"document_anchor": dict(_LONG_DOC_ANCHOR)})
-        await client.aclose()
-
-    asyncio.run(scenario())
-    sent = captured["body"]["context"]["document_anchor"]  # type: ignore[index]
-    assert sent["section_heading"] == "第一章"
-    assert "section_path" not in sent and "entity_profiles" not in sent
-    assert len(sent["established_renderings"]) == 6
-    assert all("authority" not in pair for pair in sent["established_renderings"])
-    assert sent["established_renderings"][0] == {"source": "岁主", "target": "Sentinel"}
-
-
 def test_document_anchor_keeps_the_ledger_fields_for_a_capable_backend() -> None:
     captured: dict[str, object] = {}
 
@@ -350,7 +327,7 @@ def test_get_meta_round_trip() -> None:
         return httpx.Response(
             200,
             json={
-                "service_version": "0.2.1",
+                "service_version": "0.32.0",
                 "api_version": "v1",
                 "schema_version": "1",
                 "source_profile": "official",
@@ -381,7 +358,7 @@ def test_get_meta_keeps_known_fields_when_the_server_adds_fields() -> None:
         return httpx.Response(
             200,
             json={
-                "service_version": "0.2.1",
+                "service_version": "0.32.0",
                 "api_version": "v1",
                 "schema_version": "1",
                 "source_profile": "official",
@@ -404,7 +381,7 @@ def test_get_meta_keeps_known_fields_when_the_server_adds_fields() -> None:
         return result
 
     result = asyncio.run(scenario())
-    assert result.service_version == "0.2.1"
+    assert result.service_version == "0.32.0"
     assert result.schema_version == "1"
     assert result.source_profile == "official"
     assert result.source_commit == "abc123"
@@ -658,7 +635,7 @@ def test_metadata_the_contract_requires_must_be_present() -> None:
         return httpx.Response(
             200,
             json={
-                "service_version": "0.2.1",
+                "service_version": "0.32.0",
                 "api_version": "v1",
                 "schema_version": "2",
                 # source_profile omitted
@@ -877,7 +854,7 @@ def test_a_base_address_with_a_path_prefix_keeps_it_on_every_route() -> None:
         return httpx.Response(
             200,
             json={
-                "service_version": "0",
+                "service_version": "0.33.0",
                 "api_version": "v1",
                 "schema_version": None,
                 "source_profile": None,

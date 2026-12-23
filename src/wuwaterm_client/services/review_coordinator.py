@@ -280,9 +280,7 @@ class ReviewCoordinator:
         return sr.session_review_features(self.capabilities)
 
     def structure_known_unavailable(self) -> bool:
-        if structure.native_check_available():
-            return False
-        return self.capabilities is not None and structure.CAPABILITY_STRUCTURE_CHECK not in self.capabilities
+        return not structure.native_check_available()
 
     def texts_for_reconcile(self) -> dict[str, str]:
         texts = sessions.verified_texts(self._edits.payload.get("semantic_texts") or [])
@@ -1000,31 +998,11 @@ class ReviewCoordinator:
         status_note: str | None = None
         snapshot = self._structure_snapshot()
         try:
-            use_native = structure.native_check_available()
-            if not use_native:
-                if self.capabilities is None:
-                    self.capabilities = await self._api_client.get_capabilities()
-                    if generation != self.structure_generation:
-                        return
-                    if self._structure_snapshot() != snapshot:
-                        status_note = self._abort_stale_structure_check()
-                        return
-                    self.host.update_controls()
-                if structure.CAPABILITY_STRUCTURE_CHECK not in self.capabilities:
-                    self.structure.phase = "failed"
-                    self.structure.error = (strings.MANUSCRIPT_L1_UNAVAILABLE, None)
-                    status_note = strings.MANUSCRIPT_L1_UNAVAILABLE
-                    return
             items, batches, skipped = self.structure_plan()
             keys = {item.segment_id: item.key for item in items}
             self.structure.skipped = len(skipped)
             for body in batches:
-                if use_native:
-                    response = await asyncio.to_thread(structure.check_batch_native, body)
-                    if response is None:
-                        raise RuntimeError("native structure check became unavailable")
-                else:
-                    response = await self._api_client.structure_check(body)
+                response = await asyncio.to_thread(structure.check_batch_native, body)
                 if generation != self.structure_generation:
                     return
                 if self._structure_snapshot() != snapshot:
@@ -1052,14 +1030,6 @@ class ReviewCoordinator:
                         segments=summary.with_findings,
                         count=summary.findings + summary.omitted,
                     )
-        except ClientError as exc:
-            if generation == self.structure_generation:
-                if self._structure_snapshot() != snapshot:
-                    status_note = self._abort_stale_structure_check()
-                else:
-                    self.structure.phase = "failed"
-                    self.structure.error = (exc.message, exc.request_id)
-                    status_note = strings.MANUSCRIPT_L1_FAILED.format(reason=exc.message)
         except (ValueError, RuntimeError) as exc:
             if generation == self.structure_generation:
                 if self._structure_snapshot() != snapshot:
