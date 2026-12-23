@@ -69,6 +69,7 @@ from ..errors import (
 )
 from ..managed_client import ManagedClient, ManagedDictionary
 from ..services.dictionary_bootstrap import (
+    BUSY_ERRORS,
     STATE_BUILDING_KNOWLEDGE,
     STATE_BUILDING_TERMS,
     STATE_DOWNLOADING,
@@ -397,6 +398,7 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(footer)
         self._meta = None
         self._closed = False
+        QApplication.instance().applicationStateChanged.connect(self._on_application_state_changed)
         self._auto_meta_requested = False
         self._credential_changed_for_active_origin = False
         self._llm_credential_changed = False
@@ -965,6 +967,8 @@ class MainWindow(QMainWindow):
             if snap.state == STATE_READY_TERMS_ONLY:
                 return strings.STATUS_BAR_LOCAL_DICT_TERMS_ONLY, tooltip
             if snap.state == STATE_ERROR:
+                if snap.knowledge_ready:
+                    return strings.STATUS_BAR_LOCAL_DICT_READY, tooltip
                 if snap.terms_ready:
                     return strings.STATUS_BAR_LOCAL_DICT_TERMS_ONLY, tooltip
                 return strings.STATUS_BAR_LOCAL_DICT_ERROR, tooltip
@@ -1023,6 +1027,7 @@ class MainWindow(QMainWindow):
         if not 0 <= index < self.stack.count():
             return
         self.stack.setCurrentIndex(index)
+        self._resume_shared_update()
         for page, button in self._nav_by_page.items():
             button.setChecked(page == index)
         self._refresh_status_bar()
@@ -1583,6 +1588,26 @@ class MainWindow(QMainWindow):
         self._apply_settings(dataclasses.replace(self.config, mode=target_mode))
         return client_mode(self.config) == target_mode
 
+    def _on_application_state_changed(self, state: Qt.ApplicationState) -> None:
+        if state == Qt.ApplicationState.ApplicationActive:
+            self._resume_shared_update()
+
+    def _resume_shared_update(self) -> None:
+        # Core keeps its own live generation. On return to a losing window,
+        # a normal update adopts the peer's completed revision from disk.
+        if self._closed or not self.config.is_direct_mode or self._bootstrap_task is not None:
+            return
+        # Core drains model requests before switching dictionaries. Starting
+        # that drain mid-translation would also block unrelated lookups.
+        if not isinstance(self.api_client, ManagedClient) or self.api_client.model_requests:
+            return
+        feed = self.dictionary_bootstrap
+        snap = feed.snapshot()
+        if snap.state != STATE_ERROR or snap.error not in BUSY_ERRORS or feed.is_updating():
+            return
+        if core_updates.session_runtime().has_published_update(feed.data_dir, snap):
+            self._finish_dictionary_setup(update_existing=True)
+
     def _finish_dictionary_setup(self, dialog: QDialog | None = None, *, update_existing: bool = False) -> None:
         bootstrap = self.dictionary_bootstrap
         client = self.api_client
@@ -1695,6 +1720,7 @@ class MainWindow(QMainWindow):
         self._credential_changed_for_active_origin = False
         self._llm_credential_changed = False
         self._open_pairing_after_settings = False
+        self._resume_shared_update()
         dialog = self._new_settings_dialog()
         if initial_category is not None:
             selector = getattr(dialog, "_select_category", None)

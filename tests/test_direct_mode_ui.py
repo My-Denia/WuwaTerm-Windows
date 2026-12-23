@@ -523,6 +523,104 @@ def test_knowledge_build_failure_keeps_direct_terms_usable(
         window.close()
 
 
+def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_update(
+    qapp, tmp_path, monkeypatch, managed_core, memory_vault
+):
+    from PySide6.QtCore import QPoint, Qt
+    from wuwaterm_client import core_updates
+
+    runtime = core_updates.RuntimeChoice(None, None, "source")
+    monkeypatch.setattr(core_updates, "session_runtime", lambda: runtime)
+    feed = ManagedDictionary(data_dir=tmp_path)
+    window = MainWindow(ClientConfig(), dictionary_bootstrap=feed)
+    busy = CoreDataStatus(STATE_ERROR, "old", True, True, False,
+                          error="another instance is writing the local data directory")
+    managed_core.data_status = busy
+    feed.publish(busy)
+    dialog = window._new_settings_dialog()
+    try:
+        assert window._dictionary_facts()[0] == strings.STATUS_BAR_LOCAL_DICT_READY
+        dialog._select_category(3)
+        dialog.resize(680, 480)
+        dialog.show()
+        qapp.processEvents()
+        viewport = dialog.scroll_area.viewport()
+        button = dialog.update_dictionary_button
+        assert button.isVisible() and button.isEnabled()
+        assert viewport.rect().contains(button.mapTo(viewport, QPoint(0, button.height() - 1)))
+        assert strings.DICTIONARY_BUSY_RETRY in dialog.dictionary_status_value.text()
+
+        async def resume():
+            from wuwaterm.constants import get_source_profile
+
+            import httpx
+
+            def activate():
+                qapp.applicationStateChanged.emit(Qt.ApplicationState.ApplicationActive)
+
+            revision = tmp_path / "revisions" / "new"
+            revision.mkdir(parents=True)
+            (revision / "terms.db").touch()
+            pointer = tmp_path / "active.json"
+            published = {
+                "format": 1, "revision": "new", "terms": True, "knowledge": True,
+                "pinned_commit": get_source_profile().pinned_commit,
+            }
+            pointer.write_text(json.dumps(published), encoding="utf-8")
+            activate()
+            assert window._bootstrap_task is None
+            (revision / "knowledge.db").touch()
+            pointer.write_text(json.dumps({**published, "pinned_commit": "0" * 40}), encoding="utf-8")
+            activate()
+            assert window._bootstrap_task is None
+            pointer.write_text(json.dumps(published), encoding="utf-8")
+
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def handle(request):
+                if request.url.path == "/v1/meta":
+                    return httpx.Response(503)
+                if request.url.path == "/v1/terms":
+                    return httpx.Response(200, json={"query": "漂泊者", "matches": [], "request_id": "lookup"})
+                assert request.url.path == "/v1/translations"
+                started.set()
+                await release.wait()
+                return httpx.Response(200, json={
+                    "kind": "exact", "text": "Rover", "direction": "en",
+                    "dictionary_miss": False, "request_id": "translation",
+                })
+
+            await window.api_client.start()
+            previous = managed_core.client
+            managed_core.client = ApiClient("https://example.invalid", token_provider=lambda: "test",
+                                            _test_transport=httpx.MockTransport(handle))
+            translation = asyncio.create_task(window.api_client.translate("漂泊者"))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                activate()
+                assert window._bootstrap_task is None
+                assert (await window.api_client.lookup_terms("漂泊者")).request_id == "lookup"
+            finally:
+                release.set()
+                result = await translation
+                await managed_core.client.aclose()
+                managed_core.client = previous
+            assert result.text == "Rover"
+            assert window._bootstrap_task is None
+            managed_core.request_dictionary_update.assert_not_awaited()
+            activate()
+            await window._bootstrap_task
+            managed_core.request_dictionary_update.assert_awaited_once_with(
+                force=False, base_url_prefix=None, protected_revisions=None
+            )
+            assert feed.snapshot().state == STATE_READY
+
+        asyncio.run(resume())
+    finally:
+        dialog.close()
+        window.close()
+
+
 def test_cross_origin_url_or_provider_change_clears_pending_api_key_in_both_dialogs(
     qapp, memory_vault
 ) -> None:
