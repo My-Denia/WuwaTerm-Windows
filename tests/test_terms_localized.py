@@ -553,10 +553,9 @@ def test_detail_rows_are_labeled_and_copy_stays_pure(qapp) -> None:
     _run_search(view)
     view.table.selectRow(0)
 
-    assert view.detail_ja.text() == f"{strings.TERMS_COLUMN_JA}：今州"
-    assert view.detail_ko.text() == (
-        f"{strings.TERMS_COLUMN_KO}：{strings.TERMS_MISSING_SURFACE}"
-    )
+    assert view.detail_ja.text() == "日文：今州"
+    assert view.detail_ko_label.text() == "韩文："
+    assert view.detail_ko.text() == strings.TERMS_MISSING_SURFACE
     QApplication.clipboard().clear()
     view.copy_ja_button.click()
     assert QApplication.clipboard().text() == "今州", "the label leaked into the copy"

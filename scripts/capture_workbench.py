@@ -616,7 +616,7 @@ def _terms_localized():
             request_id="req-terms-localized-0001",
         )
     )
-    # The Korean-less row: the detail pane shows 日本語 beside 한국어：—.
+    # The Korean-less row: the detail pane shows 日文 beside 韩文：—.
     view.table.selectRow(1)
     window.show_page(main_window_module.PAGE_TERMS)
     return window
@@ -1269,7 +1269,7 @@ def _configure_capture_fonts(app: QApplication) -> str | None:
     QFont.insertSubstitutions("Microsoft YaHei UI", [sc_family])
     QFont.insertSubstitutions("Microsoft YaHei", [sc_family])
     base_font = app.font()
-    base_font.setFamilies(["Segoe UI", sc_family, "Microsoft YaHei UI", "Microsoft YaHei"])
+    base_font.setFamily(sc_family)
     app.setFont(base_font)
     return sc_family
 
@@ -1289,7 +1289,7 @@ def main() -> int:
             qss = app.styleSheet()
             if '"Microsoft YaHei UI"' in qss:
                 app.setStyleSheet(
-                    qss.replace('"Microsoft YaHei UI"', f'"{sc_family}", "Microsoft YaHei UI"')
+                    qss.replace('"Microsoft YaHei UI"', f'"{sc_family}"')
                 )
         modes = [item for item in (("plain", False), ("semantic", True)) if item[0] in ARGS.modes.split(",")]
         for mode, with_semantic in modes:

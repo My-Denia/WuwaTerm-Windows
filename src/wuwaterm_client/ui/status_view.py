@@ -118,9 +118,7 @@ class StatusView(QWidget):
         # by character against something the operator quotes, and a
         # proportional font makes that comparison harder than it needs to be.
         self.data_commit_value = QLabel(strings.STATUS_UNKNOWN_VALUE, self)
-        self.data_commit_value.setObjectName("monoLabel")
         self.term_count_value = QLabel(strings.STATUS_UNKNOWN_VALUE, self)
-        self.term_count_value.setObjectName("monoLabel")
         self.model_configured_value = QLabel(strings.STATUS_UNKNOWN_VALUE, self)
         self.keyring_backend_value = QLabel(self)
         self.credential_status_value = QLabel(self)

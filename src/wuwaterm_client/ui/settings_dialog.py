@@ -149,6 +149,7 @@ class SettingsDialog(QDialog):
         self._llm_key_origin: str | None = None
         self.credential_modified = False
         self.llm_credential_modified = False
+        self._disposed = False
         self._dict_task: asyncio.Task | None = None
         self._download_detail = ""
         self._term_count_task: asyncio.Task | None = None
@@ -380,14 +381,12 @@ class SettingsDialog(QDialog):
         self.dictionary_revision_value = QLabel(
             strings.STATUS_UNKNOWN_VALUE, dictionary_card
         )
-        self.dictionary_revision_value.setObjectName("monoLabel")
         self.dictionary_game_version_value = QLabel(
             strings.STATUS_UNKNOWN_VALUE, dictionary_card
         )
         self.dictionary_term_count_value = QLabel(
             strings.STATUS_UNKNOWN_VALUE, dictionary_card
         )
-        self.dictionary_term_count_value.setObjectName("monoLabel")
         self.dictionary_knowledge_value = QLabel(
             strings.STATUS_BAR_LOCAL_DICT_UNREADY_WORD, dictionary_card
         )
@@ -704,6 +703,16 @@ class SettingsDialog(QDialog):
         super().resizeEvent(event)
         if hasattr(self, "category_sidebar"):
             self._update_compact_navigation()
+
+    def dispose(self) -> None:
+        """Retire the UI without cancelling shared dictionary operations."""
+        self._disposed = True
+        self._detach_bootstrap_listener()
+        if self._term_count_task is not None:
+            self._term_count_task.cancel()
+        if self._dict_task is not None:
+            self._dict_task.remove_done_callback(self._finish_reconnect)
+        self.deleteLater()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._detach_bootstrap_listener()
@@ -1049,6 +1058,8 @@ class SettingsDialog(QDialog):
         self._term_count_task = asyncio.ensure_future(_load())
 
     def _on_bootstrap_progress(self, progress: BootstrapProgress) -> None:
+        if self._disposed:
+            return
         if self.core_settings is not None:
             self.core_settings.refresh_running()
         # Same live download readout as the first-run dialog: the latest
@@ -1123,7 +1134,7 @@ class SettingsDialog(QDialog):
             )
 
     def _finish_reconnect(self, task: asyncio.Task) -> None:
-        if task is self._dict_task:
+        if not self._disposed and task is self._dict_task:
             self._dict_task = None
             self._refresh_dictionary_status()
 
@@ -1141,10 +1152,12 @@ class SettingsDialog(QDialog):
         except asyncio.CancelledError:
             return
         else:
-            self._finish_dictionary_update(snapshot)
+            if not self._disposed:
+                self._finish_dictionary_update(snapshot)
         finally:
             self._dict_task = None
-            self._refresh_dictionary_status()
+            if not self._disposed:
+                self._refresh_dictionary_status()
 
     def _finish_dictionary_update(self, snapshot: DictionarySnapshot) -> None:
         self._render_dictionary_snapshot(snapshot)
@@ -1197,12 +1210,15 @@ class SettingsDialog(QDialog):
         try:
             snapshot = await bootstrap.import_terms_db(source)
         except (DictionaryImportError, OSError) as exc:
-            self._finish_dictionary_import_error(exc)
+            if not self._disposed:
+                self._finish_dictionary_import_error(exc)
         else:
-            self._finish_dictionary_import(snapshot)
+            if not self._disposed:
+                self._finish_dictionary_import(snapshot)
         finally:
             self._dict_task = None
-            self._refresh_dictionary_status()
+            if not self._disposed:
+                self._refresh_dictionary_status()
 
     def _finish_dictionary_import(self, snapshot: DictionarySnapshot) -> None:
         self._render_dictionary_snapshot(snapshot)
