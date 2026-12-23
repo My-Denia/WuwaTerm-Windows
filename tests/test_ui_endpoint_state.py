@@ -565,7 +565,7 @@ def test_first_run_dialog_tests_connection_and_validates_url(qapp) -> None:
             return httpx.Response(
                 200,
                 json={
-                    "service_version": "0.21.0",
+                    "service_version": "0.32.0",
                     "api_version": "v1",
                     "schema_version": "1",
                     "source_profile": "full",
@@ -603,7 +603,7 @@ def test_first_run_dialog_tests_connection_and_validates_url(qapp) -> None:
     dialog.token_edit.setText("wtd1.good")
     dialog.test_connection_button.click()
     assert seen[-1] == ("https://core.example.invalid/api", "wtd1.good")
-    assert "0.21.0" in dialog._banner.message_text
+    assert "0.32.0" in dialog._banner.message_text
     assert "abcdef123456" in dialog._banner.message_text
     assert "4321" in dialog._banner.message_text
 

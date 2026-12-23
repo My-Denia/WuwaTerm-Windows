@@ -168,10 +168,12 @@ def test_a_fault_in_the_text_is_reported_against_the_text(qapp) -> None:
 
     view = _view(handler)
     view.input_edit.setPlainText("今汐" * 100)
+    view.translate_button.setFocus()
     asyncio.run(view._run_translate("今汐", None))
 
     assert view.field_error.is_showing() is True
     assert view.field_error.text() == strings.ERROR_MSG_INPUT_TOO_LONG
+    assert view.focusWidget() is view.input_edit
     assert view.input_edit.property("invalid") is True
     assert view.banner.is_showing() is False
     assert view.status_label.text() == strings.STATUS_BAR_LAST_REQUEST_FAILED
@@ -294,3 +296,19 @@ def test_retry_sends_what_the_editor_shows_now(qapp) -> None:
     asyncio.run(scenario())
 
     assert sent == ["原文乙"], f"重试发的是 {sent},不是编辑框当前内容"
+
+
+def test_cancelling_before_the_first_step_restores_controls(qapp):
+    view = _view(lambda request: pytest.fail("cancelled before transport"))
+
+    async def scenario():
+        view.input_edit.setPlainText("今汐")
+        view._on_translate_clicked()
+        task = view._task
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+    assert view.translate_button.isEnabled()
+    assert not view.cancel_button.isEnabled()

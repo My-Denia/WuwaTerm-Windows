@@ -10,10 +10,7 @@ Design invariants (ADR 0025):
 * ``POST /v1/knowledge/query`` always pins ``mode="lexical"`` from this client.
 * Translation ``context.retrieval_mode`` accepts only ``auto``, ``lexical``,
   and ``off``; ``hybrid`` is rejected.
-* Response parsing accepts Core ``v0.17.0`` (flat hits), Core ``main`` K1/K2
-  (``source_provenance``, ``match_reason``, ``contexts``, ``relations``,
-  ``prompt_references``), and optional Wave 1 top-level abstention metadata
-  (``abstained`` and ``decision_reason``).
+* Every response identifies the source and carries evidence for each hit.
 """
 
 from __future__ import annotations
@@ -31,7 +28,7 @@ CAPABILITY_PROMPT_REFERENCES = "prompt-references-v1"
 CAPABILITY_USER_MEMORY_CONTEXT = "user-memory-context-v1"
 # The wider document anchor (Core v0.25.0, ADR 0026): a heading
 # breadcrumb, graded renderings and character profiles. Advertised only by a
-# backend that understands the fields; anything older gets the legacy shape.
+# backend that understands the fields; the runner selects the projection.
 CAPABILITY_LONG_DOC_LEDGER = "long-doc-ledger-v1"
 
 KNOWLEDGE_QUERY_MODE: Literal["lexical"] = "lexical"
@@ -136,8 +133,8 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _TEXT_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
-_BASE_RESPONSE_KEYS = frozenset({"request_id", "knowledge_revision", "mode_used", "hits"})
-_OPTIONAL_RESPONSE_KEYS = frozenset({"source_provenance", "abstained", "decision_reason"})
+_BASE_RESPONSE_KEYS = frozenset({"request_id", "knowledge_revision", "mode_used", "hits", "source_provenance"})
+_OPTIONAL_RESPONSE_KEYS = frozenset({"abstained", "decision_reason"})
 _PROVENANCE_KEYS = frozenset(
     {
         "source_profile",
@@ -148,7 +145,7 @@ _PROVENANCE_KEYS = frozenset(
         "terms_db_revision",
     }
 )
-_LEGACY_HIT_KEYS = frozenset(
+_HIT_KEYS = frozenset(
     {
         "entity_id",
         "source_surface",
@@ -163,7 +160,7 @@ _LEGACY_HIT_KEYS = frozenset(
     }
 )
 _K1_HIT_EXTRA_KEYS = frozenset({"source_file", "source_id", "match_reason", "contexts", "relations"})
-_K1_HIT_KEYS = _LEGACY_HIT_KEYS | _K1_HIT_EXTRA_KEYS
+_K1_HIT_KEYS = _HIT_KEYS | _K1_HIT_EXTRA_KEYS
 _MATCH_REASON_KEYS = frozenset(
     {
         "primary_channel",
@@ -679,11 +676,6 @@ def normalize_document_anchor(
     return out
 
 
-def degrade_document_anchor(data: Mapping[str, Any]) -> dict[str, Any] | None:
-    """The pre-long-doc-ledger-v1 shape of an anchor, for an older backend."""
-    return normalize_document_anchor(data, long_doc=False)
-
-
 def _validated_memory_references(value: Any) -> list[dict[str, Any]]:
     if not isinstance(value, list) or len(value) > MAX_MEMORY_REFERENCES:
         raise ValueError("memory_references must be a list of at most 3 entries")
@@ -973,10 +965,9 @@ class KnowledgeHit:
         cls,
         data: Any,
         *,
-        expect_k1: bool,
         query_scalars: int | None = None,
     ) -> "KnowledgeHit":
-        obj = _require_exact_keys(data, _K1_HIT_KEYS if expect_k1 else _LEGACY_HIT_KEYS, "hit")
+        obj = _require_exact_keys(data, _K1_HIT_KEYS, "hit")
         if obj["lock_eligible"] is not False:
             raise ValueError("knowledge hit lock_eligible must be false")
         raw_score = obj["score"]
@@ -998,8 +989,6 @@ class KnowledgeHit:
             "context_gloss": _require_safe_text(obj["context_gloss"], "context_gloss", 4000),
             "lock_eligible": False,
         }
-        if not expect_k1:
-            return cls(**base_kwargs)
         raw_contexts = obj["contexts"]
         if not isinstance(raw_contexts, list) or len(raw_contexts) > MAX_CONTEXTS_PER_HIT:
             raise ValueError("contexts must be a list of at most 2 entries")
@@ -1050,8 +1039,7 @@ class KnowledgeQueryResponse:
         mode_used = obj["mode_used"]
         if mode_used != KNOWLEDGE_QUERY_MODE:
             raise ValueError("mode_used must be 'lexical'")
-        has_k1 = "source_provenance" in obj
-        provenance = KnowledgeSourceProvenance.from_json(obj["source_provenance"]) if has_k1 else None
+        provenance = KnowledgeSourceProvenance.from_json(obj["source_provenance"])
         has_abstained = "abstained" in obj
         has_decision_reason = "decision_reason" in obj
         if has_abstained != has_decision_reason:
@@ -1062,7 +1050,7 @@ class KnowledgeQueryResponse:
             raise ValueError("hits must be a list within top_k limit")
         query_scalars = len(query) if isinstance(query, str) else None
         hits = tuple(
-            KnowledgeHit.from_json(hit, expect_k1=has_k1, query_scalars=query_scalars) for hit in raw_hits
+            KnowledgeHit.from_json(hit, query_scalars=query_scalars) for hit in raw_hits
         )
         if has_abstained:
             abstained = _require_bool(obj["abstained"], "abstained")

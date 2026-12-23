@@ -36,6 +36,7 @@ from .errors import (
     ERROR_TIMEOUT,
     ERROR_UNAUTHORIZED,
     ERROR_UNKNOWN,
+    ERROR_UNSUPPORTED_CORE,
     ClientError,
 )
 from .localized_terms import (
@@ -47,14 +48,12 @@ from .localized_terms import (
     is_source_lang as is_localized_source_lang,
     valid_limit as valid_localized_limit,
 )
-from . import official_collisions, structure
+from . import official_collisions
 from .knowledge import (
     CAPABILITY_STREAM as CAPABILITY_STREAM,
     CAPABILITY_KNOWLEDGE_RETRIEVAL,
-    CAPABILITY_LONG_DOC_LEDGER,
     CAPABILITY_PROMPT_REFERENCES,
     CAPABILITY_USER_MEMORY_CONTEXT,
-    degrade_document_anchor,
     DEFAULT_TOP_K,
     KnowledgeQueryRequest,
     KnowledgeQueryResponse,
@@ -537,6 +536,7 @@ class ApiClient:
         base_url = _normalized(base_url)
         if base_url is not None:
             _require_confidential_endpoint(base_url)
+        self._unsupported_core = False
         self._configured = base_url is not None
         # The last capability list ``get_capabilities`` actually returned.
         # ``translate`` reads it to keep user-memory-context-v1 fields off an
@@ -622,6 +622,7 @@ class ApiClient:
         _require_confidential_endpoint(base_url)
         self._client.base_url = httpx.URL(base_url)
         self._configured = True
+        self._unsupported_core = False
         # Capabilities are per-server: forget the old server's list so a
         # switch back to an older server cannot inherit user-memory fields
         # it would reject until its own list is fetched again.
@@ -703,6 +704,9 @@ class ApiClient:
         origin = f"{target.scheme}://{target.netloc.decode('ascii')}"
         if not same_origin or not usable_base_url(origin):
             raise ClientError(ERROR_INSECURE_ENDPOINT)
+
+        if self._unsupported_core and url != "/v1/meta":
+            raise ClientError(ERROR_UNSUPPORTED_CORE)
 
     async def _request(
         self,
@@ -859,18 +863,6 @@ class ApiClient:
                     "memory_references",
                 ):
                     validated_context.pop(key, None)
-            elif (
-                CAPABILITY_LONG_DOC_LEDGER not in self._capabilities
-                and validated_context.get("document_anchor") is not None
-            ):
-                # The backend speaks the pre-ledger anchor: keep the last
-                # heading level and the human-first 6-pair/420-scalar shape
-                # instead of sending fields it would reject as unknown.
-                degraded = degrade_document_anchor(validated_context["document_anchor"])
-                if degraded is None:
-                    validated_context.pop("document_anchor", None)
-                else:
-                    validated_context["document_anchor"] = degraded
             if validated_context:
                 body["context"] = validated_context
         if include_prompt_references:
@@ -936,8 +928,7 @@ class ApiClient:
         """Read-only companion domain knowledge lookup (``POST /v1/knowledge/query``).
 
         Always sends ``mode="lexical"`` and refuses any hit claiming
-        ``lock_eligible=True``. Compatible with Core ``v0.17.0``, Core ``main``
-        (K1 evidence fields), and optional Wave 1 abstention metadata.
+        ``lock_eligible=True``.
         """
         request_model = KnowledgeQueryRequest.build(
             query, top_k=top_k, categories=categories
@@ -1069,29 +1060,17 @@ class ApiClient:
             self._json(response),
         )
 
-    async def structure_check(self, body: dict[str, Any]) -> dict[str, Any]:
-        """One Layer 1 batch (``structure-check-v1``, Core ADR 0022): a body
-        from ``structure.batches``. The caller decides, from
-        ``get_capabilities()``, whether the server lists the capability. The
-        response is accepted only for exactly the segments sent."""
-        if not structure.valid_request(body):
-            raise ValueError("not a structure-check-v1 request")
-        response = await self._request(
-            "POST", "/v1/structure-checks",
-            content=structure.encode(body),
-            headers={"Content-Type": "application/json"},
-        )
-
-        def accept(data: Any) -> dict[str, Any]:
-            if not structure.valid_response(data, body):
-                raise ValueError("not a structure-check-v1 response for this request")
-            return data
-
-        return self._parsed(accept, self._json(response))
-
     async def get_meta(self) -> MetaResult:
         response = await self._request("GET", "/v1/meta")
-        return self._parsed(MetaResult.from_json, self._json(response))
+        meta = self._parsed(MetaResult.from_json, self._json(response))
+        # HTTP v1 spans multiple incompatible generations of Core.
+        version = re.fullmatch(r"v?(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:\+[^ ]+)?", meta.service_version)
+        unsupported = version is None or tuple(map(int, version.groups())) < (0, 32, 0)
+        if response.request.url == self._client.base_url.join("v1/meta"):
+            self._unsupported_core = unsupported
+        if unsupported:
+            raise ClientError(ERROR_UNSUPPORTED_CORE, request_id=meta.request_id)
+        return meta
 
     async def get_dictionary(self) -> DictionaryIdentityResult | None:
         """The served dictionary's authoritative identity (``GET /v1/dictionary``).
@@ -1123,14 +1102,12 @@ class ApiClient:
         return identity
 
     async def get_capabilities(self) -> frozenset[str]:
-        """Optional capabilities the server lists. A server without the
-        endpoint (404) has none."""
+        """Optional features of a supported Core server."""
         try:
             response = await self._request("GET", "/v1/capabilities")
         except ClientError as exc:
             if exc.status_code == 404:
-                self._capabilities = frozenset()
-                return self._capabilities
+                raise ClientError(ERROR_UNSUPPORTED_CORE, status_code=404) from exc
             raise
         capabilities = self._parsed(parse_capabilities, self._json(response))
         self._capabilities = capabilities

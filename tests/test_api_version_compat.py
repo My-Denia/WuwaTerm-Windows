@@ -14,8 +14,8 @@ Calling the private renderer directly proves the renderer renders. It does not
 prove the refresh path reaches it, and reaching it is half the contract: the
 whole design decision is that this check rides on an existing request. So the
 accept and the reject cases both start at the button's own handler, inside a
-running loop, with an httpx transport double answering `/v1/meta` - the same
-shape `test_view_parity_with_main.py` uses. The transport also RECORDS every
+running loop, with an httpx transport double answering `/v1/meta` - which
+records the request. The transport also RECORDS every
 request it is asked for, which is what turns "no new request" from a claim
 into an assertion.
 """
@@ -60,6 +60,7 @@ class _MetaService:
 
     def __init__(self, api_version: str = "v1") -> None:
         self.api_version = api_version
+        self.version = "0.32.0"
         self.asked: list[str] = []
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -67,7 +68,7 @@ class _MetaService:
         return httpx.Response(
             200,
             json={
-                "service_version": "0.4.0",
+                "service_version": self.version,
                 "api_version": self.api_version,
                 "schema_version": "1",
                 "source_profile": "arikatsu",
@@ -186,7 +187,7 @@ def test_a_supported_api_version_renders_the_facts_and_warns_about_nothing(
     asyncio.run(_refresh(view))
 
     assert service.asked == ["/v1/meta"], "the refresh did not make exactly one call"
-    assert view.service_version_value.text() == "0.4.0"
+    assert view.service_version_value.text() == "0.32.0"
     assert view.term_count_value.text() == "10951"
     assert view.data_profile_value.text() == "arikatsu"
     assert view._banner.is_showing() is False, (
@@ -228,7 +229,7 @@ def test_an_unsupported_api_version_is_named_on_screen_beside_the_facts(
     # ...and the facts are STILL on screen. The owner has to be able to read
     # the version that is wrong; a check that hides the data hides its own
     # subject.
-    assert view.service_version_value.text() == "0.4.0"
+    assert view.service_version_value.text() == "0.32.0"
     assert view.term_count_value.text() == "10951"
     assert view.data_profile_value.text() == "arikatsu"
     assert view.status_label.text() == strings.STATUS_BAR_DONE
@@ -276,7 +277,7 @@ def test_an_accepted_refresh_takes_down_the_previous_warning(qapp) -> None:
         f"the stale warning survived a good refresh: {view._banner.message_text!r}"
     )
     assert view._banner.message_text == ""
-    assert view.service_version_value.text() == "0.4.0"
+    assert view.service_version_value.text() == "0.32.0"
 
 
 def test_the_warning_survives_the_refresh_that_raised_it(qapp) -> None:
@@ -321,3 +322,20 @@ def test_an_unconfigured_client_still_sends_nothing(qapp) -> None:
 
     assert service.asked == [], f"a request was sent while unconfigured: {service.asked}"
     assert view._banner.is_showing() is False
+
+
+def test_old_core_reports_upgrade_and_recovers_after_refresh(qapp):
+    service = _MetaService()
+    service.version = "0.31.9"
+    view = _view(service)
+
+    async def scenario():
+        await _refresh(view)
+        assert "0.32.0" in view._banner.message_text
+        assert view.status_label.text() != strings.STATUS_LOADING
+        service.version = "0.32.0"
+        await _refresh(view)
+        assert view.service_version_value.text() == "0.32.0"
+        assert not view._banner.is_showing()
+
+    asyncio.run(scenario())

@@ -576,17 +576,13 @@ def _native_span(span: tuple[int, int, str] | None) -> dict[str, Any] | None:
     return {"start": int(span[0]), "end": int(span[1]), "text": str(span[2])}
 
 
-def check_batch_native(body: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Run one ``structure-check-v1`` batch via ``_wuwaterm_text_kernel`` (0 HTTP).
-
-    Returns ``None`` when the loaded kernel lacks ``check_segments_batch`` so the
-    caller can fall back to ``POST /v1/structure-checks``.
-    """
+def check_batch_native(body: Mapping[str, Any]) -> dict[str, Any]:
+    """Run a validated batch on the required local kernel."""
     if not valid_request(body):
         raise ValueError("not a structure-check-v1 request")
     mod = _native_structure_module()
     if mod is None:
-        return None
+        raise RuntimeError("native structure check unavailable")
     sent_segments = body["segments"]
     pairs = [(seg["source"], seg["target"]) for seg in sent_segments]
     raw_reports = mod.check_segments_batch(pairs)

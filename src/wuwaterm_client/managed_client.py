@@ -425,7 +425,6 @@ class ManagedClient:
     query_knowledge = _forward(ApiClient.query_knowledge)
     translate = _forward(ApiClient.translate, uses_model=True)
     review_pair = _forward(ApiClient.review_pair)
-    structure_check = _forward(ApiClient.structure_check)
     semantic_review = _forward(ApiClient.semantic_review, uses_model=True)
     review_targets = _forward(ApiClient.review_targets)
     review_repair_preview = _forward(ApiClient.review_repair_preview)

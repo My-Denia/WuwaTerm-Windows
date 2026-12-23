@@ -1,6 +1,6 @@
 """Contract tests for ``knowledge-retrieval-v1`` and ``prompt-references-v1``.
 
-Covers capability negotiation, Core ``v0.17.0`` / Core ``main`` K1 / Wave 1
+Covers capability negotiation, evidence and
 abstention response parsing, ``retrieval_mode`` rejecting ``hybrid``,
 ``lock_eligible`` never ``True``, ``503 knowledge_unavailable`` handling, and
 ``TranslationRunner`` context/prompt-reference wiring.
@@ -230,25 +230,12 @@ def test_knowledge_request_pins_lexical_and_validates_bounds() -> None:
         knowledge.KnowledgeQueryRequest.build("今汐", top_k=11)
 
 
-# -- Multi-version response compatibility (v0.17 / main K1 / Wave 1) -------
-
-
-def test_parses_core_v017_legacy_flat_response() -> None:
-    payload = {
-        "request_id": "req-legacy",
-        "knowledge_revision": REV_A,
-        "mode_used": "lexical",
-        "hits": [_legacy_hit()],
-    }
-    resp = knowledge.KnowledgeQueryResponse.from_json(payload, query="今汐", top_k=5)
-    assert resp.source_provenance is None
-    assert resp.abstained is False
-    assert resp.decision_reason == "matched"
-    assert len(resp.hits) == 1
-    assert resp.hits[0].match_reason is None
-    assert resp.hits[0].contexts == ()
-    assert resp.hits[0].relations == ()
-    assert resp.hits[0].lock_eligible is False
+def test_flat_hits_without_provenance_are_rejected() -> None:
+    with pytest.raises(ValueError):
+        knowledge.KnowledgeQueryResponse.from_json({
+            "request_id": "r", "knowledge_revision": REV_A, "mode_used": "lexical",
+            "hits": [_legacy_hit()],
+        })
 
 
 def test_parses_core_main_k1_evidence_response() -> None:
@@ -293,26 +280,15 @@ def test_parses_wave1_abstained_and_decision_reason_fields(reason: str) -> None:
     assert resp.hits == ()
 
 
-def test_abstained_and_decision_reason_consistency_and_legacy_zero_hits() -> None:
-    # Legacy v0.17 / K1 response with zero hits maps to abstained=False, decision_reason="no_candidates"
-    legacy_empty = {
-        "request_id": "req-legacy-empty",
-        "knowledge_revision": REV_A,
-        "mode_used": "lexical",
-        "hits": [],
-    }
-    resp = knowledge.KnowledgeQueryResponse.from_json(legacy_empty, query="未知词", top_k=5)
-    assert resp.abstained is False
-    assert resp.decision_reason == "no_candidates"
-    assert resp.hits == ()
-
+def test_abstained_and_decision_reason_consistency() -> None:
     # Half-pair fields are rejected
     only_abstained = {
         "request_id": "req-half-1",
         "knowledge_revision": REV_A,
+        "source_provenance": _provenance(),
         "mode_used": "lexical",
         "abstained": False,
-        "hits": [_legacy_hit()],
+        "hits": [_k1_hit()],
     }
     with pytest.raises(ValueError, match="together"):
         knowledge.KnowledgeQueryResponse.from_json(only_abstained, query="今汐")
@@ -320,9 +296,10 @@ def test_abstained_and_decision_reason_consistency_and_legacy_zero_hits() -> Non
     only_reason = {
         "request_id": "req-half-2",
         "knowledge_revision": REV_A,
+        "source_provenance": _provenance(),
         "mode_used": "lexical",
         "decision_reason": "matched",
-        "hits": [_legacy_hit()],
+        "hits": [_k1_hit()],
     }
     with pytest.raises(ValueError, match="together"):
         knowledge.KnowledgeQueryResponse.from_json(only_reason, query="今汐")
@@ -331,10 +308,11 @@ def test_abstained_and_decision_reason_consistency_and_legacy_zero_hits() -> Non
     abstain_with_hits = {
         "request_id": "req-bad-1",
         "knowledge_revision": REV_A,
+        "source_provenance": _provenance(),
         "mode_used": "lexical",
         "abstained": True,
         "decision_reason": "below_evidence_threshold",
-        "hits": [_legacy_hit()],
+        "hits": [_k1_hit()],
     }
     with pytest.raises(ValueError, match="empty hits"):
         knowledge.KnowledgeQueryResponse.from_json(abstain_with_hits, query="今汐")
@@ -342,6 +320,7 @@ def test_abstained_and_decision_reason_consistency_and_legacy_zero_hits() -> Non
     abstain_matched = {
         "request_id": "req-bad-2",
         "knowledge_revision": REV_A,
+        "source_provenance": _provenance(),
         "mode_used": "lexical",
         "abstained": True,
         "decision_reason": "matched",
@@ -354,6 +333,7 @@ def test_abstained_and_decision_reason_consistency_and_legacy_zero_hits() -> Non
     non_abstain_empty = {
         "request_id": "req-bad-3",
         "knowledge_revision": REV_A,
+        "source_provenance": _provenance(),
         "mode_used": "lexical",
         "abstained": False,
         "decision_reason": "matched",
@@ -365,10 +345,11 @@ def test_abstained_and_decision_reason_consistency_and_legacy_zero_hits() -> Non
     non_abstain_bad_reason = {
         "request_id": "req-bad-4",
         "knowledge_revision": REV_A,
+        "source_provenance": _provenance(),
         "mode_used": "lexical",
         "abstained": False,
         "decision_reason": "no_candidates",
-        "hits": [_legacy_hit()],
+        "hits": [_k1_hit()],
     }
     with pytest.raises(ValueError, match="matched"):
         knowledge.KnowledgeQueryResponse.from_json(non_abstain_bad_reason, query="今汐")
@@ -378,8 +359,8 @@ def test_rejects_partial_mixed_k1_shape_and_unknown_decision_reason() -> None:
     mixed_k1 = {
         "request_id": "req-mixed",
         "knowledge_revision": REV_A,
-        "mode_used": "lexical",
         "source_provenance": _provenance(),
+        "mode_used": "lexical",
         "hits": [_legacy_hit()],
     }
     with pytest.raises(ValueError):
@@ -388,6 +369,7 @@ def test_rejects_partial_mixed_k1_shape_and_unknown_decision_reason() -> None:
     bad_reason = {
         "request_id": "req-bad-reason",
         "knowledge_revision": REV_A,
+        "source_provenance": _provenance(),
         "mode_used": "lexical",
         "abstained": True,
         "decision_reason": "invented_reason",
@@ -399,6 +381,7 @@ def test_rejects_partial_mixed_k1_shape_and_unknown_decision_reason() -> None:
     extra_key = {
         "request_id": "req-extra",
         "knowledge_revision": REV_A,
+        "source_provenance": _provenance(),
         "mode_used": "lexical",
         "unexpected": 1,
         "hits": [],
@@ -414,8 +397,9 @@ def test_lock_eligible_true_is_rejected_in_wire_and_model() -> None:
     payload = {
         "request_id": "req-lock",
         "knowledge_revision": REV_A,
+        "source_provenance": _provenance(),
         "mode_used": "lexical",
-        "hits": [_legacy_hit(lock_eligible=True)],
+        "hits": [_k1_hit(lock_eligible=True)],
     }
     with pytest.raises(ValueError, match="lock_eligible"):
         knowledge.KnowledgeQueryResponse.from_json(payload, query="今汐")
