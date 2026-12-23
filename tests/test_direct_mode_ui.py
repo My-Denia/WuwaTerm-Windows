@@ -7,6 +7,7 @@ import json
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -22,7 +23,6 @@ from wuwaterm_client.config import (  # noqa: E402
     ClientConfig,
     config_path,
 )
-from unittest.mock import AsyncMock, Mock
 from wuwaterm_client.managed_client import ManagedClient, ManagedDictionary
 from wuwaterm_client.core_manager import CoreDataStatus
 from wuwaterm_client.services.dictionary_bootstrap import (  # noqa: E402
@@ -253,7 +253,12 @@ def test_settings_dialog_edits_direct_llm_and_imports_terms_db_readonly(
     dialog.dictionaryChanged.connect(lambda: dict_signals.append(True))
 
     # Import external terms.db without modifying the source file.
-    dialog.import_dictionary_file(external)
+    async def import_and_count():
+        dialog.import_dictionary_file(external)
+        await dialog._dict_task
+        await dialog._term_count_task
+
+    asyncio.run(import_and_count())
     assert dict_signals == [True]
     assert external.read_bytes() == b"original-readonly-db"
     assert bootstrap.snapshot().revision == revision

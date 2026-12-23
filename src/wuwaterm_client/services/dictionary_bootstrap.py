@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..config import app_data_dir, normalize_mirror_prefix
+from ..core_manager import _valid_revision_name
 
 
 STATE_UNREADY = "unready"
@@ -237,19 +238,6 @@ class DictionaryFeed:
             return None
 
 
-def _safe_revision_name(value: object) -> bool:
-    """One plain directory name, never a path or a drive.
-
-    ``active.json`` is ordinary data on disk, so ``..``, an absolute path or a
-    ``C:`` prefix would otherwise escape the revisions directory.
-    """
-    if not isinstance(value, str) or not value or len(value) > 128:
-        return False
-    if value in (".", "..") or value != value.strip():
-        return False
-    return all(ch.isascii() and (ch.isalnum() or ch in "._-") for ch in value)
-
-
 def read_active_snapshot(data_dir: Path) -> DictionarySnapshot:
     """The revision published by ``data_dir/active.json``, or unready.
 
@@ -266,7 +254,7 @@ def read_active_snapshot(data_dir: Path) -> DictionarySnapshot:
     if not isinstance(raw, dict) or raw.get("format") != ACTIVE_FORMAT_VERSION:
         return DictionarySnapshot()
     revision = raw.get("revision")
-    if not _safe_revision_name(revision):
+    if not _valid_revision_name(revision):
         return DictionarySnapshot()
     revisions = data_dir / REVISIONS_DIR_NAME
     root = revisions.resolve()
