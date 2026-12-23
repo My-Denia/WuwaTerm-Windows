@@ -42,7 +42,6 @@ ABOUT_VERSION = "客户端版本 {version}"
 
 STATUS_BAR_READY = "就绪"
 STATUS_BAR_TRANSLATING = "正在翻译…"
-STATUS_BAR_SEARCHING = "搜索中…"
 STATUS_BAR_DONE = "完成"
 STATUS_BAR_LAST_REQUEST_FAILED = "上次请求失败"
 STATUS_BAR_NOT_CONFIGURED = "未配置"
@@ -81,57 +80,47 @@ STATUS_LOADING = "加载中…"
 
 NAV_ITEM_TERMS = "查词"
 NAV_ITEM_TRANSLATE = "短译"
-NAV_ITEM_STATUS = "服务状态"
 NAV_ITEM_MANUSCRIPT = "稿件"
 
 PAGE_TITLE_TERMS = "术语查词"
 PAGE_TITLE_TRANSLATE = "文本翻译"
-PAGE_TITLE_STATUS = "服务状态"
 
 # -- Local manuscript workbench -----------------------------------------
-MANUSCRIPT_TITLE = "双语稿件审校"
-MANUSCRIPT_REVIEW = "审校"
+MANUSCRIPT_REVIEW = "检查译文"
 MANUSCRIPT_NEW = "新稿"
 MANUSCRIPT_OPEN = "打开稿件"
 MANUSCRIPT_SAVE = "保存稿件"
 MANUSCRIPT_SAVE_AS = "另存稿件"
 MANUSCRIPT_DISCARD = "放弃更改"
 MANUSCRIPT_FILE_FILTER = "WuwaTerm 稿件 (*.json);;所有文件 (*)"
-MANUSCRIPT_EXPORT_REPORT = "导出报告"
-MANUSCRIPT_REPORT_FILTER = "Markdown 审校报告 (*.md);;所有文件 (*)"
-MANUSCRIPT_EXPORT_DONE = "已导出 Markdown 审校报告：只读快照，未认证整句语义。它不是稿件，不能打开续作，也没有改变稿件的保存状态。"
-MANUSCRIPT_EXPORT_FAILED = "无法导出报告：{reason}"
-MANUSCRIPT_EXPORT_OVER_MANUSCRIPT = "不能把报告导出到当前打开的稿件文件：报告不是稿件，会覆盖已保存的稿件。请换一个文件名。"
-MANUSCRIPT_REPORT_NOT_MANUSCRIPT = ("这是 WuwaTerm 导出的审校报告，不是稿件，不能打开续作；当前稿件未被替换。"
-                                    "请打开「保存稿件」生成的 .json 稿件文件。")
+MANUSCRIPT_EXPORT_REPORT = "导出检查报告"
+MANUSCRIPT_REPORT_FILTER = "Markdown 检查报告 (*.md);;所有文件 (*)"
+MANUSCRIPT_EXPORT_DONE = "已导出检查报告。要继续编辑，请保存稿件。"
+MANUSCRIPT_EXPORT_FAILED = "无法导出检查报告：{reason}"
+MANUSCRIPT_EXPORT_OVER_MANUSCRIPT = "报告会覆盖当前稿件，请换一个文件名。"
+MANUSCRIPT_REPORT_NOT_MANUSCRIPT = "这是检查报告。要继续编辑，请打开保存的稿件文件。"
 MANUSCRIPT_REPLACEMENT = "替换为"
 MANUSCRIPT_REPLACEMENT_HINT = "输入需要替换成的文本"
 MANUSCRIPT_REPLACE = "替换这一处"
 MANUSCRIPT_UNDO = "撤销修订"
 MANUSCRIPT_REDO = "重做"
 MANUSCRIPT_UNSAVED = "未保存"
-MANUSCRIPT_NO_REPORT = "尚未审校"
-MANUSCRIPT_REVIEWING = "正在审校…"
-MANUSCRIPT_REVIEW_STOPPED = "已结束对这次审校的等待；请重新审校。"
-MANUSCRIPT_REPORT_STALE = "正文已更改，审校报告已过期。"
+MANUSCRIPT_NO_REPORT = "还没有检查结果"
+MANUSCRIPT_REVIEWING = "正在检查…"
+MANUSCRIPT_REVIEW_STOPPED = "已取消等待。可重新检查。"
+MANUSCRIPT_REPORT_STALE = "报告已过期，请重新检查。"
 MANUSCRIPT_REPORT_UNSAVEABLE = "报告不符合稿件保存格式，未使用该结果。"
-MANUSCRIPT_CURRENT_REPORT = "当前报告：{count} 条发现；未评估 {not_evaluated}。"
-MANUSCRIPT_SCOPED_REPORT = (
-    "局部复核（已检查 {checked}/{total} 段，其余段未参与本次检查）："
-    "{count} 条发现；未评估 {not_evaluated}。"
-)
-MANUSCRIPT_REPORT_TRUNCATED = "部分审校结果或候选未显示，请分段审校。"
-MANUSCRIPT_REPORT_NOTE = "审校只检查术语约束和基础结构，不评估完整句意。"
-MANUSCRIPT_SCOPED_REPORT_NOTE = (
-    "本次为局部复核（仅检查 {checked}/{total} 段，其余段未参与本次检查）；"
-    "审校只检查术语约束和基础结构，不评估完整句意。"
-)
-MANUSCRIPT_HISTORY = "已恢复历史报告；历史报告不代表当前正文已审校。"
+MANUSCRIPT_CURRENT_REPORT = "术语检查：{count} 条，未评估 {not_evaluated} 条。"
+MANUSCRIPT_SCOPED_REPORT = "仅检查了 {checked}/{total} 段：{count} 条，未评估 {not_evaluated} 条。"
+MANUSCRIPT_REPORT_TRUNCATED = "仅显示部分结果，请分段检查。"
+MANUSCRIPT_REPORT_NOTE = "这里只检查术语和基础结构。"
+MANUSCRIPT_SCOPED_REPORT_NOTE = "仅检查了 {checked}/{total} 段，其余段落未检查。"
+MANUSCRIPT_HISTORY = "这是文件里的旧报告，重新检查可看当前结果。"
 MANUSCRIPT_LOCATED = "已定位两侧原文。"
 MANUSCRIPT_PARTIAL_LOCATION = "部分位置无法精确定位；请手动查看。"
 MANUSCRIPT_REPLACED = "已替换选中的一处；报告已过期。"
-MANUSCRIPT_UNDONE = "已撤销上一步更改；请重新审校。"
-MANUSCRIPT_REDONE = "已重做修订；请重新审校。"
+MANUSCRIPT_UNDONE = "已撤销，请重新检查。"
+MANUSCRIPT_REDONE = "已重做，请重新检查。"
 MANUSCRIPT_CHOICES_CONFLICT = "无法保存：多条历史选择在当前原文中对应同一位置。请选择一条移除；其他选择和历史报告会保留，可撤销。"
 MANUSCRIPT_CHOICE_ITEM = "冲突组 {group} · 选择 {number}：{decision}；原文 {context}（位置 {start}–{end}）"
 MANUSCRIPT_CHOICE_NOT_TERM = "不是术语"
@@ -142,7 +131,7 @@ MANUSCRIPT_RESOLVE_CONFLICTS_SAVE = "移除冲突的历史选择并保存"
 MANUSCRIPT_CONFLICTS_RESOLVED_SAVED = "已移除冲突的历史选择并保存当前稿件；移除操作可以撤销。"
 MANUSCRIPT_EXPORT_PROSE = "仅导出当前正文 (.txt)"
 MANUSCRIPT_PROSE_FILTER = "纯文本 (*.txt);;所有文件 (*)"
-MANUSCRIPT_EXPORT_PROSE_DONE = "已导出当前原文与译文（.txt）：未包含术语选择与审校历史，未改变稿件保存状态。"
+MANUSCRIPT_EXPORT_PROSE_DONE = "已导出原文和译文。稿件保存状态不变。"
 MANUSCRIPT_EXPORT_PROSE_OVER_MANUSCRIPT = "不能把纯文本正文覆盖保存到当前打开的稿件文件，请换一个文件名。"
 MANUSCRIPT_EXPORT_PROSE_FAILED = "无法导出正文：{reason}"
 MANUSCRIPT_EXPORT_STRUCTURED = "导出为原格式"
@@ -175,7 +164,7 @@ STRUCTURED_COLUMNS_NOT_TABLE = "当前稿件不是从 .csv/.tsv 表格导入的�
 STRUCTURED_COLUMNS_UNCHANGED = "待译列与译文列没有变化，没有改动。"
 STRUCTURED_COLUMNS_FAILED = "无法按所选列导入这张表：{reason}"
 STRUCTURED_COLUMNS_CONFIRM_TITLE = "切换到另一列会替换当前正文"
-STRUCTURED_COLUMNS_CONFIRM = ("当前正文已有未导出的改动（正文、术语选择或审校结果）。"
+STRUCTURED_COLUMNS_CONFIRM = ("当前正文已有未导出的改动（正文、术语选择或检查结果）。"
                                "按新的待译列重新导入会替换它们。继续吗？")
 STRUCTURED_COLUMNS_CONFIRM_YES = "按新列重新导入"
 STRUCTURED_COLUMNS_DONE = "已按新的待译列重新导入（{count} 段）；原格式导出会用新的译文列。"
@@ -228,8 +217,8 @@ MANUSCRIPT_ALIGNMENTS_PARTIAL = (
 # A deleted translation keeps its source anchor (target: null) for re-translation.
 MANUSCRIPT_ALIGNMENTS_TARGET_EMPTIED = "{count} 条段落对应的译文已删空，原文位置保留，可重新翻译这一段。"
 MANUSCRIPT_AUTO_ALIGN = "使用自动对应"
-MANUSCRIPT_AUTO_ALIGN_SET = "已选择自动对应；请重新审校。"
-MANUSCRIPT_ENDPOINT_CHANGED = "服务器地址已更改；稿件保留，报告需重新审校。"
+MANUSCRIPT_AUTO_ALIGN_SET = "已选择自动对应；请重新检查。"
+MANUSCRIPT_ENDPOINT_CHANGED = "已切换服务器。稿件已保留，请重新检查。"
 MANUSCRIPT_EDIT_REJECTED = "无法准确映射这次编辑，已保留之前的正文。"
 MANUSCRIPT_FINISH_INPUT = "请先完成或取消输入法中尚未确认的文字。"
 MANUSCRIPT_UNSUPPORTED_TEXT = "稿件包含当前编辑器无法安全显示的字符。"
@@ -239,10 +228,10 @@ MANUSCRIPT_SAVE_FAILED = "保存失败，稿件仍未保存：{reason}"
 MANUSCRIPT_SAVE_DONE = "稿件已保存。"
 MANUSCRIPT_OPEN_FAILED = "无法打开稿件，当前正文未更改：{reason}"
 MANUSCRIPT_OPENED = "稿件已打开。"
-MANUSCRIPT_SAVED_DETAILS = "保留 {choices} 条历史选择（待核对，不参与本次审校），{history} 份历史报告仅保存在稿件中。"
-MANUSCRIPT_VERDICT_VERIFIED = "约束已核"
-MANUSCRIPT_VERDICT_CONFLICT = "术语冲突"
-MANUSCRIPT_VERDICT_NEEDS_REVIEW = "需要核对"
+MANUSCRIPT_SAVED_DETAILS = "{choices} 条历史选择待确认，另有 {history} 份历史报告。"
+MANUSCRIPT_VERDICT_VERIFIED = "术语通过"
+MANUSCRIPT_VERDICT_CONFLICT = "与所选词对冲突"
+MANUSCRIPT_VERDICT_NEEDS_REVIEW = "待确认"
 MANUSCRIPT_VERDICT_NOT_EVALUATED = "未评估"
 
 # -- Direction selector ------------------------------------------------
@@ -253,7 +242,6 @@ DIRECTION_TO_ZH = "英译中"
 
 # -- Translate tab -----------------------------------------------------
 
-TRANSLATE_TAB_TITLE = "文本翻译"
 INPUT_LABEL = "原文"
 INPUT_PLACEHOLDER = "输入要翻译的文本…"
 DIRECTION_LABEL = "方向"
@@ -292,17 +280,16 @@ STATUS_CANCELLED_NOTE = (
 
 # -- Term lookup tab -----------------------------------------------------
 
-TERMS_TAB_TITLE = "术语查词"
 TERMS_QUERY_LABEL = "查询词"
 TERMS_QUERY_PLACEHOLDER = "输入中文 / 英文 / 拼音，回车或点「搜索」"
 TERMS_LOCALIZED_QUERY_PLACEHOLDER = "输入要精确匹配的术语（按所选语种）"
 TERMS_LOCALIZED_CANDIDATES_QUERY_PLACEHOLDER = "输入所选语种的官方术语或部分关键词"
 TERMS_MODE_LABEL = "查词方式"
-TERMS_MODE_SMART = "中英智能查词（模糊 / 拼音）"
-TERMS_MODE_ZH = "中文精确（四语）"
-TERMS_MODE_EN = "英文精确（四语）"
-TERMS_MODE_JA = "日文精确（四语）"
-TERMS_MODE_KO = "韩文精确（四语）"
+TERMS_MODE_SMART = "中英查词"
+TERMS_MODE_ZH = "四语对照（中文）"
+TERMS_MODE_EN = "四语对照（英文）"
+TERMS_MODE_JA = "四语对照（日文）"
+TERMS_MODE_KO = "四语对照（韩文）"
 TERMS_SEARCH_BUTTON = "搜索"
 TERMS_COLUMN_ZH = "中文"
 TERMS_COLUMN_EN = "英文"
@@ -327,7 +314,6 @@ TERMS_LOCALIZED_SEARCHING = "正在按所选语种精确查词…"
 # such text belongs instead of returning an empty table.
 TERMS_SENTENCE_HINT_TITLE = "这更像是一句话，而不是一个术语"
 TERMS_SENTENCE_HINT_SUBTITLE = "查词只处理短术语。整句请改用文本翻译区。"
-TERMS_TOO_SHORT_HINT = "再多输入一个字就会开始查询。"
 TERMS_TRANSLATE_BRIDGE_BUTTON = "前往文本翻译「{query}」"
 
 # Four-language exact lookup: mode wording, the capability gate, and the
@@ -336,10 +322,10 @@ TERMS_TRANSLATE_BRIDGE_BUTTON = "前往文本翻译「{query}」"
 # script is exactly what Core's ADR 0027 forbids.
 TERMS_LOCALIZED_IDLE_TITLE = "在所选语种中精确查词"
 TERMS_LOCALIZED_IDLE_SUBTITLE = (
-    "四语精确查词只做完全匹配（词面完全一致）。要模糊或拼音匹配，请选「中英智能查词」。"
+    "四语对照仅支持精确匹配。要模糊或拼音匹配，请选「中英查词」。"
 )
 TERMS_LOCALIZED_CANDIDATES_IDLE_SUBTITLE = (
-    "四语查词优先精确匹配，并补充前缀与包含候选。要模糊或拼音匹配，请选「中英智能查词」。"
+    "四语对照优先显示精确匹配，也列出前缀和包含匹配。要模糊或拼音匹配，请选「中英查词」。"
 )
 TERMS_LOCALIZED_SUMMARY_EXACT = "已找到 {n} 条精确官方词条"
 TERMS_LOCALIZED_SUMMARY_EXACT_WITH_CANDIDATES = (
@@ -350,22 +336,21 @@ TERMS_LOCALIZED_SUMMARY_CANDIDATES_ONLY = (
 )
 TERMS_LOCALIZED_SUMMARY_EMPTY = "未精确命中「{query}」"
 TERMS_COPY_CONCLUSION = "复制结论"
-TERMS_ADD_PERSONAL_TERM = "添加个人术语…"
+TERMS_ADD_PERSONAL_TERM = "加入我的术语…"
 TERMS_MANUSCRIPT_CONTEXT_LABEL = "正在为稿件「{title}」（{direction}）查官方术语"
 TERMS_MANUSCRIPT_RETURN_BUTTON = "返回稿件"
-TERMS_MANUSCRIPT_CONTEXT_INVALIDATED = "稿件查词返回已作废（查词失败、取消或稿件已切换），不会写入术语或改稿。"
 TERMS_ADOPT_PAIR_BUTTON = "选用此中英词对…"
-TERMS_ADOPT_PAIR_TOOLTIP = "将所选官方候选的完整中文/英文词对按当前稿件方向预填到个人术语表（不带入日文或韩文查询词）"
-TERMS_ADOPT_PAIR_CANDIDATE_NOTE = "该行为词面候选（非精确命中）；仅带入你显式选中的完整中英词对。"
-TERMS_PENDING_REVIEW_TITLE = "待核对（{n}）"
-TERMS_PENDING_REVIEW_NOTE = "仅当前会话保留，不写盘、不自动收集；关闭应用后清空。"
-TERMS_PENDING_REVIEW_ADD = "稍后核对"
-TERMS_PENDING_REVIEW_ADDED = "已在待核对"
+TERMS_ADOPT_PAIR_TOOLTIP = "把选中的中英词对填入「我的术语」。"
+TERMS_ADOPT_PAIR_CANDIDATE_NOTE = "这是相近候选，请确认后再采用。"
+TERMS_PENDING_REVIEW_TITLE = "稍后查看（{n}）"
+TERMS_PENDING_REVIEW_NOTE = "关闭应用后清空。"
+TERMS_PENDING_REVIEW_ADD = "稍后查看"
+TERMS_PENDING_REVIEW_ADDED = "已加入稍后查看"
 TERMS_PENDING_REVIEW_RETRY = "重新查询"
 TERMS_PENDING_REVIEW_COPY = "复制"
 TERMS_PENDING_REVIEW_REMOVE = "移除"
-TERMS_PENDING_REVIEW_ADDED_NOTICE = "已加入待核对（仅当前会话保留）。"
-TERMS_PENDING_REVIEW_REMOVED_NOTICE = "已从待核对移除。"
+TERMS_PENDING_REVIEW_ADDED_NOTICE = "已加入「稍后查看」。关闭应用后清空。"
+TERMS_PENDING_REVIEW_REMOVED_NOTICE = "已从「稍后查看」移除。"
 TERMS_LOCALIZED_UNAVAILABLE_TITLE = "四语官方术语不可用"
 TERMS_LOCALIZED_UNAVAILABLE_DIRECT = (
     "本地词库还没有日文/韩文官方词面。请更新或导入新版词库后再查。"
@@ -391,7 +376,7 @@ REASON_LABEL_LOW_SCORE = "低相关"
 
 # -- Status tab -----------------------------------------------------
 
-STATUS_TAB_TITLE = "服务状态"
+STATUS_TAB_TITLE = "服务诊断"
 STATUS_SERVICE_VERSION_LABEL = "服务版本"
 STATUS_DATA_PROFILE_LABEL = "数据档位"
 STATUS_DATA_COMMIT_LABEL = "数据提交号"
@@ -426,8 +411,6 @@ EMPTY_TERMS_NO_MATCH_TITLE = "没有找到匹配的术语"
 EMPTY_TERMS_NO_MATCH_SUBTITLE = "可以换一种写法，或者直接交给模型翻译。"
 EMPTY_TERMS_FAILED_TITLE = "这次查询没有成功"
 EMPTY_TERMS_FAILED_SUBTITLE = "上面写明了原因。修好之后再点一次「搜索」。"
-EMPTY_TRANSLATE_TITLE = "输入原文，然后点击「翻译」"
-EMPTY_TRANSLATE_SUBTITLE = "命中词典的结果不调用模型；需要模型时会产生费用。"
 EMPTY_STATUS_TITLE = "尚未获取服务信息"
 EMPTY_STATUS_SUBTITLE = "点击「刷新」，向当前服务器地址询问版本与数据信息。"
 
@@ -437,10 +420,9 @@ EMPTY_STATUS_SUBTITLE = "点击「刷新」，向当前服务器地址询问版�
 SETUP_STEPS_TITLE = "还差几步就能开始使用"
 SETUP_STEP_BASE_URL = "① 填写服务器地址"
 SETUP_STEP_TOKEN = "② 录入设备令牌"
-SETUP_STEP_QUERY = "③ 开始查询"
-STEP_DONE_MARK = "✓ 已完成"
+STEP_DONE_MARK = "已完成"
 SETUP_CARD_TITLE = "尚未连接 WuwaTerm Core 服务器"
-SETUP_CARD_SUBTITLE = "填写服务器地址与 Core 设备令牌后即可使用查词、翻译与审校；本地稿件编辑无需连接。"
+SETUP_CARD_SUBTITLE = "填写服务器地址与 Core 设备令牌后即可使用查词、翻译与检查；本地稿件编辑无需连接。"
 SETUP_CARD_CONNECT_BUTTON = "连接服务器 / 输入令牌"
 SETUP_CARD_DISMISS_BUTTON = "暂不连接（离线编辑）"
 
@@ -520,9 +502,6 @@ CATEGORY_LABEL_ITEM = "物品"
 CATEGORY_LABEL_SPEAKER = "角色"
 
 GLOBAL_BANNER_NOT_CONFIGURED = "尚未配置服务器地址，因此不会发出任何请求。"
-GLOBAL_BANNER_INSECURE_ENDPOINT = (
-    "当前服务器地址不会被使用，因此不会发出任何请求。请改用受保护的地址。"
-)
 
 FIELD_ERROR_EMPTY_INPUT = "请先输入内容。"
 FIELD_ERROR_BASE_URL_REQUIRED = "请输入 Core 服务器地址。"
@@ -561,7 +540,6 @@ SETTINGS_THEME_LABEL = "主题"
 THEME_OPTION_SYSTEM = "跟随系统"
 THEME_OPTION_LIGHT = "亮色"
 THEME_OPTION_DARK = "暗色"
-CREDENTIAL_STORE_ERROR_TITLE = "凭据存储"
 CREDENTIAL_STORE_ERROR_MESSAGE = (
     "无法使用 Windows 凭据管理器，设备令牌没有保存。请在它可用之后重试。"
 )
@@ -571,7 +549,6 @@ CREDENTIAL_STORE_FORGET_ERROR_MESSAGE = (
 SETTINGS_NOT_SAVED_MESSAGE = (
     "这些设置在本次会话中已经生效，但没能写入磁盘，重启之后不会保留。"
 )
-SETTINGS_INVALID_BASE_URL_TITLE = "服务器地址"
 SETTINGS_INVALID_BASE_URL_MESSAGE = (
     "该服务器地址不可用。纯 http:// 只允许指向本机，其他地址一律必须是 "
     "https://,以保证设备令牌绝不明文离开这台机器。例如 "
@@ -596,7 +573,7 @@ TOKEN_HIDE_BUTTON = "隐藏"
 FIRST_RUN_TITLE = "连接 WuwaTerm Core 服务器"
 FIRST_RUN_HEADLINE = "连接 WuwaTerm Core 服务器"
 FIRST_RUN_MESSAGE = (
-    "输入 WuwaTerm Core 服务器地址与设备令牌，即可启用在线查词、翻译与审校"
+    "输入 WuwaTerm Core 服务器地址与设备令牌，即可启用在线查词、翻译与检查"
     "（设备令牌由 Core 服务端签发，并非大模型 API Key；本地稿件编辑无需连接）。"
     "支持 https:// 地址与本机 http://127.0.0.1 / localhost。"
 )
@@ -648,17 +625,16 @@ ERROR_MSG_NOT_CONFIGURED = (
 
 # -- Workbench manuscript inspector ----------------------------------------
 MANUSCRIPT_UNTITLED = "未命名稿件"
-MANUSCRIPT_LOCAL_RECHECK = "已保留稿件，请使用本机词库重新审校。"
+MANUSCRIPT_LOCAL_RECHECK = "已保留稿件，请使用本机词库重新检查。"
 MANUSCRIPT_RESOURCES = "资料"
-MANUSCRIPT_INSPECTOR_TITLE = "术语审校"
-MANUSCRIPT_INSPECTOR_SHOW = "显示审校与资料"
-MANUSCRIPT_INSPECTOR_HIDE = "收起审校与资料"
+MANUSCRIPT_INSPECTOR_TITLE = "术语检查"
+MANUSCRIPT_INSPECTOR_SHOW = "显示检查与资料"
+MANUSCRIPT_INSPECTOR_HIDE = "收起检查与资料"
 MANUSCRIPT_FINDING_PROMPT = "选择一条发现查看详情。"
 MANUSCRIPT_CANDIDATES = "候选术语"
-MANUSCRIPT_RULE = "审校规则：{rule}"
+MANUSCRIPT_RULE = "检查规则：{rule}"
 MANUSCRIPT_POSITION = "{side}位置：{start}–{end}"
 MANUSCRIPT_MANUAL_EDIT = "无法精确定位译文，请在译文中手动查看和修改。"
-MANUSCRIPT_DIAGNOSTICS = "诊断信息"
 MANUSCRIPT_FINDING_COUNT = "{current} / {total}"
 MANUSCRIPT_DETAILS = "更多操作与诊断详情"
 
@@ -677,13 +653,13 @@ TRANSLATE_DIAGNOSTICS = "诊断详情"
 SETTINGS_TOKEN_STATUS_UNKNOWN = "无法读取凭据存储；凭据状态未知。"
 MANUSCRIPT_SOURCE_PLACEHOLDER = "输入短句、粘贴长文，或拖入稿件"
 MANUSCRIPT_TARGET_PLACEHOLDER = "在这里编辑译文"
-MANUSCRIPT_REVIEW_LIMIT = "超过 2,000 字的稿件按段审校；需要手动切分的段落会在“段落”列表中提示。"
+MANUSCRIPT_REVIEW_LIMIT = "超过 2,000 字时按段检查。请在「段落」中处理无法配对的段落。"
 MANUSCRIPT_RULE_TERM_PAIR = "术语配对"
 TERMS_FILTER_ALL = "全部分类"
 TERMS_FILTER_LABEL = "分类筛选"
 TERMS_RESULTS_TITLE = "匹配结果"
 SETTINGS_APPEARANCE_DESCRIPTION = "选择桌面客户端的外观。更改会立即预览，取消时恢复。"
-SETTINGS_CONNECTION_DESCRIPTION = "使用本机词库即可查词。需要机器翻译时，再选择模型并填写 API Key。"
+SETTINGS_CONNECTION_DESCRIPTION = "查词只需本机词库。翻译和 AI 检查需选择模型并填写 API Key。"
 SETTINGS_CREDENTIAL_DESCRIPTION = "设备令牌保存在系统凭据存储中；修改凭据会立即生效。"
 SETTINGS_OPEN_PAIRING = "打开配对向导（一站式配置地址与令牌）…"
 SETTINGS_OPEN_DIAGNOSTICS = "放弃未保存的设置并打开服务诊断"
@@ -697,31 +673,30 @@ TRANSLATE_COPY_RESULT = "复制译文"
 # -- Manuscript semantic review (semantic-review-v1) ----------------------
 # Model issues are suspicions, never verdicts: the wording says so, and the
 # deterministic term track keeps its own name and group.
-MANUSCRIPT_TRACK_TERMS = "术语约束 {count}"
-MANUSCRIPT_TRACK_SEMANTIC = "语义疑点 {count}"
+MANUSCRIPT_TRACK_TERMS = "术语检查 {count}"
+MANUSCRIPT_TRACK_SEMANTIC = "AI 检查 {count}"
 MANUSCRIPT_TRACK_SEGMENTS = "段落 {count}"
-MANUSCRIPT_TRACK_LABEL = "审校分组"
-MANUSCRIPT_PANEL_TITLE = "审校与资料"
-MANUSCRIPT_TERMS_NOTE = "词面匹配，确定性规则；不调用模型。"
-MANUSCRIPT_HINT_START = "填好原文和译文后按「审校」（Ctrl+Shift+R）。审校结果会分组列在这里，逐条处理。"
-MANUSCRIPT_HINT_UNCONFIGURED = "可以先编辑和保存稿件。审校需要先在设置里配置服务地址和设备令牌。"
-MANUSCRIPT_SEMANTIC_NOTE = "以下是模型提出的疑点，可能有误，请自行判断。没有列出的地方也不代表一定没有问题。"
+MANUSCRIPT_PANEL_TITLE = "检查与资料"
+MANUSCRIPT_TERMS_NOTE = "比对官方术语，不调用模型。"
+MANUSCRIPT_HINT_START = "填好原文和译文，点「检查译文」（Ctrl+Shift+R）。"
+MANUSCRIPT_HINT_UNCONFIGURED = "可以先编辑和保存稿件。要检查译文，请在设置中连接服务器。"
+MANUSCRIPT_SEMANTIC_NOTE = "模型给出，可能有误。"
 MANUSCRIPT_SEMANTIC_EXPERIMENTAL = "实验性"
-MANUSCRIPT_USE_PRECEDENTS = "翻译与审校时附带本稿此前的人工判断作为先例（每条只说明那一处）"
-MANUSCRIPT_SEMANTIC_EXPERIMENTAL_NOTE = "语义审校是服务端的实验性功能，默认不开启。疑点由模型提出，可能有误，请自行判断。"
-MANUSCRIPT_SEMANTIC_UNAVAILABLE = "当前服务器没有提供语义审校，本次只做术语审校。"
-MANUSCRIPT_SEMANTIC_NOT_RUN = "尚未进行语义审校。"
+MANUSCRIPT_USE_PRECEDENTS = "翻译和检查时沿用前面段落的译名和你的处理"
+MANUSCRIPT_SEMANTIC_EXPERIMENTAL_NOTE = "AI 检查由模型给出，可能有误。"
+MANUSCRIPT_SEMANTIC_UNAVAILABLE = "此服务不支持 AI 检查，本次只检查术语。"
+MANUSCRIPT_SEMANTIC_NOT_RUN = "尚未运行 AI 检查。"
 MANUSCRIPT_SEMANTIC_PROMPT = "选择一条疑点查看详情。"
-MANUSCRIPT_SEMANTIC_NONE = "已审的段落里模型没有提出疑点。"
-MANUSCRIPT_SEMANTIC_PROGRESS = "语义审校（实验性）：已审 {done}/{total} 段 · 待处理 {pending} 条"
-MANUSCRIPT_SEGMENTS_PROGRESS = "分段审校：已审 {done}/{total} 段"
-MANUSCRIPT_SEMANTIC_RUNNING = "正在审校第 {index}/{count} 段（已审 {done}/{total}）…"
-MANUSCRIPT_SEMANTIC_STARTING = "正在开始审校（已审 {done}/{total}）…"
+MANUSCRIPT_SEMANTIC_NONE = "检查过的段没有发现问题。"
+MANUSCRIPT_SEMANTIC_PROGRESS = "AI 检查：已查 {done}/{total} 段，{pending} 条待处理"
+MANUSCRIPT_SEGMENTS_PROGRESS = "已查 {done}/{total} 段"
+MANUSCRIPT_SEMANTIC_RUNNING = "正在检查第 {index}/{count} 段，已查 {done}/{total} 段。"
+MANUSCRIPT_SEMANTIC_STARTING = "正在准备 AI 检查，已查 {done}/{total} 段…"
 MANUSCRIPT_SEMANTIC_PAUSED = "已暂停，已完成 {done}/{total} 段，可以继续。"
 MANUSCRIPT_SEMANTIC_QUOTA = "服务暂时限额，已完成 {done}/{total} 段；稍后可以继续。"
-MANUSCRIPT_SEMANTIC_FAILED_SEGMENTS = "{count} 段未能完成，可以继续审校重试。"
-MANUSCRIPT_SEMANTIC_DIRECTION_CHANGED = "翻译方向已更改，之前的语义疑点已清除。"
-MANUSCRIPT_REVIEW_CONTINUE = "继续审校"
+MANUSCRIPT_SEMANTIC_FAILED_SEGMENTS = "{count} 段失败，点「继续检查」重试。"
+MANUSCRIPT_SEMANTIC_DIRECTION_CHANGED = "已更改翻译方向，原 AI 检查结果已清除。"
+MANUSCRIPT_REVIEW_CONTINUE = "继续检查"
 MANUSCRIPT_REVIEW_PAUSE = "暂停"
 MANUSCRIPT_CATEGORY = {
     "omission": "可能漏译",
@@ -733,11 +708,11 @@ MANUSCRIPT_CATEGORY = {
     "term_sense": "词义可能用错",
 }
 MANUSCRIPT_CONFIDENCE = {
-    "high": "模型自评把握较高",
-    "medium": "模型自评把握一般",
-    "low": "模型自评把握较低",
+    "high": "模型自评置信度：高",
+    "medium": "模型自评置信度：中",
+    "low": "模型自评置信度：低",
 }
-MANUSCRIPT_CONFIDENCE_NOTE = "把握程度是模型的自评，未经校准。"
+MANUSCRIPT_CONFIDENCE_NOTE = "置信度由模型自评，未经校准。"
 MANUSCRIPT_ISSUE_STATE = {
     "pending": "待处理",
     "needs_reconfirm": "需重新确认",
@@ -756,7 +731,7 @@ MANUSCRIPT_ISSUE_PRIMARY = "使用建议"
 MANUSCRIPT_ISSUE_WITHHELD = "范围较长，请人工调整。"
 MANUSCRIPT_ISSUE_NO_TARGET = "这条疑点只定位到原文，请在译文中手动修改。"
 MANUSCRIPT_ISSUE_NO_SUGGESTION = "模型没有给出可直接采纳的修改。"
-MANUSCRIPT_ISSUE_STALE = "这里的正文已经改动，原来的位置不再可靠；需重新确认，或重新审校这一段。"
+MANUSCRIPT_ISSUE_STALE = "这处译文改过，请重新确认或重查该段。"
 MANUSCRIPT_ISSUE_RECONFIRM = "上次的决定（{decision}）不能自动沿用，需重新确认。"
 MANUSCRIPT_ISSUE_PREVIOUSLY_APPLIED = "此处曾采纳建议，仍被报告。"
 MANUSCRIPT_ISSUE_CARRIED = "沿用了上次的“忽略”：两侧位置和文字都没有变化。"
@@ -777,15 +752,15 @@ MANUSCRIPT_IGNORED = "已忽略这条疑点；可以撤销。"
 MANUSCRIPT_RECONFIRM_NEEDED = "当前译文与疑点记录的位置不一致，未执行替换；需重新确认。"
 MANUSCRIPT_DECISIONS_FULL = "处理记录已满或稿件超过大小上限，这条决定没有记录；请先保存并整理稿件。"
 MANUSCRIPT_ALL_HANDLED = "所有疑点都已处理。"
-MANUSCRIPT_SEGMENTS_NOTE = "长稿按段落配对审校，每段每侧最多 1,800 字。"
+MANUSCRIPT_SEGMENTS_NOTE = "长稿按段检查，原文和译文每段各限 1,800 字。"
 MANUSCRIPT_SEGMENT_ITEM = "第 {number} 段 · {status}（原文 {source} 字，译文 {target} 字）"
 MANUSCRIPT_SEGMENT_STATUS = {
-    "reviewed": "已审",
-    "saved": "已保存，待核对",
-    "stale": "待复核",
-    "pending": "待审",
+    "reviewed": "已检查",
+    "saved": "已保存，待确认",
+    "stale": "需重新检查",
+    "pending": "未检查",
     "failed": "未完成",
-    "not_reviewed": "模型输出无效，未审",
+    "not_reviewed": "模型输出无效，未检查",
     "needs_manual_split": "需要手动切分",
     "translating": "翻译中，等待配对",
     "untranslated": "尚未翻译",
@@ -793,28 +768,28 @@ MANUSCRIPT_SEGMENT_STATUS = {
 }
 MANUSCRIPT_SEGMENT_HARD_CUT = "，强制切分"
 MANUSCRIPT_SEGMENT_HINT = {
-    "needs_manual_split": "无法可靠地配对这一段：两侧段落或句子对不上。请在原文和译文的对应位置插入空行，再重新审校。",
+    "needs_manual_split": "无法可靠地配对这一段：两侧段落或句子对不上。请在原文和译文的对应位置插入空行，再重新检查。",
     "translating": "这一段正在翻译，译文的段落还没写全。翻译结束后再判断两侧段落能否配对。",
     "untranslated": "这一段还没有译文，可以先翻译。",
     "unpaired_target": "译文多出一段，在原文里没有对应，可能是增译。这是确定性提示，没有调用模型。",
     "hard_cut": "此处为强制切分，边界附近可能误判。",
-    "failed": "这一段的请求没有完成，继续审校时会重试。",
-    "saved": "这一段的术语结果来自上次保存。点击「审校」时会先与当前词库核对，内容和词库版本都没变就直接沿用，不再重复审校。",
-    "stale": "这一段的术语结果已过期（词库版本、段落对应或术语选择有变），下次审校会重新核对。",
-    "finished_recheck": "这一段已标记完成，结果待重新核对。",
-    "not_reviewed": "模型这次的输出无法使用，这一段没有审校；继续审校时会重试。",
+    "failed": "这一段的请求没有完成，继续检查时会重试。",
+    "saved": "点「检查译文」。内容和词库版本没变时，沿用已保存的结果。",
+    "stale": "词库、段落对应或术语选择有变，请重新检查。",
+    "finished_recheck": "这一段已标记完成，结果需重新检查。",
+    "not_reviewed": "模型这次的输出无法使用，这一段没有检查；继续检查时会重试。",
     "truncated": "这一段疑点较多，另有 {count} 条没有显示。",
     "dropped": "模型提出的 {count} 条疑点无法在正文中定位，已舍弃。",
 }
 MANUSCRIPT_TRANSLATE = "翻译"
 MANUSCRIPT_TRANSLATE_SEGMENT = "翻译此段"
-MANUSCRIPT_RETRANSLATE_SEGMENT = "重译此段"
-MANUSCRIPT_TRANSLATE_RESUME = "续译余下段落"
+MANUSCRIPT_RETRANSLATE_SEGMENT = "重新翻译此段"
+MANUSCRIPT_TRANSLATE_RESUME = "继续翻译"
 MANUSCRIPT_TRANSLATING = "正在翻译第 {index}/{total} 段…"
 MANUSCRIPT_TRANSLATE_RETRYING = "正在重试第 {index}/{total} 段…"
 # Before any reuse decision the client may ask which dictionary the service is
 # serving; on a slow link that wait is visible, and cancellable, like any other.
-MANUSCRIPT_TRANSLATE_PROVENANCE = "正在确认服务端词库版本，再决定复用哪些已确认段落…"
+MANUSCRIPT_TRANSLATE_PROVENANCE = "正在确认词库版本，查找可复用的译文…"
 MANUSCRIPT_TRANSLATE_PROVENANCE_CANCELLED = "已取消这次翻译：还没有发出模型请求。"
 MANUSCRIPT_TRANSLATE_PAUSED = "翻译已暂停，已写入前 {done}/{total} 段，可以继续。"
 MANUSCRIPT_TRANSLATE_QUOTA = "服务暂时限额，翻译已暂停，已写入前 {done}/{total} 段；稍后可以继续。"
@@ -825,8 +800,8 @@ MANUSCRIPT_TRANSLATE_SEGMENT_QUOTA = "服务暂时限额，翻译已暂停，这
 MANUSCRIPT_TRANSLATE_SEGMENT_FAILED = "这一段第 {index}/{total} 部分翻译失败：{reason} 已译好的 {done} 部分已保留、尚未写入译文，可以重试。"
 MANUSCRIPT_TRANSLATE_CONTINUE = "继续翻译"
 MANUSCRIPT_TRANSLATE_RETRY = "重试"
-MANUSCRIPT_TRANSLATED = "已写入机器翻译；请检查后再审校。可以撤销。"
-MANUSCRIPT_RETRANSLATED = "已重译这一段译文；请检查后再审校。可以撤销。"
+MANUSCRIPT_TRANSLATED = "已填入译文，可撤销。"
+MANUSCRIPT_RETRANSLATED = "已重新翻译此段，可撤销。"
 RECOVERY_DRAFT_BANNER = "检测到上次未保存的草稿（{time}）。是否恢复？"
 RECOVERY_DRAFT_BANNER_NO_TIME = "检测到上次未保存的草稿。是否恢复？"
 RECOVERY_DRAFT_CORRUPT_BANNER = "本地恢复草稿已损坏或无法读取，无法恢复。"
@@ -835,7 +810,7 @@ RECOVERY_DISCARD_BUTTON = "丢弃"
 RECOVERY_RESTORED_STATUS = "已恢复上次未保存的草稿。请检查后再保存或继续处理。"
 MANUSCRIPT_TRANSLATE_ONLY_BLANK = "只翻译空白的译文或尚未翻译的段落，不会覆盖已有译文。"
 MANUSCRIPT_TRANSLATE_CHANGED = "翻译期间正文已更改，没有写入译文。"
-MANUSCRIPT_SHORTCUTS = "快捷键：F8 / Shift+F8 下一条/上一条，Ctrl+Enter 采纳，Ctrl+Shift+E 调整，Ctrl+Shift+I 忽略，Ctrl+Shift+R 审校，Ctrl+Shift+T 翻译；按 F1 查看全部快捷键。"
+MANUSCRIPT_SHORTCUTS = "快捷键：F8 / Shift+F8 下一条/上一条，Ctrl+Enter 采纳，Ctrl+Shift+E 调整，Ctrl+Shift+I 忽略，Ctrl+Shift+R 检查译文，Ctrl+Shift+T 翻译；按 F1 查看全部快捷键。"
 
 
 # -- N2 file continuity --
@@ -871,7 +846,7 @@ STRUCTURED_ERRORS = {
     "structured_invalid_csv": "这不是有效的 CSV/TSV：引号未闭合或行列结构损坏，没有导入。",
     "structured_invalid_json": "这不是有效的键值 JSON 对象，没有导入。",
     "structured_no_segments": "文件里没有可翻译的文本，没有导入。",
-    "structured_reserved_wuwaterm_json": ("这是 WuwaTerm 自己的稿件、词库、翻译记忆或审校报告文件，"
+    "structured_reserved_wuwaterm_json": ("这是 WuwaTerm 自己的稿件、词库、翻译记忆或检查报告文件，"
                                           "不能当作键值 JSON 导入。"),
     "structured_forbidden_key": "JSON 含保留键名（__proto__、constructor、prototype），没有导入。",
     "structured_unsupported_type": "只能导入 .srt、.csv、.tsv 与键值 .json 文件，没有改动。",
@@ -893,23 +868,23 @@ RECENT_FILE_MISSING = "文件已不存在，无法打开：{name}"
 
 
 # -- Long manuscripts: resumable segment term review (manuscript v3 to v5) --
-MANUSCRIPT_SAVED_REPORT = "已载入上次保存的术语结果：{count} 条发现。点击「审校」时会先与当前词库核对。"
-MANUSCRIPT_REPORT_RECHECK = "其中 {count} 条所在的段落待重新核对。"
-MANUSCRIPT_SEGMENTS_SAVED = "{count} 段保留了上次保存的术语结果；点击「审校」时未改动且词库一致的段落直接沿用。"
-MANUSCRIPT_SEGMENTS_RECHECK = "{count} 段的术语结果需要重新核对。"
+MANUSCRIPT_SAVED_REPORT = "已载入 {count} 条旧结果。点「检查译文」确认词库版本。"
+MANUSCRIPT_REPORT_RECHECK = "其中 {count} 条所在的段落需重新检查。"
+MANUSCRIPT_SEGMENTS_SAVED = "已保存 {count} 段结果。点「检查译文」确认可沿用的结果。"
+MANUSCRIPT_SEGMENTS_RECHECK = "{count} 段需重新检查术语。"
 MANUSCRIPT_SEGMENTS_FINISHED = "已标记完成 {count} 段。"
 MANUSCRIPT_FINDING_CHOSEN = "已记录选择"
 MANUSCRIPT_FINDING_RECONFIRM = "选择待重新确认"
-MANUSCRIPT_FINDING_RECHECK = "待复核"
+MANUSCRIPT_FINDING_RECHECK = "需重新检查"
 MANUSCRIPT_TERM_CHOICE_LABEL = "这一处的术语选择"
 MANUSCRIPT_TERM_CHOICE_RECORD = "记录选择"
 MANUSCRIPT_TERM_CHOICE_RECONFIRM = "重新确认"
 MANUSCRIPT_TERM_CHOICE_REMOVE = "移除选择"
-MANUSCRIPT_TERM_CHOICE_WAIT = "这是上次保存的结果。点击「审校」并与当前词库核对后，即可在此记录术语选择。"
-MANUSCRIPT_TERM_CHOICE_NONE = "还没有记录选择。记录后，这一段下次审校时会把选择一并交给服务核对。"
+MANUSCRIPT_TERM_CHOICE_WAIT = "请先点「检查译文」确认已存结果，再记录选择。"
+MANUSCRIPT_TERM_CHOICE_NONE = "还没有选择。记录后，重查该段生效。"
 MANUSCRIPT_TERM_CHOICE_CHOSEN = "已记录：{choice}。"
-MANUSCRIPT_TERM_CHOICE_UNCONFIRMED = "待重新确认：{choice}。审校结果已变化，这条选择暂不生效；请重新确认或移除。"
-MANUSCRIPT_TERM_CHOICE_RECORDED = "已记录这一处的术语选择，这一段下次审校时会重新核对；可以撤销。"
+MANUSCRIPT_TERM_CHOICE_UNCONFIRMED = "结果已变，请重新确认或移除选择：{choice}。"
+MANUSCRIPT_TERM_CHOICE_RECORDED = "已记下，重查该段后生效。可撤销。"
 MANUSCRIPT_TERM_CHOICE_REMOVED = "已移除这一处的术语选择；可以撤销。"
 MANUSCRIPT_TERM_CHOICE_FAILED = "当前结果里已没有这一处或这个候选，选择没有记录。"
 MANUSCRIPT_CHOICE_OFFICIAL_SHORT = "官方术语 {candidate}"
@@ -917,19 +892,19 @@ MANUSCRIPT_SEGMENT_FINISHED_MARK = "，已标记完成"
 MANUSCRIPT_SEGMENT_TRUNCATED_MARK = "，发现多于显示的 {count} 条"
 # Mention both the 128-finding count cap and the 64 KiB response cap, with split guidance.
 MANUSCRIPT_SEGMENT_TERMS_TRUNCATED = (
-    "第 {number} 段的术语发现已达单段上限（最多 128 条或响应 64 KiB），当前仅显示前 {count} 条；"
-    "可以对已显示的发现记录选择，要核对其余发现请把这一段拆小后再审校。"
+    "第 {number} 段的术语发现已达单段上限（128 条或 64 KiB），只显示前 {count} 条。"
+    "可记录选择，或拆分该段后再检查。"
 )
 MANUSCRIPT_DOCUMENT_TERMS_TRUNCATED = (
-    "本次报告已达单次上限（最多 128 条或响应 64 KiB），当前仅显示前 {count} 条；"
-    "要核对其余发现，请插入空行拆小段落后再审校。"
+    "本次报告已达单次上限（128 条或 64 KiB），只显示前 {count} 条。"
+    "请插入空行分段后再检查。"
 )
 MANUSCRIPT_CANDIDATES_TRUNCATED = "候选词对已截断：可能仍有未显示的官方候选。"
 MANUSCRIPT_SEGMENT_CHOICES_MARK = "，选择 {count} 条"
 MANUSCRIPT_SEGMENT_RECONFIRM_MARK = "（{count} 条待重新确认）"
 # A pending segment's choices wait for its check, which realigns them: nothing to reconfirm yet.
 # The Web's wording (semantic-messages ``choiceWaiting``).
-MANUSCRIPT_SEGMENT_WAITING_MARK = "（等待此段核对后生效）"
+MANUSCRIPT_SEGMENT_WAITING_MARK = "（重查该段后生效）"
 MANUSCRIPT_SEGMENT_FINISH = "标记完成"
 MANUSCRIPT_SEGMENT_UNFINISH = "取消完成"
 MANUSCRIPT_SEGMENT_FINISHED = "已把这一段标记为完成；可以撤销。"
@@ -939,13 +914,13 @@ MANUSCRIPT_NO_PENDING_SEGMENT = "没有待处理的段落。"
 MANUSCRIPT_SEGMENT_CHOICES = "这一段的术语选择"
 MANUSCRIPT_SEGMENT_CHOICE_ITEM = "{text} · {choice}"
 MANUSCRIPT_SEGMENT_CHOICE_UNCONFIRMED = "{text} · {choice}（待重新确认）"
-MANUSCRIPT_SEGMENT_CHOICE_WAITING = "{text} · {choice}（等待此段核对后生效）"
+MANUSCRIPT_SEGMENT_CHOICE_WAITING = "{text} · {choice}" + MANUSCRIPT_SEGMENT_WAITING_MARK
 MANUSCRIPT_SEGMENT_CHOICE_HISTORY = "{text} · {choice}（历史选择，可恢复）"
 MANUSCRIPT_SEGMENT_CHOICE_RESTORE = "恢复选择"
 MANUSCRIPT_SEGMENT_CHOICE_RESTORED = "已把历史选择恢复到这一段，待重新确认；可以撤销。"
-MANUSCRIPT_TERM_RECHECK_COUNT = "{count} 段的术语结果需要重新核对。"
-MANUSCRIPT_AUTO_ALIGN_RECHECK = "已改为自动对应：{count} 段的术语结果需要重新核对，请重新审校。"
-MANUSCRIPT_TERM_NOT_STORABLE = "服务返回的术语结果缺少可核对的依据，无法保存为逐段结果；审校已停止。"
+MANUSCRIPT_TERM_RECHECK_COUNT = "{count} 段的术语结果需要重新检查。"
+MANUSCRIPT_AUTO_ALIGN_RECHECK = "已恢复自动对应，{count} 段需重新检查术语。"
+MANUSCRIPT_TERM_NOT_STORABLE = "缺少词典或匹配器版本，无法保存逐段结果。检查已停止。"
 MANUSCRIPT_HISTORY_FULL = "无法保存：选择历史有 {count} 条，超过上限 {limit} 条。请选中不再需要的历史选择移除，直到不超过上限再保存；移除可以撤销。"
 MANUSCRIPT_HISTORY_ITEM = "历史选择 {number}：{text} · {choice}"
 MANUSCRIPT_REMOVE_HISTORY_CHOICE = "移除选中的历史选择"
@@ -962,9 +937,9 @@ MANUSCRIPT_NOT_EVALUATED_REASON = {
     "ambiguous_mention": "可能是角色名的单字，待你确认",
 }
 MANUSCRIPT_NOT_EVALUATED_DETAIL = {
-    "not_a_term": "未评估原因：此处已按“不是术语”记录，不按专有术语核对。",
-    "ordinary_word": "未评估原因：上下文判定为普通词义，不按专有术语核对。",
-    "no_target_region": "未评估原因：未找到与该处对应的译文句段，无法核对。",
+    "not_a_term": "未评估原因：此处已按“不是术语”记录，不按专有术语检查。",
+    "ordinary_word": "未评估原因：上下文判定为普通词义，不按专有术语检查。",
+    "no_target_region": "未评估原因：未找到与该处对应的译文句段，无法检查。",
     "found_outside_region": "未评估原因：官方译名出现在配对句段之外，两侧可能存在拆并句偏差。",
     "ambiguous_repeat": "未评估原因：同一区域内多次出现，无法唯一对应到具体译文位置。",
     "ambiguous_mention": "未评估原因：这个单字可能是角色名，也可能只是普通字，服务没有判断。",
@@ -974,26 +949,22 @@ MANUSCRIPT_NOT_EVALUATED_UNKNOWN = "未评估原因：{reason}"
 # -- Layered review (manuscript v5, structure-check-v1) --------------------
 # Layer 1 is deterministic and never saved; layer 2 is the experimental model
 # review; layer 3 is a reserved place that sends and stores nothing.
-MANUSCRIPT_LAYERS_TITLE = "快速核查"
-MANUSCRIPT_L1_TITLE = "格式与结构核查（本机核查、不改稿件）"
-MANUSCRIPT_L1_NOTE = "逐段检查空译文、数字、占位符与标签、段落和换行；某段改动后，这一段的结果随即失效。"
-MANUSCRIPT_L1_NOTE_DETAIL = (
-    "确定性结构核查（在本机分批核查当前稿件中符合条件的各段，离线可用，不调用模型或消耗审校额度）："
-    "逐段检查空译文、数字、占位符与标签、段落和换行。同样的文本每次得到同样的结果。"
-    "结果只在本次打开时显示，不写入稿件文件、导出或撤销历史；某段文本改动后，这一段的结果随即失效。"
-)
-MANUSCRIPT_L1_RUN = "运行格式核查（{count} 段）"
-MANUSCRIPT_L1_RERUN = "重新核查（{count} 段）"
-MANUSCRIPT_L1_RUNNING = "正在核查…"
-MANUSCRIPT_L1_NOT_RUN = "尚未核查。"
-MANUSCRIPT_L1_CLEAN = "已核查 {checked} 段，没有发现格式与数字问题。"
-MANUSCRIPT_L1_SUMMARY = "已核查 {checked} 段：{segments} 段有问题，共 {count} 条。"
+MANUSCRIPT_LAYERS_TITLE = "检查项目"
+MANUSCRIPT_L1_TITLE = "结构检查"
+MANUSCRIPT_L1_NOTE = "检查空译文、数字、占位符、标签和换行。"
+MANUSCRIPT_L1_NOTE_DETAIL = MANUSCRIPT_L1_NOTE + "在本机分批检查当前稿件中符合条件的各段，可离线使用。修改段落后需重新检查，结果不写入稿件。"
+MANUSCRIPT_L1_RUN = "运行结构检查（{count} 段）"
+MANUSCRIPT_L1_RERUN = "重新检查（{count} 段）"
+MANUSCRIPT_L1_RUNNING = "正在检查结构…"
+MANUSCRIPT_L1_NOT_RUN = "尚未检查。"
+MANUSCRIPT_L1_CLEAN = "已检查 {checked} 段，没有发现结构问题。"
+MANUSCRIPT_L1_SUMMARY = "已检查 {checked} 段：{segments} 段有结构问题，共 {count} 条。"
 MANUSCRIPT_L1_OMITTED = "另有 {count} 条超过每段 16 条的上限，没有列出。"
-MANUSCRIPT_L1_UNCHECKED = "{count} 段尚未核查，或核查后改动过。"
-MANUSCRIPT_L1_SKIPPED = "{count} 段超过单段 2,000 字，无法核查。"
-MANUSCRIPT_L1_FAILED = "格式与数字核查没有完成：{reason}"
-MANUSCRIPT_L1_NONE = "没有可核查的段落。"
-MANUSCRIPT_L1_UNAVAILABLE = "本机缺少格式与数字核查组件，请重新安装工作台。术语审校仍可使用。"
+MANUSCRIPT_L1_UNCHECKED = "{count} 段尚未检查，或检查后改动过。"
+MANUSCRIPT_L1_SKIPPED = "{count} 段超过单段 2,000 字，无法检查。"
+MANUSCRIPT_L1_FAILED = "结构检查没有完成：{reason}"
+MANUSCRIPT_L1_NONE = "没有可检查的段落。"
+MANUSCRIPT_L1_UNAVAILABLE = "本机缺少结构检查组件，请重新安装工作台。术语检查仍可使用。"
 MANUSCRIPT_L1_LAYOUT = "第 {number} 段 · 段落 {sp} → {tp} · 非空行 {sl} → {tl}"
 MANUSCRIPT_L1_ITEM = "第 {number} 段 · {rule}\n{side}：{text}"
 MANUSCRIPT_L1_ITEM_SEGMENT = "第 {number} 段 · {rule}"
@@ -1009,18 +980,18 @@ MANUSCRIPT_L1_RULES = {
     "number_missing": "译文缺少数字",
     "number_unexpected": "译文多出数字",
 }
-MANUSCRIPT_L1_LIST = "格式与数字问题"
+MANUSCRIPT_L1_LIST = "结构问题"
 MANUSCRIPT_CONSISTENCY_TITLE = "跨段一致性（{n} 项）"
-MANUSCRIPT_CONSISTENCY_NOTE = "纯本地确定性扫描，不调用模型；一键统一作为单个撤销步骤，可随时撤回。"
+MANUSCRIPT_CONSISTENCY_NOTE = "在本机检查。统一译名后可一次撤销。"
 MANUSCRIPT_CONSISTENCY_TRUNCATED_NOTE = "稿件超出本地扫描上限，当前仅展示部分结果，自动统一已暂停。"
 MANUSCRIPT_CONSISTENCY_OVERVIEW_NONE = "跨段一致性：0 项"
 MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT = "跨段一致性：{n} 项冲突"
 MANUSCRIPT_CONSISTENCY_BADGE_INCONSISTENCY = "跨段异译"
-MANUSCRIPT_CONSISTENCY_BADGE_GLOSSARY = "个人词表偏离"
+MANUSCRIPT_CONSISTENCY_BADGE_GLOSSARY = "未采用我的术语"
 MANUSCRIPT_CONSISTENCY_SUMMARY_INCONSISTENCY = "「{source}」出现 {n} 种译法：{variants}"
 MANUSCRIPT_CONSISTENCY_VARIANT_SUMMARY = "「{target}」（第 {segments} 段，{count} 次）"
-MANUSCRIPT_CONSISTENCY_SUMMARY_GLOSSARY = "「{source}」在个人词表中为「{target}」，第 {segments} 段译文未采用。"
-MANUSCRIPT_CONSISTENCY_SUMMARY_GLOSSARY_AVOID = "「{source}」在个人词表中标记为避用「{target}」，第 {segments} 段译文仍出现该词。"
+MANUSCRIPT_CONSISTENCY_SUMMARY_GLOSSARY = "「{source}」在「我的术语」中为「{target}」，第 {segments} 段译文未采用。"
+MANUSCRIPT_CONSISTENCY_SUMMARY_GLOSSARY_AVOID = "「{source}」在「我的术语」中标记为避用「{target}」，第 {segments} 段译文仍出现该词。"
 MANUSCRIPT_CONSISTENCY_SEGMENT_JOINER = "、"
 MANUSCRIPT_CONSISTENCY_VARIANT_JOINER = "；"
 MANUSCRIPT_CONSISTENCY_JUMP_SEGMENT = "第 {n} 段"
@@ -1028,23 +999,22 @@ MANUSCRIPT_CONSISTENCY_JUMP_MORE = "另有 {n} 段"
 MANUSCRIPT_CONSISTENCY_UNIFY_TO = "统一为「{target}」"
 MANUSCRIPT_CONSISTENCY_APPLY_GLOSSARY = "统一应用「{target}」"
 MANUSCRIPT_CONSISTENCY_APPLIED = "已将「{source}」统一为「{target}」：更新 {applied} 段（按「撤销」可单步恢复）。"
-MANUSCRIPT_CONSISTENCY_APPLIED_SKIPPED = "已将「{source}」统一为「{target}」：更新 {applied} 段，跳过 {skipped} 段无法安全唯一定位的段落（按「撤销」可单步恢复）。"
 MANUSCRIPT_CONSISTENCY_PREVIEW_APPLIED_PARTS = "已将「{source}」统一为「{target}」：{parts}（按「撤销」可单步恢复）。"
 MANUSCRIPT_CONSISTENCY_PREVIEW_PART_APPLIED = "更新 {n} 段"
 MANUSCRIPT_CONSISTENCY_PREVIEW_PART_UNCHECKED = "未勾选 {n} 段"
 MANUSCRIPT_CONSISTENCY_PREVIEW_PART_SKIPPED = "跳过 {n} 段"
-MANUSCRIPT_CONSISTENCY_NONE_APPLIED = "「{source}」未能自动替换：跳过 {skipped} 段无法安全唯一定位的段落，请点击段号手动核对。"
+MANUSCRIPT_CONSISTENCY_NONE_APPLIED = "「{source}」未能自动替换：跳过 {skipped} 段无法安全唯一定位的段落，请点击段号手动检查。"
 MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL = "「{source}」与官方词库冲突（官方词优先），已阻止自动替换，不会覆盖官方译名。"
 MANUSCRIPT_CONSISTENCY_STALE = "稿件刚刚发生改动，旧的一致性建议已失效，请等待刷新后再操作。"
-MANUSCRIPT_CONSISTENCY_TRUNCATED = "当前稿件超出本地扫描上限，已暂停自动替换，请手动核对。"
-MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING = "正在核对「{source}」的官方词库冲突，请稍候完成后再应用。"
+MANUSCRIPT_CONSISTENCY_TRUNCATED = "当前稿件超出本地扫描上限，已暂停自动替换，请手动检查。"
+MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING = "正在检查「{source}」的官方词库冲突，请稍候完成后再应用。"
 MANUSCRIPT_CONSISTENCY_APPLY_CHECKING = "正在检查官方词冲突…"
 MANUSCRIPT_CONSISTENCY_COLLISION_FAILED = "「{source}」的官方词库冲突检查失败，已暂停自动应用以防误改。"
 MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY = "本地官方词库尚未就绪，暂无法核验「{source}」是否与官方术语冲突，已暂停自动应用。"
 MANUSCRIPT_CONSISTENCY_RETRY_COLLISION = "重试检查"
 MANUSCRIPT_CONSISTENCY_MORE_ISSUES = "仅显示前 {shown} 项，共 {total} 项。"
 MANUSCRIPT_LOOKUP_OFFICIAL = "查官方术语"
-MANUSCRIPT_LOOKUP_OFFICIAL_SMART = "智能查词（中/英）"
+MANUSCRIPT_LOOKUP_OFFICIAL_SMART = TERMS_MODE_SMART
 MANUSCRIPT_LOOKUP_OFFICIAL_LANG = "按{lang}查官方术语"
 MANUSCRIPT_LOOKUP_NO_SELECTION = "请先在原文或译文中选中需要查询的词。"
 MANUSCRIPT_CONSISTENCY_PREVIEW_TITLE = "全稿补丁预览：「{source}」→「{target}」"
@@ -1060,20 +1030,20 @@ MANUSCRIPT_CONSISTENCY_PREVIEW_APPLY = "应用所选（{n} 段）"
 MANUSCRIPT_CONSISTENCY_PREVIEW_RECHECK = "重新检查"
 MANUSCRIPT_CONSISTENCY_PREVIEW_CANCEL = "取消预览"
 MANUSCRIPT_CONSISTENCY_PREVIEW_EMPTY = "当前稿件没有可安全自动应用的段落。"
-MANUSCRIPT_CONSISTENCY_PREVIEW_STALE = "稿件或个人词表已发生变化，当前预览已作废，请点「重新检查」后再应用。"
-MANUSCRIPT_CONSISTENCY_PREVIEW_TRUNCATED = "稿件超出本地扫描上限（超过 512 段或 4096 条观察），已禁用批量应用，请分段核对或点「重新检查」。"
-MANUSCRIPT_CONSISTENCY_PREVIEW_COLLISION_PENDING = "正在核对「{source}」是否属于官方术语，完成后再开放应用。"
+MANUSCRIPT_CONSISTENCY_PREVIEW_STALE = "稿件或「我的术语」已发生变化，当前预览已作废，请点「重新检查」后再应用。"
+MANUSCRIPT_CONSISTENCY_PREVIEW_TRUNCATED = "稿件超出本地扫描上限（超过 512 段或 4096 条观察），已禁用批量应用，请分段检查或点「重新检查」。"
+MANUSCRIPT_CONSISTENCY_PREVIEW_COLLISION_PENDING = "正在检查「{source}」是否属于官方术语，完成后再开放应用。"
 MANUSCRIPT_CONSISTENCY_PREVIEW_COLLISION_FAILED = "「{source}」的官方术语冲突检查未完成，已禁用应用，请点「重新检查」。"
 MANUSCRIPT_CONSISTENCY_PREVIEW_COLLISION_UNREADY = "本地官方词库尚未就绪，暂无法核验「{source}」是否与官方术语冲突；请等待词库就绪后点「重新检查」。"
 MANUSCRIPT_CONSISTENCY_PREVIEW_OFFICIAL_BLOCK_WITH_TARGET = (
     "已知官方词优先：「{source}」对应官方译名「{official}」。"
-    "禁止通过个人术语或跨段统一绕过官方词库，请前往官方术语审校入口核对修复。"
+    "无法自动替换，请点「前往术语检查」。"
 )
 MANUSCRIPT_CONSISTENCY_PREVIEW_OFFICIAL_BLOCK = (
     "已知官方词优先：「{source}」属于官方词库条目。"
-    "禁止通过个人术语或跨段统一绕过官方词库，请前往官方术语审校入口核对修复。"
+    "无法自动替换，请点「前往术语检查」。"
 )
-MANUSCRIPT_CONSISTENCY_PREVIEW_GOTO_OFFICIAL = "前往官方术语核对"
+MANUSCRIPT_CONSISTENCY_PREVIEW_GOTO_OFFICIAL = "前往术语检查"
 MANUSCRIPT_CONSISTENCY_PREVIEW_SKIPPED_HEADING = "跳过明细（{n} 段）：{details}"
 MANUSCRIPT_CONSISTENCY_PREVIEW_SKIPPED_GROUP = "{reason}（第 {segments} 段，{count} 段）"
 MANUSCRIPT_CONSISTENCY_SKIP_REASONS = {
@@ -1090,14 +1060,14 @@ MANUSCRIPT_CONSISTENCY_SKIP_REASONS = {
     "not_applicable": "未命中原文",
 }
 MANUSCRIPT_CONSISTENCY_SKIP_REASON_UNKNOWN = "无法生成安全补丁"
-MANUSCRIPT_CONSISTENCY_PREVIEW_AVOID_BLOCK = "「{source}」被标记为避用词，不支持自动批量替换，请按段号手动核对。"
+MANUSCRIPT_CONSISTENCY_PREVIEW_AVOID_BLOCK = "「{source}」被标记为避用词，不支持自动批量替换，请按段号手动检查。"
 MANUSCRIPT_CONSISTENCY_PREVIEW_DIRECTION_MISMATCH = "该术语条目方向与当前稿件方向不一致，未生成全稿补丁。"
-MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED = "复核改动的 {n} 段"
-MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_TOOLTIP = "仅对本次实际改动所涉及的 {n} 个审校分段发起审校（按需触发，不自动调用模型）"
-MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_STARTED = "已开始局部复核改动的 {n} 个审校分段。"
-MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE = "复核全稿"
-MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE_TOOLTIP = "当前稿件为单段整稿审校范围，点击后显式复核全稿（按需触发，不自动调用模型）"
-MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE_STARTED = "已开始复核全稿。"
+MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED = "检查改动的 {n} 段"
+MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_TOOLTIP = "只检查这次改动的 {n} 段。"
+MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_STARTED = "正在检查改动的 {n} 段…"
+MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE = "检查全文"
+MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE_TOOLTIP = "当前稿件只有一段，点击检查全文。"
+MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE_STARTED = "正在检查全文…"
 SUBTITLE_QA_TITLE = "字幕质量检查"
 SUBTITLE_QA_NOTE = ("纯本地确定性检查，不调用模型；按所选预设检查时间轴、阅读速度（CPS）、行宽与结构，"
                     "点击条目可跳转。")
@@ -1133,27 +1103,26 @@ SUBTITLE_QA_RULE_PLACEHOLDER_UNEXPECTED = "译文多出占位符 {token}"
 SUBTITLE_QA_RULE_PLACEHOLDER_UNBALANCED = "占位符未正确配对：{token}"
 SUBTITLE_QA_RULE_PLACEHOLDER_MISMATCH = "占位符与原文不一致"
 SUBTITLE_QA_RULE_UNTRANSLATED_CUE = "这一条尚未翻译"
-SUBTITLE_QA_RULE_UNKNOWN = "这一条需要核对"
+SUBTITLE_QA_RULE_UNKNOWN = "这一条待确认"
 PROOFSHEET_NOTE_INCONSISTENCY = "跨段异译：「{source}」有 {n} 种译法"
-PROOFSHEET_NOTE_GLOSSARY = "个人词表偏离：「{source}」应为「{target}」"
-PROOFSHEET_NOTE_GLOSSARY_AVOID = "个人词表避开：「{source}」仍出现「{target}」"
-PROOFSHEET_NOTE_LAYOUT = "格式核查：段落 {sp}→{tp}，行数 {sl}→{tl}"
-PROOFSHEET_NOTE_STRUCTURE = "格式核查：{rules}"
+PROOFSHEET_NOTE_GLOSSARY = "未采用我的术语：「{source}」应为「{target}」"
+PROOFSHEET_NOTE_GLOSSARY_AVOID = "我的术语要求避用：「{source}」仍出现「{target}」"
+PROOFSHEET_NOTE_LAYOUT = "结构检查：段落 {sp}→{tp}，行数 {sl}→{tl}"
+PROOFSHEET_NOTE_STRUCTURE = "结构检查：{rules}"
 PROOFSHEET_NOTE_JOINER = "；"
-MANUSCRIPT_L2_TITLE = "语义疑点（模型辅助 · 实验性）"
-MANUSCRIPT_L2_NOTE = "默认列出高、中把握的疑点；低把握的疑点折叠在列表末尾。"
-MANUSCRIPT_L2_COVERED = "{count} 条已在格式与数字核查中列出，这里不再重复提醒。"
-MANUSCRIPT_L2_LOW_SHOW = "展开低把握疑点（{count} 条）"
-MANUSCRIPT_L2_LOW_HIDE = "收起低把握疑点（{count} 条）"
+MANUSCRIPT_L2_NOTE = "低置信度建议已折叠，可在列表末尾展开。"
+MANUSCRIPT_L2_COVERED = "{count} 条已在结构检查中列出，这里不再重复提醒。"
+MANUSCRIPT_L2_LOW_SHOW = "展开低置信度建议（{count} 条）"
+MANUSCRIPT_L2_LOW_HIDE = "收起低置信度建议（{count} 条）"
 MANUSCRIPT_L2_HANDLED_SHOW = "显示已处理疑点（{count} 条）"
 MANUSCRIPT_L2_HANDLED_HIDE = "隐藏已处理疑点（{count} 条）"
-MANUSCRIPT_L2_OVERVIEW = "语义疑点 · 高把握 {high} · 中把握 {medium} · 低把握 {low}（已折叠）"
+MANUSCRIPT_L2_OVERVIEW = "AI 检查 · 高置信 {high} · 中置信 {medium} · 低置信 {low}（已折叠）"
 # -- Targeted review & repair preview (ADR 0024) ---------------------------
 MANUSCRIPT_TARGET_REASONS = {
     "structure": "结构异常",
     "numeric_attribution": "数值归属疑似错配",
     "negation_polarity": "否定极性差异",
-    "term_ambiguity": "术语待复核",
+    "term_ambiguity": "术语待确认",
     "extreme_length_ratio": "长度比例异常",
 }
 MANUSCRIPT_TARGET_TOOLTIP = "优先关注 P{priority}：{reasons}"
@@ -1174,68 +1143,68 @@ MANUSCRIPT_AMBIGUOUS_SHOW = "歧义单字 · {count}（展开）"
 MANUSCRIPT_AMBIGUOUS_HIDE = "歧义单字 · {count}（收起）"
 MANUSCRIPT_AMBIGUOUS_NOTE = (
     "这些单字可能是角色名，也可能只是普通字，服务没有判断，因此不计入冲突、问题和术语组数。"
-    "采纳候选词对后，下次审校时按这对词判断；忽略则按普通字处理。"
+    "采纳候选词对后，下次检查时按这对词判断；忽略则按普通字处理。"
 )
 MANUSCRIPT_AMBIGUOUS_ITEM = "“{text}” · 第 {number} 段"
 MANUSCRIPT_AMBIGUOUS_ITEM_DOCUMENT = "“{text}” · 原文 {start}–{end}"
 MANUSCRIPT_AMBIGUOUS_CANDIDATE = "候选词对"
 MANUSCRIPT_AMBIGUOUS_ADOPT_BUTTON = "采纳这对词"
 MANUSCRIPT_AMBIGUOUS_IGNORE = "忽略（按普通字处理）"
-MANUSCRIPT_AMBIGUOUS_ADOPTED = "已采纳 {zh} / {en}，下次审校时按这对词判断。"
-MANUSCRIPT_AMBIGUOUS_IGNORED = "已标记“{text}”不是术语，下次审校时按普通字处理。"
-MANUSCRIPT_AMBIGUOUS_STAGED = "下次审校时发送"
-MANUSCRIPT_AMBIGUOUS_NONE = "还没有选择。采纳或忽略后，下次审校时一并交给服务核对。"
+MANUSCRIPT_AMBIGUOUS_ADOPTED = "已采纳 {zh} / {en}，下次检查时按这对词判断。"
+MANUSCRIPT_AMBIGUOUS_IGNORED = "已标记“{text}”不是术语，下次检查时按普通字处理。"
+MANUSCRIPT_AMBIGUOUS_STAGED = "下次检查时发送"
+MANUSCRIPT_AMBIGUOUS_NONE = "尚未选择。采纳或忽略后，重查该段生效。"
 MANUSCRIPT_AMBIGUOUS_LIST = "歧义单字"
 
 MANUSCRIPT_TRANSLATED_MISMATCH = (
     "已写入机器翻译；有 {count} 段因两侧段落或句数不一致需手动切分（已原样保留段落，未强行合并错位）。"
 )
 MANUSCRIPT_JUMP_MISMATCH = "定位首处待切分段"
-MANUSCRIPT_MISMATCH_JUMPED = "已定位到第 {number} 段（需要手动切分）。请在原文和译文对应位置插入空行后再审校。"
+MANUSCRIPT_MISMATCH_JUMPED = "已定位到第 {number} 段（需要手动切分）。请在原文和译文对应位置插入空行后再检查。"
 
 MANUSCRIPT_TERM_VIEW_LABEL = "术语视图"
 MANUSCRIPT_TERM_VIEW_GROUPED = "按术语分组"
-MANUSCRIPT_TERM_VIEW_ORDER = "按出现顺序"
+MANUSCRIPT_TERM_VIEW_ORDER = "按分段顺序"
 MANUSCRIPT_TERM_FILTER_LABEL = "状态筛选"
-MANUSCRIPT_TERM_FILTER_UNHANDLED = "仅看未处理"
+MANUSCRIPT_TERM_FILTER_UNHANDLED = "未确认"
 MANUSCRIPT_TERM_FILTER_ALL = "全部"
-MANUSCRIPT_TERM_FILTER_INCONSISTENT = "不一致"
+MANUSCRIPT_TERM_FILTER_INCONSISTENT = "不一致/冲突"
 MANUSCRIPT_TERM_FILTER_PENDING = "待处理"
 MANUSCRIPT_TERM_FILTER_NOT_EVALUATED = "未评估"
-MANUSCRIPT_TERM_FILTER_CONFIRMED = "已核"
+MANUSCRIPT_TERM_FILTER_CONFIRMED = "已确认"
 MANUSCRIPT_TERM_GROUP_STATUS = {
-    "inconsistent": "不一致",
+    "inconsistent": MANUSCRIPT_TERM_FILTER_INCONSISTENT,
     "pending": "待处理",
-    "not_evaluated": "未评估",
-    "confirmed": "已核",
+    "not_evaluated": "含未评估",
+    "confirmed": MANUSCRIPT_TERM_FILTER_CONFIRMED,
 }
 # A saved result was computed under a basis this session has not checked against
-# the live server yet, so no label may read as verified (已核) before that check.
-MANUSCRIPT_TERM_SAVED_NOTE = "上次保存结果，待与当前词库核对"
-MANUSCRIPT_TERM_GROUP_STATUS_SAVED = "待核对"
+# the live server yet, so no label may read as verified (已确认) before that check.
+MANUSCRIPT_TERM_SAVED_NOTE = "已保存，还没按当前词典检查"
+MANUSCRIPT_TERM_GROUP_STATUS_SAVED = MANUSCRIPT_SEGMENT_STATUS["saved"]
 MANUSCRIPT_TERM_GROUP_HEADER = "> {surface}（{count} 处） · {status}\n   {distribution}"
-MANUSCRIPT_TERM_GROUP_UNVERIFIED = "另有 {count} 段待复核：{segments}"
-MANUSCRIPT_TERM_OCCURRENCE_ROW = "  #{segment} · {summary}\n  原文：{source_context}\n  译文：{target_context}"
+MANUSCRIPT_TERM_GROUP_UNVERIFIED = "另有 {count} 段需重新检查：{segments}"
+MANUSCRIPT_TERM_OCCURRENCE_ROW = "#{segment} · {summary}\n原文：{source_context}\n译文：{target_context}"
 MANUSCRIPT_TERM_OCCURRENCE_TOOLTIP = "第 {segment} 段 · {summary}\n原文上下文：{source_context}\n译文上下文：{target_context}"
 MANUSCRIPT_TERM_TARGET_MISS = "未命中"
 MANUSCRIPT_TERM_DISTRIBUTION_ITEM = "{label} ×{count}"
 MANUSCRIPT_TERM_FILTER_EMPTY = "当前筛选条件下没有匹配的术语条目。"
-MANUSCRIPT_TERM_FILTER_UNHANDLED_EMPTY = "当前没有未处理的术语（已隐藏 {count} 条已核条目；切到「全部」可查看）。"
+MANUSCRIPT_TERM_FILTER_UNHANDLED_EMPTY = "已隐藏 {count} 条已确认项，没有待处理项。"
 
 # -- The five review states (ui/review_states.py) -----------------------
-REVIEW_STATE_VERIFIED = "已核"
+REVIEW_STATE_VERIFIED = MANUSCRIPT_VERDICT_VERIFIED
 REVIEW_STATE_CONFLICT = "冲突"
-REVIEW_STATE_NEEDS_CHECK = "需核对"
-REVIEW_STATE_STALE = "待复核"
+REVIEW_STATE_NEEDS_CHECK = MANUSCRIPT_VERDICT_NEEDS_REVIEW
+REVIEW_STATE_STALE = MANUSCRIPT_FINDING_RECHECK
 REVIEW_STATE_UNEVALUATED = "未评估"
 
 # -- Keyboard navigation in the workbench -------------------------------
 MANUSCRIPT_SEGMENT_FIRST = "已经是第一段。"
 MANUSCRIPT_SEGMENT_LAST = "已经是最后一段。"
 MANUSCRIPT_NO_SEGMENTS = "还没有可以跳转的段落。"
-MANUSCRIPT_NO_TERM_PROBLEMS = "没有冲突或需要核对的术语。"
+MANUSCRIPT_NO_TERM_PROBLEMS = "没有冲突或待确认的术语。"
 MANUSCRIPT_TERM_PROBLEM_AT = "术语问题 {current}/{count}"
-MANUSCRIPT_SEMANTIC_TRACK_UNAVAILABLE = "当前服务没有提供语义审校。"
+MANUSCRIPT_SEMANTIC_TRACK_UNAVAILABLE = "此服务不支持 AI 检查。"
 
 # -- Status bar ------------------------------------------------------------
 STATUS_BAR_CHARS = "原文 {source} 字 · 译文 {target} 字"
@@ -1245,7 +1214,7 @@ STATUS_BAR_SEGMENTS_PENDING = "分段计算中"
 STATUS_BAR_DICTIONARY = "词典已读取"
 STATUS_BAR_DICTIONARY_UNKNOWN = "词典 未读取"
 STATUS_BAR_DICTIONARY_TOOLTIP = "术语数：{count}"
-STATUS_BAR_DICTIONARY_UNKNOWN_TOOLTIP = "审校一次或在「服务诊断」中刷新后查看词典信息。"
+STATUS_BAR_DICTIONARY_UNKNOWN_TOOLTIP = "检查一次或在「服务诊断」中刷新后查看词典信息。"
 STATUS_BAR_SCROLL_SYNC = "同步滚动"
 STATUS_BAR_SCROLL_SYNC_ON = "同步滚动 开"
 STATUS_BAR_SCROLL_SYNC_OFF = "同步滚动 关"
@@ -1266,18 +1235,17 @@ SHORTCUT_SHEET_NOTE_EN = "Shortcuts never touch an input-method composition; fin
 # official dictionary; by default nothing is sent anywhere, and only the
 # person's explicit opt-in lets a match ride along as translation reference.
 # It never takes part in term locking or review.
-TERMBASE_TITLE = "我的术语（参考）"
+TERMBASE_TITLE = "我的术语"
 TERMBASE_MENU = "我的术语…"
-TERMBASE_DIALOG_TITLE = "我的术语（参考）"
+TERMBASE_DIALOG_TITLE = "我的术语"
 TERMBASE_ENTRY_COUNT = "{n} 条"
 TERMBASE_HIT_COUNT = "命中 {n}"
-TERMBASE_FILE_NOTE = "保存在本机用户配置目录，与设备凭据分开；不写入稿件。默认不发送给翻译或审校请求；仅当你显式开启个人记忆发送后，命中的条目（含备注）才可能随翻译请求发送到你配置的模型端点或 API 服务端。"
-TERMBASE_REFERENCE_NOTE = "命中只是你自己的参考，不是官方词典，不参与术语锁定或审校；默认不参与机器翻译，仅在显式开启个人记忆发送后才作为只读参考随请求发送。"
-TERMBASE_HIT_BADGE = "用户参考（非官方词典；默认不发送，授权后仅作翻译参考，不参与术语锁定）"
+TERMBASE_FILE_NOTE = "仅保存在本机，与设备凭据分开，不写入稿件。默认不发送。显式开启「发送个人参考」后，翻译时会把命中条目和备注发给模型端点或 API 服务端。"
+TERMBASE_REFERENCE_NOTE = "仅供参考，不影响官方术语检查。开启「发送个人参考」后，翻译时会发送命中条目和备注。"
+TERMBASE_HIT_BADGE = "我的术语（非官方词典）"
 TERMBASE_MATCH_BASIS = "按当前方向匹配：{direction}。"
 TERMBASE_DIRECTION_EN = "中文 → 英文"
 TERMBASE_DIRECTION_ZH = "英文 → 中文"
-TERMBASE_HITS_TITLE = "当前文本中的命中"
 TERMBASE_HITS_NONE = "当前文本没有命中。"
 TERMBASE_HITS_EMPTY_BASE = "还没有条目。点「管理」添加或导入。"
 TERMBASE_HIT_OCCURRENCES = "出现 {n} 次"
@@ -1304,7 +1272,7 @@ TERMBASE_KIND_DO_NOT_TRANSLATE = "保留不译"
 TERMBASE_ADD = "添加条目"
 TERMBASE_UPDATE = "更新条目"
 TERMBASE_SAVE_AND_PREVIEW = "保存并预览全稿"
-TERMBASE_SAVE_AND_PREVIEW_TOOLTIP = "保存当前个人术语条目，并预览可在当前稿件中安全统一的段落（不会立即改稿）"
+TERMBASE_SAVE_AND_PREVIEW_TOOLTIP = "保存当前「我的术语」条目，并预览可在当前稿件中安全统一的段落（不会立即改稿）"
 TERMBASE_CANCEL_EDIT = "取消编辑"
 TERMBASE_EDIT = "编辑"
 TERMBASE_REMOVE = "删除"
@@ -1339,7 +1307,7 @@ TERMBASE_IMPORT_FAILED = "未导入，当前术语表保持原样。"
 TERMBASE_FIELD_REQUIRED = "请填写「{field}」。"
 TERMBASE_FIELD_TOO_LONG = "「{field}」最多 {max} 个字符。"
 TERMBASE_PREFILL_TOO_LONG = (
-    "「{field}」当前为 {current} 个字符，超过个人术语表 {max} 个字符上限；"
+    "「{field}」当前为 {current} 个字符，超过「我的术语」的 {max} 个字符上限；"
     "已完整预填，请先精简再保存。"
 )
 TERMBASE_PREFILL_KEPT_DRAFT = (
@@ -1355,8 +1323,8 @@ TERMBASE_RESET_PROMPT = "重置会用一份空术语表覆盖本机的术语表�
 TERMBASE_SAVE_FAILED = "没有保存成功，术语表保持原样：{reason}"
 TERMBASE_EXPORT_FAILED = "没有导出：{reason}"
 TERMBASE_IMPORT_UNREADABLE = "文件读取失败。"
-TERMBASE_PROMOTE_BUTTON = "加入个人术语表…"
-TERMBASE_PROMOTE_TOOLTIP = "将当前译法预填到个人术语表（确认后保存，不会自动批量替换）"
+TERMBASE_PROMOTE_BUTTON = "加入我的术语…"
+TERMBASE_PROMOTE_TOOLTIP = "将当前译法预填到「我的术语」（确认后保存，不会自动批量替换）"
 TERMBASE_OFFICIAL_COLLISION_BADGE = "官方词优先"
 TERMBASE_OFFICIAL_COLLISION_NOTE = "官方词优先：翻译提示中将采用官方译名，个人覆写不会覆盖官方术语。"
 TERMBASE_OFFICIAL_COLLISION_NOTE_WITH_TARGET = "官方词优先：翻译提示中将采用官方译名「{official}」，个人覆写不会覆盖官方术语。"
@@ -1391,8 +1359,8 @@ FIND_BAR_NO_MATCH = "当前没有可替换的匹配项。"
 # reference with its provenance; a changed number, another terms revision or
 # another game version is a reason to look again, not a certificate.
 TM_DIALOG_TITLE = "翻译记忆（已确认）"
-TM_BADGE = "用户确认 · 只收已确认的译文（人工确认或导入确认）。匹配只是参考；默认不发送，授权后仅作翻译参考，不参与审校或词典结果。"
-TM_FILE_NOTE = "保存在本机用户配置目录的 SQLite 文件（tm.sqlite3），与设备凭据分开；不写入稿件。默认不发送；仅当你显式开启个人记忆发送后，已确认的句对才可能随翻译请求发送到你配置的模型端点或 API 服务端，作为只读参考。"
+TM_BADGE = "只收已确认的译文。默认不发送，开启后仅作翻译参考。"
+TM_FILE_NOTE = "保存在本机用户配置目录的 SQLite 文件（tm.sqlite3），与设备凭据分开；不写入稿件。默认不发送；仅当你显式开启「发送个人参考」后，已确认的句对才可能随翻译请求发送到你配置的模型端点或 API 服务端，作为只读参考。"
 TM_ENTRY_COUNT = "{n} 条"
 TM_FILTERED_COUNT = "{n} / {total} 条"
 TM_SEARCH_LABEL = "搜索原文或译文"
@@ -1491,7 +1459,6 @@ TM_PANEL_NO_SOURCE = "这一段没有原文（只有译文），没有可以查�
 TM_PANEL_SOURCE_TOO_LONG = "这一段原文有 {length} 字，超过翻译记忆的上限 {max} 字，没有可查询的匹配。"
 TM_PANEL_CONFIRM_TOO_LONG = "当前段原文有 {length} 字，超过翻译记忆的上限 {max} 字，没有存入。"
 TM_PANEL_NO_MATCH = "这一段还没有已确认的译文。确认这一段之后就会出现在这里。"
-TM_PANEL_MORE = "另有 {n} 条匹配，未列出。"
 TM_MATCH_CONTEXT_EXACT = "上下文匹配"
 TM_MATCH_EXACT = "精确匹配"
 TM_MATCH_NUMERIC = "数值变化参考"
@@ -1500,11 +1467,11 @@ TM_BADGE_TRUSTED_REUSE = "可信复用"
 TM_BADGE_REFERENCE_ONLY = "仅供参考（上下文不同）"
 TM_STALE_TERMS = "词库版本变化"
 TM_STALE_GAME = "游戏版本变化"
-TM_STALE_NUMERIC = "数值已变更，需复核"
-TM_STALE_PROVENANCE_UNKNOWN = "版本未知，需复核"
+TM_STALE_NUMERIC = "数值已变更，需检查"
+TM_STALE_PROVENANCE_UNKNOWN = "版本未知，需检查"
 TM_MATCH_DETAIL = "用过 {count} 次 · {origin}"
 TM_MATCH_APPLY = "采用此译文"
-TM_MATCH_RECHECK = "采用前请复核：{reasons}"
+TM_MATCH_RECHECK = "采用前请检查：{reasons}"
 TM_PANEL_CONFIRM = "确认当前段存入记忆"
 TM_PANEL_CONFIRM_TOOLTIP = "把当前段的原文与译文存进本机翻译记忆。只收已确认的译文，不保存机器翻译。"
 TM_PANEL_CHECK = "检查记忆复用"
@@ -1514,7 +1481,7 @@ TM_PANEL_CONFIRM_EMPTY = "当前段的原文或译文为空，没有可以确认
 TM_PANEL_CONFIRM_NO_SEGMENT = "没有选中的段落：先把光标放到一段上。"
 TM_PANEL_CONFIRM_FAILED = "没有存入，翻译记忆保持原样：{reason}"
 TM_PANEL_APPLIED = "已把记忆里的译文填入当前段；Ctrl+Z 可以撤销。"
-TM_PANEL_APPLIED_RECHECK = "已填入，但这一条只是参考：{reasons} 请复核后再确认。"
+TM_PANEL_APPLIED_RECHECK = "已填入，但这一条只是参考：{reasons} 请检查后再确认。"
 TM_PANEL_APPLY_NO_SEGMENT = "没有选中的段落：先把光标放到一段上。"
 TM_PANEL_CHECK_SUMMARY = "复用检查：{fresh} 段可信复用（上下文一致且版本已核验），{stale} 段仅供参考（上下文不同、版本未知或已过期），{unmatched} 段没有匹配。"
 TM_PANEL_CHECK_EMPTY = "还没有分好段，无法检查复用。"
@@ -1522,8 +1489,9 @@ TM_PANEL_CHECK_NO_SOURCE = "所有段落都没有原文（只有译文），无�
 TM_PANEL_CHECK_SKIPPED = "有 {n} 段原文为空或超过 {max} 字，未查询；其余段落照常检查。"
 TM_PANEL_CHECK_FILL = "按可信复用填入 {n} 段空译文（可撤销）"
 TM_PANEL_CHECK_FILLED = "已按可信复用填入 {n} 段空译文；Ctrl+Z 可以撤销。"
-TM_PANEL_CHECK_FILLED_CHECKING = "已按可信复用填入 {n} 段空译文；正在自动运行格式与数字核查。可以撤销。"
-TM_PANEL_CHECK_FILLED_UNAVAILABLE = "已按可信复用填入 {n} 段空译文；本机缺少格式与数字核查组件。可以撤销。"
+TM_AUTO_CHECK_RUNNING = "正在自动运行结构检查。"
+TM_PANEL_CHECK_FILLED_CHECKING = "已填入 {n} 段空译文，可撤销。" + TM_AUTO_CHECK_RUNNING
+TM_PANEL_CHECK_FILLED_UNAVAILABLE = "已按可信复用填入 {n} 段空译文；本机缺少结构检查组件。可以撤销。"
 TM_PANEL_CHECK_NOTHING = "没有可以填入的段落：只填译文为空的段落，且只填上下文一致且版本已核验的可信匹配。"
 # After a segment is confirmed into translation memory, one clean word-level
 # change in the person's edit is offered for the personal termbase here. The
@@ -1531,18 +1499,18 @@ TM_PANEL_CHECK_NOTHING = "没有可以填入的段落：只填译文为空的段
 # and disappears on the next edit or segment change.
 TM_PROMOTE_HINT = "这段确认译文里有一处词面改动：{source} → {target}。"
 TM_PROMOTE_HINT_UPDATE = "这段确认译文里改动了已有词条的译法：{source} → {target}（将更新已有条目，其他同源条目不变）。"
-TM_PROMOTE_ADD_BUTTON = "同时记入我的词库"
-TM_PROMOTE_UPDATE_BUTTON = "更新词库译名"
+TM_PROMOTE_ADD_BUTTON = "加入我的术语"
+TM_PROMOTE_UPDATE_BUTTON = "更新我的术语"
 TM_PROMOTE_DISMISS_BUTTON = "忽略"
-TM_PROMOTE_DONE_ADD = "已记入我的词库：{source} → {target}。"
-TM_PROMOTE_DONE_UPDATE = "已更新词库译名：{source} → {target}。"
-TM_PROMOTE_FAILED = "没有记入词库，词库保持原样：{reason}"
+TM_PROMOTE_DONE_ADD = "已加入我的术语：{source} → {target}。"
+TM_PROMOTE_DONE_UPDATE = "已更新我的术语：{source} → {target}。"
+TM_PROMOTE_FAILED = "没有保存到「我的术语」：{reason}"
 MANUSCRIPT_TRANSLATE_TM_PREFILL = "已从记忆可信复用 {reused} 段（跳过模型调用），剩余 {remaining} 段待翻译（预计 {planned} 次模型请求，基线 {baseline} 次；词库 {revision}）。"
 MANUSCRIPT_TRANSLATE_TM_SUMMARY = "增量翻译完成：记忆复用 {reused}/{total} 段，模型翻译 {translated} 段（模型请求 {baseline}→{actual} 次，节省 {pct}% 请求；词库 {revision}）。{l1_note}{tail_note}"
 MANUSCRIPT_TRANSLATE_TM_SUMMARY_NO_SAVING = "增量翻译完成：已从记忆复用 {reused}/{total} 段，其余 {translated} 段分 {actual} 次发送（未减少模型请求数，基线 {baseline} 次；词库 {revision}）。{l1_note}{tail_note}"
 MANUSCRIPT_TRANSLATE_TM_ALL_REUSED = "已从记忆可信复用全部 {reused} 段（{baseline}→0 次模型请求，节省 100% 请求；词库 {revision}）。{l1_note}{tail_note}"
-MANUSCRIPT_TRANSLATE_TM_L1_RUNNING = "正在运行格式与数字核查。"
-MANUSCRIPT_TRANSLATE_TM_L1_UNAVAILABLE = "本机缺少格式与数字核查组件。"
+MANUSCRIPT_TRANSLATE_TM_L1_RUNNING = "正在运行结构检查。"
+MANUSCRIPT_TRANSLATE_TM_L1_UNAVAILABLE = "本机缺少结构检查组件。"
 MANUSCRIPT_TRANSLATE_TM_MISMATCH_NOTE = " 另有 {count} 段因两侧段落或句数不一致需手动切分。"
 MANUSCRIPT_TRANSLATE_TM_PENDING_NOTE = " 另有 {count} 段待处理。"
 
@@ -1655,13 +1623,13 @@ PROMPT_REFS_INCLUDE_TOGGLE = "显示实际提示词引用"
 PROMPT_REFS_INCLUDE_TOOLTIP = (
     "请求服务端返回本次翻译实际写入模型提示词的参考条目（仅保存在内存，不写入稿件）"
 )
-USER_MEMORY_SEND_TOGGLE = "发送个人术语和已确认的翻译记忆"
+USER_MEMORY_SEND_TOGGLE = "发送个人参考"
 USER_MEMORY_SEND_TOOLTIP = (
-    "仅在你显式开启后，命中的个人术语条目（含备注）与已确认的翻译记忆句对才会随翻译请求发送到你配置的模型端点（直连）或 API 服务端（远程），"
+    "仅在你显式开启后，命中的「我的术语」条目（含备注）与已确认的翻译记忆句对才会随翻译请求发送到你配置的模型端点（直连）或 API 服务端（远程），"
     "作为只读翻译风格参考；服务端未声明 user-memory-context-v1 时不会发送。文档锚点只取自当前稿件本身，另随语境传输开关。"
 )
 SETTINGS_USER_MEMORY_SEND_NOTE = (
-    "默认关闭。开启后，翻译时命中的个人术语条目（含备注）与已确认翻译记忆句对会发送到你配置的模型端点或 API 服务端，作为只读参考；"
+    "默认关闭。开启后，翻译时命中的「我的术语」条目（含备注）与已确认翻译记忆句对会发送到你配置的模型端点或 API 服务端，作为只读参考；"
     "关闭时这类内容不离开本机。仅当服务端声明 user-memory-context-v1 时才会发送。"
 )
 PROMPT_REFS_PANEL_TITLE = "实际提示词引用"
@@ -1703,7 +1671,7 @@ PROMPT_REFS_GROUP_TITLE = {
     "locked_term": "已锁定术语 (locked_term)",
     "dictionary_reference": "词典参考 (dictionary_reference)",
     "domain_knowledge": "领域知识 (domain_knowledge)",
-    "user_glossary": "个人术语表 (user_glossary)",
+    "user_glossary": "我的术语 (user_glossary)",
     "memory_reference": "翻译记忆参考 (memory_reference)",
 }
 PROMPT_REFS_GROUP_EMPTY = "无此组条目。"
@@ -1719,7 +1687,6 @@ MODE_DIRECT_LABEL = "本机"
 MODE_REMOTE_LABEL = "远程服务"
 ADVANCED_REMOTE = "远程服务（高级）"
 MODE_DIRECT_SHORT = "本机直连"
-MODE_REMOTE_SHORT = "远程服务器"
 
 WORKBENCH_MODE_DIRECT = "本机"
 WORKBENCH_MODE_REMOTE = "远程"
@@ -1751,8 +1718,8 @@ FIRST_RUN_MODEL_OPTION = "配置翻译模型（可选） >"
 FIRST_RUN_MODEL_HIDE = "收起模型设置 v"
 FIRST_RUN_MODE_LABEL = "运行模式"
 FIRST_RUN_DIRECT_HEADLINE = "准备本地词库"
-FIRST_RUN_DIRECT_MESSAGE = "先下载或导入词库即可查词。需要机器翻译时再配置模型。"
-FIRST_RUN_DIRECT_STORAGE_NOTE = "模型 API Key 按端点域名隔离保存在 Windows 凭据管理器中，不会写入明文配置文件或日志。"
+FIRST_RUN_DIRECT_MESSAGE = "先下载或导入词库即可查词。翻译和 AI 检查需配置模型。"
+FIRST_RUN_DIRECT_STORAGE_NOTE = "API Key 按服务地址保存在 Windows 凭据管理器中。"
 FIRST_RUN_DIRECT_PROVIDER_LABEL = "模型厂商预设"
 FIRST_RUN_DIRECT_BASE_URL_LABEL = "模型 API 地址"
 FIRST_RUN_DIRECT_BASE_URL_PLACEHOLDER = "https://api.deepseek.com/v1"
@@ -1760,7 +1727,7 @@ FIRST_RUN_DIRECT_MODEL_LABEL = "模型名称"
 FIRST_RUN_DIRECT_MODEL_PLACEHOLDER = "例如 deepseek-chat 或 gpt-4o-mini"
 FIRST_RUN_DIRECT_API_KEY_LABEL = "模型 API Key"
 FIRST_RUN_DIRECT_API_KEY_PLACEHOLDER = "在此粘贴模型 API Key"
-FIRST_RUN_DIRECT_EXISTING_KEY_NOTE = "该模型端点已保存 API Key；留空将沿用已保存密钥，或输入新密钥覆盖。"
+FIRST_RUN_DIRECT_EXISTING_KEY_NOTE = "留空沿用已保存的密钥，输入新密钥可替换。"
 FIRST_RUN_DIRECT_TEST_BUTTON = "测试连通并准备词库"
 FIRST_RUN_DIRECT_TESTING_MESSAGE = "正在验证模型 API 连通性…"
 FIRST_RUN_DIRECT_TEST_SUCCESS = "模型端点与指定模型均确认可用（{model}）。"
@@ -1785,20 +1752,14 @@ FIRST_RUN_DIRECT_MIRROR_TOGGLE_HIDE = "下载镜像 v"
 DICTIONARY_MIRROR_PREFIX_LABEL = "自定义数据镜像前缀（可选）"
 DICTIONARY_MIRROR_PREFIX_PLACEHOLDER = "例如 https://mirror.example.com/Arikatsu/WutheringWaves_Data"
 DICTIONARY_MIRROR_PREFIX_HINT = (
-    "留空则使用默认官方数据源；仅允许 https:// 前缀，不能包含查询参数、片段、路径穿越（..）或内嵌凭据。"
+    "留空使用官方数据源。请填 https:// 地址，不含参数、片段、.. 或凭据。"
 )
 DICTIONARY_MIRROR_PREFIX_INVALID = (
     "数据镜像前缀无效。仅允许 https:// 前缀，且不能包含查询参数、片段、路径穿越（..）或内嵌凭据。"
 )
-DIRECT_LLM_MISSING_KEY_BANNER = (
-    "当前尚未配置翻译模型与 API Key。离线官方查词、知识查证与格式核查均可正常使用；"
-    "如需机器翻译或语义审校，请前往「设置」补充模型 API Key。"
-)
+DIRECT_LLM_MISSING_KEY_BANNER = "要翻译或运行 AI 检查，请在设置中填写模型 API Key。仍可离线查词和检查结构。"
 DIRECT_LLM_MISSING_KEY_STATUS = "尚未配置翻译模型，请在「设置」中补充模型 API Key。"
-DIRECT_LLM_MISSING_KEY_SEMANTIC_HINT = (
-    "当前尚未配置翻译模型与 API Key，无法运行语义审校；离线术语审校与格式核查仍可正常使用，"
-    "请前往「设置」补充模型 API Key。"
-)
+DIRECT_LLM_MISSING_KEY_SEMANTIC_HINT = "要运行 AI 检查，请在设置中填写模型 API Key。仍可离线检查术语和结构。"
 ACTION_OPEN_LLM_SETTINGS = "前往「设置」补充 API Key"
 FIRST_RUN_DIRECT_INVALID_BASE_URL = (
     "该模型 API 地址不可用。纯 http:// 仅允许指向本机，其他地址必须使用 https://，"
@@ -1818,7 +1779,7 @@ DICTIONARY_STATE_UNREADY = "尚未初始化本地词库"
 DICTIONARY_STATE_DOWNLOADING = "正在下载官方游戏文本数据…"
 DICTIONARY_STATE_BUILDING_TERMS = "正在构建本地官方词典…"
 DICTIONARY_STATE_READY_TERMS_ONLY = "本地词典已可用（知识库尚未就绪或正在后台构建）"
-DICTIONARY_STATE_BUILDING_KNOWLEDGE = "正在构建领域知识库…"
+DICTIONARY_STATE_BUILDING_KNOWLEDGE = "正在构建知识库…"
 DICTIONARY_STATE_READY = "本地词典与知识库均已就绪"
 DICTIONARY_IMPORT_RETRY = "本地 Core 无法导入该词库，请检查文件后重试。"
 DICTIONARY_SOURCE_RETRY = "请重试。若仍失败，请检查磁盘空间和文件夹权限。"
@@ -1838,7 +1799,6 @@ DICTIONARY_STATE_CANCELLED = "已取消词库准备。"
 STATUS_BAR_LOCAL_DICT_UNREADY = "本地词库：未初始化"
 STATUS_BAR_LOCAL_DICT_DOWNLOADING = "本地词库：下载中…"
 STATUS_BAR_LOCAL_DICT_BUILDING_TERMS = "本地词库：建词典中…"
-STATUS_BAR_LOCAL_DICT_BUILDING_KNOWLEDGE = "本地词库 · 知识库构建中…"
 STATUS_BAR_LOCAL_DICT_TERMS_ONLY = "本地词库（仅词典）"
 STATUS_BAR_LOCAL_DICT_READY = "本地词库已就绪"
 STATUS_BAR_LOCAL_DICT_ERROR = "本地词库：更新失败"
@@ -1907,12 +1867,12 @@ CORE_FALLBACK_UNSAVED = "{version} 启动验证失败，已自动回退；本次
 CORE_RECORD_UNSAVED = "Core 版本选择记录未能保存，下次启动会重新校验。"
 
 SETTINGS_DICTIONARY_SECTION_TITLE = "本地词库"
-SETTINGS_DICTIONARY_DESCRIPTION = "管理本机直连模式使用的官方术语词典与领域知识库。手动导入仅以只读方式复制，绝不修改源文件。"
+SETTINGS_DICTIONARY_DESCRIPTION = "管理本机的官方词典和知识库。导入时保留源文件。"
 SETTINGS_DICTIONARY_STATUS_LABEL = "当前状态"
-SETTINGS_DICTIONARY_REVISION_LABEL = "活跃修订"
+SETTINGS_DICTIONARY_REVISION_LABEL = "数据版本"
 SETTINGS_DICTIONARY_GAME_VERSION_LABEL = "游戏版本"
 SETTINGS_DICTIONARY_TERM_COUNT_LABEL = "术语条数"
-SETTINGS_DICTIONARY_KNOWLEDGE_LABEL = "领域知识库"
+SETTINGS_DICTIONARY_KNOWLEDGE_LABEL = "知识库"
 DICTIONARY_RECONNECTING = "正在重新连接本地 Core…"
 SETTINGS_DICTIONARY_UPDATE_BUTTON = "更新本地词库"
 SETTINGS_DICTIONARY_REBUILD_BUTTON = "强制重建词库"
@@ -1924,7 +1884,7 @@ SETTINGS_DICTIONARY_IMPORT_SUCCESS = "已导入本地词库（修订 {revision}�
 SETTINGS_DICTIONARY_IMPORT_SUCCESS_WITH_KB = "已导入本地词库与配套知识库（修订 {revision}），源文件未被修改。"
 SETTINGS_DICTIONARY_IMPORT_FAILED = "无法导入词库：{error}"
 
-MANUSCRIPT_PREPARE_DICTIONARY = "翻译和审校需要先准备本地词库。"
+MANUSCRIPT_PREPARE_DICTIONARY = "请先准备本地词库，再翻译或检查。"
 EMPTY_DIRECT_DICTIONARY_SUBTITLE = "下载官方词库即可查词。已有词库可在设置中导入。"
 TOOLTIP_NEEDS_LOCAL_DICTIONARY = "请先下载或导入词库。"
 ACTION_OPEN_DICTIONARY_SETTINGS = "准备或导入本地词库"

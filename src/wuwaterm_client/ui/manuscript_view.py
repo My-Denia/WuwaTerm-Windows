@@ -997,7 +997,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             promote_tooltip=strings.TERMBASE_PROMOTE_TOOLTIP,
         )
         self.semantic_page = sem
-        self.l2_title = sem.l2_title
         self.semantic_badge = sem.semantic_badge
         self.l2_note = sem.l2_note
         self.l2_covered = sem.l2_covered
@@ -1723,6 +1722,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                                 .format(count=len(low)))
         self.low_toggle.setIcon(icon("chevron-down" if open_low else "chevron-right"))
         self.low_toggle.setVisible(bool(low))
+        self.l2_note.setVisible(bool(low) and not open_low)
         show_handled = not hide_handled
         self.handled_toggle.setText(
             (strings.MANUSCRIPT_L2_HANDLED_HIDE if show_handled else strings.MANUSCRIPT_L2_HANDLED_SHOW)
@@ -2238,15 +2238,17 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             seg_rows = []
             for pair in pairs:
                 target_info = self._controller.target_info_for(pair)
+                status = self._segment_status(pair)
                 seg_rows.append(
                     ReviewRow(
                         text=strings.MANUSCRIPT_SEGMENT_ITEM.format(
                             number=pair.index + 1,
-                            status=self._segment_row_status(pair, records),
+                            status=self._segment_row_status(pair, records, status),
                             source=pair.source.core_end - pair.source.core_start,
                             target=pair.target.core_end - pair.target.core_start,
                         ),
-                        state=review_states.for_segment(self._segment_status(pair)),
+                        state=review_states.for_segment(status),
+                        state_label=strings.MANUSCRIPT_SEGMENT_STATUS[status],
                         tooltip=tr.format_target_reasons(target_info) if target_info is not None else "",
                     )
                 )
@@ -2262,9 +2264,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._select_cores(pair)
         self._render_segment(pair)
 
-    def _segment_row_status(self, pair, records: list | None) -> str:
+    def _segment_row_status(self, pair, records: list | None, state: str) -> str:
         """The row's state, its finished mark and its choices, in words."""
-        status = strings.MANUSCRIPT_SEGMENT_STATUS[self._segment_status(pair)]
+        status = strings.MANUSCRIPT_SEGMENT_STATUS[state]
         if pair.hard_cut:
             status += strings.MANUSCRIPT_SEGMENT_HARD_CUT
         target_info = self._controller.target_info_for(pair)

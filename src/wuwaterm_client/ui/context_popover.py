@@ -106,7 +106,7 @@ def inspect_selection(view):
     actions = QHBoxLayout()
     layout.addLayout(actions)
     adopt = QPushButton("采用到原文" if from_target else "采用到译文", dialog)
-    save = QPushButton("加入个人术语表", dialog)
+    save = QPushButton(strings.TERMBASE_PROMOTE_BUTTON, dialog)
     for button in (adopt, save):
         button.setAutoDefault(False)
         button.setEnabled(False)

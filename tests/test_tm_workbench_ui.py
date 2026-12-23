@@ -963,13 +963,13 @@ def test_editing_during_inflight_layer_one_clears_running_status_when_stale_resp
             install(view, source, target, alignments=alignments)
             view._check_memory_reuse()
             view._fill_from_memory()
-            assert "正在自动运行" in view.status_label.text()
+            assert strings.TM_AUTO_CHECK_RUNNING in view.status_label.text()
             await asyncio.wait_for(l1_started.wait(), timeout=2.0)
 
             # Edit one character while Layer 1 is still in flight; the status bar still shows the progress text.
             view.target_edit.textCursor().insertText("！")
             view._refresh_derived()
-            assert "正在自动运行" in view.status_label.text()
+            assert strings.TM_AUTO_CHECK_RUNNING in view.status_label.text()
 
             task = view._controller.structure_task
             release_l1.set()
@@ -977,7 +977,7 @@ def test_editing_during_inflight_layer_one_clears_running_status_when_stale_resp
                 await asyncio.wait_for(task, timeout=2.0)
 
             assert view._controller.structure.phase == "idle"
-            assert "正在自动运行" not in view.status_label.text()
+            assert strings.TM_AUTO_CHECK_RUNNING not in view.status_label.text()
             assert view.status_label.text() == strings.MANUSCRIPT_L1_NOT_RUN
             assert strings.MANUSCRIPT_L1_NOT_RUN in view.l1_status.text()
         finally:
