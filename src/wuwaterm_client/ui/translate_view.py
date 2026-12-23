@@ -231,7 +231,7 @@ class TranslateView(QWidget):
         self.miss_note.setVisible(False)
 
         self.request_id_label = _ElidedValueLabel(self)
-        self.request_id_label.setObjectName("monoLabel")
+        self.request_id_label.setObjectName("captionText")
         self.request_id_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )

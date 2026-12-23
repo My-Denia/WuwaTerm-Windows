@@ -245,6 +245,30 @@ def test_file_shortcut_from_lookup_opens_the_manuscript_before_saving(qapp, tmp_
     window.close()
 
 
+def test_closed_settings_are_released_after_each_modal_session(qapp, monkeypatch):
+    from PySide6.QtCore import QEvent, QTimer
+
+    window = MainWindow(ClientConfig(mode="remote"))
+    try:
+        for _ in range(3):
+            QTimer.singleShot(0, lambda: qapp.activeModalWidget().reject())
+            window._on_settings_clicked()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            assert not window.findChildren(SettingsDialog)
+
+        def failed_save(dialog):
+            raise RuntimeError("cannot read settings")
+
+        monkeypatch.setattr(SettingsDialog, "exec", lambda self: QDialog.DialogCode.Accepted)
+        monkeypatch.setattr(SettingsDialog, "result_config", failed_save)
+        with pytest.raises(RuntimeError, match="cannot read settings"):
+            window._on_settings_clicked()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert not window.findChildren(SettingsDialog)
+    finally:
+        window.close()
+
+
 def test_settings_diagnostics_opens_service_status(qapp):
     window = MainWindow(ClientConfig())
     dialog = window._new_settings_dialog()

@@ -1724,17 +1724,26 @@ class MainWindow(QMainWindow):
         self._open_pairing_after_settings = False
         self._resume_shared_update()
         dialog = self._new_settings_dialog()
-        if initial_category is not None:
-            selector = getattr(dialog, "_select_category", None)
-            if callable(selector):
-                selector(initial_category)
-        has_credential_signal = getattr(dialog, "credentialChanged", None) is not None
+        try:
+            if initial_category is not None:
+                selector = getattr(dialog, "_select_category", None)
+                if callable(selector):
+                    selector(initial_category)
+            has_credential_signal = getattr(dialog, "credentialChanged", None) is not None
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            new_config = dialog.result_config() if accepted else None
+            llm_modified = bool(getattr(dialog, "llm_credential_modified", False))
+            credential_modified = bool(getattr(dialog, "credential_modified", False))
+        finally:
+            dispose = getattr(dialog, "dispose", None)
+            if dispose is not None:
+                dispose()
+
         applied_address_or_mode_change = False
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        if accepted:
+        if new_config is not None:
             previous_base_url = self.config.base_url
             previous_mode = client_mode(self.config)
-            self._apply_settings(dialog.result_config())
+            self._apply_settings(new_config)
             applied_address_or_mode_change = (
                 self.config.base_url != previous_base_url
                 or client_mode(self.config) != previous_mode
@@ -1747,10 +1756,7 @@ class MainWindow(QMainWindow):
         if (
             self.config.is_direct_mode
             and isinstance(self.api_client, DirectClient)
-            and (
-                self._llm_credential_changed
-                or bool(getattr(dialog, "llm_credential_modified", False))
-            )
+            and (self._llm_credential_changed or llm_modified)
             and not (accepted and self._llm_credential_changed)
             and not applied_address_or_mode_change
         ):
@@ -1771,10 +1777,7 @@ class MainWindow(QMainWindow):
             token_after = self._current_service_token()
             token_changed = (
                 (token_before != token_after)
-                or (
-                    not has_credential_signal
-                    and bool(getattr(dialog, "credential_modified", False))
-                )
+                or (not has_credential_signal and credential_modified)
                 or (had_credential != has_credential_now)
                 or (not has_credential_now and self._meta is not None)
             )

@@ -189,7 +189,7 @@ class Banner(QFrame):
         self._close_button.clicked.connect(self._dismiss)
 
         self._request_id_label = QLabel(self)
-        self._request_id_label.setObjectName("monoLabel")
+        self._request_id_label.setObjectName("captionText")
         self._request_id_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
