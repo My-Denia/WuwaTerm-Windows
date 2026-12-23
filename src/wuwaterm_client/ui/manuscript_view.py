@@ -3384,6 +3384,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return
         if self.status_label.text() == strings.MANUSCRIPT_SAVE_DONE:
             self.status_label.setText(strings.MANUSCRIPT_UNSAVED)
+        if not self.preview.isHidden():
+            self.preview.display(None)
         if editors:
             self._set_payload(self._payload)
         self._after_edit(edit)
@@ -3395,7 +3397,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         controller), so this only says so: the direction's results are gone,
         the listed report is stale, the rows and the buttons follow.
         """
-        self.preview.display(None)
         self._hide_tm_promote_bar()
         self._consistency_feedback = ""
         self._last_applied_review_segments = ()

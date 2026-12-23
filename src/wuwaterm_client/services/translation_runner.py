@@ -157,6 +157,7 @@ class TranslationRunner:
         self._start_structure_check = start_structure_check
         self._note_structure_progress = note_structure_progress
 
+        self._draft: str | None = None
         self.translate_generation = 0
         self.translate_task: asyncio.Task | None = None
         self.provenance_task: asyncio.Task | None = None
@@ -185,6 +186,7 @@ class TranslationRunner:
         return self.translate_task is not None and not self.translate_task.done()
 
     def stop_translation(self) -> None:
+        self._draft = None
         self.translate_generation += 1
         task, self.translate_task = self.translate_task, None
         self.provenance_task = None
@@ -318,14 +320,18 @@ class TranslationRunner:
         include_prompt_references: bool,
     ) -> Any:
         show = getattr(self.host, "show_translation_preview", None)
+        prefix = None
 
         def render(value):
+            nonlocal prefix
             if run.generation == self.translate_generation and self.translation_basis_unchanged(run):
-                if value is None:
-                    show(None)
-                else:
+                # A request ends at a piece boundary, not necessarily at a document write.
+                self._draft = None if value is None else leading + value
+                if value is not None:
                     start, end, left, right = self._target_range(run, pair)
-                    show(left + "".join(completed) + leading + value + right, start, end)
+                    if prefix is None:
+                        prefix = left + "".join(completed) + leading
+                    show(value, start, end, prefix=prefix, suffix=right)
 
         options = {"include_prompt_references": True} if include_prompt_references else {}
         return await translate_with_preview(
@@ -966,6 +972,7 @@ class TranslationRunner:
         )
 
     def start_translation(self, *, single_segment: bool = False) -> None:
+        self._draft = None
         if self._needs_dictionary_identity(single_segment=single_segment):
             self._launch_translation_after_identity(single_segment)
             return
@@ -1836,16 +1843,21 @@ class TranslationRunner:
         if not segment and not run.batch_remaining:
             kept = "".join(run.out)
             if kept:
+                # Committing the verified prefix refreshes the editor and removes its overlay.
+                draft = self._draft
                 if not self.write_translation(run, kept):
                     self.translate_run, self.translate_state = None, TRANSLATION_IDLE
                     self.host.report_status(strings.MANUSCRIPT_EDIT_REJECTED)
                     self._translation_ui()
                     return
                 run.target, run.written = self._edits.payload["target"], True
+                if draft is not None:
+                    self.host.show_translation_preview(draft, len(run.target), len(run.target))
                 if run.append_start is not None:
                     run.append_start = None
                     run.append_prefix = ""
             run.out = []
+        self._draft = None
         if state == "failed":
             text = (
                 strings.MANUSCRIPT_TRANSLATE_SEGMENT_FAILED if segment else strings.MANUSCRIPT_TRANSLATE_FAILED

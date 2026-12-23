@@ -479,6 +479,7 @@ async def _sse_lines(response: httpx.Response) -> AsyncIterator[str]:
 
 
 async def _read_stream(response: httpx.Response, length: int, preview: Preview) -> dict:
+    checked = set()
     event = ""
     data = []
     async for line in _sse_lines(response):
@@ -509,8 +510,13 @@ async def _read_stream(response: httpx.Response, length: int, preview: Preview) 
                         raise ValueError
                     text = _as_str(item["text"], "text")
                 except (KeyError, TypeError, ValueError):
-                    raise ClientError(ERROR_UNKNOWN) from None
-                preview(start, end, text)
+                    if event != "draft":
+                        raise ClientError(ERROR_UNKNOWN) from None
+                else:
+                    if event == "segment":
+                        checked.add((start, end))
+                    if event == "segment" or (start, end) not in checked:
+                        preview(start, end, text)
             event, data = "", []
     # Never replay a request after a broken stream.
     raise ClientError(ERROR_OFFLINE)

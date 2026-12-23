@@ -726,3 +726,49 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
             await client.aclose()
 
     asyncio.run(scenario())
+
+
+def test_interrupted_second_piece_keeps_checked_prefix_and_visible_draft(qapp) -> None:
+    first = "First line.\n" * 60
+    draft = "Still translating"
+    requests = 0
+
+    def handler(request):
+        nonlocal requests
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"api_version": "v1", "request_id": "caps",
+                                             "capabilities": ["translation-stream-v1"]})
+        requests += 1
+        span = {"index": 0, "start": 0, "end": len(json.loads(request.content)["text"])}
+        if requests == 1:
+            events = [("segment", dict(span, preview=True, text=first)),
+                      ("complete", dict(text=first, kind="llm", direction="en", dictionary_miss=False, request_id="a"))]
+        else:
+            assert view.preview.isVisible() and view.preview.toPlainText() == first
+            events = [("draft", dict(span, text=draft)), ("error", {"code": "internal", "request_id": "b"})]
+        return httpx.Response(200, text="".join(f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events))
+
+    view = make_view(handler, source="\n\n".join(CORES[:2]))
+    view.resize(900, 600)
+    view.show()
+
+    async def run():
+        view._translate()
+        await settle(view)
+        await view._api_client.aclose()
+
+    try:
+        asyncio.run(run())
+        qapp.processEvents()
+        assert requests == 2 and view.target_edit.raw_text().strip() == first.strip()
+        assert view.preview.isVisible() and view.preview.toPlainText().endswith(draft)
+        assert view.target_header_label.text() == strings.TRANSLATION_INTERRUPTED
+        assert view.preview.viewport().rect().intersects(view.preview.cursorRect())
+        highlight, = view.preview.extraSelections()
+        assert highlight.cursor.selectedText() == draft
+        view.target_edit.moveCursor(QTextCursor.MoveOperation.End)
+        view.preview.display("late draft")
+        assert view.preview.isHidden()
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()

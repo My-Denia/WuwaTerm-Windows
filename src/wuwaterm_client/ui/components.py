@@ -21,13 +21,14 @@ import math
 from collections.abc import Callable, Sequence
 
 from PySide6.QtCore import QEvent, QMargins, QObject, QPoint, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QGuiApplication, QIcon, QPainter, QTextCursor
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSizePolicy,
@@ -35,12 +36,12 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyleOptionComboBox,
     QStyleOptionSpinBox,
-    QPlainTextEdit,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
-from .. import strings
+from .. import strings, theme
 from .icons import icon
 
 # How long the endpoint chip stays highlighted after the address changes.
@@ -1004,7 +1005,12 @@ class TranslationPreview(QPlainTextEdit):
         self.setUndoRedoEnabled(False)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAccessibleName(strings.TRANSLATION_PREVIEW)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
+        self.setAcceptDrops(False)
+        self._dismissed = False
         editor.installEventFilter(self)
+        editor.cursorPositionChanged.connect(self.dismiss)
+        editor.verticalScrollBar().valueChanged.connect(self.dismiss)
         self.hide()
 
     def eventFilter(self, obj, event):
@@ -1012,19 +1018,33 @@ class TranslationPreview(QPlainTextEdit):
             self.setGeometry(obj.rect())
         return False
 
+    def dismiss(self):
+        if not self.isHidden() and not self.editor.isReadOnly():
+            self.display(None)
+            self._dismissed = True
+
     def mousePressEvent(self, event):
         if not self.editor.isReadOnly():
-            self.display(None)
+            self.dismiss()
             self.editor.setFocus()
-        else:
-            super().mousePressEvent(event)
+        event.accept()
 
-    def display(self, text: str | None, start=0, end=0):
+    def mouseDoubleClickEvent(self, event):
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        event.accept()
+
+    def display(self, text: str | None, start=0, end=0, *, prefix="", suffix=""):
         if text is None:
+            self._dismissed = False
             if not self.isHidden():
                 self.hide()
                 self.clear()
+                self._prefix = None
                 self.label.setText(self._heading)
+            return
+        if self._dismissed:
             return
         first = self.isHidden()
         if first:
@@ -1036,22 +1056,43 @@ class TranslationPreview(QPlainTextEdit):
             if end or start:
                 self._span.setPosition(self.editor.position_of_raw_offset(start))
                 self._span.setPosition(self.editor.position_of_raw_offset(end), QTextCursor.MoveMode.KeepAnchor)
+            self._range_start = self._span.selectionStart()
             self.show()
             self.raise_()
         # Each event replaces this range. The surrounding manuscript stays in place.
         scroll = self.verticalScrollBar().value()
         cursor = self.textCursor()
         anchor, position = cursor.anchor(), cursor.position()
-        left = self._span.selectionStart()
-        self._span.insertText(text)
-        self._span.setPosition(left, QTextCursor.MoveMode.KeepAnchor)
-        if first:
-            self.verticalScrollBar().setValue(self.editor.verticalScrollBar().value())
+        new_piece = first or self._prefix != prefix
+        if new_piece:
+            # Insert the checked prefix once per piece, not on every model update.
+            self._prefix = prefix
+            if not first:
+                self._span.setPosition(self._span.selectionEnd())
+                self._span.setPosition(self._range_start, QTextCursor.MoveMode.KeepAnchor)
+            self._span.insertText(prefix)
+            draft_start = self._span.position()
+            if first:
+                self._span.insertText(suffix)
+            self._span.setPosition(draft_start)
         else:
+            draft_start = self._span.selectionStart()
+        self._span.insertText(text)
+        self._span.setPosition(draft_start, QTextCursor.MoveMode.KeepAnchor)
+        highlight = QTextEdit.ExtraSelection()
+        highlight.cursor = self._span
+        highlight.format.setBackground(QColor(theme.TOKENS_BY_SCHEME[theme.current_scheme()]["accent-soft-bg"]))
+        self.setExtraSelections([highlight])
+        if new_piece:
+            cursor.setPosition(draft_start)
+            self.setTextCursor(cursor)
+            self.centerCursor()
+        elif anchor != position:
             limit = self.document().characterCount() - 1
             cursor.setPosition(min(anchor, limit))
             cursor.setPosition(min(position, limit), QTextCursor.MoveMode.KeepAnchor)
             self.setTextCursor(cursor)
+        if not new_piece:
             self.verticalScrollBar().setValue(scroll)
 
 

@@ -590,6 +590,8 @@ def test_stream_preview_cannot_replace_manual_edit(qapp, tmp_path) -> None:
             yield b'event: draft\ndata: {"index":0,"start":0,"end":2,"text":"new"}\n\n'
             assert_preview("new")
             yield b'event: segment\ndata: {"index":0,"start":0,"end":2,"preview":true,"text":"checked"}\n\n'
+            yield b'event: draft\ndata: {"index":0,"start":0,"end":2,"text":"late"}\n\n'
+            yield b'event: draft\ndata: broken\n\n'
             assert_preview("checked")
             view.target_edit.insertPlainText("manual")
             yield b'event: complete\ndata: {"text":"late","kind":"exact","direction":"en","request_id":"r","dictionary_miss":false}\n\n'
