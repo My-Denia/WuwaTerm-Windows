@@ -542,12 +542,26 @@ def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp
 
 
 def test_interrupted_short_translation_is_visible_but_not_a_result(qapp) -> None:
-    from wuwaterm_client.errors import ERROR_CANCELLED, ClientError
+    def handler(request):
+        assert request.url.path == "/v1/translations/stream"
+        assert json.loads(request.content)["include_drafts"] is True
+        return httpx.Response(200, text=(
+            'event: draft\ndata: {"index":0,"start":0,"end":2,"text":"draft"}\n\n'
+            'event: error\ndata: {"code":"internal","request_id":"failed"}\n\n'
+        ))
 
-    view = TranslateView(_client(lambda _: pytest.fail("unexpected request")))
+    client = _client(handler)
+    client._capabilities = frozenset({knowledge.CAPABILITY_STREAM})
+    view = TranslateView(client)
+    view.set_capabilities(client.capabilities)
     view.input_edit.setPlainText("今汐")
-    view._show_preview("draft")
-    view._show_error(ClientError(ERROR_CANCELLED))
+
+    async def run():
+        await view._run_translate("今汐", "en")
+        await client.aclose()
+
+    asyncio.run(run())
+    assert view.result_label.text() == strings.TRANSLATION_INTERRUPTED
     assert view.preview.isVisibleTo(view) and view.preview.toPlainText() == "draft"
     assert not view.result_edit.toPlainText() and not view.copy_result_button.isEnabled()
     assert not view.open_manuscript.isEnabled() and not view.manuscript_draft()[1]
@@ -556,15 +570,27 @@ def test_interrupted_short_translation_is_visible_but_not_a_result(qapp) -> None
     view.close()
 
 
-def test_stream_preview_cannot_replace_manual_edit(qapp) -> None:
+def test_stream_preview_cannot_replace_manual_edit(qapp, tmp_path) -> None:
+    from wuwaterm_client.translation_memory import TranslationMemory
+
+    memory = TranslationMemory(tmp_path / "tm.sqlite3")
+
+    def assert_preview(text):
+        assert view.preview.toPlainText() == text
+        assert view._payload["target"] == view.target_edit.raw_text() == ""
+        assert not view._controller.can_undo() and len(memory) == 0
+
     class Events(httpx.AsyncByteStream):
         async def __aiter__(self):
-            yield b'event: segment\ndata: {"start":0,"end":2,"preview":true,"text":"draft"}\n\n'
+            yield b'event: draft\ndata: {"index":0,"start":0,"end":2,"text":"draft"}\n\n'
             view.preview.selectAll()
-            yield b'event: segment\ndata: {"start":0,"end":2,"preview":true,"text":"draft extended"}\n\n'
-            assert view.preview.toPlainText() == "draft extended"
+            yield b'event: draft\ndata: {"index":0,"start":0,"end":2,"text":"draft extended"}\n\n'
+            assert_preview("draft extended")
             assert view.preview.textCursor().selectedText() == "draft"
-            assert view._payload["target"] == ""
+            yield b'event: draft\ndata: {"index":0,"start":0,"end":2,"text":"new"}\n\n'
+            assert_preview("new")
+            yield b'event: segment\ndata: {"index":0,"start":0,"end":2,"preview":true,"text":"checked"}\n\n'
+            assert_preview("checked")
             view.target_edit.insertPlainText("manual")
             yield b'event: complete\ndata: {"text":"late","kind":"exact","direction":"en","request_id":"r","dictionary_miss":false}\n\n'
 
@@ -574,10 +600,11 @@ def test_stream_preview_cannot_replace_manual_edit(qapp) -> None:
                 "api_version": "v1", "request_id": "c", "capabilities": ["translation-stream-v1"],
             })
         assert request.url.path == "/v1/translations/stream"
+        assert json.loads(request.content)["include_drafts"] is True
         return httpx.Response(200, stream=Events())
 
     client = _client(handler)
-    view = ManuscriptView(client)
+    view = ManuscriptView(client, translation_memory=memory)
     view._set_payload(dict(empty_workfile(), source="今汐", direction="en"))
 
     async def run():
