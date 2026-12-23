@@ -553,17 +553,62 @@ def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_updat
         async def resume():
             from wuwaterm.constants import get_source_profile
 
+            import httpx
+
+            def activate():
+                qapp.applicationStateChanged.emit(Qt.ApplicationState.ApplicationActive)
+
             revision = tmp_path / "revisions" / "new"
             revision.mkdir(parents=True)
             (revision / "terms.db").touch()
-            (tmp_path / "active.json").write_text(json.dumps({
+            pointer = tmp_path / "active.json"
+            published = {
                 "format": 1, "revision": "new", "terms": True, "knowledge": True,
                 "pinned_commit": get_source_profile().pinned_commit,
-            }), encoding="utf-8")
-            window._on_application_state_changed(Qt.ApplicationState.ApplicationActive)
+            }
+            pointer.write_text(json.dumps(published), encoding="utf-8")
+            activate()
             assert window._bootstrap_task is None
             (revision / "knowledge.db").touch()
-            window._on_application_state_changed(Qt.ApplicationState.ApplicationActive)
+            pointer.write_text(json.dumps({**published, "pinned_commit": "0" * 40}), encoding="utf-8")
+            activate()
+            assert window._bootstrap_task is None
+            pointer.write_text(json.dumps(published), encoding="utf-8")
+
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def handle(request):
+                if request.url.path == "/v1/meta":
+                    return httpx.Response(503)
+                if request.url.path == "/v1/terms":
+                    return httpx.Response(200, json={"query": "漂泊者", "matches": [], "request_id": "lookup"})
+                assert request.url.path == "/v1/translations"
+                started.set()
+                await release.wait()
+                return httpx.Response(200, json={
+                    "kind": "exact", "text": "Rover", "direction": "en",
+                    "dictionary_miss": False, "request_id": "translation",
+                })
+
+            await window.api_client.start()
+            previous = managed_core.client
+            managed_core.client = ApiClient("https://example.invalid", token_provider=lambda: "test",
+                                            _test_transport=httpx.MockTransport(handle))
+            translation = asyncio.create_task(window.api_client.translate("漂泊者"))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                activate()
+                assert window._bootstrap_task is None
+                assert (await window.api_client.lookup_terms("漂泊者")).request_id == "lookup"
+            finally:
+                release.set()
+                result = await translation
+                await managed_core.client.aclose()
+                managed_core.client = previous
+            assert result.text == "Rover"
+            assert window._bootstrap_task is None
+            managed_core.request_dictionary_update.assert_not_awaited()
+            activate()
             await window._bootstrap_task
             managed_core.request_dictionary_update.assert_awaited_once_with(
                 force=False, base_url_prefix=None, protected_revisions=None

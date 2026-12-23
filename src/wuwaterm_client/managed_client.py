@@ -177,9 +177,15 @@ def _forward(method, *, uses_model=False):
     @wraps(method)
     async def request(self, *args, **kwargs):
         client = await self.connect()
-        if uses_model and self._applied != self._generation:
+        if not uses_model:
+            return await method(client, *args, **kwargs)
+        if self._applied != self._generation:
             raise ClientError(ERROR_LLM_UNAVAILABLE)
-        return await method(client, *args, **kwargs)
+        self.model_requests += 1
+        try:
+            return await method(client, *args, **kwargs)
+        finally:
+            self.model_requests -= 1
 
     return request
 
@@ -208,6 +214,7 @@ class ManagedClient:
         self._configured = False
         self._startup: asyncio.Task | None = None
         self.update_task: asyncio.Task | None = None
+        self.model_requests = 0
         self.waiters = 0
         self.cancel_requested = False
         bootstrap.owner = self

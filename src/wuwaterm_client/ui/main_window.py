@@ -1597,6 +1597,10 @@ class MainWindow(QMainWindow):
         # a normal update adopts the peer's completed revision from disk.
         if self._closed or not self.config.is_direct_mode or self._bootstrap_task is not None:
             return
+        # Core drains model requests before switching dictionaries. Starting
+        # that drain mid-translation would also block unrelated lookups.
+        if not isinstance(self.api_client, ManagedClient) or self.api_client.model_requests:
+            return
         feed = self.dictionary_bootstrap
         snap = feed.snapshot()
         if snap.state != STATE_ERROR or snap.error not in BUSY_ERRORS or feed.is_updating():
