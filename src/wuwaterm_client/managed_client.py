@@ -9,7 +9,7 @@ import os
 from functools import wraps
 from pathlib import Path
 
-from . import core_updates
+from . import core_updates, strings
 from .api import ApiClient, CAPABILITY_STREAM, CAPABILITY_LONG_TEXT, CAPABILITY_PROTECTED
 from .config import ClientConfig, usable_base_url
 from .core_manager import (
@@ -121,7 +121,7 @@ class ManagedDictionary(DictionaryFeed):
     ) -> DictionarySnapshot:
         owner = self.owner
         if owner is None:
-            self.fail("请先切换到本机直连模式。")
+            self.fail(strings.DICTIONARY_DIRECT_REQUIRED)
             return self.snapshot()
         if owner.update_task is None:
             prefix = (
@@ -141,7 +141,7 @@ class ManagedDictionary(DictionaryFeed):
     async def import_terms_db(self, source: Path) -> DictionarySnapshot:
         owner = self.owner
         if owner is None:
-            raise DictionaryImportError("请先切换到本机直连模式。")
+            raise DictionaryImportError(strings.DICTIONARY_DIRECT_REQUIRED)
         try:
             await owner.connect()
             status = await owner.manager.import_dictionary(
@@ -244,7 +244,7 @@ class ManagedClient:
         if self.active:
             self._configured = False
             self.bootstrap._report(
-                STATE_ERROR, error="本地 Core 已断开，请在词库设置中重新连接。"
+                STATE_ERROR, error=strings.DICTIONARY_CORE_DISCONNECTED
             )
 
     def publish(self, status):
@@ -462,7 +462,7 @@ class ManagedClient:
                 await self.manager.wait_until_data_settles(on_status=self.publish)
         except (ClientError, CoreManagerError):
             if self.active and self.bootstrap.snapshot().state != STATE_ERROR:
-                self.bootstrap.fail("本地词库更新失败，请重试。")
+                self.bootstrap.fail(strings.DICTIONARY_SOURCE_RETRY)
         finally:
             self.update_task = None
 

@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import __version__, recent, strings, theme
+from .. import __version__, core_updates, recent, strings, theme
 from ..recovery import default_recovery_path
 from ..translation_memory import TmError, TranslationMemory, default_tm_path
 from ..api import CAPABILITY_DICTIONARY_IDENTITY, ApiClient, DictionaryIdentityResult
@@ -81,7 +81,7 @@ from ..services.dictionary_bootstrap import (
 )
 from . import error_presentation
 from .components import Banner, ElidedLabel, EmptyStateCard, EndpointChip, fit_to_workspace
-from .first_run_dialog import FirstRunDialog
+from .first_run_dialog import FirstRunDialog, describe_dictionary_snapshot
 from .icons import icon
 from .manuscript_view import ManuscriptView
 from .settings_dialog import SettingsDialog
@@ -319,6 +319,8 @@ class MainWindow(QMainWindow):
         # or an address that was refused - is true of all three, and while it
         # is showing it is the only thing on screen worth acting on.
         self.global_banner = Banner(self)
+        self._dismissed_dictionary_notices: set[tuple[str, bool]] = set()
+        self.global_banner.dismissed.connect(self._dismiss_dictionary_notice)
 
         # The same fact as a checklist, for the state where the client cannot
         # send anything at all. Drawn from configuration and the credential
@@ -1272,6 +1274,10 @@ class MainWindow(QMainWindow):
         self.endpoint_button.setToolTip(endpoint_status_text(base_url))
         self.endpoint_button.setAccessibleName(endpoint_status_text(base_url))
 
+    def _dismiss_dictionary_notice(self, key: tuple[str, bool] | None) -> None:
+        if key is not None:
+            self._dismissed_dictionary_notices.add(key)
+
     def _refresh_global_banner(self) -> None:
         """Show the standing "nothing will be sent" notice, or take it down."""
         if self.config.is_direct_mode:
@@ -1291,6 +1297,28 @@ class MainWindow(QMainWindow):
                     error_presentation.SEVERITY_WARN,
                     action=error_presentation.ACTION_OPEN_SETTINGS,
                 )
+                return
+            if snap.terms_ready and (version := core_updates.session_runtime().dictionary_update_for(snap)):
+                failed = snap.state == STATE_ERROR
+                key = (version, failed)
+                if key in self._dismissed_dictionary_notices:
+                    self.global_banner.clear()
+                    return
+                if snap.preparing:
+                    self.global_banner.show_message(
+                        f"正在更新到 {version} 词库，仍可查询当前词库。",
+                        error_presentation.SEVERITY_INFO,
+                        dismissal_key=key,
+                    )
+                else:
+                    self.global_banner.show_message(
+                        describe_dictionary_snapshot(snap) if failed
+                        else f"官方词库 {version} 可用。更新期间仍可查词。",
+                        error_presentation.SEVERITY_WARN if failed else error_presentation.SEVERITY_INFO,
+                        actions=((strings.SETTINGS_DICTIONARY_UPDATE_BUTTON,
+                                  lambda: self._finish_dictionary_setup(update_existing=True)),),
+                        dismissal_key=key,
+                    )
                 return
             self.global_banner.clear()
             return
@@ -1555,11 +1583,13 @@ class MainWindow(QMainWindow):
         self._apply_settings(dataclasses.replace(self.config, mode=target_mode))
         return client_mode(self.config) == target_mode
 
-    def _finish_dictionary_setup(self, dialog: QDialog | None = None) -> None:
+    def _finish_dictionary_setup(self, dialog: QDialog | None = None, *, update_existing: bool = False) -> None:
         bootstrap = self.dictionary_bootstrap
         client = self.api_client
+        if update_existing:
+            self._dismissed_dictionary_notices.clear()
         source = getattr(dialog, "pending_import", None)
-        if bootstrap.is_updating() or (source is None and bootstrap.snapshot().terms_ready):
+        if bootstrap.is_updating() or (not update_existing and source is None and bootstrap.snapshot().terms_ready):
             return
         if self._bootstrap_task is not None and not self._bootstrap_task.done():
             return
@@ -1578,7 +1608,7 @@ class MainWindow(QMainWindow):
                     if source is not None:
                         await bootstrap.import_terms_db(source)
                         return
-                    if not status.bootstrap_required or status.updating:
+                    if status.updating or not (update_existing or status.bootstrap_required):
                         return
                 if not bootstrap.is_updating():
                     await bootstrap.update()
@@ -1750,6 +1780,9 @@ class MainWindow(QMainWindow):
         llm_credential_signal = getattr(dialog, "llmCredentialChanged", None)
         if llm_credential_signal is not None:
             llm_credential_signal.connect(self._on_dialog_llm_credential_changed)
+        update_signal = getattr(dialog, "dictionaryUpdateRequested", None)
+        if update_signal is not None:
+            update_signal.connect(self._dismissed_dictionary_notices.clear)
         dictionary_signal = getattr(dialog, "dictionaryChanged", None)
         if dictionary_signal is not None:
             dictionary_signal.connect(self._on_dictionary_changed)

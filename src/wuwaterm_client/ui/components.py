@@ -20,7 +20,7 @@ import math
 
 from collections.abc import Callable, Sequence
 
-from PySide6.QtCore import QEvent, QMargins, QObject, QPoint, QRect, Qt, QTimer
+from PySide6.QtCore import QEvent, QMargins, QObject, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication, QIcon, QPainter
 from PySide6.QtWidgets import (
     QComboBox,
@@ -155,9 +155,12 @@ class Banner(QFrame):
     a request at all; see `show_message`.
     """
 
+    dismissed = Signal(object)
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("banner")
+        self._dismissal_key: object = None
         self._message_text = ""
         self._request_id: str | None = None
         self._showing = False
@@ -183,7 +186,7 @@ class Banner(QFrame):
 
         self._close_button = QPushButton(strings.ACTION_DISMISS, self)
         self._close_button.setObjectName("linkButton")
-        self._close_button.clicked.connect(self.clear)
+        self._close_button.clicked.connect(self._dismiss)
 
         self._request_id_label = QLabel(self)
         self._request_id_label.setObjectName("monoLabel")
@@ -248,6 +251,8 @@ class Banner(QFrame):
         actions: Sequence[tuple[str, Callable[[], None]]] = (),
         closable: bool = True,
         request_id: str | None = NO_REQUEST,
+        *,
+        dismissal_key: object = None,
     ) -> None:
         """Replace whatever the banner was showing with this message.
 
@@ -262,6 +267,7 @@ class Banner(QFrame):
         Omitting the argument means exactly that: no request, no row.
         """
         value = severity if severity in BANNER_SEVERITIES else BANNER_SEVERITIES[-1]
+        self._dismissal_key = dismissal_key
         self._message_text = text
         self._text_label.setText(text)
         for widget in (self, self._icon, self._text_label):
@@ -281,8 +287,14 @@ class Banner(QFrame):
         self._showing = True
         self.setVisible(True)
 
+    def _dismiss(self) -> None:
+        key = self._dismissal_key
+        self.clear()
+        self.dismissed.emit(key)
+
     def clear(self) -> None:
         """Take the banner off screen and forget what it said."""
+        self._dismissal_key = None
         self._message_text = ""
         self._text_label.setText("")
         _clear_layout(self._actions_layout)

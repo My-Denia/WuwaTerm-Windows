@@ -133,6 +133,7 @@ class SettingsDialog(QDialog):
     credentialChanged = Signal(str)
     llmCredentialChanged = Signal(str)
     dictionaryChanged = Signal()
+    dictionaryUpdateRequested = Signal()
 
     def __init__(
         self,
@@ -1075,6 +1076,7 @@ class SettingsDialog(QDialog):
         ok, mirror_prefix = self._validate_mirror_prefix()
         if not ok:
             return
+        self.dictionaryUpdateRequested.emit()
         self.dictionary_banner.clear()
         self.dictionary_progress.start()
         self.update_dictionary_button.setEnabled(False)
