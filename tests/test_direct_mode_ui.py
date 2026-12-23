@@ -565,7 +565,7 @@ def test_cross_origin_url_or_provider_change_clears_pending_api_key_in_both_dial
         settings.close()
 
 
-def test_default_llm_connection_tester_validates_models_list_honestly() -> None:
+def test_default_llm_connection_tester_validates_models_list_honestly(monkeypatch) -> None:
     """GET /models must distinguish confirmed model, missing model, and non-standard schema."""
     import httpx
     from wuwaterm_client.ui.error_presentation import SEVERITY_INFO, SEVERITY_WARN
@@ -618,6 +618,32 @@ def test_default_llm_connection_tester_validates_models_list_honestly() -> None:
     assert reachable.severity == SEVERITY_INFO
     assert reachable.message == strings.FIRST_RUN_DIRECT_TEST_ENDPOINT_REACHABLE
     assert "custom-model" not in reachable.message
+
+    # A real CONNECT must reach the configured proxy, just as it does in Core.
+    async def probe_proxy():
+        requests = []
+
+        async def proxy(reader, writer):
+            try:
+                requests.append(await reader.readline())
+                await reader.readuntil(b"\r\n\r\n")
+                writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async with await asyncio.start_server(proxy, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            monkeypatch.setenv("https_proxy", f"http://127.0.0.1:{port}")
+            monkeypatch.setenv("no_proxy", "")
+            outcome = await _default_test_llm_connection(
+                "https://gateway.example.invalid/v1", "custom-model", "test-key"
+            )
+            assert requests == [b"CONNECT gateway.example.invalid:443 HTTP/1.1\r\n"]
+            assert not outcome.ok
+
+    asyncio.run(probe_proxy())
 
 
 def test_direct_mode_missing_dictionary_guides_to_local_dictionary_and_refreshes_on_ready(
