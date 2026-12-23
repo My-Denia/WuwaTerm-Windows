@@ -359,8 +359,8 @@ def test_a_failed_single_segment_is_offered_again(qapp) -> None:
         view.translate_segment_button.click()
         await settle(view)
         assert view._translate_state == "failed" and view._payload["target"] == target
-        assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_SEGMENT_FAILED.format(
-            index=1, total=1, done=0, reason=strings.ERROR_MSG_INTERNAL)
+        assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_SEGMENT_EMPTY_FAILED.format(
+            reason=strings.ERROR_MSG_INTERNAL)
         assert view.translate_segment_button.text() == strings.MANUSCRIPT_TRANSLATE_RETRY
         view.translate_segment_button.click()
         await settle(view)
@@ -813,8 +813,44 @@ def test_failed_segment_retranslation_reveals_original_without_undo(qapp) -> Non
         asyncio.run(run())
         assert view.preview.isHidden() and view.target_edit.isVisible()
         assert view.target_edit.toPlainText() == original
-        assert strings.ERROR_MSG_INTERNAL in view.status_label.text()
+        assert view.status_label.text() == strings.MANUSCRIPT_RETRANSLATE_FAILED.format(
+            reason=strings.ERROR_MSG_INTERNAL)
         assert not view._controller.can_undo()
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+def test_reading_earlier_draft_lines_keeps_the_first_visible_text_across_pieces(qapp) -> None:
+    from PySide6.QtCore import QPoint
+
+    view = make_view(Transport())
+    view.resize(900, 600)
+    view.show()
+    preview = view.preview
+    try:
+        qapp.processEvents()
+        pieces = ["\n\n".join(" ".join(f"word{i}.{j}.{k}" for k in range(40 + j)) for j in range(4)) + "\n\n"
+                  for i in range(6)]
+        for i in range(5):
+            preview.display(pieces[i], prefix="".join(pieces[:i]))
+            qapp.processEvents()
+        bar = preview.verticalScrollBar()
+        bar.setSliderPosition(bar.maximum())
+        bar.setSliderPosition(bar.maximum() // 2)
+        qapp.processEvents()
+
+        def top_text():
+            start = preview.cursorForPosition(QPoint(1, 1)).position()
+            return preview.toPlainText()[start:start + 60]
+
+        before = top_text()
+        preview.display(pieces[5], prefix="".join(pieces[:5]))
+        qapp.processEvents()
+        assert top_text() == before
+        bar.setSliderPosition(bar.maximum())
+        preview.display("Next", prefix="".join(pieces))
+        qapp.processEvents()
+        assert preview.viewport().rect().intersects(preview.cursorRect())
+    finally:
         view.close()

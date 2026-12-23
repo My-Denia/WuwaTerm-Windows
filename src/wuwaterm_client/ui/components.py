@@ -1009,6 +1009,8 @@ class TranslationPreview(QPlainTextEdit):
         self.setAcceptDrops(False)
         self._dismissed = False
         editor.installEventFilter(self)
+        if not editor.isReadOnly():
+            editor.viewport().installEventFilter(self)
         editor.cursorPositionChanged.connect(self._return_to_editor)
         self.verticalScrollBar().actionTriggered.connect(self._user_scrolled)
         self.hide()
@@ -1016,6 +1018,9 @@ class TranslationPreview(QPlainTextEdit):
     def eventFilter(self, obj, event):
         if obj is self.editor and event.type() == QEvent.Type.Resize:
             self.setGeometry(obj.rect())
+        elif (event.type() == QEvent.Type.MouseButtonPress and obj is self.editor.viewport()
+              and not self.editor.document().isEmpty()):
+            self._dismissed = True  # The user returned to the editor between two drafts.
         return False
 
     def dismiss(self):
@@ -1033,11 +1038,8 @@ class TranslationPreview(QPlainTextEdit):
         event.accept()
 
     def _user_scrolled(self):
-        self._follow = False
-
-    def wheelEvent(self, event):
-        self._user_scrolled()
-        super().wheelEvent(event)
+        bar = self.verticalScrollBar()
+        self._follow = bar.sliderPosition() >= bar.maximum()
 
     def display(self, text: str | None, start=0, end=0, *, prefix="", suffix=""):
         if text is None:
@@ -1061,19 +1063,15 @@ class TranslationPreview(QPlainTextEdit):
             if end or start:
                 self._span.setPosition(self.editor.position_of_raw_offset(start))
                 self._span.setPosition(self.editor.position_of_raw_offset(end), QTextCursor.MoveMode.KeepAnchor)
-            self._range_start = self._span.selectionStart()
             self.show()
             self.raise_()
         # Each event replaces this range. The surrounding manuscript stays in place.
         scroll = self.verticalScrollBar().value()
         new_piece = first or self._prefix != prefix
         if new_piece:
-            # Insert the checked prefix once per piece, not on every model update.
+            # Replace only the last draft. Rebuilding earlier lines shifts the viewport.
+            self._span.insertText(prefix if first else prefix[len(self._prefix):])
             self._prefix = prefix
-            if not first:
-                self._span.setPosition(self._span.selectionEnd())
-                self._span.setPosition(self._range_start, QTextCursor.MoveMode.KeepAnchor)
-            self._span.insertText(prefix)
             draft_start = self._span.position()
             if first:
                 self._span.insertText(suffix)

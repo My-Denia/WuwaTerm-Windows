@@ -1852,7 +1852,11 @@ class TranslationRunner:
                     run.append_start = None
                     run.append_prefix = ""
             run.out = []
-        if state == "failed":
+        if state == "failed" and segment and not run.done:
+            template = (strings.MANUSCRIPT_RETRANSLATE_FAILED if run.retranslate
+                        else strings.MANUSCRIPT_TRANSLATE_SEGMENT_EMPTY_FAILED)
+            text = template.format(reason=reason)
+        elif state == "failed":
             text = (
                 strings.MANUSCRIPT_TRANSLATE_SEGMENT_FAILED if segment else strings.MANUSCRIPT_TRANSLATE_FAILED
             ).format(index=run.done + 1, total=run.count, done=run.done, reason=reason)

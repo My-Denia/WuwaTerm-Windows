@@ -3490,8 +3490,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _on_composition_changed(self) -> None:
         composing = self.source_edit._ime_active or self.target_edit._ime_active
-        if composing:
+        if self.target_edit._ime_active:
             self.preview.dismiss()
+        elif self.preview.isHidden() and self.target_edit.document().isEmpty():
+            self.preview.display(None)
         if composing and self._review_state == "reviewing":
             self._invalidate_report()
         index = self.current_finding_index()
