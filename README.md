@@ -18,25 +18,21 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ## 版本与接口兼容
 
-本仓库的 Windows 客户端版本为 **0.25.0**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
+本仓库的 Windows 客户端版本为 **0.25.1**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
 
-### 0.25.0 的变化
+### 0.25.1 的变化
 
-- 内置 Core 0.36.0，支持《鸣潮》4.0 官方术语。
-- 减少把未收录的新人物名截成已有角色短名的误译。例如，文中的「卡洛娅」不会再被当成「卡洛」。
-- 修复首次准备词库时随机失败的问题。
-- 从打开程序到词库就绪，热启动从 4.4 秒降到 2.1 秒，冷启动从 5.5 秒降到 2.5 秒；启动时界面最长停顿从 1.3～1.5 秒降到 0.1 秒以内。窗口出现的时间没有变快。以上是同一台 Windows 11 电脑上对比 0.24.0 和 #145 测试包的结果（热启动 10 次、冷启动 6 次，取中位数），未包含新 Core 0.36.0。
-- 远程模式需要 Core 0.32.0 或更高版本。
+- 内置 Core 0.37.0，缩短首次准备 4.0 词库的时间。已有完整 4.0 词库的用户无需重建。
+- 词库更新失败时，重试按钮更容易找到，底栏会显示仍可使用的词典和知识库。
+- 两个窗口同时更新词库时，后点更新的窗口会提示稍候。等另一个窗口完成后，切回来就会自动接入。如果正在翻译或进行语义审校，请等请求结束后再切回来或切换页面。
 
-### 从 0.24.0 升级
+### 升级
 
-保存稿件并退出，解压到新目录后运行 `WuwaTerm.exe`。保留原有设置、稿件、个人术语和翻译记忆。
-
-- 一直使用内置 Core 的用户会直接运行 0.36.0。已有 3.8 词库时，点击窗口上方的「更新本地词库」即可升级。更新时仍能查旧词库，失败后可重试。
-- 曾单独更新 Core 的用户可能仍在运行兼容的旧版本。请在「设置 → 本地词库与 Core」查看「正在运行」。若仍是旧版，点击「恢复内置」，重启后再更新词库。
+保存稿件并退出，解压到新目录后运行 `WuwaTerm.exe`。原有设置、稿件、个人术语和翻译记忆会保留。单独安装过 Core 的用户可在「设置 → 本地词库与 Core」查看运行版本。若仍在使用旧版，请点「恢复内置」并重启。仍用 3.8 词库时，点「更新本地词库」即可升级。远程模式需要 Core 0.32.0 或更高版本。
 
 ### 历史版本
 
+- **0.25.0**（#146）：内置 Core 0.36.0，支持 4.0 官方词库和一键更新，缩短启动后等待词库就绪的时间，修复首次准备词库时的间歇性失败。
 - **0.24.0**（#138–#142）：随包提供 Core 0.33.0，新增流式预览、选区知识查证、界面缩放与长文本保护翻译。
 - **0.23.2**（#137）：随包提供 [Core 0.32.5](https://github.com/My-Denia/WuwaTerm/releases/tag/v0.32.5)（内附本地 Web 工作台 `0.18.6`），GUI 内嵌共享文本内核仍为 `0.4.0`、原生 wheel 升至 `0.4.4`，修复本地结构检查漏报无前导零小数的问题并同步带入 Core 0.32.3–0.32.5 修复；契约源码固定到 Core `bfb32a75`（`v0.32.5`）与 Web `52e68421`（`web-v0.18.6`），词库 schema 3 与知识库构建版本 6 保持不变。
 
@@ -70,7 +66,7 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ### 接口与稿件格式
 
-`contracts/sources.json` 固定 Core `6583891a`（`v0.36.0`）与 Web `87446af8`（`web-v0.19.0` 下的 `web/`）。本地控制协议为 `local-v1`，共享文本内核为 `0.4.0`（原生 wheel `0.4.4`）。客户端仅在用户显式开启个人记忆发送（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考（这是客户端的发送预算：记忆参考至多 3 条、各侧至多 400 标量、合计至多 1200 标量）；文档锚点由当前稿件自身构成，随语境传输与能力开关发送；服务端未列出能力时自动剥离这三个字段。
+`contracts/sources.json` 固定 Core `25d723af`（`v0.37.0`）与 Web `87446af8`（`web-v0.19.0` 下的 `web/`）。本地控制协议为 `local-v1`，共享文本内核为 `0.4.0`（原生 wheel `0.4.5`）。客户端仅在用户显式开启个人记忆发送（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考（这是客户端的发送预算：记忆参考至多 3 条、各侧至多 400 标量、合计至多 1200 标量）；文档锚点由当前稿件自身构成，随语境传输与能力开关发送；服务端未列出能力时自动剥离这三个字段。
 
 单机直连模式通过本机 HTTP 接口查词、翻译与审校，只有需要模型的步骤会请求你在引导或设置里填写的 LLM 端点。远程模式下，这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
 `GET /v1/meta` 回复里的 `api_version` 字段。稿件审校还需要服务端支持 `review-v2`;语义审校和翻译
@@ -96,11 +92,11 @@ Web 的 `contracts/manuscript-v6/SPEC.md` 定义),Windows 0.16.0、Web 0.13.0 �
 
 可从 [WuwaTerm Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载便携压缩包及同次发布的 `SHA256SUMS`；也可按下文自行构建。
 
-1. 下载对应版本的便携压缩包（例如 `WuwaTerm-0.25.0-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
+1. 下载对应版本的便携压缩包（例如 `WuwaTerm-0.25.1-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
 2. 核对校验和，再解压：
 
 ```powershell
-Get-FileHash .\WuwaTerm-0.25.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\WuwaTerm-0.25.1-windows-x64.zip -Algorithm SHA256
 ```
 
    将输出与 `SHA256SUMS` 中该文件的哈希比对，不一致时不要解压。
@@ -139,18 +135,18 @@ Get-FileHash .\WuwaTerm-0.25.0-windows-x64.zip -Algorithm SHA256
 以下步骤适用于 Windows 0.21.0 及之后的便携版；v0.20.0 及更早版本没有这个入口。
 
 1. 在单机直连模式打开「设置 → 本地词库与 Core」。对照「正在运行」「内置版本」和「下次启动」，确认当前版本的来源和重启后的选择。
-2. 点「检查更新」查看 GitHub 上提供 Windows 包的 Core 正式版。选好版本后点「安装所选版本」。客户端会先检查接口、词库和知识库的兼容性，再下载并校验文件。下载期间可关闭设置继续编辑。离线或下载、校验失败时保留原选择。
+2. 点「检查更新」查看 GitHub 上提供 Windows 包的 Core 正式版。选好版本后点「安装所选版本」。客户端会先检查接口、词库和知识库的兼容性，再下载并校验文件。下载期间可关闭设置继续编辑。离线或下载、校验失败时保留原选择。这里只检查 Core，Windows 整包的新版请到 [Releases 页](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载。
 3. 看到「已保存选择」后，保存稿件，退出并重新打开客户端。新版本首次启动时会验证版本号和原有词库、知识库的可用性。验证失败会自动回到上次确认可用的版本或内置版本。
 
 要手动切换，可点「恢复内置」，有上一版本时也可点「回退到 <版本号>」。选择会立即保存，下次启动客户端时生效。恢复内置会保留已下载的版本。版本文件和选择记录分别保存在 `%LOCALAPPDATA%\WuwaTerm\core-versions\` 和 `%LOCALAPPDATA%\WuwaTerm\core-selection.json`。
 
-整包升级保留独立 Core 的选择。启动时先试用待确认版本，再选已确认版本。与内置版本相同、曾启动失败、缺失或不兼容的候选会跳过。没有可用候选时运行内置 0.36.0。若已确认的独立版本就是 0.36.0 且没有其他待试用版本，会直接使用内置版本。若待试用版本是 0.36.0 而仍有兼容的旧版已确认，则继续使用该旧版。词库更新取决于正在运行的 Core。
+整包升级保留独立 Core 的选择。启动时先试用待确认版本，再选已确认版本。与内置版本相同、曾启动失败、缺失或不兼容的候选会跳过。没有可用候选时运行内置 0.37.0。若已确认的独立版本就是 0.37.0 且没有其他待试用版本，会直接使用内置版本。若待试用版本是 0.37.0 而仍有兼容的旧版已确认，则继续使用该旧版。词库更新取决于正在运行的 Core。
 
 设置环境变量 `WUWATERM_CORE_EXECUTABLE` 指向兼容的 Core 可执行文件后，单机模式优先使用它，版本信息只读，需自行更新。直接运行源码且未指定该变量时，用当前 Python 解释器启动 `-m wuwaterm.core_cli`，同样是独立进程。远程模式下由服务器管理员更新 Core。
 
 ## 它能做什么
 
-以下介绍 Windows 0.25.0 的功能。旧版支持范围请查看对应的发布说明。
+以下介绍 Windows 0.25.1 的功能。旧版支持范围请查看对应的发布说明。
 
 - **两种运行模式**：单机直连模式（默认）用本地 Core 和 `%APPDATA%\WuwaTerm\data\` 下的本地词库在本机查词、翻译与审校，只把需要模型的步骤发往你自己填写的 LLM API；远程模式通过 HTTP API 连接自托管的 Core 服务器。两种模式可在工作台内热切换，本地稿件与本机数据不随切换丢失。单机模式可在「设置 → 本地词库与 Core」检查、安装与切换兼容的 Core 版本，失败时回退到上次确认版本或内置版本。
 
@@ -174,7 +170,7 @@ Get-FileHash .\WuwaTerm-0.25.0-windows-x64.zip -Algorithm SHA256
 ## 界面怎么用
 
 - 快速翻译页点击「转入稿件」，可带着原文、方向和匹配当前原文的译文继续编辑。切换前会提示处理未保存的稿件。
-- 支持流式翻译的 Core（包括内置 Core 0.36.0）会逐段显示只读预览。中断后可重试，预览不会写入稿件或翻译记忆。未声明流式能力的远程服务或较旧独立 Core 仍使用普通翻译。
+- 支持流式翻译的 Core（包括内置 Core 0.37.0）会逐段显示只读预览。中断后可重试，预览不会写入稿件或翻译记忆。未声明流式能力的远程服务或较旧独立 Core 仍使用普通翻译。
 - 在稿件里选中词句，点击「查证选区」。支持查证的 Core 会收到选区和最多 400 字的上下文，旧版只收到选区。个人词条和确认记忆在本机叠加，查证不调用模型。选择译法后可插入译文或打开个人术语表保存。
 
 右上角可切换稿件、查词和短译，齿轮按钮打开设置。默认进入双栏稿件编辑器。
@@ -713,7 +709,7 @@ Windows 凭据,找到 WuwaTerm 条目并删除(每个服务器地址一条)。
 - `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：先从 `core-lock.json` 下载并校验预编译的 `wuwaterm` 与 manylinux 版 `_wuwaterm_text_kernel` wheel（无需 Rust 工具链），再检出固定的 Core、Web 源码并运行纯稿件与契约测试文件。
 - `Windows build and contracts`（`windows-build.yml`）：由 `core-wheels` 作业按 `core-lock.json` 下载并校验预编译的 Core 与 `win_amd64` 原生内核 wheel，随后并行运行 `test (1/2)` 与 `test (2/2)`（`windows-latest`、`uv sync --locked`、安装校验后的 Core wheel 与完整 `pytest` 套件）、`screenshots`（离屏工作台截图）、`package`（`uv build --no-cache` 与制品检查、`build.ps1` PyInstaller 打包、ZIP 校验与解压自检、构建残留检查），并由汇总门禁 `build and test` 确认全部通过。
 
-下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 0.14.0 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再按 `core-lock.json` 下载并校验预编译的匹配 `cp311-abi3-win_amd64` 原生内核 wheel 与 Core Python wheel（两者锁定同一 Core 发布版本，当前为 Core `v0.36.0`、内核 wheel `0.4.4`（运行时报告 `0.4.0`）；固定 Core 提交见 `core-lock.json` 与 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `6583891a803a2dbd28c715bf16f7e03e37bb0014`；无需 Rust 工具链）：
+下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 0.14.0 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再按 `core-lock.json` 下载并校验预编译的匹配 `cp311-abi3-win_amd64` 原生内核 wheel 与 Core Python wheel（两者锁定同一 Core 发布版本，当前为 Core `v0.37.0`、内核 wheel `0.4.5`（运行时报告 `0.4.0`）；固定 Core 提交见 `core-lock.json` 与 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `25d723aff25a39b8c58b2bc4789aa183e9414700`；无需 Rust 工具链）：
 
 ```powershell
 uv sync --locked --managed-python --python 3.12.16 --extra dev --extra build
@@ -748,7 +744,7 @@ $env:PYTHONPATH = "src"
 python -m pytest tests/test_manuscript.py
 ```
 
-跨产品契约测试还需 Node 及 [固定的 Core 和 Web 源码](contracts/sources.json)，两者分别固定到 `My-Denia/WuwaTerm` 的对应发布提交（Core 为 `v0.36.0` 的 `6583891a`，Web 为 `web-v0.19.0` 的 `87446af8`）。`WUWATERM_CORE_ROOT` 指向固定 Core 提交的仓库根目录，`WUWATERM_WEB_ROOT` 指向固定 Web 提交下包含 `package.json`、`lib/` 和 `contracts/` 的 `web/` 目录。源码文件哈希与记录不符会失败；设置 `WUWATERM_CONTRACTS_REQUIRED=1` 后，缺少源码或 Node 也会失败。CI 强制执行 Core API 和 Web 双向稿件测试。
+跨产品契约测试还需 Node 及 [固定的 Core 和 Web 源码](contracts/sources.json)，两者分别固定到 `My-Denia/WuwaTerm` 的对应发布提交（Core 为 `v0.37.0` 的 `25d723af`，Web 为 `web-v0.19.0` 的 `87446af8`）。`WUWATERM_CORE_ROOT` 指向固定 Core 提交的仓库根目录，`WUWATERM_WEB_ROOT` 指向固定 Web 提交下包含 `package.json`、`lib/` 和 `contracts/` 的 `web/` 目录。源码文件哈希与记录不符会失败；设置 `WUWATERM_CONTRACTS_REQUIRED=1` 后，缺少源码或 Node 也会失败。CI 强制执行 Core API 和 Web 双向稿件测试。
 
 离线性能基准脚本为 `scripts/benchmark_windows_perf.py` 与 `scripts/compare_perf_revisions.py`，重构前（`e6835f3`）与当前工作台架构（`bd239c7`）的 6 项量化性能对照结果见 [工作台性能对照基准报告](docs/benchmarks/workbench-before-after.md)；500 / 1000 / 2000 段大稿的后续两轮定向优化分别见 [D2 报告](docs/benchmarks/d2-before-after.md) 与 [D3 报告](docs/benchmarks/d3-before-after.md)。
 

@@ -625,6 +625,17 @@ class RuntimeChoice:
             return version, commit
         return None
 
+    def has_published_update(self, data_dir: Path, previous: DictionarySnapshot) -> bool:
+        """Only join a complete publication for this running Core's own data."""
+        if not self._dictionary_target:
+            return False
+        published = read_active_snapshot(data_dir)
+        return (
+            published.knowledge_ready
+            and published.revision != previous.revision
+            and published.pinned_commit == self._dictionary_target[1]
+        )
+
     def dictionary_update_for(self, snapshot: DictionarySnapshot) -> str | None:
         if not snapshot.terms_ready or not self._dictionary_target:
             return None

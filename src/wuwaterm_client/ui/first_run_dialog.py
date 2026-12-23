@@ -62,6 +62,7 @@ from ..credentials import (
 from ..errors import ClientError
 from ..managed_client import ManagedDictionary
 from ..services.dictionary_bootstrap import (
+    BUSY_ERRORS,
     STATE_BUILDING_KNOWLEDGE,
     STATE_BUILDING_TERMS,
     STATE_CANCELLED,
@@ -267,7 +268,7 @@ def _dictionary_failure_detail(error: str | None) -> str:
         strings.ERROR_MSG_UNSUPPORTED_CORE,
     ):
         return error
-    if error in ("another instance is writing the local data directory", "another local data write is in progress"):
+    if error in BUSY_ERRORS:
         return strings.DICTIONARY_BUSY_RETRY
     label = (error or "").partition(" (")[0]
     if label in {

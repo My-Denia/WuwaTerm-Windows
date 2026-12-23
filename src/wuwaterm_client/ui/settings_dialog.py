@@ -71,7 +71,6 @@ from ..services.dictionary_bootstrap import (
     STATE_BUILDING_TERMS,
     STATE_CANCELLED,
     STATE_DOWNLOADING,
-    STATE_ERROR,
     BootstrapProgress,
     DictionaryImportError,
     DictionarySnapshot,
@@ -465,14 +464,14 @@ class SettingsDialog(QDialog):
         mirror_hint.setObjectName("secondaryText")
         mirror_hint.setWordWrap(True)
 
+        dictionary_layout.addLayout(dict_actions)
+        dictionary_layout.addWidget(self.dictionary_progress)
         dictionary_layout.addLayout(dict_form)
         dictionary_layout.addWidget(mirror_label)
         dictionary_layout.addWidget(self.mirror_prefix_edit)
         dictionary_layout.addWidget(self.mirror_prefix_error)
         dictionary_layout.addWidget(mirror_hint)
-        dictionary_layout.addWidget(self.dictionary_progress)
         dictionary_layout.addWidget(self.dictionary_banner)
-        dictionary_layout.addLayout(dict_actions)
 
         # -- appearance (page 0) -------------------------------------------
 
@@ -555,7 +554,7 @@ class SettingsDialog(QDialog):
         local_title = strings.SETTINGS_DICTIONARY_SECTION_TITLE
         if dictionary_bootstrap is not None and dictionary_bootstrap.updates:
             self.core_settings = CoreSettings(dictionary_bootstrap, parent or self)
-            local_cards = (self.core_settings, dictionary_card)
+            local_cards = (dictionary_card, self.core_settings)
             local_title = strings.CORE_CATEGORY
         self._add_category_page(local_cards, strings.SETTINGS_DICTIONARY_DESCRIPTION)
 
@@ -1123,10 +1122,6 @@ class SettingsDialog(QDialog):
 
     def _finish_dictionary_update(self, snapshot: DictionarySnapshot) -> None:
         self._render_dictionary_snapshot(snapshot)
-        if snapshot.state == STATE_ERROR:
-            self.dictionary_banner.show_message(
-                describe_dictionary_snapshot(snapshot), SEVERITY_DANGER
-            )
         if snapshot.terms_ready:
             self.dictionaryChanged.emit()
 
