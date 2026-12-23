@@ -81,7 +81,7 @@ from ..services.dictionary_bootstrap import (
 )
 from . import error_presentation
 from .components import Banner, ElidedLabel, EmptyStateCard, EndpointChip, fit_to_workspace
-from .first_run_dialog import FirstRunDialog
+from .first_run_dialog import FirstRunDialog, describe_dictionary_snapshot
 from .icons import icon
 from .manuscript_view import ManuscriptView
 from .settings_dialog import SettingsDialog
@@ -1312,7 +1312,7 @@ class MainWindow(QMainWindow):
                     )
                 else:
                     self.global_banner.show_message(
-                        f"更新失败，已保留当前词库。可重试更新到 {version}。" if failed
+                        describe_dictionary_snapshot(snap) if failed
                         else f"官方词库 {version} 可用。更新期间仍可查词。",
                         error_presentation.SEVERITY_WARN if failed else error_presentation.SEVERITY_INFO,
                         actions=((strings.SETTINGS_DICTIONARY_UPDATE_BUTTON,

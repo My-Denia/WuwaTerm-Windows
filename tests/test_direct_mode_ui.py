@@ -479,12 +479,22 @@ def test_hot_switch_between_direct_and_remote_closes_old_client_and_clears_all_f
     asyncio.run(scenario())
 
 
-def test_dictionary_guidance_only_replaces_the_generic_source_error() -> None:
+def test_dictionary_guidance_only_attributes_explicit_network_errors_to_connectivity() -> None:
     generic = "DataSourceError: local data operation failed"
     snapshot = DictionarySnapshot(state=STATE_ERROR, error=generic, terms_db=Path("terms.db"))
     assert describe_dictionary_snapshot(snapshot) == strings.DICTIONARY_STATE_ERROR_KEEPING_ACTIVE.format(
         error=strings.DICTIONARY_SOURCE_RETRY
     )
+    assert "网络" not in describe_dictionary_snapshot(snapshot)
+    first_run = describe_dictionary_snapshot(DictionarySnapshot(state=STATE_ERROR, error=generic))
+    assert "重试" in first_run and "网络" not in first_run and "当前词库" not in first_run
+    for label in ("download timed out", "could not connect to the download server", "download failed with HTTP 503"):
+        message = describe_dictionary_snapshot(
+            DictionarySnapshot(state=STATE_ERROR, error=f"DataSourceError: {label} (README.md)")
+        )
+        assert "网络" in message
+    validation = DictionarySnapshot(state=STATE_ERROR, error="DataSourceError: downloaded data failed validation")
+    assert "网络" not in describe_dictionary_snapshot(validation)
     detail = "DataSourceError: checksum mismatch"
     assert detail in describe_dictionary_snapshot(DictionarySnapshot(state=STATE_ERROR, error=detail))
 
@@ -679,6 +689,7 @@ def test_active_dictionary_update_uses_running_core_pin_and_one_click(
         assert not banner.is_showing()
         feed.publish(replace(old, state=STATE_ERROR))
         assert "更新失败" in banner.message_text
+        assert banner.message_text == describe_dictionary_snapshot(feed.snapshot())
 
         async def settle(*, on_status):
             downloading = replace(old, state="downloading", updating=True)
