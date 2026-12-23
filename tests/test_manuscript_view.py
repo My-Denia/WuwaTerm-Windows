@@ -1760,7 +1760,7 @@ def _one_place_term_handler(candidate: dict, *, verdict: str, matcher: dict,
 
 def _term_rows(view) -> tuple[list[str], list[str]]:
     rows = [view.term_groups.item(r).text() for r in range(view.term_groups.count())]
-    return [row for row in rows if row.startswith(">")], [row for row in rows if row.startswith("  #")]
+    return [row for row in rows if row.startswith(">")], [row for row in rows if row.startswith("#")]
 
 
 def _run_review(view) -> None:

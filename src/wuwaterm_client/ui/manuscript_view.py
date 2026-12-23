@@ -997,7 +997,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             promote_tooltip=strings.TERMBASE_PROMOTE_TOOLTIP,
         )
         self.semantic_page = sem
-        self.l2_title = sem.l2_title
         self.semantic_badge = sem.semantic_badge
         self.l2_note = sem.l2_note
         self.l2_covered = sem.l2_covered
@@ -1723,6 +1722,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                                 .format(count=len(low)))
         self.low_toggle.setIcon(icon("chevron-down" if open_low else "chevron-right"))
         self.low_toggle.setVisible(bool(low))
+        self.l2_note.setVisible(bool(low) and not open_low)
         show_handled = not hide_handled
         self.handled_toggle.setText(
             (strings.MANUSCRIPT_L2_HANDLED_HIDE if show_handled else strings.MANUSCRIPT_L2_HANDLED_SHOW)
