@@ -391,7 +391,7 @@ class SettingsDialog(QDialog):
             strings.STATUS_BAR_LOCAL_DICT_UNREADY_WORD, dictionary_card
         )
 
-        dict_form = QFormLayout()
+        self._dictionary_form = dict_form = QFormLayout()
         dict_form.setContentsMargins(0, 0, 0, 0)
         dict_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         dict_form.setHorizontalSpacing(16)
@@ -988,6 +988,9 @@ class SettingsDialog(QDialog):
                 self._download_detail if snapshot.state == STATE_DOWNLOADING else "",
             )
         )
+        # Keep the active dictionary visible during an update, even if the update fails.
+        for row in range(1, self._dictionary_form.rowCount()):
+            self._dictionary_form.setRowVisible(row, snapshot.terms_ready)
         if snapshot.revision:
             self.dictionary_revision_value.setText(snapshot.revision[:16])
             self.dictionary_revision_value.setToolTip(snapshot.revision)

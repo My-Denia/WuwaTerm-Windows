@@ -403,19 +403,21 @@ class SemanticTrackWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
-        self.l2_title = QLabel(strings.MANUSCRIPT_L2_TITLE, self)
-        self.l2_title.setObjectName("secondaryText")
-        self.l2_title.setWordWrap(True)
-        layout.addWidget(self.l2_title)
-
+        notice = QHBoxLayout()
         self.semantic_badge = QLabel(strings.MANUSCRIPT_SEMANTIC_EXPERIMENTAL, self)
         self.semantic_badge.setObjectName("experimentalBadge")
         self.semantic_badge.setToolTip(strings.MANUSCRIPT_SEMANTIC_EXPERIMENTAL_NOTE)
-        layout.addWidget(self.semantic_badge, 0, Qt.AlignmentFlag.AlignLeft)
+        notice.addWidget(self.semantic_badge)
+        self.semantic_note = QLabel(strings.MANUSCRIPT_SEMANTIC_NOTE, self)
+        self.semantic_note.setObjectName("secondaryText")
+        self.semantic_note.setWordWrap(True)
+        notice.addWidget(self.semantic_note, 1)
+        layout.addLayout(notice)
 
         self.l2_note = QLabel(strings.MANUSCRIPT_L2_NOTE, self)
         self.l2_note.setObjectName("secondaryText")
         self.l2_note.setWordWrap(True)
+        self.l2_note.hide()
         layout.addWidget(self.l2_note)
 
         self.l2_covered = QLabel(self)
@@ -423,11 +425,6 @@ class SemanticTrackWidget(QWidget):
         self.l2_covered.setWordWrap(True)
         self.l2_covered.hide()
         layout.addWidget(self.l2_covered)
-
-        self.semantic_note = QLabel(strings.MANUSCRIPT_SEMANTIC_NOTE, self)
-        self.semantic_note.setObjectName("secondaryText")
-        self.semantic_note.setWordWrap(True)
-        layout.addWidget(self.semantic_note)
 
         self.semantic_progress = QLabel(strings.MANUSCRIPT_SEMANTIC_NOT_RUN, self)
         self.semantic_progress.setObjectName("statusText")

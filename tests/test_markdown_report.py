@@ -142,11 +142,14 @@ def test_the_report_matches_the_web_renderer_line_for_line(contract_source) -> N
              "正文\n# WuwaTerm 术语审校报告", ""]
     program = """
       import { readFileSync } from 'node:fs';
+      import { msg } from './lib/messages.ts';
+      const { md, review, choiceReasons, comparisonReasons, summary } = msg('zh');
       import { isMarkdownReportExport, renderMarkdownReport } from './lib/markdown-report.ts';
       import { compareReports, reconcileChoices } from './lib/manuscript.js';
       const { data, long, reason, heads } = JSON.parse(readFileSync(0, 'utf8'));
       const strip = c => Object.fromEntries(Object.entries(c).map(([k, v]) => [k, v.map(x => ({ mention: x.mention, code: x.code }))]));
       process.stdout.write(JSON.stringify({
+        md, verdicts: review.verdicts, reasons: review.reasons, choiceReasons, comparisonReasons, summary,
         markdown: renderMarkdownReport({ ...data, segmentTerms: data.segment_terms }, 'zh'),
         long: renderMarkdownReport({ ...long, segmentTerms: long.segment_terms }, 'zh'),
         reason: renderMarkdownReport({ ...reason, segmentTerms: reason.segment_terms }, 'zh'),
@@ -159,6 +162,12 @@ def test_the_report_matches_the_web_renderer_line_for_line(contract_source) -> N
                             cwd=web_root, input=json.dumps({"data": data, "long": long, "reason": reason, "heads": heads}, ensure_ascii=False), text=True, encoding="utf-8",
                             capture_output=True, check=True, timeout=60)
     web = json.loads(result.stdout)
+    md = {**mdr.MD, "semanticCategories": mdr.SEMANTIC_CATEGORIES,
+          "semanticConfidences": mdr.SEMANTIC_CONFIDENCES, "semanticStatuses": mdr.SEMANTIC_STATUSES}
+    for key, desktop in (("md", md), ("verdicts", mdr.VERDICTS), ("reasons", mdr.NOT_EVALUATED_REASONS),
+                         ("choiceReasons", mdr.CHOICE_REASONS), ("comparisonReasons", mdr.COMPARISON_REASONS)):
+        assert web[key] == {name: desktop[name] for name in web[key]}
+    assert mdr.SUMMARY == {name: web["summary"][name] for name in mdr.SUMMARY}
     for rendered, theirs in ((mdr.render(data), web["markdown"]), (mdr.render(long), web["long"]),
                              (mdr.render(reason), web["reason"])):
         assert rendered == theirs
@@ -191,9 +200,10 @@ def test_segment_choices_follow_their_segment_and_user_text_stays_literal() -> N
                                   "choices": [choice]})
     data["segment_choice_history"] = 2
     text = mdr.render(data)
-    assert ("### 第 3 段 · 尚未核对\n\n此段还没有核对结果。\n\n- 术语选择 · `乙术` · 原文位置 7–8 · 这里不是术语 · "
-            "等待此段核对后生效") in text
-    assert "选择历史：2 条" in text
+    assert (f"### 第 3 段 · {mdr.MD['segmentTermsUnchecked']}\n\n{mdr.MD['segmentTermsNoResult']}\n\n"
+            f"- {mdr.MD['segmentChoiceLabel']} · `乙术` · 原文位置 7–8 · {mdr.NOT_TERM} · "
+            f"{mdr.MD['segmentChoiceWaiting']}") in text
+    assert mdr.MD["segmentChoiceHistory"].format(n=2) in text
     # Backticks in user text are fenced with a longer run, never closed early.
     assert "``` 理由`x` ```" not in text and "`` 理由`x` ``" in text
 
@@ -212,9 +222,11 @@ def test_choices_of_a_pending_segment_wait_and_only_a_checked_segment_asks_for_r
     choices = [choice(0, 2, True), choice(6, 8, False)]
     data["segment_terms"] = [{"index": 0, "state": "pending", "stale": True, "findings": [], "choices": choices},
                              {"index": 1, "state": "stale", "stale": True, "findings": [], "choices": choices}]
-    lines = [line for line in mdr.render(data).split("\n") if line.startswith("- 术语选择 · ")]
+    lines = [line for line in mdr.render(data).split("\n") if line.startswith("- " + mdr.MD["segmentChoiceLabel"] + " · ")]
     assert [line.rsplit(" · ", 1)[1] for line in lines] == [
-        "等待此段核对后生效", "等待此段核对后生效", "已确认，随核对提交", "需重新确认，不会自动应用"]
+        mdr.MD["segmentChoiceWaiting"], mdr.MD["segmentChoiceWaiting"],
+        mdr.MD["segmentChoiceConfirmed"], mdr.MD["segmentChoiceUnconfirmed"],
+    ]
 
 
 def test_an_exported_report_is_recognized_by_its_first_line_as_on_the_web() -> None:
@@ -225,7 +237,7 @@ def test_an_exported_report_is_recognized_by_its_first_line_as_on_the_web() -> N
 
 
 @pytest.mark.parametrize("reason,expected", list(mdr.NOT_EVALUATED_REASONS.items()))
-def test_markdown_report_renders_all_five_not_evaluated_reasons(reason: str, expected: str) -> None:
+def test_markdown_report_renders_all_not_evaluated_reasons(reason: str, expected: str) -> None:
     data = sample()
     item = finding("乙术", 0, "not_evaluated", None, [])
     item["reason"] = reason

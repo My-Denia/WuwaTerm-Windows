@@ -968,8 +968,7 @@ class ReviewCoordinator:
             current == self._structure_progress_status
             or current == strings.MANUSCRIPT_L1_RUNNING
             or strings.MANUSCRIPT_TRANSLATE_TM_L1_RUNNING in current
-            or "正在自动运行结构核查" in current
-            or "正在自动运行第一层结构核查" in current
+            or strings.TM_AUTO_CHECK_RUNNING in current
         ):
             return strings.MANUSCRIPT_L1_NOT_RUN
         return None

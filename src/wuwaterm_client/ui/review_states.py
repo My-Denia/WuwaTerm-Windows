@@ -4,10 +4,10 @@ Segments, term findings, term groups and semantic issues each have their own
 vocabulary of states. To the owner they collapse to five, with the meanings the
 Web workbench gives them:
 
-* ``verified`` 已核 - checked against the current basis and in order;
+* ``verified`` 术语通过 - checked against the current basis and in order;
 * ``conflict`` 冲突 - the translation contradicts a chosen or official term;
-* ``needs_check`` 需核对 - something has to be looked at or decided;
-* ``stale`` 待复核 - a result exists but the text or basis moved since, or it was
+* ``needs_check`` 待确认 - something has to be looked at or decided;
+* ``stale`` 需重新检查 - a result exists but the text or basis moved since, or it was
   read from a file and this session has not checked its basis yet;
 * ``unevaluated`` 未评估 - nothing was evaluated yet (not reviewed, not
   translated, or deliberately left out of the check).

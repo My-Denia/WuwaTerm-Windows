@@ -208,7 +208,7 @@ def test_layer_two_folds_low_confidence_and_leaves_out_what_layer_one_shows(qapp
         assert view.low_toggle.isVisibleTo(view) and not view.low_toggle.isChecked()
         assert view.low_toggle.text() == strings.MANUSCRIPT_L2_LOW_SHOW.format(count=1)
         assert view.l2_covered.isHidden()
-        assert view.l2_title.text() == strings.MANUSCRIPT_L2_TITLE
+        assert view.l2_note.isVisibleTo(view)
         # Layer 1 finds the missing/unexpected numbers: the quantity issue on it is not raised twice.
         view.l1_run_button.click()
         await settle(view)
@@ -225,6 +225,7 @@ def test_layer_two_folds_low_confidence_and_leaves_out_what_layer_one_shows(qapp
         view.low_toggle.click()
         assert [i.issue["confidence"] for i in view._issue_rows] == ["medium", "low"]
         assert view.low_toggle.text() == strings.MANUSCRIPT_L2_LOW_HIDE.format(count=1)
+        assert view.l2_note.isHidden()
         # Nothing was decided or saved by leaving an issue out.
         assert view._payload.get("semantic_decisions", []) == []
         assert not view.document_dirty or view._payload["semantic_history"]
@@ -468,7 +469,7 @@ def test_the_new_text_meets_contrast_in_both_themes(qapp, scheme) -> None:
     view = make_view(Server(), NUMBER_SOURCE, NUMBER_TARGET)
     names = {widget.objectName() for widget in (
         view.layers_title, view.l1_title, view.l1_note, view.l1_status, view.l2_overview,
-        view.l2_title, view.l2_note, view.l2_covered, view.low_toggle, view.ambiguous_toggle, view.ambiguous_note,
+        view.l2_note, view.l2_covered, view.low_toggle, view.ambiguous_toggle, view.ambiguous_note,
         view.ambiguous_state)}
     colour = {"sectionTitle": "text-secondary", "statusText": "text-primary", "secondaryText": "text-secondary",
               "commandButton": "text-primary"}

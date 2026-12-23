@@ -299,6 +299,7 @@ class TermReportMixin:
             group_rows.append(
                 ReviewRow(
                     text=header_text,
+                    state_label=self._group_status_label(group),
                     state=review_states.for_group(
                         group["status"], saved=bool(group.get("saved_count"))
                     ),

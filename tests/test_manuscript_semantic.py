@@ -199,7 +199,6 @@ def test_semantic_track_appears_with_the_capability_and_says_it_is_experimental(
         await settle(view)
         assert not view.semantic_track_button.isHidden()
         assert view.semantic_badge.text() == strings.MANUSCRIPT_SEMANTIC_EXPERIMENTAL
-        assert strings.MANUSCRIPT_SEMANTIC_EXPERIMENTAL in view.semantic_progress.text()
     asyncio.run(scenario())
 
 

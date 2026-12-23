@@ -96,13 +96,13 @@ MD = {
     "segmentTermsSaved": "来自已保存的稿件，尚未与当前服务确认",
     "segmentTermsNone": "此段没有术语发现。",
     # Windows addition: the segment's term choices.
-    "segmentTermsUnchecked": "尚未核对",
-    "segmentTermsNoResult": "此段还没有核对结果。",
+    "segmentTermsUnchecked": "尚未检查",
+    "segmentTermsNoResult": "此段还没有检查结果。",
     "segmentChoiceLabel": "术语选择",
-    "segmentChoiceConfirmed": "已确认，随核对提交",
+    "segmentChoiceConfirmed": "已确认，随检查提交",
     "segmentChoiceUnconfirmed": "需重新确认，不会自动应用",
     # A pending segment's choices wait for its check, which realigns them (the Web's ``choiceWaiting``).
-    "segmentChoiceWaiting": "等待此段核对后生效",
+    "segmentChoiceWaiting": "重查该段后生效",
     "segmentChoiceHistory": "选择历史：{n} 条（原位置已不在任何段落中，不会应用；保留在稿件中）。",
     "semanticCoverage": "AI 检查段落：{reviewed} / {total}",
     "semanticResolved": "已处理 {n} 条。",
@@ -134,6 +134,7 @@ NOT_EVALUATED_REASONS = {
     "no_target_region": "没有对应的译文区域",
     "found_outside_region": "在对应区域之外找到",
     "ambiguous_repeat": "重复出现，无法一一对应",
+    "ambiguous_mention": "可能是角色名的单字，待你确认",
 }
 CATEGORIES = {"core_term": "核心术语", "resonator": "共鸣者", "weapon": "武器", "echo": "声骸", "skill": "技能",
               "sonata_effect": "合鸣效果", "location": "地区", "item": "物品", "speaker": "角色"}
@@ -153,7 +154,7 @@ CHOICE_REASONS = {
     "position_basis_match": "位置与当前官方候选依据一致",
     "duplicate_position": "多条选择指向同一处，请删掉多余的",
     # Windows: short manuscripts keep a file's choices but never submit them.
-    "desktop_not_submitted": "桌面端的短稿核对不提交文件中的选择；它保留在稿件中，可在 Web 中确认",
+    "desktop_not_submitted": "桌面端检查短稿时不提交文件中的选择；它保留在稿件中，可在 Web 中确认",
 }
 COMPARISON_LABELS = (("new", "新发现"), ("resolved", "已解决的术语约束"),
                      ("pending", "仍待确认"), ("incomparable", "无法比较"))

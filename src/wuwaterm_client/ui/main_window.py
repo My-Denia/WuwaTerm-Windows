@@ -959,7 +959,7 @@ class MainWindow(QMainWindow):
             if snap.state == STATE_BUILDING_TERMS:
                 return strings.STATUS_BAR_LOCAL_DICT_BUILDING_TERMS, tooltip
             if snap.state == STATE_BUILDING_KNOWLEDGE:
-                return strings.STATUS_BAR_LOCAL_DICT_BUILDING_KNOWLEDGE, tooltip
+                return describe_dictionary_snapshot(snap), tooltip
             if snap.knowledge_ready:
                 return strings.STATUS_BAR_LOCAL_DICT_READY, tooltip
             if snap.terms_ready:
@@ -1225,7 +1225,7 @@ class MainWindow(QMainWindow):
                     button_text = strings.ACTION_OPEN_DICTIONARY_SETTINGS
                     summary = strings.DICTIONARY_PEER_PREPARING
                 elif snap.preparing:
-                    button_text = summary = strings.WORKBENCH_DIRECT_BOOTSTRAPPING
+                    button_text = summary = describe_dictionary_snapshot(snap)
                 elif snap.state == STATE_ERROR:
                     button_text = strings.ACTION_OPEN_DICTIONARY_SETTINGS
                     summary = strings.STATUS_BAR_LOCAL_DICT_ERROR
