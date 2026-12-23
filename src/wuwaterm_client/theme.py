@@ -39,7 +39,6 @@ STYLESHEET_FILE_NAMES = {
 _TYPOGRAPHY_TOKENS = {
     # Multiple families make Qt load the fallback chain on first paint.
     "font-family": '"Microsoft YaHei UI"',
-    "font-family-mono": '"Consolas"',
     "font-size-display": "18pt",
     "font-size-title": "14pt",
     "font-size-section": "12pt",

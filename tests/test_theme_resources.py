@@ -57,7 +57,6 @@ OBJECT_NAMES = (
     "statusStrip",
     "searchField",
     "progressLine",
-    "monoLabel",
     "primaryButton",
     "secondaryButton",
     "linkButton",
@@ -169,14 +168,6 @@ def test_the_spec_packages_every_resource_file() -> None:
     datas_argument = re.search(r"datas=([^\n]*)", spec)
     assert datas_argument is not None, "Analysis has no datas argument at all"
     assert "RESOURCE_DATAS" in datas_argument.group(1)
-
-
-def test_chinese_and_monospace_fonts_each_have_one_family() -> None:
-    for scheme in theme.TOKENS_BY_SCHEME:
-        sheet = theme.load_stylesheet(scheme)
-        for selector, family in (("QWidget", "Microsoft YaHei UI"), ("#monoLabel", "Consolas")):
-            rule = re.search(rf"^{selector}\s*\{{([^}}]+)\}}", sheet, re.MULTILINE)
-            assert rule and f'font-family: "{family}";' in rule[1]
 
 
 def test_both_stylesheets_declare_the_same_placeholders() -> None:

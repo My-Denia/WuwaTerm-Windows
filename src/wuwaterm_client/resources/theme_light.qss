@@ -87,12 +87,6 @@ QDialog #pageTitle {
     color: @text-primary@;
 }
 
-#monoLabel {
-    font-family: @font-family-mono@;
-    font-size: @font-size-caption@;
-    color: @text-muted@;
-}
-
 #fieldError {
     font-size: @font-size-caption@;
     color: @danger@;
@@ -1275,6 +1269,10 @@ QSplitter::handle:hover {
 }
 
 /* 当前条目的原文/译文片段:放进下沉的小框,与正文区分开。 */
+#findingPair QLabel {
+    font-weight: 600;
+}
+
 #findingPair {
     background-color: @bg-sunken@;
     color: @text-primary@;

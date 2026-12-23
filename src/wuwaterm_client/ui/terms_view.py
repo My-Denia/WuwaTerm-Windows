@@ -43,7 +43,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -1087,8 +1087,7 @@ class TermsView(QWidget):
         self._rebuild_category_filter()
         self.table.setRowCount(len(result.matches))
         missing = strings.TERMS_MISSING_SURFACE
-        korean_font = self.table.font()
-        korean_font.setFamily(_KOREAN_FONT)
+        korean_font = QFont(_KOREAN_FONT)
         for row, match in enumerate(result.matches):
             values: tuple[str, ...] = (
                 match.zh,

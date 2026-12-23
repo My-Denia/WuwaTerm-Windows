@@ -710,8 +710,6 @@ class SettingsDialog(QDialog):
         self._detach_bootstrap_listener()
         if self._term_count_task is not None:
             self._term_count_task.cancel()
-        if self._dict_task is not None:
-            self._dict_task.remove_done_callback(self._finish_reconnect)
         self.deleteLater()
 
     def closeEvent(self, event) -> None:  # noqa: N802
@@ -1058,8 +1056,6 @@ class SettingsDialog(QDialog):
         self._term_count_task = asyncio.ensure_future(_load())
 
     def _on_bootstrap_progress(self, progress: BootstrapProgress) -> None:
-        if self._disposed:
-            return
         if self.core_settings is not None:
             self.core_settings.refresh_running()
         # Same live download readout as the first-run dialog: the latest

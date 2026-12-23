@@ -542,6 +542,28 @@ def test_dictionary_refresh_keeps_the_unavailable_card(qapp) -> None:
     assert view.empty_card.title_text != strings.EMPTY_TERMS_TITLE
 
 
+def test_localized_values_follow_zoom_and_detail_weight(qapp, preserve_theme, monkeypatch):
+    from wuwaterm_client import theme
+
+    monkeypatch.setattr(theme, "_zoom", theme._zoom)
+    theme.apply_theme(qapp, "light", zoom=100)
+    view, _service = _view(lambda request: httpx.Response(200, json=_body("今汐", "zh", [_match()])))
+    _select_mode(view, "zh")
+    view.show()
+    view.query_edit.setText("今汐")
+    _run_search(view)
+    initial = view.table.font().pointSizeF()
+    theme.apply_theme(qapp, "light", zoom=150)
+    qapp.processEvents()
+    table_font = view.table.font()
+    assert table_font.pointSizeF() > initial
+    for column in range(4):
+        assert view.table.item(0, column).font().resolve(table_font).pointSizeF() == table_font.pointSizeF()
+    for label in (view.detail_ja, view.detail_ko_label, view.detail_ko):
+        assert label.font().weight() == view.detail_zh.font().weight()
+    view.close()
+
+
 def test_detail_rows_are_labeled_and_copy_stays_pure(qapp) -> None:
     """今州 is valid Chinese AND Japanese: the rows must say which is which."""
     def reply(_request: httpx.Request) -> httpx.Response:
