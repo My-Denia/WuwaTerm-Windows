@@ -14,6 +14,7 @@ from ..config import app_data_dir, normalize_mirror_prefix
 from ..core_manager import _valid_revision_name
 
 
+STATE_ADOPTING = "adopting"
 STATE_UNREADY = "unready"
 STATE_DOWNLOADING = "downloading"
 STATE_BUILDING_TERMS = "building_terms"
@@ -69,7 +70,11 @@ class DictionarySnapshot:
 
     @property
     def preparing(self) -> bool:
-        return self.state in (STATE_DOWNLOADING, STATE_BUILDING_TERMS, STATE_BUILDING_KNOWLEDGE)
+        return self.state in (STATE_ADOPTING, STATE_DOWNLOADING, STATE_BUILDING_TERMS, STATE_BUILDING_KNOWLEDGE)
+
+    @property
+    def waiting_for_peer(self) -> bool:
+        return self.state == STATE_ERROR and self.error in BUSY_ERRORS
 
     @property
     def terms_ready(self) -> bool:

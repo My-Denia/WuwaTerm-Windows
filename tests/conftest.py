@@ -20,6 +20,16 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
+@pytest.fixture
+def preserve_theme(qapp, monkeypatch):
+    from wuwaterm_client import theme
+
+    previous_stylesheet = qapp.styleSheet()
+    monkeypatch.setattr(theme, "_preference", theme._preference)
+    yield
+    qapp.setStyleSheet(previous_stylesheet)
+
+
 def _parentless_windows() -> set:
     """Top-level widgets that nothing else will destroy.
 

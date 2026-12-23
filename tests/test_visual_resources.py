@@ -33,14 +33,6 @@ def qapp():
     yield app
 
 
-@pytest.fixture
-def preserve_theme(qapp, monkeypatch):
-    previous_stylesheet = qapp.styleSheet()
-    monkeypatch.setattr(theme, "_preference", theme._preference)
-    yield
-    qapp.setStyleSheet(previous_stylesheet)
-
-
 def _visible_color(image):
     """Choose an opaque stroke pixel rather than a transparent canvas pixel."""
     for y in range(image.height()):
