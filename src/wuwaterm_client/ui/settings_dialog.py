@@ -473,13 +473,13 @@ class SettingsDialog(QDialog):
         mirror_hint.setWordWrap(True)
 
         dictionary_layout.addLayout(dict_actions)
+        dictionary_layout.addWidget(self.dictionary_banner)
         dictionary_layout.addWidget(self.dictionary_progress)
         dictionary_layout.addLayout(dict_form)
         dictionary_layout.addWidget(mirror_label)
         dictionary_layout.addWidget(self.mirror_prefix_edit)
         dictionary_layout.addWidget(self.mirror_prefix_error)
         dictionary_layout.addWidget(mirror_hint)
-        dictionary_layout.addWidget(self.dictionary_banner)
 
         # -- appearance (page 0) -------------------------------------------
 
