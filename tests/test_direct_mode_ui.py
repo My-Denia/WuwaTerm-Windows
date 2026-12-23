@@ -669,9 +669,21 @@ def test_active_dictionary_update_uses_running_core_pin_and_one_click(
         feed.publish(old)
         assert "4.0.0" in window.global_banner.message_text
         managed_core.request_dictionary_update.assert_not_called()
+        banner = window.global_banner
+        banner.show_message("其他消息", "info")
+        banner._close_button.click()
+        feed.publish(old)
+        assert "4.0.0" in banner.message_text
+        banner._close_button.click()
+        feed.publish(old)
+        assert not banner.is_showing()
+        feed.publish(replace(old, state=STATE_ERROR))
+        assert "更新失败" in banner.message_text
 
         async def settle(*, on_status):
-            on_status(replace(old, state="downloading", updating=True))
+            downloading = replace(old, state="downloading", updating=True)
+            on_status(downloading)
+            assert "正在更新" in banner.message_text
             assert window.terms_view.search_button.isEnabled()
             on_status(replace(old, source_game_version="4.0.0", pinned_commit="a" * 40))
 

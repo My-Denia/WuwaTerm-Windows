@@ -319,6 +319,8 @@ class MainWindow(QMainWindow):
         # or an address that was refused - is true of all three, and while it
         # is showing it is the only thing on screen worth acting on.
         self.global_banner = Banner(self)
+        self._dismissed_dictionary_notices: set[tuple[str, bool]] = set()
+        self.global_banner.dismissed.connect(self._dismiss_dictionary_notice)
 
         # The same fact as a checklist, for the state where the client cannot
         # send anything at all. Drawn from configuration and the credential
@@ -1272,6 +1274,10 @@ class MainWindow(QMainWindow):
         self.endpoint_button.setToolTip(endpoint_status_text(base_url))
         self.endpoint_button.setAccessibleName(endpoint_status_text(base_url))
 
+    def _dismiss_dictionary_notice(self, key: tuple[str, bool] | None) -> None:
+        if key is not None:
+            self._dismissed_dictionary_notices.add(key)
+
     def _refresh_global_banner(self) -> None:
         """Show the standing "nothing will be sent" notice, or take it down."""
         if self.config.is_direct_mode:
@@ -1293,18 +1299,25 @@ class MainWindow(QMainWindow):
                 )
                 return
             if snap.terms_ready and (version := core_updates.session_runtime().dictionary_update_for(snap)):
+                failed = snap.state == STATE_ERROR
+                key = (version, failed)
+                if key in self._dismissed_dictionary_notices:
+                    self.global_banner.clear()
+                    return
                 if snap.preparing:
                     self.global_banner.show_message(
-                        f"正在更新到 {version} 词库，仍可查询当前词库。", error_presentation.SEVERITY_INFO
+                        f"正在更新到 {version} 词库，仍可查询当前词库。",
+                        error_presentation.SEVERITY_INFO,
+                        dismissal_key=key,
                     )
                 else:
-                    failed = snap.state == STATE_ERROR
                     self.global_banner.show_message(
                         f"更新失败，已保留当前词库。可重试更新到 {version}。" if failed
                         else f"官方词库 {version} 可用。更新期间仍可查词。",
                         error_presentation.SEVERITY_WARN if failed else error_presentation.SEVERITY_INFO,
                         actions=((strings.SETTINGS_DICTIONARY_UPDATE_BUTTON,
                                   lambda: self._finish_dictionary_setup(update_existing=True)),),
+                        dismissal_key=key,
                     )
                 return
             self.global_banner.clear()
@@ -1573,6 +1586,8 @@ class MainWindow(QMainWindow):
     def _finish_dictionary_setup(self, dialog: QDialog | None = None, *, update_existing: bool = False) -> None:
         bootstrap = self.dictionary_bootstrap
         client = self.api_client
+        if update_existing:
+            self._dismissed_dictionary_notices.clear()
         source = getattr(dialog, "pending_import", None)
         if bootstrap.is_updating() or (not update_existing and source is None and bootstrap.snapshot().terms_ready):
             return
@@ -1765,6 +1780,9 @@ class MainWindow(QMainWindow):
         llm_credential_signal = getattr(dialog, "llmCredentialChanged", None)
         if llm_credential_signal is not None:
             llm_credential_signal.connect(self._on_dialog_llm_credential_changed)
+        update_signal = getattr(dialog, "dictionaryUpdateRequested", None)
+        if update_signal is not None:
+            update_signal.connect(self._dismissed_dictionary_notices.clear)
         dictionary_signal = getattr(dialog, "dictionaryChanged", None)
         if dictionary_signal is not None:
             dictionary_signal.connect(self._on_dictionary_changed)
