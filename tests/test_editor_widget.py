@@ -11,6 +11,7 @@ U+FDD1 become a newline anywhere).
 from __future__ import annotations
 
 import pytest
+from PySide6.QtGui import QInputMethodEvent
 from PySide6.QtWidgets import QApplication
 
 from wuwaterm_client.ui.editor_widget import LosslessEditor
@@ -60,3 +61,16 @@ def test_ordinary_text_stays_displayable_and_round_trips(qapp, text: str) -> Non
     assert editor.can_display(text)
     editor.set_raw_text(text)
     assert editor.raw_text() == text
+
+
+def test_a_caret_and_its_composition_stay_with_their_paragraph_when_one_is_inserted_before_it(qapp) -> None:
+    # Both paragraphs start with "P": the shortest splice would cut the line after it.
+    editor = LosslessEditor()
+    editor.set_raw_text("P1 one.\n\nP4 four.")
+    cursor = editor.textCursor()
+    cursor.setPosition(editor.toPlainText().index("P4"))
+    editor.setTextCursor(cursor)
+    QApplication.sendEvent(editor, QInputMethodEvent("zhong", []))
+    editor.set_raw_text("P1 one.\n\nP2 two.\n\nP4 four.", keep_view=True)
+    assert editor.textCursor().position() == editor.toPlainText().index("P4")
+    assert editor.textCursor().block().layout().preeditAreaText() == "zhong"

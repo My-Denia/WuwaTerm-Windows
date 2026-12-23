@@ -468,6 +468,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             editor.compositionChanged.connect(self._on_composition_changed)
             editor.editRejected.connect(lambda: self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED))
             editor.cursorPositionChanged.connect(lambda e=editor: self._caret_moved(e))
+        # With scroll sync on, scrolling the source chooses the place in the translation too.
+        source_bar = self.source_edit.verticalScrollBar()
+        source_bar.actionTriggered.connect(
+            lambda _action: self.scroll_sync.is_enabled() and self.preview.linked_pane_scrolled(source_bar))
 
     def _build_review_commands(self) -> None:
         """The direction, review, cancel, alignment and report controls."""

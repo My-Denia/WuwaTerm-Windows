@@ -1014,9 +1014,11 @@ class TranslationPreview(QPlainTextEdit):
         if not editor.isReadOnly():
             editor.viewport().installEventFilter(self)
         editor.cursorPositionChanged.connect(self._return_to_editor)
-        self.verticalScrollBar().actionTriggered.connect(self._user_scrolled)
+        self.verticalScrollBar().actionTriggered.connect(
+            lambda _action: self._user_scrolled(self.verticalScrollBar()))
         # Between two drafts of one run the reader scrolls the editor itself.
-        editor.verticalScrollBar().actionTriggered.connect(self._user_scrolled)
+        editor.verticalScrollBar().actionTriggered.connect(
+            lambda _action: self._user_scrolled(editor.verticalScrollBar()))
         self.hide()
 
     def eventFilter(self, obj, event):
@@ -1041,9 +1043,21 @@ class TranslationPreview(QPlainTextEdit):
             self.editor.setFocus()
         event.accept()
 
-    def _user_scrolled(self):
-        bar = (self.editor if self.isHidden() else self).verticalScrollBar()
+    def _user_scrolled(self, bar):
         self._follow = bar.sliderPosition() >= bar.maximum()
+
+    def linked_pane_scrolled(self, bar):
+        """The reader scrolled a pane that scroll sync ties to the editor underneath."""
+        self._user_scrolled(bar)
+        QTimer.singleShot(0, self._show_editor_place)  # sync moves the editor after this signal
+
+    def _show_editor_place(self):
+        if self.isHidden():
+            return
+        top = top_position(self.editor) or 0
+        if top > self._span.selectionStart() - len(self._prefix):
+            top += self.document().characterCount() - self.editor.document().characterCount()
+        scroll_to_position(self, top)
 
     def display(self, text: str | None, start=0, end=0, *, prefix="", suffix=""):
         if text is None:

@@ -856,7 +856,8 @@ def test_reading_earlier_draft_lines_keeps_the_first_visible_text_across_pieces(
         view.close()
 
 
-def test_batch_fill_keeps_the_reading_place_between_drafts(qapp) -> None:
+@pytest.mark.parametrize("scrolled", ["translation", "source"])  # sync is on: either pane chooses the place
+def test_batch_fill_keeps_the_reading_place_between_drafts(qapp, scrolled: str) -> None:
     from PySide6.QtCore import QPoint
 
     def translated(piece: int) -> str:  # every word differs, so a line of text names its place
@@ -900,8 +901,8 @@ def test_batch_fill_keeps_the_reading_place_between_drafts(qapp) -> None:
     def shown():
         return view.preview if view.preview.isVisible() else view.target_edit
 
-    def top_text():
-        pane = shown()
+    def top_text(pane=None):
+        pane = shown() if pane is None else pane
         start = pane.cursorForPosition(QPoint(1, 1)).position()
         return pane.toPlainText()[start:start + 40]
 
@@ -935,10 +936,14 @@ def test_batch_fill_keeps_the_reading_place_between_drafts(qapp) -> None:
         await show_draft(second)
         assert draft_on_screen()
 
-        bar = view.preview.verticalScrollBar()
+        bar = (view.preview if scrolled == "translation" else view.source_edit).verticalScrollBar()
         bar.setSliderPosition(2)
-        qapp.processEvents()
+        for _ in range(3):
+            await asyncio.sleep(0)
+            qapp.processEvents()
         reading = top_text()
+        if scrolled == "source":  # the draft pane shows the place sync gave the editor under it
+            assert reading == top_text(view.target_edit)
         second.land.set()
         third = await next_request()
         assert top_text() == reading
