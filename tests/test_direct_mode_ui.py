@@ -1344,3 +1344,39 @@ def test_core_restore_is_offered_for_a_pending_only_choice(
         dialog.reject()
     finally:
         host.close()
+
+
+def test_closing_during_handshake_reaps_the_only_child(qapp, tmp_path, monkeypatch):
+    import sys
+
+    from wuwaterm_client import core_manager
+
+    # A silent child keeps the handshake pending well past the close.
+    command = (sys.executable, "-c", "import sys; sys.stdin.buffer.read()")
+    monkeypatch.setattr(core_manager, "managed_core_command", lambda: command)
+    launches = []
+    spawn = core_manager.CoreManager._spawn
+
+    async def capture(manager, argv):
+        await spawn(manager, argv)
+        launches.append(manager._process)
+
+    monkeypatch.setattr(core_manager.CoreManager, "_spawn", capture)
+
+    async def exercise():
+        remote = await MainWindow.launch(ClientConfig(mode=MODE_REMOTE))
+        remote.close()
+        await remote.drain_closing_clients()
+        assert not launches
+        window = await MainWindow.launch(ClientConfig(), data_dir=tmp_path)
+        manager = window.api_client.manager
+        try:
+            await asyncio.wait_for(manager.first_spawn.wait(), timeout=5)
+            assert manager.running and manager.handshake is None
+        finally:
+            window.close()
+            await asyncio.wait_for(window.drain_closing_clients(), timeout=5)
+        assert len(launches) == 1 and launches[0].returncode is not None
+        assert not manager.running
+
+    asyncio.run(exercise())

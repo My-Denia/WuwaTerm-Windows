@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import strings
-from ..api import SUPPORTED_API_VERSIONS, ApiClient, MetaResult
+from ..api import SUPPORTED_API_VERSIONS, ApiClient, DesktopTransport, MetaResult
 from ..config import (
     DEFAULT_LLM_PROVIDER_PRESET,
     LLM_PROVIDER_PRESETS,
@@ -165,8 +165,8 @@ async def _default_test_llm_connection(
         async with httpx.AsyncClient(
             timeout=15.0,
             follow_redirects=False,
-            verify=True,
-            transport=_test_transport,
+            trust_env=False,
+            transport=_test_transport if _test_transport is not None else DesktopTransport(),
         ) as client:
             response = await client.get(f"{root}/models", headers=headers)
             if response.status_code == 200:

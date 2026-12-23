@@ -29,7 +29,6 @@ async def _self_check() -> None:
     from pathlib import Path
 
     from . import segmentation, structure
-    from .client_factory import create_dictionary_service
     from .core_manager import CORE_EXECUTABLE_ENV
     from .core_updates import isolate
     from .managed_client import ManagedClient
@@ -45,8 +44,7 @@ async def _self_check() -> None:
     structure.verify_native_structure_check()
     with tempfile.TemporaryDirectory() as data:
         config = ClientConfig()
-        service = create_dictionary_service(config, data_dir=Path(data))
-        window = MainWindow(config, dictionary_bootstrap=service)
+        window = await MainWindow.launch(config, data_dir=Path(data))
         client = window.api_client
         try:
             if getattr(sys, "frozen", False) and not isinstance(client, ManagedClient):
@@ -89,9 +87,7 @@ def run(argv: list[str] | None = None) -> int:
     # 己写的字全部来自 strings.py,与它无关。
     i18n.install_qt_translations(app)
 
-    # 只读一次配置,而且只为了取外观偏好:主窗口有它自己的配置生命周期,这里
-    # 不介入。样式在构造主窗口之前下发,窗口第一次显示就是最终外观,不会先闪
-    # 一下无样式。
+    # The theme and early Core launch use the same configuration snapshot.
     preferences = ClientConfig.load()
     theme.apply_theme(app, preferences.appearance, zoom=preferences.zoom_percent)
     # 跟随系统是默认值,所以热切换在默认路径上就要工作;固定亮/暗时这个回调
@@ -108,13 +104,15 @@ def run(argv: list[str] | None = None) -> int:
         closed = asyncio.Event()
         app.lastWindowClosed.connect(closed.set)
         app.aboutToQuit.connect(closed.set)
-        window = MainWindow()
-        window.show()
-        await closed.wait()
-        if not window._closed:
-            # A forced Qt exit can skip closeEvent. Keep recovery drafts.
-            window._schedule_client_close(window.api_client)
-        await window.drain_closing_clients()
+        window = await MainWindow.launch(preferences)
+        try:
+            window.show()
+            await closed.wait()
+        finally:
+            if not window._closed:
+                # A forced Qt exit can skip closeEvent. Keep recovery drafts.
+                window._schedule_client_close(window.api_client)
+            await window.drain_closing_clients()
 
     with loop:
         if self_check:

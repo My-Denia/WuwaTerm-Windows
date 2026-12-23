@@ -13,10 +13,13 @@ import hashlib
 import json
 import math
 import re
+import ssl
+import threading
 from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Callable
 
+import certifi
 import httpx
 
 from .config import ClientConfig, usable_base_url
@@ -509,6 +512,52 @@ async def _read_stream(response: httpx.Response, length: int, preview: Preview) 
     raise ClientError(ERROR_OFFLINE)
 
 
+_tls_lock = threading.Lock()
+_tls_context: ssl.SSLContext | None = None
+
+
+def _verified_context() -> ssl.SSLContext:
+    # Only the immutable trust configuration is shared, never connections
+    # or credentials. Concurrent first requests may use different event loops.
+    global _tls_context
+    with _tls_lock:
+        if _tls_context is None:
+            _tls_context = ssl.create_default_context(cafile=certifi.where())
+        return _tls_context
+
+
+class DesktopTransport(httpx.AsyncBaseTransport):
+    """Choose a pool by the actual request scheme, including after address edits."""
+
+    def __init__(self) -> None:
+        self._pools: dict[str, httpx.AsyncHTTPTransport] = {}
+        self._closed = False
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        scheme = request.url.scheme
+        if scheme not in self._pools:
+            # HTTPX requires a context even for a plaintext pool. Leave its
+            # trust store empty and its verification requirements intact.
+            try:
+                context = (
+                    ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT) if scheme == "http"
+                    else await asyncio.to_thread(_verified_context)
+                )
+            except OSError as exc:
+                raise httpx.ConnectError("Cannot load trusted certificates", request=request) from exc
+            if self._closed:
+                raise httpx.TransportError("Transport closed", request=request)
+            if scheme not in self._pools:
+                self._pools[scheme] = httpx.AsyncHTTPTransport(verify=context, trust_env=False)
+        return await self._pools[scheme].handle_async_request(request)
+
+    async def aclose(self) -> None:
+        self._closed = True
+        for pool in self._pools.values():
+            await pool.aclose()
+        self._pools.clear()
+
+
 class ApiClient:
     """Bearer-authenticated async client for the wuwaterm HTTP API.
 
@@ -565,10 +614,8 @@ class ApiClient:
             # of this object that sends the device token anywhere.
             base_url=base_url if base_url is not None else "",
             timeout=timeout,
-            transport=_test_transport,
-            # Configure certificate and hostname verification on the normal
-            # transport. The private test seam supplies its own transport.
-            verify=True,
+            transport=_test_transport if _test_transport is not None else DesktopTransport(),
+            follow_redirects=False,
             # httpx trusts HTTP_PROXY by default, so a machine with a proxy
             # configured and no NO_PROXY entry for the configured host would
             # send every request - bearer credential included - to that proxy
