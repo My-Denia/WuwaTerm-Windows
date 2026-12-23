@@ -479,14 +479,30 @@ def test_hot_switch_between_direct_and_remote_closes_old_client_and_clears_all_f
     asyncio.run(scenario())
 
 
-def test_dictionary_guidance_only_replaces_the_generic_source_error() -> None:
+def test_dictionary_guidance_only_attributes_explicit_network_errors_to_connectivity() -> None:
     generic = "DataSourceError: local data operation failed"
     snapshot = DictionarySnapshot(state=STATE_ERROR, error=generic, terms_db=Path("terms.db"))
     assert describe_dictionary_snapshot(snapshot) == strings.DICTIONARY_STATE_ERROR_KEEPING_ACTIVE.format(
         error=strings.DICTIONARY_SOURCE_RETRY
     )
-    detail = "DataSourceError: checksum mismatch"
-    assert detail in describe_dictionary_snapshot(DictionarySnapshot(state=STATE_ERROR, error=detail))
+    assert "网络" not in describe_dictionary_snapshot(snapshot)
+    first_run = describe_dictionary_snapshot(DictionarySnapshot(state=STATE_ERROR, error=generic))
+    assert "重试" in first_run and "网络" not in first_run and "当前词库" not in first_run
+    for label in ("download timed out", "could not connect to the download server", "download failed with HTTP 503"):
+        message = describe_dictionary_snapshot(
+            DictionarySnapshot(state=STATE_ERROR, error=f"DataSourceError: {label} (README.md)")
+        )
+        assert "网络" in message
+    validation = DictionarySnapshot(state=STATE_ERROR, error="DataSourceError: downloaded data failed validation")
+    assert "网络" not in describe_dictionary_snapshot(validation)
+    for detail in ("another instance is writing the local data directory", "another local data write is in progress"):
+        message = describe_dictionary_snapshot(DictionarySnapshot(state=STATE_ERROR, error=detail))
+        assert "另一个 WuwaTerm 窗口正在更新词库" in message and detail not in message
+    unknown = DictionarySnapshot(state=STATE_ERROR, error="write failed (文件夹)")
+    assert describe_dictionary_snapshot(unknown) == first_run
+    assert "磁盘空间" in first_run and "文件夹权限" in first_run
+    local = DictionarySnapshot(state=STATE_ERROR, error=strings.ERROR_MSG_UNSUPPORTED_CORE)
+    assert strings.ERROR_MSG_UNSUPPORTED_CORE in describe_dictionary_snapshot(local)
 
 
 def test_knowledge_build_failure_keeps_direct_terms_usable(
@@ -644,6 +660,68 @@ def test_default_llm_connection_tester_validates_models_list_honestly(monkeypatc
             assert not outcome.ok
 
     asyncio.run(probe_proxy())
+
+
+def test_active_dictionary_update_uses_running_core_pin_and_one_click(
+    qapp, tmp_path, monkeypatch, managed_core, memory_vault
+):
+    from dataclasses import replace
+
+    from PySide6.QtWidgets import QPushButton
+
+    from wuwaterm_client import core_updates
+
+    runtime = core_updates.RuntimeChoice(tmp_path / "wuwaterm-core.exe", "1.0.0", "selected")
+    (tmp_path / "core-manifest.json").write_text(json.dumps({
+        "version": runtime.version, "platform": "windows-x64", "entrypoint": runtime.executable.name,
+        "api_protocol": {}, "data_contract": {"game_version": "4.0.0", "data_commit": "a" * 40},
+    }), encoding="utf-8")
+    monkeypatch.setattr(core_updates, "session_runtime", lambda: runtime)
+    feed = ManagedDictionary(data_dir=tmp_path)
+    window = MainWindow(ClientConfig(), dictionary_bootstrap=feed)
+    old = replace(_READY, source_game_version="3.8.0", pinned_commit="b" * 40)
+    managed_core.data_status = old
+    try:
+        feed.publish(old)
+        assert "4.0.0" in window.global_banner.message_text
+        managed_core.request_dictionary_update.assert_not_called()
+        banner = window.global_banner
+        banner.show_message("其他消息", "info")
+        banner._close_button.click()
+        feed.publish(old)
+        assert "4.0.0" in banner.message_text
+        banner._close_button.click()
+        feed.publish(old)
+        assert not banner.is_showing()
+        feed.publish(replace(old, state=STATE_ERROR))
+        assert "更新失败" in banner.message_text
+        assert banner.message_text == describe_dictionary_snapshot(feed.snapshot())
+
+        async def settle(*, on_status):
+            downloading = replace(old, state="downloading", updating=True)
+            on_status(downloading)
+            assert "正在更新" in banner.message_text
+            assert window.terms_view.search_button.isEnabled()
+            on_status(replace(old, source_game_version="4.0.0", pinned_commit="a" * 40))
+
+        async def update():
+            managed_core.wait_until_data_settles = settle
+            button = next(b for b in window.global_banner.findChildren(QPushButton)
+                          if b.text() == strings.SETTINGS_DICTIONARY_UPDATE_BUTTON)
+            button.click()
+            await window._bootstrap_task
+
+        asyncio.run(update())
+        managed_core.request_dictionary_update.assert_awaited_once_with(
+            force=False, base_url_prefix=None, protected_revisions=None
+        )
+        assert not window.global_banner.is_showing()
+        feed.publish(replace(old, source_game_version="4.0.0"))
+        assert "4.0.0" in window.global_banner.message_text
+        feed.publish(replace(old, source_game_version="4.1.0"))
+        assert not window.global_banner.is_showing()
+    finally:
+        window.close()
 
 
 def test_direct_mode_missing_dictionary_guides_to_local_dictionary_and_refreshes_on_ready(

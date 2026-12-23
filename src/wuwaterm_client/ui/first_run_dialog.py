@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -257,6 +258,33 @@ async def _default_test_llm_connection(
         )
 
 
+def _dictionary_failure_detail(error: str | None) -> str:
+    # The managed endpoint supplies Core's fixed labels, optionally suffixed
+    # with a resource name. Do not infer connectivity from a generic failure.
+    if error in (
+        strings.DICTIONARY_CORE_DISCONNECTED,
+        strings.DICTIONARY_DIRECT_REQUIRED,
+        strings.ERROR_MSG_UNSUPPORTED_CORE,
+    ):
+        return error
+    if error in ("another instance is writing the local data directory", "another local data write is in progress"):
+        return strings.DICTIONARY_BUSY_RETRY
+    label = (error or "").partition(" (")[0]
+    if label in {
+        "DataSourceError: download timed out",
+        "DataSourceError: could not connect to the download server",
+        "DataSourceError: download failed with an HTTP error",
+    }:
+        return strings.DICTIONARY_NETWORK_RETRY
+    if match := re.fullmatch(r"DataSourceError: download failed with HTTP ([1-5][0-9]{2})", label):
+        return strings.DICTIONARY_HTTP_RETRY.format(status=match[1])
+    if label == "DataSourceError: downloaded data failed validation":
+        return strings.DICTIONARY_VALIDATION_RETRY
+    if label == "DataSourceError: download was interrupted":
+        return strings.DICTIONARY_DOWNLOAD_INTERRUPTED
+    return strings.DICTIONARY_SOURCE_RETRY
+
+
 def describe_dictionary_snapshot(
     snapshot: DictionarySnapshot, download_detail: str = ""
 ) -> str:
@@ -279,9 +307,7 @@ def describe_dictionary_snapshot(
     if snapshot.state == STATE_READY_TERMS_ONLY:
         return strings.DICTIONARY_STATE_READY_TERMS_ONLY
     if snapshot.state == STATE_ERROR:
-        error = snapshot.error or strings.STATUS_UNKNOWN_VALUE
-        if error == "DataSourceError: local data operation failed":
-            error = strings.DICTIONARY_SOURCE_RETRY
+        error = _dictionary_failure_detail(snapshot.error)
         if snapshot.terms_ready:
             return strings.DICTIONARY_STATE_ERROR_KEEPING_ACTIVE.format(error=error)
         return strings.DICTIONARY_STATE_ERROR.format(error=error)

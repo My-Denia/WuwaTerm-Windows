@@ -47,6 +47,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from functools import cached_property
 from http.client import IncompleteRead
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -67,7 +68,7 @@ from .core_bundle import (
     stage_release,
 )
 from .core_manager import CORE_EXECUTABLE_ENV, LOCAL_CONTROL_VERSION
-from .services.dictionary_bootstrap import read_active_snapshot
+from .services.dictionary_bootstrap import DictionarySnapshot, read_active_snapshot
 
 REPOSITORY = "My-Denia/WuwaTerm"
 RELEASES_URL = f"https://api.github.com/repos/{REPOSITORY}/releases?per_page=100"
@@ -599,6 +600,46 @@ class RuntimeChoice:
     fallback_from: str | None = None
     # False when the trial outcome could not be written to the record.
     recorded: bool = True
+
+    @cached_property
+    def _dictionary_target(self) -> tuple[str, str] | None:
+        # Only the running Core decides which data a normal update fetches.
+        if self.origin == "source":
+            from wuwaterm.constants import get_source_profile
+
+            try:
+                profile = get_source_profile()
+            except ValueError:
+                return None
+            if not profile.expected_game_version:
+                return None
+            return profile.expected_game_version, profile.pinned_commit
+        if self.executable is None:
+            return None
+        identity = read_identity(self.executable.parent)
+        if identity is None:
+            return None
+        version = identity.data_contract.get("game_version")
+        commit = identity.data_contract.get("data_commit")
+        if isinstance(version, str) and isinstance(commit, str) and commit:
+            return version, commit
+        return None
+
+    def dictionary_update_for(self, snapshot: DictionarySnapshot) -> str | None:
+        if not snapshot.terms_ready or not self._dictionary_target:
+            return None
+        version, commit = self._dictionary_target
+        if snapshot.pinned_commit == commit or not _VERSION.fullmatch(version):
+            return None
+        current = snapshot.source_game_version
+        if current and _VERSION.fullmatch(current):
+            if _version_key(current) > _version_key(version):
+                return None
+            if not snapshot.pinned_commit and current == version:
+                return None
+        elif not snapshot.pinned_commit:
+            return None
+        return version
 
 
 _runtime_choice: RuntimeChoice | None = None
