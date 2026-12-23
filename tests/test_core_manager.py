@@ -127,6 +127,10 @@ def test_core_manager_launch_contract_and_failure_cleanup(tmp_path, monkeypatch)
     ):
         manager, error = asyncio.run(attempt(mode))
         assert isinstance(error, expected), (mode, error)
+        if mode == "ok":
+            # A venv launcher PID mismatch must not pass as the expected
+            # connection refusal after a successful handshake.
+            assert "health probe" in str(error)
         # Every failure leaves no child behind and no half-running manager.
         assert not manager.running
         assert manager.exit_code is not None
@@ -148,9 +152,24 @@ def test_core_manager_launch_contract_and_failure_cleanup(tmp_path, monkeypatch)
     assert argv[argv.index("--host") + 1] == "127.0.0.1"
     # The manager creates the data directory and writes nothing else in it.
     assert [entry.name for entry in data_dir.iterdir()] == []
-    # No orphan: the stand-in process is gone.
-    with pytest.raises(OSError):
-        os.kill(document["pid"], 0)
+    # A failed launch must leave no running child. Windows can retain
+    # the process object after exit, and signal 0 is CTRL_C_EVENT, not a liveness probe.
+    pid = document["pid"]
+    if os.name == "nt":
+        import _winapi
+
+        try:
+            handle = _winapi.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        except OSError as exc:
+            assert exc.winerror == 87  # ERROR_INVALID_PARAMETER: PID no longer exists
+        else:
+            try:
+                assert _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0
+            finally:
+                _winapi.CloseHandle(handle)
+    else:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
 
 
 def test_exit_after_final_probe_is_not_a_successful_start(tmp_path, monkeypatch):

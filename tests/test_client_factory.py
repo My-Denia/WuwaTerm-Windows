@@ -7,13 +7,13 @@ from pathlib import Path
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.client_factory import client_mode, create_api_client
 from wuwaterm_client.config import ClientConfig, config_path
-from wuwaterm_client.local_core_client import LocalCoreClient
+from wuwaterm_client.managed_client import ManagedClient
 
 
 def test_a_new_configuration_is_direct() -> None:
     config = ClientConfig()
     assert client_mode(config) == "direct"
-    assert isinstance(create_api_client(config), LocalCoreClient)
+    assert isinstance(create_api_client(config), ManagedClient)
 
 
 def test_remote_mode_gets_the_http_client() -> None:

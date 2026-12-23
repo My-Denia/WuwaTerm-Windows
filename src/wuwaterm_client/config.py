@@ -554,7 +554,7 @@ class ClientConfig:
 
     @property
     def is_direct_mode(self) -> bool:
-        """Whether this configuration selects the embedded local Core engine."""
+        """Whether this configuration selects the managed local Core process."""
         return self.mode != MODE_REMOTE
 
     @property

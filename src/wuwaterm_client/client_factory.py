@@ -1,25 +1,17 @@
-"""Choose remote HTTP, bundled managed Core, or source-mode direct execution."""
+"""Choose remote HTTP or a managed local Core."""
 
 from __future__ import annotations
 
-import os
-import sys
-
 from .api import ApiClient
 from .config import MODE_DIRECT, MODE_REMOTE, ClientConfig
-from .core_manager import CORE_EXECUTABLE_ENV
-from .local_core_client import LocalCoreClient
 from .managed_client import ManagedClient, ManagedDictionary
-from .services.dictionary_bootstrap import DictionaryBootstrapService
 
-DirectClient = LocalCoreClient | ManagedClient
-Client = ApiClient | DirectClient
+DirectClient = ManagedClient
+Client = ApiClient | ManagedClient
 
 
-def create_dictionary_service(config: ClientConfig, *, data_dir=None):
-    managed = getattr(sys, "frozen", False) or os.environ.get(CORE_EXECUTABLE_ENV, "").strip()
-    service = ManagedDictionary if managed else DictionaryBootstrapService
-    return service(data_dir=data_dir, base_url_prefix=config.dictionary_mirror_prefix)
+def create_dictionary_service(config: ClientConfig, *, data_dir=None) -> ManagedDictionary:
+    return ManagedDictionary(data_dir=data_dir, base_url_prefix=config.dictionary_mirror_prefix)
 
 
 def client_mode(config: ClientConfig) -> str:
@@ -35,13 +27,11 @@ def client_mode(config: ClientConfig) -> str:
 def create_api_client(
     config: ClientConfig,
     *,
-    bootstrap: DictionaryBootstrapService | None = None,
+    bootstrap: ManagedDictionary | None = None,
 ) -> Client:
     """Build the client for ``config`` - the only constructor a view needs."""
     if client_mode(config) == MODE_REMOTE:
         return ApiClient.from_config(config)
     if bootstrap is None:
         bootstrap = create_dictionary_service(config)
-    if isinstance(bootstrap, ManagedDictionary):
-        return ManagedClient(config, bootstrap)
-    return LocalCoreClient.from_config(config, bootstrap=bootstrap)
+    return ManagedClient(config, bootstrap)

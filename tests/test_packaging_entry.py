@@ -52,7 +52,6 @@ def test_workbench_with_extracted_core(tmp_path, monkeypatch):
 
     import qasync
     from PySide6.QtWidgets import QApplication
-    from test_dictionary_bootstrap import _write_minimal_terms_db
 
     from wuwaterm_client.config import ClientConfig
     from wuwaterm_client.errors import ERROR_LLM_UNAVAILABLE, ClientError
@@ -158,3 +157,33 @@ def test_workbench_with_extracted_core(tmp_path, monkeypatch):
 
     with qasync.QEventLoop(app) as loop:
         loop.run_until_complete(asyncio.wait_for(exercise(), timeout=120))
+
+
+def _write_minimal_terms_db(path: Path) -> None:
+    import sqlite3
+
+    from wuwaterm.db import SCHEMA, SCHEMA_VERSION
+
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(SCHEMA)
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES ('schema_version', ?)",
+            (SCHEMA_VERSION,),
+        )
+        conn.execute(
+            "INSERT INTO terms(category, source_file, source_id, text_key, zh, en, "
+            "zh_norm, en_norm, pinyin, pinyin_abbrev, priority) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "test", "min.json", "1", "k1", "测试", "test",
+                "测试", "test", "ce shi", "cs", 0,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO term_localizations(term_id, lang, surface, normalized) "
+            "VALUES (1, 'ja', 'テスト', 'テスト')"
+        )
+        conn.commit()
+    finally:
+        conn.close()

@@ -22,9 +22,11 @@ dependencies = [
   "httpx>=0.27,<1",
   "keyring>=25,<26",
   "qasync>=0.27,<1",
-  # The embedded shared Core builds its pinyin lookup columns when direct
-  # mode creates terms.db on the owner's machine; without it a first-run
-  # build fails halfway through.
+  # Source installs run the verified Core wheel with its api and build
+  # dependencies. The frozen GUI starts the standalone runtime instead.
+  "anyio>=4,<5",
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.30,<1",
   "pypinyin>=0.54,<1",
 ]
 
