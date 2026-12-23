@@ -143,13 +143,13 @@ def test_the_report_matches_the_web_renderer_line_for_line(contract_source) -> N
     program = """
       import { readFileSync } from 'node:fs';
       import { msg } from './lib/messages.ts';
-      const { md, review, choiceReasons, comparisonReasons } = msg('zh');
+      const { md, review, choiceReasons, comparisonReasons, summary } = msg('zh');
       import { isMarkdownReportExport, renderMarkdownReport } from './lib/markdown-report.ts';
       import { compareReports, reconcileChoices } from './lib/manuscript.js';
       const { data, long, reason, heads } = JSON.parse(readFileSync(0, 'utf8'));
       const strip = c => Object.fromEntries(Object.entries(c).map(([k, v]) => [k, v.map(x => ({ mention: x.mention, code: x.code }))]));
       process.stdout.write(JSON.stringify({
-        md, verdicts: review.verdicts, choiceReasons, comparisonReasons,
+        md, verdicts: review.verdicts, reasons: review.reasons, choiceReasons, comparisonReasons, summary,
         markdown: renderMarkdownReport({ ...data, segmentTerms: data.segment_terms }, 'zh'),
         long: renderMarkdownReport({ ...long, segmentTerms: long.segment_terms }, 'zh'),
         reason: renderMarkdownReport({ ...reason, segmentTerms: reason.segment_terms }, 'zh'),
@@ -164,9 +164,10 @@ def test_the_report_matches_the_web_renderer_line_for_line(contract_source) -> N
     web = json.loads(result.stdout)
     md = {**mdr.MD, "semanticCategories": mdr.SEMANTIC_CATEGORIES,
           "semanticConfidences": mdr.SEMANTIC_CONFIDENCES, "semanticStatuses": mdr.SEMANTIC_STATUSES}
-    for key, desktop in (("md", md), ("verdicts", mdr.VERDICTS),
+    for key, desktop in (("md", md), ("verdicts", mdr.VERDICTS), ("reasons", mdr.NOT_EVALUATED_REASONS),
                          ("choiceReasons", mdr.CHOICE_REASONS), ("comparisonReasons", mdr.COMPARISON_REASONS)):
         assert web[key] == {name: desktop[name] for name in web[key]}
+    assert mdr.SUMMARY == {name: web["summary"][name] for name in mdr.SUMMARY}
     for rendered, theirs in ((mdr.render(data), web["markdown"]), (mdr.render(long), web["long"]),
                              (mdr.render(reason), web["reason"])):
         assert rendered == theirs
@@ -236,7 +237,7 @@ def test_an_exported_report_is_recognized_by_its_first_line_as_on_the_web() -> N
 
 
 @pytest.mark.parametrize("reason,expected", list(mdr.NOT_EVALUATED_REASONS.items()))
-def test_markdown_report_renders_all_five_not_evaluated_reasons(reason: str, expected: str) -> None:
+def test_markdown_report_renders_all_not_evaluated_reasons(reason: str, expected: str) -> None:
     data = sample()
     item = finding("乙术", 0, "not_evaluated", None, [])
     item["reason"] = reason

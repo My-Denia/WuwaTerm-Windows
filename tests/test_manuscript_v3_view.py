@@ -179,6 +179,7 @@ def test_reopening_restores_choices_marks_and_position_and_one_probe_confirms_ev
         choose(view, 1, 0)
         await review(view)
         select_segment(view, 0)
+        assert strings.MANUSCRIPT_VERDICT_VERIFIED not in view.segment_list.item(0).toolTip()
         view.finish_button.click()
         select_segment(view, 2)
         assert strings.MANUSCRIPT_SEGMENT_FINISHED_MARK in view.segment_list.item(0).text()
@@ -794,7 +795,7 @@ def test_opening_another_long_manuscript_lists_its_segments_and_marks_the_one_se
         assert len(pairs) == count
         assert [view.segment_list.item(row).text() for row in range(view.segment_list.count())] == [
             strings.MANUSCRIPT_SEGMENT_ITEM.format(
-                number=pair.index + 1, status=view._segment_row_status(pair, records),
+                number=pair.index + 1, status=view._segment_row_status(pair, records, view._segment_status(pair)),
                 source=pair.source.core_end - pair.source.core_start,
                 target=pair.target.core_end - pair.target.core_start) for pair in pairs]
         row = view.segment_list.currentRow()

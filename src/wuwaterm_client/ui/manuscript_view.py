@@ -2238,15 +2238,17 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             seg_rows = []
             for pair in pairs:
                 target_info = self._controller.target_info_for(pair)
+                status = self._segment_status(pair)
                 seg_rows.append(
                     ReviewRow(
                         text=strings.MANUSCRIPT_SEGMENT_ITEM.format(
                             number=pair.index + 1,
-                            status=self._segment_row_status(pair, records),
+                            status=self._segment_row_status(pair, records, status),
                             source=pair.source.core_end - pair.source.core_start,
                             target=pair.target.core_end - pair.target.core_start,
                         ),
-                        state=review_states.for_segment(self._segment_status(pair)),
+                        state=review_states.for_segment(status),
+                        state_label=strings.MANUSCRIPT_SEGMENT_STATUS[status],
                         tooltip=tr.format_target_reasons(target_info) if target_info is not None else "",
                     )
                 )
@@ -2262,9 +2264,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._select_cores(pair)
         self._render_segment(pair)
 
-    def _segment_row_status(self, pair, records: list | None) -> str:
+    def _segment_row_status(self, pair, records: list | None, state: str) -> str:
         """The row's state, its finished mark and its choices, in words."""
-        status = strings.MANUSCRIPT_SEGMENT_STATUS[self._segment_status(pair)]
+        status = strings.MANUSCRIPT_SEGMENT_STATUS[state]
         if pair.hard_cut:
             status += strings.MANUSCRIPT_SEGMENT_HARD_CUT
         target_info = self._controller.target_info_for(pair)

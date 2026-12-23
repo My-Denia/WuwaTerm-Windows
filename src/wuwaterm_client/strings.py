@@ -86,7 +86,7 @@ PAGE_TITLE_TERMS = "术语查词"
 PAGE_TITLE_TRANSLATE = "文本翻译"
 
 # -- Local manuscript workbench -----------------------------------------
-MANUSCRIPT_REVIEW = "检查术语"
+MANUSCRIPT_REVIEW = "检查译文"
 MANUSCRIPT_NEW = "新稿"
 MANUSCRIPT_OPEN = "打开稿件"
 MANUSCRIPT_SAVE = "保存稿件"
@@ -376,7 +376,7 @@ REASON_LABEL_LOW_SCORE = "低相关"
 
 # -- Status tab -----------------------------------------------------
 
-STATUS_TAB_TITLE = "服务状态"
+STATUS_TAB_TITLE = "服务诊断"
 STATUS_SERVICE_VERSION_LABEL = "服务版本"
 STATUS_DATA_PROFILE_LABEL = "数据档位"
 STATUS_DATA_COMMIT_LABEL = "数据提交号"
@@ -678,8 +678,8 @@ MANUSCRIPT_TRACK_SEMANTIC = "AI 检查 {count}"
 MANUSCRIPT_TRACK_SEGMENTS = "段落 {count}"
 MANUSCRIPT_PANEL_TITLE = "检查与资料"
 MANUSCRIPT_TERMS_NOTE = "比对官方术语，不调用模型。"
-MANUSCRIPT_HINT_START = "填好原文和译文，点「检查术语」（Ctrl+Shift+R）。"
-MANUSCRIPT_HINT_UNCONFIGURED = "可以先编辑和保存稿件。要检查术语，请在设置中连接服务器。"
+MANUSCRIPT_HINT_START = "填好原文和译文，点「检查译文」（Ctrl+Shift+R）。"
+MANUSCRIPT_HINT_UNCONFIGURED = "可以先编辑和保存稿件。要检查译文，请在设置中连接服务器。"
 MANUSCRIPT_SEMANTIC_NOTE = "模型给出，可能有误。"
 MANUSCRIPT_SEMANTIC_EXPERIMENTAL = "实验性"
 MANUSCRIPT_USE_PRECEDENTS = "翻译和检查时沿用前面段落的译名和你的处理"
@@ -708,11 +708,11 @@ MANUSCRIPT_CATEGORY = {
     "term_sense": "词义可能用错",
 }
 MANUSCRIPT_CONFIDENCE = {
-    "high": "模型自评把握较高",
-    "medium": "模型自评把握一般",
-    "low": "模型自评把握较低",
+    "high": "模型自评置信度：高",
+    "medium": "模型自评置信度：中",
+    "low": "模型自评置信度：低",
 }
-MANUSCRIPT_CONFIDENCE_NOTE = "把握程度是模型的自评，未经校准。"
+MANUSCRIPT_CONFIDENCE_NOTE = "置信度由模型自评，未经校准。"
 MANUSCRIPT_ISSUE_STATE = {
     "pending": "待处理",
     "needs_reconfirm": "需重新确认",
@@ -774,7 +774,7 @@ MANUSCRIPT_SEGMENT_HINT = {
     "unpaired_target": "译文多出一段，在原文里没有对应，可能是增译。这是确定性提示，没有调用模型。",
     "hard_cut": "此处为强制切分，边界附近可能误判。",
     "failed": "这一段的请求没有完成，继续检查时会重试。",
-    "saved": "点「检查术语」。内容和词库版本没变时，沿用已保存的结果。",
+    "saved": "点「检查译文」。内容和词库版本没变时，沿用已保存的结果。",
     "stale": "词库、段落对应或术语选择有变，请重新检查。",
     "finished_recheck": "这一段已标记完成，结果需重新检查。",
     "not_reviewed": "模型这次的输出无法使用，这一段没有检查；继续检查时会重试。",
@@ -810,7 +810,7 @@ RECOVERY_DISCARD_BUTTON = "丢弃"
 RECOVERY_RESTORED_STATUS = "已恢复上次未保存的草稿。请检查后再保存或继续处理。"
 MANUSCRIPT_TRANSLATE_ONLY_BLANK = "只翻译空白的译文或尚未翻译的段落，不会覆盖已有译文。"
 MANUSCRIPT_TRANSLATE_CHANGED = "翻译期间正文已更改，没有写入译文。"
-MANUSCRIPT_SHORTCUTS = "快捷键：F8 / Shift+F8 下一条/上一条，Ctrl+Enter 采纳，Ctrl+Shift+E 调整，Ctrl+Shift+I 忽略，Ctrl+Shift+R 检查术语，Ctrl+Shift+T 翻译；按 F1 查看全部快捷键。"
+MANUSCRIPT_SHORTCUTS = "快捷键：F8 / Shift+F8 下一条/上一条，Ctrl+Enter 采纳，Ctrl+Shift+E 调整，Ctrl+Shift+I 忽略，Ctrl+Shift+R 检查译文，Ctrl+Shift+T 翻译；按 F1 查看全部快捷键。"
 
 
 # -- N2 file continuity --
@@ -868,9 +868,9 @@ RECENT_FILE_MISSING = "文件已不存在，无法打开：{name}"
 
 
 # -- Long manuscripts: resumable segment term review (manuscript v3 to v5) --
-MANUSCRIPT_SAVED_REPORT = "已载入 {count} 条旧结果。点「检查术语」确认词库版本。"
+MANUSCRIPT_SAVED_REPORT = "已载入 {count} 条旧结果。点「检查译文」确认词库版本。"
 MANUSCRIPT_REPORT_RECHECK = "其中 {count} 条所在的段落需重新检查。"
-MANUSCRIPT_SEGMENTS_SAVED = "已保存 {count} 段结果。点「检查术语」确认可沿用的结果。"
+MANUSCRIPT_SEGMENTS_SAVED = "已保存 {count} 段结果。点「检查译文」确认可沿用的结果。"
 MANUSCRIPT_SEGMENTS_RECHECK = "{count} 段需重新检查术语。"
 MANUSCRIPT_SEGMENTS_FINISHED = "已标记完成 {count} 段。"
 MANUSCRIPT_FINDING_CHOSEN = "已记录选择"
@@ -880,7 +880,7 @@ MANUSCRIPT_TERM_CHOICE_LABEL = "这一处的术语选择"
 MANUSCRIPT_TERM_CHOICE_RECORD = "记录选择"
 MANUSCRIPT_TERM_CHOICE_RECONFIRM = "重新确认"
 MANUSCRIPT_TERM_CHOICE_REMOVE = "移除选择"
-MANUSCRIPT_TERM_CHOICE_WAIT = "请先点「检查术语」确认已存结果，再记录选择。"
+MANUSCRIPT_TERM_CHOICE_WAIT = "请先点「检查译文」确认已存结果，再记录选择。"
 MANUSCRIPT_TERM_CHOICE_NONE = "还没有选择。记录后，重查该段生效。"
 MANUSCRIPT_TERM_CHOICE_CHOSEN = "已记录：{choice}。"
 MANUSCRIPT_TERM_CHOICE_UNCONFIRMED = "结果已变，请重新确认或移除选择：{choice}。"
@@ -1307,7 +1307,7 @@ TERMBASE_IMPORT_FAILED = "未导入，当前术语表保持原样。"
 TERMBASE_FIELD_REQUIRED = "请填写「{field}」。"
 TERMBASE_FIELD_TOO_LONG = "「{field}」最多 {max} 个字符。"
 TERMBASE_PREFILL_TOO_LONG = (
-    "「{field}」当前为 {current} 个字符，超过「我的术语」 {max} 个字符上限；"
+    "「{field}」当前为 {current} 个字符，超过「我的术语」的 {max} 个字符上限；"
     "已完整预填，请先精简再保存。"
 )
 TERMBASE_PREFILL_KEPT_DRAFT = (
@@ -1671,7 +1671,7 @@ PROMPT_REFS_GROUP_TITLE = {
     "locked_term": "已锁定术语 (locked_term)",
     "dictionary_reference": "词典参考 (dictionary_reference)",
     "domain_knowledge": "领域知识 (domain_knowledge)",
-    "user_glossary": "「我的术语」 (user_glossary)",
+    "user_glossary": "我的术语 (user_glossary)",
     "memory_reference": "翻译记忆参考 (memory_reference)",
 }
 PROMPT_REFS_GROUP_EMPTY = "无此组条目。"

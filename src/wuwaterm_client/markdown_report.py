@@ -134,6 +134,7 @@ NOT_EVALUATED_REASONS = {
     "no_target_region": "没有对应的译文区域",
     "found_outside_region": "在对应区域之外找到",
     "ambiguous_repeat": "重复出现，无法一一对应",
+    "ambiguous_mention": "可能是角色名的单字，待你确认",
 }
 CATEGORIES = {"core_term": "核心术语", "resonator": "共鸣者", "weapon": "武器", "echo": "声骸", "skill": "技能",
               "sonata_effect": "合鸣效果", "location": "地区", "item": "物品", "speaker": "角色"}
