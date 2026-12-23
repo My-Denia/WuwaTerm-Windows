@@ -1895,6 +1895,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _dictionary_hint(self) -> tuple[str, str | None]:
         snapshot = self._api_client.bootstrap.snapshot()
+        if snapshot.waiting_for_peer:
+            return strings.DICTIONARY_PEER_PREPARING, None
         if snapshot.preparing:
             return strings.WORKBENCH_DIRECT_BOOTSTRAPPING, None
         if snapshot.state == STATE_ERROR:

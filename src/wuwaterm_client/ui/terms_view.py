@@ -1661,7 +1661,10 @@ class TermsView(QWidget):
                 )
                 subtitle = strings.EMPTY_DIRECT_DICTIONARY_SUBTITLE
                 snapshot = self._api_client.bootstrap.snapshot()
-                if snapshot.preparing:
+                if snapshot.waiting_for_peer:
+                    subtitle = strings.DICTIONARY_PEER_PREPARING
+                    action = None
+                elif snapshot.preparing:
                     subtitle = strings.WORKBENCH_DIRECT_BOOTSTRAPPING
                     action = None
                 elif snapshot.state == STATE_ERROR:

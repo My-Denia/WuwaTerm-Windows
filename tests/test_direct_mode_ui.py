@@ -497,7 +497,7 @@ def test_dictionary_guidance_only_attributes_explicit_network_errors_to_connecti
     assert "网络" not in describe_dictionary_snapshot(validation)
     for detail in ("another instance is writing the local data directory", "another local data write is in progress"):
         message = describe_dictionary_snapshot(DictionarySnapshot(state=STATE_ERROR, error=detail))
-        assert "另一个 WuwaTerm 窗口正在更新词库" in message and detail not in message
+        assert message == strings.DICTIONARY_PEER_PREPARING and detail not in message
     unknown = DictionarySnapshot(state=STATE_ERROR, error="write failed (文件夹)")
     assert describe_dictionary_snapshot(unknown) == first_run
     assert "磁盘空间" in first_run and "文件夹权限" in first_run
@@ -533,17 +533,27 @@ def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_updat
     monkeypatch.setattr(core_updates, "session_runtime", lambda: runtime)
     feed = ManagedDictionary(data_dir=tmp_path)
     window = MainWindow(ClientConfig(), dictionary_bootstrap=feed)
+    from dataclasses import replace
+
     busy = CoreDataStatus(STATE_ERROR, "old", True, True, False,
+                          source_game_version="3.8.0", pinned_commit="b" * 40,
                           error="another instance is writing the local data directory")
+    feed.publish(replace(busy, revision=None, terms_ready=False, knowledge_ready=False,
+                         source_game_version=None, pinned_commit=None))
+    window.show_page(main_window_module.PAGE_TERMS)
+    assert window.terms_view.empty_card._subtitle.text() == strings.DICTIONARY_PEER_PREPARING
     managed_core.data_status = busy
     feed.publish(busy)
     dialog = window._new_settings_dialog()
     try:
         assert window._dictionary_facts()[0] == strings.STATUS_BAR_LOCAL_DICT_READY
         dialog._select_category(3)
-        dialog.resize(680, 480)
+        dialog.resize(600, 420)
         dialog.show()
-        qapp.processEvents()
+        for index in (0, 1, 2, 3):
+            dialog._select_category(index)
+            qapp.processEvents()
+            assert dialog.scroll_area.horizontalScrollBar().maximum() == 0
         viewport = dialog.scroll_area.viewport()
         button = dialog.update_dictionary_button
         assert button.isVisible() and button.isEnabled()
@@ -608,6 +618,16 @@ def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_updat
             assert result.text == "Rover"
             assert window._bootstrap_task is None
             managed_core.request_dictionary_update.assert_not_awaited()
+
+            async def adopt(*, on_status):
+                # Core continues to serve the old revision during the swap.
+                on_status(replace(busy, state=STATE_READY, error=None, updating=True))
+                assert not window.global_banner.is_showing()
+                on_status(replace(_READY, revision="new", pinned_commit=published["pinned_commit"],
+                                  source_game_version="4.0.0"))
+                assert not window.global_banner.is_showing()
+
+            managed_core.wait_until_data_settles = adopt
             activate()
             await window._bootstrap_task
             managed_core.request_dictionary_update.assert_awaited_once_with(

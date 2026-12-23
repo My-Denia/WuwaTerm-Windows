@@ -67,8 +67,6 @@ from ..credentials import (
 )
 from ..managed_client import ManagedDictionary
 from ..services.dictionary_bootstrap import (
-    STATE_BUILDING_KNOWLEDGE,
-    STATE_BUILDING_TERMS,
     STATE_CANCELLED,
     STATE_DOWNLOADING,
     BootstrapProgress,
@@ -396,6 +394,7 @@ class SettingsDialog(QDialog):
 
         dict_form = QFormLayout()
         dict_form.setContentsMargins(0, 0, 0, 0)
+        dict_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         dict_form.setHorizontalSpacing(16)
         dict_form.setVerticalSpacing(6)
         dict_form.addRow(strings.SETTINGS_DICTIONARY_STATUS_LABEL, self.dictionary_status_value)
@@ -443,14 +442,19 @@ class SettingsDialog(QDialog):
         self.import_dictionary_button.setObjectName("secondaryButton")
         self.import_dictionary_button.clicked.connect(self._on_import_dictionary_clicked)
 
-        dict_actions = QHBoxLayout()
-        dict_actions.setContentsMargins(0, 0, 0, 0)
+        dict_actions = QFormLayout()
+        dict_actions.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         dict_actions.setSpacing(8)
-        dict_actions.addWidget(self.update_dictionary_button)
-        dict_actions.addWidget(self.rebuild_dictionary_button)
-        dict_actions.addWidget(self.cancel_dictionary_button)
-        dict_actions.addStretch(1)
-        dict_actions.addWidget(self.import_dictionary_button)
+        primary_buttons = QWidget(dictionary_card)
+        primary = QHBoxLayout(primary_buttons)
+        primary.setContentsMargins(0, 0, 0, 0)
+        primary.addWidget(self.update_dictionary_button)
+        primary.addWidget(self.rebuild_dictionary_button)
+        secondary = QHBoxLayout()
+        secondary.addWidget(self.cancel_dictionary_button)
+        secondary.addStretch(1)
+        secondary.addWidget(self.import_dictionary_button)
+        dict_actions.addRow(primary_buttons, secondary)
 
         mirror_label = QLabel(strings.DICTIONARY_MIRROR_PREFIX_LABEL, dictionary_card)
         self.mirror_prefix_edit = QLineEdit(
@@ -596,6 +600,7 @@ class SettingsDialog(QDialog):
         )
 
         body = QHBoxLayout()
+        self._body = body
         body.setSpacing(12)
         body.addWidget(self.category_sidebar)
         body.addWidget(self.scroll_area, 1)
@@ -673,7 +678,13 @@ class SettingsDialog(QDialog):
                 self.core_settings.refresh()
 
     def _update_compact_navigation(self) -> None:
-        compact = self.width() < 560
+        # The widest page sets the minimum for the entire stack. Reserve
+        # space for a vertical scrollbar before deciding to keep the sidebar.
+        margins = self.layout().contentsMargins()
+        required = (self.category_sidebar.sizeHint().width() + self._body.spacing()
+                    + self.category_stack.minimumSizeHint().width()
+                    + self.scroll_area.verticalScrollBar().sizeHint().width())
+        compact = self.width() < max(560, required + margins.left() + margins.right())
         self.category_sidebar.setVisible(not compact)
         self.category_combo.setVisible(compact)
 
@@ -983,11 +994,7 @@ class SettingsDialog(QDialog):
             self._term_count_key = None
             self.dictionary_term_count_value.setText(strings.STATUS_UNKNOWN_VALUE)
 
-        running = snapshot.state in (
-            STATE_DOWNLOADING,
-            STATE_BUILDING_TERMS,
-            STATE_BUILDING_KNOWLEDGE,
-        )
+        running = snapshot.preparing
         busy = running or self._dict_task is not None
         if busy:
             self.dictionary_progress.start()
