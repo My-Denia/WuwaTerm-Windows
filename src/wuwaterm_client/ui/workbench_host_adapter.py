@@ -65,7 +65,7 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         self._view._group_row_id_by_finding = {}
         self._view.findings.clear()
 
-    def show_translation_preview(self, text: str, start: int, end: int, *, prefix="", suffix="") -> None:
+    def show_translation_preview(self, text: str | None, start: int = 0, end: int = 0, *, prefix="", suffix="") -> None:
         self._view.preview.display(text, start, end, prefix=prefix, suffix=suffix)
 
     def report_status(self, text: str) -> None:
@@ -150,6 +150,7 @@ class _WorkbenchHostAdapter(WorkbenchHost):
     ) -> bool:
         view = self._view
         if not view.target_edit.can_display(changed):
+            view.preview.display(None)
             return False
         value = view._draft_snapshot()
         value["target"] = changed

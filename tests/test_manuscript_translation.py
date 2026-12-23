@@ -728,25 +728,39 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
     asyncio.run(scenario())
 
 
-def test_interrupted_second_piece_keeps_checked_prefix_and_visible_draft(qapp) -> None:
-    first = "First line.\n" * 60
-    draft = "Still translating"
-    requests = 0
+class InterruptedDraft(httpx.AsyncByteStream):
+    """Yield a real stream frame, then let the test interrupt it while it is visible."""
 
-    def handler(request):
-        nonlocal requests
+    def __init__(self):
+        self.visible = asyncio.Event()
+        self.fail = asyncio.Event()
+
+    async def __aiter__(self):
+        yield b'event: draft\ndata: {"index":0,"start":0,"end":1200,"text":"Still translating"}\n\n'
+        self.visible.set()
+        await self.fail.wait()
+        yield b'event: error\ndata: {"code":"internal","request_id":"b"}\n\n'
+
+    def __call__(self, request):
         if request.url.path == "/v1/capabilities":
             return httpx.Response(200, json={"api_version": "v1", "request_id": "caps",
                                              "capabilities": ["translation-stream-v1"]})
-        requests += 1
-        span = {"index": 0, "start": 0, "end": len(json.loads(request.content)["text"])}
-        if requests == 1:
-            events = [("segment", dict(span, preview=True, text=first)),
+        return httpx.Response(200, stream=self)
+
+
+@pytest.mark.parametrize("pause", [True, False])
+def test_interrupted_second_piece_keeps_only_checked_prefix(qapp, pause) -> None:
+    first = "First line.\n" * 60
+    stream = InterruptedDraft()
+
+    def handler(request):
+        if request.url.path == "/v1/translations/stream" and json.loads(request.content)["text"] == CORES[0]:
+            events = [("segment", dict(index=0, start=0, end=len(CORES[0]), preview=True, text=first)),
                       ("complete", dict(text=first, kind="llm", direction="en", dictionary_miss=False, request_id="a"))]
-        else:
+            return httpx.Response(200, text="".join(f"event: {k}\ndata: {json.dumps(v)}\n\n" for k, v in events))
+        if request.url.path == "/v1/translations/stream":
             assert view.preview.isVisible() and view.preview.toPlainText() == first
-            events = [("draft", dict(span, text=draft)), ("error", {"code": "internal", "request_id": "b"})]
-        return httpx.Response(200, text="".join(f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events))
+        return stream(request)
 
     view = make_view(handler, source="\n\n".join(CORES[:2]))
     view.resize(900, 600)
@@ -754,21 +768,53 @@ def test_interrupted_second_piece_keeps_checked_prefix_and_visible_draft(qapp) -
 
     async def run():
         view._translate()
+        await asyncio.wait_for(stream.visible.wait(), 2)
+        qapp.processEvents()
+        assert view.preview.isVisible() and view.preview.toPlainText().endswith("Still translating")
+        assert view.preview.viewport().rect().intersects(view.preview.cursorRect())
+        highlight, = view.preview.extraSelections()
+        assert highlight.cursor.selectedText() == "Still translating"
+        if pause:
+            view.cancel_button.click()
+        else:
+            stream.fail.set()
         await settle(view)
         await view._api_client.aclose()
 
     try:
         asyncio.run(run())
-        qapp.processEvents()
-        assert requests == 2 and view.target_edit.raw_text().strip() == first.strip()
-        assert view.preview.isVisible() and view.preview.toPlainText().endswith(draft)
-        assert view.target_header_label.text() == strings.TRANSLATION_INTERRUPTED
-        assert view.preview.viewport().rect().intersects(view.preview.cursorRect())
-        highlight, = view.preview.extraSelections()
-        assert highlight.cursor.selectedText() == draft
-        view.target_edit.moveCursor(QTextCursor.MoveOperation.End)
-        view.preview.display("late draft")
-        assert view.preview.isHidden()
+        assert view.preview.isHidden() and view.target_edit.isVisible()
+        assert view.target_edit.toPlainText().strip() == first.strip()
+        expected = (strings.MANUSCRIPT_TRANSLATE_PAUSED.format(done=1, total=2) if pause else
+                    strings.MANUSCRIPT_TRANSLATE_FAILED.format(index=2, total=2, done=1, reason=strings.ERROR_MSG_INTERNAL))
+        assert view.status_label.text() == expected
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+def test_failed_segment_retranslation_reveals_original_without_undo(qapp) -> None:
+    stream = InterruptedDraft()
+    original = "\n\n".join(line * 100 for line in ("First line.", "Second line."))
+    view = make_view(stream, source="\n\n".join(CORES[:2]), target=original)
+    view.show()
+
+    async def run():
+        view._show_track(TRACK_SEGMENTS)
+        view.segment_list.setCurrentRow(1)
+        view._translate_segment()
+        await asyncio.wait_for(stream.visible.wait(), 2)
+        assert view.preview.isVisible() and "Still translating" in view.preview.toPlainText()
+        stream.fail.set()
+        await settle(view)
+        await view._api_client.aclose()
+
+    try:
+        asyncio.run(run())
+        assert view.preview.isHidden() and view.target_edit.isVisible()
+        assert view.target_edit.toPlainText() == original
+        assert strings.ERROR_MSG_INTERNAL in view.status_label.text()
+        assert not view._controller.can_undo()
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()

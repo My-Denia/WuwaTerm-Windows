@@ -850,8 +850,7 @@ class TranslateView(QWidget):
         self.status_label.set_text(strings.STATUS_BAR_DONE)
 
     def _show_error(self, exc: ClientError) -> None:
-        if not self.preview.isHidden():
-            self.result_label.setText(strings.TRANSLATION_INTERRUPTED)
+        self._show_preview(None)
         presentation = presentation_for(exc.code)
         self.result_edit.setPlainText("")
         self.kind_badge.setVisible(False)

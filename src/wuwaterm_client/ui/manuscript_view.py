@@ -3288,8 +3288,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.source_header_label.setText(f"{strings.INPUT_LABEL} · {source_language}")
         if self.preview.isHidden():
             self.target_header_label.setText(f"{strings.RESULT_LABEL} · {target_language}")
-        elif self._translate_state in ("paused", "failed"):
-            self.target_header_label.setText(strings.TRANSLATION_INTERRUPTED)
         self.limit_label.setVisible(any(len(self._payload[key]) > _DOCUMENT_REVIEW_LIMIT for key in ("source", "target")))
         self.document_label.set_full_text(self.document_title + (" *" if self.document_dirty else ""))
         state = (self._path, self.document_dirty, self._document_revision, self._payload["direction"])
@@ -3492,6 +3490,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _on_composition_changed(self) -> None:
         composing = self.source_edit._ime_active or self.target_edit._ime_active
+        if composing:
+            self.preview.dismiss()
         if composing and self._review_state == "reviewing":
             self._invalidate_report()
         index = self.current_finding_index()

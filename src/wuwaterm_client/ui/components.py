@@ -1005,12 +1005,12 @@ class TranslationPreview(QPlainTextEdit):
         self.setUndoRedoEnabled(False)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAccessibleName(strings.TRANSLATION_PREVIEW)
-        self.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
         self.setAcceptDrops(False)
         self._dismissed = False
         editor.installEventFilter(self)
-        editor.cursorPositionChanged.connect(self.dismiss)
-        editor.verticalScrollBar().valueChanged.connect(self.dismiss)
+        editor.cursorPositionChanged.connect(self._return_to_editor)
+        self.verticalScrollBar().actionTriggered.connect(self._user_scrolled)
         self.hide()
 
     def eventFilter(self, obj, event):
@@ -1019,21 +1019,25 @@ class TranslationPreview(QPlainTextEdit):
         return False
 
     def dismiss(self):
-        if not self.isHidden() and not self.editor.isReadOnly():
-            self.display(None)
-            self._dismissed = True
+        self.display(None)
+        self._dismissed = True
+
+    def _return_to_editor(self):
+        if not self.isHidden() and not self.editor.isReadOnly() and not self.editor.document().isEmpty():
+            self.dismiss()
 
     def mousePressEvent(self, event):
+        self._return_to_editor()
         if not self.editor.isReadOnly():
-            self.dismiss()
             self.editor.setFocus()
         event.accept()
 
-    def mouseDoubleClickEvent(self, event):
-        event.accept()
+    def _user_scrolled(self):
+        self._follow = False
 
-    def mouseMoveEvent(self, event):
-        event.accept()
+    def wheelEvent(self, event):
+        self._user_scrolled()
+        super().wheelEvent(event)
 
     def display(self, text: str | None, start=0, end=0, *, prefix="", suffix=""):
         if text is None:
@@ -1048,6 +1052,7 @@ class TranslationPreview(QPlainTextEdit):
             return
         first = self.isHidden()
         if first:
+            self._follow = True
             self._heading = self.label.text()
             self.label.setText(strings.TRANSLATION_PREVIEW)
             self.setGeometry(self.editor.rect())
@@ -1061,8 +1066,6 @@ class TranslationPreview(QPlainTextEdit):
             self.raise_()
         # Each event replaces this range. The surrounding manuscript stays in place.
         scroll = self.verticalScrollBar().value()
-        cursor = self.textCursor()
-        anchor, position = cursor.anchor(), cursor.position()
         new_piece = first or self._prefix != prefix
         if new_piece:
             # Insert the checked prefix once per piece, not on every model update.
@@ -1083,16 +1086,12 @@ class TranslationPreview(QPlainTextEdit):
         highlight.cursor = self._span
         highlight.format.setBackground(QColor(theme.TOKENS_BY_SCHEME[theme.current_scheme()]["accent-soft-bg"]))
         self.setExtraSelections([highlight])
-        if new_piece:
+        if new_piece and self._follow:
+            cursor = self.textCursor()
             cursor.setPosition(draft_start)
             self.setTextCursor(cursor)
             self.centerCursor()
-        elif anchor != position:
-            limit = self.document().characterCount() - 1
-            cursor.setPosition(min(anchor, limit))
-            cursor.setPosition(min(position, limit), QTextCursor.MoveMode.KeepAnchor)
-            self.setTextCursor(cursor)
-        if not new_piece:
+        else:
             self.verticalScrollBar().setValue(scroll)
 
 

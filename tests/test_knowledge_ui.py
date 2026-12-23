@@ -541,7 +541,7 @@ def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp
     view.close()
 
 
-def test_interrupted_short_translation_is_visible_but_not_a_result(qapp) -> None:
+def test_interrupted_short_translation_discards_draft_and_allows_source_transfer(qapp) -> None:
     def handler(request):
         assert request.url.path == "/v1/translations/stream"
         assert json.loads(request.content)["include_drafts"] is True
@@ -561,12 +561,9 @@ def test_interrupted_short_translation_is_visible_but_not_a_result(qapp) -> None
         await client.aclose()
 
     asyncio.run(run())
-    assert view.result_label.text() == strings.TRANSLATION_INTERRUPTED
-    assert view.preview.isVisibleTo(view) and view.preview.toPlainText() == "draft"
+    assert view.preview.isHidden() and view.result_label.text() == strings.RESULT_LABEL
     assert not view.result_edit.toPlainText() and not view.copy_result_button.isEnabled()
-    assert not view.open_manuscript.isEnabled() and not view.manuscript_draft()[1]
-    view.input_edit.clear()
-    assert view.preview.isHidden() and view.result_edit.isVisibleTo(view)
+    assert view.open_manuscript.isEnabled() and view.manuscript_draft()[:2] == ("今汐", "")
     view.close()
 
 
@@ -583,10 +580,9 @@ def test_stream_preview_cannot_replace_manual_edit(qapp, tmp_path) -> None:
     class Events(httpx.AsyncByteStream):
         async def __aiter__(self):
             yield b'event: draft\ndata: {"index":0,"start":0,"end":2,"text":"draft"}\n\n'
-            view.preview.selectAll()
+            assert_preview("draft")
             yield b'event: draft\ndata: {"index":0,"start":0,"end":2,"text":"draft extended"}\n\n'
             assert_preview("draft extended")
-            assert view.preview.textCursor().selectedText() == "draft"
             yield b'event: draft\ndata: {"index":0,"start":0,"end":2,"text":"new"}\n\n'
             assert_preview("new")
             yield b'event: segment\ndata: {"index":0,"start":0,"end":2,"preview":true,"text":"checked"}\n\n'
