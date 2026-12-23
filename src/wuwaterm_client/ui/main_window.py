@@ -69,13 +69,11 @@ from ..errors import (
 )
 from ..managed_client import ManagedClient, ManagedDictionary
 from ..services.dictionary_bootstrap import (
-    BUSY_ERRORS,
+    STATE_ADOPTING,
     STATE_BUILDING_KNOWLEDGE,
     STATE_BUILDING_TERMS,
     STATE_DOWNLOADING,
     STATE_ERROR,
-    STATE_READY,
-    STATE_READY_TERMS_ONLY,
     BootstrapProgress,
     DictionaryImportError,
     DictionarySnapshot,
@@ -962,15 +960,11 @@ class MainWindow(QMainWindow):
                 return strings.STATUS_BAR_LOCAL_DICT_BUILDING_TERMS, tooltip
             if snap.state == STATE_BUILDING_KNOWLEDGE:
                 return strings.STATUS_BAR_LOCAL_DICT_BUILDING_KNOWLEDGE, tooltip
-            if snap.state == STATE_READY:
+            if snap.knowledge_ready:
                 return strings.STATUS_BAR_LOCAL_DICT_READY, tooltip
-            if snap.state == STATE_READY_TERMS_ONLY:
+            if snap.terms_ready:
                 return strings.STATUS_BAR_LOCAL_DICT_TERMS_ONLY, tooltip
             if snap.state == STATE_ERROR:
-                if snap.knowledge_ready:
-                    return strings.STATUS_BAR_LOCAL_DICT_READY, tooltip
-                if snap.terms_ready:
-                    return strings.STATUS_BAR_LOCAL_DICT_TERMS_ONLY, tooltip
                 return strings.STATUS_BAR_LOCAL_DICT_ERROR, tooltip
             return strings.STATUS_BAR_LOCAL_DICT_UNREADY, tooltip
 
@@ -1227,7 +1221,10 @@ class MainWindow(QMainWindow):
                     strings.DIRECT_MODEL_APPLYING if applying else strings.WORKBENCH_DIRECT_TERMS_ONLY
                 )
             else:
-                if snap.preparing:
+                if snap.waiting_for_peer:
+                    button_text = strings.ACTION_OPEN_DICTIONARY_SETTINGS
+                    summary = strings.DICTIONARY_PEER_PREPARING
+                elif snap.preparing:
                     button_text = summary = strings.WORKBENCH_DIRECT_BOOTSTRAPPING
                 elif snap.state == STATE_ERROR:
                     button_text = strings.ACTION_OPEN_DICTIONARY_SETTINGS
@@ -1302,6 +1299,9 @@ class MainWindow(QMainWindow):
                     error_presentation.SEVERITY_WARN,
                     action=error_presentation.ACTION_OPEN_SETTINGS,
                 )
+                return
+            if snap.state == STATE_ADOPTING:
+                self.global_banner.clear()
                 return
             if snap.terms_ready and (version := core_updates.session_runtime().dictionary_update_for(snap)):
                 failed = snap.state == STATE_ERROR
@@ -1599,11 +1599,13 @@ class MainWindow(QMainWindow):
             return
         # Core drains model requests before switching dictionaries. Starting
         # that drain mid-translation would also block unrelated lookups.
+        # Retire this guard and the ManagedClient request count once the
+        # minimum supported Core includes My-Denia/WuwaTerm#714.
         if not isinstance(self.api_client, ManagedClient) or self.api_client.model_requests:
             return
         feed = self.dictionary_bootstrap
         snap = feed.snapshot()
-        if snap.state != STATE_ERROR or snap.error not in BUSY_ERRORS or feed.is_updating():
+        if not snap.waiting_for_peer or feed.is_updating():
             return
         if core_updates.session_runtime().has_published_update(feed.data_dir, snap):
             self._finish_dictionary_setup(update_existing=True)

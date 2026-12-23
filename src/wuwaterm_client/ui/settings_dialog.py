@@ -67,8 +67,6 @@ from ..credentials import (
 )
 from ..managed_client import ManagedDictionary
 from ..services.dictionary_bootstrap import (
-    STATE_BUILDING_KNOWLEDGE,
-    STATE_BUILDING_TERMS,
     STATE_CANCELLED,
     STATE_DOWNLOADING,
     BootstrapProgress,
@@ -186,7 +184,7 @@ class SettingsDialog(QDialog):
         # lists user-memory-context-v1.
         memory_card, memory_layout = _card(strings.SETTINGS_MEMORY_TITLE, self)
         self.memory_send_check = QCheckBox(
-            strings.SETTINGS_USER_MEMORY_SEND_LABEL, memory_card
+            strings.USER_MEMORY_SEND_TOGGLE, memory_card
         )
         self.memory_send_check.setChecked(config.send_user_memory_references)
         self.memory_send_check.setToolTip(strings.USER_MEMORY_SEND_TOOLTIP)
@@ -396,6 +394,7 @@ class SettingsDialog(QDialog):
 
         dict_form = QFormLayout()
         dict_form.setContentsMargins(0, 0, 0, 0)
+        dict_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         dict_form.setHorizontalSpacing(16)
         dict_form.setVerticalSpacing(6)
         dict_form.addRow(strings.SETTINGS_DICTIONARY_STATUS_LABEL, self.dictionary_status_value)
@@ -420,6 +419,7 @@ class SettingsDialog(QDialog):
             strings.SETTINGS_DICTIONARY_UPDATE_BUTTON, dictionary_card
         )
         self.update_dictionary_button.setObjectName("primaryButton")
+        self.update_dictionary_button.clicked.connect(self._focus_dictionary_page)
         self.update_dictionary_button.clicked.connect(
             lambda: self._on_update_dictionary_clicked(force=False)
         )
@@ -427,6 +427,7 @@ class SettingsDialog(QDialog):
             strings.SETTINGS_DICTIONARY_REBUILD_BUTTON, dictionary_card
         )
         self.rebuild_dictionary_button.setObjectName("secondaryButton")
+        self.rebuild_dictionary_button.clicked.connect(self._focus_dictionary_page)
         self.rebuild_dictionary_button.clicked.connect(
             lambda: self._on_update_dictionary_clicked(force=True)
         )
@@ -435,6 +436,7 @@ class SettingsDialog(QDialog):
         )
         self.cancel_dictionary_button.setObjectName("secondaryButton")
         self.cancel_dictionary_button.setVisible(False)
+        self.cancel_dictionary_button.clicked.connect(self._focus_dictionary_page)
         self.cancel_dictionary_button.clicked.connect(self._on_cancel_dictionary_clicked)
 
         self.import_dictionary_button = QPushButton(
@@ -443,14 +445,20 @@ class SettingsDialog(QDialog):
         self.import_dictionary_button.setObjectName("secondaryButton")
         self.import_dictionary_button.clicked.connect(self._on_import_dictionary_clicked)
 
-        dict_actions = QHBoxLayout()
-        dict_actions.setContentsMargins(0, 0, 0, 0)
-        dict_actions.setSpacing(8)
-        dict_actions.addWidget(self.update_dictionary_button)
-        dict_actions.addWidget(self.rebuild_dictionary_button)
-        dict_actions.addWidget(self.cancel_dictionary_button)
-        dict_actions.addStretch(1)
-        dict_actions.addWidget(self.import_dictionary_button)
+        dict_actions = QFormLayout()
+        dict_actions.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        dict_actions.setVerticalSpacing(8)
+        dict_actions.setHorizontalSpacing(0)
+        primary_buttons = QFrame(dictionary_card)
+        primary = QHBoxLayout(primary_buttons)
+        primary.setContentsMargins(0, 0, 8, 0)
+        primary.addWidget(self.update_dictionary_button)
+        primary.addWidget(self.rebuild_dictionary_button)
+        secondary = QHBoxLayout()
+        secondary.addWidget(self.cancel_dictionary_button)
+        secondary.addWidget(self.import_dictionary_button)
+        secondary.addStretch(1)
+        dict_actions.addRow(primary_buttons, secondary)
 
         mirror_label = QLabel(strings.DICTIONARY_MIRROR_PREFIX_LABEL, dictionary_card)
         self.mirror_prefix_edit = QLineEdit(
@@ -558,13 +566,6 @@ class SettingsDialog(QDialog):
             local_title = strings.CORE_CATEGORY
         self._add_category_page(local_cards, strings.SETTINGS_DICTIONARY_DESCRIPTION)
 
-        self.scroll_area = QScrollArea(self)
-        self.scroll_area.setObjectName("settingsScroll")
-        self.scroll_area.setWidget(self.category_stack)
-        self.scroll_area.setWidgetResizable(True)
-        self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-
         categories = (
             (strings.SETTINGS_APPEARANCE_SECTION_TITLE, "panels-top-left"),
             (strings.SETTINGS_CONNECTION_SECTION_TITLE, "link-2"),
@@ -596,9 +597,10 @@ class SettingsDialog(QDialog):
         )
 
         body = QHBoxLayout()
+        self._body = body
         body.setSpacing(12)
         body.addWidget(self.category_sidebar)
-        body.addWidget(self.scroll_area, 1)
+        body.addWidget(self.category_stack, 1)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 16, 20, 16)
         layout.setSpacing(12)
@@ -655,7 +657,19 @@ class SettingsDialog(QDialog):
         for card in cards:
             page_layout.addWidget(card)
         page_layout.addStretch(1)
-        self.category_stack.addWidget(page)
+        # The stack's size hint includes hidden pages. Scroll each page
+        # independently so a long form never stretches its shorter siblings.
+        area = QScrollArea(self.category_stack)
+        area.setObjectName("settingsScroll")
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        area.setWidget(page)
+        self.category_stack.addWidget(area)
+
+    @property
+    def scroll_area(self) -> QScrollArea:
+        return self.category_stack.currentWidget()
 
     def _select_category(self, index: int) -> None:
         if not isinstance(index, int) or not 0 <= index < self.category_stack.count():
@@ -673,7 +687,16 @@ class SettingsDialog(QDialog):
                 self.core_settings.refresh()
 
     def _update_compact_navigation(self) -> None:
-        compact = self.width() < 560
+        # Keep navigation stable when switching between short and long forms.
+        widest = max(
+            self.category_stack.widget(i).widget().minimumSizeHint().width()
+            for i in range(self.category_stack.count())
+        )
+        margins = self.layout().contentsMargins()
+        required = (self.category_sidebar.sizeHint().width() + self._body.spacing()
+                    + widest
+                    + self.scroll_area.verticalScrollBar().sizeHint().width())
+        compact = self.width() < required + margins.left() + margins.right()
         self.category_sidebar.setVisible(not compact)
         self.category_combo.setVisible(compact)
 
@@ -750,6 +773,8 @@ class SettingsDialog(QDialog):
         self.mirror_prefix_error.show_error(text)
         mark_field_invalid(self.mirror_prefix_edit, True)
         self.mirror_prefix_edit.setFocus()
+        self.scroll_area.widget().layout().activate()
+        self.scroll_area.ensureWidgetVisible(self.mirror_prefix_error)
 
     def _effective_llm_fields(self) -> tuple[str, str, bool]:
         """Return the selected address, model and whether to apply the pair.
@@ -983,11 +1008,7 @@ class SettingsDialog(QDialog):
             self._term_count_key = None
             self.dictionary_term_count_value.setText(strings.STATUS_UNKNOWN_VALUE)
 
-        running = snapshot.state in (
-            STATE_DOWNLOADING,
-            STATE_BUILDING_TERMS,
-            STATE_BUILDING_KNOWLEDGE,
-        )
+        running = snapshot.preparing
         busy = running or self._dict_task is not None
         if busy:
             self.dictionary_progress.start()
@@ -1059,6 +1080,11 @@ class SettingsDialog(QDialog):
             self.show_mirror_prefix_error(strings.DICTIONARY_MIRROR_PREFIX_INVALID)
             return False, None
         return True, normalize_mirror_prefix(raw)
+
+    def _focus_dictionary_page(self) -> None:
+        # Disabling the focused action otherwise tabs into the mirror field
+        # and scrolls the retry controls out of view on small windows.
+        self.scroll_area.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _on_update_dictionary_clicked(self, *, force: bool) -> None:
         if self._dict_task is not None:
@@ -1138,6 +1164,7 @@ class SettingsDialog(QDialog):
         )
         if not chosen:
             return
+        self._focus_dictionary_page()
         self.import_dictionary_file(Path(chosen))
 
     def import_dictionary_file(self, source: Path) -> None:

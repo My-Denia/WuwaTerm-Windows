@@ -861,7 +861,7 @@ def _first_run():
     return dialog
 
 
-def _core_settings():
+def _core_settings(category=None, *, bottom=False):
     from types import SimpleNamespace
 
     from wuwaterm_client import core_updates
@@ -883,7 +883,22 @@ def _core_settings():
         updates=service, manager=SimpleNamespace(running=True, handshake=SimpleNamespace(core_version="0.30.0"))
     )
     with patch.object(core_updates, "session_runtime", return_value=choice):
-        dialog = SettingsDialog(ClientConfig(mode="direct"), dictionary_bootstrap=feed)
+        mode = "remote" if category == 2 else "direct"
+        dialog = SettingsDialog(ClientConfig(mode=mode), dictionary_bootstrap=feed)
+        if category is not None:
+            from wuwaterm_client.core_manager import CoreDataStatus
+
+            feed.publish(CoreDataStatus("error", "current", True, True, False,
+                                        error="DataSourceError: local data operation failed"))
+            dialog.show()
+            QApplication.processEvents()
+            dialog.resize(600, 420)
+            dialog._select_category(category)
+            if bottom:
+                QApplication.processEvents()
+                scroll = dialog.scroll_area.verticalScrollBar()
+                scroll.setValue(scroll.maximum())
+            return dialog
         dialog._select_category(3)
 
         async def check():
@@ -1155,6 +1170,11 @@ def _states(semantic: bool):
                 ("21-term-correction-applied-review", _term_correction_applied_review),
                 ("22-terms-localized-manuscript-adopt", _terms_localized_manuscript_adopt),
                 ("23-core-settings", _core_settings),
+                ("23a-min-appearance", lambda: _core_settings(0)),
+                ("23b-min-model", lambda: _core_settings(1)),
+                ("23c-min-credentials", lambda: _core_settings(2)),
+                ("23d-min-dictionary", lambda: _core_settings(3)),
+                ("23e-min-core", lambda: _core_settings(3, bottom=True)),
                 ("24-first-run", _first_run),
                 ("25-selection-evidence", selection_evidence),
                 ("26-translate-stream", short_translation),

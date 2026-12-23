@@ -72,6 +72,7 @@ def managed_core(monkeypatch):
     """Keep the real managed client and replace only its process boundary."""
     manager = Mock(
         running=True,
+        handshake=SimpleNamespace(core_version="0.37.0"),
         data_status=CoreDataStatus("unready", None, False, False, False),
         client=Mock(spec=ApiClient),
         stop=AsyncMock(),
@@ -497,7 +498,7 @@ def test_dictionary_guidance_only_attributes_explicit_network_errors_to_connecti
     assert "网络" not in describe_dictionary_snapshot(validation)
     for detail in ("another instance is writing the local data directory", "another local data write is in progress"):
         message = describe_dictionary_snapshot(DictionarySnapshot(state=STATE_ERROR, error=detail))
-        assert "另一个 WuwaTerm 窗口正在更新词库" in message and detail not in message
+        assert message == strings.DICTIONARY_PEER_PREPARING and detail not in message
     unknown = DictionarySnapshot(state=STATE_ERROR, error="write failed (文件夹)")
     assert describe_dictionary_snapshot(unknown) == first_run
     assert "磁盘空间" in first_run and "文件夹权限" in first_run
@@ -524,31 +525,91 @@ def test_knowledge_build_failure_keeps_direct_terms_usable(
 
 
 def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_update(
-    qapp, tmp_path, monkeypatch, managed_core, memory_vault
+    qapp, tmp_path, monkeypatch, managed_core, memory_vault, preserve_theme
 ):
     from PySide6.QtCore import QPoint, Qt
-    from wuwaterm_client import core_updates
+    from PySide6.QtWidgets import QPushButton
+    from wuwaterm_client import core_updates, theme
+
+    theme.apply_theme(qapp, "light")
 
     runtime = core_updates.RuntimeChoice(None, None, "source")
     monkeypatch.setattr(core_updates, "session_runtime", lambda: runtime)
     feed = ManagedDictionary(data_dir=tmp_path)
     window = MainWindow(ClientConfig(), dictionary_bootstrap=feed)
+    from dataclasses import replace
+
     busy = CoreDataStatus(STATE_ERROR, "old", True, True, False,
+                          source_game_version="3.8.0", pinned_commit="b" * 40,
                           error="another instance is writing the local data directory")
+    feed.publish(replace(busy, revision=None, terms_ready=False, knowledge_ready=False,
+                         source_game_version=None, pinned_commit=None))
+    window.show_page(main_window_module.PAGE_TERMS)
+    assert window.terms_view.empty_card._subtitle.text() == strings.DICTIONARY_PEER_PREPARING
+    assert any(button.text() == strings.ACTION_OPEN_DICTIONARY_SETTINGS
+               for button in window.terms_view.empty_card.findChildren(QPushButton))
+    assert window.manuscript_view._dictionary_hint()[1] == strings.ACTION_OPEN_DICTIONARY_SETTINGS
     managed_core.data_status = busy
     feed.publish(busy)
     dialog = window._new_settings_dialog()
     try:
         assert window._dictionary_facts()[0] == strings.STATUS_BAR_LOCAL_DICT_READY
         dialog._select_category(3)
-        dialog.resize(680, 480)
         dialog.show()
         qapp.processEvents()
+        dialog.resize(600, 420)
+        for index in (3, 0, 1, 2, 3):
+            dialog._select_category(index)
+            qapp.processEvents()
+            area = dialog.scroll_area
+            assert area.horizontalScrollBar().maximum() == 0, (
+                index, area.viewport().width(), area.widget().minimumSizeHint().width()
+            )
+            scroll = dialog.scroll_area.verticalScrollBar()
+            assert scroll.value() == 0
+            if index in (0, 2):
+                assert scroll.maximum() == 0
+            elif index == 3:
+                scroll.setValue(scroll.maximum())
+        scroll.setValue(0)
         viewport = dialog.scroll_area.viewport()
         button = dialog.update_dictionary_button
         assert button.isVisible() and button.isEnabled()
         assert viewport.rect().contains(button.mapTo(viewport, QPoint(0, button.height() - 1)))
+        first = button.mapTo(viewport, QPoint())
+        imported = dialog.import_dictionary_button.mapTo(viewport, QPoint())
+        if imported.y() >= first.y() + button.height():
+            assert imported.x() == first.x()
         assert strings.DICTIONARY_BUSY_RETRY in dialog.dictionary_status_value.text()
+
+        # Disabling a focused action must not tab into the mirror field
+        # and scroll the retry controls out of the viewport.
+        from PySide6.QtWidgets import QFileDialog
+        from wuwaterm_client.services.dictionary_bootstrap import DictionaryImportError
+
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: ("", ""))
+        dialog.import_dictionary_button.setFocus()
+        dialog.import_dictionary_button.click()
+        qapp.processEvents()
+        assert dialog.import_dictionary_button.hasFocus()
+
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(tmp_path / "terms.db"), ""))
+        monkeypatch.setattr(feed, "import_terms_db", AsyncMock(side_effect=DictionaryImportError("invalid")))
+        dialog.import_dictionary_button.setFocus()
+        qapp.processEvents()
+        scroll.setValue(0)
+        dialog.import_dictionary_button.click()
+        qapp.processEvents()
+        feed.import_terms_db.assert_awaited_once()
+        assert not dialog.mirror_prefix_edit.hasFocus()
+        assert scroll.value() == 0
+
+        dialog.mirror_prefix_edit.setText("http://mirror.example.invalid")
+        button.click()
+        qapp.processEvents()
+        error = dialog.mirror_prefix_error
+        assert error.isVisible() and viewport.rect().contains(error.mapTo(viewport, error.rect().bottomLeft()))
+        dialog.mirror_prefix_edit.clear()
 
         async def resume():
             from wuwaterm.constants import get_source_profile
@@ -608,6 +669,17 @@ def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_updat
             assert result.text == "Rover"
             assert window._bootstrap_task is None
             managed_core.request_dictionary_update.assert_not_awaited()
+
+            async def adopt(*, on_status):
+                # Core continues to serve the old revision during the swap.
+                on_status(replace(busy, state=STATE_READY, error=None, updating=True))
+                assert window._dictionary_facts()[0] == strings.STATUS_BAR_LOCAL_DICT_READY
+                assert not window.global_banner.is_showing()
+                on_status(replace(_READY, revision="new", pinned_commit=published["pinned_commit"],
+                                  source_game_version="4.0.0"))
+                assert not window.global_banner.is_showing()
+
+            managed_core.wait_until_data_settles = adopt
             activate()
             await window._bootstrap_task
             managed_core.request_dictionary_update.assert_awaited_once_with(

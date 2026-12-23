@@ -1655,14 +1655,13 @@ PROMPT_REFS_INCLUDE_TOGGLE = "显示实际提示词引用"
 PROMPT_REFS_INCLUDE_TOOLTIP = (
     "请求服务端返回本次翻译实际写入模型提示词的参考条目（仅保存在内存，不写入稿件）"
 )
-USER_MEMORY_SEND_TOGGLE = "发送个人词库与已确认记忆作为翻译参考"
+USER_MEMORY_SEND_TOGGLE = "发送个人术语和已确认的翻译记忆"
 USER_MEMORY_SEND_TOOLTIP = (
     "仅在你显式开启后，命中的个人术语条目（含备注）与已确认的翻译记忆句对才会随翻译请求发送到你配置的模型端点（直连）或 API 服务端（远程），"
     "作为只读翻译风格参考；服务端未声明 user-memory-context-v1 时不会发送。文档锚点只取自当前稿件本身，另随语境传输开关。"
 )
-SETTINGS_USER_MEMORY_SEND_LABEL = "发送个人词库与已确认记忆作为翻译参考（默认关闭）"
 SETTINGS_USER_MEMORY_SEND_NOTE = (
-    "开启后，翻译时命中的个人术语条目（含备注）与已确认翻译记忆句对会发送到你配置的模型端点或 API 服务端，作为只读参考；"
+    "默认关闭。开启后，翻译时命中的个人术语条目（含备注）与已确认翻译记忆句对会发送到你配置的模型端点或 API 服务端，作为只读参考；"
     "关闭时这类内容不离开本机。仅当服务端声明 user-memory-context-v1 时才会发送。"
 )
 PROMPT_REFS_PANEL_TITLE = "实际提示词引用"
@@ -1822,7 +1821,9 @@ DICTIONARY_STATE_READY_TERMS_ONLY = "本地词典已可用（知识库尚未就�
 DICTIONARY_STATE_BUILDING_KNOWLEDGE = "词典已可用，正在后台构建领域知识库…"
 DICTIONARY_STATE_READY = "本地词典与知识库均已就绪"
 DICTIONARY_SOURCE_RETRY = "请重试。若仍失败，请检查磁盘空间和文件夹权限。"
-DICTIONARY_BUSY_RETRY = "另一个 WuwaTerm 窗口正在更新词库，请等它完成后重试。"
+DICTIONARY_PEER_PREPARING = "另一个 WuwaTerm 窗口正在准备词库，完成后切回来就能用。等太久可到词库设置重新更新。"
+DICTIONARY_ADOPTING = "正在接入另一个窗口已准备好的词库…"
+DICTIONARY_BUSY_RETRY = "另一个 WuwaTerm 窗口正在更新词库，完成后切回来就能用。"
 DICTIONARY_DIRECT_REQUIRED = "请先切换到本机直连模式。"
 DICTIONARY_CORE_DISCONNECTED = "本地 Core 已断开，请在词库设置中重新连接。"
 DICTIONARY_DOWNLOAD_INTERRUPTED = "下载中断，请重试。"

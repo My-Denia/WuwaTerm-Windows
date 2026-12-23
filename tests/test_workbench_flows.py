@@ -205,7 +205,8 @@ def test_settings_categories_and_validation_remain_reachable(qapp, monkeypatch):
     assert previews == ["dark", "system"]
 
 
-def test_small_settings_switch_categories_and_keep_decisions_reachable(qapp):
+def test_small_settings_switch_categories_and_keep_decisions_reachable(qapp, preserve_theme):
+    settings_dialog.theme.apply_theme(qapp, "light")
     dialog = SettingsDialog(ClientConfig())
     dialog.setMinimumSize(0, 0)
     dialog.resize(500, 350)

@@ -62,7 +62,7 @@ from ..credentials import (
 from ..errors import ClientError
 from ..managed_client import ManagedDictionary
 from ..services.dictionary_bootstrap import (
-    BUSY_ERRORS,
+    STATE_ADOPTING,
     STATE_BUILDING_KNOWLEDGE,
     STATE_BUILDING_TERMS,
     STATE_CANCELLED,
@@ -268,8 +268,6 @@ def _dictionary_failure_detail(error: str | None) -> str:
         strings.ERROR_MSG_UNSUPPORTED_CORE,
     ):
         return error
-    if error in BUSY_ERRORS:
-        return strings.DICTIONARY_BUSY_RETRY
     label = (error or "").partition(" (")[0]
     if label in {
         "DataSourceError: download timed out",
@@ -295,6 +293,10 @@ def describe_dictionary_snapshot(
     reports through the bootstrap progress callback; it only ever appends to
     the localized downloading line, never replaces another state's text.
     """
+    if snapshot.waiting_for_peer:
+        return strings.DICTIONARY_BUSY_RETRY if snapshot.terms_ready else strings.DICTIONARY_PEER_PREPARING
+    if snapshot.state == STATE_ADOPTING:
+        return strings.DICTIONARY_ADOPTING
     if snapshot.state == STATE_DOWNLOADING:
         if download_detail:
             return f"{strings.DICTIONARY_STATE_DOWNLOADING} {download_detail}"
@@ -1341,11 +1343,7 @@ class FirstRunDialog(QDialog):
                 self._download_detail if snapshot.state == STATE_DOWNLOADING else "",
             )
         )
-        running = snapshot.state in (
-            STATE_DOWNLOADING,
-            STATE_BUILDING_TERMS,
-            STATE_BUILDING_KNOWLEDGE,
-        )
+        running = snapshot.preparing
         busy = running or self._importing_dictionary or self._bootstrap_task is not None
         if busy:
             self.dictionary_progress.start()

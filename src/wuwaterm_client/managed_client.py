@@ -26,7 +26,11 @@ from .knowledge import CAPABILITY_LONG_DOC_LEDGER, CAPABILITY_USER_MEMORY_CONTEX
 from .official_collisions import OfficialCollisionSource
 from .semantic import CAPABILITY_SEMANTIC_REVIEW, CAPABILITY_TRANSLATION_CONTEXT
 from .services.dictionary_bootstrap import (
+    STATE_ADOPTING,
     STATE_DOWNLOADING,
+    STATE_READY,
+    STATE_READY_TERMS_ONLY,
+    STATE_UNREADY,
     STATE_ERROR,
     DictionaryFeed,
     DictionaryImportError,
@@ -58,8 +62,13 @@ class ManagedDictionary(DictionaryFeed):
         if rev is not None and not _valid_revision_name(rev):
             raise CoreManagerError("invalid revision")
         progress = status.progress or {}
+        # During adoption Core reports the old generation's readiness
+        # alongside updating=True until the new generation is live.
+        state = status.state
+        if status.updating and state in (STATE_UNREADY, STATE_READY_TERMS_ONLY, STATE_READY):
+            state = STATE_ADOPTING
         self._report(
-            status.state,
+            state,
             revision=rev,
             terms_db=self.terms_db_path(rev) if rev and status.terms_ready else None,
             knowledge_db=self.knowledge_db_path(rev)
