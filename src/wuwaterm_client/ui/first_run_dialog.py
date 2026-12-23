@@ -261,9 +261,15 @@ async def _default_test_llm_connection(
 def _dictionary_failure_detail(error: str | None) -> str:
     # The managed endpoint supplies Core's fixed labels, optionally suffixed
     # with a resource name. Do not infer connectivity from a generic failure.
-    if not error or error.endswith(": local data operation failed"):
-        return strings.DICTIONARY_SOURCE_RETRY
-    label = error.partition(" (")[0]
+    if error in (
+        strings.DICTIONARY_CORE_DISCONNECTED,
+        strings.DICTIONARY_DIRECT_REQUIRED,
+        strings.ERROR_MSG_UNSUPPORTED_CORE,
+    ):
+        return error
+    if error in ("another instance is writing the local data directory", "another local data write is in progress"):
+        return strings.DICTIONARY_BUSY_RETRY
+    label = (error or "").partition(" (")[0]
     if label in {
         "DataSourceError: download timed out",
         "DataSourceError: could not connect to the download server",
@@ -276,7 +282,7 @@ def _dictionary_failure_detail(error: str | None) -> str:
         return strings.DICTIONARY_VALIDATION_RETRY
     if label == "DataSourceError: download was interrupted":
         return strings.DICTIONARY_DOWNLOAD_INTERRUPTED
-    return error
+    return strings.DICTIONARY_SOURCE_RETRY
 
 
 def describe_dictionary_snapshot(

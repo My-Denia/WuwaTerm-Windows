@@ -495,8 +495,14 @@ def test_dictionary_guidance_only_attributes_explicit_network_errors_to_connecti
         assert "网络" in message
     validation = DictionarySnapshot(state=STATE_ERROR, error="DataSourceError: downloaded data failed validation")
     assert "网络" not in describe_dictionary_snapshot(validation)
-    detail = "DataSourceError: checksum mismatch"
-    assert detail in describe_dictionary_snapshot(DictionarySnapshot(state=STATE_ERROR, error=detail))
+    for detail in ("another instance is writing the local data directory", "another local data write is in progress"):
+        message = describe_dictionary_snapshot(DictionarySnapshot(state=STATE_ERROR, error=detail))
+        assert "另一个 WuwaTerm 窗口正在更新词库" in message and detail not in message
+    unknown = DictionarySnapshot(state=STATE_ERROR, error="write failed (文件夹)")
+    assert describe_dictionary_snapshot(unknown) == first_run
+    assert "磁盘空间" in first_run and "文件夹权限" in first_run
+    local = DictionarySnapshot(state=STATE_ERROR, error=strings.ERROR_MSG_UNSUPPORTED_CORE)
+    assert strings.ERROR_MSG_UNSUPPORTED_CORE in describe_dictionary_snapshot(local)
 
 
 def test_knowledge_build_failure_keeps_direct_terms_usable(
