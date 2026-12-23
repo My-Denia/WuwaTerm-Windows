@@ -255,6 +255,12 @@ class LosslessEditor(QPlainTextEdit):
         start = len(os.path.commonprefix((old, shown)))
         limit = min(len(old), len(shown)) - start
         kept = min(limit, len(os.path.commonprefix((old[::-1], shown[::-1]))))
+        line, added = old.rfind("\n", 0, start) + 1, len(shown) - len(old)
+        if added > 0 and shown[line + added - 1] == "\n" and shown.startswith(old[line:], line + added):
+            # Whole lines went in. Splice them ahead of the line break before this one, so
+            # a caret or an open composition at its start stays with it.
+            start = max(line - 1, 0)
+            kept = len(old) - start
         top = QTextCursor(self.document())
         top.setPosition(top_position(self) or 0)
         top.setKeepPositionOnInsert(True)
