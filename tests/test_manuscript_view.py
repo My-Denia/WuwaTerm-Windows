@@ -324,6 +324,8 @@ def test_old_response_cannot_be_displayed_after_edit_or_endpoint_change(qapp, ol
 
 
 def test_full_import_edit_undo_save_review_and_endpoint_lifecycle(qapp, tmp_path: Path, monkeypatch) -> None:
+    from wuwaterm_client import strings
+
     async def scenario():
         source, target = "😀 term", "😀词 / 词"
         prior = report(source, target)
@@ -1146,6 +1148,8 @@ def test_actual_filesystem_failure_preserves_existing_path_bytes_and_dirty(qapp,
 @pytest.mark.parametrize("operation", ["edit", "endpoint", "new", "second", "source_preedit", "target_preedit"])
 @pytest.mark.parametrize("old_status", [200, 429])
 def test_delayed_review_cannot_leave_busy_state_or_overwrite_new_state(qapp, operation, old_status) -> None:
+    from wuwaterm_client import strings
+
     async def scenario():
         started, release = asyncio.Event(), asyncio.Event()
         calls = 0

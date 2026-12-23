@@ -517,7 +517,8 @@ def test_a_report_export_sends_nothing_changes_nothing_and_is_not_a_manuscript(q
         assert '## ' + MD["segmentTermsHeading"].format(n=3) in text and "### 第 1 段\n" in text
         assert "### 第 2 段 · " + MD["segmentTermsStale"] in text
         start = SOURCE.index("甲术段02")
-        assert f"- 术语选择 · `甲术` · 原文位置 {start + 1}–{start + 2} · `甲术` / `Alpha` · 已确认，随核对提交" in text
+        assert (f"- {MD['segmentChoiceLabel']} · `甲术` · 原文位置 {start + 1}–{start + 2} · "
+                f"`甲术` / `Alpha` · {MD['segmentChoiceConfirmed']}") in text
         # A report never opens or imports as a manuscript; the open document stays.
         assert not view.open_path(report)
         assert view.status_label.text() == strings.MANUSCRIPT_REPORT_NOT_MANUSCRIPT

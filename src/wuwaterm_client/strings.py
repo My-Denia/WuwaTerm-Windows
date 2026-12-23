@@ -659,7 +659,7 @@ TERMS_FILTER_ALL = "全部分类"
 TERMS_FILTER_LABEL = "分类筛选"
 TERMS_RESULTS_TITLE = "匹配结果"
 SETTINGS_APPEARANCE_DESCRIPTION = "选择桌面客户端的外观。更改会立即预览，取消时恢复。"
-SETTINGS_CONNECTION_DESCRIPTION = "使用本机词库即可查词。需要机器翻译时，再选择模型并填写 API Key。"
+SETTINGS_CONNECTION_DESCRIPTION = "查词只需本机词库。翻译和 AI 检查需选择模型并填写 API Key。"
 SETTINGS_CREDENTIAL_DESCRIPTION = "设备令牌保存在系统凭据存储中；修改凭据会立即生效。"
 SETTINGS_OPEN_PAIRING = "打开配对向导（一站式配置地址与令牌）…"
 SETTINGS_OPEN_DIAGNOSTICS = "放弃未保存的设置并打开服务诊断"
@@ -892,12 +892,12 @@ MANUSCRIPT_SEGMENT_FINISHED_MARK = "，已标记完成"
 MANUSCRIPT_SEGMENT_TRUNCATED_MARK = "，发现多于显示的 {count} 条"
 # Mention both the 128-finding count cap and the 64 KiB response cap, with split guidance.
 MANUSCRIPT_SEGMENT_TERMS_TRUNCATED = (
-    "第 {number} 段的术语发现已达单段上限（最多 128 条或响应 64 KiB），当前仅显示前 {count} 条；"
-    "可记录已显示的选择。要查看其余结果，请拆分这一段后再检查。"
+    "第 {number} 段的术语发现已达单段上限（128 条或 64 KiB），只显示前 {count} 条。"
+    "可记录选择，或拆分该段后再检查。"
 )
 MANUSCRIPT_DOCUMENT_TERMS_TRUNCATED = (
-    "本次报告已达单次上限（最多 128 条或响应 64 KiB），当前仅显示前 {count} 条；"
-    "要检查其余发现，请插入空行拆小段落后再检查。"
+    "本次报告已达单次上限（128 条或 64 KiB），只显示前 {count} 条。"
+    "请插入空行分段后再检查。"
 )
 MANUSCRIPT_CANDIDATES_TRUNCATED = "候选词对已截断：可能仍有未显示的官方候选。"
 MANUSCRIPT_SEGMENT_CHOICES_MARK = "，选择 {count} 条"
@@ -914,7 +914,7 @@ MANUSCRIPT_NO_PENDING_SEGMENT = "没有待处理的段落。"
 MANUSCRIPT_SEGMENT_CHOICES = "这一段的术语选择"
 MANUSCRIPT_SEGMENT_CHOICE_ITEM = "{text} · {choice}"
 MANUSCRIPT_SEGMENT_CHOICE_UNCONFIRMED = "{text} · {choice}（待重新确认）"
-MANUSCRIPT_SEGMENT_CHOICE_WAITING = "{text} · {choice}（重查该段后生效）"
+MANUSCRIPT_SEGMENT_CHOICE_WAITING = "{text} · {choice}" + MANUSCRIPT_SEGMENT_WAITING_MARK
 MANUSCRIPT_SEGMENT_CHOICE_HISTORY = "{text} · {choice}（历史选择，可恢复）"
 MANUSCRIPT_SEGMENT_CHOICE_RESTORE = "恢复选择"
 MANUSCRIPT_SEGMENT_CHOICE_RESTORED = "已把历史选择恢复到这一段，待重新确认；可以撤销。"
@@ -1014,7 +1014,7 @@ MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY = "本地官方词库尚未就绪，暂
 MANUSCRIPT_CONSISTENCY_RETRY_COLLISION = "重试检查"
 MANUSCRIPT_CONSISTENCY_MORE_ISSUES = "仅显示前 {shown} 项，共 {total} 项。"
 MANUSCRIPT_LOOKUP_OFFICIAL = "查官方术语"
-MANUSCRIPT_LOOKUP_OFFICIAL_SMART = "智能查词（中/英）"
+MANUSCRIPT_LOOKUP_OFFICIAL_SMART = TERMS_MODE_SMART
 MANUSCRIPT_LOOKUP_OFFICIAL_LANG = "按{lang}查官方术语"
 MANUSCRIPT_LOOKUP_NO_SELECTION = "请先在原文或译文中选中需要查询的词。"
 MANUSCRIPT_CONSISTENCY_PREVIEW_TITLE = "全稿补丁预览：「{source}」→「{target}」"
@@ -1182,7 +1182,7 @@ MANUSCRIPT_TERM_GROUP_STATUS = {
 # A saved result was computed under a basis this session has not checked against
 # the live server yet, so no label may read as verified (已确认) before that check.
 MANUSCRIPT_TERM_SAVED_NOTE = "已保存，还没按当前词典检查"
-MANUSCRIPT_TERM_GROUP_STATUS_SAVED = "已保存，待确认"
+MANUSCRIPT_TERM_GROUP_STATUS_SAVED = MANUSCRIPT_SEGMENT_STATUS["saved"]
 MANUSCRIPT_TERM_GROUP_HEADER = "> {surface}（{count} 处） · {status}\n   {distribution}"
 MANUSCRIPT_TERM_GROUP_UNVERIFIED = "另有 {count} 段需重新检查：{segments}"
 MANUSCRIPT_TERM_OCCURRENCE_ROW = "  #{segment} · {summary}\n  原文：{source_context}\n  译文：{target_context}"
@@ -1193,10 +1193,10 @@ MANUSCRIPT_TERM_FILTER_EMPTY = "当前筛选条件下没有匹配的术语条目
 MANUSCRIPT_TERM_FILTER_UNHANDLED_EMPTY = "已隐藏 {count} 条已确认项，没有待处理项。"
 
 # -- The five review states (ui/review_states.py) -----------------------
-REVIEW_STATE_VERIFIED = "术语通过"
+REVIEW_STATE_VERIFIED = MANUSCRIPT_VERDICT_VERIFIED
 REVIEW_STATE_CONFLICT = "冲突"
-REVIEW_STATE_NEEDS_CHECK = "待确认"
-REVIEW_STATE_STALE = "需重新检查"
+REVIEW_STATE_NEEDS_CHECK = MANUSCRIPT_VERDICT_NEEDS_REVIEW
+REVIEW_STATE_STALE = MANUSCRIPT_FINDING_RECHECK
 REVIEW_STATE_UNEVALUATED = "未评估"
 
 # -- Keyboard navigation in the workbench -------------------------------
@@ -1720,7 +1720,7 @@ FIRST_RUN_MODEL_HIDE = "收起模型设置 v"
 FIRST_RUN_MODE_LABEL = "运行模式"
 FIRST_RUN_DIRECT_HEADLINE = "准备本地词库"
 FIRST_RUN_DIRECT_MESSAGE = "先下载或导入词库即可查词。翻译和 AI 检查需配置模型。"
-FIRST_RUN_DIRECT_STORAGE_NOTE = "API Key 按模型域名保存在 Windows 凭据管理器中。"
+FIRST_RUN_DIRECT_STORAGE_NOTE = "API Key 按服务地址保存在 Windows 凭据管理器中。"
 FIRST_RUN_DIRECT_PROVIDER_LABEL = "模型厂商预设"
 FIRST_RUN_DIRECT_BASE_URL_LABEL = "模型 API 地址"
 FIRST_RUN_DIRECT_BASE_URL_PLACEHOLDER = "https://api.deepseek.com/v1"
@@ -1753,7 +1753,7 @@ FIRST_RUN_DIRECT_MIRROR_TOGGLE_HIDE = "下载镜像 v"
 DICTIONARY_MIRROR_PREFIX_LABEL = "自定义数据镜像前缀（可选）"
 DICTIONARY_MIRROR_PREFIX_PLACEHOLDER = "例如 https://mirror.example.com/Arikatsu/WutheringWaves_Data"
 DICTIONARY_MIRROR_PREFIX_HINT = (
-    "留空则使用默认官方数据源；仅允许 https:// 前缀，不能包含查询参数、片段、路径穿越（..）或内嵌凭据。"
+    "留空使用官方数据源。请填 https:// 地址，不含参数、片段、.. 或凭据。"
 )
 DICTIONARY_MIRROR_PREFIX_INVALID = (
     "数据镜像前缀无效。仅允许 https:// 前缀，且不能包含查询参数、片段、路径穿越（..）或内嵌凭据。"
@@ -1869,7 +1869,7 @@ CORE_FALLBACK_UNSAVED = "{version} 启动验证失败，已自动回退；本次
 CORE_RECORD_UNSAVED = "Core 版本选择记录未能保存，下次启动会重新校验。"
 
 SETTINGS_DICTIONARY_SECTION_TITLE = "本地词库"
-SETTINGS_DICTIONARY_DESCRIPTION = "管理本机直连模式使用的官方术语词典与领域知识库。手动导入仅以只读方式复制，绝不修改源文件。"
+SETTINGS_DICTIONARY_DESCRIPTION = "管理本机的官方词典和知识库。导入时保留源文件。"
 SETTINGS_DICTIONARY_STATUS_LABEL = "当前状态"
 SETTINGS_DICTIONARY_REVISION_LABEL = "活跃修订"
 SETTINGS_DICTIONARY_GAME_VERSION_LABEL = "游戏版本"
