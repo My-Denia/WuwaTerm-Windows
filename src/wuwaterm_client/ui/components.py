@@ -511,14 +511,15 @@ class EmptyStateCard(QFrame):
             row_label = QLabel(text, row)
             row_label.setWordWrap(True)
 
-            done_label = QLabel(row)
-            done_label.setText(strings.STEP_DONE_MARK if done else "")
-
             row_layout = QHBoxLayout(row)
             row_layout.setContentsMargins(0, 0, 0, 0)
             row_layout.setSpacing(8)
             row_layout.addWidget(row_label, 1)
-            row_layout.addWidget(done_label)
+            if done:
+                mark = QLabel(row)
+                mark.setPixmap(icon("check", "success").pixmap(16, 16))
+                row_layout.addWidget(mark)
+                row_layout.addWidget(QLabel(strings.STEP_DONE_MARK, row))
 
             set_dynamic_property(row, "done", bool(done))
             self._steps_layout.addWidget(row)
