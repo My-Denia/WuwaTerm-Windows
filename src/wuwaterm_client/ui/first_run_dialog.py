@@ -275,7 +275,7 @@ def _dictionary_failure_detail(error: str | None) -> str:
     if label == "DataSourceError: downloaded data failed validation":
         return strings.DICTIONARY_VALIDATION_RETRY
     if label == "DataSourceError: download was interrupted":
-        return "下载中断，请重试。"
+        return strings.DICTIONARY_DOWNLOAD_INTERRUPTED
     return error
 
 

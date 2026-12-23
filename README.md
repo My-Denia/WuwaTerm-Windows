@@ -22,16 +22,17 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ### 0.25.0 的变化
 
-- 内置 Core 0.35.0，支持《鸣潮》4.0 官方术语。
+- 内置 Core 0.36.0，支持《鸣潮》4.0 官方术语。
+- 翻译时不再把未收录的新人物名截成已有角色的短名。例如，文中的「卡洛娅」不会再被当成「卡洛」。
 - 修复首次准备词库时随机失败的问题。
-- 从打开程序到词库就绪，热启动从 4.4 秒降到 2.1 秒，冷启动从 5.5 秒降到 2.5 秒；启动时界面最长停顿从 1.3～1.5 秒降到 0.1 秒以内。窗口出现的时间没有变快。以上是同一台 Windows 11 电脑上对比 0.24.0 和 #145 测试包的结果（热启动 10 次、冷启动 6 次，取中位数），未包含新 Core 0.35.0。
+- 从打开程序到词库就绪，热启动从 4.4 秒降到 2.1 秒，冷启动从 5.5 秒降到 2.5 秒；启动时界面最长停顿从 1.3～1.5 秒降到 0.1 秒以内。窗口出现的时间没有变快。以上是同一台 Windows 11 电脑上对比 0.24.0 和 #145 测试包的结果（热启动 10 次、冷启动 6 次，取中位数），未包含新 Core 0.36.0。
 - 远程模式需要 Core 0.32.0 或更高版本。
 
 ### 从 0.24.0 升级
 
 保存稿件并退出，解压到新目录后运行 `WuwaTerm.exe`。保留原有设置、稿件、个人术语和翻译记忆。
 
-- 一直使用内置 Core 的用户会直接运行 0.35.0。已有 3.8 词库时，点击窗口上方的「更新本地词库」即可升级。更新时仍能查旧词库，失败后可重试。
+- 一直使用内置 Core 的用户会直接运行 0.36.0。已有 3.8 词库时，点击窗口上方的「更新本地词库」即可升级。更新时仍能查旧词库，失败后可重试。
 - 曾单独更新 Core 的用户可能仍在运行兼容的旧版本。请在「设置 → 本地词库与 Core」查看「正在运行」。若仍是旧版，点击「恢复内置」，重启后再更新词库。
 
 ### 历史版本
@@ -69,7 +70,7 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ### 接口与稿件格式
 
-`contracts/sources.json` 固定 Core `88b995ca`（`v0.35.0`）与 Web `87446af8`（`web-v0.19.0` 下的 `web/`）。本地控制协议为 `local-v1`，共享文本内核为 `0.4.0`（原生 wheel `0.4.4`）。客户端仅在用户显式开启个人记忆发送（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考（这是客户端的发送预算：记忆参考至多 3 条、各侧至多 400 标量、合计至多 1200 标量）；文档锚点由当前稿件自身构成，随语境传输与能力开关发送；服务端未列出能力时自动剥离这三个字段。
+`contracts/sources.json` 固定 Core `6583891a`（`v0.36.0`）与 Web `87446af8`（`web-v0.19.0` 下的 `web/`）。本地控制协议为 `local-v1`，共享文本内核为 `0.4.0`（原生 wheel `0.4.4`）。客户端仅在用户显式开启个人记忆发送（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考（这是客户端的发送预算：记忆参考至多 3 条、各侧至多 400 标量、合计至多 1200 标量）；文档锚点由当前稿件自身构成，随语境传输与能力开关发送；服务端未列出能力时自动剥离这三个字段。
 
 单机直连模式通过本机 HTTP 接口查词、翻译与审校，只有需要模型的步骤会请求你在引导或设置里填写的 LLM 端点。远程模式下，这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
 `GET /v1/meta` 回复里的 `api_version` 字段。稿件审校还需要服务端支持 `review-v2`;语义审校和翻译
@@ -143,7 +144,7 @@ Get-FileHash .\WuwaTerm-0.25.0-windows-x64.zip -Algorithm SHA256
 
 要手动切换，可点「恢复内置」，有上一版本时也可点「回退到 <版本号>」。选择会立即保存，下次启动客户端时生效。恢复内置会保留已下载的版本。版本文件和选择记录分别保存在 `%LOCALAPPDATA%\WuwaTerm\core-versions\` 和 `%LOCALAPPDATA%\WuwaTerm\core-selection.json`。
 
-整包升级保留独立 Core 的选择。启动时先试用待确认版本，再选已确认版本。与内置版本相同、曾启动失败、缺失或不兼容的候选会跳过。没有可用候选时运行内置 0.35.0。若已确认的独立版本就是 0.35.0 且没有其他待试用版本，会直接使用内置版本。若待试用版本是 0.35.0 而仍有兼容的旧版已确认，则继续使用该旧版。词库更新取决于正在运行的 Core。
+整包升级保留独立 Core 的选择。启动时先试用待确认版本，再选已确认版本。与内置版本相同、曾启动失败、缺失或不兼容的候选会跳过。没有可用候选时运行内置 0.36.0。若已确认的独立版本就是 0.36.0 且没有其他待试用版本，会直接使用内置版本。若待试用版本是 0.36.0 而仍有兼容的旧版已确认，则继续使用该旧版。词库更新取决于正在运行的 Core。
 
 设置环境变量 `WUWATERM_CORE_EXECUTABLE` 指向兼容的 Core 可执行文件后，单机模式优先使用它，版本信息只读，需自行更新。直接运行源码且未指定该变量时，用当前 Python 解释器启动 `-m wuwaterm.core_cli`，同样是独立进程。远程模式下由服务器管理员更新 Core。
 
@@ -173,7 +174,7 @@ Get-FileHash .\WuwaTerm-0.25.0-windows-x64.zip -Algorithm SHA256
 ## 界面怎么用
 
 - 快速翻译页点击「转入稿件」，可带着原文、方向和匹配当前原文的译文继续编辑。切换前会提示处理未保存的稿件。
-- 支持流式翻译的 Core（包括内置 Core 0.35.0）会逐段显示只读预览。中断后可重试，预览不会写入稿件或翻译记忆。未声明流式能力的远程服务或较旧独立 Core 仍使用普通翻译。
+- 支持流式翻译的 Core（包括内置 Core 0.36.0）会逐段显示只读预览。中断后可重试，预览不会写入稿件或翻译记忆。未声明流式能力的远程服务或较旧独立 Core 仍使用普通翻译。
 - 在稿件里选中词句，点击「查证选区」。支持查证的 Core 会收到选区和最多 400 字的上下文，旧版只收到选区。个人词条和确认记忆在本机叠加，查证不调用模型。选择译法后可插入译文或打开个人术语表保存。
 
 右上角可切换稿件、查词和短译，齿轮按钮打开设置。默认进入双栏稿件编辑器。
@@ -712,7 +713,7 @@ Windows 凭据,找到 WuwaTerm 条目并删除(每个服务器地址一条)。
 - `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：先从 `core-lock.json` 下载并校验预编译的 `wuwaterm` 与 manylinux 版 `_wuwaterm_text_kernel` wheel（无需 Rust 工具链），再检出固定的 Core、Web 源码并运行纯稿件与契约测试文件。
 - `Windows build and contracts`（`windows-build.yml`）：由 `core-wheels` 作业按 `core-lock.json` 下载并校验预编译的 Core 与 `win_amd64` 原生内核 wheel，随后并行运行 `test (1/2)` 与 `test (2/2)`（`windows-latest`、`uv sync --locked`、安装校验后的 Core wheel 与完整 `pytest` 套件）、`screenshots`（离屏工作台截图）、`package`（`uv build --no-cache` 与制品检查、`build.ps1` PyInstaller 打包、ZIP 校验与解压自检、构建残留检查），并由汇总门禁 `build and test` 确认全部通过。
 
-下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 0.14.0 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再按 `core-lock.json` 下载并校验预编译的匹配 `cp311-abi3-win_amd64` 原生内核 wheel 与 Core Python wheel（两者锁定同一 Core 发布版本，当前为 Core `v0.35.0`、内核 wheel `0.4.4`（运行时报告 `0.4.0`）；固定 Core 提交见 `core-lock.json` 与 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `88b995caae77606b8b2477f883386ed969148c36`；无需 Rust 工具链）：
+下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 0.14.0 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再按 `core-lock.json` 下载并校验预编译的匹配 `cp311-abi3-win_amd64` 原生内核 wheel 与 Core Python wheel（两者锁定同一 Core 发布版本，当前为 Core `v0.36.0`、内核 wheel `0.4.4`（运行时报告 `0.4.0`）；固定 Core 提交见 `core-lock.json` 与 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `6583891a803a2dbd28c715bf16f7e03e37bb0014`；无需 Rust 工具链）：
 
 ```powershell
 uv sync --locked --managed-python --python 3.12.16 --extra dev --extra build
@@ -747,7 +748,7 @@ $env:PYTHONPATH = "src"
 python -m pytest tests/test_manuscript.py
 ```
 
-跨产品契约测试还需 Node 及 [固定的 Core 和 Web 源码](contracts/sources.json)，两者分别固定到 `My-Denia/WuwaTerm` 的对应发布提交（Core 为 `v0.35.0` 的 `88b995ca`，Web 为 `web-v0.19.0` 的 `87446af8`）。`WUWATERM_CORE_ROOT` 指向固定 Core 提交的仓库根目录，`WUWATERM_WEB_ROOT` 指向固定 Web 提交下包含 `package.json`、`lib/` 和 `contracts/` 的 `web/` 目录。源码文件哈希与记录不符会失败；设置 `WUWATERM_CONTRACTS_REQUIRED=1` 后，缺少源码或 Node 也会失败。CI 强制执行 Core API 和 Web 双向稿件测试。
+跨产品契约测试还需 Node 及 [固定的 Core 和 Web 源码](contracts/sources.json)，两者分别固定到 `My-Denia/WuwaTerm` 的对应发布提交（Core 为 `v0.36.0` 的 `6583891a`，Web 为 `web-v0.19.0` 的 `87446af8`）。`WUWATERM_CORE_ROOT` 指向固定 Core 提交的仓库根目录，`WUWATERM_WEB_ROOT` 指向固定 Web 提交下包含 `package.json`、`lib/` 和 `contracts/` 的 `web/` 目录。源码文件哈希与记录不符会失败；设置 `WUWATERM_CONTRACTS_REQUIRED=1` 后，缺少源码或 Node 也会失败。CI 强制执行 Core API 和 Web 双向稿件测试。
 
 离线性能基准脚本为 `scripts/benchmark_windows_perf.py` 与 `scripts/compare_perf_revisions.py`，重构前（`e6835f3`）与当前工作台架构（`bd239c7`）的 6 项量化性能对照结果见 [工作台性能对照基准报告](docs/benchmarks/workbench-before-after.md)；500 / 1000 / 2000 段大稿的后续两轮定向优化分别见 [D2 报告](docs/benchmarks/d2-before-after.md) 与 [D3 报告](docs/benchmarks/d3-before-after.md)。
 
