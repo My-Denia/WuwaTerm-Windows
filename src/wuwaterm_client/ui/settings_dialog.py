@@ -443,7 +443,6 @@ class SettingsDialog(QDialog):
             strings.SETTINGS_DICTIONARY_IMPORT_BUTTON, dictionary_card
         )
         self.import_dictionary_button.setObjectName("secondaryButton")
-        self.import_dictionary_button.clicked.connect(self._focus_dictionary_page)
         self.import_dictionary_button.clicked.connect(self._on_import_dictionary_clicked)
 
         dict_actions = QFormLayout()
@@ -774,6 +773,8 @@ class SettingsDialog(QDialog):
         self.mirror_prefix_error.show_error(text)
         mark_field_invalid(self.mirror_prefix_edit, True)
         self.mirror_prefix_edit.setFocus()
+        self.scroll_area.widget().layout().activate()
+        self.scroll_area.ensureWidgetVisible(self.mirror_prefix_error)
 
     def _effective_llm_fields(self) -> tuple[str, str, bool]:
         """Return the selected address, model and whether to apply the pair.
@@ -1163,6 +1164,7 @@ class SettingsDialog(QDialog):
         )
         if not chosen:
             return
+        self._focus_dictionary_page()
         self.import_dictionary_file(Path(chosen))
 
     def import_dictionary_file(self, source: Path) -> None:

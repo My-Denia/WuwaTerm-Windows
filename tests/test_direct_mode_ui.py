@@ -587,6 +587,12 @@ def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_updat
         from PySide6.QtWidgets import QFileDialog
         from wuwaterm_client.services.dictionary_bootstrap import DictionaryImportError
 
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: ("", ""))
+        dialog.import_dictionary_button.setFocus()
+        dialog.import_dictionary_button.click()
+        qapp.processEvents()
+        assert dialog.import_dictionary_button.hasFocus()
+
         monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(tmp_path / "terms.db"), ""))
         monkeypatch.setattr(feed, "import_terms_db", AsyncMock(side_effect=DictionaryImportError("invalid")))
         dialog.import_dictionary_button.setFocus()
@@ -597,6 +603,13 @@ def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_updat
         feed.import_terms_db.assert_awaited_once()
         assert not dialog.mirror_prefix_edit.hasFocus()
         assert scroll.value() == 0
+
+        dialog.mirror_prefix_edit.setText("http://mirror.example.invalid")
+        button.click()
+        qapp.processEvents()
+        error = dialog.mirror_prefix_error
+        assert error.isVisible() and viewport.rect().contains(error.mapTo(viewport, error.rect().bottomLeft()))
+        dialog.mirror_prefix_edit.clear()
 
         async def resume():
             from wuwaterm.constants import get_source_profile
