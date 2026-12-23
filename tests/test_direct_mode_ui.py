@@ -550,14 +550,25 @@ def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_updat
         dialog._select_category(3)
         dialog.resize(600, 420)
         dialog.show()
-        for index in (0, 1, 2, 3):
+        for index in (3, 0, 1, 2, 3):
             dialog._select_category(index)
             qapp.processEvents()
             assert dialog.scroll_area.horizontalScrollBar().maximum() == 0
+            scroll = dialog.scroll_area.verticalScrollBar()
+            assert scroll.value() == 0
+            if index in (0, 2):
+                assert scroll.maximum() == 0
+            elif index == 3:
+                scroll.setValue(scroll.maximum())
+        scroll.setValue(0)
         viewport = dialog.scroll_area.viewport()
         button = dialog.update_dictionary_button
         assert button.isVisible() and button.isEnabled()
         assert viewport.rect().contains(button.mapTo(viewport, QPoint(0, button.height() - 1)))
+        first = button.mapTo(viewport, QPoint())
+        imported = dialog.import_dictionary_button.mapTo(viewport, QPoint())
+        if imported.y() >= first.y() + button.height():
+            assert imported.x() == first.x()
         assert strings.DICTIONARY_BUSY_RETRY in dialog.dictionary_status_value.text()
 
         async def resume():

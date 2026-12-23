@@ -444,16 +444,17 @@ class SettingsDialog(QDialog):
 
         dict_actions = QFormLayout()
         dict_actions.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
-        dict_actions.setSpacing(8)
+        dict_actions.setVerticalSpacing(8)
+        dict_actions.setHorizontalSpacing(0)
         primary_buttons = QWidget(dictionary_card)
         primary = QHBoxLayout(primary_buttons)
-        primary.setContentsMargins(0, 0, 0, 0)
+        primary.setContentsMargins(0, 0, 8, 0)
         primary.addWidget(self.update_dictionary_button)
         primary.addWidget(self.rebuild_dictionary_button)
         secondary = QHBoxLayout()
         secondary.addWidget(self.cancel_dictionary_button)
-        secondary.addStretch(1)
         secondary.addWidget(self.import_dictionary_button)
+        secondary.addStretch(1)
         dict_actions.addRow(primary_buttons, secondary)
 
         mirror_label = QLabel(strings.DICTIONARY_MIRROR_PREFIX_LABEL, dictionary_card)
@@ -562,13 +563,6 @@ class SettingsDialog(QDialog):
             local_title = strings.CORE_CATEGORY
         self._add_category_page(local_cards, strings.SETTINGS_DICTIONARY_DESCRIPTION)
 
-        self.scroll_area = QScrollArea(self)
-        self.scroll_area.setObjectName("settingsScroll")
-        self.scroll_area.setWidget(self.category_stack)
-        self.scroll_area.setWidgetResizable(True)
-        self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-
         categories = (
             (strings.SETTINGS_APPEARANCE_SECTION_TITLE, "panels-top-left"),
             (strings.SETTINGS_CONNECTION_SECTION_TITLE, "link-2"),
@@ -603,7 +597,7 @@ class SettingsDialog(QDialog):
         self._body = body
         body.setSpacing(12)
         body.addWidget(self.category_sidebar)
-        body.addWidget(self.scroll_area, 1)
+        body.addWidget(self.category_stack, 1)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 16, 20, 16)
         layout.setSpacing(12)
@@ -660,7 +654,19 @@ class SettingsDialog(QDialog):
         for card in cards:
             page_layout.addWidget(card)
         page_layout.addStretch(1)
-        self.category_stack.addWidget(page)
+        # The stack's size hint includes hidden pages. Scroll each page
+        # independently so a long form never stretches its shorter siblings.
+        area = QScrollArea(self.category_stack)
+        area.setObjectName("settingsScroll")
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        area.setWidget(page)
+        self.category_stack.addWidget(area)
+
+    @property
+    def scroll_area(self) -> QScrollArea:
+        return self.category_stack.currentWidget()
 
     def _select_category(self, index: int) -> None:
         if not isinstance(index, int) or not 0 <= index < self.category_stack.count():
@@ -678,11 +684,14 @@ class SettingsDialog(QDialog):
                 self.core_settings.refresh()
 
     def _update_compact_navigation(self) -> None:
-        # The widest page sets the minimum for the entire stack. Reserve
-        # space for a vertical scrollbar before deciding to keep the sidebar.
+        # Keep navigation stable when switching between short and long forms.
+        widest = max(
+            self.category_stack.widget(i).widget().minimumSizeHint().width()
+            for i in range(self.category_stack.count())
+        )
         margins = self.layout().contentsMargins()
         required = (self.category_sidebar.sizeHint().width() + self._body.spacing()
-                    + self.category_stack.minimumSizeHint().width()
+                    + widest
                     + self.scroll_area.verticalScrollBar().sizeHint().width())
         compact = self.width() < max(560, required + margins.left() + margins.right())
         self.category_sidebar.setVisible(not compact)
