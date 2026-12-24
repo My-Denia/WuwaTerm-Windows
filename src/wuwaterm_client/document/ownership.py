@@ -532,6 +532,8 @@ def _splice(doc, cuts, side, start, end, text, rewrite=""):
             for near in (_beside(reversed(left)), _beside(right)):
                 if near and not everything:
                     everything = tuple(k for k in near.owners if k in gone)
+        if everything and sum(bool(t.strip()) for t in _NEWLINE.split(text)) > 1:
+            mixed = True  # may hold a paragraph added beside it: see translations_of
     for index, line in enumerate(lines):
         here, at = at, at + len(line)
         if index % 2:
