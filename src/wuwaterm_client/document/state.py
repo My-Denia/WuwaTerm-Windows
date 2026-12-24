@@ -187,7 +187,8 @@ def decode(state, source: str, target: str) -> tuple[Document, bool] | None:
         for entry in state["owners"]:
             if type(entry) is int:
                 unit = units[_count(entry, len(units))]
-                owners.append(Owner(unit, unit.source, unit.target, unit.baseline))
+                # An owner's texts are stripped; its unit keeps the indent.
+                owners.append(Owner(unit, unit.source.strip(), unit.target.strip(), unit.baseline))
             else:
                 i, *rest = entry
                 unit = units[_count(i, len(units))]
