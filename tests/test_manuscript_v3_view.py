@@ -327,7 +327,7 @@ def test_a_failed_segment_keeps_the_others_and_the_next_run_continues_from_it(qa
     asyncio.run(scenario())
 
 
-def test_leaving_long_mode_moves_choices_to_history_and_the_file_stays_v3(qapp, tmp_path) -> None:
+def test_leaving_long_mode_moves_choices_to_history_and_the_file_keeps_them(qapp, tmp_path) -> None:
     async def scenario():
         core = Core()
         view = make_view(core)
@@ -344,7 +344,7 @@ def test_leaving_long_mode_moves_choices_to_history_and_the_file_stays_v3(qapp, 
         assert entry["source_span"]["text"] == "甲术" and entry["choice"] == "official_pair"
         view._path = tmp_path / "short.json"
         assert view.save_document()
-        assert load_workfile(view._path)["format"] == "wuwaterm-manuscript-v3"
+        assert load_workfile(view._path)["segment_choice_history"] == [entry]
     asyncio.run(scenario())
 
 
@@ -379,7 +379,7 @@ def test_a_save_over_the_history_cap_changes_nothing_and_lists_entries_to_remove
     asyncio.run(scenario())
 
 
-def test_a_handled_semantic_suggestion_stays_handled_after_reopening_a_v3_file(qapp, tmp_path) -> None:
+def test_a_handled_semantic_suggestion_stays_handled_after_reopening_the_file(qapp, tmp_path) -> None:
     def issues(source, target):
         if not source.startswith("甲术段02"):
             return []
@@ -394,7 +394,6 @@ def test_a_handled_semantic_suggestion_stays_handled_after_reopening_a_v3_file(q
         view.semantic_list.setCurrentRow(0)
         view.ignore_button.click()
         reopened = reopen(view, tmp_path / "semantic.json", core)
-        assert load_workfile(tmp_path / "semantic.json")["format"] == "wuwaterm-manuscript-v3"
         await review(reopened)
         [live] = reopened._session.issues()
         assert reopened._issue_state(live) == "ignored_carried"

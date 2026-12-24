@@ -17,6 +17,7 @@ import asyncio
 import bisect
 import copy
 from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,7 @@ from ..errors import ClientError
 from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
 from ..document.ownership import Document, translation_of
+from ..document.state import decode, encode
 from ..document_controller import (
     DOCUMENT_REVIEW_LIMIT as _DOCUMENT_REVIEW_LIMIT, Translation as _Translation,
     DocumentRunController, blank as _blank,
@@ -59,7 +61,7 @@ from ..manuscript import (
     restore_paragraph_protection, sanitize_duplicate_choices, save_workfile, serialize_workfile,
     _paragraphs as _manuscript_paragraphs,
 )
-from ..recovery import RecoveryState, clear_recovery, load_recovery, save_recovery
+from ..recovery import DraftWriter, RecoveryState, clear_recovery, load_recovery, save_recovery
 from ..search_replace import SearchReplaceController
 from ..segmentation import (
     SEGMENT_LIMIT, STATUS_NEEDS_MANUAL_SPLIT, STATUS_READY, STATUS_UNTRANSLATED, WHITESPACE,
@@ -279,8 +281,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._tm_timer.setInterval(300)
         self._tm_timer.timeout.connect(self._refresh_tm_panel)
         self._recovery_pending = False
-        # A restored draft whose pairing was lost says so again until it is saved or left.
-        self._recovered_unpaired = False
+        self._drafts = DraftWriter()
         self._recovery_timer = QTimer(self)
         self._recovery_timer.setSingleShot(True)
         self._recovery_timer.setInterval(1500)
@@ -3589,7 +3590,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return
         self._recovery_pending = False
         self.recovery_banner.clear()
-        self._replace_document(payload, (payload.get("progress") or {}).get("current"))
+        read = (None if state.translation_state is None
+                else decode(state.translation_state, payload["source"], payload["target"]))
+        if read is not None and state.alignments is not None:
+            payload["alignments"] = state.alignments
+        self._replace_document(payload, (payload.get("progress") or {}).get("current"), read)
         self._controller.reset_known_texts(payload)
         self._controller.restore_invalidations(state.alignment_invalidations)
         structured, v6_notice = self._adopt_v6_state(payload)
@@ -3598,10 +3603,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._refresh_subtitle_qa()
         self._set_review_state("history" if payload["history"] else "none")
         self._show_segment_term_report()
+        unreadable = state.translation_state is not None and read is None
         self.status_label.setText((v6_notice or strings.RECOVERY_RESTORED_STATUS)
-                                  + (strings.RECOVERY_UNPAIRED_NOTE if state.unpaired else ""))
+                                  + (strings.MANUSCRIPT_STATE_UNREADABLE if unreadable else ""))
         self._update_controls()
-        self._recovered_unpaired = state.unpaired
         self._save_recovery_snapshot()
 
     def _discard_recovery_draft(self) -> None:
@@ -3611,8 +3616,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.recovery_banner.clear()
 
     def _clear_recovery_draft(self) -> None:
-        self._recovered_unpaired = False
         if self._recovery_path is not None:
+            self._drafts.cancel()
             clear_recovery(self._recovery_path)
 
     def _schedule_recovery_save(self) -> None:
@@ -3632,16 +3637,21 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return
         self._recovery_timer.stop()
         if self.document_dirty and self._has_recovery_content(self._payload):
+            # Take what may change while this thread goes on; the writer encodes,
+            # serializes and syncs. The ownership document is never altered.
+            low = self._controller.translator.alignments_for_file(stateless=True)
             try:
-                # As saving would write it: restoring reads it back the same way.
-                alignments, unpaired = self._controller.translator.alignments_for_save()
-                snapshot = prepare_recovery_snapshot({**self._payload, "alignments": alignments},
+                snapshot = prepare_recovery_snapshot({**self._payload, "alignments": low},
                                                      self._controller.semantic_texts)
-                save_recovery(self._recovery_path, snapshot, source_path=self._path,
-                              alignment_invalidations=self._controller.alignment_invalidations,
-                              unpaired=unpaired or self._recovered_unpaired)
-            except (OSError, WorkfileError):
-                pass
+            except WorkfileError:
+                return
+            write = partial(
+                save_recovery, self._recovery_path, snapshot, source_path=self._path,
+                alignment_invalidations=copy.deepcopy(list(self._controller.alignment_invalidations)),
+                alignments=copy.deepcopy(self._payload["alignments"]))
+            edits = self._controller.edits
+            ownership, inferred = edits.ownership, edits.inferred
+            self._drafts.submit(lambda: write(translation_state=encode(ownership, inferred)))
 
     def _invalidate_report(self) -> None:
         previous = self._review_state
@@ -6315,6 +6325,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_OVER_MANUSCRIPT)
             return False
         copy = compatible_copy_payload(self._payload, target)
+        copy["alignments"] = self._controller.translator.alignments_for_file(stateless=True)
         # The copy follows the saved text: its semantic texts and, for the v6
         # target, its protection are the ones the open document would write.
         if "semantic_decisions" in copy:
@@ -6376,7 +6387,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # (over a cap, a duplicate choice) leaves the open draft exactly as it
         # was. The memory state changes only after the file is written.
         to_write = _copy_payload(payload)
-        to_write["alignments"], unpaired = self._controller.translator.alignments_for_save()
+        to_write["alignments"] = self._controller.translator.alignments_for_file()
+        edits = self._controller.edits
+        to_write["translation_state"] = encode(edits.ownership, edits.inferred, draft=False)
         protection = paragraph_protection_for_save(to_write.get("paragraph_protection"), to_write["target"])
         if protection:
             to_write["paragraph_protection"] = protection
@@ -6406,7 +6419,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._put_parts(sr.set_current(parts, cursor))
         for key in ("semantic_decisions", "semantic_texts", "semantic_history", "format_envelope",
                     "paragraph_protection", "entity_profiles"):
-            if key in written:
+            # An empty one of these three is the same file state as no key.
+            empty = key in ("format_envelope", "paragraph_protection", "entity_profiles") and not written.get(key)
+            if key in written and not empty:
                 self._payload[key] = written[key]
             else:
                 self._payload.pop(key, None)
@@ -6423,8 +6438,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._recovery_timer.stop()
         self._clear_recovery_draft()
         self.recovery_banner.clear()
-        self.status_label.setText(strings.MANUSCRIPT_SAVE_DONE
-                                  + (strings.MANUSCRIPT_ALIGNMENT_NOT_SAVED if unpaired else ""))
+        self.status_label.setText(strings.MANUSCRIPT_SAVE_DONE)
         self._update_controls()
         self.documentSaved.emit()
         return True
@@ -6463,7 +6477,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         except (OSError, WorkfileError, ValueError) as exc:
             self.status_label.setText(strings.MANUSCRIPT_OPEN_FAILED.format(reason=str(exc)))
             return False
-        self._replace_document(value, (value.get("progress") or {}).get("current"))
+        state = value.pop("translation_state", None)
+        read = None if state is None else decode(state, value["source"], value["target"])
+        self._replace_document(value, (value.get("progress") or {}).get("current"), read)
         # The loaded texts are the versions on-file decisions usually refer to;
         # keep them so an edit before the next review does not lose them.
         self._controller.reset_known_texts(value)
@@ -6480,7 +6496,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._set_review_state("history" if value["history"] else "none")
         # Saved segment results show as saved: nothing is sent until a review.
         self._show_segment_term_report()
-        self.status_label.setText(v6_notice or strings.MANUSCRIPT_OPENED)
+        unreadable = strings.MANUSCRIPT_STATE_UNREADABLE if state is not None and read is None else ""
+        self.status_label.setText((v6_notice or strings.MANUSCRIPT_OPENED) + unreadable)
         self._update_controls()
         self.documentOpened.emit(name)
         return True
@@ -6538,7 +6555,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._update_controls()
         return True
 
-    def _replace_document(self, value: dict, cursor: int | None) -> None:
+    def _replace_document(self, value: dict, cursor: int | None,
+                          read: tuple[Document, bool] | None = None) -> None:
         """Leave the open manuscript and hold ``value`` in its place: the one
         way opening and New replace the whole document."""
         self.documentLeaving.emit()
@@ -6580,6 +6598,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._official_collision_extra_queries.clear()
         self._cancel_official_collision_work()
         self._set_payload(value)
+        if read is not None:
+            self._controller.edits.read_ownership(*read)
         # Opening or clearing a document has not moved the caret: cancel the
         # follow timer started by _set_payload so a restored progress.current
         # (or None) is not overwritten by caret offset 0, and update counts now.

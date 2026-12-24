@@ -1,4 +1,4 @@
-"""Read and safely save the public Web's manuscript workfiles (v1 to v7).
+"""Read and safely save the public Web's manuscript workfiles (v1 to v8).
 
 Reports and decisions in v1/v2 files, and the document-mode choices in them, stay
 historical data (Core ADR 0015, unchanged): this module does not grant them runtime
@@ -23,7 +23,11 @@ skeleton or a protected paragraph is still current is decided by the caller
 needs the paragraph hashes).  v7 (public Web ``contracts/manuscript-v7/SPEC.md``)
 adds ``entity_profiles``, the character profiles a translation keeps names,
 renderings, pronouns and forms of address consistent with; a manuscript without
-profiles keeps its v6 or lower bytes.
+profiles keeps its v6 or lower bytes.  v8 is v7 with ``translation_state``, which
+source every translated character belongs to (``document/state.py``). A payload
+that carries one is written as v8 with all of v7's keys; this module keeps the
+state as it is and never refuses a file over what it holds, so the text of a
+manuscript opens even when its state cannot be used.
 
 Layer 1 structure checks (Core ``POST /v1/structure-checks``, ADR 0022) never
 reach this module: a manuscript of any version holds no structure finding, and
@@ -52,8 +56,9 @@ WORKFILE_FORMAT_V4 = "wuwaterm-manuscript-v4"
 WORKFILE_FORMAT_V5 = "wuwaterm-manuscript-v5"
 WORKFILE_FORMAT_V6 = "wuwaterm-manuscript-v6"
 WORKFILE_FORMAT_V7 = "wuwaterm-manuscript-v7"
+WORKFILE_FORMAT_V8 = "wuwaterm-manuscript-v8"
 MAX_WORKFILE_BYTES = 1_048_576  # v1 and v2
-MAX_V3_BYTES = 46_137_344  # 44 MiB (v3 to v7)
+MAX_V3_BYTES = 46_137_344  # 44 MiB (v3 to v8)
 MAX_V3_TEXT_SCALARS = 46_137_344  # source, target and the semantic texts of a v3 to v7 file
 MAX_ENVELOPE_RAW_BYTES = 1_048_576  # v6 format_envelope.raw (the structured import cap)
 MAX_PROTECTED_PARAGRAPHS = 512  # one v6 paragraph_protection entry per paragraph, at most
@@ -116,6 +121,7 @@ _TOP_V3 = _TOP_V2 | {"segments", "segment_choice_history", "progress"}
 _TOP_V5 = _TOP_V3 | {"review_features"}
 _TOP_V6 = _TOP_V5 | {"format_envelope", "paragraph_protection"}
 _TOP_V7 = _TOP_V6 | {"entity_profiles"}
+_TOP_V8 = _TOP_V7 | {"translation_state"}
 _ENTITY_PROFILE_KEYS = {"name", "rendering", "pronoun", "address"}
 _ENVELOPE_KEYS = {"kind", "raw", "columns", "raw_sha256", "slot_count", "source_slots_sha256"}
 _PROTECTION_KEYS = {"target_index", "target_hash", "origin", "source_hash", "direction"}
@@ -1077,7 +1083,8 @@ def _parse_json(content: str) -> Any:
                        parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
     top = state["top"]
     if state["duplicate"] and top is not None and any(
-            key == "format" and item in (WORKFILE_FORMAT_V6, WORKFILE_FORMAT_V7) for key, item in top):
+            key == "format" and item in (WORKFILE_FORMAT_V6, WORKFILE_FORMAT_V7, WORKFILE_FORMAT_V8)
+            for key, item in top):
         raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
     return value
 
@@ -1355,15 +1362,18 @@ def is_ambiguous_mention(finding: Any) -> bool:
 
 
 def _parse_v3(value: dict[str, Any], *, v4: bool = False, v5: bool = False,
-              v6: bool = False, v7: bool = False) -> dict[str, Any]:
-    """The v3 to v7 reader (v3 SPEC "Reading", steps 3 to 10): v3 and v4
+              v6: bool = False, v7: bool = False, v8: bool = False) -> dict[str, Any]:
+    """The v3 to v8 reader (v3 SPEC "Reading", steps 3 to 10): v3 and v4
     differ only in their limits; v5 adds ``review_features``, the
     ``ambiguous_mention`` reason (only with ``ambiguous-mention-v1`` recorded)
     and the gap-tolerant segmentation label (v5 SPEC "Reading"); v6 adds the
     ``format_envelope`` and ``paragraph_protection`` shape checks; v7 adds
-    ``entity_profiles``."""
-    _safe_tree(value, items=MAX_V3_ITEMS)  # step 3
-    if not _keys(value, _TOP_V7 if v7 else _TOP_V6 if v6 else _TOP_V5 if v5 else _TOP_V3):  # step 4
+    ``entity_profiles``. v8 adds ``translation_state``, which has its own reader
+    and limits: none of the tree limits here apply to it."""
+    checked = {key: item for key, item in value.items() if key != "translation_state"} if v8 else value
+    _safe_tree(checked, items=MAX_V3_ITEMS)  # step 3
+    top = _TOP_V8 if v8 else _TOP_V7 if v7 else _TOP_V6 if v6 else _TOP_V5 if v5 else _TOP_V3
+    if not _keys(value, top):  # step 4
         raise WorkfileError("workfile_unsupported_format", "不支持此稿件格式或版本。")
     if v5 and not valid_review_features(value["review_features"]):
         raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
@@ -1425,10 +1435,10 @@ def _parse_v3(value: dict[str, Any], *, v4: bool = False, v5: bool = False,
 
 
 def parse_workfile(content: str) -> dict[str, Any]:
-    """Read a v1 to v7 workfile. A v5, v6 or v7 file keeps its
-    ``review_features``; a v6 or v7 file also keeps its ``format_envelope``
-    and ``paragraph_protection``; a v7 file keeps its ``entity_profiles``.
-    A lower format has no such keys."""
+    """Read a v1 to v8 workfile. A v5 to v8 file keeps its
+    ``review_features``; v6 to v8 also keep their ``format_envelope``
+    and ``paragraph_protection``; v7 and v8 keep their ``entity_profiles``,
+    and v8 its ``translation_state``. A lower format has no such keys."""
     try:
         size = len(content.encode("utf-8"))
     except (AttributeError, UnicodeEncodeError) as exc:
@@ -1444,12 +1454,12 @@ def parse_workfile(content: str) -> dict[str, Any]:
         value, parsed = None, False
     if parsed and isinstance(value, dict) and value.get("format") in (
             WORKFILE_FORMAT_V3, WORKFILE_FORMAT_V4, WORKFILE_FORMAT_V5,
-            WORKFILE_FORMAT_V6, WORKFILE_FORMAT_V7):
+            WORKFILE_FORMAT_V6, WORKFILE_FORMAT_V7, WORKFILE_FORMAT_V8):
         fmt = value.get("format")
-        return _parse_v3(value, v4=fmt == WORKFILE_FORMAT_V4,
-                         v5=fmt in (WORKFILE_FORMAT_V5, WORKFILE_FORMAT_V6, WORKFILE_FORMAT_V7),
-                         v6=fmt in (WORKFILE_FORMAT_V6, WORKFILE_FORMAT_V7),
-                         v7=fmt == WORKFILE_FORMAT_V7)
+        v7 = fmt in (WORKFILE_FORMAT_V7, WORKFILE_FORMAT_V8)
+        v6 = v7 or fmt == WORKFILE_FORMAT_V6
+        return _parse_v3(value, v4=fmt == WORKFILE_FORMAT_V4, v5=v6 or fmt == WORKFILE_FORMAT_V5,
+                         v6=v6, v7=v7, v8=fmt == WORKFILE_FORMAT_V8)
     # Every other input gets the v2 reader's result, starting with its own 1 MiB check.
     if size > MAX_WORKFILE_BYTES:
         raise _too_large()
@@ -1641,11 +1651,11 @@ def _v1v2_legacy_fits(value: Mapping[str, Any]) -> bool:
 
 
 def _v3_content(payload: Mapping[str, Any], value: dict[str, Any], *, v5: bool = False,
-                v6: bool = False, v7: bool = False) -> str:
-    """Minified canonical v3 to v7 bytes. Without ``v5``/``v6``/``v7``, the
+                v6: bool = False, v7: bool = False, v8: bool = False) -> str:
+    """Minified canonical v3 to v8 bytes. Without ``v5``/``v6``/``v7``, the
     lowest of v3 and v4 that holds the payload; v5 appends ``review_features``
     last; v6 appends ``format_envelope`` and ``paragraph_protection`` after it;
-    v7 appends ``entity_profiles`` last. Only the oldest semantic history
+    v7 appends ``entity_profiles``; v8 ``translation_state``. Only the oldest semantic history
     snapshots are dropped, and only while the file is over 44 MiB; a file still
     too large fails."""
     decisions = list(payload.get("semantic_decisions") or [])
@@ -1678,7 +1688,7 @@ def _v3_content(payload: Mapping[str, Any], value: dict[str, Any], *, v5: bool =
         )
         for r in records
     )
-    fmt = (WORKFILE_FORMAT_V7 if v7 else WORKFILE_FORMAT_V6 if v6 else WORKFILE_FORMAT_V5 if v5
+    fmt = (WORKFILE_FORMAT_V8 if v8 else WORKFILE_FORMAT_V7 if v7 else WORKFILE_FORMAT_V6 if v6 else WORKFILE_FORMAT_V5 if v5
            else WORKFILE_FORMAT_V3 if v3_compatible else WORKFILE_FORMAT_V4)
     if fmt != WORKFILE_FORMAT_V3 and isinstance(value.get("history"), list):
         value = {**value, "history": _order_document_history(value["history"])}
@@ -1687,7 +1697,9 @@ def _v3_content(payload: Mapping[str, Any], value: dict[str, Any], *, v5: bool =
         tail["format_envelope"] = _order_format_envelope(payload.get("format_envelope"))
         tail["paragraph_protection"] = _order_paragraph_protection(payload.get("paragraph_protection"))
     if v7:
-        tail["entity_profiles"] = _order_entity_profiles(payload.get("entity_profiles"))
+        tail["entity_profiles"] = _order_entity_profiles(payload.get("entity_profiles", []))
+    if v8:
+        tail["translation_state"] = payload["translation_state"]
 
     def write(history: list) -> str:
         return _minify({"format": fmt, **value, "semantic_decisions": decisions,
@@ -1776,7 +1788,8 @@ def _needs_v5(payload: Mapping[str, Any]) -> bool:
 
 
 def serialize_workfile(payload: Mapping[str, Any]) -> str:
-    """The lowest format that holds the payload (v7, v6, v5, then v1/v2 -> v3 -> v4).
+    """v8 for a payload with a ``translation_state``; else the lowest format
+    that holds it (v7, v6, v5, then v1/v2 -> v3 -> v4).
 
     0) The file's ``review_features`` is set first (``with_file_features``).
     1) Non-empty entity profiles -> v7.
@@ -1794,6 +1807,10 @@ def serialize_workfile(payload: Mapping[str, Any]) -> str:
         payload = with_file_features(payload)
         value = {key: payload[key] for key in ("source", "target", "direction", "alignments", "choices")}
         value["history"] = list(payload["history"])[-MAX_HISTORY:]
+        if payload.get("translation_state") is not None:
+            content = _v3_content(payload, value, v5=True, v6=True, v7=True, v8=True)
+            parse_workfile(content)
+            return content
         if _needs_v7(payload):
             content = _v3_content(payload, value, v5=True, v6=True, v7=True)
             parse_workfile(content)

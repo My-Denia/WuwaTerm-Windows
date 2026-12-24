@@ -4,10 +4,12 @@ Saves and reloads an in-progress manuscript workfile in the existing v1-v7
 JSON representation wrapped in a ``wuwaterm-recovery-v1`` envelope under
 ``%APPDATA%/WuwaTerm/recovery/draft.json`` (or an injected path).
 
-The envelope may also carry the session list of alignments edits invalidated
-(``alignment_invalidations``) and ``unpaired``, set when the workfile could not
-hold which translation belongs to which line. Both are session state, never part
-of the manuscript: the workfile inside holds only the kept alignments.
+The workfile inside is in a format without translation state, so that an older
+version can still restore the texts. Beside it the envelope carries
+``translation_state`` (``document/state.py``), ``alignments`` when the workfile
+may not hold the session's own, and the session list of alignments edits
+invalidated (``alignment_invalidations``). All are session state, never part of
+the manuscript.
 """
 
 from __future__ import annotations
@@ -15,7 +17,9 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-from collections.abc import Mapping, Sequence
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from concurrent import futures
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,7 +42,10 @@ class RecoveryState:
     dropped_conflicting_choices: int = 0
     error: str | None = None
     alignment_invalidations: tuple[dict[str, Any], ...] = ()
-    unpaired: bool = False
+    translation_state: Any = None
+    # The session's alignments when the workfile leaves them out: only true
+    # beside a translation state that can be read.
+    alignments: list[dict[str, Any]] | None = None
 
 
 def default_recovery_path(base_dir: Path | None = None) -> Path:
@@ -52,10 +59,12 @@ def save_recovery(
     *,
     source_path: Path | str | None = None,
     alignment_invalidations: Sequence[Mapping[str, Any]] = (),
-    unpaired: bool = False,
+    alignments: list[dict[str, Any]] | None = None,
+    translation_state: Mapping[str, Any] | None = None,
 ) -> None:
     """Atomically write ``payload`` (serialized as v1-v7 workfile) to ``path``,
-    with the session list of invalidated alignments beside it."""
+    with the session state beside it: ``alignments`` are the session's own,
+    which ``payload`` may leave out."""
     dropped_conflicts = 0
     try:
         workfile_json = manuscript.serialize_workfile(payload)
@@ -74,9 +83,11 @@ def save_recovery(
     invalidations = [dict(item) for item in alignment_invalidations if valid_invalidation(item)]
     if invalidations:
         envelope["alignment_invalidations"] = invalidations[-MAX_SESSION_INVALIDATIONS:]
-    if unpaired:
-        envelope["unpaired"] = True
-    encoded = json.dumps(envelope, ensure_ascii=False, indent=2) + "\n"
+    if alignments is not None and alignments != payload.get("alignments"):
+        envelope["alignments"] = alignments
+    if translation_state is not None:
+        envelope["translation_state"] = translation_state
+    encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.tmp-{os.getpid()}")
     try:
@@ -107,6 +118,9 @@ def load_recovery(path: Path) -> RecoveryState:
         if not isinstance(workfile_json, str):
             return RecoveryState(status="corrupt", error="missing workfile payload")
         payload = manuscript.parse_workfile(workfile_json)
+        held = data.get("alignments")
+        if held is not None and not manuscript.valid_alignments(held, payload["source"], payload["target"]):
+            held = None
         saved_at = data.get("saved_at")
         source_path = data.get("source_path")
         dropped_raw = data.get("dropped_conflicting_choices", 0)
@@ -126,10 +140,46 @@ def load_recovery(path: Path) -> RecoveryState:
             source_path=source_path if isinstance(source_path, str) else None,
             dropped_conflicting_choices=dropped,
             alignment_invalidations=invalidations,
-            unpaired=data.get("unpaired") is True,
+            translation_state=data.get("translation_state"),
+            alignments=held,
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, manuscript.WorkfileError, ValueError, TypeError) as exc:
         return RecoveryState(status="corrupt", error=str(exc))
+
+
+def _write_quietly(write: Callable[[], None]) -> None:
+    try:
+        write()
+    except (OSError, manuscript.WorkfileError):
+        pass  # A draft that cannot be written is skipped; the next one may be.
+    except Exception:
+        sys.excepthook(*sys.exc_info())
+
+
+class DraftWriter:
+    """Writes drafts off the caller's thread: one at a time, and of those not
+    yet started only the latest. Quitting waits for the write under way."""
+
+    def __init__(self) -> None:
+        self._worker = futures.ThreadPoolExecutor(1, "recovery-draft")
+        self._queued: list[futures.Future] = []
+
+    def submit(self, write: Callable[[], None]) -> None:
+        self._drop_waiting()
+        self._queued.append(self._worker.submit(_write_quietly, write))
+
+    def wait(self) -> None:
+        """Until every draft still to be written is on disk."""
+        futures.wait(self._queued)
+
+    def cancel(self) -> None:
+        """Drop what has not started and wait for what has, so that a draft
+        removed after this stays removed."""
+        self._drop_waiting()
+        self.wait()
+
+    def _drop_waiting(self) -> None:
+        self._queued = [item for item in self._queued if not item.cancel() and not item.done()]
 
 
 def clear_recovery(path: Path) -> None:

@@ -34,7 +34,7 @@ from wuwaterm_client import translation_memory as tm
 from wuwaterm_client.api import ApiClient, DictionaryIdentityResult, MetaResult
 from wuwaterm_client.config import ClientConfig
 from wuwaterm_client.document_controller import IDENTITY_FAILED, IDENTITY_FRESH, IDENTITY_SUPERSEDED
-from wuwaterm_client.manuscript import empty_workfile
+from wuwaterm_client.manuscript import empty_workfile, load_workfile
 from wuwaterm_client.semantic_session import SegmentResult
 from wuwaterm_client.ui.main_window import MainWindow
 from wuwaterm_client.ui.manuscript_view import ManuscriptView
@@ -264,7 +264,7 @@ def test_a_confirmed_pair_stays_out_of_the_saved_manuscript(qapp, memory, tmp_pa
         text = path.read_text(encoding="utf-8")
         # The manuscript keeps its own keys and its own text; the memory is a
         # separate file beside config.json and nothing of it is written here.
-        assert set(json.loads(text)) == set(empty_workfile())
+        load_workfile(path)  # refuses any key that is not a manuscript's
         assert "tm_entries" not in text and "tm_schema" not in text
         assert memory.entries()[0].created_at not in text
     finally:

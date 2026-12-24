@@ -133,7 +133,11 @@ def test_layer_one_runs_when_pressed_locates_and_is_never_written(qapp, tmp_path
         assert view.l1_title.text() == strings.MANUSCRIPT_L1_TITLE
         assert view.l1_run_button.text() == strings.MANUSCRIPT_L1_RUN.format(count=1)
         assert view.l1_run_button.isEnabled() and view.l1_list.isHidden()
-        before = serialize_workfile(view._payload)
+        path = tmp_path / "draft.wuwaterm"
+        view._path = path
+        assert view.save_document()
+        before = path.read_text(encoding="utf-8")
+        in_memory = serialize_workfile(view._payload)
         report_before = view.report_markdown()
         view.l1_run_button.click()
         await settle(view)
@@ -149,9 +153,7 @@ def test_layer_one_runs_when_pressed_locates_and_is_never_written(qapp, tmp_path
         # Never written: not dirty, nothing to undo, the same export, the same bytes on save.
         assert not view.document_dirty and not view._controller.can_undo()
         assert view.report_markdown() == report_before
-        assert serialize_workfile(view._payload) == before
-        path = tmp_path / "draft.wuwaterm"
-        view._path = path
+        assert serialize_workfile(view._payload) == in_memory
         assert view.save_document()
         assert path.read_text(encoding="utf-8") == before
         # An edit of the segment drops its result at once, and it stays gone.

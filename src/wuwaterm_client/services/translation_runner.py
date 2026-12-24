@@ -25,8 +25,6 @@ from ..document.ownership import (
     Document,
     Notice,
     edit as edit_ownership,
-    export_alignments,
-    inferable,
     kept_notices,
     land,
     mark,
@@ -112,35 +110,6 @@ def _overstates(held: list[dict], waiting: list[tuple[int, int]], source: str) -
         for item in held if item["target"] is not None
         for a, b in waiting
     )
-
-
-def _leaves_out(held: list[dict], rows: list[dict], target: str) -> bool:
-    """Whether the ``held`` alignments miss, or call untranslated, something
-    that ``rows`` show as translated: reopening them would translate it again,
-    or take a translation they no longer hold for some other line's."""
-    def meets(a: dict, b: dict) -> bool:
-        return a["start"] < b["end"] and b["start"] < a["end"]
-
-    for row in rows:
-        if row["target"] is None:
-            continue
-        said = [item["target"] is not None for item in held if meets(item["source"], row["source"])]
-        if not said or not all(said):
-            return True
-    spans = [(item["target"]["start"], item["target"]["end"]) for item in held if item["target"] is not None]
-    for row in rows:
-        if row["target"] is None:
-            continue
-        at, end = row["target"]["start"], row["target"]["end"]
-        for a, b in spans:
-            if b <= at or a >= end:
-                continue
-            if target[at:max(at, a)].strip():
-                return True
-            at = b
-        if target[at:end].strip():
-            return True
-    return False
 
 
 # The hints that say a line is still waiting.
@@ -469,10 +438,6 @@ class TranslationRunner:
             grown += len(added)
         if not written:
             return 0
-        if rows is None and not inferable(doc):
-            kept = export_alignments(doc)
-            if kept and valid_alignments(kept, source, doc.target):
-                rows = kept
         # Last first, so every offset is in the text before it. A target of only
         # whitespace is replaced by the first one.
         cleared = len(raw) - len(base.target)
@@ -876,22 +841,18 @@ class TranslationRunner:
             self.host.report_status(strings.MANUSCRIPT_TRANSLATE_CHANGED)
             getattr(self.host, "show_translation_preview", lambda _: None)(None)
 
-    def alignments_for_save(self) -> tuple[list[dict] | None, bool]:
-        """The alignment field to save, and whether the pairing could not be kept."""
+    def alignments_for_file(self, *, stateless: bool = False) -> list[dict] | None:
+        """The alignments a file may hold. A file without the translation state
+        (``stateless``) has nothing else to say what is translated, so there none
+        may call untranslated text translated."""
         self.sync_edits()
         p = self._edits.payload
         held = p["alignments"]
-        ownership = self._edits.ownership
-        if held is None and inferable(ownership):
-            return held, False
-        # Rows moved along with the edits can take in text typed since.
-        overstated = held is not None and _overstates(held, untranslated_spans(ownership), p["source"])
-        rows = export_alignments(ownership)
-        if rows is None or not valid_alignments(rows, p["source"], p["target"]):
-            return (None if overstated else held), True
-        if held is not None and not overstated and not _leaves_out(held, rows, p["target"]):
-            return held, False  # still true, and possibly finer than the export
-        return rows or held, False
+        if held is None or not valid_alignments(held, p["source"], p["target"]):
+            return None
+        if stateless and _overstates(held, untranslated_spans(self._edits.ownership), p["source"]):
+            return None
+        return held
 
     async def _prepare(self, run: Translation, doc: DocumentText) -> dict:
         while True:

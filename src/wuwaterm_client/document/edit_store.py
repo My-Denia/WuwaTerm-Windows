@@ -249,6 +249,12 @@ class DocumentEditStore:
         """The next payload is another document, even if its texts look the same."""
         self._foreign = True
 
+    def read_ownership(self, document: Document, inferred: bool) -> None:
+        """Hold what an opened file or draft says of who translated what, in place
+        of what its texts suggest. ``inferred``: pairs not yet told to the person."""
+        if (document.source, document.target) == (self.ownership.source, self.ownership.target):
+            self.ownership, self.inferred = document, inferred
+
     def adoption(
         self, raw_target: str, current: str, edits: Sequence[tuple[Any, ...]],
         fills: Sequence[tuple[int, int, str, int, int]],

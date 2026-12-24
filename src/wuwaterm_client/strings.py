@@ -198,7 +198,7 @@ ENTITY_PROFILES_CLEARED = "已清空人物档案；可撤销。"
 MANUSCRIPT_SAVE_COMPATIBLE_COPY = "另存兼容副本"
 MANUSCRIPT_SAVE_COMPATIBLE_COPY_TITLE = "另存兼容副本"
 MANUSCRIPT_SAVE_COMPATIBLE_COPY_QUESTION = (
-    "兼容副本不含人物档案，供旧版客户端打开；当前稿件的保存状态不变。选择要另存的格式："
+    "兼容副本供旧版客户端打开，不含翻译进度、人工修改标记和人物档案，旧版再翻译可能重译或漏译；当前稿件的保存状态不变。选择要另存的格式："
 )
 MANUSCRIPT_SAVE_COMPATIBLE_COPY_V6 = "v6 兼容副本（保留原格式骨架与保护段）"
 MANUSCRIPT_SAVE_COMPATIBLE_COPY_V5 = "v5 及更早兼容副本（不含骨架与保护段）"
@@ -818,8 +818,7 @@ MANUSCRIPT_TRANSLATE_ONLY_BLANK = "只翻译空白的译文或尚未翻译的段
 MANUSCRIPT_TRANSLATE_CHANGED = "稿件或授权已更改，翻译已停止。已写入的译文会保留。"
 MANUSCRIPT_TRANSLATE_LEFT = "第 {line} 行起还没有译出，请再按一次“翻译”。"
 MANUSCRIPT_TRANSLATE_MORE_NOTICES = "另有 {count} 处需核对。"
-MANUSCRIPT_ALIGNMENT_NOT_SAVED = "重开后请核对对应位置。"
-RECOVERY_UNPAIRED_NOTE = "部分译文和原文的对应没能保留，请现在核对。"
+MANUSCRIPT_STATE_UNREADABLE = "翻译进度读不出，已按段落对应，请核对。"
 MANUSCRIPT_SHORTCUTS = "快捷键：F8 / Shift+F8 下一条/上一条，Ctrl+Enter 采纳，Ctrl+Shift+E 调整，Ctrl+Shift+I 忽略，Ctrl+Shift+R 检查译文，Ctrl+Shift+T 翻译；按 F1 查看全部快捷键。"
 
 
