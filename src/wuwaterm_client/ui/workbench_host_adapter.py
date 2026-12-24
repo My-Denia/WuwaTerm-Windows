@@ -66,6 +66,9 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         self._view.findings.clear()
 
     def show_translation_preview(self, text: str | None, start: int = 0, end: int = 0, *, prefix="", suffix="") -> None:
+        if text is None:
+            with self._view.scroll_sync.suspended():
+                self._view.preview.write_through()
         self._view.preview.display(text, start, end, prefix=prefix, suffix=suffix)
 
     def report_status(self, text: str) -> None:

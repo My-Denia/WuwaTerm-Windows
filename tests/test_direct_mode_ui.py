@@ -1470,7 +1470,7 @@ def test_managed_model_save_refreshes_status_only_after_core_settles(qapp, tmp_p
     offline = frozenset({"structure-check-v1", "dictionary-identity-v1"})
     available = offline | {
         "semantic-review-v1", "translation-context-v1", "user-memory-context-v1",
-        "long-doc-ledger-v1", "long-text-translation-v1", "protected-translation-v1",
+        "long-doc-ledger-v1", "document-translation-v1",
     }
     client.get_capabilities = AsyncMock(return_value=available)
     manager = SimpleNamespace(running=True, data_status=status, client=client, stop=AsyncMock())
@@ -1928,7 +1928,7 @@ def test_status_refresh_is_not_offered_while_the_core_is_down(qapp, tmp_path, ma
         view._refresh_my_terms()
         assert window.api_client.core_down
         view.retry_official_collision_check()
-        await view._official_collision_task
+        await view._collision_reconnect
         assert not window.api_client.core_down
         assert status.refresh_button.isEnabled()
 

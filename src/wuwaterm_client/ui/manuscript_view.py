@@ -406,6 +406,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._official_collision_extra_queries: dict[tuple[str, str], str] = {}
         self._last_form_collision_query: tuple[str, str] | None = None
         self._official_collision_task: asyncio.Task[Any] | None = None
+        self._collision_reconnect: asyncio.Task[None] | None = None
         self._official_collision_generation: int = 0
         self._active_termbase_dialog: TermbaseDialog | None = None
 
@@ -4107,6 +4108,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if clear_cache:
             self._official_collision_cache.clear()
         if clear_extra:
+            # A new dictionary invalidates lookups, including when a restart
+            # publishes it. Only leaving this document or service ends the retry.
+            if self._collision_reconnect is not None:
+                self._collision_reconnect.cancel()
+                self._collision_reconnect = None
             self._official_collision_extra_queries.clear()
             self._last_form_collision_query = None
         task = self._official_collision_task
@@ -4498,13 +4504,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                     self.status_label.setText(exc.message)
                     return
                 finally:
-                    if self._official_collision_task is asyncio.current_task():
-                        self._official_collision_task = None
+                    if self._collision_reconnect is asyncio.current_task():
+                        self._collision_reconnect = None
                 if self._api_client is client and not client.core_down:
                     self.retry_official_collision_check(source)
 
-            if self._official_collision_task is None:
-                self._official_collision_task = asyncio.create_task(reconnect())
+            if self._collision_reconnect is None:
+                self._collision_reconnect = asyncio.create_task(reconnect())
             return
         ready, _ = self._sync_official_collision_state()
         if ready:
