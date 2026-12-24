@@ -123,14 +123,22 @@ def _text_steps(
 _BREAK = re.compile(r"(\r\n|\r|\n)")
 
 
-def _line_splices(old: str, new: str) -> list[tuple[int, int, str]]:
+def _line_splices(old: str, new: str, *, translation: bool = False) -> list[tuple[Any, ...]]:
     """``(start, end, replacement)`` turning ``old`` into ``new`` a run of changed
     lines at a time, last first, so a line that stayed keeps its owners. Lines
-    are compared without their breaks, which may be of either kind."""
+    are compared without their breaks, which may be of either kind.
+
+    ``translation``: the lines are translations, each to stay with its own
+    paragraph. A blank line matches nothing, or a paragraph would be handed to
+    whatever now stands in its place; and a run rewritten line for line is taken
+    one line at a time, or none of them could be translated again on its own.
+    Its rewritten lines carry a fourth item, ``_splice``'s ``rewrite``: a
+    translation of several lines stays whole although written line by line."""
     a, b = _BREAK.split(old), _BREAK.split(new)  # line, break, line, ..., line
     x, y = a[::2], b[::2]
     at, bt = ([0, *accumulate(map(len, parts))] for parts in (a, b))
     splices = []
+    line, run = (("line",), ("run",)) if translation else ((), ())
 
     def keep(n: int, m: int) -> None:
         """Line ``n`` stays as line ``m``: only its break may differ."""
@@ -139,12 +147,19 @@ def _line_splices(old: str, new: str) -> list[tuple[int, int, str]]:
             start, end, length = compute_minimal_splice(a[2 * n + 1], b[2 * m + 1])
             splices.append((at[2 * n + 1] + start, at[2 * n + 1] + end, b[2 * m + 1][start:start + length]))
 
-    for tag, i, j, k, m in difflib.SequenceMatcher(None, x, y).get_opcodes():
+    blank = (lambda line: not line.strip()) if translation else None
+    for tag, i, j, k, m in difflib.SequenceMatcher(blank, x, y).get_opcodes():
         if tag == "equal":
             for n, o in zip(range(i, j), range(k, m)):
                 keep(n, o)
+        elif (tag == "replace" and translation and j - i == m - k
+                and all(bool(s.strip()) == bool(t.strip()) for s, t in zip(x[i:j], y[k:m]))):
+            for n, o in zip(range(i, j), range(k, m)):
+                if x[n] != y[o]:
+                    splices.append((at[2 * n], at[2 * n + 1], y[o], *line))
+                keep(n, o)
         elif tag == "replace":
-            splices.append((at[2 * i], at[2 * j - 1], new[bt[2 * k]:bt[2 * m - 1]]))
+            splices.append((at[2 * i], at[2 * j - 1], new[bt[2 * k]:bt[2 * m - 1]], *run))
             keep(j - 1, m - 1)
         elif tag == "delete":
             if j < len(x):
@@ -160,27 +175,32 @@ def _line_splices(old: str, new: str) -> list[tuple[int, int, str]]:
 
 def _splices(
     side: str, before: str, after: str, splice: Mapping[str, int] | None,
-) -> list[tuple[int, int, str]]:
+) -> list[tuple[Any, ...]]:
     """One step of one side as ownership edits, last first; ``splice`` is None
     when the whole side was written. Source written over a line break, or
     bringing one, is compared line by line over the lines it touches: a shared
     "。" must not pass a new sentence off as the old one, nor an untouched line
     count as rewritten, and new sentences pasted across two lines are not
-    passed over in silence. A replacement inside one line stays as typed."""
+    passed over in silence. Translation written over a line break is compared
+    the same way, so the paragraphs that stayed can still be translated one at a
+    time. A replacement inside one line stays as typed."""
     if splice is None:
         if side == "source":
             return _line_splices(before, after)
         start, end, length = compute_minimal_splice(before, after)
-        return [(start, end, after[start:start + length])]
+        splice = dict(start=start, old_end=end, new_end=start + length)
     start, end, new_end = splice["start"], splice["old_end"], splice["new_end"]
     removed, inserted = before[start:end], after[start:new_end]
-    if side != "source" or not (removed and inserted and _BREAK.search(removed + inserted)):
+    # A break typed into a line of the translation replaces no line of it.
+    spanned = removed + inserted if side == "source" else removed
+    if not (removed and inserted and _BREAK.search(spanned)):
         return [(start, end, inserted)]
     first = max(before.rfind("\n", 0, start), before.rfind("\r", 0, start)) + 1
     found = _BREAK.search(before, end)
     last = found.start() if found else len(before)
     lines = before[first:start] + inserted + before[end:last]
-    return [(first + a, first + b, text) for a, b, text in _line_splices(before[first:last], lines)]
+    return [(first + a, first + b, *rest)
+            for a, b, *rest in _line_splices(before[first:last], lines, translation=side == "target")]
 
 
 def _compose(span: tuple[int, int, int] | None, start: int, old_end: int, new_length: int) -> tuple[int, int, int]:
@@ -340,9 +360,9 @@ class DocumentEditStore:
             if old == new:
                 continue
             held = edit_ownership(held, [
-                dict(side=side, start=start, end=end, text=text)
+                dict(side=side, start=start, end=end, text=text, rewrite="".join(rewrite))
                 for current, following, splice in _text_steps(side, old, new, edits) or [(old, new, None)]
-                for start, end, text in _splices(side, current, following, splice)])
+                for start, end, text, *rewrite in _splices(side, current, following, splice)])
         self.ownership = held
 
     # -- snapshots & normalization ------------------------------------------

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from wuwaterm_client.document.edit_store import _splices
 from wuwaterm_client.document.ownership import (
     Document, edit, land, mark, plan, realign, replace_pair, translation_of)
 
@@ -15,6 +16,14 @@ def consistent(d):
     """The pieces spell the two texts they index."""
     assert "".join(p.text for p in d.src) == d.source
     assert "".join(p.text for p in d.tgt) == d.target
+
+
+def replaced(d, side, start, end, text):
+    """The document after an editor writes ``text`` over ``[start, end)``."""
+    before = getattr(d, side)
+    splice = dict(start=start, old_end=end, new_end=start + len(text))
+    return edit(d, [dict(side=side, start=a, end=b, text=t, rewrite="".join(rewrite))
+                    for a, b, t, *rewrite in _splices(side, before, before[:start] + text + before[end:], splice)])
 
 
 def played(case):
@@ -53,6 +62,8 @@ def played(case):
             d = plan(d).document
         elif op == "edit":
             d = edit(d, e["changes"])
+        elif op == "replace":
+            d = replaced(d, e["side"], e["start"], e["end"], e["text"])
         elif op == "replace_pair":
             d = replace_pair(d, e["a"], e["b"], e["x"], e["y"], e["text"])
         elif op == "realign":

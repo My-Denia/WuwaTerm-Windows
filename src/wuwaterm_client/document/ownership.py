@@ -458,8 +458,17 @@ def edit(doc, side, start=None, end=None, text=None):
     return doc
 
 
-def _splice(doc, cuts, side, start, end, text):
-    """One replacement; ``cuts`` holds this side's cut lines meanwhile."""
+def _splice(doc, cuts, side, start, end, text, rewrite=""):
+    """One replacement; ``cuts`` holds this side's cut lines meanwhile.
+
+    ``rewrite``: whole lines of the translation rewritten, "line" one for one or
+    "run" lines that do not pair off. The new ones stay with every owner of the
+    old, also one that stands on a neighbouring line too.
+
+    ``mixed`` on a translation piece only tells ``translations_of`` that which of
+    several lines are its owner's is unknown: a run writing more than one sets it,
+    and nothing else does. On the source it marks text that took in words with no
+    owner."""
     if side not in ("source", "target") or not 0 <= start <= end <= len(getattr(doc, side)):
         raise ValueError("invalid edit")
     name = "src" if side == "source" else "tgt"
@@ -480,7 +489,12 @@ def _splice(doc, cuts, side, start, end, text):
                 del lost[key]
     a = max(old.rfind("\n", 0, start), old.rfind("\r", 0, start)) + 1
     b = min((i for i in (old.find("\n", end), old.find("\r", end)) if i >= 0), default=len(old))
-    mixed = bool(lost) and any((not p.owners or p.mixed) and p.text.strip() for p in deleted)
+    taken = lists if rewrite else lost  # whose owners, and marks, the new text takes on
+    if side == "source":
+        mixed = bool(taken) and any((not p.owners or p.mixed) and p.text.strip() for p in deleted)
+    else:
+        mixed = bool(taken) and (rewrite == "run" and sum(bool(t.strip()) for t in _NEWLINE.split(text)) > 1
+                                 or any(p.mixed and p.text.strip() for p in deleted))
     # Separate the touched line from untouched pieces on both sides.
     left, lhs = _cut(left, left.size - _line_span(reversed(left)))
     rhs, right = _cut(right, _line_span(right))
@@ -489,7 +503,10 @@ def _splice(doc, cuts, side, start, end, text):
     r = next((p for p in rhs if p.text.strip()), None)
     added, moved, at = [], [], start
     lines = re.split(f"({_NEWLINE.pattern})", text)
-    everything = tuple(lost)
+    if not rewrite:
+        everything = tuple(lost)
+    else:  # the list itself when there is one, so that lines go on sharing it
+        everything = lists[0] if len(lists) == 1 else tuple(dict.fromkeys(k for owners in lists for k in owners))
     for index, line in enumerate(lines):
         here, at = at, at + len(line)
         if index % 2:
@@ -794,7 +811,11 @@ def translation_of(doc: Document, a, b):
 
 def translations_of(doc: Document, spans):
     """``translation_of`` for each of ``spans``, which are ascending and apart,
-    in one pass over the document."""
+    in one pass over the document.
+
+    Lines written over one translated unit that do not pair off with what they
+    replaced stay its translation, but may hold a paragraph added beside it: while
+    they span a line break, no span with that unit is replaced."""
     starts, ends = [a for a, _ in spans], [b for _, b in spans]
     home, inside = {}, [{} for _ in spans]  # owner -> its one span, -1 when it has more than that
     pos, done = 0, set()
@@ -819,6 +840,7 @@ def translations_of(doc: Document, spans):
         pos = end
     clean = [all(home[k] == i for k in keys) for i, keys in enumerate(inside)]
     own, count, homes, pos = [[] for _ in spans], 0, {}, 0
+    sole, heads, beside = {}, {}, set()  # such lines: their unit, where its first starts, spans not to replace
     for p in doc.tgt:
         end = pos + len(p.text)
         if p.text.strip():
@@ -830,11 +852,19 @@ def translations_of(doc: Document, spans):
                     # Another span's owner, or one with more than one place, shares it.
                     clean[i] = clean[i] and len(found) == 1
                     own[i].append((count, pos, end))
+                    if not p.mixed:
+                        continue
+                    unit = sole.get(id(p.owners))
+                    if unit is None:
+                        units = {k.unit for k in p.owners}
+                        unit = sole[id(p.owners)] = units.pop() if len(units) == 1 else False
+                    if unit and _NEWLINE.search(doc.target, heads.setdefault((i, unit), pos), end):
+                        beside.add(i)
             count += 1
         pos = end
     result = []
-    for ok, found in zip(clean, own):
-        if not ok or found and found[-1][0] - found[0][0] + 1 != len(found):
+    for i, (ok, found) in enumerate(zip(clean, own)):
+        if not ok or i in beside or found and found[-1][0] - found[0][0] + 1 != len(found):
             result.append(None)
         else:
             result.append((found[0][1], found[-1][2]) if found else ())
