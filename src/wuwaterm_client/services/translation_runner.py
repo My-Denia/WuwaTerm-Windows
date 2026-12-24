@@ -27,6 +27,7 @@ from ..document.ownership import (
     edit as edit_ownership,
     export_alignments,
     inferable,
+    kept_notices,
     land,
     mark,
     plan,
@@ -102,22 +103,6 @@ def _within(slots: Sequence[Any], source: str, start: int, end: int) -> list[tup
 
 def _line(text: str, offset: int) -> int:
     return len(re.findall(r"\r\n|\r|\n", text[:offset])) + 1
-
-
-def _kept(source: str, planned: Any) -> list[Notice]:
-    """The lines that stay as they are already translated, by stretch."""
-    stretches: list[list[int]] = []
-    open_ = False
-    rows = [(row["start"], row["end"], True) for row in planned.done]
-    for start, end, done in sorted(rows + [(slot.start, slot.end, False) for slot in planned.pending]):
-        if done:
-            last = _line(source, end - 1)
-            if open_:
-                stretches[-1][1] = last
-            else:
-                stretches.append([_line(source, start), last])
-        open_ = done
-    return [Notice("kept", first, last) for first, last in stretches]
 
 
 def _overstates(held: list[dict], waiting: list[tuple[int, int]], source: str) -> bool:
@@ -686,13 +671,14 @@ class TranslationRunner:
             self._translate_selected(probed)
             return
 
-        kept: list[Notice] = []
-        if self._edits.inferred:
+        # A look before anything below adopts: what it says once (a hand
+        # translation taken as is, a pairing kept) would not be said again.
+        look = plan(self._edits.ownership)
+        once = [n for n in look.notices if n.kind in ("manual", "kept")]
+        if self._edits.inferred and look.pending:
             # A reopened or imported translation: say which of it is taken as done.
-            before = self._plan()
-            if before.pending:
-                kept = _kept(self._edits.payload["source"], before)
-                self._edits.inferred = False
+            once = [n for n in once if n.kind != "kept"] + kept_notices(self._edits.payload["source"], look)
+            self._edits.inferred = False
         tm_reused = 0
         tm_revision: str | None = None
         tm_game_version: str | None = None
@@ -709,7 +695,8 @@ class TranslationRunner:
         payload = self._edits.payload
         source, target, direction = payload["source"], payload["target"], payload["direction"]
         planned = self._plan()
-        notices = [*kept, *planned.notices]
+        told = {n.kind for n in once}
+        notices = [*once, *(n for n in planned.notices if n.kind not in told)]
         if not planned.pending and not tm_reused:
             self.host.report_status(_note(notices) or strings.MANUSCRIPT_TRANSLATE_ONLY_BLANK)
             return
