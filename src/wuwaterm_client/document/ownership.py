@@ -66,8 +66,24 @@ class Piece(NamedTuple):
     offset: int = 0
 
 
+_NEWLINE = re.compile(r"\r\n|\r|\n")
+
+
 def _rows(text):
     return [m.span() for m in re.finditer(r"\S(?:[^\r\n]*\S)?", text)]
+
+
+def _keys(parts):
+    """The owners found on one side."""
+    return set().union(*[run.keys for run in parts.runs])
+
+
+def _standing(records, other):
+    """The cut lines whose owner is still on the other side; the rest can never be given back."""
+    if not records:
+        return []
+    alive = _keys(other)
+    return [r for r in records if any(not alive.isdisjoint(p.owners) for p in r[1])]
 
 
 def _pieces(text, keys=(), original=False, mixed=False):
@@ -171,12 +187,6 @@ class Parts:
         for run in reversed(self.runs):
             yield from reversed(run.items)
 
-    def __bool__(self):
-        return bool(self.runs)
-
-    def __len__(self):
-        return sum([len(run.items) for run in self.runs])
-
     def __eq__(self, other):
         return isinstance(other, Parts) and (self is other or tuple(self) == tuple(other))
 
@@ -218,7 +228,7 @@ class Document:
                 return replace(cls.seed(source, target), uncertain=True)
             pairs = [(a, b, x, y) for (a, b), (x, y) in zip(src, tgt)]
             # Blank lines cut the source and none the translation: line by line.
-            by_line = bool(_BLANK.search(source) and not _BLANK.search(target)
+            by_line = bool(target.strip() and _BLANK.search(source) and not _BLANK.search(target)
                            and not any(re.search(r"[\r\n]", source[a:b]) for a, b in src))
         units = []
         for a, b, x, y in pairs:
@@ -332,20 +342,25 @@ def _recover(doc, side, touched=None, lost=(), insertions=()):
     """Match whole lines in document order, retaining unowned runs inside a cut line."""
     name = "src" if side == "source" else "tgt"
     text, parts = getattr(doc, side), getattr(doc, name)
-    records = list(getattr(doc, "removed_" + name)) + list(lost)
+    other = doc.tgt if name == "src" else doc.src
+    records = [*getattr(doc, "removed_" + name), *lost]
     if touched is not None and not records:
         return doc
     if touched is None and not any(run.loose for run in parts.runs):
         return doc
+    records = _standing(records, other)
+    kept = len(records)  # what follows is rebuilt each time, never remembered
     if touched is None:
         # Recover the originally written spelling after a character-at-a-time cut.
-        seen = set().union(*[run.keys for run in parts.runs])
-        for p in doc.tgt if name == "src" else doc.src:
+        seen = _keys(parts)
+        known = {(value, key) for value, pieces in records for p in pieces for key in p.owners}
+        for p in other:
             for key in p.owners:
                 if key not in seen:
-                    value = getattr(key, side)
-                    records.append((value, _pieces(value, (key,), True)))
                     seen.add(key)
+                    value = getattr(key, side)
+                    if (value, key) not in known:
+                        records.append((value, _pieces(value, (key,), True)))
     a, b = touched if touched and not lost else (0, len(text))
     spans = [(a + i, a + j) for i, j in _rows(text[a:b])]
     spans = list(insertions) + [span for span in spans if span not in insertions]
@@ -362,7 +377,7 @@ def _recover(doc, side, touched=None, lost=(), insertions=()):
         i = queue.pop()
         used.add(i)
         patches.append((x, y, tuple(Piece(p.text, p.owners, p.original, p.mixed) for p in records[i][1])))
-    saved = tuple(record for i, record in enumerate(records) if i not in used)
+    saved = tuple(record for i, record in enumerate(records[:kept]) if i not in used)
     return replace(doc, **{name: _bind(parts, patches), "removed_" + name: saved})
 
 
@@ -388,15 +403,6 @@ def edit(doc, side, start=None, end=None, text=None):
                     lost.pop(key, None)
     a = max(old.rfind("\n", 0, start), old.rfind("\r", 0, start)) + 1
     b = min((i for i in (old.find("\n", end), old.find("\r", end)) if i >= 0), default=len(old))
-    # Remember each line this removes whole, and each that takes an owner with
-    # it, so the same line can come back as itself.
-    records, original = [], getattr(doc, name)
-    for lo, hi in _rows(old[a:b]):
-        whole = start <= a + lo and a + hi <= end
-        if whole or lost:
-            group = _cut(_cut(original, a + lo)[1], hi - lo)[0]
-            if any(p.owners if whole else any(k in lost for k in p.owners) for p in group):
-                records.append((old[a + lo:a + hi], tuple(group)))
     mixed = bool(lost) and any((not p.owners or p.mixed) and p.text.strip() for p in deleted)
     # Separate the touched line from untouched pieces on both sides.
     left, lhs = _cut(left, left.size - _line_span(reversed(left)))
@@ -405,8 +411,9 @@ def edit(doc, side, start=None, end=None, text=None):
     l = next((p for p in reversed(lhs) if p.text.strip()), None)
     r = next((p for p in rhs if p.text.strip()), None)
     added, moved, at = [], [], start
-    lines = re.split(r"(\r\n|\r|\n)", text)
-    gone = {value for value, _ in getattr(doc, "removed_" + name)}
+    lines = re.split(f"({_NEWLINE.pattern})", text)
+    other = doc.tgt if name == "src" else doc.src
+    gone = {value for value, _ in _standing(getattr(doc, "removed_" + name), other)}
     for index, line in enumerate(lines):
         here, at = at, at + len(line)
         if index % 2:
@@ -428,6 +435,18 @@ def edit(doc, side, start=None, end=None, text=None):
             if _break(combined[n].text):
                 break
             combined[n] = combined[n]._replace(owners=(), mixed=False)
+    # So that a cut line can come back as itself, remember it: each line removed
+    # whole by a cut or a paste of cut lines (a rewrite replaces it instead), and
+    # each that takes an owner with it.
+    cut = all(not line.strip() or line.strip() in gone for line in lines[::2])
+    vanished = [k for k in lost if not any(k in p.owners for p in combined)]
+    records, original = [], getattr(doc, name)
+    for lo, hi in _rows(old[a:b]):
+        whole = cut and start <= a + lo and a + hi <= end
+        if whole or vanished:
+            group = _cut(_cut(original, a + lo)[1], hi - lo)[0]
+            if any(p.owners if whole else any(k in vanished for k in p.owners) for p in group):
+                records.append((old[a + lo:a + hi], tuple(group)))
     new = replace(doc, **{side: old[:start] + text + old[end:], name: left + tuple(combined) + right})
     return _recover(new, side, (a, b + len(text) - (end - start)), records, moved)
 
@@ -460,13 +479,15 @@ class Notice(NamedTuple):
 Plan = NamedTuple("Plan", [("document", Document), ("pending", list[Slot]), ("notices", list[Notice]), ("done", list[dict])])
 
 
-_BLANK = re.compile(r"\n[^\S\n]*\n")
+# A line with nothing but spaces; CRLF is one break, never two.
+_BLANK = re.compile(r"(?:\r\n|\r(?!\n)|\n)[^\S\r\n]*(?:\r\n|\r|\n)")
 
 
 def _paragraphs(text):
     if not _BLANK.search(text):
         return _rows(text)
-    return [m.span() for m in re.finditer(r"[^\r\n]+(?:\r?\n(?![^\S\n]*\n)[^\r\n]+)*", text) if m[0].strip()]
+    line = r"[^\S\r\n]*\S[^\r\n]*"
+    return [m.span() for m in re.finditer(rf"{line}(?:(?:{_NEWLINE.pattern}){line})*", text)]
 
 
 def _paired(gap, written):
@@ -502,7 +523,7 @@ def _gather(spans, more):
 
 def _blocks(doc, warn):
     layout = doc.source.replace("\r", "\n")
-    live = set().union(*[run.keys for run in doc.src.runs])
+    live = _keys(doc.src)
     targets, manual, blocks = {}, [], []
     # Owners whose translation is read again after another's: part of it moved.
     last, split = (), set()
@@ -624,11 +645,11 @@ def _done(block, targets, s, t, warn, floor):
 _MAX_ROWS, _MAX_ROW = 64, 2000
 
 
-def _adopt_orphans(doc, rows):
+def _adopt_orphans(doc, rows, merged):
     """Put each translation whose source is gone into the translated row beside
     it: reopening reads text no row covers as the translation of a waiting line.
-    False when no row is translated."""
-    live = set().union(*[run.keys for run in doc.src.runs])
+    False when no row can take it without taking a person's own words too."""
+    live = _keys(doc.src)
     revised = {k for p in doc.tgt if not p.original for k in p.owners if k not in live}
     orphans, hand = [], []  # hand: text a person wrote that no row has claimed
     for x, y, p in _ranges(doc.tgt):
@@ -643,14 +664,14 @@ def _adopt_orphans(doc, rows):
         before = next((row for row in reversed(said) if row[2] < y), None)
         after = next((row for row in said if row[3] > x), None)
         if before and before[3] >= y:
-            continue
-        # The row before it, unless that would take in a person's own words.
-        if before and (not after or not any(before[3] <= i and j <= x for i, j in hand)):
-            before[3] = y
-        elif after:
-            after[2] = min(after[2], x)
+            took = before
+        elif before and not any(before[3] <= i and j <= x for i, j in hand):
+            took, before[3] = before, y
+        elif after and not any(y <= i and j <= after[2] for i, j in hand):
+            took, after[2] = after, min(after[2], x)
         else:
             return False
+        merged[id(took)] = took
     return True
 
 
@@ -662,11 +683,28 @@ def export_alignments(doc: Document):
     line again). An untranslated row keeps only where it starts. Hand
     translations are paired first, as a press would.
     """
-    if not doc.uncertain:
-        doc = plan(doc).document
+    built = _export(doc)
+    if built is None:
+        return None
     s, t = doc.source, doc.target
-    rows = []  # [a, b, x, y]; x is None for an untranslated row
-    for block in _blocks(doc, lambda *_: None)[0]:
+
+    def span(text, a, b):
+        return dict(start=a, end=b, text=text[a:b])
+
+    return [dict(source=span(s, a, b if x is not None else min(b, a + _MAX_ROW)),
+                 target=None if x is None else span(t, x, y)) for a, b, x, y in built[0]]
+
+
+def _export(doc):
+    """The rows as [a, b, x, y] and, by id, those that are not one pair or a run
+    of them: they hold a crossing, or they took in an orphaned translation."""
+    if doc.uncertain:
+        return None
+    doc = plan(doc).document
+    s, t = doc.source, doc.target
+    rows, merged = [], {}  # x is None for an untranslated row
+    crossed = []  # where the source is read out of its translation's order
+    for block in _blocks(doc, lambda a, b, kind: kind == "order" and crossed.append(a))[0]:
         if not block.keys:
             rows.append([block.start, block.end, None, None])
             continue
@@ -680,21 +718,33 @@ def export_alignments(doc: Document):
             a, _, x, y = rows[last]
             del rows[last:]
             row = [a, row[1], min(x, row[2]), max(y, row[3])]
+            merged[id(row)] = row
+        i = bisect_left(crossed, block.start)
+        if i < len(crossed) and crossed[i] < block.end:  # lines of one unit changed places
+            merged[id(row)] = row
         rows.append(row)
 
-    if not _adopt_orphans(doc, rows):
+    if not _adopt_orphans(doc, rows, merged):
         return None
 
     def even(a, b, x, y):
         return len(_rows(s[a:b])) == len(_rows(t[x:y]))
+
+    # Reopening cuts a row of equal line counts into lines and pairs them in
+    # order, which such a row does not promise.
+    if any(id(row) in merged and even(*row) and len(_rows(s[row[0]:row[1]])) > 1 for row in rows):
+        return None
 
     joined, open_ = [], False
     for row in rows:
         prev = joined[-1] if joined else None
         fits = row[2] is not None and even(*row)
         if (fits and open_ and not s[prev[1]:row[0]].strip() and not t[prev[3]:row[2]].strip()
-                and row[1] - prev[0] <= _MAX_ROW and row[3] - prev[2] <= _MAX_ROW):
+                and row[1] - prev[0] <= _MAX_ROW and row[3] - prev[2] <= _MAX_ROW
+                and even(prev[0], row[1], prev[2], row[3])):
             prev[1], prev[3] = row[1], row[3]
+            if id(row) in merged:
+                merged[id(prev)] = prev
         else:
             joined.append(row)
             open_ = fits
@@ -702,12 +752,7 @@ def export_alignments(doc: Document):
         joined = [row for row in joined if row[2] is not None]
     if len(joined) > _MAX_ROWS or any(x is not None and max(b - a, y - x) > _MAX_ROW for a, b, x, y in joined):
         return None
-
-    def span(text, a, b):
-        return dict(start=a, end=b, text=text[a:b])
-
-    return [dict(source=span(s, a, b if x is not None else min(b, a + _MAX_ROW)),
-                 target=None if x is None else span(t, x, y)) for a, b, x, y in joined]
+    return joined, merged
 
 
 def _said(doc):
@@ -770,8 +815,7 @@ def untranslated(doc: Document) -> bool:
     """Cheap enough for every keystroke: some source text has no translation left."""
     if any(run.loose for run in doc.src.runs):
         return True
-    live = set().union(*[run.keys for run in doc.tgt.runs])
-    return not set().union(*[run.keys for run in doc.src.runs]) <= live
+    return not _keys(doc.src) <= _keys(doc.tgt)
 
 
 def translation_of(doc: Document, a, b):
@@ -795,7 +839,10 @@ def translation_of(doc: Document, a, b):
     for p in doc.tgt:
         end = pos + len(p.text)
         if p.text.strip():
-            spans.append((pos, end, not inside.isdisjoint(p.owners)))
+            own = not inside.isdisjoint(p.owners)
+            if own and not outside.isdisjoint(p.owners):
+                return None
+            spans.append((pos, end, own))
         pos = end
     found = [i for i, (_, _, own) in enumerate(spans) if own]
     if not found:
@@ -823,8 +870,8 @@ def realign(doc: Document, alignments) -> Document:
     quiet = lambda *_: None
     blocks, targets, _ = _blocks(doc, quiet)
     old = [(k, _done(k, targets, doc.source, doc.target, quiet, 0)) for k in blocks if k.keys]
-    held = [(r["source"]["start"], r["source"]["end"], r["target"]["start"], r["target"]["end"])
-            for r in export_alignments(doc) or () if r["target"]]
+    rows, merged = _export(doc) or ((), {})
+    held = [tuple(row) for row in rows if row[2] is not None and id(row) not in merged]
     held += [(k.start, k.end, k.left, k.right) for k, _ in old]
     held = {(*trim(doc.source, a, b), *trim(doc.target, x, y)) for a, b, x, y in held}
     hand = [(x, y) for x, y, p in _ranges(doc.tgt) if not p.original]
@@ -844,9 +891,6 @@ def realign(doc: Document, alignments) -> Document:
         doc = replace(doc, src=_bind(doc.src, [(a, b, first)]), tgt=_bind(doc.tgt, [(x, y, second)]))
     # The user has said what belongs to what: stop re-inferring it on every press.
     return replace(doc, uncertain=False) if alignments else doc
-
-
-_NEWLINE = re.compile(r"\r\n|\r|\n")
 
 
 def _break(text, default=""):
@@ -877,7 +921,7 @@ def _plan(doc):
     def warn(a, b, kind):
         nonlocal breaks
         if breaks is None:
-            breaks = [m.start() for m in re.finditer(r"\r\n|\r|\n", s)]
+            breaks = [m.start() for m in _NEWLINE.finditer(s)]
         start = bisect_left(breaks, a) + 1
         if kind == "rewrite" and notices and notices[-1].kind == kind and notices[-1].last + 1 == start:
             start = notices.pop().first
@@ -886,7 +930,6 @@ def _plan(doc):
     for side in ("source", "target"):
         doc = _recover(doc, side)
     blocks, targets, manual = _blocks(doc, warn)
-    source_lines, target_lines = s.replace("\r", "\n"), t.replace("\r", "\n")
     used = set()
     patches, translations = [], []
     for i, block in enumerate(blocks):
@@ -920,14 +963,14 @@ def _plan(doc):
                 patches.append((a + u, a + v, first))
                 translations.append((x + l, x + r, second))
             continue
-        at = max(lo, target_lines.rfind("\n", 0, hi) + 1) if nxt else hi
+        at = max(lo, t.rfind("\n", 0, hi) + 1, t.rfind("\r", 0, hi) + 1) if nxt else hi
         if not t[lo:hi].strip() and nxt and _break(s[b:nxt.start]):
             sep = _break(s[b:nxt.start])
             if t[lo:at].endswith(sep) and (not prev or _break(t[lo:at - len(sep)])):
                 at -= len(sep)
         elif t[at:hi].strip():
             at = hi
-        line = source_lines.rfind("\n", 0, a) + 1
+        line = max(s.rfind("\n", 0, a), s.rfind("\r", 0, a)) + 1
         pending.append(Slot(max(line, done[-1]["end"] if done else prev.end) if prev else 0,
                             b if nxt else len(s), at, (prev.end, prev.right) if prev else None,
                             (nxt.start, nxt.left) if nxt else None))
@@ -950,7 +993,7 @@ def _plan(doc):
 
 def kept_notices(source, planned: Plan):
     """One notice for each stretch of lines that stays as already translated."""
-    breaks = [m.start() for m in re.finditer(r"\r\n|\r|\n", source)]
+    breaks = [m.start() for m in _NEWLINE.finditer(source)]
     stretches, open_ = [], False
     rows = [(row["start"], row["end"], True) for row in planned.done]
     for a, b, done in sorted(rows + [(slot.start, slot.end, False) for slot in planned.pending]):
@@ -1013,7 +1056,7 @@ def land(doc: Document, request, sent: str, start: int, end: int, text: str, ref
     else:
         return None
     b = a + end - start
-    if doc.source[a:b] != sent[start:end]:
+    if doc.source[a:b] != sent[start:end] or not doc.source[a:b].strip():
         return None
     result = plan(doc)
     for slot in result.pending:

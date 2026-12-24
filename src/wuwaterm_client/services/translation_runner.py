@@ -876,7 +876,7 @@ class TranslationRunner:
         p = self._edits.payload
         held = p["alignments"]
         ownership = self._edits.ownership
-        if ownership.uncertain or (held is None and inferable(ownership)):
+        if held is None and inferable(ownership):
             return held, False
         # Rows moved along with the edits can take in text typed since.
         overstated = held is not None and _overstates(held, untranslated_spans(ownership), p["source"])

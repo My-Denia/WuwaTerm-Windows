@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from wuwaterm_client.document.ownership import (
-    Document, edit, export_alignments, inferable, land, mark, plan, realign, replace_pair)
+    Document, edit, export_alignments, inferable, land, mark, plan, realign, replace_pair, translation_of)
 
 FIXTURE = json.loads((Path(__file__).parents[1] / "contracts/document-ownership.json").read_text("utf-8"))
 
@@ -68,6 +68,9 @@ def test_editor_plan(case):
         assert export_alignments(d) == expected.pop("alignments")
     if "inferable" in expected:
         assert inferable(d) == expected.pop("inferable")
+    for a, b, span in expected.pop("translation_of", ()):
+        found = translation_of(d, a, b)
+        assert (None if found is None else list(found)) == span
     assert all(q.end <= row["start"] or q.start >= row["end"] for q in p.pending for row in p.done)
     assert (
         dict(
