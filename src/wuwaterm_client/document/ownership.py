@@ -4,8 +4,11 @@ Seed known Core/TM pairs with Document.seed. Never serialize Document: save
 export_alignments(doc), and leave alignments out when Document.reopen(source,
 target) would pair the same way. None means the file format cannot hold the
 pairs: save without them and tell the user 重开后请核对对应位置. Saving never
-fails over alignment. Document.reopen treats imported pairs as human. Keep
-immutable snapshots in the undo history.
+fails over alignment. Document.reopen treats imported pairs as machine; pass
+confirmed=[(x, y)], the translation ranges the workfile marks as confirmed,
+hand-protected or finished, to send those as human with their loaded text as
+baseline (so only what the user changes later is claimed). Keep immutable
+snapshots in the undo history.
 Use Windows last_edit (raw offsets, not Qt contentsChange); on Web convert
 UTF-16 boundaries by counting Unicode scalars in the prefix. Call edit with
 one replacement or a list in application order. Queue checked results while
@@ -24,8 +27,10 @@ A landed write is an undo step where the client's automatic writes can be
 undone; consecutive writes of one request join it. Suppress edit callbacks
 during program writes and undo/redo. Never land drafts.
 replace_pair writes one new translation over an existing one (retranslating a
-selection). A whole-manuscript retranslation replaces the target and seeds its
-units. realign applies a user's hand-made alignment to the pairs that differ.
+selection), or one a person chose from memory or the panel (human=True). A
+whole-manuscript retranslation replaces the target and seeds its
+units. realign applies a user's hand-made alignment to the pairs that differ;
+it changes which goes with which, never where the words came from.
 """
 from __future__ import annotations
 import re
@@ -70,26 +75,27 @@ def _pieces(text, keys=(), original=False, mixed=False):
                  for m in re.finditer(r"\S+|[^\S\r\n]+|[\r\n]+", text))
 
 
-def _pair(source, target, baseline=None, refs=(), human=False):
+def _pair(source, target, baseline=None, refs=(), human=False, typed=False):
+    """Pieces of one new unit. Only hand-written translation is not original."""
     baseline = target if baseline is None and not human else baseline
     if source.strip() and target.strip() and not re.search(r"[\r\n]", source + target):
         unit = Unit(source, target, baseline, tuple(refs), human, (1, 1))
         key = (Owner(unit, source.strip(), target.strip(), baseline),)
         if not re.search(r"\s", source + target):
-            return (Piece(source, key, True),), (Piece(target, key, not human),)
-        return _pieces(source, key, True), _pieces(target, key, not human)
+            return (Piece(source, key, True),), (Piece(target, key, not typed),)
+        return _pieces(source, key, True), _pieces(target, key, not typed)
     src, tgt, base = map(_rows, (source, target, baseline or ""))
     unit = Unit(source, target, baseline, tuple(refs), human, (len(src), len(tgt)))
     if not src or not tgt:
         raise ValueError("a pair needs text on both sides")
     if len(src) != len(tgt):
         key = (Owner(unit, source.strip(), target.strip(), baseline),)
-        return _pieces(source, key, True), _pieces(target, key, not human)
+        return _pieces(source, key, True), _pieces(target, key, not typed)
     first, second = [], []
     for i, ((a, b), (x, y)) in enumerate(zip(src, tgt)):
         key = (Owner(unit, source[a:b], target[x:y], baseline[slice(*base[i])] if len(base) == len(src) else None),)
         first.extend(_pieces(source[src[i - 1][1] if i else 0:b], key, True))
-        second.extend(_pieces(target[tgt[i - 1][1] if i else 0:y], key, not human))
+        second.extend(_pieces(target[tgt[i - 1][1] if i else 0:y], key, not typed))
     return tuple(first) + _pieces(source[b:]), tuple(second) + _pieces(target[y:])
 
 
@@ -199,15 +205,22 @@ class Document:
             object.__setattr__(self, name, Parts.of(getattr(self, name)))
 
     @classmethod
-    def reopen(cls, source, target, alignments=None):
+    def reopen(cls, source, target, alignments=None, confirmed=()):
+        """``confirmed``: translation ranges a person approved before this session."""
         if alignments:
-            return cls.seed(source, target, [dict(start=a, end=b, left=x, right=y, human=True)
-                for a, b, x, y in _spans(source, target, alignments)])
-        src, tgt = _paragraphs(source), _paragraphs(target)
-        if len(tgt) > len(src):
-            return replace(cls.seed(source, target), uncertain=True)
-        return cls.seed(source, target, [dict(start=a, end=b, left=x, right=y, human=True)
-                                        for (a, b), (x, y) in zip(src, tgt)])
+            pairs = _spans(source, target, alignments)
+        else:
+            src, tgt = _paragraphs(source), _paragraphs(target)
+            if len(tgt) > len(src):
+                return replace(cls.seed(source, target), uncertain=True)
+            pairs = [(a, b, x, y) for (a, b), (x, y) in zip(src, tgt)]
+        units = []
+        for a, b, x, y in pairs:
+            unit = dict(start=a, end=b, left=x, right=y)
+            if any(l < y and x < r for l, r in confirmed):
+                unit.update(human=True, baseline=target[x:y])
+            units.append(unit)
+        return cls.seed(source, target, units)
 
     @classmethod
     def seed(cls, source, target="", units=()):
@@ -219,12 +232,12 @@ class Document:
             if not a <= b < unit["end"] <= len(source) or not x <= y < unit["right"] <= len(target):
                 raise ValueError("invalid alignment")
             src.extend(_pieces(source[a:b]))
-            tgt.extend(_pieces(target[x:y]))
+            tgt.extend(_pieces(target[x:y], original=True))
             a, x = unit["end"], unit["right"]
             first, second = _pair(source[b:a], target[y:x], unit.get("baseline"), unit.get("refs", ()), unit.get("human", False))
             src.extend(first)
             tgt.extend(second)
-        return cls(source, target, tuple(src) + _pieces(source[a:]), tuple(tgt) + _pieces(target[x:]))
+        return cls(source, target, tuple(src) + _pieces(source[a:]), tuple(tgt) + _pieces(target[x:], original=True))
 
 
 def _spans(source, target, alignments):
@@ -477,13 +490,13 @@ def _blocks(doc, warn):
     targets, manual, blocks = {}, [], []
     for x, y, p in _ranges(doc.tgt):
         if not p.owners:
-            manual.append((x, y))
+            manual.append((x, y, not p.original))
         for k in p.owners:
             span = targets.setdefault(k, [x, y, True])
             span[1], span[2] = y, span[2] and p.original
     revised = {k for k, (_, _, original) in targets.items() if not original and k not in live}
     if revised:
-        manual.extend((x, y) for x, y, p in _ranges(doc.tgt)
+        manual.extend((x, y, not p.original) for x, y, p in _ranges(doc.tgt)
                       if live.isdisjoint(p.owners) and not revised.isdisjoint(p.owners))
         manual.sort()
     high, seen = -1, set()
@@ -557,16 +570,17 @@ def _done(block, targets, s, t, warn, floor):
     counts = len(_rows(s[a:b])), len(_rows(text))
     if counts != unit.lines and (counts[0] != counts[1] or unit.lines[0] != unit.lines[1]):
         warn(a, b, "mismatch")
-    if block.changed or len(units) > 1 or unit.human or any(not targets[k][2] for k in keys) or (full and text != unit.target.strip()) or counts[0] != counts[1]:
+    edited = any(not targets[k][2] for k in keys) or (full and text != unit.target.strip())
+    if edited or len(units) > 1 or any(u.human for u in units):
         row["origin"] = "human"
-        base = unit.baseline if full or len(units) == 1 and len(keys) == unit.lines[0] else None
-        if not base and all(k.baseline is not None for k in keys):
-            base = first.baseline
-            stop = keys[first][1]
-            for k in list(keys)[1:]:
-                start, end = keys[k]
-                base += (s[stop:start] if start >= stop else "\n") + k.baseline
-                stop = end
+        base = unit.baseline if len(units) == 1 and (full or len(keys) == unit.lines[0]) else None
+        if not base:
+            base, stop = "", None
+            for k, (start, end) in keys.items():
+                if k.baseline is not None:
+                    between = s[stop:start] if stop is not None and start >= stop else None
+                    base += ("" if stop is None else between if between is not None and not between.strip() else "\n") + k.baseline
+                    stop = end
         if base:
             row["baseline"] = base
     refs = []
@@ -640,21 +654,34 @@ def replace_pair(doc: Document, a, b, x, y, text, refs=(), human=False) -> Docum
 
 
 def realign(doc: Document, alignments) -> Document:
-    """Apply a hand-made alignment: rebuild, as the user's, only the pairs that
-    differ from what the document already holds. No text changes."""
+    """Apply a hand-made alignment: rebuild only the pairs that differ from what
+    the document already holds. No text changes, and neither does its origin."""
     def trim(text, a, b):
         cut = text[a:b]
         return a + len(cut) - len(cut.lstrip()), b - len(cut) + len(cut.rstrip())
 
+    quiet = lambda *_: None
+    blocks, targets, _ = _blocks(doc, quiet)
+    old = [(k, _done(k, targets, doc.source, doc.target, quiet, 0)) for k in blocks if k.keys]
     held = [(r["source"]["start"], r["source"]["end"], r["target"]["start"], r["target"]["end"])
             for r in export_alignments(doc) or () if r["target"]]
-    held += [(k.start, k.end, k.left, k.right) for k in _blocks(doc, lambda *_: None)[0] if k.keys]
+    held += [(k.start, k.end, k.left, k.right) for k, _ in old]
     held = {(*trim(doc.source, a, b), *trim(doc.target, x, y)) for a, b, x, y in held}
+    hand = [(x, y) for x, y, p in _ranges(doc.tgt) if not p.original]
     for a, b, x, y in _spans(doc.source, doc.target, alignments):
         a, b = trim(doc.source, a, b)
         x, y = trim(doc.target, x, y)
-        if (a, b, x, y) not in held:
-            doc = replace_pair(doc, a, b, x, y, doc.target[x:y], human=True)
+        if (a, b, x, y) in held:
+            continue
+        rows = [row for k, row in old if k.left < y and x < k.right]
+        typed = any(left < y and x < right for left, right in hand)
+        human = typed or any(row["origin"] == "human" for row in rows)
+        # What the machine had, so that only what the user changed stays claimed.
+        before = (row.get("baseline") if row["origin"] == "human" else row["target"] for row in rows)
+        refs = tuple(dict.fromkeys(tuple(sorted(ref.items())) for row in rows for ref in row.get("refs", ())))
+        first, second = _pair(doc.source[a:b], doc.target[x:y], "\n".join(v for v in before if v) or None,
+                              tuple(map(dict, refs)), human, typed)
+        doc = replace(doc, src=_bind(doc.src, [(a, b, first)]), tgt=_bind(doc.tgt, [(x, y, second)]))
     return doc
 
 
@@ -707,7 +734,7 @@ def _plan(doc):
                 done.append(_done(block, targets, s, t, warn, max(done[-1]["end"] if done else 0, pending[-1].end if pending else 0)))
                 used.update(block.keys)
             else:
-                done.append(dict(start=a, end=b, origin="human"))
+                done.append(dict(start=a, end=b, origin="machine"))
             continue
         lo, hi = prev.right if prev else 0, nxt.left if nxt else len(t)
         if lo > hi or (prev and nxt and _break(s[prev.end:nxt.start]) and not _break(t[lo:hi])):
@@ -718,13 +745,14 @@ def _plan(doc):
             x, y = fills[0][0], fills[-1][1]
             source, written = _paragraphs(s[a:b]), _paragraphs(t[x:y])
             if (block.cleared and block.vacant and len(written) < len(source)
-                    or any(t[r:l].strip() for (_, r), (l, _) in zip(fills, fills[1:]))):
+                    or any(t[r:l].strip() for (_, r, _), (l, _, _) in zip(fills, fills[1:]))):
                 warn(a, b, "ambiguous")
                 continue
             if len(written) > len(source):
                 written, source = [(0, y - x)], [(0, b - a)]
             for (u, v), (l, r) in zip(source, written):
-                first, second = _pair(s[a + u:a + v], t[x + l:x + r], human=True)
+                typed = any(hand and i < x + r and x + l < j for i, j, hand in fills)
+                first, second = _pair(s[a + u:a + v], t[x + l:x + r], human=typed, typed=typed)
                 patches.append((a + u, a + v, first))
                 translations.append((x + l, x + r, second))
             continue

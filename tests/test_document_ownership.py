@@ -20,7 +20,7 @@ def consistent(d):
 @pytest.mark.parametrize("case", FIXTURE["cases"], ids=lambda case: case["name"])
 def test_editor_plan(case):
     d = (
-        Document.reopen(case["source"], case["target"])
+        Document.reopen(case["source"], case["target"], case.get("alignments"), case.get("confirmed", ()))
         if case.get("reopen")
         else Document.seed(case["source"], case["target"], case["units"])
     )
@@ -101,7 +101,7 @@ def test_continuation_preserves_checked_ranges_and_references():
     assert continuous.target == restarted.target == "a\n\nbc"
     assert plan(continuous).done == plan(restarted).done
 
-def test_alignment_export_retains_both_sides_and_reopens_as_human():
+def test_alignment_export_retains_both_sides_and_claims_no_confirmation_on_reopen():
     d = Document.seed("甲\n乙\n丙", "a\nc", [
         dict(start=0, end=1, left=0, right=1), dict(start=4, end=5, left=2, right=3)])
     spans = export_alignments(d)
@@ -109,4 +109,4 @@ def test_alignment_export_retains_both_sides_and_reopens_as_human():
     assert spans[1]["target"] is None and spans[2]["target"]["start"] == 2
     result = plan(Document.reopen(d.source, d.target, spans))
     assert result.pending == plan(d).pending
-    assert [row["origin"] for row in result.done] == ["human", "human"]
+    assert [row["origin"] for row in result.done] == ["machine", "machine"]
