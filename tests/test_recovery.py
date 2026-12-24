@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtWidgets import QApplication
 
-from wuwaterm_client import manuscript, recovery, strings
+from wuwaterm_client import gc_pause, manuscript, recovery, strings
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.ui.manuscript_view import ManuscriptView
 
@@ -318,3 +318,14 @@ def test_left_drafts_do_not_pile_up(tmp_path) -> None:
     left = sorted(path.name for path in folder.glob("draft-*.json"))
     assert left == [f"draft-{age:02}.json" for age in (*range(kept), kept + 1)]
     live.unlock()
+
+
+def test_collection_stays_off_until_the_last_holder_leaves() -> None:
+    first, second = gc_pause.paused(), gc_pause.paused()
+    assert gc.isenabled()
+    first.__enter__()
+    second.__enter__()
+    first.__exit__(None, None, None)  # two threads need not leave in the order they came
+    assert not gc.isenabled()
+    second.__exit__(None, None, None)
+    assert gc.isenabled()

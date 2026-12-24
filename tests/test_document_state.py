@@ -28,7 +28,8 @@ def assert_no_deleted_text(state, document):
         texts = [unit[side] for unit in state["units"]]
         texts += [owner[side + 1] for owner in state["owners"] if type(owner) is list]
         said = "".join(body.split())
-        assert all("".join(value.split()) in said for value in texts if type(value) is str)
+        # Lines that only moved are still said, so a text is checked line by line.
+        assert all("".join(line.split()) in said for value in texts if type(value) is str for line in value.splitlines())
 
 
 @pytest.mark.parametrize("case", CONTRACT["cases"], ids=lambda case: case["name"])
