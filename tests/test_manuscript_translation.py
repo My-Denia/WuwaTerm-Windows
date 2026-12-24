@@ -848,6 +848,10 @@ def test_reading_earlier_draft_lines_keeps_the_first_visible_text_across_pieces(
         preview.display(pieces[5], prefix="".join(pieces[:5]))
         qapp.processEvents()
         assert top_text() == before
+        # A blank translation leaves the editor under the drafts empty: a source scroll moves nothing there.
+        view.source_edit.verticalScrollBar().setSliderPosition(2)
+        qapp.processEvents()
+        assert top_text() == before
         bar.setSliderPosition(bar.maximum())
         preview.display("Next", prefix="".join(pieces))
         qapp.processEvents()
