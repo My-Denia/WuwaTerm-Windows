@@ -196,6 +196,7 @@ class HistoryEntry:
     view: dict[str, Any] | None = None
     invalidations: tuple[dict[str, Any], ...] = ()
     serial: int = 0
+    ownership: Any = None
 
 
 @dataclass(frozen=True)

@@ -9,6 +9,7 @@ by the controller, so the runs stay testable without a widget.
 """
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -25,6 +26,19 @@ if TYPE_CHECKING:  # the view imports this module, so only the annotation needs 
 class _WorkbenchHostAdapter(WorkbenchHost):
     def __init__(self, view: "ManuscriptView") -> None:
         self._view = view
+
+    async def wait_for_composition(self) -> None:
+        # Replacing the editor document would discard Qt's uncommitted text.
+        editors = (self._view.source_edit, self._view.target_edit)
+        while any(editor._ime_active for editor in editors):
+            changed = asyncio.Event()
+            for editor in editors:
+                editor.compositionChanged.connect(changed.set)
+            try:
+                await changed.wait()
+            finally:
+                for editor in editors:
+                    editor.compositionChanged.disconnect(changed.set)
 
     def refresh_semantic(self) -> None:
         self._view._refresh_semantic()
@@ -66,6 +80,9 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         self._view.findings.clear()
 
     def show_translation_preview(self, text: str | None, start: int = 0, end: int = 0, *, prefix="", suffix="") -> None:
+        if text is None:
+            with self._view.scroll_sync.suspended():
+                self._view.preview.write_through()
         self._view.preview.display(text, start, end, prefix=prefix, suffix=suffix)
 
     def report_status(self, text: str) -> None:
@@ -81,12 +98,12 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         self._view._conflict_mode = True
         self._view._refresh_conflicts()
 
-    def report_translation_complete(self, mismatched: int) -> None:
+    def report_translation_complete(self, mismatched: int, note: str = "") -> None:
         view = self._view
         view.preview.display(None)
         view._mismatch_prompt_active = bool(mismatched)
-        view.status_label.setText(strings.MANUSCRIPT_TRANSLATED_MISMATCH.format(count=mismatched) if mismatched
-                                  else strings.MANUSCRIPT_TRANSLATED)
+        view.status_label.setText((strings.MANUSCRIPT_TRANSLATED_MISMATCH.format(count=mismatched) if mismatched
+                                   else strings.MANUSCRIPT_TRANSLATED) + note)
         view._update_controls()
 
     def render_structure(self) -> None:

@@ -1,18 +1,80 @@
-"""Order previews by source scalar offsets. Only a terminal result leaves this call."""
-from ..knowledge import CAPABILITY_STREAM
+"""Document wire offsets count visible Unicode scalars, never local markup."""
+
+from bisect import bisect_left, bisect_right
+import re
+
+from ..knowledge import PromptReferences
+
+_BOUNDARY = re.compile(
+    r"(?<!\{)\{(?:[0-9]+|[A-Za-z_]\w*)\}(?!\})"
+    r"|</?(?:b|i|u|s|br|color|size)(?:=[#a-zA-Z0-9.]+)?\s*/?>"
+)
 
 
-async def translate_with_preview(client, capabilities, render, text, **options):
-    if render and CAPABILITY_STREAM in (capabilities or ()):
-        parts = {}
+def visible(text):
+    return _BOUNDARY.sub("", text)
 
-        def preview(start, end, translated):
-            # Drafts (including shorter retries) and checked segments share one source span.
-            parts[start, end] = translated
-            render("".join(parts[key] for key in sorted(parts)))
 
-        options["on_preview"] = preview
-    result = await client.translate(text, **options)
-    if render:
-        render(None)
-    return result
+class DocumentText:
+    def __init__(self, raw):
+        self.raw = raw
+        self.source = visible(raw)
+        self.tags = []
+        self.at = []
+        self.ends = []
+        self.removed = [0]
+        for match in _BOUNDARY.finditer(raw):
+            self.tags.append(match.group())
+            self.at.append(match.start() - self.removed[-1])
+            self.ends.append(match.end())
+            self.removed.append(self.removed[-1] + len(match.group()))
+
+    def offset(self, raw):
+        return raw - self.removed[bisect_right(self.ends, raw)]
+
+    def original(self, at):
+        if at == len(self.source):
+            return len(self.raw)
+        return at + self.removed[bisect_left(self.at, at)]
+
+    def fields(self):
+        return dict(source=self.source, structures=[dict(at=i, hint="") for i in self.at])
+
+    def restore(self, event, *, start=None, end=None):
+        a, b = event["start"], event["end"]
+        lo, hi = event["core_start"], event["core_end"]
+        if not self.tags:
+            return self.source[a:lo] + event["text"] + self.source[hi:b]
+        # Reinsert even groups too large for Core to include in parts.
+        first = bisect_left(self.at, a)
+        last = len(self.tags) if b == len(self.source) else bisect_left(self.at, b)
+        if start is not None:
+            first = bisect_right(self.ends, start)
+            last = bisect_right(self.ends, end)
+        parts = event.get("parts")
+        if not parts and event["text"]:
+            raise ValueError("missing protected parts")
+        translated = {p["index"]: p["text"] for p in parts or ()}
+        out = []
+        for i in range(first, last + 1):
+            start = max(a, self.at[i - 1] if i else 0)
+            end = min(b, self.at[i] if i < len(self.tags) else b)
+            out.append(self.source[start : min(end, lo)])
+            if max(start, lo) < min(end, hi) and i not in translated:
+                raise ValueError("missing protected text")
+            out.append(translated.get(i, ""))
+            out.append(self.source[max(start, hi) : end])
+            if i < last:
+                out.append(self.tags[i])
+        return "".join(out)
+
+
+def references(event, direction):
+    raw = event.get("prompt_references")
+    if not raw:
+        return None, []
+    refs = PromptReferences.from_json(raw)
+    other = "en" if direction == "zh" else "zh"
+    return refs, [
+        dict(kind=r.kind, source=r.source or getattr(r, other), target=getattr(r, direction)) for r in refs.items
+    ]

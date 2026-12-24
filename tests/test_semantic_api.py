@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 
 import httpx
 import pytest
@@ -98,21 +97,3 @@ def test_semantic_review_rejects_a_report_for_other_text() -> None:
     with pytest.raises(ClientError) as raised:
         _run(client, lambda c: c.semantic_review("他不会去。", "He will go.", "en"))
     assert raised.value.code == ERROR_UNKNOWN
-
-
-def test_translate_context_only_when_given() -> None:
-    bodies = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        bodies.append(json.loads(request.content))
-        return httpx.Response(200, json={"kind": "exact", "text": "x", "direction": "en",
-                                         "dictionary_miss": False, "request_id": "r"})
-
-    context = {"before": {"source": "上文", "target": "Before"}}
-
-    async def both(client):
-        await client.translate("下文", to="en")
-        await client.translate("下文", to="en", context=context)
-
-    _run(_client(handler), both)
-    assert bodies == [{"text": "下文", "to": "en"}, {"text": "下文", "to": "en", "context": context}]

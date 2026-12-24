@@ -211,6 +211,7 @@ class InspectorPanelMixin:
         more.addWidget(self.request_id_label)
         self.precedents_check = QCheckBox(strings.MANUSCRIPT_USE_PRECEDENTS, self.more_details)
         self.precedents_check.setChecked(PRECEDENTS_DEFAULT_ON)
+        self.precedents_check.toggled.connect(self._controller.translator.sync_edits)
         self.precedents_check.hide()
         more.addWidget(self.precedents_check)
         self.more_details.hide()

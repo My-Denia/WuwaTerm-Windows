@@ -11,6 +11,7 @@ from dataclasses import replace
 import pytest
 
 from wuwaterm_client import segmentation as seg
+from segment_fixture import segment_text
 
 ASYMMETRIC = (
     "asymmetric_source_over_limit_no_boundary",
@@ -67,7 +68,7 @@ def test_fixture_header_matches_module_constants(contract_source):
 
 def test_segment_case_matches_fixture(contract_source, segment_name):
     case = _case(contract_source, "segment_cases", segment_name)
-    segments = seg.segment_text(case["text"], seg.SEGMENT_LIMIT)
+    segments = segment_text(case["text"], seg.SEGMENT_LIMIT)
     assert [s.as_dict() for s in segments] == case["segments"]
     # Partition: contiguous cover whose concatenation is the text.
     text = case["text"]
@@ -179,7 +180,7 @@ def test_segmentation_uses_pinned_native_kernel(monkeypatch: pytest.MonkeyPatch)
     assert seg.verify_native_kernel() == seg.KERNEL_SOURCE_COMMIT
     assert kernel.SOURCE_COMMIT == seg.KERNEL_SOURCE_COMMIT
     assert kernel.KERNEL_VERSION == seg.EXPECTED_KERNEL_VERSION
-    assert seg.segment_text("你好。")
+    assert segment_text("你好。")
     assert seg.pair_segments("你好。", "Hello.")
     assert seg.pair_segments_with_gaps("你好。", "Hello.")[1] == seg.SEGMENTATION_VERSION
 

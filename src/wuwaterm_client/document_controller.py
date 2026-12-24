@@ -71,18 +71,11 @@ __all__ = [
     "TRANSLATION_PROBING",
     "TRANSLATION_RESUMABLE",
     "Translation",
-    "TranslationResponse",
     "WorkbenchApiClient",
     "WorkbenchHost",
     "_features_kw",
     "blank",
 ]
-
-
-class TranslationResponse(Protocol):
-    """One finished translation, as far as a run reads it."""
-
-    text: str
 
 
 @runtime_checkable
@@ -128,13 +121,7 @@ class WorkbenchApiClient(Protocol):
         segment_id: str | None = None,
         capabilities: Collection[str] | None = None,
     ) -> tr.TargetedRepairPreviewResult | None: ...
-    async def translate(
-        self,
-        text: str,
-        *,
-        to: str | None = None,
-        context: dict[str, Any] | None = None,
-    ) -> TranslationResponse: ...
+    async def translate_document(self, prepare, receive, *, capabilities_changed=None) -> None: ...
 
 
 @runtime_checkable
@@ -153,7 +140,7 @@ class WorkbenchHost(Protocol):
     def clear_report(self) -> None: ...
     def report_status(self, text: str) -> None: ...
     def report_unstorable_report(self, code: str) -> None: ...
-    def report_translation_complete(self, mismatched: int) -> None: ...
+    def report_translation_complete(self, mismatched: int, note: str = "") -> None: ...
     def trust_review_snapshot(self, snapshot: dict[str, Any]) -> None: ...
     def precedents_selected(self) -> bool: ...
     def selected_segment(self) -> Any: ...
@@ -582,14 +569,6 @@ class DocumentRunController:
     def translate_status(self, value: str) -> None:
         self.translator.translate_status = value
 
-    @property
-    def translation_withdrawn(self) -> bool:
-        return self.translator.translation_withdrawn
-
-    @translation_withdrawn.setter
-    def translation_withdrawn(self, value: bool) -> None:
-        self.translator.translation_withdrawn = value
-
     # -- alignment & document queries ---------------------------------------
 
     def decisions(self) -> list[dict[str, Any]]:
@@ -705,7 +684,10 @@ class DocumentRunController:
 
     def invalidate_provenance_for_credential_change(self) -> None:
         self.provenance.reset_for_credential_change()
-        self.translator.cancel_provenance_probe_for_credential_change()
+        if self.translator.translating():
+            self.translator.stop_translation()
+            getattr(self.host, "show_translation_preview", lambda _: None)(None)
+            self.host.update_controls()
         self.cancel_pending()
         self.cancel_repair_preview()
         self.stop_semantic("paused" if self.semantic_running() else None)
@@ -1003,15 +985,18 @@ class DocumentRunController:
 
     def clear_history(self) -> None:
         self.edits.clear_history()
-        self.translator.translation_withdrawn = False
 
     def restore_invalidations(self, items: Sequence[Mapping[str, Any]]) -> None:
         self.edits.restore_invalidations(items)
 
     def undo(self, *, view_state: dict[str, Any] | None = None) -> HistoryOutcome | None:
+        if self.edits.can_undo():
+            self.translator.stop_for_history()
         return self.edits.step_history(undo=True, view_state=view_state)
 
     def redo(self, *, view_state: dict[str, Any] | None = None) -> HistoryOutcome | None:
+        if self.edits.can_redo():
+            self.translator.stop_for_history()
         return self.edits.step_history(undo=False, view_state=view_state)
 
     def reconfirmable(self, index: int, choice: dict[str, Any]) -> bool:
@@ -1281,9 +1266,6 @@ class DocumentRunController:
     def resumable(self) -> Translation | None:
         return self.translator.resumable()
 
-    def resumable_partial_prefix(self) -> tuple[int, str, int, str, tuple[str, str]] | None:
-        return self.translator.resumable_partial_prefix()
-
     def has_resumable_remainder(self) -> bool:
         return self.translator.has_resumable_remainder()
 
@@ -1301,21 +1283,6 @@ class DocumentRunController:
 
     def retranslate_segment(self, pair: Any = None) -> None:
         self.translator.retranslate_segment(pair)
-
-    async def run_batch_untranslated(self, run: Translation) -> None:
-        await self.translator.run_batch_untranslated(run)
-
-    def translation_done(self, run: Translation) -> None:
-        self.translator.translation_done(run)
-
-    async def run_translation(self, run: Translation, pair: Any, text: str, pieces: list[Any]) -> None:
-        await self.translator.run_translation(run, pair, text, pieces)
-
-    def translation_basis_unchanged(self, run: Translation) -> bool:
-        return self.translator.translation_basis_unchanged(run)
-
-    def write_translation(self, run: Translation, added: str, pair: Any = None) -> bool:
-        return self.translator.write_translation(run, added, pair)
 
     def translation_stopped(
         self, run: Translation | None, state: str, reason: str = "", *, quota: bool = False

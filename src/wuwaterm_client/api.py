@@ -16,7 +16,7 @@ import re
 import ssl
 import threading
 from collections.abc import AsyncIterator, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import certifi
@@ -52,16 +52,14 @@ from .localized_terms import (
     valid_limit as valid_localized_limit,
 )
 from . import official_collisions
+from .services.streaming import DocumentText, references
 from .knowledge import (
-    CAPABILITY_STREAM as CAPABILITY_STREAM,
-    CAPABILITY_KNOWLEDGE_RETRIEVAL,
-    CAPABILITY_PROMPT_REFERENCES,
-    CAPABILITY_USER_MEMORY_CONTEXT,
+    merge_prompt_references,
     DEFAULT_TOP_K,
     KnowledgeQueryRequest,
     KnowledgeQueryResponse,
     PromptReferences,
-    validate_translation_context,
+    validate_retrieval_mode,
 )
 from .manuscript import REVIEW_FEATURE_AMBIGUOUS_MENTION, ReviewReport, valid_report
 # ``CAPABILITY_DICTIONARY_IDENTITY`` is re-exported on purpose: `get_dictionary`
@@ -199,44 +197,7 @@ _REVISION_HEX64 = re.compile(r"[0-9a-f]{64}")
 # -- Response models (direct pass-through of the wire schema) --------------
 
 
-CAPABILITY_LONG_TEXT = "long-text-translation-v1"
-CAPABILITY_PROTECTED = "protected-translation-v1"
-PLAIN_TEXT_LIMIT = 2000
-PROTECTED_MAX_STRUCTURES = 256
-
-# Keep simple game placeholders and inline formatting on the device.
-# Never interpret arbitrary angle-bracket prose or nested expressions as markup.
-_BOUNDARY = re.compile(
-    r"((?<!\{)\{(?:[0-9]+|[A-Za-z_]\w*)\}(?!\})"
-    r"|</?(?:b|i|u|s|br|color|size)(?:=[#a-zA-Z0-9.]+)?\s*/?>)"
-)
-
-
-@dataclass(frozen=True)
-class ProtectedText:
-    segments: tuple[str, ...]
-    boundaries: tuple[str, ...]
-
-    @classmethod
-    def split(cls, text: str, capabilities: frozenset[str]) -> ProtectedText | None:
-        if CAPABILITY_PROTECTED not in capabilities:
-            return None
-        # v1 cannot combine protection with the higher plain-text limit.
-        parts = _BOUNDARY.split(text, maxsplit=PROTECTED_MAX_STRUCTURES + 1)
-        if len(parts) == 1 or len(parts) // 2 > PROTECTED_MAX_STRUCTURES:
-            return None
-        segments = tuple(parts[::2])
-        if sum(map(len, segments)) > PLAIN_TEXT_LIMIT:
-            return None
-        return cls(segments, tuple(parts[1::2]))
-
-    def restore(self, used: object, segments: object) -> str:
-        if (used is not True or not isinstance(segments, (list, tuple))
-                or len(segments) != len(self.segments)
-                or not all(isinstance(part, str) for part in segments)):
-            raise ValueError("invalid protected translation")
-        return "".join(part + boundary for part, boundary in
-                       zip(segments, (*self.boundaries, ""), strict=True))
+CAPABILITY_DOCUMENT = "document-translation-v1"
 
 
 @dataclass(frozen=True)
@@ -248,26 +209,21 @@ class TranslationResult:
     request_id: str
     prompt_references: PromptReferences | None = None
 
-    @classmethod
-    def from_json(
-        cls,
-        data: dict[str, Any],
-        *,
-        expect_prompt_references: bool = False,
-    ) -> "TranslationResult":
-        prompt_refs: PromptReferences | None = None
-        if "prompt_references" in data and data["prompt_references"] is not None:
-            prompt_refs = PromptReferences.from_json(data["prompt_references"])
-        elif expect_prompt_references:
-            raise ValueError("missing prompt_references in response")
-        return cls(
-            kind=_as_str(data["kind"], "kind"),
-            text=_as_str(data["text"], "text"),
-            direction=_as_str(data["direction"], "direction"),
-            dictionary_miss=_as_bool(data["dictionary_miss"], "dictionary_miss"),
-            request_id=_as_str(data["request_id"], "request_id"),
-            prompt_references=prompt_refs,
-        )
+
+@dataclass
+class QuickDraft:
+    """Only checked text survives a quick translation interruption."""
+
+    direction: str | None = None
+    done: list[dict] = field(default_factory=list)
+    output: dict[int, str] = field(default_factory=dict)
+    request_id: str = ""
+    references: list[PromptReferences] = field(default_factory=list)
+    kind: str = ""
+    dictionary_miss: bool = False
+
+    def text(self):
+        return "".join(self.output[i] for i in sorted(self.output))
 
 
 @dataclass(frozen=True)
@@ -453,7 +409,6 @@ def _require_confidential_endpoint(base_url: str) -> None:
 
 
 CAPABILITY_INSPECT = "knowledge-inspect-v1"
-Preview = Callable[[int, int, str], None]
 
 
 async def _sse_lines(response: httpx.Response) -> AsyncIterator[str]:
@@ -478,47 +433,97 @@ async def _sse_lines(response: httpx.Response) -> AsyncIterator[str]:
         yield "".join(fragments)
 
 
-async def _read_stream(response: httpx.Response, length: int, preview: Preview) -> dict:
-    checked = set()
-    event = ""
-    data = []
+def _scope_complete(body):
+    completed = {span["start"]: span["end"] for span in body["done"]}
+    for span in body.get("scope", [dict(start=0, end=len(body["source"]))]):
+        pos = span["start"]
+        while pos < span["end"]:
+            end = completed.get(pos)
+            if not end or not pos < end <= span["end"]:
+                return False
+            pos = end
+    return True
+
+
+async def _read_document(response, body, receive):
+    event, data = "", []
+    pending = {}
+    remaining = None
+    delivered = 0
+    checked = [(d["start"], d["end"]) for d in body.get("done", [])]
+    scope = body.get("scope", [dict(start=0, end=len(body["source"]))])
     async for line in _sse_lines(response):
+        if line.startswith(":"):
+            continue
         if line.startswith("event:"):
             event = line[6:].strip()
         elif line.startswith("data:"):
             data.append(line[5:].lstrip())
-        elif not line:
-            if data and event in ("draft", "segment", "complete", "error"):
-                try:
-                    item = json.loads("\n".join(data))
-                    if not isinstance(item, dict):
-                        raise ValueError
-                    if event == "complete":
-                        return item
-                    if event == "error":
-                        raise ClientError(
-                            _as_str(item["code"], "code"),
-                            request_id=_as_optional_str(item.get("request_id"), "request_id"),
-                        )
-                    start, end = item["start"], item["end"]
-                    if type(start) is not int or type(end) is not int or not 0 <= start <= end <= length:
-                        raise ValueError
-                    if event == "draft":
-                        if type(item["index"]) is not int or item["index"] < 0:
-                            raise ValueError
-                    elif item["preview"] is not True:
-                        raise ValueError
-                    text = _as_str(item["text"], "text")
-                except (KeyError, TypeError, ValueError):
-                    if event != "draft":
-                        raise ClientError(ERROR_UNKNOWN) from None
+        elif not line and data:
+            try:
+                item = json.loads("\n".join(data))
+            except ValueError:
+                if event == "draft":
+                    continue
+                raise
+            finally:
+                data = []
+            if not isinstance(item, dict):
+                raise ValueError
+            if event == "error":
+                raise ClientError(_as_str(item["code"], "code"), request_id=item.get("request_id"))
+            if event == "start":
+                if remaining is not None or item["direction"] not in ("en", "zh"):
+                    raise ValueError
+                _as_str(item["request_id"], "request_id")
+                remaining = _as_int(item["remaining"], "remaining")
+                if remaining < 0:
+                    raise ValueError
+                if body.get("to", item["direction"]) != item["direction"]:
+                    raise ValueError
+            elif remaining is None:
+                raise ValueError
+            elif event == "complete":
+                await receive(event, item)
+                if item["status"] == "done" and delivered == remaining:
+                    return None
+                if item["status"] != "partial":
+                    raise ValueError
+                if delivered == remaining:
+                    return None
+                if item.get("reason") == "rate_limited":
+                    if item.get("retry_after", 0) > 0:
+                        return item["retry_after"]
+                    if not delivered:
+                        raise ClientError("rate_limited")
+                if not delivered:
+                    raise ClientError("document_no_progress")
+                return 0
+            elif event == "draft":
+                if item.get("start") not in pending or not isinstance(item.get("text"), str):
+                    continue
+            elif event in ("unit", "segment"):
+                bounds = tuple(_as_int(item[k], k) for k in ("start", "core_start", "core_end", "end"))
+                a, lo, hi, b = bounds
+                if not (0 <= a <= lo <= hi <= b <= len(body["source"]) and a < b and
+                        any(s["start"] <= a and b <= s["end"] for s in scope)):
+                    raise ValueError
+                if event == "unit":
+                    pending[a] = bounds
                 else:
-                    if event == "segment":
-                        checked.add((start, end))
-                    if event == "segment" or (start, end) not in checked:
-                        preview(start, end, text)
-            event, data = "", []
-    # Never replay a request after a broken stream.
+                    if (pending.pop(a, None) != bounds or delivered >= remaining
+                            or any(a < y and x < b for x, y in checked)):
+                        raise ValueError
+                    _as_str(item["text"], "text")
+                    _as_str(item["kind"], "kind")
+                    _as_bool(item["dictionary_miss"], "dictionary_miss")
+                    checked.append((a, b))
+                    delivered += 1
+            else:
+                continue
+            if await receive(event, item) and event == "segment" and delivered < remaining:
+                return 0
+            event = ""
     raise ClientError(ERROR_OFFLINE)
 
 
@@ -603,8 +608,7 @@ class ApiClient:
         self._unsupported_core = False
         self._configured = base_url is not None
         # The last capability list ``get_capabilities`` actually returned.
-        # ``translate`` reads it to keep user-memory-context-v1 fields off an
-        # older server; `None` means nothing has been asked yet.
+        # None means nothing has been asked yet.
         self._capabilities: frozenset[str] | None = None
         # What the served dictionary last said about itself: its generation
         # (the 64-hex content digest from GET /v1/dictionary) and whether it
@@ -884,96 +888,116 @@ class ApiClient:
 
     async def translate(
         self,
-        text: str,
+        text,
         *,
-        to: str | None = None,
-        context: dict[str, Any] | None = None,
-        include_prompt_references: bool = False,
-        on_preview: Preview | None = None,
+        to=None,
+        retrieval_mode="auto",
+        include_prompt_references=False,
+        on_preview=None,
+        on_wait=None,
+        draft: QuickDraft | None = None,
     ) -> TranslationResult:
-        protected = ProtectedText.split(text, self.capabilities)
-        body: dict[str, Any]
-        if protected:
-            body = {"protected": {
-                "visible_segments": list(protected.segments),
-                "structures": [{} for _ in protected.boundaries],
-            }}
-        else:
-            body = {"text": text}
-            if len(text) > PLAIN_TEXT_LIMIT and CAPABILITY_LONG_TEXT in self.capabilities:
-                body["allow_long_text"] = True
-        if to is not None:
-            body["to"] = to
-        if context is not None:
-            # The caller decides, from get_capabilities(), whether the server
-            # lists translation-context-v1 (and knowledge-retrieval-v1 for
-            # retrieval_mode). Validate retrieval_mode locally so `hybrid` can
-            # never leave this client. The user-memory-context-v1 fields are
-            # stripped unless the last capability list this client fetched
-            # names the capability, so an older server never 422s on keys it
-            # predates; a context left empty by stripping is omitted entirely
-            # rather than sent as an empty object.
-            validated_context = validate_translation_context(context)
-            if (
-                self._capabilities is None
-                or CAPABILITY_USER_MEMORY_CONTEXT not in self._capabilities
-            ):
-                for key in (
-                    "user_glossary_references",
-                    "document_anchor",
-                    "memory_references",
-                ):
-                    validated_context.pop(key, None)
-            if validated_context:
-                body["context"] = validated_context
-        if include_prompt_references:
-            body["include_prompt_references"] = True
-        data = None
-        if on_preview and CAPABILITY_STREAM in self.capabilities:
-            length = sum(map(len, protected.segments)) if protected else len(text)
-            data = await self._stream_translation({**body, "include_drafts": True}, length, on_preview)
-        if data is None:
-            response = await self._request(
-                "POST", "/v1/translations", json=body, timeout=self._translate_timeout,
-            )
-            data = self._json(response)
+        """Quick translation uses the same checked segments as the editor."""
+        if len(text) > 200_000:
+            raise ClientError("document_too_long")
+        doc = DocumentText(text)
+        draft = draft or QuickDraft()
+        body = dict(
+            **doc.fields(),
+            done=draft.done,
+            include_drafts=bool(on_preview),
+            retrieval_mode=validate_retrieval_mode(retrieval_mode),
+            include_prompt_references=include_prompt_references,
+        )
+        if draft.direction or to:
+            body["to"] = draft.direction or to
+        output = draft.output
 
-        def parse(payload: dict[str, Any]) -> TranslationResult:
-            if protected:
-                payload["text"] = protected.restore(
-                    payload.get("protected_used"), payload.get("translated_segments")
-                )
-            return TranslationResult.from_json(
-                payload, expect_prompt_references=include_prompt_references
-            )
+        async def receive(event, item):
+            if event == "start":
+                body["to"] = item["direction"]
+                draft.request_id = item["request_id"]
+                draft.direction = item["direction"]
+            elif event == "complete" and on_wait and item.get("reason") == "rate_limited" and item.get("retry_after"):
+                on_wait(math.ceil(item["retry_after"]))
+            elif event == "draft" and on_preview:
+                on_preview("".join(output[i] for i in sorted(output) if i < item["start"]) + item["text"])
+            elif event == "segment":
+                a, b = item["start"], item["end"]
+                record, evidence = references(item, body["to"])
+                output[a] = doc.restore(item)
+                if record:
+                    draft.references.append(record)
+                body["done"].append(dict(start=a, end=b, origin="machine", target=item["text"], refs=evidence))
+                body["done"].sort(key=lambda d: d["start"])
+                if item["kind"] == "llm" or not draft.kind:
+                    draft.kind = item["kind"]
+                draft.dictionary_miss |= item["dictionary_miss"]
 
-        return self._parsed(parse, data)
+        async def prepare():
+            return body
 
-    async def _stream_translation(self, body: dict, length: int, preview: Preview) -> dict | None:
-        url = "/v1/translations/stream"
+        try:
+            await self.translate_document(prepare, receive)
+        finally:
+            if on_preview:
+                on_preview(None)
+        return TranslationResult(
+            text=draft.text() or text,
+            kind=draft.kind or "noop",
+            direction=draft.direction,
+            dictionary_miss=draft.dictionary_miss,
+            request_id=draft.request_id,
+            prompt_references=merge_prompt_references(draft.references) if draft.references else None,
+        )
+
+    async def translate_document(self, prepare, receive, *, capabilities_changed=None):
+        """Keep all partial responses on this connection's Core generation."""
+        url = "/v1/documents/translations"
         if not self._configured:
             raise ClientError(ERROR_NOT_CONFIGURED)
         self._guard_request_target(url)
-        if self._unsupported_core:
-            await self._recheck_core_version()
         try:
-            async with self._client.stream(
-                "POST", url, json=body, headers=self._headers(), timeout=self._translate_timeout,
-            ) as response:
-                # Only a missing route before reading any events permits fallback.
-                if response.status_code == 404:
-                    self._capabilities = self.capabilities - {CAPABILITY_STREAM}
-                    return None
-                if response.status_code >= 400:
-                    await response.aread()
-                    raise self._error_from_response(response)
-                return await _read_stream(response, length, preview)
+            if self._unsupported_core:
+                await self._recheck_core_version()
+            caps = self._capabilities
+            if caps is None or CAPABILITY_DOCUMENT not in caps:
+                caps = await self.get_capabilities()
+            if capabilities_changed:
+                capabilities_changed(caps)
+            if CAPABILITY_DOCUMENT not in caps:
+                raise ClientError("document_core_required")
+            while True:
+                body = await prepare()
+                if body["done"] and _scope_complete(body):
+                    return
+                if len(body["source"]) > 200_000:
+                    raise ClientError("document_too_long")
+                async with self._client.stream(
+                    "POST",
+                    url,
+                    json=body,
+                    headers=self._headers(),
+                    timeout=self._translate_timeout,
+                ) as response:
+                    if response.status_code == 404:
+                        self._capabilities = None
+                        raise ClientError("document_core_required")
+                    if response.status_code >= 400:
+                        await response.aread()
+                        raise self._error_from_response(response)
+                    delay = await _read_document(response, body, receive)
+                if delay is None:
+                    return
+                await asyncio.sleep(delay)
         except asyncio.CancelledError:
             raise ClientError(ERROR_CANCELLED) from None
         except httpx.TimeoutException as exc:
             raise ClientError(ERROR_TIMEOUT) from exc
         except httpx.HTTPError as exc:
             raise ClientError(ERROR_OFFLINE) from exc
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ClientError(ERROR_UNKNOWN) from exc
 
     async def inspect_knowledge(self, surface: str, direction: str, context_excerpt: str) -> dict:
         response = await self._request("POST", "/v1/knowledge/inspect", json={

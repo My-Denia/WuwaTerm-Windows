@@ -139,7 +139,7 @@ def test_workbench_with_extracted_core(tmp_path, monkeypatch):
             assert (await local.lookup_terms("测试")).matches[0].en == "test"
 
             async def reject_draft(request):
-                if request.url.path in ("/v1/translations", "/v1/semantic-reviews"):
+                if request.url.path in ("/v1/documents/translations", "/v1/semantic-reviews"):
                     pytest.fail("a draft reached the old configuration")
 
             local.manager.client._client.event_hooks["request"].append(reject_draft)

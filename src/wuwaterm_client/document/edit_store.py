@@ -8,8 +8,11 @@ dependencies.
 from __future__ import annotations
 
 import copy
+import difflib
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
+from itertools import accumulate
 from typing import Any
 
 from .. import markdown_report as mdr
@@ -43,12 +46,152 @@ from ..manuscript import (
     WorkfileError,
     empty_workfile,
     minimal_splice,
+    protected_paragraph_ranges,
     recover_span,
     remap_paragraph_protection,
     sanitize_duplicate_choices,
 )
 from ..segmentation import SEGMENTATION_VERSION
 from .alignment_state import AlignmentState
+from .ownership import Document, plan, realign, replace_pair, translation_of, untranslated_spans
+from .ownership import edit as edit_ownership
+
+
+def _approved_translation(value: Mapping[str, Any]) -> list[tuple[int, int]]:
+    """Translation ranges the file marks as a person's: protected paragraphs,
+    and segments marked finished whose text is still what was checked."""
+    ranges = protected_paragraph_ranges(value.get("paragraph_protection"), value["target"])
+    records = value.get("segments") or ()
+    for index in (value.get("progress") or {}).get("completed", ()):
+        if index < len(records) and sr.content_current(records[index], value):
+            ranges.append((records[index]["target_start"], records[index]["target_end"]))
+    return ranges
+
+
+def ownership_of(value: Mapping[str, Any]) -> Document:
+    """Which source each translated character belongs to, for a draft with no
+    session history: the alignment field when it fits, else paragraph inference."""
+    confirmed = _approved_translation(value)
+    try:
+        return Document.reopen(value["source"], value["target"], value.get("alignments"), confirmed)
+    except ValueError:
+        return Document.reopen(value["source"], value["target"], None, confirmed)
+
+
+def _waiting(document: Document) -> set[int]:
+    """The source characters that have no translation."""
+    return {i for a, b in untranslated_spans(document) for i in range(a, b) if not document.source[i].isspace()}
+
+
+def _paragraph_pairs(paired: Document) -> list[tuple[int, int, int, int]] | None:
+    """(source, target) spans of a document just paired by paragraphs."""
+    pairs = []
+    for row in plan(paired).done:
+        span = translation_of(paired, row["start"], row["end"])
+        if not span:
+            return None
+        pairs.append((row["start"], row["end"], *span))
+    return pairs
+
+
+def _text_steps(
+    side: str, before: str, after: str, edits: list[tuple[Any, ...]] | None,
+) -> list[tuple[str, str, dict[str, int]]] | None:
+    """Each edit of one side with the text before and after it, in applied order.
+
+    The edits are non-overlapping and in the order the editor applied them, so
+    each one's offsets are in the text the previous ones left. The inserted text
+    is read from the final text, shifted by the edits still to come (the ones
+    earlier in the document). ``None`` when there is no edit list, or when it
+    does not reproduce the final text exactly; the caller then falls back to one
+    minimal splice.
+    """
+    spans = [(item[1], item[2], item[3]) for item in edits or () if item[0] == side]
+    if not spans:
+        return None
+    remaining = sum(new - (old_end - start) for start, old_end, new in spans)
+    steps: list[tuple[str, str, dict[str, int]]] = []
+    current = before
+    for start, old_end, new_length in spans:
+        remaining -= new_length - (old_end - start)
+        inserted = after[start + remaining:start + remaining + new_length]
+        following = current[:start] + inserted + current[old_end:]
+        steps.append((current, following, {"start": start, "old_end": old_end, "new_end": start + new_length}))
+        current = following
+    return steps if current == after else None
+
+
+_BREAK = re.compile(r"(\r\n|\r|\n)")
+
+
+def _line_splices(old: str, new: str) -> list[tuple[int, int, str]]:
+    """``(start, end, replacement)`` turning ``old`` into ``new`` a run of changed
+    lines at a time, last first, so a line that stayed keeps its owners. Lines
+    are compared without their breaks, which may be of either kind."""
+    a, b = _BREAK.split(old), _BREAK.split(new)  # line, break, line, ..., line
+    x, y = a[::2], b[::2]
+    at, bt = ([0, *accumulate(map(len, parts))] for parts in (a, b))
+    splices = []
+
+    def keep(n: int, m: int) -> None:
+        """Line ``n`` stays as line ``m``: only its break may differ."""
+        if n < len(x) - 1 and m < len(y) - 1 and a[2 * n + 1] != b[2 * m + 1]:
+            # The smallest change, so the break stays one break while applied.
+            start, end, length = compute_minimal_splice(a[2 * n + 1], b[2 * m + 1])
+            splices.append((at[2 * n + 1] + start, at[2 * n + 1] + end, b[2 * m + 1][start:start + length]))
+
+    for tag, i, j, k, m in difflib.SequenceMatcher(None, x, y).get_opcodes():
+        if tag == "equal":
+            for n, o in zip(range(i, j), range(k, m)):
+                keep(n, o)
+        elif tag == "replace":
+            splices.append((at[2 * i], at[2 * j - 1], new[bt[2 * k]:bt[2 * m - 1]]))
+            keep(j - 1, m - 1)
+        elif tag == "delete":
+            if j < len(x):
+                splices.append((at[2 * i], at[2 * j], ""))
+            else:  # the last lines, with the break before them
+                splices.append((at[2 * i - 1] if i else 0, len(old), ""))
+        elif i < len(x):  # lines inserted before one that stays
+            splices.append((at[2 * i], at[2 * i], new[bt[2 * k]:bt[2 * m]]))
+        else:  # lines added after the last one
+            splices.append((len(old), len(old), new[bt[2 * k - 1] if k else 0:]))
+    return splices[::-1]
+
+
+def _splices(
+    side: str, before: str, after: str, splice: Mapping[str, int] | None,
+) -> list[tuple[int, int, str]]:
+    """One step of one side as ownership edits, last first; ``splice`` is None
+    when the whole side was written. Source written over whole lines is compared
+    line by line: a shared "。" must not pass a new sentence off as the old one,
+    nor an untouched line count as rewritten. An edit inside a line stays as
+    typed, so a paragraph added with it is still translated."""
+    if splice is None:
+        if side == "source":
+            return _line_splices(before, after)
+        start, end, length = compute_minimal_splice(before, after)
+        return [(start, end, after[start:start + length])]
+    start, end, new_end = splice["start"], splice["old_end"], splice["new_end"]
+    removed, inserted = before[start:end], after[start:new_end]
+    whole = ((start == 0 or before[start - 1] in "\r\n")
+             and (end == len(before) or before[end] in "\r\n" or before[end - 1] in "\r\n"))
+    if side != "source" or not (removed and inserted and whole):
+        return [(start, end, inserted)]
+    return [(start + a, start + b, text) for a, b, text in _line_splices(removed, inserted)]
+
+
+def _compose(span: tuple[int, int, int] | None, start: int, old_end: int, new_length: int) -> tuple[int, int, int]:
+    """One splice over a composition's base text covering ``span`` and this edit.
+
+    ``span`` is ``(start, base_end, length)``: base[start:base_end] currently
+    reads as ``length`` characters from ``start``.
+    """
+    if span is None:
+        return start, old_end, new_length
+    first, base_end, length = span
+    low, high = min(first, start), max(first + length, old_end)
+    return low, high - length + base_end - first, high - low + new_length - (old_end - start)
 
 
 class DocumentEditStore:
@@ -64,21 +207,133 @@ class DocumentEditStore:
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._alignment = alignment
+        self.join_translation: int | None = None
+        # The ownership a program write brings with it, taken by the next commit.
+        self.landing: Document | None = None
         self._session = session
         self._editor_state_provider = editor_state_provider
         self._on_direction_changed = on_direction_changed
         self.clock: Callable[[], float] = clock or (lambda: time.monotonic() * 1000.0)
 
-        self.payload: dict[str, Any] = empty_workfile()
+        self._payload: dict[str, Any] = empty_workfile()
+        self.ownership: Document = ownership_of(self._payload)
+        self._foreign = False
+        # The pairing was inferred from paragraphs and no press has said so yet.
+        self.inferred = False
         self.history = EditHistory()
         self.document_revision = 0
         self.alignment_invalidations: list[dict[str, Any]] = []
         self._typing: tuple[str, float, int] | None = None
-        self._composition: tuple[str, dict[str, Any], list[dict[str, Any]]] | None = None
+        # side, draft and ownership before the composition, invalidations, net splice
+        self._composition: tuple[str, dict[str, Any], list[dict[str, Any]], Document, tuple[int, int, int]] | None = None
         self.decision_cache: sessions.DecisionIndex | None = None
         self.records_seen: tuple[Any, ...] | None = None
         self.session_choices: list[dict[str, Any]] = []
         self.trusted_snapshots: list[dict[str, Any]] = []
+
+    # -- payload & ownership ------------------------------------------------
+
+    @property
+    def payload(self) -> dict[str, Any]:
+        return self._payload
+
+    @payload.setter
+    def payload(self, value: dict[str, Any]) -> None:
+        self._payload = value
+        held = self.ownership
+        if self._foreign or (held.source, held.target) != (value["source"], value["target"]):
+            self.ownership, self._foreign = ownership_of(value), False
+            self.inferred = value["alignments"] is None and not value["target"].isspace() and bool(value["target"])
+
+    def forget_ownership(self) -> None:
+        """The next payload is another document, even if its texts look the same."""
+        self._foreign = True
+
+    def adoption(
+        self, raw_target: str, current: str, edits: Sequence[tuple[Any, ...]],
+        fills: Sequence[tuple[int, int, str, int, int]],
+    ) -> Document:
+        """Ownership once translations a person chose from memory are written.
+
+        ``fills`` are ``(start, end, text, source_start, source_end)`` over
+        ``raw_target`` and ``edits`` the writes made for them, last first;
+        ``current`` is the text they produce.
+        """
+        landing = self.ownership
+        if landing.target != raw_target:
+            landing = Document.reopen(landing.source, raw_target)
+        ordered = sorted(fills, key=lambda item: (item[0], item[1], item[3], item[4]))
+        pieces, shift = [], 0
+        for fill, (_, start, end, length) in zip(ordered, reversed(list(edits))):
+            pieces.append((fill[3], fill[4], start, end, current[start + shift:start + shift + length]))
+            shift += length - (end - start)
+        for a, b, start, end, inserted in reversed(pieces):
+            landing = replace_pair(landing, a, b, start, end, inserted, human=True)
+        return landing
+
+    def pasted(self, text: str) -> Document | None:
+        """Ownership for a whole translation the person pasted: paired by
+        paragraphs as on reopening, theirs, and changed from whatever it covers.
+        None when it does not pair that way: then it is an ordinary edit."""
+        held = self.ownership
+        paired = Document.reopen(held.source, text)
+        pairs = None if paired.uncertain else _paragraph_pairs(paired)
+        if pairs is None:
+            return None
+        covered = plan(held).done
+        units = []
+        for a, b, x, y in pairs:
+            # What the machine had there, so only what differs stays claimed.
+            before = (old.get("baseline") if old["origin"] == "human" else old.get("target")
+                      for old in covered if a <= old["start"] and old["end"] <= b)
+            units.append(dict(start=a, end=b, left=x, right=y, human=True,
+                              baseline="\n".join(v for v in before if v) or None))
+        return Document.seed(held.source, text, units)
+
+    def automatic(self) -> Document:
+        """Ownership once the person drops a hand alignment for paragraph
+        pairing: those pairs, each keeping where its words came from. The held
+        one unless the paragraphs match one to one: pairing a prefix of them
+        could leave translated text to be translated again."""
+        held = self.ownership
+        paired = Document.reopen(held.source, held.target)
+        pairs = None if paired.uncertain else _paragraph_pairs(paired)
+        if pairs is None or any(block.strip() for block in (held.source[pairs[-1][1]:] if pairs else held.source,)):
+            return held
+        result = realign(held, [dict(source=dict(start=a, end=b), target=dict(start=x, end=y))
+                                for a, b, x, y in pairs])
+        # Pairing paragraphs must not call a line translated that was waiting.
+        if not held.uncertain and _waiting(held) - _waiting(result):
+            return held
+        return result
+
+    def _land(self, draft: Mapping[str, Any]) -> bool:
+        """Take the pending ownership when it is over exactly these texts."""
+        landing, self.landing = self.landing, None
+        if landing is None or (landing.source, landing.target) != (draft["source"], draft["target"]):
+            return False
+        self.ownership = landing
+        return True
+
+    def _follow_edit(
+        self, before: Mapping[str, Any], after: Mapping[str, Any], edits: list[tuple[Any, ...]] | None,
+    ) -> None:
+        if self._land(after):
+            return
+        if before["direction"] != after["direction"]:
+            self.ownership = ownership_of(after)
+            return
+        held = self.ownership
+        if (held.source, held.target) != (before["source"], before["target"]):
+            held = ownership_of(before)
+        for side in ("source", "target"):
+            old, new = before[side], after[side]
+            if old == new:
+                continue
+            for current, following, splice in _text_steps(side, old, new, edits) or [(old, new, None)]:
+                for start, end, text in _splices(side, current, following, splice):
+                    held = edit_ownership(held, side, start, end, text)
+        self.ownership = held
 
     # -- snapshots & normalization ------------------------------------------
 
@@ -152,6 +407,7 @@ class DocumentEditStore:
                 self._session.snapshot(),
                 self._editor_state_provider() if view_state is None else view_state,
                 tuple(self.alignment_invalidations),
+                ownership=self.ownership,
             )
         )
 
@@ -202,7 +458,7 @@ class DocumentEditStore:
         if not entries and envelope is None:
             self.payload.pop("paragraph_protection", None)
             return
-        steps = self._protection_steps(before_target, after_target, edits)
+        steps = _text_steps("target", before_target, after_target, edits)
         if steps is None:
             splice = minimal_splice(before_target, after_target)
             if splice is None:
@@ -216,38 +472,6 @@ class DocumentEditStore:
             self.payload["paragraph_protection"] = protection
         else:
             self.payload.pop("paragraph_protection", None)
-
-    @staticmethod
-    def _protection_steps(
-        before_target: str,
-        after_target: str,
-        edits: list[tuple[Any, ...]] | None,
-    ) -> list[tuple[str, str, dict[str, int]]] | None:
-        """Each target edit with the text before and after it, in applied order.
-
-        The edits are non-overlapping and in the order the editor applied
-        them, so each one's offsets are in the text the previous ones left.
-        The inserted text is read from the final text, shifted by the edits
-        still to come (the ones earlier in the document). ``None`` when there
-        is no edit list, or when it does not reproduce the final text exactly;
-        the caller then falls back to one minimal splice.
-        """
-        if edits is None:
-            return None
-        target = [(item[1], item[2], item[3]) for item in edits if item[0] == "target"]
-        if not target:
-            return None
-        remaining = sum(new - (old_end - start) for start, old_end, new in target)
-        steps: list[tuple[str, str, dict[str, int]]] = []
-        current = before_target
-        for start, old_end, new_length in target:
-            remaining -= new_length - (old_end - start)
-            inserted = after_target[start + remaining:start + remaining + new_length]
-            following_text = current[:start] + inserted + current[old_end:]
-            steps.append((current, following_text,
-                          {"start": start, "old_end": old_end, "new_end": start + new_length}))
-            current = following_text
-        return steps if current == after_target else None
 
     def _commit_edit(
         self,
@@ -271,6 +495,7 @@ class DocumentEditStore:
             cleared = bool(self._on_direction_changed())
         elif edits is not None or before["source"] != merged["source"] or before["target"] != merged["target"]:
             self._apply_text_edits(before, merged, edits, exempt)
+        self._follow_edit(before, merged, edits)
         if target_changed:
             self._remap_protection(before["target"], merged["target"], edits, protection_before,
                                    protect_touched=protect_touched, clear_protection=clear_protection)
@@ -309,10 +534,14 @@ class DocumentEditStore:
         before = self.draft_snapshot()
         merged = merge_draft(before, value)
         if merged == before:
+            self._land(before)  # the same text written again can still change who owns it
             return EditOutcome()
         self._typing = None
         self._composition = None
-        self._record_step(before, view_state)
+        # Consecutive checked segments form one undo step until a person edits.
+        serial = self.join_translation
+        if serial is None or serial != self.history.top_serial():
+            self._record_step(before, view_state)
         return self._commit_edit(
             before,
             merged,
@@ -347,6 +576,7 @@ class DocumentEditStore:
             return EditOutcome()
         if open_ is None and text == current:
             return EditOutcome()
+        held = self.ownership
         before = self.draft_snapshot()
         base = open_[1] if open_ is not None else before
         base_invalidations = open_[2] if open_ is not None else self.alignment_invalidations
@@ -392,14 +622,25 @@ class DocumentEditStore:
             if not composing and open_ is None and not remap.touched and not line_break and delta <= 1
             else None
         )
-        if composing:
-            self._composition = open_ if open_ is not None else (side, before, list(base_invalidations))
-        else:
-            self._composition = None
+        if open_ is not None or composing:
+            # A whole composition is one replacement of its net change.
+            _, origin, _, owned, span = open_ if open_ is not None else (side, before, None, held, None)
+            span = _compose(span, *(edit if edit is not None else (start, old_end, new_length)))
+            first, base_end, length = span
+            added = text[first:first + length]
+            self.landing = (owned if origin[side][first:base_end] == added
+                            else edit_ownership(owned, side, first, base_end, added))
+            self._composition = (side, origin, list(base_invalidations), owned, span) if composing else None
         edits = [(side, *edit)] if edit is not None else [(side, start, old_end, new_length)]
         merged = merge_draft(before, value)
         return self._commit_edit(before, merged, edits, exempt, remap, False, base_invalidations,
                                  protect_touched=True)
+
+    def end_composition(self) -> None:
+        """The input method closed; what comes next is a new step."""
+        if self._composition is not None:
+            self._composition = None
+            self._typing = None
 
     def set_direction(self, direction: str, *, view_state: dict[str, Any] | None = None) -> EditOutcome:
         value = self.draft_snapshot()
@@ -440,6 +681,7 @@ class DocumentEditStore:
                 self._session.snapshot(),
                 self._editor_state_provider() if view_state is None else view_state,
                 tuple(self.alignment_invalidations),
+                ownership=self.ownership,
             ),
         )
         if entry is None:
@@ -448,6 +690,7 @@ class DocumentEditStore:
         self._composition = None
         later = sr.parts_of(self.payload)
         self.restore_draft(entry.value)
+        self.ownership = entry.ownership or ownership_of(entry.value)
         self.alignment_invalidations = [copy.deepcopy(item) for item in entry.invalidations]
         if "segments" in self.payload:
             # Only write the parts back when a result made after the snapshot

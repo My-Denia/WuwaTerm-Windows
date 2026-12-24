@@ -24,7 +24,6 @@ from ..document_edits import (
 from ..segmentation import (
     SEGMENT_LIMIT,
     SEGMENTATION_VERSION,
-    STATUS_READY,
     pair_segments,
     pair_segments_with_gaps,
 )
@@ -189,22 +188,6 @@ class AlignmentState:
             source[previous.source.core_start:previous.source.core_end],
             target[previous.target.core_start:previous.target.core_end],
         )
-
-    @staticmethod
-    def adjacent_before_context(
-        payload: Mapping[str, Any],
-        pairs: Sequence[Any],
-        target_pair: Any,
-    ) -> tuple[str, str] | None:
-        idx = list(pairs).index(target_pair)
-        source, target = payload["source"], payload["target"]
-        for prev in reversed(pairs[:idx]):
-            if prev.status == STATUS_READY and prev.target.core_end > prev.target.core_start:
-                return (
-                    source[prev.source.core_start:prev.source.core_end],
-                    target[prev.target.core_start:prev.target.core_end],
-                )
-        return None
 
     @staticmethod
     def records_with_input_change(payload: Mapping[str, Any], alignments: list[dict[str, Any]] | None) -> int:

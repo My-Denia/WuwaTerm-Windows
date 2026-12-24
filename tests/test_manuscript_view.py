@@ -1226,7 +1226,8 @@ def test_delayed_review_cannot_leave_busy_state_or_overwrite_new_state(qapp, ope
 
 
 def test_my377_double_enter_normalises_to_lf_and_creates_segmentation_paragraph_split(qapp) -> None:
-    from wuwaterm_client.segmentation import pair_segments, segment_text
+    from wuwaterm_client.segmentation import pair_segments
+    from segment_fixture import segment_text
 
     editor = LosslessEditor()
     rejected = []

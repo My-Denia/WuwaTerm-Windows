@@ -7,6 +7,7 @@ import json
 from typing import Any
 
 import httpx
+import document_stream as ds
 import pytest
 
 pytest.importorskip("PySide6")
@@ -28,6 +29,7 @@ REV_A = "a" * 64
 TERMS_REV = "c" * 64
 ALL_CAPS = frozenset(
     {
+        "document-translation-v1",
         semantic.CAPABILITY_TRANSLATION_CONTEXT,
         knowledge.CAPABILITY_KNOWLEDGE_RETRIEVAL,
         knowledge.CAPABILITY_PROMPT_REFERENCES,
@@ -353,19 +355,10 @@ def test_translate_view_sends_retrieval_mode_and_marks_prompt_refs_stale_on_edit
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen_bodies.append(json.loads(request.content))
-        return httpx.Response(
-            200,
-            json={
-                "kind": "llm",
-                "text": "Jinhsi is the Magistrate of Jinzhou.",
-                "direction": "en",
-                "dictionary_miss": False,
-                "request_id": "req-tv-1",
-                "prompt_references": _prompt_refs_json(),
-            },
-        )
+        return ds.answer(request, "Jinhsi is the Magistrate of Jinzhou.", prompt_references=_prompt_refs_json())
 
     view = TranslateView(_client(handler))
+    view._api_client._capabilities = ALL_CAPS
     view.set_capabilities(ALL_CAPS)
     view.retrieval_bar.set_retrieval_mode("lexical")
     view.retrieval_bar.set_include_prompt_references(True)
@@ -373,14 +366,8 @@ def test_translate_view_sends_retrieval_mode_and_marks_prompt_refs_stale_on_edit
 
     asyncio.run(view._run_translate("今汐是今州令尹。", "en"))
 
-    assert seen_bodies == [
-        {
-            "text": "今汐是今州令尹。",
-            "to": "en",
-            "context": {"retrieval_mode": "lexical"},
-            "include_prompt_references": True,
-        }
-    ]
+    body, = seen_bodies
+    assert body["retrieval_mode"] == "lexical" and body["include_prompt_references"]
     assert view.prompt_references_panel.record is not None
     assert not view.prompt_references_panel.is_stale
 
@@ -397,18 +384,8 @@ def test_manuscript_view_prompt_references_stale_and_never_persisted_in_workfile
                 200,
                 json={"api_version": "v1", "request_id": "c", "capabilities": sorted(ALL_CAPS)},
             )
-        if request.url.path == "/v1/translations":
-            return httpx.Response(
-                200,
-                json={
-                    "kind": "llm",
-                    "text": "Jinhsi is the Magistrate of Jinzhou.",
-                    "direction": "en",
-                    "dictionary_miss": False,
-                    "request_id": "req-mv-1",
-                    "prompt_references": _prompt_refs_json(),
-                },
-            )
+        if request.url.path == "/v1/documents/translations":
+            return ds.answer(request, "Jinhsi is the Magistrate of Jinzhou.", prompt_references=_prompt_refs_json())
         raise AssertionError(request.url.path)
 
     view = ManuscriptView(_client(handler))
@@ -451,20 +428,8 @@ def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp
                 200,
                 json={"api_version": "v1", "request_id": "c", "capabilities": sorted(ALL_CAPS)},
             )
-        if request.url.path == "/v1/translations":
-            body = json.loads(request.content)
-            text = body["text"]
-            return httpx.Response(
-                200,
-                json={
-                    "kind": "llm",
-                    "text": translations.get(text, f"EN:{text}"),
-                    "direction": "en",
-                    "dictionary_miss": False,
-                    "request_id": f"req-{len(text)}",
-                    "prompt_references": _prompt_refs_json(),
-                },
-            )
+        if request.url.path == "/v1/documents/translations":
+            return ds.answer(request, translations.__getitem__, prompt_references=_prompt_refs_json())
         raise AssertionError(request.url.path)
 
     view = ManuscriptView(_client(handler))
@@ -543,15 +508,15 @@ def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp
 
 def test_interrupted_short_translation_discards_draft_and_allows_source_transfer(qapp) -> None:
     def handler(request):
-        assert request.url.path == "/v1/translations/stream"
+        assert request.url.path == "/v1/documents/translations"
         assert json.loads(request.content)["include_drafts"] is True
-        return httpx.Response(200, text=(
+        return httpx.Response(200, text=ds.begin(1).decode() + ds.frame("unit", start=0, end=2, core_start=0, core_end=2).decode() + (
             'event: draft\ndata: {"index":0,"start":0,"end":2,"text":"draft"}\n\n'
             'event: error\ndata: {"code":"internal","request_id":"failed"}\n\n'
         ))
 
     client = _client(handler)
-    client._capabilities = frozenset({knowledge.CAPABILITY_STREAM})
+    client._capabilities = frozenset({"document-translation-v1"})
     view = TranslateView(client)
     view.set_capabilities(client.capabilities)
     view.input_edit.setPlainText("今汐")
@@ -567,6 +532,33 @@ def test_interrupted_short_translation_discards_draft_and_allows_source_transfer
     view.close()
 
 
+def test_an_interrupted_short_translation_takes_only_the_source_to_the_manuscript(qapp) -> None:
+    source = "今汐。忌炎。"
+
+    def handler(request):
+        head = dict(start=0, end=3, core_start=0, core_end=3)
+        tail = dict(start=3, end=6, core_start=3, core_end=6)
+        return httpx.Response(200, content=(
+            ds.begin(2) + ds.frame("unit", **head)
+            + ds.frame("segment", **head, kind="llm", dictionary_miss=False, text="first half")
+            + ds.frame("unit", **tail) + ds.frame("error", code="internal", request_id="failed")))
+
+    client = _client(handler)
+    client._capabilities = frozenset({"document-translation-v1"})
+    view = TranslateView(client)
+    view.set_capabilities(client.capabilities)
+    view.input_edit.setPlainText(source)
+
+    async def run():
+        await view._run_translate(source, "en")
+        await client.aclose()
+
+    asyncio.run(run())
+    assert view.result_edit.toPlainText() == "first half"
+    assert view.manuscript_draft()[:2] == (source, "")
+    view.close()
+
+
 def test_stream_preview_cannot_replace_manual_edit(qapp, tmp_path) -> None:
     from wuwaterm_client.translation_memory import TranslationMemory
 
@@ -579,25 +571,24 @@ def test_stream_preview_cannot_replace_manual_edit(qapp, tmp_path) -> None:
 
     class Events(httpx.AsyncByteStream):
         async def __aiter__(self):
+            yield ds.begin(1) + ds.frame("unit", start=0, end=2, core_start=0, core_end=2)
             yield b'event: draft\ndata: {"index":0,"start":0,"end":2,"text":"draft"}\n\n'
             assert_preview("draft")
             yield b'event: draft\ndata: {"index":0,"start":0,"end":2,"text":"draft extended"}\n\n'
             assert_preview("draft extended")
             yield b'event: draft\ndata: {"index":0,"start":0,"end":2,"text":"new"}\n\n'
             assert_preview("new")
-            yield b'event: segment\ndata: {"index":0,"start":0,"end":2,"preview":true,"text":"checked"}\n\n'
-            yield b'event: draft\ndata: {"index":0,"start":0,"end":2,"text":"late"}\n\n'
-            yield b'event: draft\ndata: broken\n\n'
-            assert_preview("checked")
             view.target_edit.insertPlainText("manual")
-            yield b'event: complete\ndata: {"text":"late","kind":"exact","direction":"en","request_id":"r","dictionary_miss":false}\n\n'
+            yield ds.frame("segment", start=0, end=2, core_start=0, core_end=2,
+                           kind="llm", dictionary_miss=False, text="checked")
+            yield ds.complete(1)
 
     def handler(request):
         if request.url.path == "/v1/capabilities":
             return httpx.Response(200, json={
-                "api_version": "v1", "request_id": "c", "capabilities": ["translation-stream-v1"],
+                "api_version": "v1", "request_id": "c", "capabilities": ["document-translation-v1"],
             })
-        assert request.url.path == "/v1/translations/stream"
+        assert request.url.path == "/v1/documents/translations"
         assert json.loads(request.content)["include_drafts"] is True
         return httpx.Response(200, stream=Events())
 

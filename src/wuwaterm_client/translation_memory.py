@@ -1253,10 +1253,8 @@ class TranslationMemory:
             )
         return tuple(selected)
 
-    def _few_shot_index(
-        self, direction: str, terms: str | None, game: str | None
-    ) -> tuple[list[TmEntry], dict[int, set[str]], dict[str, list[int]]]:
-        """Eligible entries plus their gram inverted index, cached per file stat."""
+    def reference_revision(self):
+        """Changes when the eligible example pool may have changed."""
         def _sig(path: Path) -> tuple[int, int] | None:
             try:
                 stat = path.stat()
@@ -1268,12 +1266,17 @@ class TranslationMemory:
         # untouched, so both stats (plus this instance's write version)
         # belong to the key; a checkpoint moves bytes between the two and
         # changes at least one signature either way.
-        signature = (
+        return (
             getattr(self, "_few_shot_version", 0),
             _sig(self.path),
             _sig(self.path.with_name(self.path.name + "-wal")),
         )
-        cache_key = (direction, terms, game, signature)
+
+    def _few_shot_index(
+        self, direction: str, terms: str | None, game: str | None
+    ) -> tuple[list[TmEntry], dict[int, set[str]], dict[str, list[int]]]:
+        """Eligible entries plus their gram inverted index, cached per file stat."""
+        cache_key = (direction, terms, game, self.reference_revision())
         cached = getattr(self, "_few_shot_cache", None)
         if cached is not None and cached[0] == cache_key:
             return cached[1]

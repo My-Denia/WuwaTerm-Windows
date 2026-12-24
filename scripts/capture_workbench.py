@@ -492,7 +492,7 @@ class _Server:
         body = json.loads(request.content) if request.content else None
         path = request.url.path
         if path == "/v1/capabilities":
-            names = ["translation-context-v1"] + (["semantic-review-v1"] if self.semantic else [])
+            names = ["translation-context-v1", "document-translation-v1"] + (["semantic-review-v1"] if self.semantic else [])
             return httpx.Response(200, json={"api_version": "v1", "request_id": "caps", "capabilities": names})
         if path == "/v1/reviews":
             if not self.semantic and (refused := self._quota()) is not None:
@@ -510,8 +510,8 @@ class _Server:
                 "checked": list(semantic.CATEGORIES), "issues": _issues(source, target),
                 "truncated": False, "truncated_reason": None, "omitted_issues": 0,
             })
-        if path == "/v1/translations":
-            text_in = body["text"]
+        if path == "/v1/documents/translations":
+            text_in = body["source"]
             first_en = (
                 "Before the morning council opened, Jinhsi reviewed the frontier dispatches sent in from both the northern outposts and the Mt. Firmament relay stations inside the Jinzhou tower chamber, while Lady Hsin verified the allocation ledgers for grain reserves and observation instruments. "
                 "At the foot of the stairs, duty couriers presented the overnight inspection returns from every beacon tower along the high road, confirming that bridges, cableways, and storm shelters remained intact and passable. "
@@ -526,10 +526,16 @@ class _Server:
             out_text = f"{first_en}\n\n{second_en}" if "\n\n" in text_in else (
                 first_en if "清晨议事开始前" in text_in else second_en
             )
-            return httpx.Response(200, json={
-                "kind": "llm", "text": out_text, "direction": body.get("to") or "en",
-                "dictionary_miss": False, "request_id": "req-tr-0001",
-            })
+            bounds = dict(start=0, end=len(text_in), core_start=0, core_end=len(text_in))
+            events = [
+                ("start", dict(request_id="req-tr-0001", direction=body["to"], units=1, remaining=1)),
+                ("unit", bounds),
+                ("segment", dict(bounds, kind="llm", text=out_text, dictionary_miss=False)),
+                ("complete", dict(status="done", usage={"model_calls": 1})),
+            ]
+            return httpx.Response(200, text="".join(
+                f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events
+            ))
         raise AssertionError(path)
 
 

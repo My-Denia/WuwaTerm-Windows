@@ -8,7 +8,7 @@ from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
 from .. import strings
-from ..document_edits import remap_splice
+from ..document_edits import AlignmentRemap, remap_splice
 from ..search_replace import SearchReplaceController
 from .components import ChevronComboBox
 from .icons import icon
@@ -369,15 +369,22 @@ class FindReplaceBar(QFrame):
             self._set_status(strings.MANUSCRIPT_EDIT_REJECTED)
             return
         value = self._draft_snapshot()
+        invalidated, emptied = [], []
+        if value["alignments"]:
+            replacement = self.find_replace_edit.text()
+            for _, start, end, length in result.edits:
+                raw = raw[:start] + replacement + raw[end:]
+                value[side] = raw
+                step = remap_splice(value["alignments"], side, value["source"], value["target"],
+                                    start, end, length)
+                value["alignments"] = step.alignments
+                invalidated.extend(step.invalidated)
+                emptied.extend(step.emptied_targets)
         value[side] = result.text
-        next_source = result.text if side == "source" else value["source"]
-        next_target = result.text if side == "target" else value["target"]
-        _, start, old_end, new_len = result.edit
-        remap = remap_splice(value["alignments"], side, next_source, next_target, start, old_end, new_len)
-        value["alignments"] = remap.alignments
+        remap = AlignmentRemap(value["alignments"], tuple(invalidated), tuple(emptied))
         self.suppress_refresh = True
         try:
-            self._apply_edit(value, edits=[result.edit], remap=remap)
+            self._apply_edit(value, edits=list(result.edits), remap=remap)
         finally:
             self.suppress_refresh = False
         editor.set_raw_cursor_offset(result.new_cursor_offset)

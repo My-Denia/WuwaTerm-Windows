@@ -65,6 +65,9 @@ ERROR_INSECURE_ENDPOINT = "insecure_endpoint"
 ERROR_NOT_CONFIGURED = "not_configured"
 
 MESSAGE_BY_CODE: dict[str, str] = {
+    "document_core_required": "请更新 Core 后再翻译。查词仍可使用。",
+    "document_too_long": "原文超过 20 万字，请分成几份再翻译。",
+    "document_no_progress": "这次没有译出新段落，请稍后重试。",
     ERROR_UNAUTHORIZED: strings.ERROR_MSG_UNAUTHORIZED,
     ERROR_FORBIDDEN: strings.ERROR_MSG_FORBIDDEN,
     ERROR_RATE_LIMITED: strings.ERROR_MSG_RATE_LIMITED,
