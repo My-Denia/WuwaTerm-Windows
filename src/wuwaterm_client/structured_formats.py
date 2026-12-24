@@ -27,7 +27,6 @@ from wuwaterm.native_kernel import require_native_module
 MAX_STRUCTURED_FILE_BYTES = 1_048_576
 MAX_STRUCTURED_SEGMENTS = 512
 MAX_JSON_DEPTH = 64
-MAX_AUTO_ALIGNMENTS = 64
 
 STRUCTURED_SUFFIXES = (".srt", ".csv", ".tsv")
 SUBTITLE_QA_PRESETS = ("cjk_standard", "latin_standard", "cjk_strict", "latin_strict", "custom")

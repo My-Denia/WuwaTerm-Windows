@@ -854,8 +854,8 @@ STRUCTURED_ERRORS = {
     "structured_forbidden_key": "JSON 含保留键名（__proto__、constructor、prototype），没有导入。",
     "structured_unsupported_type": "只能导入 .srt、.csv、.tsv 与键值 .json 文件，没有改动。",
     "structured_alignments_unrepresentable": (
-        "表格里已有部分译文，但无法无损对应到稿件保存格式（某行原文超过 2000 字，或译文单元格里有多段）；"
-        "请先在表格里清空译文列或拆分这些行，再重新导入，当前稿件没有改动。"
+        "这张表格没能导入。只译了一部分的表格最多 64 行，每格限一段、2000 字以内；"
+        "全部译完的表格，每格译文的段数要和原文一样。可以拆成小表格，或清空译文列后再导入。当前稿件没有改动。"
     ),
     "structured_export_alignment_mismatch": ("导出已取消，没有写入任何文件：当前译文与导入时的段落结构不再一一对应"
                                               "（段数或段落内容变了）。请按原段落逐段翻译、段与段之间留一个空行，"
