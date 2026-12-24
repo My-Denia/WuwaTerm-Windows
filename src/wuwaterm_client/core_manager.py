@@ -887,7 +887,7 @@ class CoreManager:
         # A Core that died on its own must not look live: the handshake and
         # the status it last served are dropped and the dictionary state
         # becomes unready, so collision checks block instead of passing.
-        # Requests then fail as offline until the owner restarts it.
+        # Whoever owns this manager decides when to start it again.
         self._handshake = None
         self._data_status = None
         client = self._client

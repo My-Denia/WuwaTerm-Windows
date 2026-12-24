@@ -29,6 +29,7 @@ from . import translation_memory as tm
 from .document.alignment_state import AlignmentState
 from .document.edit_store import DocumentEditStore
 from .document_edits import AlignmentRemap, CommandOutcome, EditOutcome, HistoryOutcome
+from .errors import ERROR_CORE_START_FAILED, message_for
 from .manuscript import ReviewReport
 from .services.provenance_service import (
     IDENTITY_FAILED,
@@ -687,7 +688,7 @@ class DocumentRunController:
         return self.provenance.clear_live_provenance(seq=seq)
 
     async def refresh_live_dictionary_identity(self) -> DictionaryIdentity | None:
-        return await self.provenance.refresh_live_dictionary_identity(
+        identity = await self.provenance.refresh_live_dictionary_identity(
             self.api_client,
             is_configured=self.translator.client_configured(),
             on_capabilities=self._set_capabilities,
@@ -695,6 +696,12 @@ class DocumentRunController:
             apply_identity=self._apply_dictionary_identity,
             clear_provenance=self.clear_live_provenance,
         )
+        if getattr(self.api_client, "core_down", False):
+            # This probe was the press's one launch; the press ends here.
+            self.translator.stop_translation()
+            self.host.report_status(message_for(ERROR_CORE_START_FAILED))
+            self.host.update_controls()
+        return identity
 
     def invalidate_provenance_for_credential_change(self) -> None:
         self.provenance.reset_for_credential_change()

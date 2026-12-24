@@ -826,7 +826,7 @@ class MainWindow(QMainWindow):
         meta reply is already on screen, and the identity arrives when it
         arrives.
         """
-        if self._closed or not self.api_client.is_configured:
+        if self._closed or not self.api_client.is_configured or self.dictionary_bootstrap.disconnected:
             return
         try:
             asyncio.get_running_loop()

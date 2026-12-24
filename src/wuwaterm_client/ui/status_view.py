@@ -341,9 +341,15 @@ class StatusView(QWidget):
         self._apply_empty_state()
         self._apply_endpoint_state()
 
+    def _can_refresh(self) -> bool:
+        """This page only reads; a stopped Core is reconnected from the dictionary settings."""
+        return self._api_client.is_configured and not getattr(self._api_client, "core_down", False)
+
     def _apply_endpoint_state(self) -> None:
         """Refuse to offer a request this client would refuse to send."""
-        configured = self._api_client.is_configured
+        configured = self._can_refresh()
+        if getattr(self._api_client, "core_down", False):
+            self._banner.clear()  # its retry is this same refresh
         busy_manual = (
             self._task is not None
             and not self._task.done()
@@ -364,7 +370,7 @@ class StatusView(QWidget):
             self._empty_card.setVisible(False)
             self._service_card.setVisible(True)
             return
-        if not self._api_client.is_configured:
+        if not self._can_refresh():
             if isinstance(self._api_client, DirectClient):
                 action = (
                     (strings.ACTION_OPEN_DICTIONARY_SETTINGS, self._on_open_dictionary_settings)
@@ -412,7 +418,7 @@ class StatusView(QWidget):
                 return
         elif self._task is not None and not self._task.done():
             return
-        if not self._api_client.is_configured:
+        if not self._can_refresh():
             self._pending_manual_feedback = False
             return
         self._generation += 1
@@ -426,7 +432,7 @@ class StatusView(QWidget):
 
     async def _run_refresh(self, generation: int, *, silent: bool = False) -> None:
         self._active_silent = silent and not self._pending_manual_feedback
-        self.refresh_button.setEnabled(self._active_silent and self._api_client.is_configured)
+        self.refresh_button.setEnabled(self._active_silent and self._can_refresh())
         if not self._active_silent:
             self._banner.clear()
             self._progress.start()
