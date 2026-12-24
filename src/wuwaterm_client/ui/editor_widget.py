@@ -12,6 +12,7 @@ lightweight child QTextDocument when edge-case characters are present.
 from __future__ import annotations
 
 import bisect
+import os
 import re
 from collections.abc import Sequence
 
@@ -108,6 +109,35 @@ def _splice_raw(prefix: str, inserted: str, suffix: str) -> str:
     return prefix + inserted + suffix
 
 
+def top_position(edit: QPlainTextEdit) -> int | None:
+    """The document position that starts the first visible line."""
+    value = edit.verticalScrollBar().value()
+    block = edit.document().findBlockByLineNumber(value)
+    if not block.isValid():
+        return None
+    position = block.position()
+    layout = block.layout()
+    line = value - block.firstLineNumber()
+    if layout is not None and 0 <= line < layout.lineCount():
+        position += layout.lineAt(line).textStart()
+    return position
+
+
+def scroll_to_position(edit: QPlainTextEdit, position: int) -> None:
+    """Make the line that holds ``position`` the first visible one."""
+    block = edit.document().findBlock(position)
+    if not block.isValid():
+        return
+    edit.document().documentLayout().blockBoundingRect(block)  # a changed block has no lines until laid out
+    value = block.firstLineNumber()
+    layout = block.layout()
+    if layout is not None and layout.lineCount() > 0:
+        line = layout.lineForTextPosition(position - block.position())
+        if line.isValid():
+            value += line.lineNumber()
+    edit.verticalScrollBar().setValue(value)
+
+
 class LosslessEditor(QPlainTextEdit):
     """Use document edits to preserve characters Qt cannot display distinctly."""
 
@@ -202,16 +232,43 @@ class LosslessEditor(QPlainTextEdit):
         doc.clear()
         return ok
 
-    def set_raw_text(self, raw: str) -> None:
+    def set_raw_text(self, raw: str, *, keep_view: bool = False) -> None:
+        """Show ``raw``. ``keep_view`` is for an edit of the open document: only
+        what differs is replaced, so the reading position and the caret stay."""
         shown, bounds = _display_map(raw)
         self._setting = True
         try:
-            super().setPlainText(raw)
+            if keep_view:
+                self._replace_changed(shown)
+            if not keep_view or self.toPlainText() != shown:  # Qt drops a U+FEFF that starts an inserted piece
+                super().setPlainText(raw)
             if self.toPlainText() != shown:
                 raise ValueError("text cannot be represented by Qt")
             self._raw, self._shown, self._bounds = raw, shown, bounds
         finally:
             self._setting = False
+
+    def _replace_changed(self, shown: str) -> None:
+        old = self.toPlainText()
+        if old == shown:
+            return
+        start = len(os.path.commonprefix((old, shown)))
+        limit = min(len(old), len(shown)) - start
+        kept = min(limit, len(os.path.commonprefix((old[::-1], shown[::-1]))))
+        line, added = old.rfind("\n", 0, start) + 1, len(shown) - len(old)
+        if added > 0 and shown[line + added - 1] == "\n" and shown.startswith(old[line:], line + added):
+            # Whole lines went in. Splice them ahead of the line break before this one, so
+            # a caret or an open composition at its start stays with it.
+            start = max(line - 1, 0)
+            kept = len(old) - start
+        top = QTextCursor(self.document())
+        top.setPosition(top_position(self) or 0)
+        top.setKeepPositionOnInsert(True)
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(_utf16_position(old, start))
+        cursor.setPosition(_utf16_position(old, len(old) - kept), QTextCursor.MoveMode.KeepAnchor)
+        cursor.insertText(shown[start:len(shown) - kept])
+        scroll_to_position(self, top.position())
 
     def _remember_cursor(self) -> None:
         cursor = self.textCursor()
@@ -286,31 +343,11 @@ class LosslessEditor(QPlainTextEdit):
         return self._position_of(max(0, bisect.bisect_right(self._bounds, offset) - 1))
 
     def raw_offset_at_top(self) -> int | None:
-        document = self.document()
-        value = self.verticalScrollBar().value()
-        block = document.findBlockByLineNumber(value)
-        if not block.isValid():
-            return len(self._raw)
-        position = block.position()
-        layout = block.layout()
-        line = value - block.firstLineNumber()
-        if layout is not None and 0 <= line < layout.lineCount():
-            position += layout.lineAt(line).textStart()
-        return self.raw_offset_at_position(position)
+        position = top_position(self)
+        return len(self._raw) if position is None else self.raw_offset_at_position(position)
 
     def scroll_to_raw_offset(self, offset: int) -> None:
-        document = self.document()
-        position = self.position_of_raw_offset(offset)
-        block = document.findBlock(position)
-        if not block.isValid():
-            return
-        value = block.firstLineNumber()
-        layout = block.layout()
-        if layout is not None and layout.lineCount() > 0:
-            line = layout.lineForTextPosition(position - block.position())
-            if line.isValid():
-                value += line.lineNumber()
-        self.verticalScrollBar().setValue(value)
+        scroll_to_position(self, self.position_of_raw_offset(offset))
 
     def set_raw_cursor_offset(self, offset: int) -> None:
         offset = max(0, min(offset, len(self._raw)))

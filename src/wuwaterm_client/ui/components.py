@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import strings, theme
+from .editor_widget import scroll_to_position, top_position
 from .icons import icon
 
 # How long the endpoint chip stays highlighted after the address changes.
@@ -1008,11 +1009,16 @@ class TranslationPreview(QPlainTextEdit):
         self.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
         self.setAcceptDrops(False)
         self._dismissed = False
+        self._follow = True
         editor.installEventFilter(self)
         if not editor.isReadOnly():
             editor.viewport().installEventFilter(self)
         editor.cursorPositionChanged.connect(self._return_to_editor)
-        self.verticalScrollBar().actionTriggered.connect(self._user_scrolled)
+        self.verticalScrollBar().actionTriggered.connect(
+            lambda _action: self._user_scrolled(self.verticalScrollBar()))
+        # Between two drafts of one run the reader scrolls the editor itself.
+        editor.verticalScrollBar().actionTriggered.connect(
+            lambda _action: self._user_scrolled(editor.verticalScrollBar()))
         self.hide()
 
     def eventFilter(self, obj, event):
@@ -1037,28 +1043,43 @@ class TranslationPreview(QPlainTextEdit):
             self.editor.setFocus()
         event.accept()
 
-    def _user_scrolled(self):
-        bar = self.verticalScrollBar()
+    def _user_scrolled(self, bar):
         self._follow = bar.sliderPosition() >= bar.maximum()
+
+    def linked_pane_scrolled(self, bar):
+        """The reader scrolled a pane that scroll sync ties to the editor underneath."""
+        self._user_scrolled(bar)
+        before = self.editor.verticalScrollBar().value()  # sync moves the editor after this signal
+        QTimer.singleShot(0, self, lambda: self._show_editor_place(before))
+
+    def _show_editor_place(self, before):
+        # Nothing to show when sync moved nothing: an empty editor under a blank
+        # translation, a wheel step past the end, an open composition.
+        if self.isHidden() or self.editor.verticalScrollBar().value() == before:
+            return
+        top = top_position(self.editor) or 0
+        if top > self._span.selectionStart() - len(self._prefix):
+            top += self.document().characterCount() - self.editor.document().characterCount()
+        scroll_to_position(self, top)
 
     def display(self, text: str | None, start=0, end=0, *, prefix="", suffix=""):
         if text is None:
+            # A run starts or ends here; what the reader chose during it is forgotten.
             self._dismissed = False
-            if not self.isHidden():
-                self.hide()
-                self.clear()
-                self._prefix = None
-                self.label.setText(self._heading)
+            self._follow = True
+            self._hide()
             return
         if self._dismissed:
             return
         first = self.isHidden()
         if first:
-            self._follow = True
             self._heading = self.label.text()
             self.label.setText(strings.TRANSLATION_PREVIEW)
             self.setGeometry(self.editor.rect())
             self.setPlainText(self.editor.toPlainText())
+            top = QTextCursor(self.document())
+            top.setPosition(top_position(self.editor) or 0)
+            top.setKeepPositionOnInsert(True)
             self._span = QTextCursor(self.document())
             if end or start:
                 self._span.setPosition(self.editor.position_of_raw_offset(start))
@@ -1089,8 +1110,38 @@ class TranslationPreview(QPlainTextEdit):
             cursor.setPosition(draft_start)
             self.setTextCursor(cursor)
             self.centerCursor()
+            # At the end of the document the scroll range grows a moment later.
+            QTimer.singleShot(0, self.ensureCursorVisible)
+        elif first:
+            scroll_to_position(self, top.position())
         else:
             self.verticalScrollBar().setValue(scroll)
+
+    def write_through(self, write) -> None:
+        """Hide the draft while ``write`` puts the checked text into the editor,
+        which takes over the reader's place. The run goes on."""
+        if self.isHidden():
+            write()
+            return
+        top, length = top_position(self) or 0, self.document().characterCount()
+        end = self._span.selectionEnd()
+        self._hide()
+        policy = self.editor.verticalScrollBarPolicy()
+        if not self.editor.verticalScrollBar().maximum():
+            # The bar this write brings would re-wrap the text after the place is set.
+            self.editor.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        write()
+        if top >= end:
+            top += self.editor.document().characterCount() - length
+        # A pause drops the unfinished draft: a reader inside it lands on the last line written.
+        scroll_to_position(self.editor, min(top, self.editor.document().characterCount() - 1))
+        self.editor.setVerticalScrollBarPolicy(policy)
+
+    def _hide(self):
+        if not self.isHidden():
+            self.hide()
+            self._prefix = None
+            self.label.setText(self._heading)
 
 
 class ChevronComboBox(QComboBox):
