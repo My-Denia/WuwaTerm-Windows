@@ -154,6 +154,12 @@ def _string(value):
     return value
 
 
+def _list(value):
+    if type(value) is not list:
+        raise ValueError("invalid translation state")
+    return value
+
+
 def decode(state, source: str, target: str) -> tuple[Document, bool] | None:
     """The Document and whether its pairing was still unsaid, or None."""
     try:
@@ -176,15 +182,15 @@ def decode(state, source: str, target: str) -> tuple[Document, bool] | None:
             return text(x, source) or "", text(y, target) or "", text(base, target)
 
         units = []
-        for x, y, base, human, m, n, refs in state["units"]:
-            refs = tuple(dict(kind=_string(k), source=_string(s), target=_string(t)) for k, s, t in refs)
+        for x, y, base, human, m, n, refs in _list(state["units"]):
+            refs = tuple(dict(kind=_string(k), source=_string(s), target=_string(t)) for k, s, t in _list(refs))
             human = bool(_count(human, 2))
             x, y, base = texts((x, y, base))
             # A machine's translation is its own draft, which a file keeps.
             y = y or ("" if human else base or "")
             units.append(Unit(x, y, base, refs, human, (_count(m), _count(n))))
         owners = []
-        for entry in state["owners"]:
+        for entry in _list(state["owners"]):
             if type(entry) is int:
                 unit = units[_count(entry, len(units))]
                 # An owner's texts are stripped; its unit keeps the indent.
@@ -196,14 +202,14 @@ def decode(state, source: str, target: str) -> tuple[Document, bool] | None:
                 y = y or ("" if unit.human else (base or "").strip())
                 owners.append(Owner(unit, x, y, base))
         attrs = []
-        for bits, *ids in state["attrs"]:
+        for bits, *ids in _list(state["attrs"]):
             bits = _count(bits, 4)
             attrs.append((tuple(owners[_count(i, len(owners))] for i in ids),
                           bool(bits & _ORIGINAL), bool(bits & _MIXED)))
 
         def pieces(runs, body):
             out, pos = [], 0
-            if type(runs) is not list or len(runs) % 2:
+            if len(_list(runs)) % 2:
                 raise ValueError("invalid translation state")
             for i in range(0, len(runs), 2):
                 size, k = _count(runs[i]), _count(runs[i + 1], len(attrs))
@@ -215,7 +221,7 @@ def decode(state, source: str, target: str) -> tuple[Document, bool] | None:
                 raise ValueError("invalid translation state")
             return tuple(out)
 
-        cut = [tuple((_string(value), pieces(runs, value)) for value, runs in state[key])
+        cut = [tuple((_string(value), pieces(runs, value)) for value, runs in _list(state[key]))
                    for key in ("removed_source", "removed_target")]
         doc = Document(source, target, Parts.of(pieces(state["source"], source)),
                        Parts.of(pieces(state["target"], target)),
