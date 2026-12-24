@@ -615,12 +615,12 @@ class Notice(NamedTuple):
         lines = str(self.first) if self.first == self.last else f"{self.first}–{self.last}"
         return f"第 {lines} 行：" + {
             "align": "认不出哪段对哪段，请让译文段数不多于原文（用空行分段）后再按“翻译”。",
-            "kept": "按现有译文处理，请核对。", "mixed": "混有未译内容，请选中重译。",
+            "kept": "按现有译文处理，请核对。", "mixed": "混有未译内容，请在原文里选中后右键「翻译选区」。",
             "manual": "按你写的译文处理，请核对。", "order": "请按原文顺序移动译文。",
-            "rewrite": "原文已改写，译文还是旧的，要重译请选中。",
+            "rewrite": "原文已改写，译文还是旧的，要重译请在原文里选中后右键「翻译选区」。",
             "changed": "原文改过了，继续翻译会重译。",
-            "ambiguous": "请补全或删去对应译文。", "mismatch": "两侧行数和翻译时不一样，请核对，要重译请选中。",
-            "blocked": "没有安全落点，请选中相邻段一起重译。"}[self.kind]
+            "ambiguous": "请补全或删去对应译文。", "mismatch": "两侧行数和翻译时不一样，请核对；要重译请在原文里选中后右键「翻译选区」。",
+            "blocked": "没有安全落点，请在原文里连相邻段一起选中后右键「翻译选区」。"}[self.kind]
 
 
 Plan = NamedTuple("Plan", [("document", Document), ("pending", list[Slot]), ("notices", list[Notice]), ("done", list[dict])])

@@ -808,7 +808,7 @@ class TranslationRunner:
         else:
             replacement = translation_of(planned.document, start, end)
             if replacement is None:
-                self.host.report_status("请选中对应的完整原文段落再重译。")
+                self.host.report_status(strings.MANUSCRIPT_TRANSLATE_WHOLE_PARAGRAPHS)
                 return
             if not replacement:
                 if planned.document.uncertain:
