@@ -1,4 +1,5 @@
-"""Shared editor scenarios. Each operation uses scalar offsets before that edit."""
+"""Shared editor scenarios. Scalar offsets refer to the preceding snapshot."""
+
 import json
 from pathlib import Path
 
@@ -6,23 +7,55 @@ import pytest
 
 from wuwaterm_client.document.ownership import Document, edit, land, mark, plan
 
-CASES = json.loads((Path(__file__).parents[1] / "contracts/document-ownership.json").read_text("utf-8"))
+FIXTURE = json.loads((Path(__file__).parents[1] / "contracts/document-ownership.json").read_text("utf-8"))
 
 
-@pytest.mark.parametrize("case", CASES, ids=lambda case: case["name"])
+@pytest.mark.parametrize("case", FIXTURE["cases"], ids=lambda case: case["name"])
 def test_editor_plan(case):
-    doc = Document.seed(case["source"], case["target"], case["units"])
-    for operation in case["edits"]:
-        doc = edit(doc, *operation)
-    result = plan(doc)
-    assert {
-        "pending": [slot._asdict() for slot in result.pending],
-        "notices": result.notices,
-        "done": result.done,
-    } == case["expected"]
-    assert result.document.source == doc.source
-    assert result.document.target == doc.target
-    assert plan(result.document).pending == result.pending
+    d = (
+        Document.reopen(case["source"], case["target"])
+        if case.get("reopen")
+        else Document.seed(case["source"], case["target"], case["units"])
+    )
+    undo = []
+    redo = []
+    req = 0
+    for e in case["edits"]:
+        op = e.get("op")
+        if op == "undo":
+            redo.append(d)
+            d = undo.pop()
+            continue
+        if op == "redo":
+            undo.append(d)
+            d = redo.pop()
+            continue
+        undo.append(d)
+        redo.clear()
+        if op == "mark":
+            req += 1
+            sent = d.source
+            d = mark(plan(d), req)
+        elif op == "land":
+            d = land(d, req, sent, e["start"], e["end"], e["text"])
+        elif op == "plan":
+            d = plan(d).document
+        elif op == "edit":
+            d = edit(d, e["changes"])
+        else:
+            d = edit(d, **e)
+        assert d is not None
+    p = plan(d)
+    assert (
+        dict(
+            source=d.source,
+            target=d.target,
+            pending=[x._asdict() for x in p.pending],
+            notices=[n._asdict() for n in p.notices],
+            done=p.done,
+        )
+        == case["expected"]
+    )
 
 
 def test_land_rechecks_text_and_destination_after_composition():
