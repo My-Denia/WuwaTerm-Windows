@@ -154,8 +154,4 @@
 
 ## 复现命令
 
-```bash
-QT_QPA_PLATFORM=offscreen .venv/bin/python scripts/compare_perf_revisions.py \
-  --before-root <628b021 的检出目录> --after-root . \
-  --sizes 500,1000,2000 --samples 3 --cold-samples 5 --keystrokes 30 --items 1000 --scroll-steps 25 --json
-```
+脚本已退役，最后所在提交 `04a58c7`。
