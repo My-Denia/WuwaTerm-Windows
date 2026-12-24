@@ -520,7 +520,10 @@ def _splice(doc, cuts, side, start, end, text, rewrite=""):
         choices = [p for p in (l if not added else None, r if index == len(lines) - 1 else None) if p]
         donor = next((p for p in choices if not p.owners), choices[0] if choices else None)
         # The same tuple for every line that takes nothing from a neighbour.
-        keys = everything + tuple(k for k in donor.owners if k not in lost) if donor else everything
+        keys = everything
+        if donor and donor.owners:
+            seen = set(everything) if rewrite else lost  # the neighbour may be on the list already
+            keys += tuple(k for k in donor.owners if k not in seen)
         added.extend(_pieces(line, keys, False, mixed or bool(donor and donor.mixed)))
     combined = list(lhs) + list(added) + list(rhs)
     before, after = any(p.original for p in lhs), any(p.original for p in rhs)

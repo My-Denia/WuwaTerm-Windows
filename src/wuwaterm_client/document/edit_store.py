@@ -123,6 +123,21 @@ def _text_steps(
 _BREAK = re.compile(r"(\r\n|\r|\n)")
 
 
+def _opcodes(junk: Callable[[str], bool] | None, x: list[str], y: list[str]):
+    """SequenceMatcher's, each replaced run compared once more on its own.
+
+    From 200 lines on it ignores any line said often, so an untouched "Yes."
+    between two rewrites is swallowed with them. Turning that off altogether lets
+    every blank line match every other: minutes for a long manuscript.
+    """
+    for tag, i, j, k, m in difflib.SequenceMatcher(junk, x, y).get_opcodes():
+        if tag != "replace":
+            yield tag, i, j, k, m
+            continue
+        for inner, a, b, c, d in difflib.SequenceMatcher(junk, x[i:j], y[k:m]).get_opcodes():
+            yield inner, i + a, i + b, k + c, k + d
+
+
 def _line_splices(old: str, new: str, *, translation: bool = False) -> list[tuple[Any, ...]]:
     """``(start, end, replacement)`` turning ``old`` into ``new`` a run of changed
     lines at a time, last first, so a line that stayed keeps its owners. Lines
@@ -148,7 +163,7 @@ def _line_splices(old: str, new: str, *, translation: bool = False) -> list[tupl
             splices.append((at[2 * n + 1] + start, at[2 * n + 1] + end, b[2 * m + 1][start:start + length]))
 
     blank = (lambda line: not line.strip()) if translation else None
-    for tag, i, j, k, m in difflib.SequenceMatcher(blank, x, y).get_opcodes():
+    for tag, i, j, k, m in _opcodes(blank, x, y):
         if tag == "equal":
             for n, o in zip(range(i, j), range(k, m)):
                 keep(n, o)
