@@ -619,10 +619,15 @@ def _done(block, targets, s, t, warn, floor):
     counts = len(_rows(s[a:b])), len(_rows(text))
     if counts != unit.lines and (counts[0] != counts[1] or unit.lines[0] != unit.lines[1]):
         warn(a, b, "mismatch")
-    edited = any(not targets[k][2] for k in keys) or (full and text != unit.target.strip())
+    # The whole unit is still here, its source rewritten or not. A row sharing a
+    # source line may be only a part of its unit, so units run together on one
+    # line are compared only while their source is unchanged.
+    alone = not re.split(r"[\r\n]", s[:a])[-1].strip() and not re.split(r"[\r\n]", s[b:], 1)[0].strip()
+    whole = full or len(units) == 1 and len(keys) == unit.lines[0] and alone
+    edited = any(not targets[k][2] for k in keys) or (whole and text != unit.target.strip())
     if edited or len(units) > 1 or any(u.human for u in units):
         row["origin"] = "human"
-        base = unit.baseline if len(units) == 1 and (full or len(keys) == unit.lines[0]) else None
+        base = unit.baseline if len(units) == 1 and whole else None
         if not base:
             base, stop = "", None
             for k, (start, end) in keys.items():
