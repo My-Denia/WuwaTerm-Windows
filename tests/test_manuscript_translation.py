@@ -1,16 +1,11 @@
-"""Segmented translation in the manuscript workbench keeps finished pieces.
-
-Requests go through the real ApiClient and an httpx MockTransport that echoes
-each text as ``[text]`` and records every request, so the pieces, their
-separators and the context sent with each one are the shipped code. The source
-is synthetic: four paragraphs of 1,200 scalars, each its own 1,800-scalar piece.
-"""
+"""Exercise manuscript editing against a scripted document SSE service."""
 from __future__ import annotations
 
 import asyncio
 import json
 
 import httpx
+import document_stream as ds
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QTextCursor
@@ -46,21 +41,40 @@ class Transport:
     def __init__(self, fail=None, gate=None) -> None:
         self.fail, self.gate = fail or {}, gate or {}
         self.sent: list[dict] = []
+        self.requests = []
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/capabilities":
-            return httpx.Response(200, json={"api_version": "v1", "capabilities": ["translation-context-v1"],
+            return httpx.Response(200, json={"api_version": "v1", "capabilities": ["document-translation-v1"],
                                              "request_id": "caps"})
-        assert request.url.path == "/v1/translations"
+        assert request.url.path == "/v1/documents/translations"
         body = json.loads(request.content)
-        self.sent.append(body)
-        number = len(self.sent)
-        if number in self.gate:
-            await self.gate[number].wait()
-        if number in self.fail:
-            return self.fail[number]
-        return httpx.Response(200, json={"kind": "llm", "text": f"[{body['text']}]", "direction": "en",
-                                         "dictionary_miss": False, "request_id": "tr"})
+        self.requests.append(body)
+        units = []
+        for span in body["scope"]:
+            a, b = span["start"], span["end"]
+            for part in segment_text(body["source"][a:b]):
+                if any(d["start"] == a+part.start for d in body["done"]):
+                    continue
+                units.append(dict(start=a+part.start, end=a+part.end,
+                                  core_start=a+part.core_start, core_end=a+part.core_end))
+
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(stream):
+                yield ds.begin(len(units))
+                for unit in units:
+                    yield ds.frame("unit", **unit)
+                    text = body["source"][unit["core_start"]:unit["core_end"]]
+                    self.sent.append({"text": text})
+                    number = len(self.sent)
+                    if number in self.gate:
+                        await self.gate[number].wait()
+                    if number in self.fail:
+                        yield ds.frame("error", **self.fail[number].json()["error"])
+                        return
+                    yield ds.frame("segment", **unit, text=f"[{text}]", kind="llm", dictionary_miss=False)
+                yield ds.complete(len(units))
+        return httpx.Response(200, stream=Stream())
 
     async def reached(self, number: int) -> None:
         for _ in range(500):
@@ -111,51 +125,6 @@ def failed_text(index: int, done: int) -> str:
         index=index, total=len(PIECES), done=done, reason=strings.ERROR_MSG_INTERNAL)
 
 
-def test_the_source_is_cut_into_four_pieces() -> None:
-    assert len(PIECES) == 4 and all(len(core) <= SEGMENT_LIMIT for core in CORES)
-
-
-class AnchorTransport(Transport):
-    """The same echo server, advertising the capabilities an anchor needs."""
-
-    def __init__(self, capabilities, **kwargs) -> None:
-        super().__init__(**kwargs)
-        self.capabilities = list(capabilities)
-
-    async def __call__(self, request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/capabilities":
-            return httpx.Response(200, json={"api_version": "v1", "capabilities": self.capabilities,
-                                             "request_id": "caps"})
-        return await super().__call__(request)
-
-
-@pytest.mark.parametrize("long_doc", [True, False])
-def test_entity_profiles_ride_the_anchor_only_for_a_long_doc_backend(qapp, long_doc) -> None:
-    """The manuscript's profiles reach a long-doc request, a legacy one sends
-    none, and the anchor projection never writes back into the manuscript."""
-
-    async def scenario():
-        capabilities = ["translation-context-v1", "user-memory-context-v1"]
-        if long_doc:
-            capabilities.append("long-doc-ledger-v1")
-        transport = AnchorTransport(capabilities)
-        view = make_view(transport)
-        view.set_send_user_memory_references(True)
-        profile = {"name": "今汐", "rendering": "Jinhsi", "pronoun": "she", "address": ""}
-        view._payload["entity_profiles"] = [dict(profile)]
-        view._translate()
-        await settle(view)
-        anchor = (transport.sent[0].get("context") or {}).get("document_anchor") or {}
-        if long_doc:
-            # Empty optional fields are omitted on the wire.
-            assert anchor["entity_profiles"] == [{"name": "今汐", "rendering": "Jinhsi", "pronoun": "she"}]
-        else:
-            assert "entity_profiles" not in anchor
-        assert view._payload["entity_profiles"] == [profile]
-
-    asyncio.run(scenario())
-
-
 def test_a_failure_at_piece_three_keeps_pieces_one_and_two_and_a_retry_resumes_there(qapp) -> None:
     async def scenario():
         reference, reference_sent = await uninterrupted()
@@ -179,7 +148,9 @@ def test_a_failure_at_piece_three_keeps_pieces_one_and_two_and_a_retry_resumes_t
         assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_RETRYING.format(index=3, total=4)
         gate.set()
         await settle(view)
-        # The retried request is piece 3, with the same context an uninterrupted run sends.
+        first, resumed = transport.requests
+        assert first["scope"] == resumed["scope"] == [{"start": 0, "end": len(SOURCE)}]
+        assert [(r["start"], r["end"]) for r in resumed["done"]] == [(p.start, p.end) for p in PIECES[:2]]
         assert transport.sent[3]["text"] == CORES[2] and transport.sent[3] == reference_sent[2]
         assert [b["text"] for b in transport.sent] == CORES[:3] + CORES[2:]
         assert len(transport.sent) == len(PIECES) + 1
@@ -338,7 +309,7 @@ def test_text_changed_while_a_request_is_in_flight_keeps_todays_refusal(qapp) ->
         view.source_edit.insertPlainText("丁")
         gate.set()
         await settle(view)
-        assert view._payload["target"] == "" and len(view._undo_history) == 1, "only the owner's own edit"
+        assert view._payload["target"] == written(2) and len(view._undo_history) == 2
         assert view._translate_state == "idle"
         assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_CHANGED
     asyncio.run(scenario())
@@ -373,39 +344,6 @@ def test_a_failed_single_segment_is_offered_again(qapp) -> None:
     asyncio.run(scenario())
 
 
-def test_a_two_piece_segment_keeps_its_first_piece_across_a_failed_second_one(qapp) -> None:
-    """A single untranslated segment longer than one piece writes nothing until
-    it is complete (a partial write would stop it being untranslated), so the
-    finished piece is kept with the run and written with the rest."""
-    first, second = "甲段。" * 400, "乙段。" * 400
-    long_paragraph = first + "\n\n" + second
-    source, target = "开头。\n\n" + long_paragraph + "\n\n结尾。", "Start.\n\nEnd."
-
-    def span(text, quote):
-        start = text.index(quote)
-        return {"start": start, "end": start + len(quote), "text": quote}
-    alignments = [{"source": span(source, "开头。"), "target": span(target, "Start.")},
-                  {"source": span(source, long_paragraph), "target": None},
-                  {"source": span(source, "结尾。"), "target": span(target, "End.")}]
-
-    async def scenario():
-        transport = Transport(fail={2: failure()})
-        view = make_view(transport, source, target, alignments)
-        view._show_track(TRACK_SEGMENTS)
-        view.segment_list.setCurrentRow([p.status for p in view._segment_rows].index("untranslated"))
-        view.translate_segment_button.click()
-        await settle(view)
-        assert view._translate_state == "failed" and view._payload["target"] == target, "nothing written yet"
-        assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_SEGMENT_FAILED.format(
-            index=2, total=2, done=1, reason=strings.ERROR_MSG_INTERNAL)
-        view.translate_segment_button.click()
-        await settle(view)
-        assert [b["text"] for b in transport.sent] == [first, second, second]
-        assert f"[{first}]\n\n[{second}]" in view._payload["target"]
-        assert view._translate_state == "idle" and len(view._undo_history) == 1, "one write, once complete"
-    asyncio.run(scenario())
-
-
 def test_my359_post_translation_mismatch_warns_and_jumps_to_first_needs_manual_split(qapp) -> None:
     """When translated output produces a paragraph/sentence mismatch over the
     segment limit, warn explicitly with count and jump to the first mismatch."""
@@ -422,21 +360,11 @@ def test_my359_post_translation_mismatch_warns_and_jumps_to_first_needs_manual_s
 
         async def __call__(self, request: httpx.Request) -> httpx.Response:
             if request.url.path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": [], "request_id": "caps"})
-            self.calls += 1
-            body = json.loads(request.content)
-            if "今汐" in body["text"]:
-                text = "Jinhsi presided over the council in Jinzhou. " * 15
-            else:
-                text = (
-                    ("Camellya stood quietly beneath the Red Camellia tree, " * 22) + "waiting for word. "
-                    + "A second sentence was added here by the model. "
-                    + ("The Echoes resonated across the courtyard, " * 22) + "as night deepened."
-                )
-            return httpx.Response(200, json={
-                "kind": "llm", "text": text, "direction": "en",
-                "dictionary_miss": False, "request_id": f"tr-{self.calls}",
-            })
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["document-translation-v1"], "request_id": "caps"})
+            return ds.answer(request, "Jinhsi presided over the council in Jinzhou. " * 15 + "\n\n"
+                + "Camellya stood quietly beneath the Red Camellia tree, " * 22 + "waiting for word. "
+                + "A second sentence was added here by the model. "
+                + "The Echoes resonated across the courtyard, " * 22 + "as night deepened.")
 
     async def scenario():
         client = ApiClient("https://example.invalid", token_provider=lambda: "test-token",
@@ -739,7 +667,13 @@ class InterruptedDraft(httpx.AsyncByteStream):
         self.fail = asyncio.Event()
 
     async def __aiter__(self):
-        yield b'event: draft\ndata: {"index":0,"start":0,"end":1200,"text":"Still translating"}\n\n'
+        yield ds.begin(len(self.units))
+        for i, unit in enumerate(self.units):
+            yield ds.frame("unit", **unit)
+            if i == len(self.units)-1:
+                yield ds.frame("draft", start=unit["start"], text="Still translating")
+            else:
+                yield ds.frame("segment", **unit, text="First line.\n"*60, kind="llm", dictionary_miss=False)
         self.visible.set()
         await self.fail.wait()
         yield b'event: error\ndata: {"code":"internal","request_id":"b"}\n\n'
@@ -747,7 +681,12 @@ class InterruptedDraft(httpx.AsyncByteStream):
     def __call__(self, request):
         if request.url.path == "/v1/capabilities":
             return httpx.Response(200, json={"api_version": "v1", "request_id": "caps",
-                                             "capabilities": ["translation-stream-v1"]})
+                                             "capabilities": ["document-translation-v1"]})
+        body = json.loads(request.content)
+        self.units = list(ds.spans(body))
+        if self.units[0]["start"] == 0:
+            self.units = [dict(start=p.start, end=min(p.end, len(body["source"])),
+                               core_start=p.core_start, core_end=p.core_end) for p in PIECES[:2]]
         return httpx.Response(200, stream=self)
 
 
@@ -755,17 +694,7 @@ class InterruptedDraft(httpx.AsyncByteStream):
 def test_interrupted_second_piece_keeps_only_checked_prefix(qapp, pause) -> None:
     first = "First line.\n" * 60
     stream = InterruptedDraft()
-
-    def handler(request):
-        if request.url.path == "/v1/translations/stream" and json.loads(request.content)["text"] == CORES[0]:
-            events = [("segment", dict(index=0, start=0, end=len(CORES[0]), preview=True, text=first)),
-                      ("complete", dict(text=first, kind="llm", direction="en", dictionary_miss=False, request_id="a"))]
-            return httpx.Response(200, text="".join(f"event: {k}\ndata: {json.dumps(v)}\n\n" for k, v in events))
-        if request.url.path == "/v1/translations/stream":
-            assert view.preview.isVisible() and view.preview.toPlainText() == first
-        return stream(request)
-
-    view = make_view(handler, source="\n\n".join(CORES[:2]))
+    view = make_view(stream, source="\n\n".join(CORES[:2]))
     view.resize(900, 600)
     view.show()
 
@@ -879,23 +808,27 @@ def test_batch_fill_keeps_the_reading_place_between_drafts(qapp, scrolled: str) 
             self.length, self.text = len(text), translated(CORES.index(text))
             self.draft, self.drafted, self.land = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
+    class Frames(httpx.AsyncByteStream):
         async def __aiter__(self):
-            span = {"index": 0, "start": 0, "end": self.length}
-            await self.draft.wait()
-            yield f"event: draft\ndata: {json.dumps({**span, 'text': self.text})}\n\n".encode()
-            self.drafted.set()
-            await self.land.wait()
-            done = {"text": self.text, "kind": "llm", "direction": "en", "dictionary_miss": False, "request_id": "r"}
-            for kind, value in (("segment", {**span, "preview": True, "text": self.text}), ("complete", done)):
-                yield f"event: {kind}\ndata: {json.dumps(value)}\n\n".encode()
+            yield ds.begin(len(CORES)-1)
+            for i, p in enumerate(PIECES[1:], 1):
+                unit = dict(start=p.core_start, end=p.core_end, core_start=p.core_start, core_end=p.core_end)
+                yield ds.frame("unit", **unit)
+                text = translated(i)
+                stream = Held(CORES[i])
+                requests.put_nowait(stream)
+                await stream.draft.wait()
+                yield ds.frame("draft", start=unit["start"], text=text)
+                stream.drafted.set()
+                await stream.land.wait()
+                yield ds.frame("segment", **unit, text=text, kind="llm", dictionary_miss=False)
+            yield ds.complete(len(CORES))
 
     async def handler(request):
         if request.url.path == "/v1/capabilities":
             return httpx.Response(200, json={"api_version": "v1", "request_id": "caps",
-                                             "capabilities": ["translation-stream-v1"]})
-        stream = Held(json.loads(request.content)["text"])
-        requests.put_nowait(stream)
-        return httpx.Response(200, stream=stream)
+                                             "capabilities": ["document-translation-v1"]})
+        return httpx.Response(200, stream=Frames())
 
     # The first paragraph is translated; the other three are the blanks to fill.
     alignments = [{"source": {"start": p.core_start, "end": p.core_end, "text": core}, "target": None}
@@ -978,28 +911,25 @@ def test_a_blank_translation_keeps_the_reading_line_when_it_is_written(qapp, end
 
     held, release = asyncio.Event(), asyncio.Event()
 
-    class Streamed(httpx.AsyncByteStream):
-        """A piece's draft, then its checked text; the last piece waits for the test."""
-
-        def __init__(self, text: str) -> None:
-            self.length, self.piece = len(text), CORES.index(text)
-
+    class Frames(httpx.AsyncByteStream):
         async def __aiter__(self):
-            span = {"index": 0, "start": 0, "end": self.length}
-            text = translated(self.piece)
-            yield f"event: draft\ndata: {json.dumps({**span, 'text': text[:600]})}\n\n".encode()
-            if self.piece == len(CORES) - 1:
-                held.set()
-                await release.wait()
-            done = {"text": text, "kind": "llm", "direction": "en", "dictionary_miss": False, "request_id": "r"}
-            for kind, value in (("segment", {**span, "preview": True, "text": text}), ("complete", done)):
-                yield f"event: {kind}\ndata: {json.dumps(value)}\n\n".encode()
+            yield ds.begin(len(CORES)-0)
+            for i, p in enumerate(PIECES[0:], 0):
+                unit = dict(start=p.start, end=p.end, core_start=p.core_start, core_end=p.core_end)
+                yield ds.frame("unit", **unit)
+                text = translated(i)
+                yield ds.frame("draft", start=unit["start"], text=text[:600])
+                if i == len(CORES)-1:
+                    held.set()
+                    await release.wait()
+                yield ds.frame("segment", **unit, text=text, kind="llm", dictionary_miss=False)
+            yield ds.complete(len(CORES))
 
     async def handler(request):
         if request.url.path == "/v1/capabilities":
             return httpx.Response(200, json={"api_version": "v1", "request_id": "caps",
-                                             "capabilities": ["translation-stream-v1"]})
-        return httpx.Response(200, stream=Streamed(json.loads(request.content)["text"]))
+                                             "capabilities": ["document-translation-v1"]})
+        return httpx.Response(200, stream=Frames())
 
     view = make_view(handler)
     view.resize(900, 600)

@@ -13,7 +13,6 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..manuscript import valid_alignments
-from ..document_edits import compute_minimal_splice
 
 from .. import knowledge, strings
 from .. import semantic_session as sessions
@@ -24,6 +23,7 @@ from ..document_edits import (
     MAX_SPAN_SCALARS,
     AlignmentRemap,
     build_target_fill_transaction,
+    compute_minimal_splice,
     remap_for_target_fill,
     remap_splice,
 )
@@ -50,7 +50,7 @@ class Receipt:
     right: int
     human: bool = True
     baseline: str | None = None
-    refs: list = field(default_factory=list)
+    refs: list[dict] = field(default_factory=list)
 
 
 TRANSLATION_RESUMABLE = ("paused", "failed")
@@ -74,19 +74,20 @@ class Translation:
     retry: bool = False
     done: int = 0
     count: int = 0
-    scope: list = field(default_factory=list)
-    units: dict = field(default_factory=dict)
-    references: list = field(default_factory=list)
+    scope: list[tuple[int, int]] = field(default_factory=list)
+    units: dict[int, dict] = field(default_factory=dict)
+    references: list[knowledge.PromptReferences] = field(default_factory=list)
     kind: str = ""
     request_id: str | None = None
     append_start: int | None = None
     append_prefix: str = ""
     retranslate: bool = False
-    replacement: tuple | None = None
+    replacement: tuple[int, int] | None = None
     revision: int = 0
     authorized: bool = False
     memory: bool = False
     undo_serial: int | None = None
+    probed: bool = False
     tm_reused: int = 0
     tm_revision: str | None = None
     tm_game_version: str | None = None
@@ -161,16 +162,6 @@ class TranslationRunner:
         if task is not None and not task.done():
             task.cancel()
 
-    def cancel_provenance_probe_for_credential_change(self) -> None:
-        probe, self.provenance_task = self.provenance_task, None
-        if probe is not None and not probe.done():
-            self.translate_generation += 1
-            if self.translate_task is probe:
-                self.translate_task = None
-            self.translate_run = None
-            self.translate_state = TRANSLATION_IDLE
-            probe.cancel()
-
     def resumable(self) -> Translation | None:
         run = self.translate_run
         if run is None or self.translate_state not in TRANSLATION_RESUMABLE or self.translating():
@@ -183,7 +174,7 @@ class TranslationRunner:
         )
         return run if same else None
 
-    def resumable_partial_prefix(self) -> tuple[int, str, int, str, tuple[str, str]] | None:
+    def resumable_partial_prefix(self) -> tuple[int, int, str] | None:
         payload = self._edits.payload
         source, target = payload["source"], payload["target"]
         if payload["alignments"] is not None or blank(source) or blank(target):
@@ -201,7 +192,7 @@ class TranslationRunner:
 
     def _compute_partial_prefix(
         self, source: str, target: str,
-    ) -> tuple[int, str, int, str, tuple[str, str]] | None:
+    ) -> tuple[int, int, str] | None:
         payload = self._edits.payload
         if len(source) <= SEGMENT_LIMIT:
             return None
@@ -213,9 +204,8 @@ class TranslationRunner:
             return None
         prefix_count = len(t_paras)
         tail_start = s_paras[prefix_count][0]
-        tail_text = source[tail_start:]
-        s_prev_cs, s_prev_ce = seg_core(source, *s_paras[prefix_count - 1])
-        t_last_cs, t_last_ce = seg_core(target, *t_paras[-1])
+        _, s_prev_ce = seg_core(source, *s_paras[prefix_count - 1])
+        _, t_last_ce = seg_core(target, *t_paras[-1])
         sep = source[s_prev_ce:tail_start]
         if target[t_last_ce:] == sep:
             append_start = len(target)
@@ -223,14 +213,33 @@ class TranslationRunner:
         else:
             append_start = t_last_ce
             append_prefix = sep
-        before_pair = (source[s_prev_cs:s_prev_ce], target[t_last_cs:t_last_ce])
-        return tail_start, tail_text, append_start, append_prefix, before_pair
+        return tail_start, append_start, append_prefix
+
+    def _receipt_gaps(self):
+        """Only uncovered text is pending after a selection or a partial run."""
+        if not self.receipts:
+            return []
+        source, direction, target = self.basis
+        p = self._edits.payload
+        if (source, direction, target) != (p["source"], p["direction"], p["target"]):
+            return []
+        gaps = []
+        start = 0
+        for r in self.receipts:
+            if not blank(source[start:r.start]):
+                gaps.append((start, r.start))
+            start = r.end
+        if not blank(source[start:]):
+            gaps.append((start, len(source)))
+        return gaps
 
     def has_resumable_remainder(self) -> bool:
         payload = self._edits.payload
         if self.translation_withdrawn or blank(payload["source"]) or blank(payload["target"]):
             return False
-        if any(p.status == STATUS_UNTRANSLATED for p in self._alignment.current_pairs(payload)):
+        if self._receipt_gaps() or any(
+            p.status == STATUS_UNTRANSLATED for p in self._alignment.current_pairs(payload)
+        ):
             return True
         return self.resumable_partial_prefix() is not None
 
@@ -642,12 +651,12 @@ class TranslationRunner:
             self.host.report_status(strings.MANUSCRIPT_TRANSLATE_CHANGED)
             self._translation_ui()
             return
-        self._start_translation(single_segment=single_segment)
+        self._start_translation(single_segment=single_segment, probed=True)
         if self.translate_state == TRANSLATION_PROBING:
             self.translate_state = TRANSLATION_IDLE
             self._translation_ui()
 
-    def _start_translation(self, *, single_segment: bool = False) -> None:
+    def _start_translation(self, *, single_segment: bool = False, probed: bool = False) -> None:
         payload = self._edits.payload
         source, target, direction = payload["source"], payload["target"], payload["direction"]
         cursor, pair, _wanted = self._resume_for_press()
@@ -658,6 +667,12 @@ class TranslationRunner:
         tm_reused = 0
         tm_revision: str | None = None
         tm_game_version: str | None = None
+        if cursor is None and not single_segment and not self.translation_withdrawn:
+            gaps = self._receipt_gaps()
+            if gaps and not payload["alignments"]:
+                self.stop_translation()
+                self._launch(Translation(self.translate_generation, source, direction, target, scope=gaps, probed=probed))
+                return
         if cursor is None and not single_segment and (blank(target) or not self.translation_withdrawn):
             if self.translation_memory is not None and self.translation_memory.usable:
                 terms_rev, game_ver = self._tm_provenance()
@@ -711,7 +726,7 @@ class TranslationRunner:
                 return
             pair = remaining[0]
             batch_spans = [(p.source.core_start, p.source.core_end) for p in remaining]
-        elif cursor is None and blank(target):
+        elif cursor is None and blank(target) and not single_segment:
             self.translation_withdrawn = False
         elif cursor is None:
             selected = self.host.selected_segment()
@@ -752,12 +767,12 @@ class TranslationRunner:
             self.stop_translation()
             self.translation_withdrawn = False
         if cursor is not None:
-            self._launch(replace(cursor, generation=self.translate_generation, retry=retry, undo_serial=None))
+            self._launch(replace(cursor, generation=self.translate_generation, retry=retry, undo_serial=None, probed=False))
             return
         run = Translation(self.translate_generation, source, direction, target,
-                          tm_reused=tm_reused, tm_revision=tm_revision, tm_game_version=tm_game_version)
+                          probed=probed, tm_reused=tm_reused, tm_revision=tm_revision, tm_game_version=tm_game_version)
         if partial_tail:
-            tail, _, run.append_start, run.append_prefix, _ = partial_tail
+            tail, run.append_start, run.append_prefix = partial_tail
             run.scope = [(tail, len(source))]
         elif batch_spans:
             run.scope = batch_spans
@@ -777,6 +792,39 @@ class TranslationRunner:
         self.translate_task.add_done_callback(lambda _task: self.translation_done(run))
         self._translation_ui()
 
+    def translate_range(self, start, end):
+        """An explicit replacement requires an unambiguous destination."""
+        self.sync_edits()
+        p = self._edits.payload
+        source, target = p["source"], p["target"]
+        if len(source) > 200_000:
+            self.host.report_status(ClientError("document_too_long").message)
+            return
+        if p.get("paragraph_protection"):
+            self.host.report_status("稿件里有受保护的段落，请先解除保护再重译。")
+            return
+        if not 0 <= start < end <= len(source):
+            return
+        run = Translation(0, source, p["direction"], target, scope=[(start, end)])
+        history = self._history(run)
+        if (start, end) == (0, len(source)):
+            run.replacement = (0, len(target))
+        elif not blank(target):
+            inside = [r for r in history if r.start < end and r.end > start]
+            if inside:
+                if (seg_core(source, inside[0].start, inside[-1].end)
+                        != seg_core(source, start, end)):
+                    self.host.report_status("请选中对应的完整原文段落再重译。")
+                    return
+                run.replacement = seg_core(target, inside[0].left, inside[-1].right)
+            elif not history:
+                self.host.report_status("请先确认原文和译文的对应位置。")
+                return
+        self.stop_translation()
+        run.generation = self.translate_generation
+        run.retranslate = run.replacement is not None
+        self._launch(run)
+
     def retranslate_segment(self, pair=None):
         pair = pair or self.host.selected_segment()
         if pair is None or pair.status != STATUS_READY or pair.hard_cut:
@@ -791,7 +839,7 @@ class TranslationRunner:
 
     def _history(self, run):
         p = self._edits.payload
-        if self.receipts and self.basis == (run.source, run.direction, run.target):
+        if self.receipts and not run.tm_reused and self.basis == (run.source, run.direction, run.target):
             return list(self.receipts)
         if blank(run.target):
             return []
@@ -810,7 +858,7 @@ class TranslationRunner:
     def sync_edits(self):
         p = self._edits.payload
         run = self.translate_run
-        if run and self.translating() and (
+        if run and self.translating() and not self.writing and (
             (p["source"], p["direction"]) != (run.source, run.direction)
             or (run.authorized and not self._memory_authorized())
             or (run.memory and not self.host.precedents_selected())
@@ -847,7 +895,7 @@ class TranslationRunner:
     def alignments_for_save(self):
         self.sync_edits()
         p = self._edits.payload
-        if p["alignments"] is not None or not self.receipts:
+        if p["alignments"] is not None or not self.receipts or len(self.receipts) > 64:
             return p["alignments"]
         source, target = p["source"], p["target"]
         pairs = []
@@ -873,6 +921,10 @@ class TranslationRunner:
         if run.generation != self.translate_generation:
             raise ClientError(ERROR_CANCELLED)
         p = self._edits.payload
+        if p["target"] != run.target:
+            change = compute_minimal_splice(run.target, p["target"])
+            if not any(r.left <= change[0] and change[0]+change[2] <= r.right for r in self.receipts):
+                raise ClientError("destination_changed")
         run.target = p["target"]
         run.revision = self._edits.document_revision
         run.authorized = self._memory_authorized()
@@ -882,14 +934,16 @@ class TranslationRunner:
         body = dict(**doc.fields(), to=run.direction, scope=scope, done=[],
                     include_drafts=True, include_prompt_references=self._include_prompt_references(),
                     document_memory=run.memory, retrieval_mode=self._retrieval_mode())
+        history = []
         for r in self.receipts:
-            if run.retranslate and r.start < run.scope[0][1] and r.end > run.scope[0][0]:
+            if run.replacement and r.start < run.scope[0][1] and r.end > run.scope[0][0]:
                 continue
             a, b = doc.offset(r.start), doc.offset(r.end)
             if a >= b:
                 continue
             item = dict(start=a, end=b, origin="human" if r.human else "machine")
-            text = visible(run.target[r.left:r.right]).strip()
+            text = r.baseline if not r.human else visible(run.target[r.left:r.right]).strip()
+            history.append((item, text))
             if run.memory:
                 item.update(target=text, refs=[ref for ref in r.refs
                             if run.authorized or ref["kind"] != "user_glossary"])
@@ -906,15 +960,22 @@ class TranslationRunner:
                 if doc.offset(end-len(c["surface"])) < doc.offset(end)
             ]
         else:
-            pos = scope[0]["start"] if scope else 0
-            for item in body["done"]:
-                if item["start"] == pos:
-                    pos = item["end"]
-            prior = next((r for r in reversed(self.receipts) if doc.offset(r.end) <= pos), None)
-            if prior:
-                for item in body["done"]:
-                    if item["end"] == doc.offset(prior.end):
-                        item["target"] = visible(run.target[prior.left:prior.right]).strip()
+            # Core folds contiguous history into bilingual blocks. Include
+            # every member of the block immediately before each pending gap.
+            completed = {item["start"]: item["end"] for item, _ in history}
+            for span in scope:
+                pos = span["start"]
+                while pos in completed and pos < span["end"]:
+                    pos = completed[pos]
+                if pos >= span["end"]:
+                    continue
+                for item, text in reversed(history):
+                    if item["end"] > pos:
+                        continue
+                    if doc.source[item["end"]:pos].strip():
+                        break
+                    item["target"] = text
+                    pos = item["start"]
         if run.authorized:
             entries = self._termbase_entries()
             hits, examples = set(), []
@@ -936,7 +997,7 @@ class TranslationRunner:
         return body
 
     def _destination(self, run, a, b):
-        if run.replacement:
+        if run.replacement is not None:
             return (*run.replacement, "", "")
         if not self.receipts and blank(run.target):
             return 0, len(run.target), "", ""
@@ -977,8 +1038,8 @@ class TranslationRunner:
             if run.target != p["target"]:
                 self.sync_edits()
                 change = compute_minimal_splice(run.target, p["target"])
-                start, end, _ = change
-                if run.replacement or not any(r.left <= start and end <= r.right
+                start, end, size = change
+                if run.replacement or not any(r.left <= start and start+size <= r.right
                                               and r.end <= a for r in self.receipts):
                     raise ClientError("destination_changed")
                 run.target = p["target"]
@@ -994,20 +1055,25 @@ class TranslationRunner:
             inserted = left + added + right
             target = run.target[:x] + inserted + run.target[y:]
             edit = ("target", x, y, len(inserted))
-            if x == y and added:
+            if run.replacement == (0, len(run.target)) and run.scope == [(0, len(run.source))]:
+                remap = AlignmentRemap(None)
+            elif x == y and added:
                 remap = remap_for_target_fill(p["alignments"], run.source, target, a, b,
                                                x, x+len(left), x+len(left)+len(added), len(inserted))
             else:
                 remap = remap_splice(p["alignments"], "target", run.source, target, x, y, len(inserted))
             self.writing = True
-            self._edits.join_translation = run.undo_serial
+            self._edits.join_translation = run.undo_serial if not changed else None
             try:
                 if not self.host.apply_target_write(target, edit, remap=remap):
                     raise ClientError("write_rejected")
             finally:
                 self.writing = False
                 self._edits.join_translation = None
-            run.undo_serial = self._edits.history.top_serial()
+            run.undo_serial = self._edits.history.top_serial() if target != run.target else None
+            if run.replacement:
+                lo, hi = run.scope[0]
+                self.receipts = [r for r in self.receipts if r.end <= lo or r.start >= hi]
             delta = len(target)-len(run.target)
             self.receipts = [replace(r, left=r.left+delta, right=r.right+delta) if r.left >= y else r
                              for r in self.receipts if r.end <= a or r.start >= b]
@@ -1016,17 +1082,27 @@ class TranslationRunner:
             self.receipts.sort(key=lambda r: r.start)
             run.target = target
             run.append_start = None
+            run.replacement = None
             run.revision = self._edits.document_revision
             self.basis = run.source, run.direction, target
             run.done += 1
             if refs:
                 run.references.append(refs)
+                if len(run.scope) > 1:
+                    snap = self._segment_snapshot_for_start(a)
+                    if snap:
+                        self._record_prompt_references(knowledge.PromptReferenceRecord(
+                            scope="segment", segment_index=snap[0], entry_kind="translation",
+                            translation_kind=item["kind"], references=refs, request_id=run.request_id,
+                            source_text=snap[1], target_text=snap[2], document_revision=None))
             run.kind = item["kind"]
             return changed or run.authorized != self._memory_authorized() or run.memory != self.host.precedents_selected()
 
     async def run_translation(self, run):
         doc = DocumentText(run.source)
         try:
+            if run.probed and getattr(self._api_client, "core_down", False):
+                raise ClientError("core_disconnected")
             await self._api_client.translate_document(
                 lambda: self._prepare(run, doc),
                 lambda event, item: self._receive(run, doc, event, item),
@@ -1036,6 +1112,8 @@ class TranslationRunner:
             if run.generation != self.translate_generation:
                 return
             if exc.code in ("write_rejected", "destination_changed"):
+                getattr(self.host, "show_translation_preview", lambda _: None)(None)
+                self.translate_task = None
                 self.stop_translation()
                 self.host.report_status(strings.MANUSCRIPT_EDIT_REJECTED if exc.code == "write_rejected"
                                         else strings.MANUSCRIPT_TRANSLATE_CHANGED)
@@ -1054,7 +1132,7 @@ class TranslationRunner:
             return
         self.translate_task = self.translate_run = None
         self.translate_state = TRANSLATION_IDLE
-        if self._include_prompt_references():
+        if self._include_prompt_references() and len(run.scope) == 1:
             snap = self._segment_snapshot_for_start(run.segment)
             self._record_prompt_references(knowledge.PromptReferenceRecord(
                 scope="segment" if snap else "document", segment_index=snap[0] if snap else None,

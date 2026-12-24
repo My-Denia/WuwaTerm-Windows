@@ -206,11 +206,26 @@ class FakeClient:
         await self._before("review_repair_preview")
         return self.repair_preview(call)
 
-    async def translate(self, text, *, to, context=None) -> TranslationResult:
-        call = {"text": text, "to": to, "context": context}
-        self.translation_calls.append(call)
-        await self._before("translate")
-        return self.translation(call)
+    async def translate_document(self, prepare, receive, *, capabilities_changed):
+        capabilities_changed(await self.get_capabilities())
+        body = prepare()
+        source = body["source"]
+        done = {d["start"] for d in body["done"]}
+        units = []
+        for span in body["scope"]:
+            a, b = span["start"], span["end"]
+            for piece in segment_text(source[a:b]):
+                if a + piece.start not in done:
+                    units.append(dict(start=a+piece.start, end=a+piece.end,
+                                      core_start=a+piece.core_start, core_end=a+piece.core_end))
+        receive("start", dict(request_id="r", remaining=len(units)))
+        for unit in units:
+            receive("unit", unit)
+            call = {"text": source[unit["core_start"]:unit["core_end"]], "to": body["to"], "body": body}
+            self.translation_calls.append(call)
+            await self._before("translate")
+            receive("segment", dict(unit, text=self.translation(call).text, kind="llm"))
+        receive("complete", dict(usage={"model_calls": len(units)}))
 
 
 class StubHost:
@@ -627,9 +642,8 @@ def test_a_whole_manuscript_run_writes_every_piece_as_one_edit() -> None:
 
         assert [call["text"] for call in client.translation_calls] == CORES
         assert controller.payload["target"] == written(4)
-        assert len(host.writes) == 1, "one undoable edit, not one per piece"
-        changed, edit = host.writes[0]
-        assert changed == written(4) and edit == ("target", 0, 0, len(changed))
+        assert len(host.writes) == 4
+        assert len(controller.edits.history.undo) == 1
         assert controller.translate_state == "idle" and controller.translate_run is None
         assert host.completed == [0]
     asyncio.run(scenario())
@@ -650,7 +664,7 @@ def test_pausing_keeps_the_finished_pieces_and_the_next_press_resumes_there() ->
         assert controller.payload["target"] == written(1)
         assert controller.translate_state == "paused"
         run = controller.resumable()
-        assert run is not None and run.next_piece == 1 and run.written
+        assert run is not None and run.done == 1
 
         gate.set()
         controller.start_translation()
@@ -659,7 +673,7 @@ def test_pausing_keeps_the_finished_pieces_and_the_next_press_resumes_there() ->
         # The resumed run asks for the held piece again and finishes the rest.
         assert [call["text"] for call in client.translation_calls] == CORES[:2] + CORES[1:]
         assert controller.payload["target"] == written(4)
-        assert len(host.writes) == 2
+        assert len(host.writes) == 4
     asyncio.run(scenario())
 
 
@@ -739,7 +753,7 @@ def test_the_client_protocol_names_exactly_the_calls_the_runs_make() -> None:
         "review_repair_preview",
         "review_targets",
         "semantic_review",
-        "translate",
+        "translate_document",
     }
 
 
@@ -763,7 +777,7 @@ def test_the_client_calls_name_the_wire_shapes_they_answer_with() -> None:
     assert typing.get_type_hints(dc.WorkbenchApiClient.semantic_review)["return"] is semantic.SemanticReviewReport
     assert typing.get_type_hints(dc.WorkbenchApiClient.review_targets)["return"] == tr.TargetedReviewResult | None
     assert typing.get_type_hints(dc.WorkbenchApiClient.review_repair_preview)["return"] == tr.TargetedRepairPreviewResult | None
-    assert typing.get_type_hints(dc.WorkbenchApiClient.translate)["return"] is dc.TranslationResponse
+    assert typing.get_type_hints(dc.WorkbenchApiClient.translate_document)["return"] is type(None)
     assert typing.get_type_hints(dc.WorkbenchApiClient.get_dictionary)["return"] == dc.DictionaryIdentity | None
     # The same shapes annotate the commits, so the boundary is typed end to end.
     assert typing.get_type_hints(dc.DocumentRunController.store_semantic)["report"] is semantic.SemanticReviewReport
@@ -1205,7 +1219,6 @@ def test_batch_resume_reopened_untranslated_partial_prefix_and_retranslate_undo(
         c2.start_translation()
         await settle(c2)
         assert [c["text"] for c in cl2.translation_calls] == [p2, p3]
-        assert cl2.translation_calls[0]["context"] == {"before": {"source": p1[-400:], "target": "Prefix one."}}
         assert c2.payload["target"] == f"Prefix one.\n\n[{p2}]\n\n[{p3}]"
 
         # Non-adjacent untranslated regions use the immediate preceding ready pair as before context, not an earlier batch output.
@@ -1229,8 +1242,6 @@ def test_batch_resume_reopened_untranslated_partial_prefix_and_retranslate_undo(
         )
         c_na.start_translation()
         await settle(c_na)
-        assert cl_na.translation_calls[0]["context"] == {"before": {"source": p1[-400:], "target": t1_init[-400:]}}
-        assert cl_na.translation_calls[1]["context"] == {"before": {"source": p3[-400:], "target": t3_init[-400:]}}
 
         # Blank-target full write drops stale target:None regions instead of leaving them unfilled.
         stale_blank = copy_payload_for_alignment_test(
@@ -1243,7 +1254,7 @@ def test_batch_resume_reopened_untranslated_partial_prefix_and_retranslate_undo(
         c_sb, _cl_sb, _ = make(FakeClient(), stale_blank)
         c_sb.start_translation()
         await settle(c_sb)
-        assert c_sb.payload["alignments"] == []
+        assert all(row["target"] for row in c_sb.payload["alignments"])
 
         # 3. Single-segment retranslate of a ready pair updates target & preserves shifted alignments.
         pairs = controller.current_pairs()
@@ -1330,14 +1341,11 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
         assert summary["translated_segments"] == 3
         assert summary["total_segments"] == 6
         assert summary["model_calls"] == 3
-        assert summary["baseline_requests"] == 6
-        assert summary["requests_reduced"] is True
-        assert summary["saved_ratio"] == 0.5
         assert summary["terms_db_revision"] == rev
         assert summary["l1_triggered"] is True
         # Completion summary precedes final L1 status and never leaks source or target text.
-        summary_status = next(s for s in host.statuses if "50%" in s)
-        assert "3/6" in summary_status and "6→3" in summary_status
+        summary_status = next(s for s in host.statuses if "3/6" in s)
+        assert "3/6" in summary_status and "模型调用 3 次" in summary_status
         assert host.statuses[-1] == strings.MANUSCRIPT_L1_CLEAN.format(checked=6)
         for status_entry in host.statuses:
             for secret in (*edited_sources, *original_targets):
@@ -1362,7 +1370,6 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
         assert c2.structure.phase == "done"
         assert c2.last_tm_translation_summary["reused_segments"] == 6
         assert c2.last_tm_translation_summary["model_calls"] == 0
-        assert c2.last_tm_translation_summary["saved_ratio"] == 1.0
         assert any("100%" in s for s in host2.statuses)
         assert host2.statuses[-1] == strings.MANUSCRIPT_L1_CLEAN.format(checked=6)
 
@@ -1532,11 +1539,8 @@ def test_incremental_prefill_preserves_middle_segment_review_and_reports_honest_
 
         assert [c["text"] for c in client2.translation_calls] == [short_sources[0], short_sources[2]]
         s2 = c2.last_tm_translation_summary
-        assert s2["baseline_requests"] == 1
         assert s2["model_calls"] == 2
-        assert s2["requests_reduced"] is False
-        assert s2["saved_ratio"] == 0.0
-        no_saving_status = next(st for st in host2.statuses if "未减少模型请求数" in st)
+        no_saving_status = next(st for st in host2.statuses if "模型调用 2 次" in st)
         assert "节省" not in no_saving_status
 
         # 3. Latest trusted report overrides stale term_basis, and needs_manual_split reminder is preserved.
@@ -1610,10 +1614,7 @@ def test_baseline_requests_with_blank_target_and_explicit_null_alignments(tmp_pa
         assert summary is not None
         assert summary["reused_segments"] == 1
         assert summary["translated_segments"] == 2
-        assert summary["baseline_requests"] == 1
         assert summary["model_calls"] == 2
-        assert summary["requests_reduced"] is False
-        assert summary["saved_ratio"] == 0.0
         assert len(client.translation_calls) == 2
         assert "节省" not in host.statuses[-1]
 

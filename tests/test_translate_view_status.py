@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 
 import httpx
+import document_stream as ds
 import pytest
 
 pytest.importorskip("PySide6")
@@ -48,7 +49,7 @@ def qapp():
 
 
 def _view(handler) -> TranslateView:
-    return TranslateView(
+    view = TranslateView(
         ApiClient(
             "https://test",
             _test_transport=httpx.MockTransport(handler),
@@ -56,12 +57,13 @@ def _view(handler) -> TranslateView:
         )
     )
 
+    view._api_client._capabilities = frozenset({"document-translation-v1"})
+    return view
+
 
 def test_a_successful_translation_leaves_its_outcome_on_screen(qapp) -> None:
     def handler(request):
-        return httpx.Response(
-            200,
-            json={
+        return ds.answer(request, **{
                 "kind": "exact",
                 "text": "Jinhsi",
                 "direction": "en",
@@ -107,9 +109,7 @@ def test_a_translation_with_no_official_term_behind_it_says_so(qapp) -> None:
     """
 
     def handler(request):
-        return httpx.Response(
-            200,
-            json={
+        return ds.answer(request, **{
                 "kind": "llm",
                 "text": "Jinhsi",
                 "direction": "en",
@@ -265,9 +265,7 @@ def test_retry_sends_what_the_editor_shows_now(qapp) -> None:
 
         body = _json.loads(request.content.decode("utf-8"))
         sent.append(body["text"])
-        return httpx.Response(
-            200,
-            json={
+        return ds.answer(request, **{
                 "kind": "exact",
                 "text": "Resonance Circuit",
                 "direction": "en",

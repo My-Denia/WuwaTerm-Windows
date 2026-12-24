@@ -798,11 +798,11 @@ MANUSCRIPT_TRANSLATE_PAUSED = "翻译已暂停，已写入前 {done}/{total} 段
 MANUSCRIPT_TRANSLATE_QUOTA = "服务暂时限额，翻译已暂停，已写入前 {done}/{total} 段；稍后可以继续。"
 MANUSCRIPT_TRANSLATE_FAILED = "第 {index}/{total} 段翻译失败：{reason} 已写入前 {done} 段，可以重试。"
 # A single-segment run writes its pieces only when the whole segment is done.
-MANUSCRIPT_TRANSLATE_SEGMENT_PAUSED = "翻译已暂停，这一段已译好 {done}/{total} 部分，尚未写入译文；继续翻译完成后一起写入。"
-MANUSCRIPT_TRANSLATE_SEGMENT_QUOTA = "服务暂时限额，翻译已暂停，这一段已译好 {done}/{total} 部分，尚未写入译文；稍后可以继续。"
+MANUSCRIPT_TRANSLATE_SEGMENT_PAUSED = "翻译已暂停，这一段已译好 {done}/{total} 部分，可以继续。"
+MANUSCRIPT_TRANSLATE_SEGMENT_QUOTA = "服务暂时限额，翻译已暂停，这一段已译好 {done}/{total} 部分，稍后可以继续。"
 MANUSCRIPT_RETRANSLATE_FAILED = "重译失败：{reason} 原译文没有改动，可以重试。"
 MANUSCRIPT_TRANSLATE_SEGMENT_EMPTY_FAILED = "此段翻译失败：{reason} 可以重试。"
-MANUSCRIPT_TRANSLATE_SEGMENT_FAILED = "这一段第 {index}/{total} 部分翻译失败：{reason} 已译好的 {done} 部分已保留、尚未写入译文，可以重试。"
+MANUSCRIPT_TRANSLATE_SEGMENT_FAILED = "这一段第 {index}/{total} 部分翻译失败：{reason} 已译好的 {done} 部分已保留，可以重试。"
 MANUSCRIPT_TRANSLATE_CONTINUE = "继续翻译"
 MANUSCRIPT_TRANSLATE_RETRY = "重试"
 MANUSCRIPT_TRANSLATED = "已填入译文，可撤销。"
@@ -814,7 +814,7 @@ RECOVERY_RESTORE_BUTTON = "恢复草稿"
 RECOVERY_DISCARD_BUTTON = "丢弃"
 RECOVERY_RESTORED_STATUS = "已恢复上次未保存的草稿。请检查后再保存或继续处理。"
 MANUSCRIPT_TRANSLATE_ONLY_BLANK = "只翻译空白的译文或尚未翻译的段落，不会覆盖已有译文。"
-MANUSCRIPT_TRANSLATE_CHANGED = "翻译期间正文已更改，没有写入译文。"
+MANUSCRIPT_TRANSLATE_CHANGED = "稿件或授权已更改，翻译已停止。已写入的译文会保留。"
 MANUSCRIPT_SHORTCUTS = "快捷键：F8 / Shift+F8 下一条/上一条，Ctrl+Enter 采纳，Ctrl+Shift+E 调整，Ctrl+Shift+I 忽略，Ctrl+Shift+R 检查译文，Ctrl+Shift+T 翻译；按 F1 查看全部快捷键。"
 
 

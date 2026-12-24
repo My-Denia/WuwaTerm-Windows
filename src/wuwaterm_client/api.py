@@ -209,6 +209,7 @@ class TranslationResult:
     request_id: str
     prompt_references: PromptReferences | None = None
 
+
 @dataclass(frozen=True)
 class TermMatch:
     zh: str
@@ -431,8 +432,14 @@ async def _read_document(response, body, receive):
         elif line.startswith("data:"):
             data.append(line[5:].lstrip())
         elif not line and data:
-            item = json.loads("\n".join(data))
-            data = []
+            try:
+                item = json.loads("\n".join(data))
+            except ValueError:
+                if event == "draft":
+                    continue
+                raise
+            finally:
+                data = []
             if not isinstance(item, dict):
                 raise ValueError
             if event == "error":
@@ -440,7 +447,10 @@ async def _read_document(response, body, receive):
             if event == "start":
                 if remaining is not None or item["direction"] not in ("en", "zh"):
                     raise ValueError
+                _as_str(item["request_id"], "request_id")
                 remaining = _as_int(item["remaining"], "remaining")
+                if remaining < 0:
+                    raise ValueError
                 if body.get("to", item["direction"]) != item["direction"]:
                     raise ValueError
             elif remaining is None:
@@ -570,8 +580,7 @@ class ApiClient:
         self._unsupported_core = False
         self._configured = base_url is not None
         # The last capability list ``get_capabilities`` actually returned.
-        # ``translate`` reads it to keep user-memory-context-v1 fields off an
-        # older server; `None` means nothing has been asked yet.
+        # None means nothing has been asked yet.
         self._capabilities: frozenset[str] | None = None
         # What the served dictionary last said about itself: its generation
         # (the 64-hex content digest from GET /v1/dictionary) and whether it
@@ -852,6 +861,8 @@ class ApiClient:
     async def translate(self, text, *, to=None, retrieval_mode="auto",
                         include_prompt_references=False, on_preview=None) -> TranslationResult:
         """Quick translation uses the same checked segments as the editor."""
+        if len(text) > 200_000:
+            raise ClientError("document_too_long")
         doc = DocumentText(text)
         body = dict(**doc.fields(), done=[], include_drafts=bool(on_preview),
                     retrieval_mode=validate_retrieval_mode(retrieval_mode),
@@ -867,7 +878,7 @@ class ApiClient:
                 body["to"] = item["direction"]
                 result.update(direction=item["direction"], request_id=item["request_id"])
             elif event == "draft" and on_preview:
-                on_preview("".join(output[i] for i in sorted(output)) + item["text"])
+                on_preview("".join(output[i] for i in sorted(output) if i < item["start"]) + item["text"])
             elif event == "segment":
                 a, b = item["start"], item["end"]
                 output[a] = doc.restore(item)
@@ -877,7 +888,9 @@ class ApiClient:
                 body["done"].append(dict(start=a, end=b, origin="machine",
                                          target=item["text"], refs=evidence))
                 body["done"].sort(key=lambda d: d["start"])
-                result.update(kind=item["kind"], dictionary_miss=item["dictionary_miss"])
+                if item["kind"] == "llm" or "kind" not in result:
+                    result["kind"] = item["kind"]
+                result["dictionary_miss"] = result.get("dictionary_miss", False) or item["dictionary_miss"]
 
         try:
             await self.translate_document(lambda: body, receive)
@@ -885,7 +898,7 @@ class ApiClient:
             if on_preview:
                 on_preview(None)
         return TranslationResult(text="".join(output[i] for i in sorted(output)) or text,
-                                 kind=result.get("kind", "exact"), direction=result["direction"],
+                                 kind=result.get("kind", "noop"), direction=result["direction"],
                                  dictionary_miss=result.get("dictionary_miss", False),
                                  request_id=result["request_id"],
                                  prompt_references=merge_prompt_references(refs) if refs else None)
@@ -897,8 +910,10 @@ class ApiClient:
             raise ClientError(ERROR_NOT_CONFIGURED)
         self._guard_request_target(url)
         try:
+            if self._unsupported_core:
+                await self._recheck_core_version()
             caps = self._capabilities
-            if caps is None:
+            if caps is None or CAPABILITY_DOCUMENT not in caps:
                 caps = await self.get_capabilities()
             if capabilities_changed:
                 capabilities_changed(caps)

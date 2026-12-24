@@ -23,6 +23,7 @@ import hashlib
 import json
 
 import httpx
+import document_stream as ds
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
@@ -1252,20 +1253,14 @@ def test_startup_silent_meta_and_live_review_end_to_end_tm_confirm_and_reuse(
                     schema_version="1", source_commit=commit, term_count=42, source_game_version="3.7.0",
                 ))
             if request.url.path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": [], "request_id": "caps"})
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["document-translation-v1"], "request_id": "caps"})
             if request.url.path == "/v1/reviews":
                 return httpx.Response(200, json=_review_response(
                     body["source"], body["target"],
                     schema_version="1", source_commit=commit, term_count=42, revision=REVISION,
                 ))
-            if request.url.path == "/v1/translations":
-                return httpx.Response(200, json={
-                    "kind": "llm",
-                    "text": f"[MT:{body['text']}]",
-                    "direction": body.get("to") or "en",
-                    "dictionary_miss": False,
-                    "request_id": "tr-1",
-                })
+            if request.url.path == "/v1/documents/translations":
+                return ds.answer(request, lambda text: f"[MT:{text}]")
             raise AssertionError(f"unexpected path: {request.url.path}")
 
         client = ApiClient(
@@ -1319,12 +1314,12 @@ def test_startup_silent_meta_and_live_review_end_to_end_tm_confirm_and_reuse(
             assert view.tm_panel.summary.fresh == 1
             assert view.tm_panel.summary.fillable == 1
 
-            # Incremental translation skips segment 0 via TM and only sends segment 1 to /v1/translations.
-            translate_calls_before = asked.count("/v1/translations")
+            # Incremental translation skips segment 0 via TM and only sends segment 1 to /v1/documents/translations.
+            translate_calls_before = asked.count("/v1/documents/translations")
             view._controller.start_translation()
             if view._controller.translate_task is not None:
                 await asyncio.wait_for(view._controller.translate_task, timeout=2.0)
-            assert asked.count("/v1/translations") == translate_calls_before + 1
+            assert asked.count("/v1/documents/translations") == translate_calls_before + 1
             assert "首句。" in view._payload["target"] or "甲句。" in view._payload["target"]
             assert "[MT:Second line.]" in view._payload["target"]
 
@@ -1527,7 +1522,7 @@ def test_late_old_review_after_newer_meta_and_503_refetch_preserves_meta_and_blo
                     ))
                 return httpx.Response(503, json={"error": {"code": "service_unavailable", "message": "down"}})
             if request.url.path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": [], "request_id": "caps"})
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["document-translation-v1"], "request_id": "caps"})
             if request.url.path == "/v1/reviews":
                 review_started.set()
                 await release_review.wait()
@@ -1619,7 +1614,7 @@ def test_same_origin_token_replacement_advances_review_generations_and_blocks_in
                     source_commit="a" * 40, term_count=42, source_game_version=gv,
                 ))
             if request.url.path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": [], "request_id": "caps"})
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["document-translation-v1"], "request_id": "caps"})
             if request.url.path == "/v1/reviews":
                 review_started.set()
                 await release_review.wait()
@@ -1883,7 +1878,7 @@ def test_settings_dialog_credential_change_is_origin_scoped_and_immediate(
                 gv = "3.7.0" if auth.endswith("tok-a") else "3.8.0"
                 return httpx.Response(200, json=_meta_payload(source_game_version=gv))
             if request.url.path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": [], "request_id": "caps"})
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["document-translation-v1"], "request_id": "caps"})
             if request.url.path == "/v1/reviews":
                 review_started.set()
                 await release_review.wait()
@@ -2034,16 +2029,13 @@ def test_the_served_dictionary_identity_is_live_provenance_without_a_review(qapp
             path = request.url.path
             asked.append(path)
             if path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1"],
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1", "document-translation-v1"],
                                                  "request_id": "caps"})
             if path == "/v1/dictionary":
                 return httpx.Response(200, json=_dictionary_payload())
-            if path == "/v1/translations":
+            if path == "/v1/documents/translations":
                 body = json.loads(request.content)
-                return httpx.Response(200, json={
-                    "kind": "llm", "text": f"[MT:{body['text']}]", "direction": body.get("to") or "en",
-                    "dictionary_miss": False, "request_id": "tr-1",
-                })
+                return ds.answer(request, lambda text: f"[MT:{text}]")
             raise AssertionError(f"unexpected path: {path}")
 
         client = ApiClient("https://api.example.invalid", token_provider=lambda: "wtd1.test",
@@ -2063,7 +2055,7 @@ def test_the_served_dictionary_identity_is_live_provenance_without_a_review(qapp
             assert "/v1/reviews" not in asked, "a review was spent to learn the revision"
             assert view._terms_db_revision() == REVISION
             assert view._game_version() == "3.7.0"
-            assert asked.count("/v1/translations") == 0, "the confirmed segment cost a model call"
+            assert asked.count("/v1/documents/translations") == 0, "the confirmed segment cost a model call"
             assert view._payload["target"] == "甲句。\n\n乙句。", view._payload["target"]
             assert view._controller.last_tm_translation_summary["reused_segments"] == 1
         finally:
@@ -2114,17 +2106,14 @@ def test_a_dictionary_edit_with_the_same_meta_tuple_still_makes_entries_stale(qa
                 return httpx.Response(200, json=_meta_payload(schema_version="1", source_commit="a" * 40,
                                                               term_count=42, source_game_version="3.7.0"))
             if path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1"],
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1", "document-translation-v1"],
                                                  "request_id": "caps"})
             if path == "/v1/dictionary":
                 # Same tuple, different content: an entry changed and nothing else did.
                 return httpx.Response(200, json=_dictionary_payload(OTHER_REVISION))
-            if path == "/v1/translations":
+            if path == "/v1/documents/translations":
                 body = json.loads(request.content)
-                return httpx.Response(200, json={
-                    "kind": "llm", "text": f"[MT:{body['text']}]", "direction": body.get("to") or "en",
-                    "dictionary_miss": False, "request_id": "tr-1",
-                })
+                return ds.answer(request, lambda text: f"[MT:{text}]")
             raise AssertionError(f"unexpected path: {path}")
 
         client = ApiClient("https://api.example.invalid", token_provider=lambda: "wtd1.test",
@@ -2153,7 +2142,7 @@ def test_a_dictionary_edit_with_the_same_meta_tuple_still_makes_entries_stale(qa
             view._controller.start_translation()
             await _settle_translation(view)
 
-            assert asked.count("/v1/translations") == 1, "a stale entry was skipped"
+            assert asked.count("/v1/documents/translations") == 1, "a stale entry was skipped"
             assert "乙句。" not in view._payload["target"]
             assert view._controller.last_tm_translation_summary is None
         finally:
@@ -2173,7 +2162,7 @@ def test_a_server_without_the_capability_keeps_the_meta_and_review_path(qapp, me
             path = request.url.path
             asked.append(path)
             if path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": [], "request_id": "caps"})
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["document-translation-v1"], "request_id": "caps"})
             if path == "/v1/dictionary":
                 raise AssertionError("a server without the capability was asked for a dictionary")
             if path == "/v1/reviews":
@@ -2287,7 +2276,7 @@ def test_the_window_fetches_the_identity_with_the_meta_and_clears_it_on_failure(
             if path == "/v1/meta":
                 return httpx.Response(200, json=_meta_payload())
             if path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1"],
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1", "document-translation-v1"],
                                                  "request_id": "caps"})
             if path == "/v1/dictionary":
                 if state["dictionary_fails"]:
@@ -2350,17 +2339,14 @@ def test_the_identity_wait_shows_cancel_and_cancelling_leaves_the_text_alone(qap
             path = request.url.path
             asked.append(path)
             if path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1"],
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1", "document-translation-v1"],
                                                  "request_id": "caps"})
             if path == "/v1/dictionary":
                 await release.wait()
                 return httpx.Response(200, json=_dictionary_payload())
-            if path == "/v1/translations":
+            if path == "/v1/documents/translations":
                 body = json.loads(request.content)
-                return httpx.Response(200, json={
-                    "kind": "llm", "text": f"[MT:{body['text']}]", "direction": body.get("to") or "en",
-                    "dictionary_miss": False, "request_id": "tr-1",
-                })
+                return ds.answer(request, lambda text: f"[MT:{text}]")
             raise AssertionError(f"unexpected path: {path}")
 
         client = ApiClient("https://api.example.invalid", token_provider=lambda: "wtd1.test",
@@ -2395,14 +2381,14 @@ def test_the_identity_wait_shows_cancel_and_cancelling_leaves_the_text_alone(qap
             assert view.cancel_button.isHidden() is True
             assert view.translate_button.isEnabled() is True
             assert view._payload["target"] == target, "a cancelled press wrote text"
-            assert "/v1/translations" not in asked
+            assert "/v1/documents/translations" not in asked
 
             release.set()
             for _ in range(50):
                 await asyncio.sleep(0)
             assert view._payload["target"] == target
             assert view._controller.translate_task is None
-            assert "/v1/translations" not in asked, "the cancelled press started a run"
+            assert "/v1/documents/translations" not in asked, "the cancelled press started a run"
         finally:
             gate[0].set()
             await client.aclose()
@@ -2482,7 +2468,7 @@ def test_a_newer_meta_drops_the_identity_answer_that_was_already_in_flight(
                 return httpx.Response(200, json=_meta_payload(
                     schema_version="1", source_commit="b" * 40, term_count=43, source_game_version="3.8.0"))
             if path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1"],
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1", "document-translation-v1"],
                                                  "request_id": "caps"})
             if path == "/v1/dictionary":
                 if state["dictionary"] == "old":
@@ -2552,16 +2538,13 @@ def test_the_same_workbench_notices_a_dictionary_swap_between_two_presses(qapp, 
             path = request.url.path
             asked.append(path)
             if path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1"],
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1", "document-translation-v1"],
                                                  "request_id": "caps"})
             if path == "/v1/dictionary":
                 return httpx.Response(200, json=_dictionary_payload(served["revision"]))
-            if path == "/v1/translations":
+            if path == "/v1/documents/translations":
                 body = json.loads(request.content)
-                return httpx.Response(200, json={
-                    "kind": "llm", "text": f"[MT:{body['text']}]", "direction": body.get("to") or "en",
-                    "dictionary_miss": False, "request_id": "tr-1",
-                })
+                return ds.answer(request, lambda text: f"[MT:{text}]")
             raise AssertionError(f"unexpected path: {path}")
 
         client = ApiClient("https://api.example.invalid", token_provider=lambda: "wtd1.test",
@@ -2575,7 +2558,7 @@ def test_the_same_workbench_notices_a_dictionary_swap_between_two_presses(qapp, 
             view._controller.start_translation()
             await _settle_translation(view)
             assert view._payload["target"] == "甲句。\n\n乙句。", "the first press did not reuse"
-            assert asked.count("/v1/translations") == 0
+            assert asked.count("/v1/documents/translations") == 0
 
             served["revision"] = after
             install(view, source, target, alignments=alignments)
@@ -2583,7 +2566,7 @@ def test_the_same_workbench_notices_a_dictionary_swap_between_two_presses(qapp, 
             await _settle_translation(view)
 
             assert asked.count("/v1/dictionary") == 2, "the second press reused the cached revision"
-            assert asked.count("/v1/translations") == 1, "an entry from the replaced dictionary was reused"
+            assert asked.count("/v1/documents/translations") == 1, "an entry from the replaced dictionary was reused"
             assert "乙句。" not in view._payload["target"]
         finally:
             await client.aclose()
@@ -2608,16 +2591,13 @@ def test_a_failed_dictionary_answer_does_not_reuse_the_cached_review_basis(qapp,
             path = request.url.path
             asked.append(path)
             if path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1"],
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1", "document-translation-v1"],
                                                  "request_id": "caps"})
             if path == "/v1/dictionary":
                 return httpx.Response(503, json={"error": {"code": "llm_unavailable"}, "request_id": "req-d"})
-            if path == "/v1/translations":
+            if path == "/v1/documents/translations":
                 body = json.loads(request.content)
-                return httpx.Response(200, json={
-                    "kind": "llm", "text": f"[MT:{body['text']}]", "direction": body.get("to") or "en",
-                    "dictionary_miss": False, "request_id": "tr-1",
-                })
+                return ds.answer(request, lambda text: f"[MT:{text}]")
             raise AssertionError(f"unexpected path: {path}")
 
         client = ApiClient("https://api.example.invalid", token_provider=lambda: "wtd1.test",
@@ -2636,7 +2616,7 @@ def test_a_failed_dictionary_answer_does_not_reuse_the_cached_review_basis(qapp,
             view._controller.start_translation()
             await _settle_translation(view)
 
-            assert asked.count("/v1/translations") == 1, "the review basis was reused after a failed probe"
+            assert asked.count("/v1/documents/translations") == 1, "the review basis was reused after a failed probe"
             assert "乙句。" not in view._payload["target"]
             assert view._live_review_dictionary is None
             assert view._terms_db_revision() is None
@@ -2704,7 +2684,7 @@ def test_switching_to_an_endpoint_without_a_credential_asks_it_nothing(
             if request.url.path == "/v1/meta":
                 return httpx.Response(200, json=_meta_payload())
             if request.url.path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1"],
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1", "document-translation-v1"],
                                                  "request_id": "caps"})
             if request.url.path == "/v1/dictionary":
                 return httpx.Response(200, json=_dictionary_payload())
@@ -2768,7 +2748,7 @@ def test_a_press_probe_outranks_a_background_identity_answer_already_in_flight(
             if path == "/v1/meta":
                 return httpx.Response(200, json=_meta_payload())
             if path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1"],
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1", "document-translation-v1"],
                                                  "request_id": "caps"})
             if path == "/v1/dictionary":
                 started.set()
@@ -2921,7 +2901,7 @@ def test_a_background_answer_cannot_resurrect_what_a_failed_press_cleared(
             if path == "/v1/meta":
                 return httpx.Response(200, json=_meta_payload())
             if path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1"],
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1", "document-translation-v1"],
                                                  "request_id": "caps"})
             if path == "/v1/dictionary":
                 if state["holding"]:
@@ -3001,7 +2981,7 @@ def test_foreground_started_first_is_rejected_when_newer_background_finishes_fir
             if path == "/v1/meta":
                 return httpx.Response(200, json=_meta_payload())
             if path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1"],
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1", "document-translation-v1"],
                                                  "request_id": "caps"})
             if path == "/v1/dictionary":
                 if state["mode"] == "fg":
@@ -3011,13 +2991,10 @@ def test_foreground_started_first_is_rejected_when_newer_background_finishes_fir
                 if state["mode"] == "bg":
                     return httpx.Response(200, json=_dictionary_payload(OTHER_REVISION))
                 return httpx.Response(200, json=_dictionary_payload(REVISION))
-            if path == "/v1/translations":
+            if path == "/v1/documents/translations":
                 body = json.loads(request.content)
-                translate_calls.append(body["text"])
-                return httpx.Response(200, json={
-                    "kind": "llm", "text": f"[MT:{body['text']}]", "direction": body.get("to") or "en",
-                    "dictionary_miss": False, "request_id": "tr-1",
-                })
+                translate_calls.extend(body["source"][r["start"]:r["end"]] for r in body["scope"])
+                return ds.answer(request, lambda text: f"[MT:{text}]")
             raise AssertionError(f"unexpected path: {path}")
 
         memory.add("Second line.", "乙句。", "en", prev_source="First line.", origin="human_confirmed",
@@ -3096,7 +3073,7 @@ def test_background_started_first_does_not_drop_newer_foreground(
             if path == "/v1/meta":
                 return httpx.Response(200, json=_meta_payload())
             if path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1"],
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1", "document-translation-v1"],
                                                  "request_id": "caps"})
             if path == "/v1/dictionary":
                 if state["mode"] == "bg":
@@ -3108,13 +3085,10 @@ def test_background_started_first_does_not_drop_newer_foreground(
                     await fg_release.wait()
                     return httpx.Response(200, json=_dictionary_payload(OTHER_REVISION))
                 return httpx.Response(200, json=_dictionary_payload(REVISION))
-            if path == "/v1/translations":
+            if path == "/v1/documents/translations":
                 body = json.loads(request.content)
-                translate_calls.append(body["text"])
-                return httpx.Response(200, json={
-                    "kind": "llm", "text": f"[MT:{body['text']}]", "direction": body.get("to") or "en",
-                    "dictionary_miss": False, "request_id": "tr-1",
-                })
+                translate_calls.extend(body["source"][r["start"]:r["end"]] for r in body["scope"])
+                return ds.answer(request, lambda text: f"[MT:{text}]")
             raise AssertionError(f"unexpected path: {path}")
 
         memory.add("Second line.", "乙句。", "en", prev_source="First line.", origin="human_confirmed",
@@ -3197,7 +3171,7 @@ def test_cold_start_foreground_503_rejects_late_background_identity(
             if path == "/v1/meta":
                 return httpx.Response(200, json=_meta_payload())
             if path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1"],
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1", "document-translation-v1"],
                                                  "request_id": "caps"})
             if path == "/v1/dictionary":
                 if state["fail_fg"]:
@@ -3274,7 +3248,7 @@ def test_earlier_background_503_does_not_retire_in_flight_newer_foreground(
             if path == "/v1/meta":
                 return httpx.Response(200, json=_meta_payload())
             if path == "/v1/capabilities":
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1"],
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1", "document-translation-v1"],
                                                  "request_id": "caps"})
             if path == "/v1/dictionary":
                 if state["mode"] == "bg":
@@ -3286,13 +3260,10 @@ def test_earlier_background_503_does_not_retire_in_flight_newer_foreground(
                     await fg_release.wait()
                     return httpx.Response(200, json=_dictionary_payload(OTHER_REVISION))
                 return httpx.Response(200, json=_dictionary_payload(REVISION))
-            if path == "/v1/translations":
+            if path == "/v1/documents/translations":
                 body = json.loads(request.content)
-                translate_calls.append(body["text"])
-                return httpx.Response(200, json={
-                    "kind": "llm", "text": f"[MT:{body['text']}]", "direction": body.get("to") or "en",
-                    "dictionary_miss": False, "request_id": "tr-1",
-                })
+                translate_calls.extend(body["source"][r["start"]:r["end"]] for r in body["scope"])
+                return ds.answer(request, lambda text: f"[MT:{text}]")
             raise AssertionError(f"unexpected path: {path}")
 
         memory.add("Second line.", "乙句。", "en", prev_source="First line.", origin="human_confirmed",
@@ -3379,7 +3350,7 @@ def test_foreground_waiting_on_capabilities_gets_fresh_seq_for_dictionary_and_wi
                 if state["mode"] == "fg":
                     fg_caps_started.set()
                     await fg_caps_release.wait()
-                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1"],
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["dictionary-identity-v1", "document-translation-v1"],
                                                  "request_id": "caps"})
             if path == "/v1/dictionary":
                 if state["mode"] == "bg":
@@ -3387,13 +3358,10 @@ def test_foreground_waiting_on_capabilities_gets_fresh_seq_for_dictionary_and_wi
                 if state["mode"] == "fg":
                     return httpx.Response(200, json=_dictionary_payload(OTHER_REVISION))
                 return httpx.Response(200, json=_dictionary_payload(REVISION))
-            if path == "/v1/translations":
+            if path == "/v1/documents/translations":
                 body = json.loads(request.content)
-                translate_calls.append(body["text"])
-                return httpx.Response(200, json={
-                    "kind": "llm", "text": f"[MT:{body['text']}]", "direction": body.get("to") or "en",
-                    "dictionary_miss": False, "request_id": "tr-1",
-                })
+                translate_calls.extend(body["source"][r["start"]:r["end"]] for r in body["scope"])
+                return ds.answer(request, lambda text: f"[MT:{text}]")
             raise AssertionError(f"unexpected path: {path}")
 
         memory.add("Second line.", "旧乙句。", "en", prev_source="First line.", origin="human_confirmed",

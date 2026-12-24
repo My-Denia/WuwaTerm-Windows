@@ -491,7 +491,8 @@ class ManagedClient:
             return capabilities - _MODEL_CAPABILITIES
         return capabilities
 
-    get_dictionary = _forward(ApiClient.get_dictionary)
+    # The identity probe follows capabilities on the same press.
+    get_dictionary = _forward(ApiClient.get_dictionary, restarts=False)
     lookup_terms = _forward(ApiClient.lookup_terms)
     lookup_localized_terms = _forward(ApiClient.lookup_localized_terms)
     lookup_official_collisions = _forward(ApiClient.lookup_official_collisions, restarts=False)

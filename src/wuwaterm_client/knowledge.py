@@ -8,7 +8,7 @@ Design invariants (ADR 0025):
   ``lock_eligible`` is always ``False`` and any response claiming otherwise is
   refused.
 * ``POST /v1/knowledge/query`` always pins ``mode="lexical"`` from this client.
-* Translation ``context.retrieval_mode`` accepts only ``auto``, ``lexical``,
+* Translation ``retrieval_mode`` accepts only ``auto``, ``lexical``,
   and ``off``; ``hybrid`` is rejected.
 * Every response identifies the source and carries evidence for each hit.
 """
@@ -83,6 +83,10 @@ MAX_RELATIONS_PER_HIT = 3
 MAX_PROMPT_REFERENCE_CALLS = 64
 MAX_PROMPT_REFERENCE_ITEMS = 128
 # user-memory-context-v1 bounds, aligned with Core's schemas.py:
+MAX_GLOSSARY_ID_SCALARS = 64
+MAX_GLOSSARY_NOTE_SCALARS = 160
+USER_GLOSSARY_KINDS = ("community_term", "preferred_term", "do_not_translate")
+MEMORY_REFERENCE_MATCH_KINDS = ("similar", "normalized", "masked")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _TEXT_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")

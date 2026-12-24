@@ -192,6 +192,7 @@ class TranslateView(QWidget):
         for value, label in _DIRECTION_ITEMS:
             self.direction_combo.addItem(label, value)
 
+        self.direction_combo.currentIndexChanged.connect(self._on_input_changed)
         self.translate_button = QPushButton(strings.TRANSLATE_BUTTON, self)
         self.translate_button.setObjectName("primaryButton")
         self.translate_button.clicked.connect(self._on_translate_clicked)
@@ -536,6 +537,7 @@ class TranslateView(QWidget):
         self.preview.display(text)
 
     def _on_input_changed(self) -> None:
+        self._cancel_in_flight()
         self._show_preview(None)
         if self.field_error.is_showing():
             self.field_error.clear()

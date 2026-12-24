@@ -64,6 +64,7 @@ class DocumentEditStore:
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._alignment = alignment
+        self.join_translation: int | None = None
         self._session = session
         self._editor_state_provider = editor_state_provider
         self._on_direction_changed = on_direction_changed
@@ -313,7 +314,7 @@ class DocumentEditStore:
         self._typing = None
         self._composition = None
         # Consecutive checked segments form one undo step until a person edits.
-        serial = getattr(self, "join_translation", None)
+        serial = self.join_translation
         if serial is None or serial != self.history.top_serial():
             self._record_step(before, view_state)
         return self._commit_edit(

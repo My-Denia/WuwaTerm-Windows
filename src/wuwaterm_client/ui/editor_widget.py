@@ -150,6 +150,7 @@ class LosslessEditor(QPlainTextEdit):
     focused = Signal()
     promoteRequested = Signal()
     lookupRequested = Signal(object)
+    translateRequested = Signal(bool)
 
     side = "source"
 
@@ -417,6 +418,10 @@ class LosslessEditor(QPlainTextEdit):
                 lookup_action = menu.addAction(self._lookup_label)
                 lookup_action.setEnabled(has_selection)
                 lookup_action.triggered.connect(lambda _checked=False: self.lookupRequested.emit(None))
+        if self.side == "source" and self._lookup_label:
+            if has_selection:
+                menu.addAction("翻译选区").triggered.connect(lambda: self.translateRequested.emit(False))
+            menu.addAction("重新翻译整篇").triggered.connect(lambda: self.translateRequested.emit(True))
         if self._promote_label:
             if not added_separator:
                 menu.addSeparator()

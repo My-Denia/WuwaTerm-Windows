@@ -71,7 +71,6 @@ __all__ = [
     "TRANSLATION_PROBING",
     "TRANSLATION_RESUMABLE",
     "Translation",
-    "TranslationResponse",
     "WorkbenchApiClient",
     "WorkbenchHost",
     "_features_kw",
@@ -693,7 +692,10 @@ class DocumentRunController:
 
     def invalidate_provenance_for_credential_change(self) -> None:
         self.provenance.reset_for_credential_change()
-        self.translator.cancel_provenance_probe_for_credential_change()
+        if self.translator.translating():
+            self.translator.stop_translation()
+            getattr(self.host, "show_translation_preview", lambda _: None)(None)
+            self.host.update_controls()
         self.cancel_pending()
         self.cancel_repair_preview()
         self.stop_semantic("paused" if self.semantic_running() else None)
@@ -1269,7 +1271,7 @@ class DocumentRunController:
     def resumable(self) -> Translation | None:
         return self.translator.resumable()
 
-    def resumable_partial_prefix(self) -> tuple[int, str, int, str, tuple[str, str]] | None:
+    def resumable_partial_prefix(self) -> tuple[int, int, str] | None:
         return self.translator.resumable_partial_prefix()
 
     def has_resumable_remainder(self) -> bool:

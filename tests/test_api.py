@@ -9,6 +9,7 @@ import asyncio
 import json
 
 import httpx
+import document_stream as ds
 import pytest
 
 from wuwaterm_client import errors, strings
@@ -44,11 +45,12 @@ def test_bearer_header_sent_exactly() -> None:
 
     async def handler(request: httpx.Request) -> httpx.Response:
         captured["authorization"] = request.headers.get("authorization")
-        return httpx.Response(200, json=_translation_payload())
+        return ds.answer(request, **_translation_payload())
 
     client = _client(handler, token_provider=lambda: "wtd1.abc123.supersecret")
 
     async def scenario() -> None:
+        client._capabilities = frozenset({"document-translation-v1"})
         await client.translate("test text")
         await client.aclose()
 
@@ -80,60 +82,22 @@ def test_redirects_are_not_followed_with_the_device_token(target: str) -> None:
     assert seen == [("https://test/v1/meta", "Bearer wtd1.example.secret")]
 
 
-_LONG_DOC_ANCHOR = {
-    "topic": "今州",
-    "section_path": ["卷一", "第一章"],
-    "active_entities": [],
-    "established_renderings": [
-        {"source": f"角色{index}", "target": f"Hero{index}", "authority": "auto"}
-        for index in range(8)
-    ]
-    + [{"source": "岁主", "target": "Sentinel", "authority": "human"}],
-    "entity_profiles": [{"name": "今汐", "rendering": "Jinhsi", "pronoun": "she"}],
-}
-
-
-def test_document_anchor_keeps_the_ledger_fields_for_a_capable_backend() -> None:
-    captured: dict[str, object] = {}
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        captured["body"] = json.loads(request.content)
-        return httpx.Response(200, json=_translation_payload())
-
-    client = _client(handler)
-    client._capabilities = frozenset(
-        {"translation-context-v1", "user-memory-context-v1", "long-doc-ledger-v1"}
-    )
-
-    async def scenario() -> None:
-        await client.translate("test text", context={"document_anchor": dict(_LONG_DOC_ANCHOR)})
-        await client.aclose()
-
-    asyncio.run(scenario())
-    sent = captured["body"]["context"]["document_anchor"]  # type: ignore[index]
-    assert sent["section_path"] == ["卷一", "第一章"]
-    assert "section_heading" not in sent
-    assert [
-        pair["authority"] for pair in sent["established_renderings"] if pair["source"] == "岁主"
-    ] == ["human"]
-    assert sent["entity_profiles"][0]["pronoun"] == "she"
-
-
 def test_to_param_sent_for_forced_direction() -> None:
     captured: dict[str, object] = {}
 
     async def handler(request: httpx.Request) -> httpx.Response:
         captured["body"] = json.loads(request.content)
-        return httpx.Response(200, json=_translation_payload())
+        return ds.answer(request, **_translation_payload())
 
     client = _client(handler)
 
     async def scenario() -> None:
+        client._capabilities = frozenset({"document-translation-v1"})
         await client.translate("test text", to="en")
         await client.aclose()
 
     asyncio.run(scenario())
-    assert captured["body"] == {"text": "test text", "to": "en"}
+    assert captured["body"]["to"] == "en"
 
 
 def test_to_param_omitted_for_auto_direction() -> None:
@@ -141,17 +105,18 @@ def test_to_param_omitted_for_auto_direction() -> None:
 
     async def handler(request: httpx.Request) -> httpx.Response:
         captured["body"] = json.loads(request.content)
-        return httpx.Response(200, json=_translation_payload())
+        return ds.answer(request, **_translation_payload())
 
     client = _client(handler)
 
     async def scenario() -> None:
+        client._capabilities = frozenset({"document-translation-v1"})
         await client.translate("test text", to=None)
         await client.aclose()
 
     asyncio.run(scenario())
     assert "to" not in captured["body"]
-    assert captured["body"] == {"text": "test text"}
+    assert captured["body"]["source"] == "test text"
 
 
 SERVER_ERROR_CODES = [
@@ -184,6 +149,7 @@ def test_each_stable_error_code_renders_mapped_message(
 
     async def scenario() -> ClientError:
         try:
+            client._capabilities = frozenset({"document-translation-v1"})
             await client.translate("test text")
         except ClientError as exc:
             return exc
@@ -212,6 +178,7 @@ def test_unrecognized_error_code_falls_back_to_unknown_message() -> None:
 
     async def scenario() -> ClientError:
         try:
+            client._capabilities = frozenset({"document-translation-v1"})
             await client.translate("test text")
         except ClientError as exc:
             return exc
@@ -227,11 +194,12 @@ def test_unrecognized_error_code_falls_back_to_unknown_message() -> None:
 def test_cancel_reports_cancellation_not_a_generic_error() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         await asyncio.sleep(5)
-        return httpx.Response(200, json=_translation_payload())
+        return ds.answer(request, **_translation_payload())
 
     client = _client(handler)
 
     async def scenario() -> ClientError:
+        client._capabilities = frozenset({"document-translation-v1"})
         task = asyncio.ensure_future(client.translate("test text"))
         await asyncio.sleep(0.05)
         task.cancel()
@@ -257,6 +225,7 @@ def test_connect_refused_renders_offline_message() -> None:
 
     async def scenario() -> ClientError:
         try:
+            client._capabilities = frozenset({"document-translation-v1"})
             await client.translate("test text")
         except ClientError as exc:
             return exc
@@ -277,6 +246,7 @@ def test_timeout_renders_timeout_message() -> None:
 
     async def scenario() -> ClientError:
         try:
+            client._capabilities = frozenset({"document-translation-v1"})
             await client.translate("test text")
         except ClientError as exc:
             return exc
@@ -590,12 +560,13 @@ def test_a_result_field_of_the_wrong_type_becomes_a_client_error() -> None:
     """
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=_translation_payload(text=[]))
+        return ds.answer(request, **_translation_payload(text=[]))
 
     client = _client(handler)
 
     async def scenario() -> ClientError:
         try:
+            client._capabilities = frozenset({"document-translation-v1"})
             await client.translate("x")
         except ClientError as exc:
             return exc
@@ -724,7 +695,7 @@ def test_an_absolute_url_is_refused_before_the_token_is_attached() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         seen["called"] = True
         seen["authorization"] = request.headers.get("authorization")
-        return httpx.Response(200, json=_translation_payload())
+        return ds.answer(request, **_translation_payload())
 
     client = _client(handler, token_provider=lambda: "wtd1.abc123.supersecret")
 
@@ -766,7 +737,7 @@ def test_a_url_carrying_embedded_credentials_is_refused_before_the_token() -> No
     async def handler(request: httpx.Request) -> httpx.Response:
         seen["called"] = True
         seen["authorization"] = request.headers.get("authorization")
-        return httpx.Response(200, json=_translation_payload())
+        return ds.answer(request, **_translation_payload())
 
     def token_provider() -> str:
         tokens["reads"] += 1
@@ -845,8 +816,8 @@ def test_a_base_address_with_a_path_prefix_keeps_it_on_every_route() -> None:
 
     async def handler(request: httpx.Request) -> httpx.Response:
         sent.append(str(request.url))
-        if request.url.path.endswith("/v1/translations"):
-            return httpx.Response(200, json=_translation_payload())
+        if request.url.path.endswith("/v1/documents/translations"):
+            return ds.answer(request, **_translation_payload())
         if request.url.path.endswith("/v1/terms"):
             return httpx.Response(
                 200, json={"query": "x", "matches": [], "request_id": "r"}
@@ -871,6 +842,7 @@ def test_a_base_address_with_a_path_prefix_keeps_it_on_every_route() -> None:
             token_provider=lambda: "wtd1.abc123.supersecret",
             _test_transport=httpx.MockTransport(handler),
         )
+        client._capabilities = frozenset({"document-translation-v1"})
         await client.translate("test text")
         await client.lookup_terms("x")
         await client.get_meta()
@@ -880,7 +852,7 @@ def test_a_base_address_with_a_path_prefix_keeps_it_on_every_route() -> None:
     asyncio.run(scenario("https://site.example/wuwaterm-api/"))
 
     assert sent == [
-        "https://site.example/wuwaterm-api/v1/translations",
+        "https://site.example/wuwaterm-api/v1/documents/translations",
         "https://site.example/wuwaterm-api/v1/terms?q=x",
         "https://site.example/wuwaterm-api/v1/meta",
     ] * 2, sent
@@ -903,19 +875,22 @@ def test_default_token_provider_isolates_credentials_by_origin(monkeypatch) -> N
 
     async def handler(request: httpx.Request) -> httpx.Response:
         seen_auth.append((str(request.url), request.headers.get("authorization")))
-        return httpx.Response(200, json=_translation_payload())
+        return ds.answer(request, **_translation_payload())
 
     client = ApiClient("https://a.example/wuwaterm-api", _test_transport=httpx.MockTransport(handler))
 
     async def scenario() -> str | None:
+        client._capabilities = frozenset({"document-translation-v1"})
         await client.translate("test text")
         client.update_base_url("https://c.example/wuwaterm-api")
         missing_code = None
         try:
+            client._capabilities = frozenset({"document-translation-v1"})
             await client.translate("test text")
         except ClientError as exc:
             missing_code = exc.code
         client.update_base_url("https://b.example:8443/v1root")
+        client._capabilities = frozenset({"document-translation-v1"})
         await client.translate("test text")
         await client.aclose()
         return missing_code
@@ -923,8 +898,8 @@ def test_default_token_provider_isolates_credentials_by_origin(monkeypatch) -> N
     missing_code = asyncio.run(scenario())
     assert missing_code == errors.ERROR_UNAUTHORIZED
     assert seen_auth == [
-        ("https://a.example/wuwaterm-api/v1/translations", "Bearer wtd1.serverA.token"),
-        ("https://b.example:8443/v1root/v1/translations", "Bearer wtd1.serverB.token"),
+        ("https://a.example/wuwaterm-api/v1/documents/translations", "Bearer wtd1.serverA.token"),
+        ("https://b.example:8443/v1root/v1/documents/translations", "Bearer wtd1.serverB.token"),
     ]
 
 
@@ -1216,161 +1191,3 @@ def test_official_collisions_map_target_direction_to_source_and_project_hits() -
     }
     # A reply on the wrong side is not a collision answer for this request.
     assert refusal.code == ERROR_UNKNOWN
-
-
-def test_translation_negotiates_long_text_and_restores_only_verified_boundaries() -> None:
-    bodies = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/capabilities":
-            return httpx.Response(200, json={
-                "api_version": "v1", "request_id": "caps",
-                "capabilities": ["long-text-translation-v1", "protected-translation-v1"],
-            })
-        body = json.loads(request.content)
-        bodies.append(body)
-        if "protected" in body:
-            return httpx.Response(200, json=_translation_payload(
-                protected_used=True, translated_segments=["Hello ", "!"],
-            ))
-        return httpx.Response(200, json=_translation_payload())
-
-    async def exercise() -> None:
-        client = _client(handler)
-        try:
-            await client.translate("你好{name}！")
-            await client.get_capabilities()
-            await client.translate("文" * 2001)
-            await client.translate("文" * 2001 + "{0}")
-            await client.translate("字{0}" * 257)
-            result = await client.translate("你好{name}！")
-            assert result.text == "Hello {name}!"
-            with pytest.raises(ClientError):
-                await client.translate("<b>你好</b>")
-        finally:
-            await client.aclose()
-
-    asyncio.run(exercise())
-    assert bodies[0] == {"text": "你好{name}！"}
-    assert bodies[1] == {"text": "文" * 2001, "allow_long_text": True}
-    assert bodies[2] == {"text": "文" * 2001 + "{0}", "allow_long_text": True}
-    assert bodies[3] == {"text": "字{0}" * 257}
-    assert bodies[4] == {"protected": {"visible_segments": ["你好", "！"], "structures": [{}]}}
-
-
-def test_stream_preserves_unicode_separators_across_chunks() -> None:
-    text = "潮\u2028声\u2029回\u0085响"
-    segment = {"start": 0, "end": 1, "text": text, "preview": True}
-    events = (
-        ": keepalive\r\nevent: segment\r\ndata: " + json.dumps(segment, ensure_ascii=False)
-        + "\r\n\r\nevent: complete\ndata: "
-        + json.dumps(_translation_payload(text=text), ensure_ascii=False) + "\r\r"
-    )
-
-    class Chunks(httpx.AsyncByteStream):
-        async def __aiter__(self):
-            for byte in events.encode():
-                yield bytes([byte])
-
-    async def scenario():
-        client = _client(lambda request: httpx.Response(200, stream=Chunks()))
-        client._capabilities = frozenset({"translation-stream-v1"})
-        previews = []
-        try:
-            result = await client.translate("潮", on_preview=lambda *args: previews.append(args))
-            assert result.text == text
-            assert previews == [(0, 1, text)]
-        finally:
-            await client.aclose()
-
-    asyncio.run(scenario())
-
-
-def test_missing_stream_route_disables_streaming_without_replaying_broken_streams() -> None:
-    paths = []
-
-    def handler(request):
-        paths.append(request.url.path)
-        if request.url.path == "/v1/translations":
-            return httpx.Response(200, json=_translation_payload())
-        if len(paths) == 1:
-            return httpx.Response(200, text=": keepalive\n\n")
-        return httpx.Response(404)
-
-    async def scenario():
-        client = _client(handler)
-        client._capabilities = frozenset({"translation-stream-v1", "translation-context-v1"})
-        try:
-            async def run():
-                return await client.translate("潮", on_preview=lambda *args: pytest.fail("unexpected preview"))
-
-            with pytest.raises(ClientError) as exc:
-                await run()
-            assert exc.value.code == errors.ERROR_OFFLINE
-            assert (await run()).text == "Rover"
-            assert client.capabilities == {"translation-context-v1"}
-            assert (await run()).text == "Rover"
-            assert paths == ["/v1/translations/stream"] * 2 + ["/v1/translations"] * 2
-        finally:
-            await client.aclose()
-
-    asyncio.run(scenario())
-
-
-def test_stream_terminal_only_and_no_replay_after_preview() -> None:
-    paths, previews = [], []
-    segment = {"start": 0, "end": 2, "text": "draft", "preview": True}
-
-    def handler(request):
-        paths.append(request.url.path)
-        if request.url.path == "/v1/translations":
-            return httpx.Response(200, json=_translation_payload())
-        events = ": keepalive\n\nevent: segment\ndata: " + json.dumps(segment) + "\n\n"
-        if len(paths) == 2:
-            events += "event: complete\ndata: " + json.dumps(_translation_payload()) + "\n\n"
-        return httpx.Response(200, text=events)
-
-    async def scenario():
-        client = _client(handler)
-        try:
-            async def run():
-                return await client.translate("🌊潮", on_preview=lambda *args: previews.append(args))
-
-            assert (await run()).text == "Rover"
-            assert not previews
-            client._capabilities = frozenset({"translation-stream-v1"})
-            assert (await run()).text == "Rover"
-            with pytest.raises(ClientError):
-                await run()
-            assert previews == [(0, 2, "draft")] * 2
-            assert paths == ["/v1/translations"] + ["/v1/translations/stream"] * 2
-        finally:
-            await client.aclose()
-
-    asyncio.run(scenario())
-
-
-def test_stream_accepts_zero_length_protected_noop() -> None:
-    def handler(request):
-        assert request.url.path == "/v1/translations/stream"
-        segment = {"start": 0, "end": 0, "text": "", "kind": "noop", "preview": True}
-        complete = _translation_payload(
-            kind="noop", text="", protected_used=True, translated_segments=["", ""],
-        )
-        return httpx.Response(200, text=(
-            f"event: segment\ndata: {json.dumps(segment)}\n\n"
-            f"event: complete\ndata: {json.dumps(complete)}\n\n"
-        ))
-
-    async def scenario():
-        client = _client(handler)
-        client._capabilities = frozenset({"translation-stream-v1", "protected-translation-v1"})
-        previews = []
-        try:
-            result = await client.translate("{0}", on_preview=lambda *args: previews.append(args))
-            assert previews == [(0, 0, "")]
-            assert result.text == "{0}"
-        finally:
-            await client.aclose()
-
-    asyncio.run(scenario())

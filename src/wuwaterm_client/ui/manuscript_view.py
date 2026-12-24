@@ -433,6 +433,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.source_edit.setPlaceholderText(strings.MANUSCRIPT_SOURCE_PLACEHOLDER)
         self.target_edit.setPlaceholderText(strings.MANUSCRIPT_TARGET_PLACEHOLDER)
         self.target_edit.side = "target"
+        self.source_edit.translateRequested.connect(self._translate_range)
         for editor in (self.source_edit, self.target_edit):
             editor.setMinimumHeight(36)
             editor.setMinimumWidth(80)
@@ -3925,6 +3926,17 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.preview.display(None)
             self._controller.start_translation()
 
+    def _translate_range(self, whole: bool) -> None:
+        if not self._translate_ready():
+            return
+        start, end = 0, len(self._payload["source"])
+        if not whole:
+            cursor = self.source_edit.textCursor()
+            start = self.source_edit.raw_offset_at_position(cursor.selectionStart())
+            end = self.source_edit.raw_offset_at_position(cursor.selectionEnd())
+        self.preview.display(None)
+        self._controller.translator.translate_range(start, end)
+
     def _translate_segment(self) -> None:
         """Translate the selected untranslated segment or re-translate a ready one."""
         if not self._input_ready() or not self._translate_ready():
@@ -4476,6 +4488,24 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._consistency_feedback = ""
 
     def retry_official_collision_check(self, source: str | None = None) -> None:
+        if getattr(self._api_client, "core_down", False):
+            client = self._api_client
+
+            async def reconnect():
+                try:
+                    await client.get_capabilities()
+                except ClientError as exc:
+                    self.status_label.setText(exc.message)
+                    return
+                finally:
+                    if self._official_collision_task is asyncio.current_task():
+                        self._official_collision_task = None
+                if self._api_client is client and not client.core_down:
+                    self.retry_official_collision_check(source)
+
+            if self._official_collision_task is None:
+                self._official_collision_task = asyncio.create_task(reconnect())
+            return
         ready, _ = self._sync_official_collision_state()
         if ready:
             if source is None:
@@ -6487,6 +6517,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.documentLeaving.emit()
         self._clear_transient_views()
         self._document_token += 1
+        self._controller.translator.receipts.clear()
         self._active_consistency_preview = None
         self._last_applied_review_segments = ()
         self._last_applied_revision = None

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
+import document_stream as ds
 import pytest
 
 pytest.importorskip("PySide6")
@@ -745,18 +746,16 @@ def test_busy_dictionary_keeps_retry_visible_and_adopts_only_complete_peer_updat
                     return httpx.Response(503)
                 if request.url.path == "/v1/terms":
                     return httpx.Response(200, json={"query": "漂泊者", "matches": [], "request_id": "lookup"})
-                assert request.url.path == "/v1/translations"
+                assert request.url.path == "/v1/documents/translations"
                 started.set()
                 await release.wait()
-                return httpx.Response(200, json={
-                    "kind": "exact", "text": "Rover", "direction": "en",
-                    "dictionary_miss": False, "request_id": "translation",
-                })
+                return ds.answer(request, "Rover", kind="exact", request_id="translation")
 
             await window.api_client.start()
             previous = managed_core.client
             managed_core.client = ApiClient("https://example.invalid", token_provider=lambda: "test",
                                             _test_transport=httpx.MockTransport(handle))
+            managed_core.client._capabilities = frozenset({"document-translation-v1"})
             translation = asyncio.create_task(window.api_client.translate("漂泊者"))
             try:
                 await asyncio.wait_for(started.wait(), timeout=2)
@@ -1229,7 +1228,7 @@ def test_local_only_onboarding_persists_mirror_and_guides_gentle_settings_on_llm
         async def caps():
             return frozenset({"structure-check-v1"})
 
-        monkeypatch.setattr(window.api_client, "translate", fail_translate)
+        monkeypatch.setattr(window.api_client, "translate_document", fail_translate)
         monkeypatch.setattr(window.api_client, "get_capabilities", caps)
         monkeypatch.setattr(window.manuscript_view, "confirm_discard", lambda: True)
         window.manuscript_view.source_edit.insertPlainText("这是一段需要模型翻译的句子。")
@@ -1247,7 +1246,7 @@ def test_local_only_onboarding_persists_mirror_and_guides_gentle_settings_on_llm
             target="",
             count=len(pieces),
         )
-        asyncio.run(runner.run_translation(tr_run, None, tr_run.source, pieces))
+        asyncio.run(runner.run_translation(tr_run))
         assert window.manuscript_view.llm_hint_banner.is_showing() is True
         assert (
             window.manuscript_view.llm_hint_banner.message_text
@@ -1532,6 +1531,7 @@ def _client_with_a_loaded_model(tmp_path, managed_core, monkeypatch, handler) ->
     monkeypatch.setattr(managed_client, "_model_settings", lambda config: {"model": config.llm_model})
     managed_core.client = ApiClient("https://example.invalid", token_provider=lambda: "t",
                                     _test_transport=httpx.MockTransport(handler))
+    managed_core.client._capabilities = frozenset({"document-translation-v1"})
     managed_core.data_status = _READY
     client = ManagedClient(ClientConfig(), ManagedDictionary(data_dir=tmp_path))
     client._applied, client._configured = 0, True
@@ -1549,8 +1549,7 @@ def test_a_request_after_a_model_save_waits_for_the_switch(tmp_path, managed_cor
             sent.append(model)
             reached.set()
             await release.wait()
-            return httpx.Response(200, json={"text": "ok", "kind": "llm", "direction": "en",
-                                             "dictionary_miss": False, "request_id": "r"})
+            return ds.answer(request, "ok")
 
         async def switch(**fields):
             nonlocal model
