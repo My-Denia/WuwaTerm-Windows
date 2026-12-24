@@ -466,6 +466,19 @@ def _paragraphs(text):
     return [m.span() for m in re.finditer(r"[^\r\n]+(?:\r?\n(?![^\S\n]*\n)[^\r\n]+)*", text) if m[0].strip()]
 
 
+def _paired(gap, written):
+    """Cut a gap of the source and its hand-written translation the same way."""
+    if not re.search(r"\n[^\S\n]*\n", gap):
+        return _rows(gap), _rows(written)
+    source = _paragraphs(gap)
+    if (re.search(r"\n[^\S\n]*\n", written)
+            or all(not re.search(r"[\r\n]", gap[a:b]) for a, b in source)):
+        return source, _paragraphs(written)
+    # Paragraphs of several lines: a translation without a blank line is one of them.
+    rows = _rows(written)
+    return source, [(rows[0][0], rows[-1][1])] if rows else []
+
+
 @dataclass(slots=True)
 class _Block:
     start: int
@@ -808,7 +821,7 @@ def _plan(doc):
         fills = manual[bisect_left(manual, (lo,)):bisect_left(manual, (hi,))]
         if fills:
             x, y = fills[0][0], fills[-1][1]
-            source, written = _paragraphs(s[a:b]), _paragraphs(t[x:y])
+            source, written = _paired(s[a:b], t[x:y])
             if (block.cleared and block.vacant and len(written) < len(source)
                     or any(t[r:l].strip() for (_, r, _), (l, _, _) in zip(fills, fills[1:]))):
                 warn(a, b, "ambiguous")
