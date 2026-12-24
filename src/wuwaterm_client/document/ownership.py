@@ -140,12 +140,14 @@ def _pieces(text, keys=(), original=False, mixed=False):
                  for m in re.finditer(r"\S+|[^\S\r\n]+|[\r\n]+", text))
 
 
-def _pair(source, target, baseline=None, refs=(), human=False, typed=False):
-    """Pieces of one new unit. Only hand-written translation is not original."""
+def _pair(source, target, baseline=None, refs=(), human=False, typed=False, drafted=True):
+    """Pieces of one new unit. Only hand-written translation is not original.
+    ``drafted``: a model wrote ``target``; texts merely read from a file do not
+    say who did, so their owners carry no draft to be written over."""
     baseline = target if baseline is None and not human else baseline
     if source.strip() and target.strip() and not re.search(r"[\r\n]", source + target):
         unit = Unit(source, target, baseline, tuple(refs), human, (1, 1))
-        key = (Owner(unit, source.strip(), target.strip(), baseline),)
+        key = (Owner(unit, source.strip(), target.strip(), baseline if drafted else None),)
         if not re.search(r"\s", source + target):
             return (Piece(source, key, True),), (Piece(target, key, not typed),)
         return _pieces(source, key, True), _pieces(target, key, not typed)
@@ -154,11 +156,12 @@ def _pair(source, target, baseline=None, refs=(), human=False, typed=False):
     if not src or not tgt:
         raise ValueError("a pair needs text on both sides")
     if len(src) != len(tgt):
-        key = (Owner(unit, source.strip(), target.strip(), baseline),)
+        key = (Owner(unit, source.strip(), target.strip(), baseline if drafted else None),)
         return _pieces(source, key, True), _pieces(target, key, not typed)
     first, second = [], []
     for i, ((a, b), (x, y)) in enumerate(zip(src, tgt)):
-        key = (Owner(unit, source[a:b], target[x:y], baseline[slice(*base[i])] if len(base) == len(src) else None),)
+        said = baseline[slice(*base[i])] if drafted and len(base) == len(src) else None
+        key = (Owner(unit, source[a:b], target[x:y], said),)
         first.extend(_pieces(source[src[i - 1][1] if i else 0:b], key, True))
         second.extend(_pieces(target[tgt[i - 1][1] if i else 0:y], key, not typed))
     return tuple(first) + _pieces(source[b:]), tuple(second) + _pieces(target[y:])
@@ -283,7 +286,7 @@ class Document:
                            and not any(re.search(r"[\r\n]", source[a:b]) for a, b in src))
         units = []
         for a, b, x, y in pairs:
-            unit = dict(start=a, end=b, left=x, right=y)
+            unit = dict(start=a, end=b, left=x, right=y, drafted=False)
             if any(l < y and x < r for l, r in confirmed):
                 unit.update(human=True, baseline=target[x:y])
             units.append(unit)
@@ -301,7 +304,8 @@ class Document:
             src.extend(_pieces(source[a:b]))
             tgt.extend(_pieces(target[x:y], original=True))
             a, x = unit["end"], unit["right"]
-            first, second = _pair(source[b:a], target[y:x], unit.get("baseline"), unit.get("refs", ()), unit.get("human", False))
+            first, second = _pair(source[b:a], target[y:x], unit.get("baseline"), unit.get("refs", ()),
+                                  unit.get("human", False), drafted=unit.get("drafted", True))
             src.extend(first)
             tgt.extend(second)
         return cls(source, target, tuple(src) + _pieces(source[a:]), tuple(tgt) + _pieces(target[x:], original=True))
@@ -598,6 +602,7 @@ class Slot(NamedTuple):
     at: int
     before: tuple[int, int] | None
     after: tuple[int, int] | None
+    replace: tuple[int, int] | None = None  # the old translation of changed source
 
 
 class Notice(NamedTuple):
@@ -613,6 +618,7 @@ class Notice(NamedTuple):
             "kept": "按现有译文处理，请核对。", "mixed": "混有未译内容，请选中重译。",
             "manual": "按你写的译文处理，请核对。", "order": "请按原文顺序移动译文。",
             "rewrite": "原文已改写，译文还是旧的，要重译请选中。",
+            "changed": "原文改过了，继续翻译会重译。",
             "ambiguous": "请补全或删去对应译文。", "mismatch": "两侧行数和翻译时不一样，请核对，要重译请选中。",
             "blocked": "没有安全落点，请选中相邻段一起重译。"}[self.kind]
 
@@ -654,6 +660,87 @@ class _Block:
     changed: bool = False
     vacant: bool = False
     cleared: bool = False
+    stale: tuple | None = None  # the translation to write over, of changed source
+
+
+def _words(text):
+    """What a text says, spacing and line breaks aside."""
+    return "".join(text.split())
+
+
+def _stands(text, at, words, step):
+    """Whether ``words`` read from ``at`` on (``step`` 1) or up to it (-1)."""
+    for c in words[::step]:
+        while 0 <= at - (step < 0) < len(text) and text[at - (step < 0)].isspace():
+            at += step
+        if not 0 <= at - (step < 0) < len(text) or text[at - (step < 0)] != c:
+            return False
+        at += step
+    return True
+
+
+def _changed(doc, translated):
+    """(a, b, owners) of each stretch of source that no longer says what its
+    translation was written from, in order. Owners whose text interleaves or is
+    shared are one stretch. ``translated``: the owners found on the target."""
+    lists, held, spans = {}, None, None  # id(owner list) -> (owners, its stretches)
+    for a, b, p in _ranges(doc.src):
+        if p.owners is not held:
+            held = p.owners
+            spans = lists.setdefault(id(held), (held, []))[1] if held else None
+        if spans is not None:
+            spans.append((a, b))
+    s, found = doc.source, {}  # owner -> the lists it is on
+    for owners, stretches in lists.values():
+        for k in owners:
+            if k in translated:
+                found.setdefault(k, []).append(stretches)
+    read, groups, odd = {}, [], set()
+    for k, on in found.items():
+        a, b = min(x[0][0] for x in on), max(x[-1][1] for x in on)
+        groups.append((a, b, k))
+        if len(on) == 1 and len(on[0]) == 1 and s.startswith(k.source, a) and b - a == len(k.source):
+            continue
+        for x in on:  # a list shared by thousands of owners is read once
+            if id(x) not in read:
+                read[id(x)] = "".join(_words(s[u:v]) for u, v in x)
+        now, then = "".join(read[id(x)] for x in on), _words(k.source)
+        if (now != then
+                # Another translation took over part of it, which is still beside this one.
+                and not (len(now) < len(then) and (_stands(s, a, then, 1) or _stands(s, b, then, -1)))
+                # Whole lines moved elsewhere say what they said.
+                and not (len(now) == len(then)
+                         and sorted(_words(s[u:v]) for x in on for u, v in x)
+                         == sorted(filter(None, map(_words, _NEWLINE.split(k.source)))))):
+            odd.add(k)
+    if not odd:
+        return []
+    joined = []
+    for a, b, k in sorted(groups, key=itemgetter(0, 1)):
+        if joined and a < joined[-1][1]:
+            joined[-1][1] = max(joined[-1][1], b)
+            joined[-1][2].append(k)
+        else:
+            joined.append([a, b, [k]])
+    return [(a, b, keys) for a, b, keys in joined
+            # Several run onto one line still say, in order, what each said.
+            if not odd.isdisjoint(keys) and _words(s[a:b]) != "".join(_words(k.source) for k in keys)]
+
+
+def _drafted(owners):
+    """Whether a model wrote all their translation and a person chose none of it."""
+    return all(k.baseline is not None and not k.unit.human for k in owners)
+
+
+def _replaceable(doc, changed):
+    """(a, b, owners, (x, y)) for those of ``changed`` whose translation still is
+    what a model wrote: only there may a new one be written over it."""
+    if not changed:
+        return []
+    spans = translations_of(doc, [(a, b) for a, b, _ in changed])
+    return [(a, b, owners, span) for (a, b, owners), span in zip(changed, spans)
+            if span and _drafted(owners)
+            and _words(doc.target[slice(*span)]) == "".join(_words(k.baseline) for k in owners)]
 
 
 def _gather(spans, more):
@@ -662,7 +749,8 @@ def _gather(spans, more):
         spans[key] = (spans[key][0] if key in spans else a, b)
 
 
-def _blocks(doc, warn):
+def _blocks(doc, warn, replaced=()):
+    """``replaced``: what ``_replaceable`` found, each a block of its own."""
     layout = doc.source.replace("\r", "\n")
     live = _keys(doc.src)
     targets, manual, blocks = {}, [], []
@@ -694,12 +782,24 @@ def _blocks(doc, warn):
                       if live.isdisjoint(p.owners) and not revised.isdisjoint(p.owners))
         manual.sort()
     high, seen, before = -1, set(), {}
-    originals, rewritten = set(), {}
+    upcoming = iter(replaced)
+    redo = next(upcoming, None)
     held, reach = None, None  # as above: the list of the range before, and where it now ends
     def stretch():
         for k in before if reach is not None else ():
             blocks[-1].keys[k] = (blocks[-1].keys[k][0], reach)
     for a, b, p in _ranges(doc.src):
+        while redo and a >= redo[1]:
+            redo = next(upcoming, None)
+        if redo and a >= redo[0]:
+            lo, hi, owners, over = redo
+            if not (blocks and blocks[-1].stale == over):
+                stretch()
+                held, reach, before = None, None, {}
+                seen.update(owners)
+                high = max(high, over[0])
+                blocks.append(_Block(lo, hi, dict.fromkeys(owners, (lo, hi)), *over, changed=True, stale=over))
+            continue
         again = p.owners is held
         if not again:
             stretch()
@@ -715,11 +815,6 @@ def _blocks(doc, warn):
             prev.cleared |= bool(p.owners)
             prev.vacant |= not p.owners
             continue
-        line = layout.rfind("\n", 0, a) + 1
-        if p.original:
-            originals.add(line)
-        else:
-            rewritten[line] = b
         changed = not p.original or p.mixed
         for k in () if again else keys:
             if k not in seen:
@@ -743,7 +838,8 @@ def _blocks(doc, warn):
         x, y, _ = targets[key]
         if len(keys) > 1:
             x, y = min(targets[k][0] for k in keys), max(targets[k][1] for k in keys)
-        if prev and prev.keys and (key.unit is next(iter(prev.keys)).unit or x < prev.right and y > prev.left
+        if prev and prev.keys and not prev.stale and (
+                key.unit is next(iter(prev.keys)).unit or x < prev.right and y > prev.left
                 or x >= prev.right and "\n" in layout[prev.end:a] and not _break(doc.target[prev.right:x])):
             prev.end, prev.left, prev.right = b, min(x, prev.left), max(y, prev.right)
             _gather(prev.keys, keys)
@@ -751,14 +847,12 @@ def _blocks(doc, warn):
         else:
             blocks.append(_Block(a, b, keys, x, y, changed))
     stretch()
-    for a, b in rewritten.items():
-        if a not in originals:
-            warn(a, b, "rewrite")
     # A single translation spanning a gap belongs to its first block.
     for i, gap in enumerate(blocks[1:-1], 1):
         if not gap.keys:
             left, right = blocks[i - 1], blocks[i + 1]
-            if left.right == right.left and "\n" in layout[left.end:right.start]:
+            if (left.right == right.left and "\n" in layout[left.end:right.start]
+                    and not (left.stale or right.stale)):
                 left.right, left.changed = right.right, True
                 _gather(left.keys, right.keys)
     return blocks, targets, manual
@@ -826,10 +920,14 @@ def untranslated_spans(doc: Document) -> list[tuple[int, int]]:
 
 
 def untranslated(doc: Document) -> bool:
-    """Cheap enough for every keystroke: some source text has no translation left."""
+    """Cheap enough for every keystroke: some source text has no translation
+    left, or says something else than the model's translation was written from."""
     if any(run.loose for run in doc.src.runs):
         return True
-    return not _keys(doc.src) <= _keys(doc.tgt)
+    translated = _keys(doc.tgt)
+    if not _keys(doc.src) <= translated:
+        return True
+    return bool(_replaceable(doc, _changed(doc, translated)))
 
 
 def translation_of(doc: Document, a, b):
@@ -969,10 +1067,12 @@ def realign(doc: Document, alignments) -> Document:
         typed = any(left < y and x < right for left, right in hand)
         human = typed or any(row["origin"] == "human" for row in rows)
         # What the machine had, so that only what the user changed stays claimed.
+        drafted = all(key.baseline is not None
+                      for k, _ in old if k.left < y and x < k.right for key in k.keys)
         before = (row.get("baseline") if row["origin"] == "human" else row["target"] for row in rows)
         refs = tuple(dict.fromkeys(tuple(sorted(ref.items())) for row in rows for ref in row.get("refs", ())))
         first, second = _pair(doc.source[a:b], doc.target[x:y], "\n".join(v for v in before if v) or None,
-                              tuple(map(dict, refs)), human, typed)
+                              tuple(map(dict, refs)), human, typed, drafted)
         doc = replace(doc, src=_bind(doc.src, [(a, b, first)]), tgt=_bind(doc.tgt, [(x, y, second)]))
     # The user has said what belongs to what: stop re-inferring it on every press.
     return replace(doc, uncertain=False) if alignments else doc
@@ -1008,19 +1108,37 @@ def _plan(doc):
         if breaks is None:
             breaks = [m.start() for m in _NEWLINE.finditer(s)]
         start = bisect_left(breaks, a) + 1
-        if kind == "rewrite" and notices and notices[-1].kind == kind and notices[-1].last + 1 == start:
+        if kind in ("rewrite", "changed") and notices and notices[-1].kind == kind and notices[-1].last + 1 == start:
             start = notices.pop().first
         notices.append(Notice(kind, start, bisect_left(breaks, max(a, b - 1)) + 1))
 
     for side in ("source", "target"):
         doc = _recover(doc, side)
-    blocks, targets, manual = _blocks(doc, warn)
+    changed = _changed(doc, _keys(doc.tgt))
+    replaced = _replaceable(doc, changed)
+    blocks, targets, manual = _blocks(doc, warn, replaced)
+    redone = {a for a, *_ in replaced}
+    for a, b, _ in changed:
+        warn(a, b, "changed" if a in redone else "rewrite")
     used = set()
     patches, translations = [], []
     for i, block in enumerate(blocks):
         a, b = block.start, block.end
         prev = blocks[i - 1] if i else None
         nxt = blocks[i + 1] if i + 1 < len(blocks) else None
+
+        def opening():  # where a slot for [a, b) may start
+            if not prev:
+                return 0
+            line = max(s.rfind("\n", 0, a), s.rfind("\r", 0, a)) + 1
+            return max(line, done[-1]["end"] if done else prev.end, pending[-1].end if pending else 0)
+
+        if block.stale:
+            used.update(block.keys)
+            pending.append(Slot(opening(), b if nxt else len(s), block.stale[0],
+                                (prev.end, prev.right) if prev else None,
+                                (nxt.start, nxt.left) if nxt else None, block.stale))
+            continue
         if block.keys:
             if used.isdisjoint(block.keys):
                 done.append(_done(block, targets, s, t, warn, max(done[-1]["end"] if done else 0, pending[-1].end if pending else 0)))
@@ -1044,7 +1162,7 @@ def _plan(doc):
                 written, source = [(0, y - x)], [(0, b - a)]
             for (u, v), (l, r) in zip(source, written):
                 typed = any(hand and i < x + r and x + l < j for i, j, hand in fills)
-                first, second = _pair(s[a + u:a + v], t[x + l:x + r], human=typed, typed=typed)
+                first, second = _pair(s[a + u:a + v], t[x + l:x + r], human=typed, typed=typed, drafted=False)
                 patches.append((a + u, a + v, first))
                 translations.append((x + l, x + r, second))
             continue
@@ -1055,12 +1173,10 @@ def _plan(doc):
                 at -= len(sep)
         elif t[at:hi].strip():
             at = hi
-        line = max(s.rfind("\n", 0, a), s.rfind("\r", 0, a)) + 1
-        pending.append(Slot(max(line, done[-1]["end"] if done else prev.end) if prev else 0,
-                            b if nxt else len(s), at, (prev.end, prev.right) if prev else None,
+        pending.append(Slot(opening(), b if nxt else len(s), at, (prev.end, prev.right) if prev else None,
                             (nxt.start, nxt.left) if nxt else None))
     # Lines already called rewritten need no second sentence about their counts.
-    covered = sorted((n.first, n.last) for n in notices if n.kind == "rewrite")
+    covered = sorted((n.first, n.last) for n in notices if n.kind in ("rewrite", "changed"))
     def said(n):
         i = bisect_left(covered, (n.first + 1,)) - 1
         return i >= 0 and n.last <= covered[i][1]
@@ -1130,6 +1246,12 @@ def mark(result: Plan, request) -> Document:
 
 def land(doc: Document, request, sent: str, start: int, end: int, text: str, refs=()) -> Document | None:
     """Check the live slot after composition ends. A stale answer returns None."""
+    landed = land_over(doc, request, sent, start, end, text, refs)
+    return landed and landed[0]
+
+
+def land_over(doc: Document, request, sent: str, start: int, end: int, text: str, refs=()):
+    """``land``: (the document, the translation range written over or None)."""
     if request is None or not 0 <= start < end <= len(sent):
         return None
     pos, offset = 0, start
@@ -1152,6 +1274,8 @@ def land(doc: Document, request, sent: str, start: int, end: int, text: str, ref
     result = plan(doc)
     for slot in result.pending:
         if slot.start <= a < b <= slot.end and text.strip():
+            if slot.replace:
+                return replace_pair(doc, a, b, *slot.replace, text, refs), slot.replace
             raw = doc.source[a:b]
             x = slot.at
             before = doc.source[slot.before[0]:a] if slot.before else ""
@@ -1199,5 +1323,5 @@ def land(doc: Document, request, sent: str, start: int, end: int, text: str, ref
             new = _pieces(prefix) + second + _pieces(suffix)
             return replace(doc, src=_bind(doc.src, [(a, b, first)]),
                            target=doc.target[:x] + prefix + text + suffix + doc.target[x:],
-                           tgt=_bind(doc.tgt, [(x, x, new)]))
+                           tgt=_bind(doc.tgt, [(x, x, new)])), None
     return None

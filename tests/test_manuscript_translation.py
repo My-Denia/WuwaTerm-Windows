@@ -1116,7 +1116,7 @@ def test_a_recovered_draft_knows_which_line_translates_which(qapp, tmp_path, rea
     asyncio.run(scenario())
 
 
-def test_a_pasted_source_flags_the_changed_line_and_translates_only_the_added_one(qapp) -> None:
+def test_a_pasted_source_translates_the_changed_line_again_and_the_added_one(qapp) -> None:
     async def scenario():
         transport, view = await translated_view(THREE)
         before = len(transport.sent)
@@ -1124,16 +1124,16 @@ def test_a_pasted_source_flags_the_changed_line_and_translates_only_the_added_on
         view.paste_as("source")
         view._translate()
         await settle(view)
-        assert [item["text"] for item in transport.sent[before:]] == ["丁段。"]
-        assert "第 3 行：原文已改写" in view.status_label.text()
-        assert "第 1 行" not in view.status_label.text() and "第 5 行" not in view.status_label.text()
+        assert [item["text"] for item in transport.sent[before:]] == ["改过的段。", "丁段。"]
+        assert "[改过的段。]" in view._payload["target"] and "[乙段。]" not in view._payload["target"]
+        assert "原文" not in view.status_label.text()  # it was translated again: nothing left to say
         view.close()
 
     asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("pasted", ["New one.\nNew two. ", "New one. New two. "])
-def test_sentences_pasted_across_two_lines_are_not_passed_over_in_silence(qapp, pasted) -> None:
+def test_sentences_pasted_across_two_lines_are_translated_again(qapp, pasted) -> None:
     async def scenario():
         source = "Alpha one. Alpha two.\nBeta one. Beta two."
         _, view = await translated_view(source)
@@ -1143,7 +1143,8 @@ def test_sentences_pasted_across_two_lines_are_not_passed_over_in_silence(qapp, 
         cursor.insertText(pasted)
         view._translate()
         await settle(view)
-        assert "原文已改写" in view.status_label.text()
+        target = view._payload["target"]
+        assert "New two." in target and "Alpha two." not in target and "Beta one." not in target
         view.close()
 
     asyncio.run(scenario())

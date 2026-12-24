@@ -21,12 +21,14 @@ def dumps(state):
     return json.dumps(state, ensure_ascii=False, separators=(",", ":"))
 
 
-def assert_no_deleted_text(state):
-    """A file holds no source or translation text except where it stands."""
+def assert_no_deleted_text(state, document):
+    """A file holds no source or translation text that the document does not say."""
     assert state["removed_source"] == state["removed_target"] == []
-    texts = [value for unit in state["units"] for value in unit[:2]]
-    texts += [value for owner in state["owners"] if type(owner) is list for value in owner[1:3]]
-    assert not [value for value in texts if type(value) is str]
+    for side, body in enumerate((document.source, document.target)):
+        texts = [unit[side] for unit in state["units"]]
+        texts += [owner[side + 1] for owner in state["owners"] if type(owner) is list]
+        said = "".join(body.split())
+        assert all("".join(value.split()) in said for value in texts if type(value) is str)
 
 
 @pytest.mark.parametrize("case", CONTRACT["cases"], ids=lambda case: case["name"])
@@ -46,7 +48,7 @@ def test_state_is_written_and_read_back(case):
             assert dumps(autosaved) == case.get("reopened", expected)
             again = decode(autosaved, d.source, d.target)[0]
             assert dumps(encode(again, flag, draft=False)) == expected
-            assert_no_deleted_text(json.loads(expected))
+            assert_no_deleted_text(json.loads(expected), d)
 
 
 @pytest.mark.parametrize("case", CONTRACT["rejected"], ids=lambda case: case["name"])

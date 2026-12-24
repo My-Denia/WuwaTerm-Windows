@@ -27,6 +27,7 @@ from ..document.ownership import (
     edit as edit_ownership,
     kept_notices,
     land,
+    land_over,
     mark,
     plan,
     replace_pair,
@@ -194,6 +195,7 @@ class TranslationRunner:
 
         self._capabilities: frozenset[str] = frozenset()
         self.translate_generation = 0
+        self._remainder: tuple[Any, bool] = (None, False)  # the last document asked about
         self.translate_task: asyncio.Task | None = None
         self.provenance_task: asyncio.Task | None = None
         self.translate_state = TRANSLATION_IDLE
@@ -238,7 +240,11 @@ class TranslationRunner:
         if blank(payload["source"]) or blank(payload["target"]):
             return False
         ownership = self._edits.ownership
-        return not ownership.uncertain and untranslated(ownership)
+        if ownership.uncertain:
+            return False
+        if self._remainder[0] is not ownership:  # asked twice a keystroke; a Document never changes
+            self._remainder = (ownership, untranslated(ownership))
+        return self._remainder[1]
 
     def withdraw_translation_offer(self) -> str | None:
         if self.translate_state in TRANSLATION_RESUMABLE and self.resumable() is None:
@@ -484,7 +490,8 @@ class TranslationRunner:
             if whole and not blank(target):
                 return False, 0
             waiting = {(cs, ce) for cs, ce in cores
-                       if cs < ce and any(slot.start <= cs and ce <= slot.end for slot in planned.pending)}
+                       if cs < ce and any(slot.start <= cs and ce <= slot.end and not slot.replace
+                                          for slot in planned.pending)}
             if not waiting:
                 return False, 0
             # All of them: a match in context is judged by the neighbours too.
@@ -1028,9 +1035,11 @@ class TranslationRunner:
         if run.spot is None or run.spot[0] != key:
             ownership = self._edits.ownership
             base = _landing_base(ownership)
-            probe = land(base, run.mark, run.source, a, b, sent)
+            probe, over = land_over(base, run.mark, run.source, a, b, sent) or (None, None)
             spot = None
-            if probe is not None:
+            if over:
+                spot = (*over, "", "")
+            elif probe is not None:
                 at, inserted = _insertion(base.target, probe.target, stand_in)
                 prefix, _, suffix = inserted.partition(stand_in)
                 spot = (at, at + len(ownership.target) - len(base.target), prefix, suffix)
@@ -1062,16 +1071,22 @@ class TranslationRunner:
             remap = remap_splice(p["alignments"], "target", run.source, target, x, y, length)
         else:
             base = _landing_base(ownership)
-            landing = land(base, run.mark, run.source, a, b, text, evidence)
-            if landing is None:
+            landed = land_over(base, run.mark, run.source, a, b, text, evidence)
+            if landed is None:
                 raise ClientError("destination_changed")
+            landing, over = landed
             target = landing.target
-            x, inserted = _insertion(base.target, target, core)
-            y, length = x + len(ownership.target) - len(base.target), len(inserted)
-            start = target.find(core, x)
-            remap = remap_for_target_fill(
-                p["alignments"], run.source, target, a, b, x, start, start + len(core), length
-            )
+            if over:  # the source changed since this translation was written
+                x, y = over
+                length = len(target) - len(base.target) + (y - x)
+                remap = remap_splice(p["alignments"], "target", run.source, target, x, y, length)
+            else:
+                x, inserted = _insertion(base.target, target, core)
+                y, length = x + len(ownership.target) - len(base.target), len(inserted)
+                start = target.find(core, x)
+                remap = remap_for_target_fill(
+                    p["alignments"], run.source, target, a, b, x, start, start + len(core), length
+                )
         self._edits.landing = landing
         self._edits.join_translation = run.undo_serial if not changed else None
         try:
@@ -1237,7 +1252,9 @@ class TranslationRunner:
         if run.generation != self.translate_generation:
             return
         planned = self._plan()
-        notices = list(dict.fromkeys((*run.notices, *planned.notices)))
+        # What was said of changed or mixed lines before the run may no longer hold.
+        before = (n for n in run.notices if n.kind not in ("changed", "rewrite", "mixed"))
+        notices = list(dict.fromkeys((*before, *planned.notices)))
         pairs = self._alignment.current_pairs(self._edits.payload)
         mismatched = sum(p.status == STATUS_NEEDS_MANUAL_SPLIT for p in pairs)
         left = [part for a, b in run.scope for part in _within(planned.pending, run.source, a, b)]
