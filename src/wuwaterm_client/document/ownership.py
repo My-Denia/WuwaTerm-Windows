@@ -210,7 +210,7 @@ class Document:
         if alignments:
             pairs = _spans(source, target, alignments)
         else:
-            src, tgt = _paragraphs(source), _paragraphs(target)
+            src, tgt = _paired(source, target)
             if len(tgt) > len(src):
                 return replace(cls.seed(source, target), uncertain=True)
             pairs = [(a, b, x, y) for (a, b), (x, y) in zip(src, tgt)]
@@ -331,10 +331,9 @@ def _recover(doc, side, touched=None, lost=(), insertions=()):
         return doc
     if touched is None and not any(run.loose for run in parts.runs):
         return doc
-    live = set().union(*[run.keys for run in parts.runs])
     if touched is None:
         # Recover the originally written spelling after a character-at-a-time cut.
-        seen = set(live)
+        seen = set().union(*[run.keys for run in parts.runs])
         for p in doc.tgt if name == "src" else doc.src:
             for key in p.owners:
                 if key not in seen:
@@ -345,27 +344,19 @@ def _recover(doc, side, touched=None, lost=(), insertions=()):
     spans = [(a + i, a + j) for i, j in _rows(text[a:b])]
     spans = list(insertions) + [span for span in spans if span not in insertions]
     available = {}
-    for value, group in reversed(records):
-        available.setdefault(value, []).append(group)
-    patches, restored = [], set()
+    for i in reversed(range(len(records))):
+        available.setdefault(records[i][0], []).append(i)
+    patches, used = [], set()
     for x, y in spans:
         queue = available.get(text[x:y])
         if not queue or any(x < r and l < y for l, r, _ in patches):
             continue
         if (x, y) not in insertions and any(p.owners for p in _cut(_cut(parts, x)[1], y - x)[0]):
             continue
-        while queue:
-            group = queue.pop()
-            replacement = tuple(Piece(p.text, tuple(k for k in p.owners if k not in live), p.original, p.mixed)
-                                for p in group)
-            keys = {k for p in replacement for k in p.owners}
-            if keys:
-                restored.update(keys)
-                patches.append((x, y, replacement))
-                break
-    # One owner may cover several lines: it counts as live once all are matched.
-    live |= restored
-    saved = tuple((v, g) for v, g in records if any(k not in live for p in g for k in p.owners))
+        i = queue.pop()
+        used.add(i)
+        patches.append((x, y, tuple(Piece(p.text, p.owners, p.original, p.mixed) for p in records[i][1])))
+    saved = tuple(record for i, record in enumerate(records) if i not in used)
     return replace(doc, **{name: _bind(parts, patches), "removed_" + name: saved})
 
 
@@ -391,12 +382,14 @@ def edit(doc, side, start=None, end=None, text=None):
                     lost.pop(key, None)
     a = max(old.rfind("\n", 0, start), old.rfind("\r", 0, start)) + 1
     b = min((i for i in (old.find("\n", end), old.find("\r", end)) if i >= 0), default=len(old))
-    records = []
-    if lost:
-        original = getattr(doc, name)
-        for lo, hi in _rows(old[a:b]):
+    # Remember each line this removes whole, and each that takes an owner with
+    # it, so the same line can come back as itself.
+    records, original = [], getattr(doc, name)
+    for lo, hi in _rows(old[a:b]):
+        whole = start <= a + lo and a + hi <= end
+        if whole or lost:
             group = _cut(_cut(original, a + lo)[1], hi - lo)[0]
-            if any(k in lost for p in group for k in p.owners):
+            if any(p.owners if whole else any(k in lost for k in p.owners) for p in group):
                 records.append((old[a + lo:a + hi], tuple(group)))
     mixed = bool(lost) and any((not p.owners or p.mixed) and p.text.strip() for p in deleted)
     # Separate the touched line from untouched pieces on both sides.
@@ -502,18 +495,24 @@ def _blocks(doc, warn):
     layout = doc.source.replace("\r", "\n")
     live = set().union(*[run.keys for run in doc.src.runs])
     targets, manual, blocks = {}, [], []
+    # Owners whose translation is read again after another's: part of it moved.
+    last, split = (), set()
     for x, y, p in _ranges(doc.tgt):
         if not p.owners:
             manual.append((x, y, not p.original))
         for k in p.owners:
+            if k in targets and k not in last:
+                split.add(k)
             span = targets.setdefault(k, [x, y, True])
             span[1], span[2] = y, span[2] and p.original
+        if not live.isdisjoint(p.owners):
+            last = p.owners
     revised = {k for k, (_, _, original) in targets.items() if not original and k not in live}
     if revised:
         manual.extend((x, y, not p.original) for x, y, p in _ranges(doc.tgt)
                       if live.isdisjoint(p.owners) and not revised.isdisjoint(p.owners))
         manual.sort()
-    high, seen = -1, set()
+    high, seen, before = -1, set(), {}
     originals, rewritten = set(), {}
     for a, b, p in _ranges(doc.src):
         keys = {k: (a, b) for k in p.owners if k in targets}
@@ -534,11 +533,16 @@ def _blocks(doc, warn):
         changed = not p.original or p.mixed
         for k in keys:
             if k not in seen:
-                if targets[k][0] < high:
+                if targets[k][0] < high or k in split:
                     warn(a, b, "order")
                     changed = True
                 high = max(high, targets[k][0])
                 seen.add(k)
+            elif targets[k][0] < high and k not in before:
+                # The same owner again, after one translated further down.
+                warn(a, b, "order")
+                changed = True
+        before = keys
         if p.mixed:
             warn(a, b, "mixed")
         key = next(iter(keys))
@@ -661,11 +665,11 @@ def export_alignments(doc: Document):
 
 def inferable(doc: Document) -> bool:
     """Whether reopening without alignments would pair the translations the same way."""
-    def paragraphs(text):
+    def trimmed(text, spans):
         return [(a + len(text[a:b]) - len(text[a:b].lstrip()), b - len(text[a:b]) + len(text[a:b].rstrip()))
-                for a, b in _paragraphs(text)]
+                for a, b in spans]
 
-    src, tgt = paragraphs(doc.source), paragraphs(doc.target)
+    src, tgt = map(trimmed, (doc.source, doc.target), _paired(doc.source, doc.target))
     if len(tgt) > len(src):
         return False
     i, open_ = 0, False
@@ -680,6 +684,11 @@ def inferable(doc: Document) -> bool:
             i += 1
         open_ = not i or block.end != src[i - 1][1] or block.right != tgt[i - 1][1]
     return not open_ and i == len(tgt)
+
+
+def untranslated_spans(doc: Document) -> list[tuple[int, int]]:
+    """Source ranges that have no translation."""
+    return [(block.start, block.end) for block in _blocks(doc, lambda *_: None)[0] if not block.keys]
 
 
 def untranslated(doc: Document) -> bool:
