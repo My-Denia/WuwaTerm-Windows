@@ -869,13 +869,21 @@ def translation_of(doc: Document, a, b):
     return spans[found[0]][0], spans[found[-1]][1]
 
 
+def _seam(before, after):
+    """What a space at the seam of two translations on one line becomes: one
+    where a character beside it is ASCII, nothing between two that are not. A
+    seam without one anywhere, a word cut in two, gets none."""
+    return " " if before[-1].isascii() or after[0].isascii() else ""
+
+
 def _spacing(before, text):
     """Core starts the translation of a continuation on one line with a space.
-    It separates the two and is no part of the translation: none is written where
-    nothing or whitespace already stands ``before`` it."""
+    It separates the two and is no part of the translation: the seam decides,
+    and none is written where nothing or whitespace already stands ``before``."""
     if not text.startswith(" "):
         return "", text
-    return ("" if not before or before.isspace() else " "), text[1:]
+    text = text[1:]
+    return ("" if not before or before.isspace() else _seam(before, text)), text
 
 
 def replace_pair(doc: Document, a, b, x, y, text, refs=(), human=False) -> Document:
@@ -1103,10 +1111,6 @@ def land(doc: Document, request, sent: str, start: int, end: int, text: str, ref
                 prefix = _break(before, "\n") + prefix
             if right.strip() and not _break(suffix) and (not slot.after or _break(after)):
                 suffix += _break(after, "\n")
-            # A removed translation leaves its space at the end of the line:
-            # that is the one this continuation needs.
-            if continuation and text.startswith(" ") and not prefix and not right.strip() and doc.target.startswith(" ", x):
-                x += 1
             if suffix and doc.target.startswith(suffix, x):
                 suffix = ""
             # An empty line at the landing spot is not yet a paragraph break:
@@ -1119,8 +1123,21 @@ def land(doc: Document, request, sent: str, start: int, end: int, text: str, ref
                 gap = doc.source[a + len(raw.rstrip()):slot.after[0]]
                 have = _NEWLINE.findall(suffix + doc.target[x:slot.after[1]])
                 suffix += "".join(_NEWLINE.findall(gap[:len(gap) - len(gap.lstrip())])[len(have):2])
-            lead, text = _spacing((prefix or doc.target[max(x - 1, 0):x])[-1:], text)
-            prefix += lead
+            spaced = text.startswith(" ")  # Core's, on a continuation
+            text = text.removeprefix(" ")
+            # A space in the source, in the translation so far (the unit before,
+            # or one since removed) or from Core makes this a spaced seam.
+            if continuation and left.strip() and not _break(prefix):
+                spaced = spaced or bool(prefix) or left[-1].isspace() or right[:1].isspace()
+                spaced = spaced or any(c.isspace() for c in doc.source[max(a - 1, 0):a + 1])
+                prefix = _seam(left.rstrip(), text) if spaced else ""
+                if prefix and left[-1].isspace():
+                    prefix = ""
+                elif prefix and right[:1].isspace():
+                    x, prefix, right = x + 1, "", right[1:]
+            if right.strip() and not _break(suffix):
+                spaced = bool(suffix) or any(c.isspace() for c in doc.source[b - 1:b + 1])
+                suffix = _seam(text, right) if spaced and not right[:1].isspace() else ""
             first, second = _pair(raw, text, refs=refs)
             new = _pieces(prefix) + second + _pieces(suffix)
             return replace(doc, src=_bind(doc.src, [(a, b, first)]),
