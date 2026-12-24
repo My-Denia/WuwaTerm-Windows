@@ -33,6 +33,7 @@ from ..document.ownership import (
     replace_pair,
     translation_of,
     untranslated,
+    _rows,
     untranslated_spans,
 )
 from ..document_edits import (
@@ -1046,6 +1047,26 @@ class TranslationRunner:
             run.spot = (key, spot)
         return run.spot[1]
 
+    def _write_waiting(self, run: Translation, a: int, b: int, added: str, evidence: list[dict]) -> str:
+        """Someone typed a translation for part of this unit while it was on its
+        way. Where its lines answer the source one for one, they still fill the
+        paragraphs left waiting, so none of them is asked for again."""
+        lines, answers = _rows(run.source[a:b]), _rows(added)
+        planned = self._plan()
+        run.notices = list(dict.fromkeys((*run.notices, *planned.notices)))  # adopting is said once
+        waiting = _within(planned.pending, run.source, a, b)
+        if len(lines) != len(answers) or waiting == [(a, b)]:
+            raise ClientError("destination_changed")
+        target = run.target
+        for start, end in waiting:
+            ours = [i for i, (x, y) in enumerate(lines) if start < a + y and a + x < end]
+            first, last = a + lines[ours[0]][0], a + lines[ours[-1]][1]
+            if first < start or last > end:  # part of a line: no telling which words
+                raise ClientError("destination_changed")
+            text = added[answers[ours[0]][0]:answers[ours[-1]][1]]
+            target = run.target = self._write_segment(run, first, last, text, evidence)
+        return target
+
     def _write_segment(self, run: Translation, a: int, b: int, added: str, evidence: list[dict]) -> str:
         """Land one translated unit as a single undoable write; the new target."""
         p = self._edits.payload
@@ -1073,7 +1094,7 @@ class TranslationRunner:
             base = _landing_base(ownership)
             landed = land_over(base, run.mark, run.source, a, b, text, evidence)
             if landed is None:
-                raise ClientError("destination_changed")
+                return self._write_waiting(run, a, b, added, evidence)
             landing, over = landed
             target = landing.target
             if over:  # the source changed since this translation was written

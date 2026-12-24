@@ -1157,6 +1157,25 @@ def test_nothing_is_said_of_a_rewritten_line_once_its_selection_is_translated_ag
     asyncio.run(scenario())
 
 
+def test_typing_where_a_unit_is_about_to_be_written_keeps_the_rest_of_its_answer(qapp) -> None:
+    async def scenario():
+        gate = asyncio.Event()
+        transport = Transport(gate={1: gate})
+        view = make_view(transport, source=THREE)  # one unit of three paragraphs
+        view._translate()
+        await transport.reached(1)
+        view.target_edit.textCursor().insertText("mine")
+        gate.set()
+        await settle(view)
+        target = view._payload["target"]
+        assert "mine" in target and "乙段。" in target and "丙段。" in target and "甲段。" not in target
+        assert len(transport.sent) == 1 and view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
+        assert "按你写的译文处理" in view.status_label.text()
+        view.close()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("pasted", ["New one.\nNew two. ", "New one. New two. "])
 def test_sentences_pasted_across_two_lines_are_translated_again(qapp, pasted) -> None:
     async def scenario():
