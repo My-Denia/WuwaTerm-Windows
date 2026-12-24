@@ -576,12 +576,12 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
         finally:
             view.close()
 
-        # Simulate crash restart with draft.json present on disk.
+        # A window that is gone left its draft; the next one writes its own.
         saved_draft = empty_workfile()
         saved_draft.update(source="甲一。", target="Recovered target.", direction="en")
-        view._drafts.wait()  # the closed view's last draft, not to land over this one
-        save_recovery(rec_path, saved_draft)
-        restarted = ManuscriptView(client, recovery_path=rec_path)
+        left, own = rec_path.with_name("draft-left.json"), rec_path.with_name("draft-next.json")
+        save_recovery(left, saved_draft)
+        restarted = ManuscriptView(client, recovery_path=own)
         try:
             assert restarted.recovery_banner.is_showing()
             assert strings.RECOVERY_RESTORE_BUTTON in [
@@ -596,15 +596,15 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
             assert not restarted.recovery_banner.is_showing()
             assert restarted._payload["target"] == "Recovered target."
             assert restarted.document_dirty
-            restarted._discard_recovery_draft()
-            view._drafts.wait()
-            assert load_recovery(rec_path).status == "missing"
+            restarted._drafts.wait()
+            assert not left.exists() and load_recovery(own).status == "valid"
         finally:
+            restarted.cancel_background_work(clear_recovery_draft=True)
             restarted.close()
 
         # Corrupt draft banner shows without crashing and can be discarded cleanly.
-        rec_path.write_text("{corrupt", encoding="utf-8")
-        corrupt_view = ManuscriptView(client, recovery_path=rec_path)
+        left.write_text("{corrupt", encoding="utf-8")
+        corrupt_view = ManuscriptView(client, recovery_path=own)
         try:
             assert corrupt_view.recovery_banner.is_showing()
             assert corrupt_view.recovery_banner.message_text == strings.RECOVERY_DRAFT_CORRUPT_BANNER
@@ -614,20 +614,19 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
             )
             discard_btn.click()
             assert not corrupt_view.recovery_banner.is_showing()
-            view._drafts.wait()
-            assert load_recovery(rec_path).status == "missing"
+            assert not left.exists()
         finally:
+            corrupt_view.cancel_background_work()
             corrupt_view.close()
             await client.aclose()
 
         # Pending startup recovery draft MUST survive a clean window close when the user never acted on the banner.
-        save_recovery(rec_path, saved_draft)
-        untouched_view = ManuscriptView(client, recovery_path=rec_path)
+        save_recovery(left, saved_draft)
+        untouched_view = ManuscriptView(client, recovery_path=own)
         try:
-            assert untouched_view._recovery_pending
+            assert untouched_view.recovery_banner.is_showing()
             untouched_view.cancel_background_work(clear_recovery_draft=True)
-            view._drafts.wait()
-            assert load_recovery(rec_path).status == "valid"
+            assert load_recovery(left).status == "valid"
         finally:
             untouched_view.close()
 

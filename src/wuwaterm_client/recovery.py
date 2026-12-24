@@ -2,7 +2,11 @@
 
 Saves and reloads an in-progress manuscript workfile in the existing v1-v7
 JSON representation wrapped in a ``wuwaterm-recovery-v1`` envelope under
-``%APPDATA%/WuwaTerm/recovery/draft.json`` (or an injected path).
+``%APPDATA%/WuwaTerm/recovery/`` (or an injected path).
+
+Each window writes a ``draft-<id>.json`` of its own and holds
+``<draft>.lock`` while that file is there, so a draft nobody holds was left by a
+window that is gone. ``draft.json`` is the single draft of 0.26.0 and older.
 
 The workfile inside is in a format without translation state, so that an older
 version can still restore the texts. Beside it the envelope carries
@@ -25,12 +29,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 from wuwaterm_client import config, manuscript
 from wuwaterm_client.document_edits import MAX_SESSION_INVALIDATIONS, valid_invalidation
 
 RECOVERY_FORMAT = "wuwaterm-recovery-v1"
-RECOVERY_RELATIVE_PATH = Path("recovery") / "draft.json"
+RECOVERY_DIR_NAME = "recovery"
+LEGACY_DRAFT_NAME = "draft.json"
 _MAX_ENVELOPE_BYTES = manuscript.MAX_V3_BYTES * 2 + 65536
 
 
@@ -50,8 +56,86 @@ class RecoveryState:
 
 
 def default_recovery_path(base_dir: Path | None = None) -> Path:
+    """A new window's own draft: no two windows write the same file."""
     root = base_dir if base_dir is not None else config.app_data_dir()
-    return root / RECOVERY_RELATIVE_PATH
+    return root / RECOVERY_DIR_NAME / f"draft-{uuid4().hex[:12]}.json"
+
+
+def claim_draft(path: Path) -> Any:
+    """Hold the draft at ``path``: its lock, or None while a live window holds
+    it. Unlocking, or the process ending, lets it go."""
+    from PySide6.QtCore import QLockFile  # drafts are read without Qt too
+
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(path.with_name(f"{path.name}.lock")))
+    lock.setStaleLockTime(0)  # held as long as the window is open
+    if lock.tryLock(0):
+        return lock
+    # Left by a window that is gone although its process id is in use again, or
+    # the computer has been renamed since. A live holder's lock cannot be removed.
+    if lock.removeStaleLockFile() and lock.tryLock(0):
+        return lock
+    return None
+
+
+def _other_drafts(own: Path) -> list[Path]:
+    """The drafts beside ``own`` that are not it, the newest first."""
+    found = []
+    for path in (own.parent / LEGACY_DRAFT_NAME, *own.parent.glob("draft-*.json")):
+        with contextlib.suppress(OSError):
+            if path != own:
+                found.append((path.stat().st_mtime_ns, path.name, path))
+    return [item[-1] for item in sorted(found, reverse=True)]
+
+
+@dataclass(slots=True)
+class DraftOffer:
+    """A draft whose window is gone, held so no other window offers it."""
+
+    path: Path
+    state: RecoveryState
+    lock: Any
+    others: int = 0  # further drafts that no window holds
+
+    def release(self) -> None:
+        self.lock.unlock()
+
+    def discard(self) -> None:
+        clear_recovery(self.path)
+        self.release()
+
+    def move_to(self, path: Path) -> None:
+        """Make the file ``path``'s; left where it is if it cannot be moved."""
+        with contextlib.suppress(OSError):
+            os.replace(self.path, path)
+        self.release()
+
+
+def offer_draft(own: Path, worth: Callable[[dict[str, Any]], bool],
+                after: Path | None = None) -> DraftOffer | None:
+    """The newest draft beside ``own`` that no window holds, or the one
+    following ``after``; one that reads but is not ``worth`` offering is passed."""
+    found = _other_drafts(own)
+    if after in found:
+        at = found.index(after) + 1
+        found = found[at:] + found[:at]
+    offer, others = None, 0
+    for path in found:
+        lock = claim_draft(path)
+        if lock is None:
+            continue
+        if offer is not None:
+            others += 1
+        else:
+            state = load_recovery(path)
+            if state.status == "corrupt" or (state.payload is not None and worth(state.payload)):
+                offer = DraftOffer(path, state, lock)
+                continue
+        lock.unlock()
+    if offer is not None:
+        offer.others = others
+    return offer
 
 
 def save_recovery(

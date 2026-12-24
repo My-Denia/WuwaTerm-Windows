@@ -61,7 +61,8 @@ from ..manuscript import (
     restore_paragraph_protection, sanitize_duplicate_choices, save_workfile, serialize_workfile,
     _paragraphs as _manuscript_paragraphs,
 )
-from ..recovery import DraftWriter, RecoveryState, clear_recovery, load_recovery, save_recovery
+from ..recovery import (DraftOffer, DraftWriter, RecoveryState, claim_draft, clear_recovery,
+                        offer_draft, save_recovery)
 from ..search_replace import SearchReplaceController
 from ..segmentation import (
     SEGMENT_LIMIT, STATUS_NEEDS_MANUAL_SPLIT, STATUS_READY, STATUS_UNTRANSLATED, WHITESPACE,
@@ -280,8 +281,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._tm_timer.setSingleShot(True)
         self._tm_timer.setInterval(300)
         self._tm_timer.timeout.connect(self._refresh_tm_panel)
-        self._recovery_pending = False
         self._drafts = DraftWriter()
+        self._draft_lock = None  # held while this window's draft is on disk
+        self._offer: DraftOffer | None = None  # another window's, on the banner
         self._recovery_timer = QTimer(self)
         self._recovery_timer.setSingleShot(True)
         self._recovery_timer.setInterval(1500)
@@ -692,6 +694,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         toolbar.addWidget(self.inspector_button)
         self._page_layout.addWidget(self.toolbar)
         self.recovery_banner = Banner(self)
+        self.recovery_banner.dismissed.connect(lambda _key: self._release_offer())
         self._page_layout.addWidget(self.recovery_banner)
         self.llm_hint_banner = Banner(self)
         self._page_layout.addWidget(self.llm_hint_banner)
@@ -783,7 +786,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._build_shortcuts()
         self._render_issue(None)
         self._update_inspector_button()
-        self._check_startup_recovery()
+        self._offer_recovery_draft()
         self._update_controls()
         self._guard_text_inputs()
 
@@ -3532,8 +3535,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """Stop every request this view started (window close)."""
         self._clear_transient_views()
         self._recovery_timer.stop()
-        if clear_recovery_draft and not self._recovery_pending:
+        if clear_recovery_draft:
             self._clear_recovery_draft()
+        self._release_offer()
         self._cancel_pending()
         self._stop_semantic()
         self._stop_translation()
@@ -3548,12 +3552,18 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _has_recovery_content(payload: dict) -> bool:
         return has_recovery_content(payload)
 
-    def _check_startup_recovery(self) -> None:
+    def _offer_recovery_draft(self, after: Path | None = None) -> None:
+        """Offer a draft whose window is gone, the next one after ``after``."""
+        self._release_offer()
+        self.recovery_banner.clear()
         if self._recovery_path is None:
             return
-        state = load_recovery(self._recovery_path)
-        if state.status == "valid" and state.payload is not None and self._has_recovery_content(state.payload):
-            self._recovery_pending = True
+        offer = self._offer = offer_draft(self._recovery_path, self._has_recovery_content, after)
+        if offer is None:
+            return
+        state = offer.state
+        discard = (strings.RECOVERY_DISCARD_BUTTON, self._discard_recovery_draft)
+        if state.payload is not None:
             message = (
                 strings.RECOVERY_DRAFT_BANNER.format(time=state.saved_at)
                 if state.saved_at
@@ -3563,23 +3573,24 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 message += strings.RECOVERY_DROPPED_CONFLICTS_NOTE.format(
                     count=state.dropped_conflicting_choices
                 )
-            self.recovery_banner.show_message(
-                message,
-                SEVERITY_INFO,
-                actions=[
-                    (strings.RECOVERY_RESTORE_BUTTON, lambda s=state: self._restore_recovery_draft(s)),
-                    (strings.RECOVERY_DISCARD_BUTTON, self._discard_recovery_draft),
-                ],
-                closable=True,
-            )
-        elif state.status == "corrupt":
-            self._recovery_pending = True
-            self.recovery_banner.show_message(
-                strings.RECOVERY_DRAFT_CORRUPT_BANNER,
-                SEVERITY_WARN,
-                actions=[(strings.RECOVERY_DISCARD_BUTTON, self._discard_recovery_draft)],
-                closable=True,
-            )
+            severity = SEVERITY_INFO
+            actions = [(strings.RECOVERY_RESTORE_BUTTON, lambda s=state: self._restore_recovery_draft(s)),
+                       discard]
+        else:
+            message, severity, actions = strings.RECOVERY_DRAFT_CORRUPT_BANNER, SEVERITY_WARN, [discard]
+        if offer.others:
+            payload = state.payload or {}
+            start = (payload.get("source") or payload.get("target") or "").strip().partition("\n")[0][:20]
+            note = strings.RECOVERY_OTHER_DRAFTS_NOTE if start else strings.RECOVERY_OTHER_DRAFTS_COUNT_NOTE
+            message += note.format(count=offer.others, start=start)
+            actions.append((strings.RECOVERY_NEXT_BUTTON,
+                            lambda path=offer.path: self._offer_recovery_draft(path)))
+        self.recovery_banner.show_message(message, severity, actions=actions, closable=True)
+
+    def _release_offer(self) -> None:
+        if self._offer is not None:
+            self._offer.release()
+            self._offer = None
 
     def _restore_recovery_draft(self, state: RecoveryState) -> None:
         if state.payload is None:
@@ -3588,7 +3599,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if not self.source_edit.can_display(payload["source"]) or not self.target_edit.can_display(payload["target"]):
             self.status_label.setText(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
             return
-        self._recovery_pending = False
+        offered = self._offer is not None and self._offer.state is state
+        if offered and not self.confirm_discard():
+            return
         self.recovery_banner.clear()
         read = (None if state.translation_state is None
                 else decode(state.translation_state, payload["source"], payload["target"]))
@@ -3607,28 +3620,40 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.status_label.setText((v6_notice or strings.RECOVERY_RESTORED_STATUS)
                                   + (strings.MANUSCRIPT_STATE_UNREADABLE if unreadable else ""))
         self._update_controls()
+        if offered:
+            # The draft becomes this window's by moving the file, so there is no
+            # moment without one on disk.
+            self._drafts.cancel()
+            self._hold_draft()
+            self._offer.move_to(self._recovery_path)
+            self._offer = None
         self._save_recovery_snapshot()
+        self._offer_recovery_draft()  # the next one, if there is one
 
     def _discard_recovery_draft(self) -> None:
-        self._recovery_pending = False
-        self._recovery_timer.stop()
-        self._clear_recovery_draft()
-        self.recovery_banner.clear()
+        if self._offer is not None:
+            self._offer.discard()
+            self._offer = None
+        self._offer_recovery_draft()
+
+    def _hold_draft(self) -> None:
+        if self._draft_lock is None:
+            self._draft_lock = claim_draft(self._recovery_path)
 
     def _clear_recovery_draft(self) -> None:
         if self._recovery_path is not None:
             self._drafts.cancel()
             clear_recovery(self._recovery_path)
+        if self._draft_lock is not None:
+            self._draft_lock.unlock()
+            self._draft_lock = None
 
     def _schedule_recovery_save(self) -> None:
         if self._recovery_path is None:
             return
         if self.document_dirty and self._has_recovery_content(self._payload):
-            self._recovery_pending = False
-            if self.recovery_banner.is_showing():
-                self.recovery_banner.clear()
             self._recovery_timer.start()
-        elif not self.document_dirty and not self._recovery_pending:
+        elif not self.document_dirty:
             self._recovery_timer.stop()
             self._clear_recovery_draft()
 
@@ -3651,6 +3676,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 alignments=copy.deepcopy(self._payload["alignments"]))
             edits = self._controller.edits
             ownership, inferred = edits.ownership, edits.inferred
+            self._hold_draft()
             self._drafts.submit(lambda: write(translation_state=encode(ownership, inferred)))
 
     def _invalidate_report(self) -> None:
@@ -6435,10 +6461,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._conflict_mode = False
         self._refresh_conflicts()
         self._workspace.mark_saved(path, self._payload)
-        self._recovery_pending = False
         self._recovery_timer.stop()
         self._clear_recovery_draft()
-        self.recovery_banner.clear()
         self.status_label.setText(strings.MANUSCRIPT_SAVE_DONE)
         self._update_controls()
         self.documentSaved.emit()
@@ -6491,10 +6515,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         structured, v6_notice = self._adopt_v6_state(value)
         self._workspace.mark_opened(Path(name), self._payload, structured)
         self._refresh_subtitle_qa()
-        self._recovery_pending = False
         self._recovery_timer.stop()
         self._clear_recovery_draft()
-        self.recovery_banner.clear()
         self._set_review_state("history" if value["history"] else "none")
         # Saved segment results show as saved: nothing is sent until a review.
         self._show_segment_term_report()
@@ -6549,10 +6571,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._controller.reset_known_texts()
         self._workspace.mark_new(_copy_payload(value))
         self._refresh_subtitle_qa()
-        self._recovery_pending = False
         self._recovery_timer.stop()
         self._clear_recovery_draft()
-        self.recovery_banner.clear()
         self._set_review_state("none")
         self._update_controls()
         return True
@@ -6899,10 +6919,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # the next save both carry it, and switching columns replaces it.
         self._payload["format_envelope"] = format_envelope_payload(parsed.envelope)
         self._refresh_subtitle_qa()
-        self._recovery_pending = False
         self._recovery_timer.stop()
         self._clear_recovery_draft()
-        self.recovery_banner.clear()
         self._set_review_state("none")
         self.status_label.setText(notice)
         self._update_controls()
