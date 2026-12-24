@@ -479,7 +479,7 @@ class TranslationRunner:
                          for p in self._alignment.current_pairs(payload)]
             else:
                 cores = [seg_core(source, ps, pe) for ps, pe in seg_paragraph_ranges(source)]
-            # Past what the file's alignments hold, reuse all of it or none.
+            # Over 64 paragraphs, more than alignments name, reuse only into an empty translation.
             whole = not explicit and len(cores) > 64
             if whole and not blank(target):
                 return False, 0
