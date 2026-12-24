@@ -1,16 +1,22 @@
 """Immutable editor snapshots, with half-open Unicode scalar offsets (not UTF-16).
 
-Seed known program/TM pairs with Document.seed or import with Document.reopen.
-Keep the entire Document on each history step. Undo/redo restores it directly.
-Pass edit either one splice or a list of splices in application order. For
-IME keep the pre-composition selection and submit its committed replacement
-once. Do not submit preedit or write results until composition ends.
-On Translate call plan, adopt plan.document, display notices and send done
-and the pending source ranges. Store mark(plan, unique_request_id) before
-sending. For each checked segment call land on the latest snapshot with
-the sent source and original offsets. Stop on None; otherwise commit only
-the inserted target text and retain the returned snapshot. Never re-edit
-that insertion. Repeat plan/mark on resume. Drafts never enter this model.
+Seed known Core/TM pairs with Document.seed. Save export_alignments(doc)
+through the workfile validator, never serialize Document. Document.reopen
+treats imported pairs as human. Keep immutable snapshots in the undo history.
+Use Windows last_edit (raw offsets, not Qt contentsChange); on Web convert
+UTF-16 boundaries by counting Unicode scalars in the prefix. Call edit with
+one replacement or a list in application order. Queue checked results while
+IME is composing. On commit apply one replacement of the original selection
+before landing queued results; on cancel skip edit, then drain the queue.
+On Translate call plan, display notices, adopt plan.document, send done and
+pending ranges. Before sending store mark(plan, unique_request_id). Both
+adoptions replace the current snapshot without creating an undo step.
+Pass land the latest snapshot, request ID, sent source, segment.start/end
+(not core_start/core_end), unmodified segment.text without outer whitespace
+and references. None invalidates the rest of this request. Never reuse an ID:
+undo can restore old marks. Apply only the inserted target difference between
+snapshots (includes indentation and line breaks), not just segment.text.
+Suppress edit callbacks during program writes and undo/redo. Never land drafts.
 """
 from __future__ import annotations
 import re
@@ -88,6 +94,10 @@ class Document:
     removed_src: tuple = ()
     removed_tgt: tuple = ()
 
+    def __post_init__(self):
+        assert "".join(p.text for p in self.src) == self.source
+        assert "".join(p.text for p in self.tgt) == self.target
+
     @classmethod
     def reopen(cls, source, target, alignments=None):
         if alignments:
@@ -156,46 +166,50 @@ def _bind(parts, patches):
     return tuple(output) + parts[i:]
 
 
-def _recover(doc, side, touched=None, lost=()):
+def _recover(doc, side, touched=None, lost=(), insertion=None):
+    """Match whole lines in document order, retaining unowned runs inside a cut line."""
     name = "src" if side == "source" else "tgt"
     text, parts = getattr(doc, side), getattr(doc, name)
-    missing = dict(getattr(doc, "removed_" + name))
-    missing.update(lost)
+    records = list(getattr(doc, "removed_" + name)) + list(lost)
+    if touched is not None and not records:
+        return doc
+    if touched is None and not any(not p.owners and p.text.strip() for p in parts):
+        return doc
+    live = {k for p in parts for k in p.owners}
     if touched is None:
-        if not any(not p.owners and p.text.strip() for p in parts):
-            return doc, []
-        live = {k for p in parts for k in p.owners}
-        missing = {k: v for k, v in missing.items() if k not in live}
-        other = doc.tgt if name == "src" else doc.src
-        for p in other:
-            for k in p.owners:
-                if k not in live:
-                    missing.setdefault(k, getattr(k, side))
-    if not missing:
-        return doc, []
-    by_text = {}
-    for key, line in missing.items():
-        for candidate in {line, getattr(key, side)}:
-            by_text.setdefault(candidate, []).append(key)
-    matches, ambiguous = {}, []
+        # Recover the originally written spelling after a character-at-a-time cut.
+        seen = set(live)
+        for p in doc.tgt if name == "src" else doc.src:
+            for key in p.owners:
+                if key not in seen:
+                    value = getattr(key, side)
+                    records.append((value, _pieces(value, (key,), True)))
+                    seen.add(key)
     a, b = touched if touched and not lost else (0, len(text))
-    for lo, hi in _rows(text[a:b]):
-        x, y = a + lo, a + hi
-        keys = by_text.get(text[x:y])
-        if not keys:
+    spans = [(a + i, a + j) for i, j in _rows(text[a:b])]
+    if insertion and insertion not in spans:
+        spans.insert(0, insertion)
+    available = {}
+    for value, group in reversed(records):
+        available.setdefault(value, []).append(group)
+    patches = []
+    for x, y in spans:
+        queue = available.get(text[x:y])
+        if not queue or any(x < r and l < y for l, r, _ in patches):
             continue
-        group = _cut(_cut(parts, x)[1], y - x)[0]
-        if any(p.owners for p in group):
+        if (x, y) != insertion and any(p.owners for p in _cut(_cut(parts, x)[1], y - x)[0]):
             continue
-        if len(keys) != 1 or keys[0] in matches:
-            ambiguous.append((x, y))
-        else:
-            matches[keys[0]] = (x, y, _pieces(text[x:y], (keys[0],), True))
-    if ambiguous:
-        return replace(doc, **{"removed_" + name: tuple(missing.items())}), ambiguous
-    for k in matches:
-        missing.pop(k)
-    return replace(doc, **{name: _bind(parts, list(matches.values())), "removed_" + name: tuple(missing.items())}), []
+        while queue:
+            group = queue.pop()
+            replacement = tuple(Piece(p.text, tuple(k for k in p.owners if k not in live), p.original, p.mixed)
+                                for p in group)
+            keys = {k for p in replacement for k in p.owners}
+            if keys:
+                live.update(keys)
+                patches.append((x, y, replacement))
+                break
+    saved = tuple((v, g) for v, g in records if any(k not in live for p in g for k in p.owners))
+    return replace(doc, **{name: _bind(parts, patches), "removed_" + name: saved})
 
 
 def edit(doc, side, start=None, end=None, text=None):
@@ -218,47 +232,54 @@ def edit(doc, side, start=None, end=None, text=None):
                     break
                 for key in p.owners:
                     lost.pop(key, None)
-    a = old.rfind("\n", 0, start) + 1
-    b = old.find("\n", end)
-    b = len(old) if b < 0 else b
-    for lo, _, part in _ranges(deleted):
-        for key in part.owners:
-            if key in lost:
-                lost[key] = old[old.rfind("\n", 0, start + lo) + 1:b].partition("\n")[0].strip()
+    a = max(old.rfind("\n", 0, start), old.rfind("\r", 0, start)) + 1
+    b = min((i for i in (old.find("\n", end), old.find("\r", end)) if i >= 0), default=len(old))
+    records = []
+    if lost:
+        original = getattr(doc, name)
+        for lo, hi in _rows(old[a:b]):
+            group = _cut(_cut(original, a + lo)[1], hi - lo)[0]
+            if any(k in lost for p in group for k in p.owners):
+                records.append((old[a + lo:a + hi], group))
     mixed = bool(lost) and any((not p.owners or p.mixed) and p.text.strip() for p in deleted)
     # Separate the touched line from untouched pieces on both sides.
-    i = next((k + 1 for k in range(len(left) - 1, -1, -1) if "\n" in left[k].text), 0)
-    j = next((k for k, p in enumerate(right) if "\n" in p.text), len(right))
+    i = next((k + 1 for k in range(len(left) - 1, -1, -1) if _break(left[k].text)), 0)
+    j = next((k for k, p in enumerate(right) if _break(p.text)), len(right))
     left, lhs = left[:i], left[i:]
     rhs, right = right[:j], right[j:]
     l = next((p for p in reversed(lhs) if p.text.strip()), None)
     r = next((p for p in rhs if p.text.strip()), None)
     added = []
-    lines = text.split("\n")
+    lines = re.split(r"(\r\n|\r|\n)", text)
     for index, line in enumerate(lines):
-        if index:
-            added.append(Piece("\n"))
+        if index % 2:
+            added.append(Piece(line))
+            continue
         choices = [p for p in (l if not added else None, r if index == len(lines) - 1 else None) if p]
         donor = next((p for p in choices if not p.owners), choices[0] if choices else None)
         keys = tuple(dict.fromkeys((*lost, *(donor.owners if donor else ()))))
         added.extend(_pieces(line, keys, False, mixed or bool(donor and donor.mixed)))
-    if lost and any(text.strip() in (v, getattr(k, side)) for k, v in getattr(doc, "removed_" + name)):
+    moving = text.strip() and any(text.strip() == v for v, _ in getattr(doc, "removed_" + name))
+    if moving:
         added = _pieces(text)
     combined = list(lhs) + list(added) + list(rhs)
     before, after = any(p.original for p in lhs), any(p.original for p in rhs)
-    if "\n" in text and before != after:
+    if len(lines) > 1 and before != after:
         for n in (range(len(combined)) if after else reversed(range(len(combined)))):
-            if "\n" in combined[n].text:
+            if _break(combined[n].text):
                 break
             combined[n] = combined[n]._replace(owners=(), mixed=False)
-    for part in combined:
-        for key in part.owners:
-            lost.pop(key, None)
     new = replace(doc, **{side: old[:start] + text + old[end:], name: left + tuple(combined) + right})
-    return _recover(new, side, (a, b + len(text) - (end - start)), lost)[0]
+    insertion = (start + len(text) - len(text.lstrip()), start + len(text.rstrip())) if moving else None
+    return _recover(new, side, (a, b + len(text) - (end - start)), records, insertion)
 
 
-Slot = NamedTuple("Slot", [("start", int), ("end", int), ("at", int)])
+class Slot(NamedTuple):
+    start: int
+    end: int
+    at: int
+    before: tuple[int, int] | None
+    after: tuple[int, int] | None
 
 
 class Notice(NamedTuple):
@@ -299,6 +320,7 @@ class _Block:
 
 
 def _blocks(doc, warn):
+    layout = doc.source.replace("\r", "\n")
     live = {k for p in doc.src for k in p.owners}
     targets, manual, blocks = {}, [], []
     for x, y, p in _ranges(doc.tgt):
@@ -325,7 +347,7 @@ def _blocks(doc, warn):
             prev.cleared |= bool(p.owners)
             prev.vacant |= not p.owners
             continue
-        line = doc.source.rfind("\n", 0, a) + 1
+        line = layout.rfind("\n", 0, a) + 1
         if p.original:
             originals.add(line)
         else:
@@ -345,7 +367,7 @@ def _blocks(doc, warn):
         if len(keys) > 1:
             x, y = min(targets[k][0] for k in keys), max(targets[k][1] for k in keys)
         if prev and prev.keys and (key.unit is next(iter(prev.keys)).unit or x < prev.right and y > prev.left
-                or x >= prev.right and "\n" in doc.source[prev.end:a] and "\n" not in doc.target[prev.right:x]):
+                or x >= prev.right and "\n" in layout[prev.end:a] and not _break(doc.target[prev.right:x])):
             prev.end, prev.left, prev.right = b, min(x, prev.left), max(y, prev.right)
             prev.keys.update(keys)
             prev.changed |= changed
@@ -358,19 +380,19 @@ def _blocks(doc, warn):
     for i, gap in enumerate(blocks[1:-1], 1):
         if not gap.keys:
             left, right = blocks[i - 1], blocks[i + 1]
-            if left.right == right.left and "\n" in doc.source[left.end:right.start]:
+            if left.right == right.left and "\n" in layout[left.end:right.start]:
                 left.right, left.changed = right.right, True
                 left.keys.update(right.keys)
     return blocks, targets, manual
 
 
-def _done(block, targets, s, t, warn):
+def _done(block, targets, s, t, warn, floor):
     a, b, keys = block.start, block.end, block.keys
     first = next(iter(keys))
     unit = first.unit
     raw = unit.source
     lo = a - (len(raw) - len(raw.lstrip()))
-    if lo >= 0 and raw.strip() == s[a:b] and s.startswith(raw, lo):
+    if lo >= floor and raw.strip() == s[a:b] and s.startswith(raw, lo):
         a, b = lo, lo + len(raw)
     text = t[block.left:block.right]
     full = s[a:b] == raw
@@ -405,7 +427,38 @@ def _done(block, targets, s, t, warn):
     return row
 
 
+def export_alignments(doc: Document):
+    """Workfile spans in source order. Refuse crossed pairs rather than moving user text."""
+    def span(text, a, b):
+        return dict(start=a, end=b, text=text[a:b])
+    rows, end = [], 0
+    for block in _blocks(doc, lambda *_: None)[0]:
+        if block.keys and block.left < end:
+            return None
+        target = None
+        if block.keys:
+            target = span(doc.target, block.left, block.right)
+            end = block.right
+        rows.append(dict(source=span(doc.source, block.start, block.end), target=target))
+    return rows
+
+
+def _break(text, default=""):
+    match = re.search(r"(\r\n|\r|\n)\1?", text)
+    return match[0] if match else default
+
+
 def plan(doc: Document) -> Plan:
+    result = _plan(doc)
+    ranges = [(r["start"], r["end"]) for r in result.done] + [(q.start, q.end) for q in result.pending]
+    end = 0
+    for a, b in sorted(ranges):
+        assert end <= a < b <= len(doc.source)
+        end = b
+    return result
+
+
+def _plan(doc):
     s, t = doc.source, doc.target
     if doc.uncertain:
         doc = Document.reopen(s, t)
@@ -416,19 +469,16 @@ def plan(doc: Document) -> Plan:
     def warn(a, b, kind):
         nonlocal breaks
         if breaks is None:
-            breaks = [m.start() for m in re.finditer("\n", s)]
+            breaks = [m.start() for m in re.finditer(r"\r\n|\r|\n", s)]
         start = bisect_left(breaks, a) + 1
         if kind == "rewrite" and notices and notices[-1].kind == kind and notices[-1].last + 1 == start:
             start = notices.pop().first
         notices.append(Notice(kind, start, bisect_left(breaks, max(a, b - 1)) + 1))
 
     for side in ("source", "target"):
-        doc, ambiguous = _recover(doc, side)
-        if ambiguous:
-            for lo, hi in ambiguous if side == "source" else [(0, len(s))]:
-                warn(lo, hi, "ambiguous")
-            return Plan(doc, [], notices, [])
+        doc = _recover(doc, side)
     blocks, targets, manual = _blocks(doc, warn)
+    source_lines, target_lines = s.replace("\r", "\n"), t.replace("\r", "\n")
     used = set()
     patches, translations = [], []
     for i, block in enumerate(blocks):
@@ -437,13 +487,13 @@ def plan(doc: Document) -> Plan:
         nxt = blocks[i + 1] if i + 1 < len(blocks) else None
         if block.keys:
             if used.isdisjoint(block.keys):
-                done.append(_done(block, targets, s, t, warn))
+                done.append(_done(block, targets, s, t, warn, max(done[-1]["end"] if done else 0, pending[-1].end if pending else 0)))
                 used.update(block.keys)
             else:
                 done.append(dict(start=a, end=b, origin="human"))
             continue
         lo, hi = prev.right if prev else 0, nxt.left if nxt else len(t)
-        if lo > hi or (prev and nxt and "\n" in s[prev.end:nxt.start] and "\n" not in t[lo:hi]):
+        if lo > hi or (prev and nxt and _break(s[prev.end:nxt.start]) and not _break(t[lo:hi])):
             warn(a, b, "blocked")
             continue
         fills = manual[bisect_left(manual, (lo,)):bisect_left(manual, (hi,))]
@@ -461,15 +511,17 @@ def plan(doc: Document) -> Plan:
                 patches.append((a + u, a + v, first))
                 translations.append((x + l, x + r, second))
             continue
-        at = max(lo, t.rfind("\n", 0, hi) + 1) if nxt else hi
-        if not t[lo:hi].strip() and nxt and "\n" in s[b:nxt.start]:
-            sep = "\n\n" if "\n\n" in s[b:nxt.start] else "\n"
-            if t[lo:at].endswith(sep) and (not prev or "\n" in t[lo:at - len(sep)]):
+        at = max(lo, target_lines.rfind("\n", 0, hi) + 1) if nxt else hi
+        if not t[lo:hi].strip() and nxt and _break(s[b:nxt.start]):
+            sep = _break(s[b:nxt.start])
+            if t[lo:at].endswith(sep) and (not prev or _break(t[lo:at - len(sep)])):
                 at -= len(sep)
         elif t[at:hi].strip():
             at = hi
-        line = s.rfind("\n", 0, a) + 1
-        pending.append(Slot(max(line, prev.end) if prev else 0, b if nxt else len(s), at))
+        line = source_lines.rfind("\n", 0, a) + 1
+        pending.append(Slot(max(line, done[-1]["end"] if done else prev.end) if prev else 0,
+                            b if nxt else len(s), at, (prev.end, prev.right) if prev else None,
+                            (nxt.start, nxt.left) if nxt else None))
     if patches:
         spans = sorted((a, b) for a, b, _ in translations)
         if any(b > c for (_, b), (c, _) in zip(spans, spans[1:])):
@@ -479,9 +531,6 @@ def plan(doc: Document) -> Plan:
         notices = []
         for a, b, _ in patches:
             warn(a, b, "manual")
-        if len(blocks) == 1 and patches[-1][1] == blocks[0].end:
-            return Plan(paired, [], notices, [dict(start=a, end=b, target=t[x:y], origin="human")
-                        for (a, b, _), (x, y, _) in zip(patches, translations)])
         result = plan(paired)
         return result._replace(notices=notices + result.notices)
     return Plan(doc, pending, notices, done)
@@ -529,23 +578,19 @@ def land(doc: Document, request, sent: str, start: int, end: int, text: str, ref
         if slot.start <= a < b <= slot.end and text.strip():
             raw = doc.source[a:b]
             x = slot.at
-            # Finish a hard-cut line before any separator left by an earlier unit.
-            if a and not doc.source[a - 1].isspace() and not raw[0].isspace():
-                x = len(doc.target[:x].rstrip("\r\n"))
-            left = doc.target[doc.target.rfind("\n", 0, x) + 1:x].strip()
-            right = doc.target[x:].split("\n", 1)[0].strip()
+            before = doc.source[slot.before[0]:a] if slot.before else ""
+            after = doc.source[b:slot.after[0]] if slot.after else ""
+            continuation = slot.before and not _break(before)
+            if continuation:
+                x = slot.before[1]
             prefix = raw[:len(raw) - len(raw.lstrip())]
             suffix = raw[len(raw.rstrip()):]
-            if left and "\n" not in prefix:
-                before = doc.source[:a]
-                sep = before[len(before.rstrip()):]
-                if "\n" in sep:
-                    prefix = sep + prefix
-            if right and "\n" not in suffix:
-                after = doc.source[b:]
-                sep = after[:len(after) - len(after.lstrip())]
-                if "\n" in sep or "\n" in doc.source[b:slot.end]:
-                    suffix += "\n\n" if "\n\n" in sep + doc.source[b:slot.end] else "\n"
+            left = doc.target[max(doc.target.rfind("\n", 0, x), doc.target.rfind("\r", 0, x)) + 1:x]
+            right = re.split(r"[\r\n]", doc.target[x:], 1)[0]
+            if left.strip() and not continuation and not _break(prefix):
+                prefix = _break(before, "\n") + prefix
+            if right.strip() and not _break(suffix) and (not slot.after or _break(after)):
+                suffix += _break(after, "\n")
             if suffix and doc.target.startswith(suffix, x):
                 suffix = ""
             first, second = _pair(raw, text, refs=refs)

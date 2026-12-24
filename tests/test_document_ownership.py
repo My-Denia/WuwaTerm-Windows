@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from wuwaterm_client.document.ownership import Document, edit, land, mark, plan
+from wuwaterm_client.document.ownership import Document, edit, export_alignments, land, mark, plan
 
 FIXTURE = json.loads((Path(__file__).parents[1] / "contracts/document-ownership.json").read_text("utf-8"))
 
@@ -37,7 +37,11 @@ def test_editor_plan(case):
             sent = d.source
             d = mark(plan(d), req)
         elif op == "land":
-            d = land(d, req, sent, e["start"], e["end"], e["text"])
+            result = land(d, req, sent, e["start"], e["end"], e["text"])
+            assert (result is None) == e.get("expect_none", False)
+            if result is None:
+                break
+            d = result
         elif op == "plan":
             d = plan(d).document
         elif op == "edit":
@@ -46,11 +50,12 @@ def test_editor_plan(case):
             d = edit(d, **e)
         assert d is not None
     p = plan(d)
+    assert all(q.end <= row["start"] or q.start >= row["end"] for q in p.pending for row in p.done)
     assert (
         dict(
             source=d.source,
             target=d.target,
-            pending=[x._asdict() for x in p.pending],
+            pending=[dict(start=x.start, end=x.end, at=x.at) for x in p.pending],
             notices=[n._asdict() for n in p.notices],
             done=p.done,
         )
@@ -79,3 +84,13 @@ def test_continuation_preserves_checked_ranges_and_references():
     restarted = land(resumed, 2, doc.source, 3, 5, "bc")
     assert continuous.target == restarted.target == "a\n\nbc"
     assert plan(continuous).done == plan(restarted).done
+
+def test_alignment_export_retains_both_sides_and_reopens_as_human():
+    d = Document.seed("甲\n乙\n丙", "a\nc", [
+        dict(start=0, end=1, left=0, right=1), dict(start=4, end=5, left=2, right=3)])
+    spans = export_alignments(d)
+    assert [row["source"]["text"] for row in spans] == ["甲", "乙", "丙"]
+    assert spans[1]["target"] is None and spans[2]["target"]["start"] == 2
+    result = plan(Document.reopen(d.source, d.target, spans))
+    assert result.pending == plan(d).pending
+    assert [row["origin"] for row in result.done] == ["human", "human"]

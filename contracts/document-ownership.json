@@ -1,4 +1,16 @@
-{"offsets":"Unicode scalar values, zero-based, half-open; edits use the preceding snapshot","cases":[
+{"offsets":"Unicode scalar values, zero-based, half-open; edits use the preceding snapshot",
+"steps":{
+  "splice": "side/start/end/text: replace [start,end) in the latest snapshot. No op key.",
+  "edit": "Apply changes in order in one undo step.",
+  "plan": "Adopt the planned document, including manual translations.",
+  "mark": "Plan and mark pending ranges with the next unique request number. Remember the sent source.",
+  "land": "Apply checked text for the marked start/end. expect_none=true means reject, keep snapshot and stop. Omitted means false.",
+  "undo": "Restore previous fixture snapshot. Fixtures count mark and plan as steps; the UI replaces the current snapshot instead.",
+  "redo": "Restore the undone snapshot.",
+  "reopen": "If true, import the initial text using paragraph inference. Otherwise seed units by source start/end and target left/right.",
+  "comparison": "pending compares start/end/at. Notices compare kind and 1-based inclusive first/last lines. Whitespace uses Python str.isspace, including U+001C–001F and U+0085, excluding U+FEFF."
+},
+"cases":[
   {
     "name": "line-edges",
     "source": "AB\nC",
@@ -503,5 +515,122 @@
     "units": [{"start": 0, "end": 1, "left": 0, "right": 1}, {"start": 6, "end": 7, "left": 1, "right": 2}],
     "edits": [],
     "expected": {"source": "A\nB\nC\nD", "target": "ad", "pending": [], "notices": [{"kind": "blocked", "first": 2, "last": 3}], "done": [{"start": 0, "end": 1, "origin": "human", "target": "ad", "baseline": "a"}, {"start": 6, "end": 7, "origin": "human"}]}
+  },
+  {
+    "name": "indent-owned-by-previous",
+    "source": "AB\n\n　　CD",
+    "target": "",
+    "units": [],
+    "reopen": false,
+    "edits": [{"op": "mark"}, {"op": "land", "start": 0, "end": 6, "text": "ab", "expect_none": false}],
+    "expected": {"source": "AB\n\n　　CD", "target": "ab\n\n　　", "pending": [{"start": 6, "end": 8, "at": 6}], "notices": [], "done": [{"start": 0, "end": 6, "origin": "machine", "target": "ab"}]}
+  },
+  {
+    "name": "start-edited-in-flight",
+    "source": "AB\nCD",
+    "target": "",
+    "units": [],
+    "reopen": false,
+    "edits": [{"op": "mark"}, {"op": "land", "start": 0, "end": 3, "text": "ab", "expect_none": false}, {"side": "source", "start": 3, "end": 3, "text": "新"}, {"op": "land", "start": 3, "end": 5, "text": "cd", "expect_none": false}],
+    "expected": {"source": "AB\n新CD", "target": "ab\ncd", "pending": [{"start": 3, "end": 4, "at": 3}], "notices": [], "done": [{"start": 0, "end": 3, "origin": "machine", "target": "ab"}, {"start": 4, "end": 6, "origin": "machine", "target": "cd"}]}
+  },
+  {
+    "name": "hard-gap-before-next",
+    "source": "AB\n\nCDEFG\n\nHI",
+    "target": "ab\n\nhi",
+    "units": [{"start": 0, "end": 2, "left": 0, "right": 2}, {"start": 11, "end": 13, "left": 4, "right": 6}],
+    "reopen": false,
+    "edits": [{"op": "mark"}, {"op": "land", "start": 4, "end": 7, "text": "cde", "expect_none": false}, {"op": "land", "start": 7, "end": 9, "text": "fg", "expect_none": false}],
+    "expected": {"source": "AB\n\nCDEFG\n\nHI", "target": "ab\n\ncdefg\n\nhi", "pending": [], "notices": [], "done": [{"start": 0, "end": 2, "origin": "machine", "target": "ab"}, {"start": 4, "end": 7, "origin": "machine", "target": "cde"}, {"start": 7, "end": 9, "origin": "machine", "target": "fg"}, {"start": 11, "end": 13, "origin": "machine", "target": "hi"}]}
+  },
+  {
+    "name": "after-last-orphan",
+    "source": "AB",
+    "target": "ab",
+    "units": [{"start": 0, "end": 2, "left": 0, "right": 2}],
+    "reopen": false,
+    "edits": [{"side": "source", "start": 0, "end": 2, "text": ""}, {"side": "source", "start": 0, "end": 0, "text": "CD"}, {"op": "mark"}, {"op": "land", "start": 0, "end": 2, "text": "cd", "expect_none": false}],
+    "expected": {"source": "CD", "target": "ab\ncd", "pending": [], "notices": [], "done": [{"start": 0, "end": 2, "origin": "machine", "target": "cd"}]}
+  },
+  {
+    "name": "move-partial-line",
+    "source": "ABCDEF\n\nGH",
+    "target": "abc",
+    "units": [{"start": 0, "end": 3, "left": 0, "right": 3}],
+    "reopen": false,
+    "edits": [{"side": "source", "start": 0, "end": 8, "text": ""}, {"side": "source", "start": 2, "end": 2, "text": "\n\nABCDEF"}],
+    "expected": {"source": "GH\n\nABCDEF", "target": "abc", "pending": [{"start": 0, "end": 2, "at": 0}, {"start": 7, "end": 10, "at": 3}], "notices": [], "done": [{"start": 4, "end": 7, "origin": "machine", "target": "abc"}]}
+  },
+  {
+    "name": "move-into-line",
+    "source": "A\nB",
+    "target": "a\nb",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1}, {"start": 2, "end": 3, "left": 2, "right": 3}],
+    "reopen": false,
+    "edits": [{"side": "target", "start": 1, "end": 3, "text": ""}, {"side": "target", "start": 1, "end": 1, "text": "b"}],
+    "expected": {"source": "A\nB", "target": "ab", "pending": [], "notices": [{"kind": "mismatch", "first": 1, "last": 2}], "done": [{"start": 0, "end": 3, "origin": "human", "target": "ab", "baseline": "a\nb"}]}
+  },
+  {
+    "name": "move-repeated",
+    "source": "A\nA\nB",
+    "target": "a\na\nb",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1}, {"start": 2, "end": 3, "left": 2, "right": 3}, {"start": 4, "end": 5, "left": 4, "right": 5}],
+    "reopen": false,
+    "edits": [{"side": "source", "start": 0, "end": 4, "text": ""}, {"side": "source", "start": 1, "end": 1, "text": "\nA\nA\nC"}],
+    "expected": {"source": "B\nA\nA\nC", "target": "a\na\nb", "pending": [{"start": 6, "end": 7, "at": 5}], "notices": [{"kind": "order", "first": 2, "last": 2}, {"kind": "order", "first": 3, "last": 3}], "done": [{"start": 0, "end": 1, "origin": "machine", "target": "b"}, {"start": 2, "end": 3, "origin": "human", "target": "a", "baseline": "a"}, {"start": 4, "end": 5, "origin": "human", "target": "a", "baseline": "a"}]}
+  },
+  {
+    "name": "move-hard-line",
+    "source": "ABCDEF\nG",
+    "target": "abcdef\ng",
+    "units": [{"start": 0, "end": 3, "left": 0, "right": 3}, {"start": 3, "end": 6, "left": 3, "right": 6}, {"start": 7, "end": 8, "left": 7, "right": 8}],
+    "reopen": false,
+    "edits": [{"side": "source", "start": 0, "end": 7, "text": ""}, {"side": "source", "start": 1, "end": 1, "text": "\nABCDEF\nH"}],
+    "expected": {"source": "G\nABCDEF\nH", "target": "abcdef\ng", "pending": [{"start": 9, "end": 10, "at": 8}], "notices": [{"kind": "order", "first": 2, "last": 2}, {"kind": "order", "first": 2, "last": 2}], "done": [{"start": 0, "end": 1, "origin": "machine", "target": "g"}, {"start": 2, "end": 5, "origin": "human", "target": "abc", "baseline": "abc"}, {"start": 5, "end": 8, "origin": "human", "target": "def", "baseline": "def"}]}
+  },
+  {
+    "name": "crlf-clear",
+    "source": "AB\r\n\r\nCD\r\n\r\nEF",
+    "target": "ab\r\n\r\ncd\r\n\r\nef",
+    "units": [{"start": 0, "end": 14, "left": 0, "right": 14}],
+    "reopen": false,
+    "edits": [{"side": "target", "start": 6, "end": 8, "text": ""}, {"op": "mark"}, {"op": "land", "start": 6, "end": 8, "text": "cd", "expect_none": false}],
+    "expected": {"source": "AB\r\n\r\nCD\r\n\r\nEF", "target": "ab\r\n\r\ncd\r\n\r\nef", "pending": [], "notices": [], "done": [{"start": 0, "end": 2, "origin": "machine", "target": "ab"}, {"start": 6, "end": 8, "origin": "machine", "target": "cd"}, {"start": 12, "end": 14, "origin": "machine", "target": "ef"}]}
+  },
+  {
+    "name": "import-uncertain",
+    "source": "A",
+    "target": "a\nb",
+    "units": [],
+    "reopen": true,
+    "edits": [],
+    "expected": {"source": "A", "target": "a\nb", "pending": [], "notices": [{"kind": "align", "first": 1, "last": 1}], "done": []}
+  },
+  {
+    "name": "reject-stale",
+    "source": "ABC",
+    "target": "",
+    "units": [],
+    "reopen": false,
+    "edits": [{"op": "mark"}, {"side": "source", "start": 1, "end": 2, "text": "X"}, {"op": "land", "start": 0, "end": 3, "text": "abc", "expect_none": true}],
+    "expected": {"source": "AXC", "target": "", "pending": [{"start": 0, "end": 3, "at": 0}], "notices": [], "done": []}
+  },
+  {
+    "name": "reject-handwriting",
+    "source": "ABC",
+    "target": "",
+    "units": [],
+    "reopen": false,
+    "edits": [{"op": "mark"}, {"side": "target", "start": 0, "end": 0, "text": "手写"}, {"op": "land", "start": 0, "end": 3, "text": "abc", "expect_none": true}],
+    "expected": {"source": "ABC", "target": "手写", "pending": [], "notices": [{"kind": "manual", "first": 1, "last": 1}], "done": [{"start": 0, "end": 3, "origin": "human", "target": "手写"}]}
+  },
+  {
+    "name": "scalar-whitespace",
+    "source": "\u001c\u001d\u001e\u001f\u0085A\n﻿",
+    "target": "a",
+    "units": [{"start": 0, "end": 6, "left": 0, "right": 1}],
+    "reopen": false,
+    "edits": [],
+    "expected": {"source": "\u001c\u001d\u001e\u001f\u0085A\n﻿", "target": "a", "pending": [{"start": 7, "end": 8, "at": 1}], "notices": [], "done": [{"start": 0, "end": 6, "origin": "machine", "target": "a"}]}
   }
 ]}
