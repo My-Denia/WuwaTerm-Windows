@@ -757,7 +757,8 @@ def realign(doc: Document, alignments) -> Document:
         first, second = _pair(doc.source[a:b], doc.target[x:y], "\n".join(v for v in before if v) or None,
                               tuple(map(dict, refs)), human, typed)
         doc = replace(doc, src=_bind(doc.src, [(a, b, first)]), tgt=_bind(doc.tgt, [(x, y, second)]))
-    return doc
+    # The user has said what belongs to what: stop re-inferring it on every press.
+    return replace(doc, uncertain=False) if alignments else doc
 
 
 _NEWLINE = re.compile(r"\r\n|\r|\n")
