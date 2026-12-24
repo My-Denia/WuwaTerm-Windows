@@ -645,6 +645,68 @@ def export_alignments(doc: Document):
                  target=None if x is None else span(t, x, y)) for a, b, x, y in joined]
 
 
+def inferable(doc: Document) -> bool:
+    """Whether reopening without alignments would pair the translations the same way."""
+    def paragraphs(text):
+        return [(a + len(text[a:b]) - len(text[a:b].lstrip()), b - len(text[a:b]) + len(text[a:b].rstrip()))
+                for a, b in _paragraphs(text)]
+
+    src, tgt = paragraphs(doc.source), paragraphs(doc.target)
+    if len(tgt) > len(src):
+        return False
+    i, open_ = 0, False
+    for block in _blocks(doc, lambda *_: None)[0]:
+        if not block.keys:
+            if open_ or i < len(tgt):
+                return False
+            continue
+        if not open_ and (i >= len(tgt) or block.start != src[i][0] or block.left != tgt[i][0]):
+            return False
+        while i < len(tgt) and src[i][1] <= block.end and tgt[i][1] <= block.right:
+            i += 1
+        open_ = not i or block.end != src[i - 1][1] or block.right != tgt[i - 1][1]
+    return not open_ and i == len(tgt)
+
+
+def untranslated(doc: Document) -> bool:
+    """Cheap enough for every keystroke: some source text has no translation left."""
+    if any(run.loose for run in doc.src.runs):
+        return True
+    live = set().union(*[run.keys for run in doc.tgt.runs])
+    return not set().union(*[run.keys for run in doc.src.runs]) <= live
+
+
+def translation_of(doc: Document, a, b):
+    """(x, y) holding the translation of exactly source [a, b), () when it has
+    none, or None when [a, b) cuts a pair or other text sits inside that span:
+    replacing it would lose that text."""
+    inside, outside, pos = set(), set(), 0
+    for p in doc.src:
+        end = pos + len(p.text)
+        if a < end and pos < b:
+            inside.update(p.owners)
+            # A boundary inside a piece cuts that pair too.
+            if p.text[:max(0, a - pos)].strip() or p.text[b - pos:].strip():
+                outside.update(p.owners)
+        else:
+            outside.update(p.owners)
+        pos = end
+    if inside & outside:
+        return None
+    spans, pos = [], 0
+    for p in doc.tgt:
+        end = pos + len(p.text)
+        if p.text.strip():
+            spans.append((pos, end, not inside.isdisjoint(p.owners)))
+        pos = end
+    found = [i for i, (_, _, own) in enumerate(spans) if own]
+    if not found:
+        return ()
+    if not all(own for _, _, own in spans[found[0]:found[-1] + 1]):
+        return None
+    return spans[found[0]][0], spans[found[-1]][1]
+
+
 def replace_pair(doc: Document, a, b, x, y, text, refs=(), human=False) -> Document:
     """Write ``text`` over the translation [x, y) as the new pair of source [a, b)."""
     first, second = _pair(doc.source[a:b], text, refs=refs, human=human)

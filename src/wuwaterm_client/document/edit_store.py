@@ -8,9 +8,7 @@ dependencies.
 from __future__ import annotations
 
 import copy
-import re
 import time
-from dataclasses import replace
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -30,7 +28,6 @@ from ..document_edits import (
     EditOutcome,
     HistoryEntry,
     HistoryOutcome,
-    Receipt,
     append_invalidations,
     compute_minimal_splice,
     draft_of,
@@ -46,63 +43,76 @@ from ..manuscript import (
     WorkfileError,
     empty_workfile,
     minimal_splice,
+    protected_paragraph_ranges,
     recover_span,
     remap_paragraph_protection,
     sanitize_duplicate_choices,
 )
 from ..segmentation import SEGMENTATION_VERSION
 from .alignment_state import AlignmentState
+from .ownership import Document, replace_pair
+from .ownership import edit as edit_ownership
 
 
-def _lines(text, start, end):
-    """Non-empty physical lines in editor coordinates, excluding separators."""
-    return [m.span() for m in _LINE.finditer(text, start, end) if m.group().strip()]
+def _approved_translation(value: Mapping[str, Any]) -> list[tuple[int, int]]:
+    """Translation ranges the file marks as a person's: protected paragraphs,
+    and segments marked finished whose text is still what was checked."""
+    ranges = protected_paragraph_ranges(value.get("paragraph_protection"), value["target"])
+    records = value.get("segments") or ()
+    for index in (value.get("progress") or {}).get("completed", ()):
+        if index < len(records) and sr.content_current(records[index], value):
+            ranges.append((records[index]["target_start"], records[index]["target_end"]))
+    return ranges
 
 
-_LINE = re.compile(r"[^\r\n]+")
+def ownership_of(value: Mapping[str, Any]) -> Document:
+    """Which source each translated character belongs to, for a draft with no
+    session history: the alignment field when it fits, else paragraph inference."""
+    confirmed = _approved_translation(value)
+    try:
+        return Document.reopen(value["source"], value["target"], value.get("alignments"), confirmed)
+    except ValueError:
+        return Document.reopen(value["source"], value["target"], None, confirmed)
 
 
-def _split_receipt(r, side, start, end, inserted, source, target):
-    """Expose a new source line or a cleared target line before moving spans."""
-    if side == "source":
-        if not inserted.strip() or source[start:end].strip():
-            return [r]
-        # The first character typed on a previously empty line also counts.
-        src = _lines(source, r.start, r.end)
-        lo = hi = sum(b <= start for a, b in src)
-        if not 0 < lo < len(src) or src[lo][0] < end:
-            return [r]
-        gap = source[src[lo-1][1]:start] + inserted + source[end:src[lo][0]]
-        if not any(line.strip() for line in gap.split("\n")[1:-1]):
-            return [r]
-        tgt = _lines(target, r.left, r.right)
-    else:
-        if start == end or inserted.strip():
-            return [r]
-        tgt = _lines(target, r.left, r.right)
-        removed = [i for i, (a, b) in enumerate(tgt)
-                   if start < b and end > a and not target[a:max(a, start)].strip()
-                   and not target[min(b, end):b].strip()]
-        if not removed or len(removed) == len(tgt):
-            return [r]
-        lo, hi = removed[0], removed[-1] + 1
-        src = _lines(source, r.start, r.end)
-    if len(src) != len(tgt):
-        return [replace(r, needs_alignment=True)]
-    baseline = r.baseline or ""
-    base = _lines(baseline, 0, len(baseline))
-    parts = []
-    for a, b in ((0, lo), (hi, len(src))):
-        if a == b:
-            continue
-        original = baseline[base[a][0]:base[b-1][1]] if len(base) == len(src) else None
-        parts.append(replace(
-            r, start=r.start if not a else src[a][0], end=r.end if b == len(src) else src[b-1][1],
-            left=r.left if not a else tgt[a][0], right=r.right if b == len(src) else tgt[b-1][1],
-            baseline=original, human=r.human or original is None,
-            open_start=not a and r.open_start, open_end=b == len(src) and r.open_end,
-        ))
-    return parts
+def _text_steps(
+    side: str, before: str, after: str, edits: list[tuple[Any, ...]] | None,
+) -> list[tuple[str, str, dict[str, int]]] | None:
+    """Each edit of one side with the text before and after it, in applied order.
+
+    The edits are non-overlapping and in the order the editor applied them, so
+    each one's offsets are in the text the previous ones left. The inserted text
+    is read from the final text, shifted by the edits still to come (the ones
+    earlier in the document). ``None`` when there is no edit list, or when it
+    does not reproduce the final text exactly; the caller then falls back to one
+    minimal splice.
+    """
+    spans = [(item[1], item[2], item[3]) for item in edits or () if item[0] == side]
+    if not spans:
+        return None
+    remaining = sum(new - (old_end - start) for start, old_end, new in spans)
+    steps: list[tuple[str, str, dict[str, int]]] = []
+    current = before
+    for start, old_end, new_length in spans:
+        remaining -= new_length - (old_end - start)
+        inserted = after[start + remaining:start + remaining + new_length]
+        following = current[:start] + inserted + current[old_end:]
+        steps.append((current, following, {"start": start, "old_end": old_end, "new_end": start + new_length}))
+        current = following
+    return steps if current == after else None
+
+
+def _compose(span: tuple[int, int, int] | None, start: int, old_end: int, new_length: int) -> tuple[int, int, int]:
+    """One splice over a composition's base text covering ``span`` and this edit.
+
+    ``span`` is ``(start, base_end, length)``: base[start:base_end] currently
+    reads as ``length`` characters from ``start``.
+    """
+    if span is None:
+        return start, old_end, new_length
+    first, base_end, length = span
+    low, high = min(first, start), max(first + length, old_end)
+    return low, high - length + base_end - first, high - low + new_length - (old_end - start)
 
 
 class DocumentEditStore:
@@ -118,25 +128,99 @@ class DocumentEditStore:
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._alignment = alignment
-        self.receipts: list[Receipt] = []
-        self.had_receipts = False
-        self.writing_translation = False
         self.join_translation: int | None = None
+        # The ownership a program write brings with it, taken by the next commit.
+        self.landing: Document | None = None
         self._session = session
         self._editor_state_provider = editor_state_provider
         self._on_direction_changed = on_direction_changed
         self.clock: Callable[[], float] = clock or (lambda: time.monotonic() * 1000.0)
 
-        self.payload: dict[str, Any] = empty_workfile()
+        self._payload: dict[str, Any] = empty_workfile()
+        self.ownership: Document = ownership_of(self._payload)
+        self._foreign = False
         self.history = EditHistory()
         self.document_revision = 0
         self.alignment_invalidations: list[dict[str, Any]] = []
         self._typing: tuple[str, float, int] | None = None
-        self._composition: tuple[str, dict[str, Any], list[dict[str, Any]]] | None = None
+        # side, draft and ownership before the composition, invalidations, net splice
+        self._composition: tuple[str, dict[str, Any], list[dict[str, Any]], Document, tuple[int, int, int]] | None = None
         self.decision_cache: sessions.DecisionIndex | None = None
         self.records_seen: tuple[Any, ...] | None = None
         self.session_choices: list[dict[str, Any]] = []
         self.trusted_snapshots: list[dict[str, Any]] = []
+
+    # -- payload & ownership ------------------------------------------------
+
+    @property
+    def payload(self) -> dict[str, Any]:
+        return self._payload
+
+    @payload.setter
+    def payload(self, value: dict[str, Any]) -> None:
+        self._payload = value
+        held = self.ownership
+        if self._foreign or (held.source, held.target) != (value["source"], value["target"]):
+            self.ownership, self._foreign = ownership_of(value), False
+
+    def forget_ownership(self) -> None:
+        """The next payload is another document, even if its texts look the same."""
+        self._foreign = True
+
+    def adoption(
+        self, raw_target: str, current: str, edits: Sequence[tuple[Any, ...]],
+        fills: Sequence[tuple[int, int, str, int, int]],
+    ) -> Document:
+        """Ownership once translations a person chose from memory are written.
+
+        ``fills`` are ``(start, end, text, source_start, source_end)`` over
+        ``raw_target`` and ``edits`` the writes made for them, last first;
+        ``current`` is the text they produce.
+        """
+        landing = self.ownership
+        if landing.target != raw_target:
+            landing = Document.reopen(landing.source, raw_target)
+        ordered = sorted(fills, key=lambda item: (item[0], item[1], item[3], item[4]))
+        pieces, shift = [], 0
+        for fill, (_, start, end, length) in zip(ordered, reversed(list(edits))):
+            pieces.append((fill[3], fill[4], start, end, current[start + shift:start + shift + length]))
+            shift += length - (end - start)
+        for a, b, start, end, inserted in reversed(pieces):
+            landing = replace_pair(landing, a, b, start, end, inserted, human=True)
+        return landing
+
+    def _land(self, draft: Mapping[str, Any]) -> bool:
+        """Take the pending ownership when it is over exactly these texts."""
+        landing, self.landing = self.landing, None
+        if landing is None or (landing.source, landing.target) != (draft["source"], draft["target"]):
+            return False
+        self.ownership = landing
+        return True
+
+    def _follow_edit(
+        self, before: Mapping[str, Any], after: Mapping[str, Any], edits: list[tuple[Any, ...]] | None,
+    ) -> None:
+        if self._land(after):
+            return
+        if before["direction"] != after["direction"]:
+            self.ownership = ownership_of(after)
+            return
+        held = self.ownership
+        if (held.source, held.target) != (before["source"], before["target"]):
+            held = ownership_of(before)
+        for side in ("source", "target"):
+            old, new = before[side], after[side]
+            if old == new:
+                continue
+            steps = _text_steps(side, old, new, edits)
+            if steps is None:
+                start, end, length = compute_minimal_splice(old, new)
+                held = edit_ownership(held, side, start, end, new[start:start + length])
+                continue
+            for _, following, splice in steps:
+                held = edit_ownership(held, side, splice["start"], splice["old_end"],
+                                      following[splice["start"]:splice["new_end"]])
+        self.ownership = held
 
     # -- snapshots & normalization ------------------------------------------
 
@@ -210,86 +294,9 @@ class DocumentEditStore:
                 self._session.snapshot(),
                 self._editor_state_provider() if view_state is None else view_state,
                 tuple(self.alignment_invalidations),
-                receipts=tuple(self.receipts),
-                had_receipts=self.had_receipts,
+                ownership=self.ownership,
             )
         )
-
-    def _move_receipts(self, side, start, end, length, source, target, inserted):
-        """Splice the actual editor ranges. Boundary insertions stay in gaps."""
-        delta = length - (end - start)
-        src = side == "source"
-        before, touched, after = [], [], []
-        pieces = []
-        for r in self.receipts:
-            a, b = (r.start, r.end) if src else (r.left, r.right)
-            if start < b and end > a and ("\n" in source[r.start:r.end] or "\n" in target[r.left:r.right]):
-                pieces.extend(_split_receipt(r, side, start, end, inserted, source, target))
-            else:
-                pieces.append(r)
-        for r in pieces:
-            a, b = (r.start, r.end) if src else (r.left, r.right)
-            # A separator owned by Core is not translated content. Inserting
-            # a paragraph inside that separator must leave a real source gap.
-            if src and a < start < b and not source[start:b].strip():
-                r = replace(r, end=start)
-                b = start
-            if b <= start:
-                before.append(r)
-            elif end <= a:
-                if delta:
-                    r = (replace(r, start=a + delta, end=b + delta) if src
-                         else replace(r, left=a + delta, right=b + delta))
-                after.append(r)
-            else:
-                touched.append(r)
-
-        if not touched:
-            # A target insertion next to a missing paragraph is a manual
-            # fill, not an edit of the translated paragraph beside it.
-            if not src and start == end:
-                lo = before[-1].end if before else 0
-                hi = after[0].start if after else len(source)
-                if not source[lo:hi].strip():
-                    if after and after[0].left == start + length:
-                        after[0] = replace(after[0], left=start, human=True)
-                    elif before and before[-1].right == start:
-                        before[-1] = replace(before[-1], right=start + length, human=True)
-            self.receipts = before + after
-            return
-
-        first, last = touched[0], touched[-1]
-        gaps = [source[a.end:b.start] for a, b in zip(touched, touched[1:])]
-        middle = []
-        if src and any(g.strip() for g in gaps):
-            if first.start < start:
-                middle.append(replace(first, end=start, human=True))
-            if last.end > end:
-                middle.append(replace(last, start=start + length, end=last.end + delta, human=True))
-        else:
-            a, b = (first.start, last.end) if src else (first.left, last.right)
-            lo, hi = min(a, start), max(b, end) + delta
-            if hi > lo:
-                merged = first
-                if len(touched) > 1:
-                    baseline = first.baseline or ""
-                    for previous, current in zip(touched, touched[1:]):
-                        # Include the separator owned by the previous unit.
-                        raw = source[previous.start:previous.end]
-                        sep = raw[len(raw.rstrip()):] + source[previous.end:current.start]
-                        baseline += (sep if not sep.strip() else "\n\n") + (current.baseline or "")
-                    merged = replace(first, end=last.end, right=last.right, open_end=last.open_end,
-                                     refs=[ref for r in touched for ref in r.refs], baseline=baseline or None)
-                if src and not inserted.strip() and any(
-                    start <= a and b <= end for a, b in _lines(source, first.start, last.end)
-                ):
-                    merged = replace(merged, needs_alignment=True)
-                middle.append(replace(merged, start=lo, end=hi, human=True) if src
-                              else replace(merged, left=lo, right=hi, human=True))
-        if not middle and not src:
-            # Keep the empty slot until all splices have their final offsets.
-            middle.append(replace(first, end=last.end, left=start, right=start))
-        self.receipts = before + middle + after
 
     def _apply_text_edits(
         self,
@@ -305,33 +312,10 @@ class DocumentEditStore:
                 if before[side] != after[side]
             ]
         parts = sr.parts_of(self.payload) if "segments" in self.payload else None
-        # Splices run right to left. In the final text, replacements to
-        # the left have also shifted the inserted text of each earlier edit.
-        shift = {side: len(after[side]) - len(before[side]) for side in ("source", "target")}
         for side, start, old_end, new_length in edits:
-            if self.receipts and not self.writing_translation:
-                shift[side] -= new_length - (old_end - start)
-                pos = start + shift[side]
-                self._move_receipts(side, start, old_end, new_length, before["source"], before["target"],
-                                    after[side][pos:pos + new_length])
             self._session.apply_edit(side, start, old_end, new_length, exempt=exempt)
             if parts is not None:
                 parts = sr.apply_edit(parts, before[side], side, start, old_end, new_length)
-        if self.receipts and not self.writing_translation:
-            # Only the final text has the coordinates of all the splices.
-            source, target = after["source"], after["target"]
-            kept = []
-            reopen = None
-            for r in self.receipts:
-                if not source[r.start:r.end].strip() or not target[r.left:r.right].strip():
-                    if kept and kept[-1].end == r.start and "\n" not in source[r.start-1:r.start+1]:
-                        kept[-1] = replace(kept[-1], open_end=True)
-                    reopen = r.end
-                    continue
-                if reopen == r.start and "\n" not in source[r.start-1:r.start+1]:
-                    r = replace(r, open_start=True)
-                kept.append(r)
-            self.receipts = kept
         if parts is not None:
             self.put_parts(parts)
 
@@ -361,7 +345,7 @@ class DocumentEditStore:
         if not entries and envelope is None:
             self.payload.pop("paragraph_protection", None)
             return
-        steps = self._protection_steps(before_target, after_target, edits)
+        steps = _text_steps("target", before_target, after_target, edits)
         if steps is None:
             splice = minimal_splice(before_target, after_target)
             if splice is None:
@@ -375,38 +359,6 @@ class DocumentEditStore:
             self.payload["paragraph_protection"] = protection
         else:
             self.payload.pop("paragraph_protection", None)
-
-    @staticmethod
-    def _protection_steps(
-        before_target: str,
-        after_target: str,
-        edits: list[tuple[Any, ...]] | None,
-    ) -> list[tuple[str, str, dict[str, int]]] | None:
-        """Each target edit with the text before and after it, in applied order.
-
-        The edits are non-overlapping and in the order the editor applied
-        them, so each one's offsets are in the text the previous ones left.
-        The inserted text is read from the final text, shifted by the edits
-        still to come (the ones earlier in the document). ``None`` when there
-        is no edit list, or when it does not reproduce the final text exactly;
-        the caller then falls back to one minimal splice.
-        """
-        if edits is None:
-            return None
-        target = [(item[1], item[2], item[3]) for item in edits if item[0] == "target"]
-        if not target:
-            return None
-        remaining = sum(new - (old_end - start) for start, old_end, new in target)
-        steps: list[tuple[str, str, dict[str, int]]] = []
-        current = before_target
-        for start, old_end, new_length in target:
-            remaining -= new_length - (old_end - start)
-            inserted = after_target[start + remaining:start + remaining + new_length]
-            following_text = current[:start] + inserted + current[old_end:]
-            steps.append((current, following_text,
-                          {"start": start, "old_end": old_end, "new_end": start + new_length}))
-            current = following_text
-        return steps if current == after_target else None
 
     def _commit_edit(
         self,
@@ -427,11 +379,10 @@ class DocumentEditStore:
         self.document_revision += 1
         cleared = False
         if before["direction"] != merged["direction"]:
-            self.receipts.clear()
-            self.had_receipts = False
             cleared = bool(self._on_direction_changed())
         elif edits is not None or before["source"] != merged["source"] or before["target"] != merged["target"]:
             self._apply_text_edits(before, merged, edits, exempt)
+        self._follow_edit(before, merged, edits)
         if target_changed:
             self._remap_protection(before["target"], merged["target"], edits, protection_before,
                                    protect_touched=protect_touched, clear_protection=clear_protection)
@@ -470,6 +421,7 @@ class DocumentEditStore:
         before = self.draft_snapshot()
         merged = merge_draft(before, value)
         if merged == before:
+            self._land(before)  # the same text written again can still change who owns it
             return EditOutcome()
         self._typing = None
         self._composition = None
@@ -511,6 +463,7 @@ class DocumentEditStore:
             return EditOutcome()
         if open_ is None and text == current:
             return EditOutcome()
+        held = self.ownership
         before = self.draft_snapshot()
         base = open_[1] if open_ is not None else before
         base_invalidations = open_[2] if open_ is not None else self.alignment_invalidations
@@ -556,14 +509,25 @@ class DocumentEditStore:
             if not composing and open_ is None and not remap.touched and not line_break and delta <= 1
             else None
         )
-        if composing:
-            self._composition = open_ if open_ is not None else (side, before, list(base_invalidations))
-        else:
-            self._composition = None
+        if open_ is not None or composing:
+            # A whole composition is one replacement of its net change.
+            _, origin, _, owned, span = open_ if open_ is not None else (side, before, None, held, None)
+            span = _compose(span, *(edit if edit is not None else (start, old_end, new_length)))
+            first, base_end, length = span
+            added = text[first:first + length]
+            self.landing = (owned if origin[side][first:base_end] == added
+                            else edit_ownership(owned, side, first, base_end, added))
+            self._composition = (side, origin, list(base_invalidations), owned, span) if composing else None
         edits = [(side, *edit)] if edit is not None else [(side, start, old_end, new_length)]
         merged = merge_draft(before, value)
         return self._commit_edit(before, merged, edits, exempt, remap, False, base_invalidations,
                                  protect_touched=True)
+
+    def end_composition(self) -> None:
+        """The input method closed; what comes next is a new step."""
+        if self._composition is not None:
+            self._composition = None
+            self._typing = None
 
     def set_direction(self, direction: str, *, view_state: dict[str, Any] | None = None) -> EditOutcome:
         value = self.draft_snapshot()
@@ -604,8 +568,7 @@ class DocumentEditStore:
                 self._session.snapshot(),
                 self._editor_state_provider() if view_state is None else view_state,
                 tuple(self.alignment_invalidations),
-                receipts=tuple(self.receipts),
-                had_receipts=self.had_receipts,
+                ownership=self.ownership,
             ),
         )
         if entry is None:
@@ -614,8 +577,7 @@ class DocumentEditStore:
         self._composition = None
         later = sr.parts_of(self.payload)
         self.restore_draft(entry.value)
-        self.receipts = list(entry.receipts)
-        self.had_receipts = entry.had_receipts
+        self.ownership = entry.ownership or ownership_of(entry.value)
         self.alignment_invalidations = [copy.deepcopy(item) for item in entry.invalidations]
         if "segments" in self.payload:
             # Only write the parts back when a result made after the snapshot

@@ -305,7 +305,7 @@ class StubHost:
     def report_unstorable_report(self, code: str) -> None:
         self.unstorable.append(code)
 
-    def report_translation_complete(self, mismatched: int) -> None:
+    def report_translation_complete(self, mismatched: int, note: str = "") -> None:
         self.completed.append(mismatched)
 
     def trust_review_snapshot(self, snapshot: dict) -> None:
@@ -1205,13 +1205,14 @@ def test_batch_resume_reopened_untranslated_partial_prefix_and_retranslate_undo(
         ]
 
         # 2. Multi-segment unaligned partial-prefix manuscript resumes tail with exact separator & before context
-        # (including replacing trailing whitespace cleanly); short (<2 segments) unaligned docs refuse overwrite cleanly.
+        # (including replacing trailing whitespace cleanly); a short document continues paragraph by paragraph too.
         short_existing = copy_payload_for_alignment_test("  First paragraph.\n\nSecond paragraph.\n", "已有译文", None)
         c_short, cl_short, _ = make(FakeClient(), short_existing)
-        assert c_short.has_resumable_remainder() is False
+        assert c_short.has_resumable_remainder() is True
         c_short.start_translation()
         await settle(c_short)
-        assert cl_short.translation_calls == []
+        assert [c["text"] for c in cl_short.translation_calls] == ["Second paragraph."]
+        assert c_short.payload["target"] == "已有译文\n\n[Second paragraph.]\n"
 
         partial_src = f"{p1}\n\n{p2}\n\n{p3}"
         partial = copy_payload_for_alignment_test(partial_src, "Prefix one.\n", None)

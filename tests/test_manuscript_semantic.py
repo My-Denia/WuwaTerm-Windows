@@ -591,13 +591,19 @@ def test_translation_fills_only_a_blank_target_and_keeps_separators(qapp) -> Non
         view._undo_replace()
         assert view._payload["target"] == "   "
 
-        # Existing text is never overwritten.
+        # Existing text is never overwritten: only a paragraph without a translation is sent.
         server = Server()
-        view = make_view(server, source, "已有译文")
+        view = make_view(server, source, "已有译文\n\n第二段")
         view._translate()
         await settle(view)
         assert server.sent("/v1/documents/translations") == []
         assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_ONLY_BLANK
+
+        server = Server()
+        view = make_view(server, source, "已有译文")
+        view._translate()
+        await settle(view)
+        assert view._payload["target"] == "已有译文\n\n[Second paragraph.]\n"
     asyncio.run(scenario())
 
 

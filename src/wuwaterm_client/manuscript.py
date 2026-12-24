@@ -1230,6 +1230,13 @@ def protected_paragraph_indices(entries: Any, target: str) -> set[int]:
     return protected
 
 
+
+def protected_paragraph_ranges(entries: Any, target: str) -> list[tuple[int, int]]:
+    """Where those paragraphs' text is."""
+    paragraphs = _paragraphs(target)
+    return [(paragraphs[i]["core_start"], paragraphs[i]["core_end"])
+            for i in sorted(protected_paragraph_indices(entries, target)) if i < len(paragraphs)]
+
 def minimal_splice(old: str, new: str) -> dict[str, int] | None:
     """The single replacement turning ``old`` into ``new``: longest common
     prefix and suffix, never overlapping. ``None`` when the texts are equal.

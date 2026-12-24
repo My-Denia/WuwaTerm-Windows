@@ -98,12 +98,12 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         self._view._conflict_mode = True
         self._view._refresh_conflicts()
 
-    def report_translation_complete(self, mismatched: int) -> None:
+    def report_translation_complete(self, mismatched: int, note: str = "") -> None:
         view = self._view
         view.preview.display(None)
         view._mismatch_prompt_active = bool(mismatched)
-        view.status_label.setText(strings.MANUSCRIPT_TRANSLATED_MISMATCH.format(count=mismatched) if mismatched
-                                  else strings.MANUSCRIPT_TRANSLATED)
+        view.status_label.setText((strings.MANUSCRIPT_TRANSLATED_MISMATCH.format(count=mismatched) if mismatched
+                                   else strings.MANUSCRIPT_TRANSLATED) + note)
         view._update_controls()
 
     def render_structure(self) -> None:

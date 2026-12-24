@@ -181,22 +181,6 @@ class CommandOutcome:
 
 
 @dataclass(frozen=True)
-class Receipt:
-    """Raw editor offsets for a checked unit, independent of review pair limits."""
-
-    start: int
-    end: int
-    left: int
-    right: int
-    human: bool = True
-    baseline: str | None = None
-    refs: list[dict] = field(default_factory=list)
-    open_start: bool = False
-    open_end: bool = False
-    needs_alignment: bool = False
-
-
-@dataclass(frozen=True)
 class HistoryEntry:
     """One step of the undo/redo history: the draft, the semantic session at
     that step, and the host's own view state (opaque here).
@@ -212,8 +196,7 @@ class HistoryEntry:
     view: dict[str, Any] | None = None
     invalidations: tuple[dict[str, Any], ...] = ()
     serial: int = 0
-    receipts: tuple[Receipt, ...] = ()
-    had_receipts: bool = False
+    ownership: Any = None
 
 
 @dataclass(frozen=True)

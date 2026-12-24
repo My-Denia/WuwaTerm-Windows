@@ -816,6 +816,9 @@ RECOVERY_DISCARD_BUTTON = "丢弃"
 RECOVERY_RESTORED_STATUS = "已恢复上次未保存的草稿。请检查后再保存或继续处理。"
 MANUSCRIPT_TRANSLATE_ONLY_BLANK = "只翻译空白的译文或尚未翻译的段落，不会覆盖已有译文。"
 MANUSCRIPT_TRANSLATE_CHANGED = "稿件或授权已更改，翻译已停止。已写入的译文会保留。"
+MANUSCRIPT_TRANSLATE_LEFT = "第 {line} 行起还没有译出，请再按一次“翻译”。"
+MANUSCRIPT_TRANSLATE_MORE_NOTICES = "另有 {count} 处需核对。"
+MANUSCRIPT_ALIGNMENT_NOT_SAVED = "重开后请核对对应位置。"
 MANUSCRIPT_SHORTCUTS = "快捷键：F8 / Shift+F8 下一条/上一条，Ctrl+Enter 采纳，Ctrl+Shift+E 调整，Ctrl+Shift+I 忽略，Ctrl+Shift+R 检查译文，Ctrl+Shift+T 翻译；按 F1 查看全部快捷键。"
 
 

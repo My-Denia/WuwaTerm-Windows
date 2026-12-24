@@ -3406,8 +3406,9 @@ def test_foreground_waiting_on_capabilities_gets_fresh_seq_for_dictionary_and_wi
             assert view._service_dictionary is not None
             assert view._service_dictionary.revision == OTHER_REVISION
             assert view._terms_db_revision() == OTHER_REVISION
-            assert view._payload["target"] == "甲句。\n\n[MT:Second line.]"
-            assert translate_calls == ["Second line."]
+            # Both sentences sit on one source line, so their translations do too.
+            assert view._payload["target"] == "甲句。 [MT:Second line.]"
+            assert [sent.strip() for sent in translate_calls] == ["Second line."]
         finally:
             fg_caps_release.set()
             await client.aclose()
