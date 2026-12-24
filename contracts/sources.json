@@ -1,10 +1,10 @@
 {
   "core": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "25d723aff25a39b8c58b2bc4789aa183e9414700",
+    "commit": "39fe2077aebdf1b89594ce2239318340f2684075",
     "files": {
       "src/wuwaterm_api/__init__.py": "899c04b074cc81c315c5d97c951bc26046d23abd10d0fb0f7ebb3dfed0dc47c6",
-      "docs/api/openapi.json": "987f37483748c5549342ff400b20a673f63c246ffd4828005798351427b98ca3",
+      "docs/api/openapi.json": "63edc7f8e735a2ec42a75d7fe8b8cc5f64b267d2cb6b5803dcc0487f22a74505",
       "contracts/established-renderings-v1.json": "0ad431f3fd22ea6171c8e3bba1a32c306f02368ee1654eb70772b1d22f6fd787",
       "contracts/segmentation-v1.json": "23886d22236e69ac44c2d824ac95d0c0d24a137596015fa3715b9567a425ab8a",
       "contracts/structured-formats-v1/cases.json": "632804d84fc340dd7162e618925d288c2ce993226d53862b29d2cc188f955d16",
@@ -34,12 +34,12 @@
   },
   "web": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "150433f8a5e893469905166094d4dce529874fd6",
+    "commit": "a5e3caaf101ea09278b5a0c5788e0679a2e670d4",
     "subdirectory": "web",
     "files": {
       "contracts/workbench-state/cases.json": "226368210e557d061f02fbb0fb1a48e215d050668a5cdb2fa42329c4af71e8c2",
       "contracts/workbench-state/duplicate-attribution.json": "9b8d6211a4bb9fc10c17b4ba0ee419397810a4410263e95f7d1e97fe9be1d2f4",
-      "package.json": "8d887bef8c0c527dde20a4598a7d1ae31b3771bcbe9b76d1f524caf538dc10f8",
+      "package.json": "21e03c46fe84ed3e9db66f4426c7ff43668d105d0d88fc2179f674b7ec65f482",
       "lib/manuscript.js": "ea457a45fb6bff9f138e1b77a855faf39974837eb1a9bd48a0b02a7d89137c1a",
       "lib/direction.js": "c21ce8a2b7d7516288dbdc3f6bad0c20b6424ede621e78ec390a909c83f71e58",
       "lib/review-report.js": "b8af2d636f935b43fd8e80305070ccba122c1aa2d4167e15032e989ff4dc9ae0",
@@ -115,8 +115,8 @@
       "contracts/manuscript-v3/valid-v3-with-semantic.json": "3e5c22a125fa57a2c718117fbb4f55ea78679854c838f6d7e2c02b11ad3e67ae",
       "contracts/manuscript-v3/invalid-v3-129-decisions.json": "e7d5b83839aa9d268ea93cf1ed513a0ebe09404acb2b031d6b052e3062d688b0",
       "lib/markdown-report.ts": "e13e50cc710aa6a261fb1aea87e7b8dd90ac838c3d5f4d11152f4fec0638bcb0",
-      "lib/messages.ts": "fe3d1bd12f7550a6b22f34d356b5da16b4c385b43b198d7ac4c0979746efffd6",
-      "lib/dictionary-labels.ts": "75e1db73eb6dc79d0441ddea3b341f8d988fbbf1e97e5c876b47a046a6ffa306",
+      "lib/messages.ts": "26a442e4c9e0ec21efcb23b627307919ee5dce90fab465e1a45e6998e867d2e7",
+      "lib/dictionary-labels.ts": "03ae9b8c2a68d9cb2bca1d76723b6bae9d93e1cf213abc903c8544a43ebe8468",
       "lib/review-navigation.js": "934460d7b961524ba876de4766076b4564c1c128adcbadf5f3d477464fc73929",
       "lib/ui-runtime.ts": "b74e937d91f40eb7c3b7fff77292d5507b2a06de403d535cd572d8a15eb9df21",
       "contracts/manuscript-v4/SPEC.md": "0d578d9272d9e164dbc1240b6fcff519bf7b5a0181d7e5f1cb4b66ae082f6cf2",
