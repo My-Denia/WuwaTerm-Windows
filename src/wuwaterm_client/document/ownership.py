@@ -388,6 +388,16 @@ def _line_span(pieces):
     return total
 
 
+def _beside(pieces):
+    """The first words met in ``pieces`` when at most one line break leads to them."""
+    gap = ""
+    for p in pieces:
+        if p.text.strip():
+            return p if len(_NEWLINE.findall(gap)) <= 1 else None
+        gap += p.text
+    return None
+
+
 def _match(text, parts, spans, cuts, insertions=()):
     """Give each of ``spans`` that reads as a cut line the owners that line had.
     Only a span without owners takes them, or one that has just arrived
@@ -507,6 +517,21 @@ def _splice(doc, cuts, side, start, end, text, rewrite=""):
         everything = tuple(lost)
     else:  # the list itself when there is one, so that lines go on sharing it
         everything = lists[0] if len(lists) == 1 else tuple(dict.fromkeys(k for owners in lists for k in owners))
+    # Translation written where a line of a longer translation stood stays that
+    # translation's: without an owner, the next paragraph waiting would take it as
+    # its own and never be translated.
+    if side == "target" and not everything and l is None and r is None and text.strip():
+        if lists:  # over whole lines, in one step
+            everything = tuple(dict.fromkeys(k for owners in lists for k in owners))
+            mixed = mixed or any(p.mixed and p.text.strip() for p in deleted)
+        elif (not rewrite and not any(p.text.strip() for p in deleted)
+                and not _BLANK.search(text.strip())):
+            # On a line emptied before: the records say whose line went. Several
+            # paragraphs arriving there are more than that line was.
+            gone = {k for _, pieces in cuts.held.values() for p in pieces for k in p.owners}
+            for near in (_beside(reversed(left)), _beside(right)):
+                if near and not everything:
+                    everything = tuple(k for k in near.owners if k in gone)
     for index, line in enumerate(lines):
         here, at = at, at + len(line)
         if index % 2:
