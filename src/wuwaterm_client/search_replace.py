@@ -46,7 +46,7 @@ class ReplaceResult:
 
     ``edit`` describes the changed envelope. For a scoped replacement
     apply ``edits`` in the given right-to-left order so untouched ranges
-    between matches retain their alignments and translation receipts.
+    between matches keep their alignments and their own source lines.
     """
 
     side: SearchSide

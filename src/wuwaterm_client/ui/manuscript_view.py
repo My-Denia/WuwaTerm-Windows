@@ -3628,7 +3628,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._recovery_timer.stop()
         if self.document_dirty and self._has_recovery_content(self._payload):
             try:
-                snapshot = prepare_recovery_snapshot(self._payload, self._controller.semantic_texts)
+                alignments = self._controller.translator.alignments_for_recovery()
+                snapshot = prepare_recovery_snapshot({**self._payload, "alignments": alignments},
+                                                     self._controller.semantic_texts)
                 save_recovery(self._recovery_path, snapshot, source_path=self._path,
                               alignment_invalidations=self._controller.alignment_invalidations)
             except (OSError, WorkfileError):

@@ -14,7 +14,10 @@ from PySide6.QtWidgets import QApplication
 
 from wuwaterm_client import strings
 from wuwaterm_client.api import ApiClient
+from wuwaterm_client.document.edit_store import ownership_of
+from wuwaterm_client.document.ownership import untranslated_spans
 from wuwaterm_client.manuscript import empty_workfile
+from wuwaterm_client.recovery import load_recovery
 from wuwaterm_client.segmentation import SEGMENT_LIMIT
 from segment_fixture import segment_text
 from wuwaterm_client.ui.editor_widget import scroll_to_position
@@ -1015,3 +1018,20 @@ def test_a_growing_draft_stays_on_screen_until_the_reader_pages_away(qapp, keys_
         assert not last_line_on_screen()
     finally:
         view.close()
+
+
+def test_a_crash_draft_does_not_call_newly_typed_text_translated(qapp, tmp_path) -> None:
+    source, target = "Alpha line one.\nBeta line two.\n", "甲一行。\n乙二行。\n"
+    view = make_view(Transport(), source=source, target=target, alignments=[{
+        "source": {"start": 0, "end": len(source) - 1, "text": source[:-1]},
+        "target": {"start": 0, "end": len(target) - 1, "text": target[:-1]},
+    }])
+    cursor = view.source_edit.textCursor()
+    cursor.setPosition(len("Alpha line one.\n"))
+    cursor.insertText("Gamma brand new.\n")
+    view._recovery_path = tmp_path / "draft.json"
+    view._save_recovery_snapshot()
+    saved = load_recovery(view._recovery_path).payload
+    restored = ownership_of(saved)
+    assert [saved["source"][a:b] for a, b in untranslated_spans(restored)] == ["Gamma brand new."]
+    view.close()

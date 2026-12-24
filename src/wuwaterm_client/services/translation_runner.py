@@ -887,6 +887,15 @@ class TranslationRunner:
             return held, False  # still true, and possibly finer than the export
         return rows or held, False
 
+    def alignments_for_recovery(self) -> list[dict] | None:
+        """The alignment field for a crash draft: the held rows, unless they call
+        untranslated text translated. Only then is the export worth its cost."""
+        held = self._edits.payload["alignments"]
+        if held is None or not _overstates(
+                held, untranslated_spans(self._edits.ownership), self._edits.payload["source"]):
+            return held
+        return self.alignments_for_save()[0]
+
     async def _prepare(self, run: Translation, doc: DocumentText) -> dict:
         while True:
             await self._wait_for_composition()
