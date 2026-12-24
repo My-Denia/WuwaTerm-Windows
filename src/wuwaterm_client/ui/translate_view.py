@@ -302,6 +302,7 @@ class TranslateView(QWidget):
             header.setObjectName("editorHeader")
             header_row = QHBoxLayout(header)
             header_row.setContentsMargins(14, 5, 14, 5)
+            header_row.addStrut(34)  # a header button's height, so both editors start level
             header_row.addWidget(label)
             header_row.addStretch(1)
             if editor is self.result_edit:
@@ -396,11 +397,14 @@ class TranslateView(QWidget):
         layout.addWidget(self.banner)
         layout.addWidget(self.field_error)
         layout.addWidget(self.content_splitter, 1)
-        layout.addWidget(cost_note)
-        layout.addWidget(self.miss_note)
-        layout.addWidget(self.cancel_note)
-        layout.addWidget(self.diagnostics_button, 0, Qt.AlignmentFlag.AlignLeft)
-        layout.addWidget(self._request_id_row)
+        notes = QVBoxLayout()
+        notes.setContentsMargins(14, 0, 14, 0)  # the pane titles' left edge
+        notes.addWidget(cost_note)
+        notes.addWidget(self.miss_note)
+        notes.addWidget(self.cancel_note)
+        notes.addWidget(self.diagnostics_button, 0, Qt.AlignmentFlag.AlignLeft)
+        notes.addWidget(self._request_id_row)
+        layout.addLayout(notes)
         layout.addWidget(self.status_label)
 
         # The first paint has to agree with the endpoint too, not only every
