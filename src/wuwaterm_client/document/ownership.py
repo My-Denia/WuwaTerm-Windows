@@ -705,20 +705,23 @@ def _changed(doc, translated):
         groups.append((a, b, k))
         if one and b - a == len(k.source) and s.startswith(k.source, a):
             continue
-        lists_of = tuple(map(id, on))
-        if lists_of not in read:  # a list shared by thousands of owners is read once
-            # In the order they stand: one owner's words may be on several lists.
-            said = on[0] if len(on) == 1 else sorted(chain.from_iterable(on))
-            read[lists_of] = "".join(_words(s[u:v]) for u, v in said)
-        now, then = read[lists_of], _words(k.source)
-        if (now != then
-                # Another translation took over part of it, which is still beside this one.
-                and not (len(now) < len(then) and (_stands(s, a, then, 1) or _stands(s, b, then, -1)))
-                # Whole lines moved elsewhere say what they said.
-                and not (len(now) == len(then)
-                         and sorted(_words(s[u:v]) for x in on for u, v in x)
-                         == sorted(filter(None, map(_words, _NEWLINE.split(k.source)))))):
-            odd.add(k)
+        for x in on:  # a list shared by thousands of owners is read once
+            if id(x) not in read:
+                read[id(x)] = "".join(_words(s[u:v]) for u, v in x)
+        size, then = sum(len(read[id(x)]) for x in on), _words(k.source)
+        if size == len(then):
+            # One owner's words may be on several lists: joined as they stand.
+            now = read[id(on[0])] if len(on) == 1 else "".join(
+                _words(s[u:v]) for u, v in sorted(chain.from_iterable(on)))
+            if (now == then
+                    # Whole lines moved elsewhere say what they said.
+                    or sorted(_words(s[u:v]) for x in on for u, v in x)
+                    == sorted(filter(None, map(_words, _NEWLINE.split(k.source))))):
+                continue
+        # Another translation took over part of it, which is still beside this one.
+        elif size < len(then) and (_stands(s, a, then, 1) or _stands(s, b, then, -1)):
+            continue
+        odd.add(k)
     if not odd:
         return []
     joined = []
