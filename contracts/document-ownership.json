@@ -1,0 +1,250 @@
+[
+  {
+    "name": "line-edges",
+    "source": "AB\nC",
+    "target": "ab\nc",
+    "units": [{"start": 0, "end": 2, "left": 0, "right": 2, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 3, "end": 4, "left": 3, "right": 4, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["source", 2, 2, "Y"], ["source", 0, 0, "X"], ["source", 6, 6, "Z"]],
+    "expected": {"pending": [], "notices": [], "done": [{"start": 0, "end": 4, "origin": "human", "target": "ab", "baseline": "ab", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 5, "end": 7, "origin": "human", "target": "c", "baseline": "c", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "hard-cut-closed",
+    "source": "AB",
+    "target": "ab",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 1, "end": 2, "left": 1, "right": 2, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["source", 1, 1, "X"]],
+    "expected": {"pending": [], "notices": [], "done": [{"start": 0, "end": 2, "origin": "human", "target": "a", "baseline": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 3, "origin": "machine", "target": "b", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "hard-cut-open",
+    "source": "AB",
+    "target": "a",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["source", 1, 1, "X"]],
+    "expected": {"pending": [{"start": 1, "end": 3, "at": 1, "prefix": "", "suffix": ""}], "notices": [], "done": [{"start": 0, "end": 1, "origin": "machine", "target": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "replace-through-next",
+    "source": "A\nB\nC",
+    "target": "a\nbb\nc",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 3, "left": 2, "right": 4, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 4, "end": 5, "left": 5, "right": 6, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["target", 3, 6, "Z"]],
+    "expected": {"pending": [], "notices": ["第 2 行：段落不对应，请对齐后重译。"], "done": [{"start": 0, "end": 1, "origin": "machine", "target": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 5, "origin": "human", "target": "bZ", "baseline": "bb\nc", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "rewrite-then-enter",
+    "source": "A",
+    "target": "a",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["target", 0, 1, "XY"], ["target", 1, 1, "\n"]],
+    "expected": {"pending": [], "notices": ["第 1 行：段落不对应，请对齐后重译。"], "done": [{"start": 0, "end": 1, "origin": "human", "target": "X\nY", "baseline": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "clear-from-previous-end",
+    "source": "A\nB\nC",
+    "target": "a\nb\nc",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 3, "left": 2, "right": 3, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 4, "end": 5, "left": 4, "right": 5, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["target", 3, 5, ""]],
+    "expected": {"pending": [{"start": 4, "end": 5, "at": 3, "prefix": "\n", "suffix": ""}], "notices": [], "done": [{"start": 0, "end": 1, "origin": "machine", "target": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 3, "origin": "machine", "target": "b", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "manual-new-line",
+    "source": "A\nB",
+    "target": "a",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["target", 1, 1, "\n"], ["target", 2, 2, "X"]],
+    "expected": {"pending": [], "notices": ["第 2 行：按你写的译文处理，请核对。"], "done": [{"start": 0, "end": 1, "origin": "machine", "target": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 3, "origin": "human", "target": "X"}]}
+  },
+  {
+    "name": "three-line-paragraph",
+    "source": "A\nB\nC\n\nD",
+    "target": "",
+    "units": [],
+    "edits": [["target", 0, 0, "X"]],
+    "expected": {"pending": [{"start": 7, "end": 8, "at": 1, "prefix": "\n\n", "suffix": ""}], "notices": ["第 1 行：按你写的译文处理，请核对。"], "done": [{"start": 0, "end": 5, "origin": "human", "target": "X"}]}
+  },
+  {
+    "name": "prefix-then-enter",
+    "source": "A",
+    "target": "a",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["source", 0, 0, "X"], ["source", 1, 1, "\n"]],
+    "expected": {"pending": [{"start": 0, "end": 1, "at": 0, "prefix": "", "suffix": "\n"}], "notices": [], "done": [{"start": 2, "end": 3, "origin": "machine", "target": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "insert-inside-unit",
+    "source": "A\nB",
+    "target": "a\nb",
+    "units": [{"start": 0, "end": 3, "left": 0, "right": 3, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["source", 2, 2, "X\n"]],
+    "expected": {"pending": [{"start": 2, "end": 3, "at": 2, "prefix": "", "suffix": "\n"}], "notices": [], "done": [{"start": 0, "end": 1, "origin": "machine", "target": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 4, "end": 5, "origin": "machine", "target": "b", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "clear-inside-unit",
+    "source": "A\nB\nC",
+    "target": "a\nb\nc",
+    "units": [{"start": 0, "end": 5, "left": 0, "right": 5, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["target", 2, 3, ""]],
+    "expected": {"pending": [{"start": 2, "end": 3, "at": 2, "prefix": "", "suffix": ""}], "notices": [], "done": [{"start": 0, "end": 1, "origin": "machine", "target": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 4, "end": 5, "origin": "machine", "target": "c", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "delete-pair-append",
+    "source": "A\nB",
+    "target": "a\nb",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 3, "left": 2, "right": 3, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["source", 1, 3, ""], ["target", 1, 3, ""], ["source", 1, 1, "\nX"]],
+    "expected": {"pending": [{"start": 2, "end": 3, "at": 1, "prefix": "\n", "suffix": ""}], "notices": [], "done": [{"start": 0, "end": 1, "origin": "machine", "target": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "orphan-at-end",
+    "source": "A\nB\nC",
+    "target": "a\nb",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 3, "left": 2, "right": 3, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["source", 2, 4, ""]],
+    "expected": {"pending": [{"start": 2, "end": 3, "at": 3, "prefix": "\n", "suffix": ""}], "notices": [], "done": [{"start": 0, "end": 1, "origin": "machine", "target": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "split-one-line",
+    "source": "AB",
+    "target": "ab",
+    "units": [{"start": 0, "end": 2, "left": 0, "right": 2, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["source", 1, 1, "\nX\n"]],
+    "expected": {"pending": [], "notices": ["第 2 行：没有安全的插入位置，请对齐后重译。"], "done": [{"start": 0, "end": 1, "origin": "machine", "target": "ab", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 4, "end": 5, "origin": "human"}]}
+  },
+  {
+    "name": "remove-break",
+    "source": "A\nB",
+    "target": "a",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["source", 1, 2, ""]],
+    "expected": {"pending": [{"start": 1, "end": 2, "at": 1, "prefix": "", "suffix": ""}], "notices": [], "done": [{"start": 0, "end": 1, "origin": "machine", "target": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "target-prefix",
+    "source": "A\nB",
+    "target": "a\nb",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 3, "left": 2, "right": 3, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["target", 2, 2, "X"]],
+    "expected": {"pending": [], "notices": [], "done": [{"start": 0, "end": 1, "origin": "machine", "target": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 3, "origin": "human", "target": "Xb", "baseline": "b", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "split-translation",
+    "source": "A\nB\nC",
+    "target": "aa\nb",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 2, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 3, "left": 3, "right": 4, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["target", 1, 1, "\n"]],
+    "expected": {"pending": [{"start": 4, "end": 5, "at": 5, "prefix": "\n", "suffix": ""}], "notices": ["第 1 行：段落不对应，请对齐后重译。"], "done": [{"start": 0, "end": 1, "origin": "human", "target": "a\na", "baseline": "aa", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 3, "origin": "machine", "target": "b", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "ambiguous-handwriting",
+    "source": "A\nB\nC",
+    "target": "a\nb",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 3, "left": 2, "right": 3, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["target", 3, 3, "\nX"], ["target", 2, 3, ""]],
+    "expected": {"pending": [], "notices": ["第 2 行：无法确定手写译文对应哪段，请补全或删去手写译文。"], "done": [{"start": 0, "end": 1, "origin": "machine", "target": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "move-source",
+    "source": "A\nB\nC\nD",
+    "target": "a\nb\nc\nd",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 3, "left": 2, "right": 3, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 4, "end": 5, "left": 4, "right": 5, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 6, "end": 7, "left": 6, "right": 7, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["source", 2, 4, ""], ["source", 5, 5, "\nB"]],
+    "expected": {"pending": [], "notices": ["第 4 行：译文顺序不同，请移动译文。"], "done": [{"start": 0, "end": 1, "origin": "machine", "target": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 3, "origin": "machine", "target": "c", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 4, "end": 5, "origin": "machine", "target": "d", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 6, "end": 7, "origin": "machine", "target": "b", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "merge-delete",
+    "source": "A\nB\nC",
+    "target": "a\nb\nc",
+    "units": [{"start": 0, "end": 5, "left": 0, "right": 5, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["source", 1, 2, ""], ["source", 2, 4, ""]],
+    "expected": {"pending": [], "notices": ["第 1 行：段落不对应，请对齐后重译。"], "done": [{"start": 0, "end": 2, "origin": "human", "target": "a\nb", "baseline": "ab", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "three-to-ten",
+    "source": "A\nB\nC",
+    "target": "a\nb\nc",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 3, "left": 2, "right": 3, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 4, "end": 5, "left": 4, "right": 5, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["source", 0, 5, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9"]],
+    "expected": {"pending": [], "notices": ["第 1 行：段落不对应，请对齐后重译。"], "done": [{"start": 0, "end": 19, "origin": "human", "target": "a\nb\nc", "baseline": "a\nb\nc", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "unequal-unit",
+    "source": "A\nB",
+    "target": "a\nb\nc",
+    "units": [{"start": 0, "end": 3, "left": 0, "right": 5, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["target", 2, 4, ""]],
+    "expected": {"pending": [], "notices": ["第 1 行：段落不对应，请对齐后重译。"], "done": [{"start": 0, "end": 3, "origin": "human", "target": "a\nc", "baseline": "a\nb\nc", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "mixed-rewrite",
+    "source": "A\nB",
+    "target": "a",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["source", 0, 3, "X"]],
+    "expected": {"pending": [], "notices": ["第 1 行：混有未译原文，请选中这段重译。"], "done": [{"start": 0, "end": 1, "origin": "human", "target": "a", "baseline": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "merged-target",
+    "source": "A\n\nB",
+    "target": "a\n\nb",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 3, "end": 4, "left": 3, "right": 4, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["target", 1, 3, ""]],
+    "expected": {"pending": [], "notices": ["第 1 行：段落不对应，请对齐后重译。"], "done": [{"start": 0, "end": 4, "origin": "human", "target": "ab", "baseline": "a\n\nb", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "discontinuous-source",
+    "source": "A\nX\nB",
+    "target": "a\nb",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 4, "end": 5, "left": 2, "right": 3, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["target", 1, 2, ""]],
+    "expected": {"pending": [], "notices": ["第 2 行：没有安全的插入位置，请对齐后重译。"], "done": [{"start": 0, "end": 1, "origin": "human", "target": "ab", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 4, "end": 5, "origin": "human"}]}
+  },
+  {
+    "name": "orphan-revised",
+    "source": "A\nB\nC",
+    "target": "a\nb",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 3, "left": 2, "right": 3, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["source", 2, 4, ""], ["target", 2, 3, "X"]],
+    "expected": {"pending": [], "notices": ["第 2 行：按你写的译文处理，请核对。"], "done": [{"start": 0, "end": 1, "origin": "machine", "target": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 3, "origin": "human", "target": "X"}]}
+  },
+  {
+    "name": "two-manual-lines",
+    "source": "A",
+    "target": "",
+    "units": [],
+    "edits": [["target", 0, 0, "one\ntwo"]],
+    "expected": {"pending": [], "notices": ["第 1 行：按你写的译文处理，请核对。"], "done": [{"start": 0, "end": 1, "origin": "human", "target": "one\ntwo"}]}
+  },
+  {
+    "name": "hard-cut-cleared",
+    "source": "AB",
+    "target": "ab",
+    "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 1, "end": 2, "left": 1, "right": 2, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["target", 1, 2, ""]],
+    "expected": {"pending": [{"start": 1, "end": 2, "at": 1, "prefix": "", "suffix": ""}], "notices": [], "done": [{"start": 0, "end": 1, "origin": "machine", "target": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "edited-split-unit",
+    "source": "A\nB",
+    "target": "a\nb",
+    "units": [{"start": 0, "end": 3, "left": 0, "right": 3, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["target", 2, 3, "Z"], ["source", 2, 2, "X\n"]],
+    "expected": {"pending": [{"start": 2, "end": 3, "at": 2, "prefix": "", "suffix": "\n"}], "notices": [], "done": [{"start": 0, "end": 1, "origin": "machine", "target": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 4, "end": 5, "origin": "human", "target": "Z", "baseline": "b", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "owned-separator",
+    "source": "A\n\nB",
+    "target": "a\n\n",
+    "units": [{"start": 0, "end": 3, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [],
+    "expected": {"pending": [{"start": 3, "end": 4, "at": 3, "prefix": "", "suffix": ""}], "notices": [], "done": [{"start": 0, "end": 3, "origin": "machine", "target": "a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  },
+  {
+    "name": "unicode-offsets",
+    "source": "💠A\nB",
+    "target": "◇a\nb",
+    "units": [{"start": 0, "end": 2, "left": 0, "right": 2, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 3, "end": 4, "left": 3, "right": 4, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
+    "edits": [["source", 3, 3, "新\n"]],
+    "expected": {"pending": [{"start": 3, "end": 4, "at": 3, "prefix": "", "suffix": "\n"}], "notices": [], "done": [{"start": 0, "end": 2, "origin": "machine", "target": "◇a", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 5, "end": 6, "origin": "machine", "target": "b", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+  }
+]
