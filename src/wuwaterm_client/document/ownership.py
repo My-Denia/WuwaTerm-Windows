@@ -140,10 +140,10 @@ def _pieces(text, keys=(), original=False, mixed=False):
                  for m in re.finditer(r"\S+|[^\S\r\n]+|[\r\n]+", text))
 
 
-def _pair(source, target, baseline=None, refs=(), human=False, typed=False, drafted=True):
+def _pair(source, target, baseline=None, refs=(), human=False, typed=False, drafted=False):
     """Pieces of one new unit. Only hand-written translation is not original.
-    ``drafted``: a model wrote ``target``; texts merely read from a file do not
-    say who did, so their owners carry no draft to be written over."""
+    ``drafted``: the caller knows a model wrote ``baseline`` (``target`` when
+    none is given). Without that the owners carry no draft to be written over."""
     baseline = target if baseline is None and not human else baseline
     if source.strip() and target.strip() and not re.search(r"[\r\n]", source + target):
         unit = Unit(source, target, baseline, tuple(refs), human, (1, 1))
@@ -287,7 +287,7 @@ class Document:
                            and not any(re.search(r"[\r\n]", source[a:b]) for a, b in src))
         units = []
         for a, b, x, y in pairs:
-            unit = dict(start=a, end=b, left=x, right=y, drafted=False)
+            unit = dict(start=a, end=b, left=x, right=y)
             if any(l < y and x < r for l, r in confirmed):
                 unit.update(human=True, baseline=target[x:y])
             units.append(unit)
@@ -295,7 +295,8 @@ class Document:
 
     @classmethod
     def seed(cls, source, target="", units=()):
-        """Units in document order: start/end/left/right and optional baseline, refs, human."""
+        """Units in document order: start/end/left/right and optional baseline,
+        refs, human, and drafted: a model wrote it (see ``_pair``)."""
         src, tgt = [], []
         a = x = 0
         for unit in units:
@@ -306,7 +307,7 @@ class Document:
             tgt.extend(_pieces(target[x:y], original=True))
             a, x = unit["end"], unit["right"]
             first, second = _pair(source[b:a], target[y:x], unit.get("baseline"), unit.get("refs", ()),
-                                  unit.get("human", False), drafted=unit.get("drafted", True))
+                                  unit.get("human", False), drafted=unit.get("drafted", False))
             src.extend(first)
             tgt.extend(second)
         return cls(source, target, tuple(src) + _pieces(source[a:]), tuple(tgt) + _pieces(target[x:], original=True))
@@ -393,9 +394,9 @@ def _line_span(pieces):
     return total
 
 
-def _beside(pieces):
-    """The first words met in ``pieces`` when at most one line break leads to them."""
-    gap = ""
+def _beside(pieces, gap=""):
+    """The first words met in ``pieces`` when at most one line break leads to
+    them, counting those already in ``gap``."""
     for p in pieces:
         if p.text.strip():
             return p if len(_NEWLINE.findall(gap)) <= 1 else None
@@ -534,7 +535,8 @@ def _splice(doc, cuts, side, start, end, text, rewrite=""):
             # On a line emptied before: the records say whose line went. Several
             # paragraphs arriving there are more than that line was.
             gone = {k for _, pieces in cuts.held.values() for p in pieces for k in p.owners}
-            for near in (_beside(reversed(left)), _beside(right)):
+            lead, tail = text[:len(text) - len(text.lstrip())], text[len(text.rstrip()):]
+            for near in (_beside(reversed(left), lead), _beside(right, tail)):
                 if near and not everything:
                     everything = tuple(k for k in near.owners if k in gone)
         if everything and sum(bool(t.strip()) for t in _NEWLINE.split(text)) > 1:
@@ -703,10 +705,12 @@ def _changed(doc, translated):
         groups.append((a, b, k))
         if one and b - a == len(k.source) and s.startswith(k.source, a):
             continue
-        for x in on:  # a list shared by thousands of owners is read once
-            if id(x) not in read:
-                read[id(x)] = "".join(_words(s[u:v]) for u, v in x)
-        now, then = "".join(read[id(x)] for x in on), _words(k.source)
+        lists_of = tuple(map(id, on))
+        if lists_of not in read:  # a list shared by thousands of owners is read once
+            # In the order they stand: one owner's words may be on several lists.
+            said = on[0] if len(on) == 1 else sorted(chain.from_iterable(on))
+            read[lists_of] = "".join(_words(s[u:v]) for u, v in said)
+        now, then = read[lists_of], _words(k.source)
         if (now != then
                 # Another translation took over part of it, which is still beside this one.
                 and not (len(now) < len(then) and (_stands(s, a, then, 1) or _stands(s, b, then, -1)))
@@ -725,8 +729,10 @@ def _changed(doc, translated):
         else:
             joined.append([a, b, [k]])
     return [(a, b, keys) for a, b, keys in joined
-            # Several run onto one line still say, in order, what each said.
-            if not odd.isdisjoint(keys) and _words(s[a:b]) != "".join(_words(k.source) for k in keys)]
+            # Several run onto one line still say, in order, what each said; one
+            # whose words a saved file could not quote says nothing to compare.
+            if not odd.isdisjoint(keys)
+            and (not all(k.source for k in keys) or _words(s[a:b]) != "".join(_words(k.source) for k in keys))]
 
 
 def _drafted(owners):
@@ -1091,7 +1097,7 @@ def _spacing(before, text):
 def replace_pair(doc: Document, a, b, x, y, text, refs=(), human=False) -> Document:
     """Write ``text`` over the translation [x, y) as the new pair of source [a, b)."""
     lead, text = _spacing(doc.target[max(x - 1, 0):x], text)
-    first, second = _pair(doc.source[a:b], text, refs=refs, human=human)
+    first, second = _pair(doc.source[a:b], text, refs=refs, human=human, drafted=not human)
     return replace(doc, src=_bind(doc.src, [(a, b, first)]),
                    target=doc.target[:x] + lead + text + doc.target[y:],
                    tgt=_bind(doc.tgt, [(x, y, _pieces(lead) + second)]))
@@ -1139,8 +1145,8 @@ def realign(doc: Document, alignments) -> Document:
         typed = any(left < y and x < right for left, right in hand)
         human = typed or any(row["origin"] == "human" for row in rows)
         # What the machine had, so that only what the user changed stays claimed.
-        drafted = all(key.baseline is not None
-                      for k, _ in old if k.left < y and x < k.right for key in k.keys)
+        had = [key for k, _ in old if k.left < y and x < k.right for key in k.keys]
+        drafted = bool(had) and all(key.baseline is not None for key in had)
         before = (row.get("baseline") if row["origin"] == "human" else row["target"] for row in rows)
         refs = tuple(dict.fromkeys(tuple(sorted(ref.items())) for row in rows for ref in row.get("refs", ())))
         first, second = _pair(doc.source[a:b], doc.target[x:y], "\n".join(v for v in before if v) or None,
@@ -1234,7 +1240,7 @@ def _plan(doc):
                 written, source = [(0, y - x)], [(0, b - a)]
             for (u, v), (l, r) in zip(source, written):
                 typed = any(hand and i < x + r and x + l < j for i, j, hand in fills)
-                first, second = _pair(s[a + u:a + v], t[x + l:x + r], human=typed, typed=typed, drafted=False)
+                first, second = _pair(s[a + u:a + v], t[x + l:x + r], human=typed, typed=typed)
                 patches.append((a + u, a + v, first))
                 translations.append((x + l, x + r, second))
             continue
@@ -1391,7 +1397,7 @@ def land_over(doc: Document, request, sent: str, start: int, end: int, text: str
             if right.strip() and not _break(suffix):
                 spaced = bool(suffix) or any(c.isspace() for c in doc.source[b - 1:b + 1])
                 suffix = _seam(text, right) if spaced and not right[:1].isspace() else ""
-            first, second = _pair(raw, text, refs=refs)
+            first, second = _pair(raw, text, refs=refs, drafted=True)
             new = _pieces(prefix) + second + _pieces(suffix)
             return replace(doc, src=_bind(doc.src, [(a, b, first)]),
                            target=doc.target[:x] + prefix + text + suffix + doc.target[x:],

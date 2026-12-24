@@ -31,7 +31,8 @@ def played(case):
     d = (
         Document.reopen(case["source"], case["target"], case.get("alignments"), case.get("confirmed", ()))
         if case.get("reopen")
-        else Document.seed(case["source"], case["target"], case["units"])
+        # A seeded unit of the contract was written by a model.
+        else Document.seed(case["source"], case["target"], [dict(drafted=True) | unit for unit in case["units"]])
     )
     undo = []
     redo = []

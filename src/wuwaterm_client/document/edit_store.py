@@ -330,7 +330,7 @@ class DocumentEditStore:
             # What the machine had there, so only what differs stays claimed.
             before = (old.get("baseline") if old["origin"] == "human" else old.get("target")
                       for old in covered[bisect_left(starts, a):bisect_left(starts, b)] if old["end"] <= b)
-            units.append(dict(start=a, end=b, left=x, right=y, human=True,
+            units.append(dict(start=a, end=b, left=x, right=y, human=True, drafted=True,
                               baseline="\n".join(v for v in before if v) or None))
         return Document.seed(held.source, text, units)
 

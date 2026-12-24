@@ -32,10 +32,18 @@ class DocumentText:
     def offset(self, raw):
         return raw - self.removed[bisect_right(self.ends, raw)]
 
+    def _before(self, at):
+        """How many tags come before visible offset ``at``. A closing tag right
+        there closes what precedes it, so it is one of them."""
+        count = bisect_left(self.at, at)
+        while at and count < len(self.tags) and self.at[count] == at and self.tags[count].startswith("</"):
+            count += 1
+        return count
+
     def original(self, at):
         if at == len(self.source):
             return len(self.raw)
-        return at + self.removed[bisect_left(self.at, at)]
+        return at + self.removed[self._before(at)]
 
     def fields(self):
         return dict(source=self.source, structures=[dict(at=i, hint="") for i in self.at])
@@ -46,8 +54,8 @@ class DocumentText:
         if not self.tags:
             return self.source[a:lo] + event["text"] + self.source[hi:b]
         # Reinsert even groups too large for Core to include in parts.
-        first = bisect_left(self.at, a)
-        last = len(self.tags) if b == len(self.source) else bisect_left(self.at, b)
+        first = self._before(a)
+        last = len(self.tags) if b == len(self.source) else self._before(b)
         if start is not None:
             first = bisect_right(self.ends, start)
             last = bisect_right(self.ends, end)

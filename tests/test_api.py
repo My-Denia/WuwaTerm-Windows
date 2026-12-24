@@ -15,6 +15,7 @@ import pytest
 from wuwaterm_client import errors, strings
 from wuwaterm_client.api import ApiClient, MetaResult
 from wuwaterm_client.errors import ERROR_TIMEOUT, ERROR_UNKNOWN, ClientError
+from wuwaterm_client.services.streaming import DocumentText
 
 
 def _client(handler, **kwargs) -> ApiClient:
@@ -1224,6 +1225,17 @@ def test_document_continuation_preserves_direction_structure_and_checked_text():
             await client.aclose()
 
     asyncio.run(run())
+
+
+def test_a_closing_tag_at_a_unit_boundary_goes_with_what_it_closes():
+    doc = DocumentText("<b>甲</b><i>乙</i>")  # Core may cut between 甲 and 乙
+
+    def said(start, part, text):
+        return doc.restore(dict(start=start, end=start + 1, core_start=start, core_end=start + 1,
+                                text=text, parts=[dict(index=part, text=text)]))
+
+    assert doc.original(1) == len("<b>甲</b>")
+    assert [said(0, 1, "A"), said(1, 3, "B")] == ["<b>A</b>", "<i>B</i>"]
 
 
 @pytest.mark.parametrize("ending,code", [

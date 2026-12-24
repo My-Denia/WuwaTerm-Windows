@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from wuwaterm_client import manuscript, recovery
+from wuwaterm_client import gc_pause, manuscript, recovery
 
 
 def _sample_v4_payload() -> dict:
@@ -155,3 +155,14 @@ def test_drafts_of_two_writers_are_written_one_at_a_time() -> None:
     for writer in writers:
         writer.wait()
     assert order == ["first", "second"] and gc.isenabled()
+
+
+def test_collection_stays_off_until_the_last_holder_leaves() -> None:
+    first, second = gc_pause.paused(), gc_pause.paused()
+    assert gc.isenabled()
+    first.__enter__()
+    second.__enter__()
+    first.__exit__(None, None, None)  # two threads need not leave in the order they came
+    assert not gc.isenabled()
+    second.__exit__(None, None, None)
+    assert gc.isenabled()

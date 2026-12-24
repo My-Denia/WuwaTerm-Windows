@@ -1081,6 +1081,8 @@ class TranslationRunner:
         planned = self._plan()
         run.notices = list(dict.fromkeys((*run.notices, *planned.notices)))  # adopting is said once
         waiting = _within(planned.pending, run.source, a, b)
+        if not waiting:  # all of it was typed: nothing to write, however the answer is cut
+            return run.target
         if len(lines) != len(answers) or waiting == [(a, b)]:
             raise ClientError("destination_changed")
         target = run.target
@@ -1089,6 +1091,9 @@ class TranslationRunner:
             first, last = a + lines[ours[0]][0], a + lines[ours[-1]][1]
             if first < start or last > end:  # part of a line: no telling which words
                 raise ClientError("destination_changed")
+            # The line's indentation belongs to it: the module copies it over.
+            while first > start and run.source[first - 1] not in "\r\n" and run.source[first - 1].isspace():
+                first -= 1
             text = added[answers[ours[0]][0]:answers[ours[-1]][1]]
             target = run.target = self._write_segment(run, first, last, text, evidence)
         return target
@@ -1103,7 +1108,7 @@ class TranslationRunner:
         if run.replacement == (0, len(ownership.target)) and run.scope == [(0, len(run.source))]:
             target, x, y, length = added, 0, len(ownership.target), len(added)
             lead = len(added) - len(added.lstrip())
-            unit = dict(start=a, end=b, left=lead, right=lead + len(core), refs=evidence)
+            unit = dict(start=a, end=b, left=lead, right=lead + len(core), refs=evidence, drafted=True)
             landing = Document.seed(run.source, added, [unit])
             remap = AlignmentRemap(None)
         elif run.replacement is not None:

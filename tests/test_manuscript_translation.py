@@ -44,8 +44,8 @@ class Transport:
     """Answers capabilities and translations. ``fail`` maps the nth translation
     request (1-based) to an error; ``gate`` to an event it waits on first."""
 
-    def __init__(self, fail=None, gate=None, spaced=False) -> None:
-        self.fail, self.gate = fail or {}, gate or {}
+    def __init__(self, fail=None, gate=None, spaced=False, answers=None) -> None:
+        self.fail, self.gate, self.answers = fail or {}, gate or {}, answers or {}
         self.spaced = spaced  # as Core does before a continuation on one line
         self.sent: list[dict] = []
         self.requests = []
@@ -82,7 +82,8 @@ class Transport:
                     space = " " if self.spaced and body["source"][:unit["core_start"]].strip(" \n") else ""
                     if space and body["source"][unit["core_start"] - 1] == "\n":
                         space = ""
-                    yield ds.frame("segment", **unit, text=f"{space}[{text}]", kind="llm", dictionary_miss=False)
+                    said = self.answers.get(number, f"{space}[{text}]")
+                    yield ds.frame("segment", **unit, text=said, kind="llm", dictionary_miss=False)
                 yield ds.complete(len(units))
         return httpx.Response(200, stream=Stream())
 
@@ -1171,6 +1172,41 @@ def test_typing_where_a_unit_is_about_to_be_written_keeps_the_rest_of_its_answer
         assert "mine" in target and "乙段。" in target and "丙段。" in target and "甲段。" not in target
         assert len(transport.sent) == 1 and view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
         assert "按你写的译文处理" in view.status_label.text()
+        view.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_unit_typed_over_while_on_its_way_does_not_stop_the_run(qapp) -> None:
+    async def scenario():
+        gate = asyncio.Event()
+        transport = Transport(gate={1: gate}, answers={1: "one\ntwo"})  # a line more than the source has
+        view = make_view(transport)
+        view._translate()
+        await transport.reached(1)
+        view.target_edit.textCursor().insertText("mine")  # all of the first unit
+        gate.set()
+        await settle(view)
+        target = view._payload["target"]
+        assert target.startswith("mine") and "two" not in target
+        assert [f"[{core}]" in target for core in CORES] == [False, True, True, True]
+        assert view._translate_state == "idle" and view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
+        view.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_paragraph_left_by_typing_keeps_its_indentation(qapp) -> None:
+    async def scenario():
+        gate = asyncio.Event()
+        transport = Transport(gate={1: gate})
+        view = make_view(transport, source="  甲一。\n\n\u3000\u3000乙二。")
+        view._translate()
+        await transport.reached(1)
+        view.target_edit.textCursor().insertText("mine")
+        gate.set()
+        await settle(view)
+        assert view._payload["target"] == "mine\n\n\u3000\u3000乙二。]"
         view.close()
 
     asyncio.run(scenario())
