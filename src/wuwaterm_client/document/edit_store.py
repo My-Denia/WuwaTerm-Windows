@@ -11,6 +11,7 @@ import copy
 import difflib
 import re
 import time
+from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
 from itertools import accumulate
 from typing import Any
@@ -53,7 +54,7 @@ from ..manuscript import (
 )
 from ..segmentation import SEGMENTATION_VERSION
 from .alignment_state import AlignmentState
-from .ownership import Document, plan, realign, replace_pair, translation_of, untranslated_spans
+from .ownership import Document, plan, realign, replace_pair, translations_of, untranslated_spans
 from .ownership import edit as edit_ownership
 
 
@@ -85,13 +86,11 @@ def _waiting(document: Document) -> set[int]:
 
 def _paragraph_pairs(paired: Document) -> list[tuple[int, int, int, int]] | None:
     """(source, target) spans of a document just paired by paragraphs."""
-    pairs = []
-    for row in plan(paired).done:
-        span = translation_of(paired, row["start"], row["end"])
-        if not span:
-            return None
-        pairs.append((row["start"], row["end"], *span))
-    return pairs
+    rows = [(row["start"], row["end"]) for row in plan(paired).done]
+    spans = translations_of(paired, rows)
+    if not all(spans):
+        return None
+    return [(a, b, *span) for (a, b), span in zip(rows, spans)]
 
 
 def _text_steps(
@@ -289,12 +288,13 @@ class DocumentEditStore:
         pairs = None if paired.uncertain else _paragraph_pairs(paired)
         if pairs is None:
             return None
-        covered = plan(held).done
+        covered = plan(held).done  # in source order, apart
+        starts = [old["start"] for old in covered]
         units = []
         for a, b, x, y in pairs:
             # What the machine had there, so only what differs stays claimed.
             before = (old.get("baseline") if old["origin"] == "human" else old.get("target")
-                      for old in covered if a <= old["start"] and old["end"] <= b)
+                      for old in covered[bisect_left(starts, a):bisect_left(starts, b)] if old["end"] <= b)
             units.append(dict(start=a, end=b, left=x, right=y, human=True,
                               baseline="\n".join(v for v in before if v) or None))
         return Document.seed(held.source, text, units)
@@ -339,9 +339,10 @@ class DocumentEditStore:
             old, new = before[side], after[side]
             if old == new:
                 continue
-            for current, following, splice in _text_steps(side, old, new, edits) or [(old, new, None)]:
-                for start, end, text in _splices(side, current, following, splice):
-                    held = edit_ownership(held, side, start, end, text)
+            held = edit_ownership(held, [
+                dict(side=side, start=start, end=end, text=text)
+                for current, following, splice in _text_steps(side, old, new, edits) or [(old, new, None)]
+                for start, end, text in _splices(side, current, following, splice)])
         self.ownership = held
 
     # -- snapshots & normalization ------------------------------------------

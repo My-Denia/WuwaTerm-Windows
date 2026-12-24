@@ -33,8 +33,11 @@ it changes which goes with which, never where the words came from.
 """
 from __future__ import annotations
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
+from collections import deque
 from dataclasses import dataclass, replace
+from itertools import chain, groupby, islice
+from operator import itemgetter
 from typing import NamedTuple
 
 
@@ -72,17 +75,64 @@ def _rows(text):
     return [m.span() for m in re.finditer(r"\S(?:[^\r\n]*\S)?", text)]
 
 
+# A rewrite of many lines gives every one of them the same long owner list.
+# These read such a list once, however many pieces hold it.
+def _owner_lists(pieces):
+    """Each distinct owner list of ``pieces`` once, in the order met."""
+    return list({id(p.owners): p.owners for p in pieces if p.owners}.values())
+
+
+_shared = ((), frozenset())  # the last long list and its set, for the blocks holding only it
+
+
+def _keyset(lists):
+    global _shared
+    if len(lists) != 1 or len(lists[0]) <= _BLOCK:
+        return frozenset().union(*lists)
+    owners, keys = _shared
+    if owners is not lists[0]:
+        _shared = owners, keys = lists[0], frozenset(lists[0])
+    return keys
+
+
 def _keys(parts):
     """The owners found on one side."""
-    return set().union(*[run.keys for run in parts.runs])
+    return set().union(*{id(keys): keys for keys in (run.keys for run in parts.runs)}.values())
 
 
-def _standing(records, other):
-    """The cut lines whose owner is still on the other side; the rest can never be given back."""
-    if not records:
-        return []
-    alive = _keys(other)
-    return [r for r in records if any(not alive.isdisjoint(p.owners) for p in r[1])]
+class _Cuts:
+    """The cut lines of one side while splices of that side are applied: kept so
+    that a splice costs what it cuts, not all that was cut before it."""
+
+    def __init__(self, doc, side):
+        self.name = "removed_src" if side == "source" else "removed_tgt"
+        self.other = doc.tgt if side == "source" else doc.src  # unchanged by these splices
+        self.alive = None
+        self.held, self.numbers = {}, {}  # number -> record, in order; its text -> numbers
+        self.count = 0
+        self.looked = False  # every unowned line has been held against every cut one
+        self.add(getattr(doc, self.name))
+
+    def __contains__(self, value):
+        return value in self.numbers
+
+    def add(self, records):
+        """Keep those whose owner is still on the other side; the rest can never be given back."""
+        if records and self.alive is None:
+            self.alive = _keys(self.other)
+        for record in records:
+            if any(not self.alive.isdisjoint(p.owners) for p in record[1]):
+                self.held[self.count] = record
+                self.numbers.setdefault(record[0], deque()).append(self.count)
+                self.count += 1
+
+    def take(self, value):
+        """The earliest record that reads as ``value``."""
+        numbers = self.numbers[value]
+        record = self.held.pop(numbers.popleft())
+        if not numbers:
+            del self.numbers[value]
+        return record
 
 
 def _pieces(text, keys=(), original=False, mixed=False):
@@ -115,10 +165,12 @@ def _pair(source, target, baseline=None, refs=(), human=False, typed=False):
 
 
 def _same(p, q):
-    return p.owners == q.owners and p.original == q.original and not p.mixed and not q.mixed
+    return ((p.owners is q.owners or p.owners == q.owners)
+            and p.original == q.original and not p.mixed and not q.mixed)
 
 
-_BLOCK = 64
+_BLOCK = 256  # pieces: an English line is some twenty-five
+_NEAR = 64  # pieces on either side of a splice that reach the next line
 
 
 class _Run:
@@ -133,7 +185,7 @@ class _Run:
     @property
     def keys(self):
         if self._keys is None:
-            self._keys = frozenset(k for p in self.items for k in p.owners)
+            self._keys = _keyset(_owner_lists(self.items))
         return self._keys
 
     @property
@@ -310,11 +362,10 @@ def _ranges(parts):
 
 
 def _bind(parts, patches):
-    if not patches:
+    if len(patches) <= 8:  # cheaper than rebuilding every block
+        for a, b, new in sorted(patches, key=itemgetter(0), reverse=True):
+            parts = _cut(parts, a)[0] + new + _cut(parts, b)[1]
         return parts
-    if len(patches) == 1:
-        a, b, new = patches[0]
-        return _cut(parts, a)[0] + new + _cut(parts, b)[1]
     # Batch adoptions have endpoints at existing piece boundaries.
     flat, output, pos, i = tuple(parts), [], 0, 0
     for a, b, new in sorted(patches, key=lambda x: x[0]):
@@ -337,69 +388,96 @@ def _line_span(pieces):
     return total
 
 
-def _recover(doc, side, touched=None, lost=(), insertions=()):
-    """Match whole lines in document order, retaining unowned runs inside a cut line."""
-    name = "src" if side == "source" else "tgt"
-    text, parts = getattr(doc, side), getattr(doc, name)
-    other = doc.tgt if name == "src" else doc.src
-    records = [*getattr(doc, "removed_" + name), *lost]
-    if touched is not None and not records:
-        return doc
-    if touched is None and not any(run.loose for run in parts.runs):
-        return doc
-    records = _standing(records, other)
-    kept = len(records)  # what follows is rebuilt each time, never remembered
-    if touched is None:
-        # Recover the originally written spelling after a character-at-a-time cut.
-        seen = _keys(parts)
-        known = {(value, key) for value, pieces in records for p in pieces for key in p.owners}
-        for p in other:
-            for key in p.owners:
-                if key not in seen:
-                    seen.add(key)
-                    value = getattr(key, side)
-                    if (value, key) not in known:
-                        records.append((value, _pieces(value, (key,), True)))
-    a, b = touched if touched and not lost else (0, len(text))
-    spans = [(a + i, a + j) for i, j in _rows(text[a:b])]
-    spans = list(insertions) + [span for span in spans if span not in insertions]
-    available = {}
-    for i in reversed(range(len(records))):
-        available.setdefault(records[i][0], []).append(i)
-    patches, used = [], set()
+def _match(text, parts, spans, cuts, insertions=()):
+    """Give each of ``spans`` that reads as a cut line the owners that line had.
+    Only a span without owners takes them, or one that has just arrived
+    (``insertions``)."""
+    patches, starts = [], []
     for x, y in spans:
-        queue = available.get(text[x:y])
-        if not queue or any(x < r and l < y for l, r, _ in patches):
+        value = text[x:y]
+        if value not in cuts:
+            continue
+        i = bisect_left(starts, x)
+        if i and patches[i - 1][1] > x or i < len(starts) and starts[i] < y:
             continue
         if (x, y) not in insertions and any(p.owners for p in _cut(_cut(parts, x)[1], y - x)[0]):
             continue
-        i = queue.pop()
-        used.add(i)
-        patches.append((x, y, tuple(Piece(p.text, p.owners, p.original, p.mixed) for p in records[i][1])))
-    saved = tuple(record for i, record in enumerate(records[:kept]) if i not in used)
-    return replace(doc, **{name: _bind(parts, patches), "removed_" + name: saved})
+        starts.insert(i, x)
+        patches.insert(i, (x, y, tuple(Piece(p.text, p.owners, p.original, p.mixed) for p in cuts.take(value)[1])))
+    return patches
+
+
+def _lines_reading(text, value):
+    """(start, end) of each line that is ``value`` and blanks."""
+    at = text.find(value)
+    while at >= 0:
+        if _alone(text, at, at + len(value)):
+            yield at, at + len(value)
+        at = text.find(value, at + 1)
+
+
+def _recover(doc, side):
+    """Match whole lines in document order, retaining unowned runs inside a cut
+    line, and recover the originally written spelling after a
+    character-at-a-time cut: the pass a plan makes over a whole side."""
+    name = "src" if side == "source" else "tgt"
+    text, parts = getattr(doc, side), getattr(doc, name)
+    other = doc.tgt if name == "src" else doc.src
+    if not any(run.loose for run in parts.runs):
+        return doc
+    cuts = _Cuts(doc, side)
+    kept = cuts.count  # what follows is rebuilt each time, never remembered
+    seen = _keys(parts)
+    known = {(value, key) for value, pieces in cuts.held.values()
+             for owners in _owner_lists(pieces) for key in owners}
+    spelled = []
+    for owners in _owner_lists(other):
+        for key in owners:
+            if key not in seen:
+                seen.add(key)
+                value = getattr(key, side)
+                if (value, key) not in known:
+                    spelled.append((value, _pieces(value, (key,), True)))
+    cuts.add(spelled)
+    patches = _match(text, parts, _rows(text), cuts)
+    saved = tuple(record for number, record in cuts.held.items() if number < kept)
+    return replace(doc, **{name: _bind(parts, patches), cuts.name: saved})
 
 
 def edit(doc, side, start=None, end=None, text=None):
-    """A list of dicts is one history step; coordinates follow the preceding splice."""
-    if not isinstance(side, str):
-        for splice in side:
-            doc = edit(doc, **splice)
-        return doc
+    """A list of dicts is one history step; coordinates follow the preceding
+    splice. One replacement is a list of one."""
+    splices = [dict(side=side, start=start, end=end, text=text)] if isinstance(side, str) else side
+    for name, group in groupby(splices, itemgetter("side")):
+        cuts = None
+        for splice in group:
+            if cuts is None and name in ("source", "target"):
+                cuts = _Cuts(doc, name)
+            doc = _splice(doc, cuts, **splice)
+        doc = replace(doc, **{cuts.name: tuple(cuts.held.values())})
+    return doc
+
+
+def _splice(doc, cuts, side, start, end, text):
+    """One replacement; ``cuts`` holds this side's cut lines meanwhile."""
     if side not in ("source", "target") or not 0 <= start <= end <= len(getattr(doc, side)):
         raise ValueError("invalid edit")
     name = "src" if side == "source" else "tgt"
     old = getattr(doc, side)
     left, tail = _cut(getattr(doc, name), start)
     deleted, right = _cut(tail, end - start)
-    lost = dict.fromkeys(k for p in deleted for k in p.owners)
-    if lost:
-        for seq in (reversed(left), right):
-            for p in seq:
-                if not lost:
-                    break
-                for key in p.owners:
-                    lost.pop(key, None)
+    lists = _owner_lists(deleted)
+    # A list still standing next door keeps all its owners: none to spell out. One
+    # list may hold thousands, and a paste rewrites thousands of lines under it.
+    stays = len(lists) == 1 and any(p.owners is lists[0]
+                                    for p in chain(islice(reversed(left), _NEAR), islice(right, _NEAR)))
+    lost = {} if stays else dict.fromkeys(k for owners in lists for k in owners)
+    for run in (*left.runs, *right.runs):
+        if not lost:
+            break
+        if not run.keys.isdisjoint(lost):  # no set is made for the many blocks without them
+            for key in lost.keys() & run.keys:
+                del lost[key]
     a = max(old.rfind("\n", 0, start), old.rfind("\r", 0, start)) + 1
     b = min((i for i in (old.find("\n", end), old.find("\r", end)) if i >= 0), default=len(old))
     mixed = bool(lost) and any((not p.owners or p.mixed) and p.text.strip() for p in deleted)
@@ -411,21 +489,21 @@ def edit(doc, side, start=None, end=None, text=None):
     r = next((p for p in rhs if p.text.strip()), None)
     added, moved, at = [], [], start
     lines = re.split(f"({_NEWLINE.pattern})", text)
-    other = doc.tgt if name == "src" else doc.src
-    gone = {value for value, _ in _standing(getattr(doc, "removed_" + name), other)}
+    everything = tuple(lost)
     for index, line in enumerate(lines):
         here, at = at, at + len(line)
         if index % 2:
             added.append(Piece(line))
             continue
-        if line.strip() in gone:
+        if line.strip() in cuts:
             # A line that was cut earlier arrives as itself; recovery gives it its owners.
             added.extend(_pieces(line))
             moved.append((here + len(line) - len(line.lstrip()), here + len(line.rstrip())))
             continue
         choices = [p for p in (l if not added else None, r if index == len(lines) - 1 else None) if p]
         donor = next((p for p in choices if not p.owners), choices[0] if choices else None)
-        keys = tuple(dict.fromkeys((*lost, *(donor.owners if donor else ()))))
+        # The same tuple for every line that takes nothing from a neighbour.
+        keys = everything + tuple(k for k in donor.owners if k not in lost) if donor else everything
         added.extend(_pieces(line, keys, False, mixed or bool(donor and donor.mixed)))
     combined = list(lhs) + list(added) + list(rhs)
     before, after = any(p.original for p in lhs), any(p.original for p in rhs)
@@ -437,17 +515,34 @@ def edit(doc, side, start=None, end=None, text=None):
     # So that a cut line can come back as itself, remember it: each line removed
     # whole by a cut or a paste of cut lines (a rewrite replaces it instead), and
     # each that takes an owner with it.
-    cut = all(not line.strip() or line.strip() in gone for line in lines[::2])
-    vanished = [k for k in lost if not any(k in p.owners for p in combined)]
+    cut = all(not line.strip() or line.strip() in cuts for line in lines[::2])
+    held = set().union(*_owner_lists(combined)) if lost else set()
+    vanished = {k for k in lost if k not in held}
     records, original = [], getattr(doc, name)
     for lo, hi in _rows(old[a:b]):
         whole = cut and start <= a + lo and a + hi <= end
         if whole or vanished:
             group = _cut(_cut(original, a + lo)[1], hi - lo)[0]
-            if any(p.owners if whole else any(k in vanished for k in p.owners) for p in group):
+            if any(p.owners if whole else not vanished.isdisjoint(p.owners) for p in group):
                 records.append((old[a + lo:a + hi], tuple(group)))
-    new = replace(doc, **{side: old[:start] + text + old[end:], name: left + tuple(combined) + right})
-    return _recover(new, side, (a, b + len(text) - (end - start)), records, moved)
+    text, parts = old[:start] + text + old[end:], left + tuple(combined) + right
+    new = replace(doc, **{side: text, name: parts})
+    # Give cut lines back to lines that read as they did: those touched here,
+    # and, for a line just cut, any that was already standing elsewhere.
+    cuts.add(records)
+    if not cuts.numbers:
+        return new
+    lo, hi = a, b + len(text) - len(old)
+    spans = [(lo + i, lo + j) for i, j in _rows(text[lo:hi])]
+    if records:
+        values = {value for value, _ in records if value in cuts}
+        if not cuts.looked or len(values) > 16:  # one pass over the text is then cheaper
+            spans, cuts.looked = _rows(text), True
+        else:
+            spans = sorted(set(spans).union(*(_lines_reading(text, value) for value in values)))
+    arrived = set(moved)
+    patches = _match(text, parts, moved + [span for span in spans if span not in arrived], cuts, arrived)
+    return replace(new, **{name: _bind(parts, patches)})
 
 
 class Slot(NamedTuple):
@@ -526,16 +621,26 @@ def _blocks(doc, warn):
     targets, manual, blocks = {}, [], []
     # Owners whose translation is read again after another's: part of it moved.
     last, split = (), set()
+    held, reach, kept = None, 0, True  # one list on range after range only reaches further
+    def settle():
+        for k in held or ():
+            targets[k][1], targets[k][2] = reach, targets[k][2] and kept
     for x, y, p in _ranges(doc.tgt):
         if not p.owners:
             manual.append((x, y, not p.original))
+            continue
+        if p.owners is held:
+            reach, kept = y, kept and p.original
+            continue
+        settle()
+        held, reach, kept = p.owners, y, p.original
         for k in p.owners:
             if k in targets and k not in last:
                 split.add(k)
-            span = targets.setdefault(k, [x, y, True])
-            span[1], span[2] = y, span[2] and p.original
+            targets.setdefault(k, [x, y, True])
         if not live.isdisjoint(p.owners):
             last = p.owners
+    settle()
     revised = {k for k, (_, _, original) in targets.items() if not original and k not in live}
     if revised:
         manual.extend((x, y, not p.original) for x, y, p in _ranges(doc.tgt)
@@ -543,8 +648,17 @@ def _blocks(doc, warn):
         manual.sort()
     high, seen, before = -1, set(), {}
     originals, rewritten = set(), {}
+    held, reach = None, None  # as above: the list of the range before, and where it now ends
+    def stretch():
+        for k in before if reach is not None else ():
+            blocks[-1].keys[k] = (blocks[-1].keys[k][0], reach)
     for a, b, p in _ranges(doc.src):
-        keys = {k: (a, b) for k in p.owners if k in targets}
+        again = p.owners is held
+        if not again:
+            stretch()
+            reach = None
+        keys = before if again else {k: (a, b) for k in p.owners if k in targets}
+        held = p.owners if keys else None  # a range without keys ends the stretch
         prev = blocks[-1] if blocks else None
         if not keys:
             if not prev or prev.keys:
@@ -560,7 +674,7 @@ def _blocks(doc, warn):
         else:
             rewritten[line] = b
         changed = not p.original or p.mixed
-        for k in keys:
+        for k in () if again else keys:
             if k not in seen:
                 if targets[k][0] < high or k in split:
                     warn(a, b, "order")
@@ -574,6 +688,10 @@ def _blocks(doc, warn):
         before = keys
         if p.mixed:
             warn(a, b, "mixed")
+        if again:
+            prev.end, reach = b, b
+            prev.changed |= changed
+            continue
         key = next(iter(keys))
         x, y, _ = targets[key]
         if len(keys) > 1:
@@ -585,6 +703,7 @@ def _blocks(doc, warn):
             prev.changed |= changed
         else:
             blocks.append(_Block(a, b, keys, x, y, changed))
+    stretch()
     for a, b in rewritten.items():
         if a not in originals:
             warn(a, b, "rewrite")
@@ -670,34 +789,56 @@ def translation_of(doc: Document, a, b):
     """(x, y) holding the translation of exactly source [a, b), () when it has
     none, or None when [a, b) cuts a pair or other text sits inside that span:
     replacing it would lose that text."""
-    inside, outside, pos = set(), set(), 0
+    return translations_of(doc, [(a, b)])[0]
+
+
+def translations_of(doc: Document, spans):
+    """``translation_of`` for each of ``spans``, which are ascending and apart,
+    in one pass over the document."""
+    starts, ends = [a for a, _ in spans], [b for _, b in spans]
+    home, inside = {}, [{} for _ in spans]  # owner -> its one span, -1 when it has more than that
+    pos, done = 0, set()
     for p in doc.src:
         end = pos + len(p.text)
-        if a < end and pos < b:
-            inside.update(p.owners)
+        first, last = bisect_right(ends, pos), bisect_left(starts, end)
+        at = -1
+        if last - first == 1:
+            a, b = spans[first]
             # A boundary inside a piece cuts that pair too.
-            if p.text[:max(0, a - pos)].strip() or p.text[b - pos:].strip():
-                outside.update(p.owners)
-        else:
-            outside.update(p.owners)
+            if not (p.text[:max(0, a - pos)].strip() or p.text[b - pos:].strip()):
+                at = first
+        for i in range(first, last):
+            if (id(p.owners), i) not in done:
+                done.add((id(p.owners), i))
+                inside[i].update(dict.fromkeys(p.owners))
+        if (id(p.owners), at, "home") not in done:
+            done.add((id(p.owners), at, "home"))
+            for k in p.owners:
+                if home.setdefault(k, at) != at:
+                    home[k] = -1
         pos = end
-    if inside & outside:
-        return None
-    spans, pos = [], 0
+    clean = [all(home[k] == i for k in keys) for i, keys in enumerate(inside)]
+    own, count, homes, pos = [[] for _ in spans], 0, {}, 0
     for p in doc.tgt:
         end = pos + len(p.text)
         if p.text.strip():
-            own = not inside.isdisjoint(p.owners)
-            if own and not outside.isdisjoint(p.owners):
-                return None
-            spans.append((pos, end, own))
+            found = homes.get(id(p.owners))
+            if found is None:
+                found = homes[id(p.owners)] = {home[k] for k in p.owners if k in home}
+            for i in found:
+                if i >= 0:
+                    # Another span's owner, or one with more than one place, shares it.
+                    clean[i] = clean[i] and len(found) == 1
+                    own[i].append((count, pos, end))
+            count += 1
         pos = end
-    found = [i for i, (_, _, own) in enumerate(spans) if own]
-    if not found:
-        return ()
-    if not all(own for _, _, own in spans[found[0]:found[-1] + 1]):
-        return None
-    return spans[found[0]][0], spans[found[-1]][1]
+    result = []
+    for ok, found in zip(clean, own):
+        if not ok or found and found[-1][0] - found[0][0] + 1 != len(found):
+            result.append(None)
+        else:
+            result.append((found[0][1], found[-1][2]) if found else ())
+    return result
 
 
 def _seam(before, after):

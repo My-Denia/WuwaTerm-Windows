@@ -41,7 +41,13 @@ def encode(doc: Document, inferred: bool = False, *, draft: bool = True) -> dict
     attrs, attr_ids = [[0]], {((), False, False): 0}
     owners, owner_ids = [], {}
 
+    lists = {}  # by identity first: hashing a long owner list for every piece adds up
+
     def attr(p):
+        quick = (id(p.owners), p.original, p.mixed)
+        found = lists.get(quick)
+        if found is not None:
+            return found
         key = (p.owners, p.original, p.mixed)
         found = attr_ids.get(key)
         if found is None:
@@ -53,12 +59,13 @@ def encode(doc: Document, inferred: bool = False, *, draft: bool = True) -> dict
                 entry.append(owner_ids[owner])
             found = attr_ids[key] = len(attrs)
             attrs.append(entry)
+        lists[quick] = found
         return found
 
     def runs(pieces, first=None):
         """[length, attr, ...] over the text. A run starts at a visible character
         whose attribute differs; whitespace stays with the run before it."""
-        out, pos = [], 0
+        out, pos, read = [], 0, set()  # owner lists already noted: a rewrite repeats one
         for p in pieces:
             size = len(p.text)
             # Only the leading blanks join the previous run: a blank piece of the
@@ -75,7 +82,8 @@ def encode(doc: Document, inferred: bool = False, *, draft: bool = True) -> dict
                     out[-2] += size - blank
                 else:
                     out += [size - blank, k]
-            if first is not None:
+            if first is not None and id(p.owners) not in read:
+                read.add(id(p.owners))
                 for owner in p.owners:
                     first.setdefault(owner, pos)
             pos += size
