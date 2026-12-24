@@ -988,7 +988,8 @@ def land(doc: Document, request, sent: str, start: int, end: int, text: str, ref
                 prefix = _seam(left.rstrip(), text) if spaced else ""
                 if prefix and left[-1].isspace():
                     prefix = ""
-                elif prefix and right[:1].isspace():
+                # A space already there is the following translation's first.
+                elif prefix and right[:1].isspace() and (not right.strip() or right[1:2].isspace()):
                     x, prefix, right = x + 1, "", right[1:]
             if right.strip() and not _break(suffix):
                 spaced = bool(suffix) or any(c.isspace() for c in doc.source[b - 1:b + 1])
