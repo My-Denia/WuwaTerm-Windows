@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 
 import httpx
 import document_stream as ds
 import pytest
+import qasync
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
@@ -1215,3 +1217,78 @@ def test_a_draft_is_previewed_with_the_seam_it_will_be_written_with(qapp, first,
     assert previewed == [shown]
     assert view._payload["target"] == shown
     view.close()
+
+
+def test_a_request_left_early_is_closed_before_the_next_is_sent(qapp) -> None:
+    """On the app's own loop, over a real socket: a connection that stays open
+    leaves Core translating the rest of the manuscript a second time."""
+    source = "甲。\n\n乙。"
+    units = [dict(start=0, end=4, core_start=0, core_end=2), dict(start=4, end=6, core_start=4, core_end=6)]
+    done: list[dict] = []
+
+    async def scenario() -> list[bool]:
+        gone, closed_in_time = asyncio.Event(), []
+        requests = 0
+
+        async def core(reader, writer) -> None:
+            nonlocal requests
+
+            def send(data: bytes) -> None:
+                writer.write(b"%x\r\n%s\r\n" % (len(data), data))
+
+            try:
+                while True:
+                    head = await reader.readuntil(b"\r\n\r\n")
+                    size = re.search(rb"(?i)content-length: *(\d+)", head)
+                    await reader.readexactly(int(size[1]) if size else 0)
+                    if head.startswith(b"GET"):
+                        body = json.dumps({"api_version": "v1", "capabilities": ["document-translation-v1"],
+                                           "request_id": "c"}).encode()
+                        writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: %d\r\n\r\n%s" % (len(body), body))
+                        continue
+                    requests += 1
+                    if requests == 2:
+                        try:
+                            await asyncio.wait_for(gone.wait(), 2)
+                            closed_in_time.append(True)
+                        except TimeoutError:
+                            closed_in_time.append(False)
+                    writer.write(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n"
+                                 b"transfer-encoding: chunked\r\n\r\n")
+                    unit = units[requests - 1]
+                    send(ds.begin(3 - requests) + ds.frame("unit", **unit)
+                         + ds.frame("segment", **unit, text="A.", kind="llm", dictionary_miss=False))
+                    if requests == 1:  # still translating: only the client can end this
+                        await reader.read()
+                        gone.set()
+                        return
+                    send(ds.complete(1))
+                    send(b"")
+            except (asyncio.IncompleteReadError, ConnectionError):
+                pass
+            finally:
+                writer.close()
+
+        async def prepare() -> dict:
+            return dict(source=source, to="en", done=list(done))
+
+        async def receive(event, item) -> bool:
+            if event == "segment":
+                done.append(dict(start=item["start"], end=item["end"], origin="machine"))
+            return len(done) == 1  # as after an edit: ask again for what is left
+
+        server = await asyncio.start_server(core, "127.0.0.1", 0)
+        client = ApiClient(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", token_provider=lambda: "t")
+        try:
+            await asyncio.wait_for(client.translate_document(prepare, receive), 15)
+        finally:
+            await client.aclose()
+            server.close()
+        return closed_in_time
+
+    loop = qasync.QEventLoop(qapp)
+    try:
+        assert loop.run_until_complete(scenario()) == [True]
+    finally:
+        loop.close()
+        asyncio.set_event_loop(None)
