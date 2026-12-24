@@ -148,6 +148,11 @@ def load_recovery(path: Path) -> RecoveryState:
         return RecoveryState(status="corrupt", error=str(exc))
 
 
+# One thread writes every draft. A write switches collection off and back on,
+# which two at once could leave off for good.
+_WRITER = futures.ThreadPoolExecutor(1, "recovery-draft")
+
+
 def _write_quietly(write: Callable[[], None]) -> None:
     # What a draft builds has no cycles and dies with it, but is enough to start
     # a full collection, which stops the interface thread too.
@@ -169,12 +174,11 @@ class DraftWriter:
     yet started only the latest. Quitting waits for the write under way."""
 
     def __init__(self) -> None:
-        self._worker = futures.ThreadPoolExecutor(1, "recovery-draft")
         self._queued: list[futures.Future] = []
 
     def submit(self, write: Callable[[], None]) -> None:
         self._drop_waiting()
-        self._queued.append(self._worker.submit(_write_quietly, write))
+        self._queued.append(_WRITER.submit(_write_quietly, write))
 
     def wait(self) -> None:
         """Until every draft still to be written is on disk."""
