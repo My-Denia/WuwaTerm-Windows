@@ -624,13 +624,46 @@ def _done(block, targets, s, t, warn, floor):
 _MAX_ROWS, _MAX_ROW = 64, 2000
 
 
+def _adopt_orphans(doc, rows):
+    """Put each translation whose source is gone into the translated row beside
+    it: reopening reads text no row covers as the translation of a waiting line.
+    False when no row is translated."""
+    live = set().union(*[run.keys for run in doc.src.runs])
+    revised = {k for p in doc.tgt if not p.original for k in p.owners if k not in live}
+    orphans, hand = [], []  # hand: text a person wrote that no row has claimed
+    for x, y, p in _ranges(doc.tgt):
+        if not doc.target[x:y].strip():
+            continue
+        if not p.owners or not revised.isdisjoint(p.owners):
+            hand.append((x, y))
+        elif live.isdisjoint(p.owners):
+            orphans.append((x, y))
+    for x, y in orphans:
+        said = [row for row in rows if row[2] is not None]
+        before = next((row for row in reversed(said) if row[2] < y), None)
+        after = next((row for row in said if row[3] > x), None)
+        if before and before[3] >= y:
+            continue
+        # The row before it, unless that would take in a person's own words.
+        if before and (not after or not any(before[3] <= i and j <= x for i, j in hand)):
+            before[3] = y
+        elif after:
+            after[2] = min(after[2], x)
+        else:
+            return False
+    return True
+
+
 def export_alignments(doc: Document):
     """Workfile rows in source order, or None when the format cannot hold them.
 
     Crossed pairs merge until their translations are in order, and adjacent
     pairs with matching line counts share a row (reopening pairs them line by
-    line again). An untranslated row keeps only where it starts.
+    line again). An untranslated row keeps only where it starts. Hand
+    translations are paired first, as a press would.
     """
+    if not doc.uncertain:
+        doc = plan(doc).document
     s, t = doc.source, doc.target
     rows = []  # [a, b, x, y]; x is None for an untranslated row
     for block in _blocks(doc, lambda *_: None)[0]:
@@ -648,6 +681,9 @@ def export_alignments(doc: Document):
             del rows[last:]
             row = [a, row[1], min(x, row[2]), max(y, row[3])]
         rows.append(row)
+
+    if not _adopt_orphans(doc, rows):
+        return None
 
     def even(a, b, x, y):
         return len(_rows(s[a:b])) == len(_rows(t[x:y]))
