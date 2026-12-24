@@ -11,6 +11,7 @@ import hashlib
 import json
 
 import httpx
+import document_stream as ds
 import pytest
 from PySide6.QtCore import QMimeData, Qt
 from PySide6.QtGui import QTextCursor
@@ -100,7 +101,7 @@ class Server:
         body = json.loads(request.content) if request.content else None
         self.requests.append((request.url.path, body))
         if request.url.path == "/v1/capabilities":
-            return httpx.Response(200, json={"api_version": "v1", "capabilities": list(self.capabilities),
+            return httpx.Response(200, json={"api_version": "v1", "capabilities": [*self.capabilities, "document-translation-v1"],
                                              "request_id": "caps"})
         if request.url.path == "/v1/reviews":
             return httpx.Response(200, json=term_report(body["source"], body["target"]))
@@ -109,9 +110,8 @@ class Server:
                 return self.semantic_errors.pop(0)
             return httpx.Response(200, json=semantic_report(
                 body["source"], body["target"], self.issues(body["source"], body["target"])))
-        if request.url.path == "/v1/translations":
-            return httpx.Response(200, json={"kind": "llm", "text": f"[{body['text']}]", "direction": body.get("to") or "en",
-                                             "dictionary_miss": False, "request_id": "tr"})
+        if request.url.path == "/v1/documents/translations":
+            return ds.answer(request, lambda text: f"[{text}]")
         raise AssertionError(request.url.path)
 
     def paths(self) -> list[str]:
@@ -586,36 +586,24 @@ def test_translation_fills_only_a_blank_target_and_keeps_separators(qapp) -> Non
         await settle(view)
         # Both paragraphs fit one segment; the separators around it are copied.
         assert view._payload["target"] == "  [First paragraph.\n\nSecond paragraph.]\n"
-        sent = server.sent("/v1/translations")
-        assert [b["text"] for b in sent] == ["First paragraph.\n\nSecond paragraph."]
+        sent = server.sent("/v1/documents/translations")
+        assert [b["source"] for b in sent] == [source]
         view._undo_replace()
         assert view._payload["target"] == "   "
 
-        # Existing text is never overwritten.
+        # Existing text is never overwritten: only a paragraph without a translation is sent.
+        server = Server()
+        view = make_view(server, source, "已有译文\n\n第二段")
+        view._translate()
+        await settle(view)
+        assert server.sent("/v1/documents/translations") == []
+        assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_ONLY_BLANK
+
         server = Server()
         view = make_view(server, source, "已有译文")
         view._translate()
         await settle(view)
-        assert server.sent("/v1/translations") == []
-        assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_ONLY_BLANK
-    asyncio.run(scenario())
-
-
-def test_translation_sends_context_only_when_the_server_lists_it(qapp) -> None:
-    source = ("第一句。" * 300) + "\n\n" + ("第二句。" * 300)
-
-    async def scenario():
-        for capabilities, expect_context in ((("translation-context-v1",), True), ((), False)):
-            server = Server(capabilities=capabilities)
-            view = make_view(server, source, "", direction="en")
-            view._translate()
-            await settle(view)
-            sent = server.sent("/v1/translations")
-            assert len(sent) == 2 and "context" not in sent[0]
-            assert ("context" in sent[1]) is expect_context
-            if expect_context:
-                assert set(sent[1]["context"]) == {"before"}, "no human choices yet, so no precedents"
-                assert len(sent[1]["context"]["before"]["source"]) <= 400
+        assert view._payload["target"] == "已有译文\n\n[Second paragraph.]\n"
     asyncio.run(scenario())
 
 
@@ -636,8 +624,9 @@ def test_precedents_go_with_translation_and_review_by_default_and_can_be_turned_
             view._translate()
             await settle(view)
             assert not view.precedents_check.isHidden()
-            second = server.sent("/v1/translations")[1]["context"]
-            assert ("precedents" in second) is checked
+            body, = server.sent("/v1/documents/translations")
+            assert body["document_memory"] is checked
+            assert bool(body.get("choices")) is checked
             view._start_review()
             await settle(view)
             reviewed = server.sent("/v1/semantic-reviews")

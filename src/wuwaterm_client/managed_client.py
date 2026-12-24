@@ -10,7 +10,7 @@ from functools import wraps
 from pathlib import Path
 
 from . import core_updates, strings
-from .api import ApiClient, CAPABILITY_STREAM, CAPABILITY_LONG_TEXT, CAPABILITY_PROTECTED
+from .api import ApiClient, CAPABILITY_DOCUMENT
 from .config import ClientConfig, usable_base_url
 from .core_manager import (
     CORE_EXECUTABLE_ENV,
@@ -52,9 +52,7 @@ _MODEL_CAPABILITIES = frozenset({
     CAPABILITY_TRANSLATION_CONTEXT,
     CAPABILITY_USER_MEMORY_CONTEXT,
     CAPABILITY_LONG_DOC_LEDGER,
-    CAPABILITY_STREAM,
-    CAPABILITY_LONG_TEXT,
-    CAPABILITY_PROTECTED,
+    CAPABILITY_DOCUMENT,
 })
 
 
@@ -493,12 +491,14 @@ class ManagedClient:
             return capabilities - _MODEL_CAPABILITIES
         return capabilities
 
-    get_dictionary = _forward(ApiClient.get_dictionary)
+    # The identity probe follows capabilities on the same press.
+    get_dictionary = _forward(ApiClient.get_dictionary, restarts=False)
     lookup_terms = _forward(ApiClient.lookup_terms)
     lookup_localized_terms = _forward(ApiClient.lookup_localized_terms)
     lookup_official_collisions = _forward(ApiClient.lookup_official_collisions, restarts=False)
     inspect_knowledge = _forward(ApiClient.inspect_knowledge)
     query_knowledge = _forward(ApiClient.query_knowledge)
+    translate_document = _forward(ApiClient.translate_document, uses_model=True)
     translate = _forward(ApiClient.translate, uses_model=True)
     review_pair = _forward(ApiClient.review_pair)
     semantic_review = _forward(ApiClient.semantic_review, uses_model=True)

@@ -2,7 +2,7 @@
 
 Delegates segmentation, bilingual pairing, gap-tolerant pairing, text span
 primitives, and UTF-16 coordinate conversion to the shared Core Rust PyO3
-extension built from pinned commit ``39fe2077aebdf1b89594ce2239318340f2684075``.
+extension built from pinned commit ``89f2cb401d13921afa25eb756ed205f0b6c1fa39``.
 The extension is loaded, and its frozen ``isdigit()`` table aligned with the
 running Python, by :mod:`wuwaterm.native_kernel`; this module
 only pins which build it must be. All offsets are Unicode scalar
@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 from wuwaterm.native_kernel import require_native_module
 
-KERNEL_SOURCE_COMMIT = "39fe2077aebdf1b89594ce2239318340f2684075"
+KERNEL_SOURCE_COMMIT = "89f2cb401d13921afa25eb756ed205f0b6c1fa39"
 EXPECTED_KERNEL_VERSION = "0.4.0"
 
 SEGMENTATION_VERSION = "segmentation-v1"
@@ -166,12 +166,6 @@ def _sentence_pieces(text: str, start: int, end: int) -> list[tuple[int, int]]:
 def _check_limit(limit: int) -> None:
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         raise ValueError("limit must be positive")
-
-
-def segment_text(text: str, limit: int = SEGMENT_LIMIT) -> list[Segment]:
-    """Cut ``text`` into segments of at most ``limit`` scalars of core."""
-    _check_limit(limit)
-    return [Segment(*row) for row in _native_kernel.segment_text(text, limit)]
 
 
 def _materialize_pairs(

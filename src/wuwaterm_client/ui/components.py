@@ -1141,22 +1141,28 @@ class TranslationPreview(QPlainTextEdit):
             cursor.setPosition(self._span.selectionEnd())
             self.setTextCursor(cursor)
             # At the end of the document the scroll range grows a moment later.
-            QTimer.singleShot(0, self.ensureCursorVisible)
+            QTimer.singleShot(0, self, lambda: self._follow and self.ensureCursorVisible())
 
-    def write_through(self, write) -> None:
-        """Hide the draft while ``write`` puts the checked text into the editor,
-        which takes over the reader's place. The run goes on."""
+    def write_through(self, write=None) -> None:
+        """Hand the reading position back on a checked write or a discarded draft."""
         if self.isHidden():
-            write()
+            if write is not None:
+                write()
             return
         top, length = top_position(self) or 0, self.document().characterCount()
         end = self._span.selectionEnd()
         self._hide()
+        if write is None:
+            # Pausing no longer writes a prefix: previous segments are already
+            # in the editor. A reader inside the discarded draft stays at its slot.
+            if self._span.selectionStart() <= top < end:
+                top = self._span.selectionStart()
         policy = self.editor.verticalScrollBarPolicy()
-        if not self.editor.verticalScrollBar().maximum():
+        if write is not None and not self.editor.verticalScrollBar().maximum():
             # The bar this write brings would re-wrap the text after the place is set.
             self.editor.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
-        write()
+        if write is not None:
+            write()
         if top >= end:
             top += self.editor.document().characterCount() - length
         # A pause drops the unfinished draft: a reader inside it lands on the last line written.

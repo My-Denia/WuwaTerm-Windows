@@ -42,6 +42,7 @@ from ..config import MAX_PANEL_WIDTH, MIN_PANEL_WIDTH
 from ..errors import ClientError
 from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
+from ..document.ownership import Document, translation_of
 from ..document_controller import (
     DOCUMENT_REVIEW_LIMIT as _DOCUMENT_REVIEW_LIMIT, Translation as _Translation,
     DocumentRunController, blank as _blank,
@@ -278,6 +279,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._tm_timer.setInterval(300)
         self._tm_timer.timeout.connect(self._refresh_tm_panel)
         self._recovery_pending = False
+        # A restored draft whose pairing was lost says so again until it is saved or left.
+        self._recovered_unpaired = False
         self._recovery_timer = QTimer(self)
         self._recovery_timer.setSingleShot(True)
         self._recovery_timer.setInterval(1500)
@@ -406,6 +409,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._official_collision_extra_queries: dict[tuple[str, str], str] = {}
         self._last_form_collision_query: tuple[str, str] | None = None
         self._official_collision_task: asyncio.Task[Any] | None = None
+        self._collision_reconnect: asyncio.Task[None] | None = None
         self._official_collision_generation: int = 0
         self._active_termbase_dialog: TermbaseDialog | None = None
 
@@ -433,6 +437,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.source_edit.setPlaceholderText(strings.MANUSCRIPT_SOURCE_PLACEHOLDER)
         self.target_edit.setPlaceholderText(strings.MANUSCRIPT_TARGET_PLACEHOLDER)
         self.target_edit.side = "target"
+        self.source_edit.translateRequested.connect(self._translate_range)
         for editor in (self.source_edit, self.target_edit):
             editor.setMinimumHeight(36)
             editor.setMinimumWidth(80)
@@ -3382,7 +3387,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """Write a committed edit into the editors and refresh what it changed."""
         if edit is None or not edit.committed:
             return
-        if self.status_label.text() == strings.MANUSCRIPT_SAVE_DONE:
+        if self.status_label.text().startswith(strings.MANUSCRIPT_SAVE_DONE):
             self.status_label.setText(strings.MANUSCRIPT_UNSAVED)
         if editors:
             with self.scroll_sync.suspended():
@@ -3493,6 +3498,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _on_composition_changed(self) -> None:
         composing = self.source_edit._ime_active or self.target_edit._ime_active
+        if not composing:
+            self._controller.edits.end_composition()
         if self.target_edit._ime_active:
             self.preview.dismiss()
         elif self.preview.isHidden() and self.target_edit.document().isEmpty():
@@ -3591,8 +3598,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._refresh_subtitle_qa()
         self._set_review_state("history" if payload["history"] else "none")
         self._show_segment_term_report()
-        self.status_label.setText(v6_notice or strings.RECOVERY_RESTORED_STATUS)
+        self.status_label.setText((v6_notice or strings.RECOVERY_RESTORED_STATUS)
+                                  + (strings.RECOVERY_UNPAIRED_NOTE if state.unpaired else ""))
         self._update_controls()
+        self._recovered_unpaired = state.unpaired
         self._save_recovery_snapshot()
 
     def _discard_recovery_draft(self) -> None:
@@ -3602,6 +3611,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.recovery_banner.clear()
 
     def _clear_recovery_draft(self) -> None:
+        self._recovered_unpaired = False
         if self._recovery_path is not None:
             clear_recovery(self._recovery_path)
 
@@ -3623,9 +3633,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._recovery_timer.stop()
         if self.document_dirty and self._has_recovery_content(self._payload):
             try:
-                snapshot = prepare_recovery_snapshot(self._payload, self._controller.semantic_texts)
+                # As saving would write it: restoring reads it back the same way.
+                alignments, unpaired = self._controller.translator.alignments_for_save()
+                snapshot = prepare_recovery_snapshot({**self._payload, "alignments": alignments},
+                                                     self._controller.semantic_texts)
                 save_recovery(self._recovery_path, snapshot, source_path=self._path,
-                              alignment_invalidations=self._controller.alignment_invalidations)
+                              alignment_invalidations=self._controller.alignment_invalidations,
+                              unpaired=unpaired or self._recovered_unpaired)
             except (OSError, WorkfileError):
                 pass
 
@@ -3729,7 +3743,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             view_state = self._editor_state()
             if reported is not None and editor.last_edit_view is not None:
                 view_state[side] = editor.last_edit_view
-            outcome = self._controller.edit_text(side, texts[side], edit=reported, view_state=view_state)
+            outcome = self._controller.edit_text(side, texts[side], edit=reported, view_state=view_state,
+                                                 composing=editor.composition_continues)
             self._finish(outcome, editors=False)
 
     def _start_review(self) -> None:
@@ -3746,6 +3761,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         recheck = self._records_with_input_change(None)
         value = self._draft_snapshot()
         value["alignments"] = None
+        edits = self._controller.edits
+        edits.landing, edits.inferred = edits.automatic(), bool(value["target"].strip())
         self._apply_edit(value, editors_already_updated=True, alignment_reset=True)
         self.status_label.setText(strings.MANUSCRIPT_AUTO_ALIGN_RECHECK.format(count=recheck) if recheck
                                   else strings.MANUSCRIPT_AUTO_ALIGN_SET)
@@ -3880,6 +3897,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _sync_translation(self) -> None:
         """An edit, an undo or a redo withdraws the offer to continue."""
+        self._controller.translator.sync_edits()
         previous = self._controller.withdraw_translation_offer()
         if previous is not None and self.status_label.text() == previous:
             self.status_label.setText(strings.MANUSCRIPT_REPORT_NOTE)
@@ -3923,6 +3941,17 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self._translate_ready():
             self.preview.display(None)
             self._controller.start_translation()
+
+    def _translate_range(self, whole: bool) -> None:
+        if not self._translate_ready():
+            return
+        start, end = 0, len(self._payload["source"])
+        if not whole:
+            cursor = self.source_edit.textCursor()
+            start = self.source_edit.raw_offset_at_position(cursor.selectionStart())
+            end = self.source_edit.raw_offset_at_position(cursor.selectionEnd())
+        self.preview.display(None)
+        self._controller.translator.translate_range(start, end)
 
     def _translate_segment(self) -> None:
         """Translate the selected untranslated segment or re-translate a ready one."""
@@ -4094,6 +4123,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if clear_cache:
             self._official_collision_cache.clear()
         if clear_extra:
+            # A new dictionary invalidates lookups, including when a restart
+            # publishes it. Only leaving this document or service ends the retry.
+            if self._collision_reconnect is not None:
+                self._collision_reconnect.cancel()
+                self._collision_reconnect = None
             self._official_collision_extra_queries.clear()
             self._last_form_collision_query = None
         task = self._official_collision_task
@@ -4475,6 +4509,24 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._consistency_feedback = ""
 
     def retry_official_collision_check(self, source: str | None = None) -> None:
+        if getattr(self._api_client, "core_down", False):
+            client = self._api_client
+
+            async def reconnect():
+                try:
+                    await client.get_capabilities()
+                except ClientError as exc:
+                    self.status_label.setText(exc.message)
+                    return
+                finally:
+                    if self._collision_reconnect is asyncio.current_task():
+                        self._collision_reconnect = None
+                if self._api_client is client and not client.core_down:
+                    self.retry_official_collision_check(source)
+
+            if self._collision_reconnect is None:
+                self._collision_reconnect = asyncio.create_task(reconnect())
+            return
         ready, _ = self._sync_official_collision_state()
         if ready:
             if source is None:
@@ -5344,11 +5396,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """Mirror the persisted authorization onto the context control."""
         if hasattr(self, "retrieval_bar"):
             self.retrieval_bar.set_send_user_memory_references(bool(enabled))
+            self._controller.translator.sync_edits()
 
     def _on_memory_toggle_changed(self, checked: bool) -> None:
         # A user toggle is the authorization itself: hand it to the owner of
         # the persisted config (MainWindow) so settings and workbench can
         # never disagree about whether local memory content may be sent.
+        self._controller.translator.sync_edits()
         callback = getattr(self, "_on_send_user_memory_toggled", None)
         if callable(callback):
             callback(bool(checked))
@@ -5601,6 +5655,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         value = self._draft_snapshot()
         value["target"] = changed
         value["alignments"] = remap.alignments
+        self._controller.edits.landing = self._controller.edits.adoption(
+            raw, changed, [edit], [(start, edit[2], text, pair.source.core_start, pair.source.core_end)])
         self._apply_edit(value, edits=[edit], remap=remap)
         self._capture_tm_promote_baselines({pair.index})
         if match.needs_recheck:
@@ -5941,7 +5997,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 continue
             # Only a segment with no translation at all: filling one that has
             # text would replace somebody's work without them choosing it.
-            if pair.target.core_end > pair.target.core_start:
+            if (pair.target.core_end > pair.target.core_start
+                    or translation_of(self._controller.edits.ownership,
+                                      pair.source.core_start, pair.source.core_end) != ()):
                 continue
             text = item.match.entry.target_text if item.match is not None else ""
             if text.strip():
@@ -5981,6 +6039,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         value["target"] = changed
         value["alignments"] = combined_remap.alignments
         written = self._tm_promote_segment_indexes_for_edits(edits)
+        self._controller.edits.landing = self._controller.edits.adoption(raw, changed, edits, plan)
         self._apply_edit(value, edits=edits, remap=combined_remap)
         self._capture_tm_promote_baselines(written)
         self._tm_fill_plan = []
@@ -6317,6 +6376,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # (over a cap, a duplicate choice) leaves the open draft exactly as it
         # was. The memory state changes only after the file is written.
         to_write = _copy_payload(payload)
+        to_write["alignments"], unpaired = self._controller.translator.alignments_for_save()
         protection = paragraph_protection_for_save(to_write.get("paragraph_protection"), to_write["target"])
         if protection:
             to_write["paragraph_protection"] = protection
@@ -6363,7 +6423,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._recovery_timer.stop()
         self._clear_recovery_draft()
         self.recovery_banner.clear()
-        self.status_label.setText(strings.MANUSCRIPT_SAVE_DONE)
+        self.status_label.setText(strings.MANUSCRIPT_SAVE_DONE
+                                  + (strings.MANUSCRIPT_ALIGNMENT_NOT_SAVED if unpaired else ""))
         self._update_controls()
         self.documentSaved.emit()
         return True
@@ -6483,6 +6544,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.documentLeaving.emit()
         self._clear_transient_views()
         self._document_token += 1
+        self._controller.edits.forget_ownership()
         self._active_consistency_preview = None
         self._last_applied_review_segments = ()
         self._last_applied_revision = None
@@ -7013,8 +7075,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _is_report_file(path: Path) -> bool:
         return is_report_file(path)
 
-    def _replace_side(self, side: str, text: str) -> bool:
-        """Replace one whole side as a single undoable edit."""
+    def _replace_side(self, side: str, text: str, *, pasted: bool = False) -> bool:
+        """Replace one whole side as a single undoable edit. A translation that
+        arrives whole pairs by paragraphs, as on reopening; a pasted one is the
+        person's."""
         editor = self.target_edit if side == "target" else self.source_edit
         if not editor.can_display(text):
             self.status_label.setText(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
@@ -7028,6 +7092,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         remap = remap_for_free_edit(value["alignments"], side, before_source, before_target,
                                     value["source"], value["target"])
         value["alignments"] = remap.alignments
+        if side == "target":
+            edits = self._controller.edits
+            edits.landing = edits.pasted(text) if pasted else Document.reopen(value["source"], text)
+            edits.inferred = True
         self._apply_edit(value, remap=remap)
         self._capture_tm_promote_baselines()
         self.status_label.setText(strings.IMPORT_REPLACED[side])
@@ -7061,7 +7129,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if not text:
             self.status_label.setText(strings.CLIPBOARD_EMPTY)
             return False
-        return self._replace_side(side, text)
+        return self._replace_side(side, text, pasted=True)
 
     def copy_target(self) -> bool:
         text = self.target_edit.raw_text()

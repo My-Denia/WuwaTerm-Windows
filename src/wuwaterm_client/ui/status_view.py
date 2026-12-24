@@ -379,7 +379,9 @@ class StatusView(QWidget):
                 )
                 self._empty_card.set_content(
                     strings.EMPTY_STATUS_UNCONFIGURED_TITLE,
-                    strings.EMPTY_DIRECT_DICTIONARY_SUBTITLE,
+                    strings.DICTIONARY_CORE_DISCONNECTED
+                    if getattr(self._api_client, "core_down", False)
+                    else strings.EMPTY_DIRECT_DICTIONARY_SUBTITLE,
                     action,
                 )
             else:
