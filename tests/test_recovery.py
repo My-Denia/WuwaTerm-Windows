@@ -192,6 +192,7 @@ def test_closing_an_idle_second_window_keeps_the_first_windows_draft(tmp_path, m
 
 
 _OTHER_WINDOW = """
+import os
 import sys
 from pathlib import Path
 from wuwaterm_client import manuscript, recovery
@@ -200,20 +201,23 @@ lock = recovery.claim_draft(draft)
 recovery.save_recovery(draft, manuscript.empty_workfile() | {"source": "another window", "direction": "en"})
 print("ready", flush=True)
 sys.stdin.read()
+os._exit(0)  # gone as a killed window is: nothing unlocks
 """
 
 
 def test_a_draft_is_offered_only_once_its_window_is_gone(tmp_path) -> None:
     folder = tmp_path / "recovery"
     theirs, own = folder / "draft-theirs.json", folder / "draft-own.json"
+    src = str(Path(__file__).resolve().parents[1] / "src")
     window = subprocess.Popen([sys.executable, "-c", _OTHER_WINDOW, str(theirs)],
+                              env={**os.environ, "PYTHONPATH": src + os.pathsep + os.environ.get("PYTHONPATH", "")},
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
         assert window.stdout.readline() == "ready\n"
         assert recovery.offer_draft(own, bool) is None and theirs.exists()
     finally:
-        window.kill()
-        window.wait()
+        window.communicate(timeout=30)
+    assert theirs.with_name("draft-theirs.json.lock").exists()
 
     offer = recovery.offer_draft(own, bool)
     assert offer.path == theirs and offer.state.payload["source"] == "another window"
@@ -270,3 +274,21 @@ def test_every_draft_left_behind_can_be_had_back(tmp_path, monkeypatch, qapp) ->
     assert not view.recovery_banner.is_showing() and _on_disk(folder) == [old]
     view.cancel_background_work(clear_recovery_draft=True)
     assert list(folder.iterdir()) == []
+
+
+def test_restoring_over_an_open_file_leaves_that_file_alone(tmp_path, monkeypatch, qapp) -> None:
+    folder, opened = tmp_path / "recovery", tmp_path / "opened.json"
+    _left_behind(folder / "draft-gone.json", "草稿。", 1_000_000)
+    manuscript.save_workfile(opened, manuscript.empty_workfile() | {"source": "打开的文件。", "direction": "en"})
+    before = opened.read_bytes()
+    view = _view(folder / "draft-own.json")
+    assert view.open_path(opened)
+    view.source_edit.textCursor().insertText("改过。")
+    asked: list[int] = []
+    monkeypatch.setattr(view, "confirm_discard", lambda: asked.append(1) or True)
+
+    _press(view, strings.RECOVERY_RESTORE_BUTTON)
+
+    assert asked and view._payload["source"] == "草稿。" and view._path is None
+    assert opened.read_bytes() == before
+    view.cancel_background_work(clear_recovery_draft=True)
