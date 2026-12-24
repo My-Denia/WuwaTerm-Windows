@@ -600,6 +600,16 @@ def _blocks(doc, warn):
     return blocks, targets, manual
 
 
+def _alone(s, a, b):
+    """Whether only blanks share the lines of s[a:b]. Looks no further than them:
+    it is asked for every changed row."""
+    while a and s[a - 1].isspace() and s[a - 1] not in "\r\n":
+        a -= 1
+    while b < len(s) and s[b].isspace() and s[b] not in "\r\n":
+        b += 1
+    return (not a or s[a - 1] in "\r\n") and (b == len(s) or s[b] in "\r\n")
+
+
 def _done(block, targets, s, t, warn, floor):
     a, b, keys = block.start, block.end, block.keys
     first = next(iter(keys))
@@ -622,8 +632,7 @@ def _done(block, targets, s, t, warn, floor):
     # The whole unit is still here, its source rewritten or not. A row sharing a
     # source line may be only a part of its unit, so units run together on one
     # line are compared only while their source is unchanged.
-    alone = not re.split(r"[\r\n]", s[:a])[-1].strip() and not re.split(r"[\r\n]", s[b:], 1)[0].strip()
-    whole = full or len(units) == 1 and len(keys) == unit.lines[0] and alone
+    whole = full or len(units) == 1 and len(keys) == unit.lines[0] and _alone(s, a, b)
     edited = any(not targets[k][2] for k in keys) or (whole and text != unit.target.strip())
     if edited or len(units) > 1 or any(u.human for u in units):
         row["origin"] = "human"
