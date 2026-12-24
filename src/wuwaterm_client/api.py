@@ -894,6 +894,7 @@ class ApiClient:
         retrieval_mode="auto",
         include_prompt_references=False,
         on_preview=None,
+        on_wait=None,
         draft: QuickDraft | None = None,
     ) -> TranslationResult:
         """Quick translation uses the same checked segments as the editor."""
@@ -917,6 +918,8 @@ class ApiClient:
                 body["to"] = item["direction"]
                 draft.request_id = item["request_id"]
                 draft.direction = item["direction"]
+            elif event == "complete" and on_wait and item.get("reason") == "rate_limited" and item.get("retry_after"):
+                on_wait(math.ceil(item["retry_after"]))
             elif event == "draft" and on_preview:
                 on_preview("".join(output[i] for i in sorted(output) if i < item["start"]) + item["text"])
             elif event == "segment":
@@ -931,8 +934,11 @@ class ApiClient:
                     draft.kind = item["kind"]
                 draft.dictionary_miss |= item["dictionary_miss"]
 
+        async def prepare():
+            return body
+
         try:
-            await self.translate_document(lambda: body, receive)
+            await self.translate_document(prepare, receive)
         finally:
             if on_preview:
                 on_preview(None)
@@ -962,7 +968,7 @@ class ApiClient:
             if CAPABILITY_DOCUMENT not in caps:
                 raise ClientError("document_core_required")
             while True:
-                body = prepare()
+                body = await prepare()
                 if body["done"] and _scope_complete(body):
                     return
                 if len(body["source"]) > 200_000:

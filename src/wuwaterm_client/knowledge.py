@@ -213,29 +213,6 @@ def _require_non_blank(value: Any, field: str, maximum: int) -> str:
     return text
 
 
-def _require_core_text(value: Any, field: str, maximum: int) -> str:
-    """Text held to Core's own rule: no isolated surrogate, no NUL, bounded.
-
-    Newlines, carriage returns and tabs are legal content here (a confirmed
-    memory pair or a glossary note is ordinary multi-line text), exactly as
-    Core's schemas accept them; only ``\x00`` and surrogates are refused.
-    """
-    if not isinstance(value, str):
-        raise ValueError(f"{field} is not a string")
-    if _has_surrogate(value) or "\x00" in value:
-        raise ValueError(f"{field} contains a surrogate or NUL")
-    if len(value) > maximum:
-        raise ValueError(f"{field} exceeds {maximum} scalars")
-    return value
-
-
-def _require_core_non_blank(value: Any, field: str, maximum: int) -> str:
-    text = _require_core_text(value, field, maximum)
-    if not text.strip():
-        raise ValueError(f"{field} must not be blank")
-    return text
-
-
 def _require_nullable_non_blank(value: Any, field: str, maximum: int = 256) -> str | None:
     if value is None:
         return None

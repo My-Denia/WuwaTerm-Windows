@@ -641,9 +641,13 @@ class TranslateView(QWidget):
                         and not asyncio.current_task().cancelling()):
                     self._show_preview(value)
 
+            def waiting(seconds):
+                if self._is_current(generation):
+                    self.status_label.set_text(strings.TRANSLATE_RETRY_AFTER.format(seconds=seconds))
+
             result = await self._api_client.translate(
                 text, to=to, retrieval_mode=context["retrieval_mode"] if context else "auto",
-                include_prompt_references=want_prompt_refs, on_preview=render, draft=self._partial,
+                include_prompt_references=want_prompt_refs, on_preview=render, on_wait=waiting, draft=self._partial,
             )
         except ClientError as exc:
             if self._is_current(generation):

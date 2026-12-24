@@ -15,7 +15,8 @@ from PySide6.QtWidgets import QApplication
 from wuwaterm_client import strings
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.manuscript import empty_workfile
-from wuwaterm_client.segmentation import SEGMENT_LIMIT, segment_text
+from wuwaterm_client.segmentation import SEGMENT_LIMIT
+from segment_fixture import segment_text
 from wuwaterm_client.ui.editor_widget import scroll_to_position
 from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, ManuscriptView
 

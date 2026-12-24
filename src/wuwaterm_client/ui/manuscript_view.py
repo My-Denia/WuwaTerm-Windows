@@ -6523,7 +6523,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.documentLeaving.emit()
         self._clear_transient_views()
         self._document_token += 1
-        self._controller.translator.receipts.clear()
+        self._controller.edits.receipts.clear()
         self._active_consistency_preview = None
         self._last_applied_review_segments = ()
         self._last_applied_revision = None

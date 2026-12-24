@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import time
+from dataclasses import replace
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -28,6 +29,7 @@ from ..document_edits import (
     EditOutcome,
     HistoryEntry,
     HistoryOutcome,
+    Receipt,
     append_invalidations,
     compute_minimal_splice,
     draft_of,
@@ -64,6 +66,8 @@ class DocumentEditStore:
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._alignment = alignment
+        self.receipts: list[Receipt] = []
+        self.writing_translation = False
         self.join_translation: int | None = None
         self._session = session
         self._editor_state_provider = editor_state_provider
@@ -153,8 +157,35 @@ class DocumentEditStore:
                 self._session.snapshot(),
                 self._editor_state_provider() if view_state is None else view_state,
                 tuple(self.alignment_invalidations),
+                receipts=tuple(self.receipts),
             )
         )
+
+    def _move_receipts(self, side, start, end, length):
+        moved = []
+        delta = length - (end - start)
+        for r in self.receipts:
+            a, b = (r.start, r.end) if side == "source" else (r.left, r.right)
+            # An insertion before an already translated paragraph belongs
+            # to it only when there is no missing source range before it.
+            previous = moved[-1].end if moved else 0
+            prefix = (side == "target" and start == end == a
+                      and not self.payload["source"][previous:r.start].strip())
+            if end <= a and not prefix:
+                if not delta:
+                    moved.append(r)
+                    continue
+                r = (replace(r, start=a + delta, end=b + delta) if side == "source"
+                     else replace(r, left=a + delta, right=b + delta))
+            elif start < b:
+                if start < a or end > b or b + delta <= a:
+                    continue
+                if side == "source":
+                    r = Receipt(a, b + delta, r.left, r.right)
+                else:
+                    r = replace(r, right=b + delta, human=True)
+            moved.append(r)
+        self.receipts = moved
 
     def _apply_text_edits(
         self,
@@ -171,6 +202,8 @@ class DocumentEditStore:
             ]
         parts = sr.parts_of(self.payload) if "segments" in self.payload else None
         for side, start, old_end, new_length in edits:
+            if self.receipts and not self.writing_translation:
+                self._move_receipts(side, start, old_end, new_length)
             self._session.apply_edit(side, start, old_end, new_length, exempt=exempt)
             if parts is not None:
                 parts = sr.apply_edit(parts, before[side], side, start, old_end, new_length)
@@ -269,6 +302,7 @@ class DocumentEditStore:
         self.document_revision += 1
         cleared = False
         if before["direction"] != merged["direction"]:
+            self.receipts.clear()
             cleared = bool(self._on_direction_changed())
         elif edits is not None or before["source"] != merged["source"] or before["target"] != merged["target"]:
             self._apply_text_edits(before, merged, edits, exempt)
@@ -444,6 +478,7 @@ class DocumentEditStore:
                 self._session.snapshot(),
                 self._editor_state_provider() if view_state is None else view_state,
                 tuple(self.alignment_invalidations),
+                receipts=tuple(self.receipts),
             ),
         )
         if entry is None:
@@ -452,6 +487,7 @@ class DocumentEditStore:
         self._composition = None
         later = sr.parts_of(self.payload)
         self.restore_draft(entry.value)
+        self.receipts = list(entry.receipts)
         self.alignment_invalidations = [copy.deepcopy(item) for item in entry.invalidations]
         if "segments" in self.payload:
             # Only write the parts back when a result made after the snapshot

@@ -168,12 +168,6 @@ def _check_limit(limit: int) -> None:
         raise ValueError("limit must be positive")
 
 
-def segment_text(text: str, limit: int = SEGMENT_LIMIT) -> list[Segment]:
-    """Cut ``text`` into segments of at most ``limit`` scalars of core."""
-    _check_limit(limit)
-    return [Segment(*row) for row in _native_kernel.segment_text(text, limit)]
-
-
 def _materialize_pairs(
     rows: Sequence[tuple[int, str, bool, tuple[int, int, int, int], tuple[int, int, int, int]]],
 ) -> list[SegmentPair]:

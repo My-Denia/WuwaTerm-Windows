@@ -32,7 +32,8 @@ from wuwaterm_client import semantic_session as sessions
 from wuwaterm_client import targeted_review as tr
 from wuwaterm_client import translation_memory as tm
 from wuwaterm_client.manuscript import ReviewReport, empty_workfile
-from wuwaterm_client.segmentation import SEGMENT_LIMIT, segment_text
+from wuwaterm_client.segmentation import SEGMENT_LIMIT
+from segment_fixture import segment_text
 from wuwaterm_client.errors import ERROR_CANCELLED, ClientError
 
 TERM = "椿"
@@ -208,7 +209,7 @@ class FakeClient:
 
     async def translate_document(self, prepare, receive, *, capabilities_changed):
         capabilities_changed(await self.get_capabilities())
-        body = prepare()
+        body = await prepare()
         source = body["source"]
         done = {d["start"] for d in body["done"]}
         units = []
@@ -2522,5 +2523,39 @@ def test_memory_off_replays_only_the_contiguous_block_before_the_gap():
         assert [d.get("target") for d in body["done"]] == [None, "B", "C"]
         assert not body["document_memory"] and not {"choices", "profiles"} & body.keys()
         assert all(not {"refs", "baseline"} & row.keys() for row in body["done"])
+
+    asyncio.run(scenario())
+
+
+def test_source_correction_does_not_duplicate_an_existing_translation():
+    async def scenario():
+        controller, client, _ = make(FakeClient(), translation_draft())
+        controller.start_translation()
+        await settle(controller)
+        target = controller.payload["target"]
+        pos = PIECES[1].core_start + 1
+        controller.edit_text("source", SOURCE[:pos] + "改" + SOURCE[pos+1:])
+        client.translation_calls.clear()
+        controller.start_translation()
+        await settle(controller)
+        assert controller.payload["target"] == target == written(4)
+        assert not client.translation_calls
+
+    asyncio.run(scenario())
+
+
+def test_handwritten_next_paragraph_wins_over_inflight_translation():
+    async def scenario():
+        controller, client, _ = make(FakeClient(), translation_draft())
+        gate = asyncio.Event()
+        client.hold["translate"] = (3, gate)
+        controller.start_translation()
+        await until(lambda: len(client.translation_calls) == 3)
+        manual = written(2) + "My third paragraph."
+        controller.edit_text("target", manual)
+        gate.set()
+        await settle(controller)
+        assert controller.payload["target"] == manual
+        assert len(client.translation_calls) == 3
 
     asyncio.run(scenario())

@@ -788,6 +788,7 @@ MANUSCRIPT_TRANSLATE = "翻译"
 MANUSCRIPT_TRANSLATE_SEGMENT = "翻译此段"
 MANUSCRIPT_RETRANSLATE_SEGMENT = "重新翻译此段"
 MANUSCRIPT_TRANSLATE_RESUME = "继续翻译"
+TRANSLATE_RETRY_AFTER = "服务暂时限额，约 {seconds} 秒后自动继续。可以随时停止。"
 MANUSCRIPT_TRANSLATING = "正在翻译第 {index}/{total} 段…"
 MANUSCRIPT_TRANSLATE_RETRYING = "正在重试第 {index}/{total} 段…"
 # Before any reuse decision the client may ask which dictionary the service is

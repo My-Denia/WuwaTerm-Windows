@@ -1235,7 +1235,7 @@ def test_local_only_onboarding_persists_mirror_and_guides_gentle_settings_on_llm
         qapp.processEvents()
         assert window.manuscript_view._payload["source"] == "这是一段需要模型翻译的句子。"
         runner = window.manuscript_view._controller.translator
-        from wuwaterm_client.segmentation import segment_text
+        from segment_fixture import segment_text
         from wuwaterm_client.services.translation_runner import Translation
 
         pieces = segment_text("这是一段需要模型翻译的句子。")
