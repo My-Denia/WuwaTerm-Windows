@@ -7,17 +7,11 @@ Covers:
    selected, zero times when unselected, and respects ``signalsBlocked()``.
 3. Clearing extra selections cancels ``LosslessEditor``'s locate pulse timer so
    stale source highlights never resurrect after switching to a target finding.
-4. ``scripts/benchmark_windows_perf.py`` isolates user profile/TM paths, reports
-   ``window_construct_ms`` (not ``cold_start``), and returns ``None`` (never 0)
-   when RSS cannot be queried.
-5. Structure-check title does not misstate server-side execution as local rules.
+4. Structure-check title does not misstate server-side execution as local rules.
 """
 from __future__ import annotations
 
 import hashlib
-import importlib.util
-import os
-import sys
 from pathlib import Path
 
 import pytest
@@ -197,33 +191,6 @@ def test_switching_l1_source_finding_to_target_finding_does_not_resurrect_source
         assert len(view.target_edit.extraSelections()) == 1
     finally:
         view.close()
-
-
-def test_benchmark_isolates_user_profile_and_reports_window_construct_and_none_rss(
-    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    script_path = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_windows_perf.py"
-    spec = importlib.util.spec_from_file_location("benchmark_windows_perf", script_path)
-    assert spec is not None and spec.loader is not None
-    bench = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(bench)
-
-    # Point real APPDATA at a sentinel directory; the benchmark must never create WuwaTerm/tm.sqlite3 there.
-    sentinel_appdata = tmp_path / "real_appdata"
-    sentinel_appdata.mkdir()
-    monkeypatch.setenv("APPDATA", str(sentinel_appdata))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(sentinel_appdata))
-
-    results = bench.run_benchmark(quick=True, items=32)
-    assert "window_construct_ms" in results
-    assert "cold_start" not in results
-    assert list(sentinel_appdata.iterdir()) == []
-    assert os.environ.get("APPDATA") == str(sentinel_appdata)
-
-    # When OS RSS lookup fails, _rss_mib returns None instead of 0.0.
-    monkeypatch.setattr(bench.sys, "platform", "win32")
-    monkeypatch.setattr(bench, "_windows_rss_mib", lambda: None)
-    assert bench._rss_mib() is None
 
 
 def test_structure_check_title_does_not_claim_local_rules() -> None:

@@ -4,21 +4,15 @@
 Retires the byte-size heuristic: equal byte totals still produced uneven
 pytest times (run 49078321342: 745,214 bytes in 55.33s against 744,959
 bytes in 74.27s), because bytes do not price a Qt window, an offscreen
-event loop or a subprocess. And the first weighted attempt still finished
-68.54s against 47.47s (run 49096421991): its ``--durations=15`` output
-shows why — two subprocess benchmark-CLI tests alone took 14.62s and
-2.58s, and a regex over file text had priced nine pure files as Qt files
-because their docstrings *mention* PySide6.
+event loop or a subprocess. A regex over file text also mispriced pure
+files as Qt files because their docstrings mention PySide6.
 
-So each file is now priced from its AST: test-function count, a ×3
-multiplier only for a real ``PySide6`` import or
-``pytest.importorskip("PySide6")``, and 40 units per ``subprocess`` call
-site (the observed subprocess tests cost ~1s each, while an ordinary
-test costs hundredths of a second; the cap keeps call-site counting from
-exploding on import-check helpers). The benchmark-script file carries a
-measured floor from run 49096421991's slowest-15 (17.2s across two
-tests); recalibrate both numbers from the ``--durations=15`` line that
-every run now prints.
+Each file is priced from its AST: test-function count, a ×3 multiplier
+only for a real ``PySide6`` import or ``pytest.importorskip("PySide6")``,
+and 40 units per ``subprocess`` call site (observed subprocess tests cost
+~1s each, while an ordinary test costs hundredths of a second; the cap
+keeps call-site counting from exploding on import-check helpers).
+Recalibrate from the ``--durations=15`` line that every run prints.
 
 Assignment is two-phase longest-processing-time: Qt files first, then
 the rest, each file going to the shard with the lowest (total weight,
@@ -40,13 +34,6 @@ QT_TEST_WEIGHT = 3
 SUBPROCESS_WEIGHT = 40
 SUBPROCESS_CAP = 6
 SIZE_TIEBREAK_DIVISOR = 32 * 1024
-
-# Measured floor (cost units) for a file whose slowest tests dominate a
-# shard beyond what call-site counting prices: run 49096421991 recorded
-# 14.62s + 2.58s of subprocess benchmark-CLI tests in this one file.
-MEASURED_WEIGHT_FLOOR = {
-    "test_perf_benchmark_scripts.py": 200,
-}
 
 SUBPROCESS_MODULE = "subprocess"
 
@@ -106,7 +93,7 @@ def file_weight(path: Path) -> tuple[int, bool]:
     weight = tests * (QT_TEST_WEIGHT if uses_qt else 1)
     weight += min(subprocess_calls, SUBPROCESS_CAP) * SUBPROCESS_WEIGHT
     weight += path.stat().st_size // SIZE_TIEBREAK_DIVISOR
-    weight = max(weight, MEASURED_WEIGHT_FLOOR.get(path.name, 1))
+    weight = max(weight, 1)
     return weight, uses_qt
 
 

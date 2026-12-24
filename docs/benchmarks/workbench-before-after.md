@@ -62,12 +62,4 @@
 
 ## 复现命令
 
-```bash
-# 快速烟雾检查（单次采样，退出码 0）
-QT_QPA_PLATFORM=offscreen python scripts/compare_perf_revisions.py --repo-root . --quick --json
-
-# 完整跨版本对比（分别导出 e6835f3 与 bd239c7 至临时目录对比，结束后自动清理）
-QT_QPA_PLATFORM=offscreen python scripts/compare_perf_revisions.py \
-  --before-ref e6835f3 --after-ref bd239c7 \
-  --samples 3 --cold-samples 5 --keystrokes 30 --items 1000 --scroll-steps 25 --json
-```
+脚本已退役，最后所在提交 `04a58c7`。

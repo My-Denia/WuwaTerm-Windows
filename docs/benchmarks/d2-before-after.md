@@ -142,8 +142,4 @@ D3（`_paragraph_ranges` / `user_data` 位置耦合 / 切筛选与打字路径�
 
 ## 复现命令
 
-```bash
-QT_QPA_PLATFORM=offscreen .venv/bin/python scripts/compare_perf_revisions.py \
-  --before-ref bd239c7 --after-ref HEAD \
-  --sizes 500,1000,2000 --samples 3 --cold-samples 5 --keystrokes 30 --items 1000 --scroll-steps 25 --json
-```
+脚本已退役，最后所在提交 `04a58c7`。
