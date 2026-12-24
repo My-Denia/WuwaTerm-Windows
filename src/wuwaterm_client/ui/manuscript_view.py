@@ -7097,6 +7097,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _is_report_file(path: Path) -> bool:
         return is_report_file(path)
 
+    def take_translation(self, segments) -> None:
+        """Parts of this source already translated on another page."""
+        self._controller.translator.take_translation(segments)
+
     def _replace_side(self, side: str, text: str, *, pasted: bool = False) -> bool:
         """Replace one whole side as a single undoable edit. A translation that
         arrives whole pairs by paragraphs, as on reopening; a pasted one is the

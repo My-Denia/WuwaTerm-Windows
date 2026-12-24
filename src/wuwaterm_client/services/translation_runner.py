@@ -95,6 +95,15 @@ def _landing_base(ownership: Document) -> Document:
     return ownership
 
 
+def _landing_text(raw: str, added: str) -> str:
+    """``added``, the translation of the unit ``raw``, as the module takes it.
+
+    Core starts a continuation on one line with a space. Keep it, past the
+    source's own indentation: the module decides where it is written."""
+    core = added.strip()
+    return " " + core if added.removeprefix(raw[:len(raw) - len(raw.lstrip())]).startswith(" ") else core
+
+
 def _within(slots: Sequence[Any], source: str, start: int, end: int) -> list[tuple[int, int]]:
     """The untranslated parts of source ``[start, end)``."""
     spans = [(max(slot.start, start), min(slot.end, end)) for slot in slots]
@@ -1047,6 +1056,22 @@ class TranslationRunner:
             run.spot = (key, spot)
         return run.spot[1]
 
+    def take_translation(self, segments: Sequence[tuple[int, int, str, list[dict]]]) -> None:
+        """Write translations made elsewhere of this very source into the empty
+        translation, as a run here would have; what is left stays waiting."""
+        source = self._edits.payload["source"]
+        ownership = mark(self._plan(), 0)
+        for a, b, added, evidence in segments:
+            ownership = land(ownership, 0, source, a, b, _landing_text(source[a:b], added), evidence) or ownership
+        if not ownership.target:
+            return
+        self._edits.landing = ownership
+        try:
+            self.host.apply_target_write(
+                ownership.target, ("target", 0, 0, len(ownership.target)), remap=AlignmentRemap(None))
+        finally:
+            self._edits.landing = None
+
     def _write_waiting(self, run: Translation, a: int, b: int, added: str, evidence: list[dict]) -> str:
         """Someone typed a translation for part of this unit while it was on its
         way. Where its lines answer the source one for one, they still fill the
@@ -1072,11 +1097,7 @@ class TranslationRunner:
         p = self._edits.payload
         ownership = self._edits.ownership
         core = added.strip()
-        # Core starts a continuation on one line with a space. Keep it, past the
-        # source's own indentation: the module decides where it is written.
-        raw = run.source[a:b]
-        spaced = added.removeprefix(raw[:len(raw) - len(raw.lstrip())]).startswith(" ")
-        text = " " + core if spaced else core
+        text = _landing_text(run.source[a:b], added)
         changed = self._edits.document_revision != run.revision
         if run.replacement == (0, len(ownership.target)) and run.scope == [(0, len(run.source))]:
             target, x, y, length = added, 0, len(ownership.target), len(added)
