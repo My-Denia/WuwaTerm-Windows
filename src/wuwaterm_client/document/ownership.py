@@ -34,7 +34,7 @@ it changes which goes with which, never where the words came from.
 """
 from __future__ import annotations
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
 from typing import NamedTuple
 
@@ -710,6 +710,30 @@ def export_alignments(doc: Document):
                  target=None if x is None else span(t, x, y)) for a, b, x, y in joined]
 
 
+def _said(doc):
+    """For each non-blank translation line, the source lines it translates."""
+    sources, targets = _rows(doc.source), _rows(doc.target)
+
+    def rows_in(rows, a, b):
+        i = max(bisect_right(rows, (a, len(doc.source) + len(doc.target))) - 1, 0)
+        while i < len(rows) and rows[i][0] < b:
+            if rows[i][1] > a:
+                yield i
+            i += 1
+
+    owned = {}
+    for a, b, p in _ranges(doc.src):
+        for i in rows_in(sources, a, b):
+            for k in p.owners:
+                owned.setdefault(k, set()).add(i)
+    said = [set() for _ in targets]
+    for x, y, p in _ranges(doc.tgt):
+        for j in rows_in(targets, x, y):
+            for k in p.owners:
+                said[j].update(owned.get(k, ()))
+    return said
+
+
 def inferable(doc: Document) -> bool:
     """Whether reopening without alignments would pair the translations the same way."""
     def trimmed(text, spans):
@@ -730,7 +754,11 @@ def inferable(doc: Document) -> bool:
         while i < len(tgt) and src[i][1] <= block.end and tgt[i][1] <= block.right:
             i += 1
         open_ = not i or block.end != src[i - 1][1] or block.right != tgt[i - 1][1]
-    return not open_ and i == len(tgt)
+    if open_ or i != len(tgt):
+        return False
+    # Line by line too: a unit's own lines can have changed places.
+    inferred = _said(Document.reopen(doc.source, doc.target))
+    return all(then and then <= now for then, now in zip(inferred, _said(doc)))
 
 
 def untranslated_spans(doc: Document) -> list[tuple[int, int]]:
