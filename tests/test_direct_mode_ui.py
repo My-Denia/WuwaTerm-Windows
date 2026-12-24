@@ -25,8 +25,13 @@ from wuwaterm_client.config import (  # noqa: E402
     ClientConfig,
     config_path,
 )
+from wuwaterm_client.errors import (  # noqa: E402
+    ERROR_CORE_DISCONNECTED,
+    ERROR_CORE_START_FAILED,
+    ClientError,
+)
 from wuwaterm_client.managed_client import ManagedClient, ManagedDictionary
-from wuwaterm_client.core_manager import CoreDataStatus
+from wuwaterm_client.core_manager import CoreDataStatus, CoreManagerError
 from wuwaterm_client.services.dictionary_bootstrap import (  # noqa: E402
     STATE_ERROR,
     STATE_READY,
@@ -1829,5 +1834,54 @@ def test_closing_during_handshake_reaps_the_only_child(qapp, tmp_path, monkeypat
             await asyncio.wait_for(window.drain_closing_clients(), timeout=5)
         assert len(launches) == 1 and launches[0].returncode is not None
         assert not manager.running
+
+    asyncio.run(exercise())
+
+
+def test_a_user_request_restarts_an_exited_core_once_and_background_reads_do_not(
+    tmp_path, managed_core
+):
+    async def exercise():
+        launches, fail = [], False
+
+        async def start(**kwargs):
+            launches.append(kwargs)
+            await asyncio.sleep(0)
+            if fail:
+                raise CoreManagerError("the child did not come up")
+            managed_core.running = True
+
+        managed_core.start = start
+        managed_core.data_status = _READY
+        client = ManagedClient(ClientConfig(), ManagedDictionary(data_dir=tmp_path))
+
+        def exit_core():
+            managed_core.running = False
+            client._offline()
+
+        client.publish(_READY)
+        exit_core()
+        assert client.is_configured
+        assert not client.official_collision_source().ready
+        with pytest.raises(ClientError) as caught:
+            await client.get_meta()
+        assert caught.value.code == ERROR_CORE_DISCONNECTED and not launches
+
+        await asyncio.gather(client.get_capabilities(), client.get_capabilities())
+        assert len(launches) == 1
+
+        exit_core()
+        fail = True
+        launches.clear()
+        results = await asyncio.gather(
+            client.get_capabilities(), client.get_capabilities(), return_exceptions=True
+        )
+        assert [error.code for error in results] == [ERROR_CORE_START_FAILED] * 2
+        assert len(launches) == 1
+        assert client.is_configured
+        await client.aclose()
+        with pytest.raises(ClientError):
+            await client.get_capabilities()
+        assert len(launches) == 1
 
     asyncio.run(exercise())

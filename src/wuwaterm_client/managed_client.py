@@ -21,7 +21,14 @@ from .core_manager import (
     _valid_revision_name,
 )
 from .credentials import CredentialStoreUnavailable, credential_origin, read_llm_api_key
-from .errors import ERROR_LLM_UNAVAILABLE, ERROR_OFFLINE, ERROR_UNSUPPORTED_CORE, ClientError
+from .errors import (
+    ERROR_CORE_DISCONNECTED,
+    ERROR_CORE_START_FAILED,
+    ERROR_LLM_UNAVAILABLE,
+    ERROR_OFFLINE,
+    ERROR_UNSUPPORTED_CORE,
+    ClientError,
+)
 from .knowledge import CAPABILITY_LONG_DOC_LEDGER, CAPABILITY_USER_MEMORY_CONTEXT
 from .official_collisions import OfficialCollisionSource
 from .semantic import CAPABILITY_SEMANTIC_REVIEW, CAPABILITY_TRANSLATION_CONTEXT
@@ -180,7 +187,18 @@ def _model_settings(config: ClientConfig) -> dict:
     )
 
 
-def _forward(method, *, uses_model=False):
+@contextlib.contextmanager
+def _local_transport():
+    """The peer is the Core on this machine; there is no server address to check."""
+    try:
+        yield
+    except ClientError as exc:
+        if exc.code != ERROR_OFFLINE:
+            raise
+        raise ClientError(ERROR_CORE_DISCONNECTED) from None
+
+
+def _forward(method, *, uses_model=False, restarts=True):
     """Preserve API signatures used by the workbench's feature negotiation."""
 
     @wraps(method)
@@ -188,16 +206,18 @@ def _forward(method, *, uses_model=False):
         if uses_model:
             # A saved model setting may still be switching, so wait for it. The switch
             # runs in the client's own task: cancelling this request must not abort it.
-            while self.active and self.model_pending:
+            while self.active and not self._exited and self.model_pending:
                 await asyncio.shield(self.start_background())
-        client = await self.connect()
+        client = await self._connect_for_request(restarts=restarts)
         if not uses_model:
-            return await method(client, *args, **kwargs)
+            with _local_transport():
+                return await method(client, *args, **kwargs)
         if self._applied != self._generation:
             raise ClientError(ERROR_LLM_UNAVAILABLE)
         self.model_requests += 1
         try:
-            return await method(client, *args, **kwargs)
+            with _local_transport():
+                return await method(client, *args, **kwargs)
         finally:
             self.model_requests -= 1
 
@@ -227,6 +247,9 @@ class ManagedClient:
         self._failed = -1
         self._configured = False
         self._startup: asyncio.Task | None = None
+        # A Core that was serving stopped; the next user request starts it again.
+        self._exited = False
+        self._restart: asyncio.Task | None = None
         self.update_task: asyncio.Task | None = None
         self.model_requests = 0
         self.waiters = 0
@@ -239,11 +262,15 @@ class ManagedClient:
 
     @property
     def is_configured(self):
-        return (
-            self.active
-            and self.manager.running
-            and self.bootstrap.snapshot().terms_ready
+        return self.active and (
+            self._exited
+            or (self.manager.running and self.bootstrap.snapshot().terms_ready)
         )
+
+    @property
+    def core_down(self):
+        """It was serving, it stopped, and no restart has succeeded."""
+        return self._exited
 
     @property
     def model_pending(self):
@@ -263,6 +290,7 @@ class ManagedClient:
 
     def _offline(self):
         if self.active:
+            self._exited = self._exited or self.bootstrap.snapshot().terms_ready
             self._configured = False
             self.bootstrap._report(
                 STATE_ERROR, error=strings.DICTIONARY_CORE_DISCONNECTED
@@ -297,6 +325,7 @@ class ManagedClient:
                 try:
                     if not self.manager.running:
                         configured = await self._start_core(fields)
+                        self._exited = False
                     else:
                         result = await self.manager.update_llm_config(**fields)
                         configured = result["configured"]
@@ -309,7 +338,7 @@ class ManagedClient:
                 except (CoreManagerError, ClientError):
                     if not self.manager.running:
                         self._offline()
-                        raise ClientError(ERROR_OFFLINE) from None
+                        raise ClientError(ERROR_CORE_START_FAILED) from None
                     if generation != self._generation:
                         continue
                     # The child may still hold the old provider. Leave this
@@ -334,6 +363,17 @@ class ManagedClient:
                 self.config.translate_timeout_seconds,
             )
             return client
+
+    async def _connect_for_request(self, *, restarts=True) -> ApiClient:
+        with _local_transport():
+            if not self._exited:
+                return await self.connect()
+            if not restarts:
+                raise ClientError(ERROR_CORE_DISCONNECTED)
+            # One launch for everything that is waiting, and one answer if it fails.
+            if self._restart is None or self._restart.done():
+                self._restart = asyncio.create_task(self.connect())
+            return await asyncio.shield(self._restart)
 
     async def _start_core(self, fields: dict) -> bool:
         """Start this session's Core, trialling a pending version only once.
@@ -433,20 +473,22 @@ class ManagedClient:
             )
 
     def official_collision_source(self):
-        if not self.is_configured:
+        if self._exited or not self.is_configured:
             return OfficialCollisionSource(scope="dictionary", ready=False)
         return self.manager.client.official_collision_source()
 
     async def get_meta(self):
-        client = await self.connect()
-        meta = await client.get_meta()
+        client = await self._connect_for_request(restarts=False)
+        with _local_transport():
+            meta = await client.get_meta()
         if meta.llm_configured and not self.has_llm_configured():
             return dataclasses.replace(meta, llm_configured=False)
         return meta
 
     async def get_capabilities(self) -> frozenset[str]:
-        client = await self.connect()
-        capabilities = await client.get_capabilities()
+        client = await self._connect_for_request()
+        with _local_transport():
+            capabilities = await client.get_capabilities()
         if not self.has_llm_configured():
             return capabilities - _MODEL_CAPABILITIES
         return capabilities
@@ -454,7 +496,7 @@ class ManagedClient:
     get_dictionary = _forward(ApiClient.get_dictionary)
     lookup_terms = _forward(ApiClient.lookup_terms)
     lookup_localized_terms = _forward(ApiClient.lookup_localized_terms)
-    lookup_official_collisions = _forward(ApiClient.lookup_official_collisions)
+    lookup_official_collisions = _forward(ApiClient.lookup_official_collisions, restarts=False)
     inspect_knowledge = _forward(ApiClient.inspect_knowledge)
     query_knowledge = _forward(ApiClient.query_knowledge)
     translate = _forward(ApiClient.translate, uses_model=True)
@@ -500,9 +542,10 @@ class ManagedClient:
         if self._startup is not None and not self._startup.done():
             self._startup.cancel()
             await asyncio.gather(self._startup, return_exceptions=True)
-        if self.update_task is not None:
-            self.update_task.cancel()
-            await asyncio.gather(self.update_task, return_exceptions=True)
+        for task in (self.update_task, self._restart):
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         try:
             if self._previous is not None:
                 await self._previous.wait()
