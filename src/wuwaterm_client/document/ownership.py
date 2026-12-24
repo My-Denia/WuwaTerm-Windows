@@ -197,6 +197,8 @@ class Document:
     src: Parts
     tgt: Parts
     uncertain: bool = False
+    # Paragraphs paired line by line on reopening; the first plan says so.
+    by_line: bool = False
     removed_src: tuple = ()
     removed_tgt: tuple = ()
 
@@ -207,6 +209,7 @@ class Document:
     @classmethod
     def reopen(cls, source, target, alignments=None, confirmed=()):
         """``confirmed``: translation ranges a person approved before this session."""
+        by_line = False
         if alignments:
             pairs = _spans(source, target, alignments)
         else:
@@ -214,13 +217,16 @@ class Document:
             if len(tgt) > len(src):
                 return replace(cls.seed(source, target), uncertain=True)
             pairs = [(a, b, x, y) for (a, b), (x, y) in zip(src, tgt)]
+            # Blank lines cut the source and none the translation: line by line.
+            by_line = bool(_BLANK.search(source) and not _BLANK.search(target)
+                           and not any(re.search(r"[\r\n]", source[a:b]) for a, b in src))
         units = []
         for a, b, x, y in pairs:
             unit = dict(start=a, end=b, left=x, right=y)
             if any(l < y and x < r for l, r in confirmed):
                 unit.update(human=True, baseline=target[x:y])
             units.append(unit)
-        return cls.seed(source, target, units)
+        return replace(cls.seed(source, target, units), by_line=by_line)
 
     @classmethod
     def seed(cls, source, target="", units=()):
@@ -454,18 +460,21 @@ class Notice(NamedTuple):
 Plan = NamedTuple("Plan", [("document", Document), ("pending", list[Slot]), ("notices", list[Notice]), ("done", list[dict])])
 
 
+_BLANK = re.compile(r"\n[^\S\n]*\n")
+
+
 def _paragraphs(text):
-    if not re.search(r"\n[^\S\n]*\n", text):
+    if not _BLANK.search(text):
         return _rows(text)
     return [m.span() for m in re.finditer(r"[^\r\n]+(?:\r?\n(?![^\S\n]*\n)[^\r\n]+)*", text) if m[0].strip()]
 
 
 def _paired(gap, written):
     """Cut a gap of the source and its hand-written translation the same way."""
-    if not re.search(r"\n[^\S\n]*\n", gap):
+    if not _BLANK.search(gap):
         return _rows(gap), _rows(written)
     source = _paragraphs(gap)
-    if (re.search(r"\n[^\S\n]*\n", written)
+    if (_BLANK.search(written)
             or all(not re.search(r"[\r\n]", gap[a:b]) for a, b in source)):
         return source, _paragraphs(written)
     # Paragraphs of several lines: a translation without a blank line is one of them.
@@ -633,6 +642,8 @@ def export_alignments(doc: Document):
             last = next((i for i in range(len(rows) - 1, -1, -1) if rows[i][2] is not None), None)
             if last is None or row[2] >= rows[last][3]:
                 break
+            if any(s[i:j].strip() for i, j, _, _ in rows[last + 1:]):
+                return None  # merging would call the untranslated lines between translated
             a, _, x, y = rows[last]
             del rows[last:]
             row = [a, row[1], min(x, row[2]), max(y, row[3])]
@@ -867,7 +878,26 @@ def _plan(doc):
             warn(a, b, "manual")
         result = plan(paired)
         return result._replace(notices=notices + result.notices)
+    if doc.by_line:  # said once: the adopted document no longer carries it
+        result = Plan(replace(doc, by_line=False), pending, notices, done)
+        return result._replace(notices=notices + kept_notices(s, result))
     return Plan(doc, pending, notices, done)
+
+
+def kept_notices(source, planned: Plan):
+    """One notice for each stretch of lines that stays as already translated."""
+    breaks = [m.start() for m in re.finditer(r"\r\n|\r|\n", source)]
+    stretches, open_ = [], False
+    rows = [(row["start"], row["end"], True) for row in planned.done]
+    for a, b, done in sorted(rows + [(slot.start, slot.end, False) for slot in planned.pending]):
+        if done:
+            last = bisect_left(breaks, b - 1) + 1
+            if open_:
+                stretches[-1][1] = last
+            else:
+                stretches.append([bisect_left(breaks, a) + 1, last])
+        open_ = done
+    return [Notice("kept", first, last) for first, last in stretches]
 
 
 def mark(result: Plan, request) -> Document:
