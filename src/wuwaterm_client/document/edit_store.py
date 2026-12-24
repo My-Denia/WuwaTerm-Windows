@@ -225,11 +225,12 @@ class DocumentEditStore:
     def automatic(self) -> Document:
         """Ownership once the person drops a hand alignment for paragraph
         pairing: those pairs, each keeping where its words came from. The held
-        one when paragraphs do not pair."""
+        one unless the paragraphs match one to one: pairing a prefix of them
+        could leave translated text to be translated again."""
         held = self.ownership
         paired = Document.reopen(held.source, held.target)
         pairs = None if paired.uncertain else _paragraph_pairs(paired)
-        if pairs is None:
+        if pairs is None or any(block.strip() for block in (held.source[pairs[-1][1]:] if pairs else held.source,)):
             return held
         return realign(held, [dict(source=dict(start=a, end=b), target=dict(start=x, end=y))
                               for a, b, x, y in pairs])

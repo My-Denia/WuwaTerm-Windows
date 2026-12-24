@@ -33,6 +33,7 @@ from ..document.ownership import (
     replace_pair,
     translation_of,
     untranslated,
+    untranslated_spans,
 )
 from ..document_edits import (
     MAX_SPAN_SCALARS,
@@ -117,6 +118,15 @@ def _kept(source: str, planned: Any) -> list[Notice]:
                 stretches.append([_line(source, start), last])
         open_ = done
     return [Notice("kept", first, last) for first, last in stretches]
+
+
+def _overstates(held: list[dict], waiting: list[tuple[int, int]], source: str) -> bool:
+    """Whether the ``held`` alignments call translated some text that is not."""
+    return any(
+        not blank(source[max(a, item["source"]["start"]):min(b, item["source"]["end"])])
+        for item in held if item["target"] is not None
+        for a, b in waiting
+    )
 
 
 def _leaves_out(held: list[dict], rows: list[dict]) -> bool:
@@ -867,10 +877,12 @@ class TranslationRunner:
         ownership = self._edits.ownership
         if ownership.uncertain or (held is None and inferable(ownership)):
             return held, False
+        # Rows moved along with the edits can take in text typed since.
+        overstated = held is not None and _overstates(held, untranslated_spans(ownership), p["source"])
         rows = export_alignments(ownership)
         if rows is None or not valid_alignments(rows, p["source"], p["target"]):
-            return held, True
-        if held is not None and not _leaves_out(held, rows):
+            return (None if overstated else held), True
+        if held is not None and not overstated and not _leaves_out(held, rows):
             return held, False  # still true, and possibly finer than the export
         return rows or held, False
 
