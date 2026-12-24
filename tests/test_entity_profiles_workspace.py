@@ -64,7 +64,7 @@ def test_the_plain_prose_export_never_carries_profiles() -> None:
 def test_the_v6_compatible_copy_drops_only_profiles() -> None:
     payload = {**empty_workfile(), "source": "今汐", "target": "Jinhsi", "direction": "zh",
                "entity_profiles": [dict(PROFILE)], "paragraph_protection": [protection_for("Jinhsi")],
-               "format_envelope": None}
+               "format_envelope": None, "translation_state": {"version": 1}}
     copy = compatible_copy_payload(payload, COMPATIBLE_COPY_V6)
     assert "entity_profiles" not in copy
     assert copy["paragraph_protection"] == [protection_for("Jinhsi")]

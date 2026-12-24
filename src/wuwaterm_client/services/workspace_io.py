@@ -232,12 +232,14 @@ COMPATIBLE_COPY_V5 = "v5"
 def compatible_copy_payload(payload: Mapping[str, Any], target: str = COMPATIBLE_COPY_V6) -> dict[str, Any]:
     """A copy for older clients; the open manuscript and its save state are untouched.
 
-    ``entity_profiles`` is always dropped (only v7 holds it). The v5 target also
+    ``translation_state`` (only v8 holds it) and ``entity_profiles`` (v7 and up)
+    are always dropped. The v5 target also
     drops the v6 ``format_envelope`` and ``paragraph_protection``; the v6 target
     keeps them, and the writer still picks the lowest format that holds what is
     left, so a payload without v6 fields becomes a v5 or lower file.
     """
     copy = copy_payload(dict(payload))
+    copy.pop("translation_state", None)
     copy.pop("entity_profiles", None)
     if target == COMPATIBLE_COPY_V5:
         for key in ("format_envelope", "paragraph_protection"):

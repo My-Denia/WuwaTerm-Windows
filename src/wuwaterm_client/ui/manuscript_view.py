@@ -6477,6 +6477,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         except (OSError, WorkfileError, ValueError) as exc:
             self.status_label.setText(strings.MANUSCRIPT_OPEN_FAILED.format(reason=str(exc)))
             return False
+        stated = "translation_state" in value  # only v8 has it, and there null is damage
         state = value.pop("translation_state", None)
         read = None if state is None else decode(state, value["source"], value["target"])
         self._replace_document(value, (value.get("progress") or {}).get("current"), read)
@@ -6496,7 +6497,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._set_review_state("history" if value["history"] else "none")
         # Saved segment results show as saved: nothing is sent until a review.
         self._show_segment_term_report()
-        unreadable = strings.MANUSCRIPT_STATE_UNREADABLE if state is not None and read is None else ""
+        unreadable = strings.MANUSCRIPT_STATE_UNREADABLE if stated and read is None else ""
         self.status_label.setText((v6_notice or strings.MANUSCRIPT_OPENED) + unreadable)
         self._update_controls()
         self.documentOpened.emit(name)

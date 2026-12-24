@@ -213,6 +213,24 @@ def test_opening_same_file_after_save_reads_the_new_disk_contents(qapp, tmp_path
     assert view._payload == view._saved_payload == on_disk(path, view._payload)
 
 
+def test_opening_a_saved_manuscript_whose_translation_state_is_null_says_so(qapp, tmp_path: Path, monkeypatch) -> None:
+    from wuwaterm_client import strings
+
+    path = tmp_path / "draft.json"
+    value = empty_workfile()
+    value.update(source="source", target="target", translation_state={"version": 1})
+    save_workfile(path, value)
+    held = json.loads(path.read_text(encoding="utf-8"))
+    held["translation_state"] = None
+    path.write_text(json.dumps(held), encoding="utf-8")
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
+    view = ManuscriptView(ApiClient(None))
+    view.open_document()
+    assert view.source_edit.raw_text() == "source"
+    assert strings.MANUSCRIPT_STATE_UNREADABLE in view.status_label.text()
+    view.close()
+
+
 def test_editing_explicit_alignment_is_undoable_and_auto_can_be_restored(qapp) -> None:
     view = ManuscriptView(ApiClient(None))
     value = empty_workfile()
