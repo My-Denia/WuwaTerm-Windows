@@ -2527,14 +2527,19 @@ def test_memory_off_replays_only_the_contiguous_block_before_the_gap():
     asyncio.run(scenario())
 
 
-def test_source_correction_does_not_duplicate_an_existing_translation():
+@pytest.mark.parametrize("where", ["inside", "paragraph_start", "append_sentence"])
+def test_source_correction_does_not_duplicate_an_existing_translation(where):
     async def scenario():
         controller, client, _ = make(FakeClient(), translation_draft())
         controller.start_translation()
         await settle(controller)
         target = controller.payload["target"]
-        pos = PIECES[1].core_start + 1
-        controller.edit_text("source", SOURCE[:pos] + "改" + SOURCE[pos+1:])
+        pos, size, text = {
+            "inside": (PIECES[1].core_start + 1, 1, "改"),
+            "paragraph_start": (PIECES[1].core_start, 0, "新"),
+            "append_sentence": (len(SOURCE), 0, "又一句。"),
+        }[where]
+        controller.edit_text("source", SOURCE[:pos] + text + SOURCE[pos+size:])
         client.translation_calls.clear()
         controller.start_translation()
         await settle(controller)
@@ -2557,5 +2562,25 @@ def test_handwritten_next_paragraph_wins_over_inflight_translation():
         await settle(controller)
         assert controller.payload["target"] == manual
         assert len(client.translation_calls) == 3
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_inserted_paragraph_is_the_only_request_and_lands_between_its_neighbors(packed):
+    async def scenario():
+        source = "甲。\n\n乙。" if packed else SOURCE
+        controller, client, _ = make(FakeClient(), document_draft(source, ""))
+        controller.start_translation()
+        await settle(controller)
+        pos = source.index("\n\n") + 2
+        controller.edit_text("source", source[:pos] + "新段。\n\n" + source[pos:])
+        client.translation_calls.clear()
+        controller.start_translation()
+        await settle(controller)
+        assert [call["text"] for call in client.translation_calls] == ["新段。"]
+        expected = ("[甲。\n\n[新段。]\n\n乙。]" if packed else
+                    written(1) + "[新段。]\n\n" + written(4)[len(written(1)):])
+        assert controller.payload["target"] == expected
 
     asyncio.run(scenario())

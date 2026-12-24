@@ -271,8 +271,7 @@ def test_one_undo_removes_the_partial_write_and_the_next_press_starts_over(qapp)
         view._redo_edit()
         assert view._payload["target"] == written(2)
         assert view._translate_state == "idle", "a redo does not bring the offer back"
-        view._translate()
-        assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_ONLY_BLANK and len(transport.sent) == 3
+        assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RESUME
         view._undo_replace()
         view._translate()
         await settle(view)
@@ -282,7 +281,7 @@ def test_one_undo_removes_the_partial_write_and_the_next_press_starts_over(qapp)
 
 
 @pytest.mark.parametrize("side", ["source", "target"])
-def test_editing_after_a_failure_withdraws_the_offer(qapp, side) -> None:
+def test_editing_after_a_failure_recomputes_remaining_paragraphs(qapp, side) -> None:
     async def scenario():
         transport = Transport(fail={3: failure()})
         view = make_view(transport)
@@ -292,10 +291,14 @@ def test_editing_after_a_failure_withdraws_the_offer(qapp, side) -> None:
         editor = view.source_edit if side == "source" else view.target_edit
         editor.moveCursor(QTextCursor.MoveOperation.End)
         editor.insertPlainText("丁")
-        assert view._translate_state == "idle" and view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
+        assert view._translate_state == "idle" and view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RESUME
         assert view.status_label.text() != failed_text(3, 2)
         view._translate()
-        assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_ONLY_BLANK and len(transport.sent) == 3
+        await settle(view)
+        if side == "target":
+            assert view._payload["target"] == written(2) + "丁\n\n[" + CORES[3] + "]"
+        else:
+            assert view._payload["target"] == written(4)[:-1] + "丁]"
     asyncio.run(scenario())
 
 

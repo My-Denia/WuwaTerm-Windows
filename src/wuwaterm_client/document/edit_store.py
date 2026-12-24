@@ -8,6 +8,7 @@ dependencies.
 from __future__ import annotations
 
 import copy
+import re
 import time
 from dataclasses import replace
 from collections.abc import Callable, Mapping, Sequence
@@ -53,6 +54,57 @@ from ..segmentation import SEGMENTATION_VERSION
 from .alignment_state import AlignmentState
 
 
+def _lines(text, start, end):
+    """Non-empty physical lines in editor coordinates, excluding separators."""
+    return [m.span() for m in _LINE.finditer(text, start, end) if m.group().strip()]
+
+
+_LINE = re.compile(r"[^\r\n]+")
+
+
+def _split_receipt(r, side, start, end, inserted, source, target):
+    """Expose a new source line or a cleared target line before moving spans."""
+    if side == "source":
+        if not inserted.strip() or source[start:end].strip():
+            return [r]
+        # The first character typed on a previously empty line also counts.
+        src = _lines(source, r.start, r.end)
+        lo = hi = sum(b <= start for a, b in src)
+        if not 0 < lo < len(src) or src[lo][0] < end:
+            return [r]
+        gap = source[src[lo-1][1]:start] + inserted + source[end:src[lo][0]]
+        if not any(line.strip() for line in gap.split("\n")[1:-1]):
+            return [r]
+        tgt = _lines(target, r.left, r.right)
+    else:
+        if start == end or inserted.strip():
+            return [r]
+        tgt = _lines(target, r.left, r.right)
+        removed = [i for i, (a, b) in enumerate(tgt)
+                   if start < b and end > a and not target[a:max(a, start)].strip()
+                   and not target[min(b, end):b].strip()]
+        if not removed or len(removed) == len(tgt):
+            return [r]
+        lo, hi = removed[0], removed[-1] + 1
+        src = _lines(source, r.start, r.end)
+    if len(src) != len(tgt):
+        return [replace(r, needs_alignment=True)]
+    baseline = r.baseline or ""
+    base = _lines(baseline, 0, len(baseline))
+    parts = []
+    for a, b in ((0, lo), (hi, len(src))):
+        if a == b:
+            continue
+        original = baseline[base[a][0]:base[b-1][1]] if len(base) == len(src) else None
+        parts.append(replace(
+            r, start=r.start if not a else src[a][0], end=r.end if b == len(src) else src[b-1][1],
+            left=r.left if not a else tgt[a][0], right=r.right if b == len(src) else tgt[b-1][1],
+            baseline=original, human=r.human or original is None,
+            open_start=not a and r.open_start, open_end=b == len(src) and r.open_end,
+        ))
+    return parts
+
+
 class DocumentEditStore:
     """Transactional editing, undo/redo history, and choice mutations for a manuscript."""
 
@@ -67,6 +119,7 @@ class DocumentEditStore:
     ) -> None:
         self._alignment = alignment
         self.receipts: list[Receipt] = []
+        self.had_receipts = False
         self.writing_translation = False
         self.join_translation: int | None = None
         self._session = session
@@ -158,37 +211,85 @@ class DocumentEditStore:
                 self._editor_state_provider() if view_state is None else view_state,
                 tuple(self.alignment_invalidations),
                 receipts=tuple(self.receipts),
+                had_receipts=self.had_receipts,
             )
         )
 
-    def _move_receipts(self, side, start, end, length):
-        moved = []
+    def _move_receipts(self, side, start, end, length, source, target, inserted):
+        """Splice the actual editor ranges. Boundary insertions stay in gaps."""
         delta = length - (end - start)
+        src = side == "source"
+        before, touched, after = [], [], []
+        pieces = []
         for r in self.receipts:
-            a, b = (r.start, r.end) if side == "source" else (r.left, r.right)
-            # An insertion before an already translated paragraph belongs
-            # to it only when there is no missing source range before it.
-            previous = moved[-1].end if moved else 0
-            prefix = (side == "target" and start == end == a
-                      and not self.payload["source"][previous:r.start].strip())
-            if (side == "target" and start == end == b and r is self.receipts[-1]
-                    and not self.payload["source"][r.end:].strip()):
-                r = replace(r, right=b + delta, human=True)
-            elif end <= a and not prefix:
-                if not delta:
-                    moved.append(r)
-                    continue
-                r = (replace(r, start=a + delta, end=b + delta) if side == "source"
-                     else replace(r, left=a + delta, right=b + delta))
-            elif start < b:
-                if start < a or end > b or b + delta <= a:
-                    continue
-                if side == "source":
-                    r = Receipt(a, b + delta, r.left, r.right)
-                else:
-                    r = replace(r, right=b + delta, human=True)
-            moved.append(r)
-        self.receipts = moved
+            a, b = (r.start, r.end) if src else (r.left, r.right)
+            if start < b and end > a and ("\n" in source[r.start:r.end] or "\n" in target[r.left:r.right]):
+                pieces.extend(_split_receipt(r, side, start, end, inserted, source, target))
+            else:
+                pieces.append(r)
+        for r in pieces:
+            a, b = (r.start, r.end) if src else (r.left, r.right)
+            # A separator owned by Core is not translated content. Inserting
+            # a paragraph inside that separator must leave a real source gap.
+            if src and a < start < b and not source[start:b].strip():
+                r = replace(r, end=start)
+                b = start
+            if b <= start:
+                before.append(r)
+            elif end <= a:
+                if delta:
+                    r = (replace(r, start=a + delta, end=b + delta) if src
+                         else replace(r, left=a + delta, right=b + delta))
+                after.append(r)
+            else:
+                touched.append(r)
+
+        if not touched:
+            # A target insertion next to a missing paragraph is a manual
+            # fill, not an edit of the translated paragraph beside it.
+            if not src and start == end:
+                lo = before[-1].end if before else 0
+                hi = after[0].start if after else len(source)
+                if not source[lo:hi].strip():
+                    if after and after[0].left == start + length:
+                        after[0] = replace(after[0], left=start, human=True)
+                    elif before and before[-1].right == start:
+                        before[-1] = replace(before[-1], right=start + length, human=True)
+            self.receipts = before + after
+            return
+
+        first, last = touched[0], touched[-1]
+        gaps = [source[a.end:b.start] for a, b in zip(touched, touched[1:])]
+        middle = []
+        if src and any(g.strip() for g in gaps):
+            if first.start < start:
+                middle.append(replace(first, end=start, human=True))
+            if last.end > end:
+                middle.append(replace(last, start=start + length, end=last.end + delta, human=True))
+        else:
+            a, b = (first.start, last.end) if src else (first.left, last.right)
+            lo, hi = min(a, start), max(b, end) + delta
+            if hi > lo:
+                merged = first
+                if len(touched) > 1:
+                    baseline = first.baseline or ""
+                    for previous, current in zip(touched, touched[1:]):
+                        # Include the separator owned by the previous unit.
+                        raw = source[previous.start:previous.end]
+                        sep = raw[len(raw.rstrip()):] + source[previous.end:current.start]
+                        baseline += (sep if not sep.strip() else "\n\n") + (current.baseline or "")
+                    merged = replace(first, end=last.end, right=last.right, open_end=last.open_end,
+                                     refs=[ref for r in touched for ref in r.refs], baseline=baseline or None)
+                if src and not inserted.strip() and any(
+                    start <= a and b <= end for a, b in _lines(source, first.start, last.end)
+                ):
+                    merged = replace(merged, needs_alignment=True)
+                middle.append(replace(merged, start=lo, end=hi, human=True) if src
+                              else replace(merged, left=lo, right=hi, human=True))
+        if not middle and not src:
+            # Keep the empty slot until all splices have their final offsets.
+            middle.append(replace(first, end=last.end, left=start, right=start))
+        self.receipts = before + middle + after
 
     def _apply_text_edits(
         self,
@@ -204,12 +305,33 @@ class DocumentEditStore:
                 if before[side] != after[side]
             ]
         parts = sr.parts_of(self.payload) if "segments" in self.payload else None
+        # Splices run right to left. In the final text, replacements to
+        # the left have also shifted the inserted text of each earlier edit.
+        shift = {side: len(after[side]) - len(before[side]) for side in ("source", "target")}
         for side, start, old_end, new_length in edits:
             if self.receipts and not self.writing_translation:
-                self._move_receipts(side, start, old_end, new_length)
+                shift[side] -= new_length - (old_end - start)
+                pos = start + shift[side]
+                self._move_receipts(side, start, old_end, new_length, before["source"], before["target"],
+                                    after[side][pos:pos + new_length])
             self._session.apply_edit(side, start, old_end, new_length, exempt=exempt)
             if parts is not None:
                 parts = sr.apply_edit(parts, before[side], side, start, old_end, new_length)
+        if self.receipts and not self.writing_translation:
+            # Only the final text has the coordinates of all the splices.
+            source, target = after["source"], after["target"]
+            kept = []
+            reopen = None
+            for r in self.receipts:
+                if not source[r.start:r.end].strip() or not target[r.left:r.right].strip():
+                    if kept and kept[-1].end == r.start and "\n" not in source[r.start-1:r.start+1]:
+                        kept[-1] = replace(kept[-1], open_end=True)
+                    reopen = r.end
+                    continue
+                if reopen == r.start and "\n" not in source[r.start-1:r.start+1]:
+                    r = replace(r, open_start=True)
+                kept.append(r)
+            self.receipts = kept
         if parts is not None:
             self.put_parts(parts)
 
@@ -306,6 +428,7 @@ class DocumentEditStore:
         cleared = False
         if before["direction"] != merged["direction"]:
             self.receipts.clear()
+            self.had_receipts = False
             cleared = bool(self._on_direction_changed())
         elif edits is not None or before["source"] != merged["source"] or before["target"] != merged["target"]:
             self._apply_text_edits(before, merged, edits, exempt)
@@ -482,6 +605,7 @@ class DocumentEditStore:
                 self._editor_state_provider() if view_state is None else view_state,
                 tuple(self.alignment_invalidations),
                 receipts=tuple(self.receipts),
+                had_receipts=self.had_receipts,
             ),
         )
         if entry is None:
@@ -491,6 +615,7 @@ class DocumentEditStore:
         later = sr.parts_of(self.payload)
         self.restore_draft(entry.value)
         self.receipts = list(entry.receipts)
+        self.had_receipts = entry.had_receipts
         self.alignment_invalidations = [copy.deepcopy(item) for item in entry.invalidations]
         if "segments" in self.payload:
             # Only write the parts back when a result made after the snapshot

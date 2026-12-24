@@ -199,43 +199,62 @@ class TranslationRunner:
             append_prefix = sep
         return tail_start, append_start, append_prefix
 
-    def _receipt_gaps(self) -> list[tuple[int, int]]:
-        """Only uncovered text is pending after a selection or a partial run."""
-        if not self._edits.receipts:
-            return []
+    def _receipt_gaps(self, *, adopt=False) -> list[tuple[int, int]] | None:
+        """Pair hand-written paragraphs only within their own source gap."""
         p = self._edits.payload
         source, target = p["source"], p["target"]
-        gaps = []
-        start = left = 0
-        for r in self._edits.receipts:
-            if not blank(source[start:r.start]) and blank(target[left:r.left]):
-                gaps.append((start, r.start))
-            start, left = r.end, r.right
-        if not blank(source[start:]) and blank(target[left:]):
-            gaps.append((start, len(source)))
+        if any(r.needs_alignment for r in self._edits.receipts):
+            return None
+        gaps, manual = [], []
+        prev = None
+        for following in [*self._edits.receipts, None]:
+            a, x = (prev.end, prev.right) if prev else (0, 0)
+            b, y = (following.start, following.left) if following else (len(source), len(target))
+            if prev and not prev.open_end:
+                if "\n" not in source[a-1:a]:
+                    newline = source.find("\n", a, b)
+                    a = b if newline < 0 else newline + 1
+                while a < b and source[a] in "\r\n":
+                    a += 1
+            if following and not following.open_start and "\n" not in source[b:b+1]:
+                newline = source.rfind("\n", a, b)
+                b = a if newline < 0 else newline + 1
+            prev = following
+            if blank(source[a:b]):
+                continue
+            if not blank(target[x:y]):
+                sources = seg_paragraph_ranges(source[a:b])
+                targets = seg_paragraph_ranges(target[x:y])
+                if len(targets) > len(sources):
+                    return None
+                for (lo, hi), (left, right) in zip(sources, targets):
+                    manual.append(Receipt(a+lo, a+hi, x+left, x+right))
+                a += sources[len(targets)-1][1]
+            if not blank(source[a:b]):
+                gaps.append((a, b))
+        if adopt and manual:
+            self._edits.receipts = sorted(self._edits.receipts + manual, key=lambda r: r.start)
         return gaps
 
     def has_resumable_remainder(self) -> bool:
         if self.translating():
             return False
         payload = self._edits.payload
-        if self.translation_withdrawn or blank(payload["source"]) or blank(payload["target"]):
+        if blank(payload["source"]) or blank(payload["target"]):
             return False
-        if (not payload["alignments"] and self._receipt_gaps()) or any(
-            p.status == STATUS_UNTRANSLATED for p in self._alignment.current_pairs(payload)
-        ):
-            return True
-        return self.resumable_partial_prefix() is not None
+        if self._edits.had_receipts and not payload["alignments"]:
+            return bool(self._receipt_gaps())
+        if self.translation_withdrawn:
+            return False
+        return any(p.status == STATUS_UNTRANSLATED for p in self._alignment.current_pairs(payload)) or (
+            self.resumable_partial_prefix() is not None
+        )
 
     def withdraw_translation_offer(self) -> str | None:
         if self.translate_state in TRANSLATION_RESUMABLE and self.resumable() is None:
-            run = self.translate_run
             previous = self.translate_status
             self.translate_run, self.translate_state = None, TRANSLATION_IDLE
-            self.translation_withdrawn = not (
-                run and run.source == self._edits.payload["source"]
-                and self._completed_intact(run) and self._receipt_gaps()
-            )
+            self.translation_withdrawn = not self._edits.had_receipts
             return previous
         return None
 
@@ -576,7 +595,7 @@ class TranslationRunner:
         self._start_translation(single_segment=single_segment)
 
     def _needs_dictionary_identity(self, *, single_segment: bool) -> bool:
-        if single_segment:
+        if single_segment or (self._edits.had_receipts and not self._edits.payload["alignments"]):
             return False
         memory = self.translation_memory
         if memory is None or not memory.usable:
@@ -653,12 +672,16 @@ class TranslationRunner:
         tm_reused = 0
         tm_revision: str | None = None
         tm_game_version: str | None = None
-        if cursor is None and not single_segment and not self.translation_withdrawn:
-            gaps = self._receipt_gaps()
-            if gaps and not payload["alignments"]:
-                self.stop_translation()
-                self._launch(Translation(self.translate_generation, source, direction, target, scope=gaps, probed=probed))
+        if (cursor is None and not single_segment and self._edits.had_receipts
+                and not payload["alignments"]):
+            gaps = self._receipt_gaps(adopt=True)
+            if not gaps:
+                self.host.report_status(strings.MANUSCRIPT_TRANSLATE_ONLY_BLANK if gaps == []
+                                        else strings.MANUSCRIPT_SEGMENT_HINT[STATUS_NEEDS_MANUAL_SPLIT])
                 return
+            self.stop_translation()
+            self._launch(Translation(self.translate_generation, source, direction, target, scope=gaps, probed=probed))
+            return
         if cursor is None and not single_segment and (blank(target) or not self.translation_withdrawn):
             if self.translation_memory is not None and self.translation_memory.usable:
                 terms_rev, game_ver = self._tm_provenance()
@@ -753,7 +776,8 @@ class TranslationRunner:
             self.stop_translation()
             self.translation_withdrawn = False
         if cursor is not None:
-            self._launch(replace(cursor, generation=self.translate_generation, retry=retry, undo_serial=None, probed=False))
+            self._launch(replace(cursor, generation=self.translate_generation, retry=retry, undo_serial=None, probed=False,
+                                 examples={}, example_basis=None))
             return
         run = Translation(self.translate_generation, source, direction, target,
                           probed=probed, tm_reused=tm_reused, tm_revision=tm_revision, tm_game_version=tm_game_version)
@@ -771,6 +795,7 @@ class TranslationRunner:
 
     def _launch(self, run: Translation) -> None:
         self._edits.receipts = self._history(run)
+        self._edits.had_receipts |= bool(self._edits.receipts)
         run.completed = self._completed_spans()
         self.translate_run = run
         self.translate_state = "retrying" if run.retry else "waiting"
@@ -833,7 +858,7 @@ class TranslationRunner:
 
     def _history(self, run: Translation) -> list[Receipt]:
         p = self._edits.payload
-        if self._edits.receipts and not run.tm_reused:
+        if run.done or (self._edits.had_receipts and not run.tm_reused and not p["alignments"]):
             return list(self._edits.receipts)
         if blank(run.target):
             return []
@@ -891,7 +916,6 @@ class TranslationRunner:
         if target == run.target and (run.revision == self._edits.document_revision or self._completed_spans() == run.completed):
             return
         if run.replacement or not self._completed_intact(run):
-            self._edits.receipts.clear()
             raise ClientError("destination_changed")
         if run.append_start is not None:
             run.append_start += len(target) - len(run.target)
@@ -1025,6 +1049,8 @@ class TranslationRunner:
                 pending.append((pos, span["end"]))
         hits, examples = set(), []
         for start, end in seg_paragraph_ranges(run.source):
+            if run.generation != self.translate_generation:
+                return
             a, b = seg_core(run.source, start, end)
             if not any(lo < doc.offset(b) and doc.offset(a) < hi for lo, hi in pending):
                 continue
@@ -1075,9 +1101,26 @@ class TranslationRunner:
         adjacent_left = prev and (prev.end == a or prev.start >= lo)
         adjacent_right = after and (after.start == b or after.end <= hi)
         left = "\n\n" if not adjacent_left and pos and run.target[pos - 1] not in WHITESPACE else ""
+        if prev and pos and run.target[pos - 1] not in WHITESPACE:
+            raw = run.source[prev.start:a]
+            separator = raw[len(raw.rstrip()):]
+            if "\n" in separator:
+                left = separator
         right = (
             "\n\n" if not adjacent_right and pos < len(run.target) and run.target[pos] not in WHITESPACE else ""
         )
+        if right and run.source[b - 1] in WHITESPACE:
+            right = ""
+        # A cleared line may still own its trailing separator. Reuse it
+        # rather than inserting a second blank line beside the translation.
+        if after and after.left == pos and b == after.start:
+            raw = run.source[a:b]
+            suffix = raw[len(raw.rstrip()):]
+            cut = pos - len(suffix)
+            if suffix and cut >= 0 and run.target[cut:pos] == suffix and (
+                not prev or (cut > prev.right and run.target[cut-1] in WHITESPACE)
+            ):
+                return cut, pos, "", ""
         return pos, pos, left, right
 
     def _receive(self, run: Translation, doc: DocumentText, event: str, item: dict) -> bool | None:
@@ -1162,11 +1205,19 @@ class TranslationRunner:
                     moved.append(replace(r, right=min(x, r.right)))
                 elif r.start >= b:
                     moved.append(replace(r, left=r.left + delta, right=r.right + delta))
-            self._edits.receipts = moved
-            self._edits.receipts.append(
-                Receipt(a, b, x + len(left), x + len(left) + len(added), False, item["text"], evidence)
-            )
-            self._edits.receipts.sort(key=lambda r: r.start)
+            open_start = a > 0 and "\n" not in run.source[a-1:a+1]
+            open_end = b < len(run.source) and "\n" not in run.source[b-1:b+1]
+            for i, r in enumerate(moved):
+                if r.end == a:
+                    moved[i] = replace(r, open_end=False)
+                    open_start = False
+                elif r.start == b:
+                    moved[i] = replace(r, open_start=False)
+                    open_end = False
+            moved.append(Receipt(a, b, x + len(left), x + len(left) + len(added),
+                                 False, item["text"], evidence, open_start, open_end))
+            self._edits.receipts = sorted(moved, key=lambda r: r.start)
+            self._edits.had_receipts = True
             run.target = target
             run.append_start = None
             run.replacement = None

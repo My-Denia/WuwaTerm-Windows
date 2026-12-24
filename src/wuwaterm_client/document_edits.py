@@ -191,6 +191,9 @@ class Receipt:
     human: bool = True
     baseline: str | None = None
     refs: list[dict] = field(default_factory=list)
+    open_start: bool = False
+    open_end: bool = False
+    needs_alignment: bool = False
 
 
 @dataclass(frozen=True)
@@ -210,6 +213,7 @@ class HistoryEntry:
     invalidations: tuple[dict[str, Any], ...] = ()
     serial: int = 0
     receipts: tuple[Receipt, ...] = ()
+    had_receipts: bool = False
 
 
 @dataclass(frozen=True)

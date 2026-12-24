@@ -44,9 +44,9 @@ class SearchMatch:
 class ReplaceResult:
     """Result of one single-occurrence or segment-scoped replacement.
 
-    ``edit`` is ``(side, start, old_end, new_length)`` in scalar offsets so the
-    caller can pass it straight to ``DocumentRunController.apply_edit`` and
-    ``remap_splice``, keeping ``EditHistory`` undo/redo exact.
+    ``edit`` describes the changed envelope. For a scoped replacement
+    apply ``edits`` in the given right-to-left order so untouched ranges
+    between matches retain their alignments and translation receipts.
     """
 
     side: SearchSide
@@ -54,6 +54,7 @@ class ReplaceResult:
     edit: tuple[SearchSide, int, int, int]
     replaced_count: int
     new_cursor_offset: int
+    edits: tuple[tuple[SearchSide, int, int, int], ...] = ()
 
 
 def _validate_side(side: str) -> SearchSide:
@@ -235,6 +236,7 @@ def replace_in_segment(
         text=changed,
         edit=(side, splice[0], splice[1], splice[2]),
         replaced_count=len(matches),
+        edits=tuple((side, m.start, m.end, len(replacement)) for m in reversed(matches)),
         new_cursor_offset=last_end,
     )
 
