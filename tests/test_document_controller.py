@@ -1370,7 +1370,7 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
         assert c2.structure.phase == "done"
         assert c2.last_tm_translation_summary["reused_segments"] == 6
         assert c2.last_tm_translation_summary["model_calls"] == 0
-        assert any("100%" in s for s in host2.statuses)
+        assert any("记忆复用 6/6 段" in s and "模型调用 0 次" in s for s in host2.statuses)
         assert host2.statuses[-1] == strings.MANUSCRIPT_L1_CLEAN.format(checked=6)
 
         # Case 3: Missing verified terms_db_revision (term_basis=None) -> falls back to original full model path.
