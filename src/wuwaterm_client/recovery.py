@@ -15,6 +15,7 @@ the manuscript.
 from __future__ import annotations
 
 import contextlib
+import gc
 import json
 import os
 import sys
@@ -148,12 +149,19 @@ def load_recovery(path: Path) -> RecoveryState:
 
 
 def _write_quietly(write: Callable[[], None]) -> None:
+    # What a draft builds has no cycles and dies with it, but is enough to start
+    # a full collection, which stops the interface thread too.
+    collecting = gc.isenabled()
+    gc.disable()
     try:
         write()
     except (OSError, manuscript.WorkfileError):
         pass  # A draft that cannot be written is skipped; the next one may be.
     except Exception:
         sys.excepthook(*sys.exc_info())
+    finally:
+        if collecting:
+            gc.enable()
 
 
 class DraftWriter:
