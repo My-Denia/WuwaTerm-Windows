@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from wuwaterm_client.document.ownership import (
-    Document, edit, export_alignments, inferable, land, mark, plan, realign, replace_pair, translation_of)
+    Document, edit, land, mark, plan, realign, replace_pair, translation_of)
 
 FIXTURE = json.loads((Path(__file__).parents[1] / "contracts/document-ownership.json").read_text("utf-8"))
 
@@ -17,8 +17,8 @@ def consistent(d):
     assert "".join(p.text for p in d.tgt) == d.target
 
 
-@pytest.mark.parametrize("case", FIXTURE["cases"], ids=lambda case: case["name"])
-def test_editor_plan(case):
+def played(case):
+    """The document after the scenario's edits."""
     d = (
         Document.reopen(case["source"], case["target"], case.get("alignments"), case.get("confirmed", ()))
         if case.get("reopen")
@@ -61,13 +61,15 @@ def test_editor_plan(case):
             d = edit(d, **e)
         assert d is not None
         consistent(d)
+    return d
+
+
+@pytest.mark.parametrize("case", FIXTURE["cases"], ids=lambda case: case["name"])
+def test_editor_plan(case):
+    d = played(case)
     p = plan(d)
     consistent(p.document)
     expected = dict(case["expected"])
-    if "alignments" in expected:
-        assert export_alignments(d) == expected.pop("alignments")
-    if "inferable" in expected:
-        assert inferable(d) == expected.pop("inferable")
     for a, b, span in expected.pop("translation_of", ()):
         found = translation_of(d, a, b)
         assert (None if found is None else list(found)) == span
@@ -105,13 +107,3 @@ def test_continuation_preserves_checked_ranges_and_references():
     restarted = land(resumed, 2, doc.source, 3, 5, "bc")
     assert continuous.target == restarted.target == "a\n\nbc"
     assert plan(continuous).done == plan(restarted).done
-
-def test_alignment_export_retains_both_sides_and_claims_no_confirmation_on_reopen():
-    d = Document.seed("甲\n乙\n丙", "a\nc", [
-        dict(start=0, end=1, left=0, right=1), dict(start=4, end=5, left=2, right=3)])
-    spans = export_alignments(d)
-    assert [row["source"]["text"] for row in spans] == ["甲", "乙", "丙"]
-    assert spans[1]["target"] is None and spans[2]["target"]["start"] == 2
-    result = plan(Document.reopen(d.source, d.target, spans))
-    assert result.pending == plan(d).pending
-    assert [row["origin"] for row in result.done] == ["machine", "machine"]

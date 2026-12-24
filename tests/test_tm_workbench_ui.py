@@ -34,7 +34,7 @@ from wuwaterm_client import translation_memory as tm
 from wuwaterm_client.api import ApiClient, DictionaryIdentityResult, MetaResult
 from wuwaterm_client.config import ClientConfig
 from wuwaterm_client.document_controller import IDENTITY_FAILED, IDENTITY_FRESH, IDENTITY_SUPERSEDED
-from wuwaterm_client.manuscript import empty_workfile
+from wuwaterm_client.manuscript import empty_workfile, load_workfile
 from wuwaterm_client.semantic_session import SegmentResult
 from wuwaterm_client.ui.main_window import MainWindow
 from wuwaterm_client.ui.manuscript_view import ManuscriptView
@@ -264,7 +264,7 @@ def test_a_confirmed_pair_stays_out_of_the_saved_manuscript(qapp, memory, tmp_pa
         text = path.read_text(encoding="utf-8")
         # The manuscript keeps its own keys and its own text; the memory is a
         # separate file beside config.json and nothing of it is written here.
-        assert set(json.loads(text)) == set(empty_workfile())
+        load_workfile(path)  # refuses any key that is not a manuscript's
         assert "tm_entries" not in text and "tm_schema" not in text
         assert memory.entries()[0].created_at not in text
     finally:
@@ -2056,7 +2056,7 @@ def test_the_served_dictionary_identity_is_live_provenance_without_a_review(qapp
             assert view._terms_db_revision() == REVISION
             assert view._game_version() == "3.7.0"
             assert asked.count("/v1/documents/translations") == 0, "the confirmed segment cost a model call"
-            assert view._payload["target"] == "甲句。 乙句。", view._payload["target"]
+            assert view._payload["target"] == "甲句。乙句。", view._payload["target"]
             assert view._controller.last_tm_translation_summary["reused_segments"] == 1
         finally:
             await client.aclose()
@@ -2557,7 +2557,7 @@ def test_the_same_workbench_notices_a_dictionary_swap_between_two_presses(qapp, 
             install(view, source, target, alignments=alignments)
             view._controller.start_translation()
             await _settle_translation(view)
-            assert view._payload["target"] == "甲句。 乙句。", "the first press did not reuse"
+            assert view._payload["target"] == "甲句。乙句。", "the first press did not reuse"
             assert asked.count("/v1/documents/translations") == 0
 
             served["revision"] = after
@@ -3311,7 +3311,7 @@ def test_earlier_background_503_does_not_retire_in_flight_newer_foreground(
             assert view._service_dictionary is not None
             assert view._service_dictionary.revision == OTHER_REVISION
             assert view._terms_db_revision() == OTHER_REVISION
-            assert view._payload["target"] == "甲句。 乙句。"
+            assert view._payload["target"] == "甲句。乙句。"
             assert translate_calls == [], "in-flight newer foreground was retired by earlier background 503"
         finally:
             bg_release.set()

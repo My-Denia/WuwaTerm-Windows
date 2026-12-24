@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -135,3 +137,21 @@ def test_save_recovery_preserves_prose_when_choices_conflict(tmp_path: Path) -> 
     assert loaded.payload["source"] == "term"
     assert loaded.payload["target"] == "当前译文"
     assert loaded.payload["choices"] == []
+
+
+def test_drafts_of_two_writers_are_written_one_at_a_time() -> None:
+    entered, release, order = threading.Event(), threading.Event(), []
+
+    def first() -> None:
+        entered.set()
+        release.wait(5)
+        order.append("first")
+
+    writers = recovery.DraftWriter(), recovery.DraftWriter()
+    writers[0].submit(first)
+    assert entered.wait(5)
+    writers[1].submit(lambda: order.append("second"))
+    threading.Timer(0.2, release.set).start()
+    for writer in writers:
+        writer.wait()
+    assert order == ["first", "second"] and gc.isenabled()
