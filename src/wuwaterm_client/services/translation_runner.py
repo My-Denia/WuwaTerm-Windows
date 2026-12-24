@@ -114,9 +114,10 @@ def _overstates(held: list[dict], waiting: list[tuple[int, int]], source: str) -
     )
 
 
-def _leaves_out(held: list[dict], rows: list[dict]) -> bool:
+def _leaves_out(held: list[dict], rows: list[dict], target: str) -> bool:
     """Whether the ``held`` alignments miss, or call untranslated, something
-    that ``rows`` show as translated: reopening them would translate it again."""
+    that ``rows`` show as translated: reopening them would translate it again,
+    or take a translation they no longer hold for some other line's."""
     def meets(a: dict, b: dict) -> bool:
         return a["start"] < b["end"] and b["start"] < a["end"]
 
@@ -125,6 +126,19 @@ def _leaves_out(held: list[dict], rows: list[dict]) -> bool:
             continue
         said = [item["target"] is not None for item in held if meets(item["source"], row["source"])]
         if not said or not all(said):
+            return True
+    spans = [(item["target"]["start"], item["target"]["end"]) for item in held if item["target"] is not None]
+    for row in rows:
+        if row["target"] is None:
+            continue
+        at, end = row["target"]["start"], row["target"]["end"]
+        for a, b in spans:
+            if b <= at or a >= end:
+                continue
+            if target[at:max(at, a)].strip():
+                return True
+            at = b
+        if target[at:end].strip():
             return True
     return False
 
@@ -869,7 +883,7 @@ class TranslationRunner:
         rows = export_alignments(ownership)
         if rows is None or not valid_alignments(rows, p["source"], p["target"]):
             return (None if overstated else held), True
-        if held is not None and not overstated and not _leaves_out(held, rows):
+        if held is not None and not overstated and not _leaves_out(held, rows, p["target"]):
             return held, False  # still true, and possibly finer than the export
         return rows or held, False
 

@@ -50,7 +50,7 @@ from ..manuscript import (
 )
 from ..segmentation import SEGMENTATION_VERSION
 from .alignment_state import AlignmentState
-from .ownership import Document, plan, realign, replace_pair, translation_of
+from .ownership import Document, plan, realign, replace_pair, translation_of, untranslated_spans
 from .ownership import edit as edit_ownership
 
 
@@ -73,6 +73,11 @@ def ownership_of(value: Mapping[str, Any]) -> Document:
         return Document.reopen(value["source"], value["target"], value.get("alignments"), confirmed)
     except ValueError:
         return Document.reopen(value["source"], value["target"], None, confirmed)
+
+
+def _waiting(document: Document) -> set[int]:
+    """The source characters that have no translation."""
+    return {i for a, b in untranslated_spans(document) for i in range(a, b) if not document.source[i].isspace()}
 
 
 def _paragraph_pairs(paired: Document) -> list[tuple[int, int, int, int]] | None:
@@ -232,8 +237,12 @@ class DocumentEditStore:
         pairs = None if paired.uncertain else _paragraph_pairs(paired)
         if pairs is None or any(block.strip() for block in (held.source[pairs[-1][1]:] if pairs else held.source,)):
             return held
-        return realign(held, [dict(source=dict(start=a, end=b), target=dict(start=x, end=y))
-                              for a, b, x, y in pairs])
+        result = realign(held, [dict(source=dict(start=a, end=b), target=dict(start=x, end=y))
+                                for a, b, x, y in pairs])
+        # Pairing paragraphs must not call a line translated that was waiting.
+        if not held.uncertain and _waiting(held) - _waiting(result):
+            return held
+        return result
 
     def _land(self, draft: Mapping[str, Any]) -> bool:
         """Take the pending ownership when it is over exactly these texts."""
