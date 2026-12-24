@@ -3880,6 +3880,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _sync_translation(self) -> None:
         """An edit, an undo or a redo withdraws the offer to continue."""
+        self._controller.translator.sync_edits()
         previous = self._controller.withdraw_translation_offer()
         if previous is not None and self.status_label.text() == previous:
             self.status_label.setText(strings.MANUSCRIPT_REPORT_NOTE)
@@ -5344,11 +5345,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """Mirror the persisted authorization onto the context control."""
         if hasattr(self, "retrieval_bar"):
             self.retrieval_bar.set_send_user_memory_references(bool(enabled))
+            self._controller.translator.sync_edits()
 
     def _on_memory_toggle_changed(self, checked: bool) -> None:
         # A user toggle is the authorization itself: hand it to the owner of
         # the persisted config (MainWindow) so settings and workbench can
         # never disagree about whether local memory content may be sent.
+        self._controller.translator.sync_edits()
         callback = getattr(self, "_on_send_user_memory_toggled", None)
         if callable(callback):
             callback(bool(checked))
@@ -6317,6 +6320,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # (over a cap, a duplicate choice) leaves the open draft exactly as it
         # was. The memory state changes only after the file is written.
         to_write = _copy_payload(payload)
+        to_write["alignments"] = self._controller.translator.alignments_for_save()
         protection = paragraph_protection_for_save(to_write.get("paragraph_protection"), to_write["target"])
         if protection:
             to_write["paragraph_protection"] = protection

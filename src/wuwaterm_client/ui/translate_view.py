@@ -45,7 +45,6 @@ from PySide6.QtWidgets import (
 
 from .. import knowledge, semantic, strings
 from ..api import ApiClient, TranslationResult
-from ..services.streaming import translate_with_preview
 from ..errors import ERROR_CANCELLED, ERROR_LLM_UNAVAILABLE, ClientError
 from ..client_factory import DirectClient
 from .components import (
@@ -641,11 +640,9 @@ class TranslateView(QWidget):
                         and not asyncio.current_task().cancelling()):
                     self._show_preview(value)
 
-            options = {}
-            if context is not None or want_prompt_refs:
-                options.update(context=context, include_prompt_references=want_prompt_refs)
-            result = await translate_with_preview(
-                self._api_client, caps, render, text, to=to, **options,
+            result = await self._api_client.translate(
+                text, to=to, retrieval_mode=context["retrieval_mode"] if context else "auto",
+                include_prompt_references=want_prompt_refs, on_preview=render,
             )
         except ClientError as exc:
             if self._is_current(generation):

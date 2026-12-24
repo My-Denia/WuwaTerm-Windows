@@ -10,11 +10,12 @@ import asyncio
 import copy
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, NamedTuple
+from typing import Any
 
-from wuwaterm import document_anchor
+from ..manuscript import valid_alignments
+from ..document_edits import compute_minimal_splice
 
-from .. import knowledge, semantic, strings
+from .. import knowledge, strings
 from .. import semantic_session as sessions
 from .. import translation_memory as tm
 from ..document.alignment_state import AlignmentState
@@ -36,51 +37,20 @@ from ..segmentation import (
     WHITESPACE,
     _core as seg_core,
     _paragraph_ranges as seg_paragraph_ranges,
-    segment_text,
 )
 from .review_coordinator import QUOTA_CODES
-from .streaming import translate_with_preview
-
-# The whole-run ledger of established renderings rides on the resume cursor,
-# so it is kept long; each segment request projects only a small bounded
-# subset of it into ``document_anchor`` (see ``_project_established``).
-_ESTABLISHED_POOL_MAX_PAIRS = 256
+from .streaming import DocumentText, references, visible
 
 
-class Established(NamedTuple):
-    """One ledger entry: a rendering and who stands behind it."""
-
-    source: str
-    target: str
-    authority: str = knowledge.RENDERING_AUTHORITY_AUTO
-
-    def as_pair(self) -> tuple[str, str]:
-        return (self.source, self.target)
-
-
-def _as_established(item: Any) -> Established | None:
-    """Coerce a ledger entry from any shape the cursor may hold."""
-    if isinstance(item, Established):
-        return item
-    if isinstance(item, Mapping):
-        source, target = item.get("source"), item.get("target")
-        authority = item.get("authority")
-    elif isinstance(item, (tuple, list)) and len(item) in (2, 3):
-        source, target = item[0], item[1]
-        authority = item[2] if len(item) == 3 else None
-    else:
-        return None
-    if not isinstance(source, str) or not isinstance(target, str):
-        return None
-    if not source.strip() or not target.strip():
-        return None
-    return Established(
-        source,
-        target,
-        authority
-        if authority in knowledge.RENDERING_AUTHORITIES
-        else knowledge.RENDERING_AUTHORITY_AUTO,
-    )
+@dataclass
+class Receipt:
+    start: int
+    end: int
+    left: int
+    right: int
+    human: bool = True
+    baseline: str | None = None
+    refs: list = field(default_factory=list)
 
 
 TRANSLATION_RESUMABLE = ("paused", "failed")
@@ -101,34 +71,30 @@ class Translation:
     direction: str
     target: str
     segment: int | None = None
-    written: bool = False
     retry: bool = False
-    next_piece: int = 0
     done: int = 0
     count: int = 0
-    previous: tuple[str, str] | None = None
-    out: list[str] = field(default_factory=list)
+    scope: list = field(default_factory=list)
+    units: dict = field(default_factory=dict)
+    references: list = field(default_factory=list)
+    kind: str = ""
+    request_id: str | None = None
     append_start: int | None = None
     append_prefix: str = ""
-    source_base: int = 0
     retranslate: bool = False
-    batch_remaining: list[tuple[int, int]] = field(default_factory=list)
-    batch_total: int = 0
-    batch_done: int = 0
+    replacement: tuple | None = None
+    revision: int = 0
+    authorized: bool = False
+    memory: bool = False
+    undo_serial: int | None = None
     tm_reused: int = 0
     tm_revision: str | None = None
     tm_game_version: str | None = None
     tm_model_calls: int = 0
-    tm_baseline_requests: int = 0
-    # Established renderings accumulated by this run. Carried on the cursor
-    # so a paused/failed run resumed later keeps what earlier pieces
-    # established; a fresh Translation (new task, or the basis changed so
-    # the cursor is discarded) starts empty.
-    established: tuple[Established, ...] = ()
 
 
 class TranslationRunner:
-    """Runs piece-by-piece translation, retranslation, continuation, and TM prefill."""
+    """Runs document translation, retranslation, continuation, and TM prefill."""
 
     def __init__(
         self,
@@ -157,6 +123,9 @@ class TranslationRunner:
         self._start_structure_check = start_structure_check
         self._note_structure_progress = note_structure_progress
 
+        self.receipts: list[Receipt] = []
+        self.basis = None
+        self.writing = False
         self.translate_generation = 0
         self.translate_task: asyncio.Task | None = None
         self.provenance_task: asyncio.Task | None = None
@@ -234,7 +203,7 @@ class TranslationRunner:
         self, source: str, target: str,
     ) -> tuple[int, str, int, str, tuple[str, str]] | None:
         payload = self._edits.payload
-        if len(segment_text(source)) < 2:
+        if len(source) <= SEGMENT_LIMIT:
             return None
         if any(p.status == STATUS_UNTRANSLATED for p in self._alignment.current_pairs(payload)):
             return None
@@ -304,38 +273,6 @@ class TranslationRunner:
         if callable(recorder):
             recorder(record)
 
-    async def _call_translate(
-        self,
-        run: Translation,
-        capabilities,
-        text: str,
-        *,
-        pair: Any,
-        completed: list[str],
-        leading: str,
-        to: str,
-        context: dict[str, Any] | None,
-        include_prompt_references: bool,
-    ) -> Any:
-        show = getattr(self.host, "show_translation_preview", None)
-        prefix = None
-
-        def render(value):
-            nonlocal prefix
-            if run.generation == self.translate_generation and self.translation_basis_unchanged(run):
-                # A request ends at a piece boundary, not necessarily at a document write.
-                if value is not None:
-                    start, end, left, right = self._target_range(run, pair)
-                    if prefix is None:
-                        prefix = left + "".join(completed) + leading
-                    show(value, start, end, prefix=prefix, suffix=right)
-
-        options = {"include_prompt_references": True} if include_prompt_references else {}
-        return await translate_with_preview(
-            self._api_client, capabilities, render if show else None,
-            text, to=to, context=context, **options,
-        )
-
     def _segment_snapshot_for_start(self, source_start: int | None) -> tuple[int, str, str] | None:
         if source_start is None:
             return None
@@ -351,14 +288,6 @@ class TranslationRunner:
                 )
         return None
 
-    # -- user-memory-context-v1 assembly -----------------------------------
-    #
-    # Everything below is read-only prompt background. The document anchor
-    # needs the ``user-memory-context-v1`` capability (plus context); local
-    # termbase/memory content additionally needs the user's explicit,
-    # default-off authorization. Nothing here locks a term, skips the
-    # model, or changes a payload that predates the capability.
-
     def _termbase_entries(self) -> list[Mapping[str, Any]]:
         getter = getattr(self.host, "termbase_entries", None)
         if not callable(getter):
@@ -368,30 +297,6 @@ class TranslationRunner:
         except Exception:  # a broken local store must not stop a translation
             return []
         return [entry for entry in entries or () if isinstance(entry, Mapping)]
-
-    def _user_glossary_references(self, text: str, direction: str) -> list[dict[str, Any]]:
-        entries = self._termbase_entries()
-        if not entries or not text.strip():
-            return []
-        try:
-            matches = _match_termbase(entries, text, direction)  # type: ignore[arg-type]
-        except Exception:
-            return []
-        out: list[dict[str, Any]] = []
-        for match in matches.matches[:16]:
-            entry = match.entry
-            reference = {
-                "id": entry.get("id"),
-                "source": entry.get("source"),
-                "target": entry.get("target"),
-                "direction": entry.get("direction"),
-                "kind": entry.get("kind"),
-                "note": entry.get("note", "") or "",
-            }
-            if not all(isinstance(reference[key], str) and reference[key] for key in ("id", "source", "target", "direction", "kind")):
-                continue
-            out.append(reference)
-        return out
 
     def _memory_references(self, text: str, direction: str) -> list[dict[str, Any]]:
         memory = self.translation_memory
@@ -413,259 +318,6 @@ class TranslationRunner:
         except Exception:
             return []
         return [dict(reference) for reference in references]
-
-    def _document_anchor(
-        self,
-        *,
-        segments: Sequence[str],
-        index: int,
-        established: Sequence[Established],
-        long_doc: bool = False,
-        section_path: Sequence[str] = (),
-        entity_profiles: Sequence[Mapping[str, Any]] = (),
-    ) -> dict[str, Any] | None:
-        """This client's anchor for this segment, in the wire shape.
-
-        ``segments`` is built once per run by the caller; the local extractor
-        is window-bounded, so calling it per piece needs no local cache.
-        ``long_doc`` says the backend advertised ``long-doc-ledger-v1`` and
-        decides the wire shape: ``knowledge.normalize_document_anchor``
-        projects the same extracted anchor onto the wide or legacy contract.
-        """
-        if not segments or not 0 <= index < len(segments):
-            return None
-        wide = long_doc
-        renderings = self._project_established(
-            established,
-            segments[index],
-            limit=(
-                knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS
-                if wide
-                else knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS_LEGACY
-            ),
-        )
-        # A breadcrumb is cheap and useful even when the backend predates
-        # long-doc-ledger-v1: the legacy projection below folds its leaf back
-        # into section_heading, so the chapter still survives the extractor's
-        # eight-segment window. Profiles and grading are only sent when the
-        # backend understands them.
-        anchor = document_anchor.extract_document_anchor(
-            segments,
-            index,
-            established_renderings=tuple(renderings),
-            section_path=tuple(section_path),
-            entity_profiles=tuple(entity_profiles) if wide else (),
-        )
-        return knowledge.normalize_document_anchor(anchor.as_prompt_dict(), long_doc=wide)
-
-    @staticmethod
-    def _section_paths(segments: Sequence[str]) -> list[tuple[str, ...]]:
-        """The breadcrumb that applies before each segment, one pass.
-
-        Uses the same ``SectionPathTracker`` stack on every run, so a chapter
-        name survives past the extractor's eight-segment window regardless of
-        which Core (if any) the client is bundled with.
-        """
-        tracker = document_anchor.SectionPathTracker()
-        paths: list[tuple[str, ...]] = []
-        for segment in segments:
-            paths.append(tuple(tracker.path))
-            tracker.feed(segment)
-        return paths
-
-    @staticmethod
-    def _project_established(
-        established: Sequence[Established],
-        current_text: str,
-        *,
-        limit: int = knowledge.MAX_DOCUMENT_ANCHOR_RENDERINGS_LEGACY,
-    ) -> tuple[Established, ...]:
-        """The bounded per-segment subset of the whole-run ledger.
-
-        The order decides what survives the cap: sources this segment itself
-        repeats come first, then a ``human`` decision over an auto harvest,
-        then the most recently established ones. The ledger is never
-        truncated here, so a name introduced late in a long manuscript is
-        still available to the segments that need it.
-        """
-        entries = [
-            entry for item in established if (entry := _as_established(item)) is not None
-        ]
-        ranked = sorted(
-            enumerate(entries),
-            key=lambda item: (
-                0 if item[1].source and item[1].source in current_text else 1,
-                0 if item[1].authority == knowledge.RENDERING_AUTHORITY_HUMAN else 1,
-                -item[0],
-            ),
-        )
-        return tuple(entry for _position, entry in ranked[:limit])
-
-    @staticmethod
-    def _merge_established(
-        already: Sequence[Any],
-        pairs: Sequence[tuple[str, str]],
-        *,
-        authority: str,
-    ) -> tuple[Established, ...]:
-        """Add renderings to the ledger, one entry per source.
-
-        A ``human`` entry replaces an earlier ``auto`` one instead of standing
-        beside it, so the prompt never carries two answers to one name.
-        """
-        accumulated: list[Established] = []
-        positions: dict[str, int] = {}
-        for item in already:
-            entry = _as_established(item)
-            if entry is None:
-                continue
-            key = entry.source.casefold()
-            if key in positions:
-                position = positions[key]
-                if (
-                    entry.authority == knowledge.RENDERING_AUTHORITY_HUMAN
-                    and accumulated[position].authority != knowledge.RENDERING_AUTHORITY_HUMAN
-                ):
-                    accumulated[position] = entry
-                continue
-            if len(accumulated) >= _ESTABLISHED_POOL_MAX_PAIRS:
-                break
-            positions[key] = len(accumulated)
-            accumulated.append(entry)
-        for source, target in pairs:
-            src = source.strip()[: knowledge.MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS].strip()
-            tgt = target.strip()[: knowledge.MAX_DOCUMENT_ANCHOR_RENDERING_SIDE_SCALARS].strip()
-            if not src or not tgt or src == tgt:
-                continue
-            grade = (
-                authority
-                if authority in knowledge.RENDERING_AUTHORITIES
-                else knowledge.RENDERING_AUTHORITY_AUTO
-            )
-            key = src.casefold()
-            if key in positions:
-                position = positions[key]
-                if (
-                    grade == knowledge.RENDERING_AUTHORITY_HUMAN
-                    and accumulated[position].authority != knowledge.RENDERING_AUTHORITY_HUMAN
-                ):
-                    accumulated[position] = Established(src, tgt, grade)
-                continue
-            if len(accumulated) >= _ESTABLISHED_POOL_MAX_PAIRS:
-                # The pool is full: a new source is skipped, but the walk goes
-                # on so a later pair can still upgrade an existing entry.
-                continue
-            positions[key] = len(accumulated)
-            accumulated.append(Established(src, tgt, grade))
-        return tuple(accumulated)
-
-    def _harvest_established(
-        self,
-        source_text: str,
-        target_text: str,
-        *,
-        direction: str,
-        references: knowledge.PromptReferences | None,
-        already: Sequence[Any],
-        confirmed: Sequence[tuple[str, str]] = (),
-    ) -> tuple[Established, ...]:
-        """Accumulate established renderings from one finished piece.
-
-        Human decisions (confirmed manuscript precedents and the personal
-        glossary) are graded ``human``; the dictionary's own pairs (including
-        an official ``locked_term``) and Core's deterministic harvest (speaker
-        labels, book-title spans, Title Case names) are ``auto``. First
-        rendering per source wins unless a later one is human, and the ledger
-        keeps up to ``_ESTABLISHED_POOL_MAX_PAIRS`` entries while each request
-        projects only what the current segment needs.
-        """
-        accumulated = self._merge_established(
-            already, confirmed, authority=knowledge.RENDERING_AUTHORITY_HUMAN
-        )
-        official_pairs: list[tuple[str, str]] = []
-        human_pairs: list[tuple[str, str]] = []
-        if references is not None:
-            target_field = "zh" if direction == "zh" else "en"
-            for item in references.items:
-                if item.kind not in ("locked_term", "dictionary_reference", "user_glossary"):
-                    continue
-                target_side = item.zh if target_field == "zh" else item.en
-                if item.source and item.source in source_text and target_side and target_side in target_text:
-                    official_pairs.append((item.source, target_side))
-                    if item.kind == "user_glossary":
-                        # Only the person's own glossary is a human decision;
-                        # a locked term is the dictionary's automatic lock.
-                        human_pairs.append((item.source, target_side))
-        accumulated = self._merge_established(
-            accumulated, human_pairs, authority=knowledge.RENDERING_AUTHORITY_HUMAN
-        )
-        accumulated = self._merge_established(
-            accumulated, official_pairs, authority=knowledge.RENDERING_AUTHORITY_AUTO
-        )
-        harvested = document_anchor.extract_established_renderings(
-            source_text,
-            target_text,
-            official_pairs=tuple(official_pairs),
-            already_established=tuple(entry.as_pair() for entry in accumulated),
-        )
-        return self._merge_established(
-            accumulated, tuple(harvested), authority=knowledge.RENDERING_AUTHORITY_AUTO
-        )
-
-    def _build_translation_context(
-        self,
-        *,
-        context_on: bool,
-        knowledge_on: bool,
-        retrieval_mode: str,
-        before: dict[str, str] | None,
-        precedents: list[dict[str, Any]],
-        memory_on: bool = False,
-        authorized: bool = False,
-        source_text: str = "",
-        direction: str = "",
-        segments: Sequence[str] = (),
-        segment_index: int | None = None,
-        established_renderings: Sequence[Any] = (),
-        long_doc: bool = False,
-        section_path: Sequence[str] = (),
-        entity_profiles: Sequence[Mapping[str, Any]] = (),
-    ) -> dict[str, Any] | None:
-        if not context_on and not memory_on:
-            return None
-        ctx: dict[str, Any] = {}
-        if context_on:
-            if before is not None:
-                ctx["before"] = before
-            if precedents:
-                ctx["precedents"] = precedents
-            if knowledge_on:
-                ctx["retrieval_mode"] = retrieval_mode
-        # Local-store content (personal termbase, confirmed memory) requires
-        # BOTH the capability and the user's explicit, default-off opt-in.
-        # The document anchor is built from the manuscript being translated
-        # itself, so it follows context_on + capability alone.
-        if memory_on and authorized:
-            glossary = self._user_glossary_references(source_text, direction) if source_text else []
-            if glossary:
-                ctx["user_glossary_references"] = glossary
-            memory_references = (
-                self._memory_references(source_text, direction) if source_text else []
-            )
-            if memory_references:
-                ctx["memory_references"] = memory_references
-        if context_on and memory_on and segment_index is not None:
-            anchor = self._document_anchor(
-                segments=segments,
-                index=segment_index,
-                established=tuple(established_renderings),
-                long_doc=long_doc,
-                section_path=section_path,
-                entity_profiles=entity_profiles,
-            )
-            if anchor is not None:
-                ctx["document_anchor"] = anchor
-        return ctx or None
 
     def _translation_ui(self) -> None:
         self.host.refresh_segments_if_shown()
@@ -741,26 +393,6 @@ class TranslationRunner:
                 flush()
         flush()
         return classes
-
-    @staticmethod
-    def count_translation_pieces(text: str) -> int:
-        return sum(1 for piece in segment_text(text, SEGMENT_LIMIT) if piece.core_end > piece.core_start)
-
-    def baseline_requests_before_tm(self) -> int:
-        payload = self._edits.payload
-        source, target = payload["source"], payload["target"]
-        if blank(target):
-            return self.count_translation_pieces(source)
-        if payload["alignments"] is not None:
-            return sum(
-                self.count_translation_pieces(source[p.source.core_start:p.source.core_end])
-                for p in self._alignment.current_pairs(payload)
-                if p.status == STATUS_UNTRANSLATED
-            )
-        partial = self.resumable_partial_prefix()
-        if partial is not None:
-            return self.count_translation_pieces(partial[1])
-        return 0
 
     def _apply_tm_fill_transaction(
         self,
@@ -907,15 +539,12 @@ class TranslationRunner:
         reused: int,
         translated: int,
         model_calls: int,
-        baseline_requests: int,
         terms_rev: str | None,
         game_ver: str | None,
         l1_started: bool,
         pairs: Sequence[Any],
     ) -> str:
         total = reused + translated
-        requests_reduced = baseline_requests > 0 and model_calls < baseline_requests
-        saved_ratio = ((baseline_requests - model_calls) / baseline_requests) if requests_reduced else 0.0
         mismatched = sum(1 for p in pairs if p.status == STATUS_NEEDS_MANUAL_SPLIT)
         pending_other = sum(1 for p in pairs if p.status not in (STATUS_READY, STATUS_NEEDS_MANUAL_SPLIT))
         self.last_tm_translation_summary = {
@@ -923,9 +552,6 @@ class TranslationRunner:
             "translated_segments": translated,
             "total_segments": total,
             "model_calls": model_calls,
-            "baseline_requests": baseline_requests,
-            "requests_reduced": requests_reduced,
-            "saved_ratio": saved_ratio,
             "terms_db_revision": terms_rev,
             "game_version": game_ver,
             "l1_triggered": l1_started,
@@ -940,35 +566,16 @@ class TranslationRunner:
         if pending_other > 0:
             tail_parts.append(strings.MANUSCRIPT_TRANSLATE_TM_PENDING_NOTE.format(count=pending_other))
         tail_note = "".join(tail_parts)
-        if translated == 0:
-            return strings.MANUSCRIPT_TRANSLATE_TM_ALL_REUSED.format(
-                reused=reused, baseline=baseline_requests, revision=rev_label, l1_note=l1_note, tail_note=tail_note
-            )
-        if not requests_reduced:
-            return strings.MANUSCRIPT_TRANSLATE_TM_SUMMARY_NO_SAVING.format(
-                reused=reused,
-                total=total,
-                translated=translated,
-                actual=model_calls,
-                baseline=baseline_requests,
-                revision=rev_label,
-                l1_note=l1_note,
-                tail_note=tail_note,
-            )
-        pct = round(saved_ratio * 100)
         return strings.MANUSCRIPT_TRANSLATE_TM_SUMMARY.format(
-            reused=reused,
-            total=total,
-            translated=translated,
-            baseline=baseline_requests,
-            actual=model_calls,
-            pct=pct,
-            revision=rev_label,
-            l1_note=l1_note,
-            tail_note=tail_note,
+            reused=reused, total=total, translated=translated, actual=model_calls,
+            revision=rev_label, l1_note=l1_note, tail_note=tail_note,
         )
 
     def start_translation(self, *, single_segment: bool = False) -> None:
+        self.sync_edits()
+        if len(self._edits.payload["source"]) > 200_000:
+            self.host.report_status(ClientError("document_too_long").message)
+            return
         if self._needs_dictionary_identity(single_segment=single_segment):
             self._launch_translation_after_identity(single_segment)
             return
@@ -1049,14 +656,12 @@ class TranslationRunner:
         batch_spans: list[tuple[int, int]] = []
         retranslate_pair = None
         tm_reused = 0
-        tm_baseline_requests = 0
         tm_revision: str | None = None
         tm_game_version: str | None = None
         if cursor is None and not single_segment and (blank(target) or not self.translation_withdrawn):
             if self.translation_memory is not None and self.translation_memory.usable:
                 terms_rev, game_ver = self._tm_provenance()
                 if terms_rev is not None:
-                    tm_baseline_requests = self.baseline_requests_before_tm()
                     rejected, tm_reused = self._prefill_from_translation_memory(terms_rev, game_ver)
                     if rejected:
                         self.host.report_status(strings.MANUSCRIPT_EDIT_REJECTED)
@@ -1080,7 +685,6 @@ class TranslationRunner:
                     reused=tm_reused,
                     translated=0,
                     model_calls=0,
-                    baseline_requests=tm_baseline_requests,
                     terms_rev=tm_revision,
                     game_ver=tm_game_version,
                     l1_started=l1_started,
@@ -1107,19 +711,6 @@ class TranslationRunner:
                 return
             pair = remaining[0]
             batch_spans = [(p.source.core_start, p.source.core_end) for p in remaining]
-            planned_requests = sum(
-                self.count_translation_pieces(source[p.source.core_start:p.source.core_end])
-                for p in remaining
-            )
-            self.host.report_status(
-                strings.MANUSCRIPT_TRANSLATE_TM_PREFILL.format(
-                    reused=tm_reused,
-                    remaining=len(batch_spans),
-                    planned=planned_requests,
-                    baseline=tm_baseline_requests,
-                    revision=self.tm_revision_label(tm_revision),
-                )
-            )
         elif cursor is None and blank(target):
             self.translation_withdrawn = False
         elif cursor is None:
@@ -1153,391 +744,338 @@ class TranslationRunner:
                         return
 
         if retranslate_pair is not None:
-            self._launch_retranslate(retranslate_pair)
+            self.retranslate_segment(retranslate_pair)
             return
 
         retry = cursor is not None and self.translate_state == "failed"
         if tm_reused == 0:
             self.stop_translation()
             self.translation_withdrawn = False
-        if cursor is not None and cursor.batch_remaining:
-            self._launch_batch_untranslated(cursor, retry=retry)
-            return
-        if batch_spans:
-            initial = Translation(
-                generation=self.translate_generation,
-                source=source,
-                direction=direction,
-                target=target,
-                segment=batch_spans[0][0],
-                batch_remaining=list(batch_spans),
-                batch_total=len(batch_spans),
-                batch_done=0,
-                tm_reused=tm_reused,
-                tm_revision=tm_revision,
-                tm_game_version=tm_game_version,
-                tm_baseline_requests=tm_baseline_requests,
-            )
-            self._launch_batch_untranslated(initial, retry=False)
-            return
-
         if cursor is not None:
-            fresh = {"generation": self.translate_generation, "retry": retry, "out": list(cursor.out)}
-            run = replace(cursor, **fresh)
-            text = (
-                source[run.source_base:]
-                if run.source_base
-                else (source if pair is None else source[pair.source.core_start:pair.source.core_end])
-            )
-            pieces = segment_text(text, SEGMENT_LIMIT)
-            self.translate_run, self.translate_state = run, "retrying" if retry else "waiting"
-            self.translate_task = asyncio.ensure_future(self.run_translation(run, pair, text, pieces))
-            self.translate_task.add_done_callback(lambda _task: self.translation_done(run))
-            self._translation_ui()
+            self._launch(replace(cursor, generation=self.translate_generation, retry=retry, undo_serial=None))
             return
+        run = Translation(self.translate_generation, source, direction, target,
+                          tm_reused=tm_reused, tm_revision=tm_revision, tm_game_version=tm_game_version)
+        if partial_tail:
+            tail, _, run.append_start, run.append_prefix, _ = partial_tail
+            run.scope = [(tail, len(source))]
+        elif batch_spans:
+            run.scope = batch_spans
+        elif pair:
+            run.segment = pair.source.core_start
+            run.scope = [(run.segment, pair.source.core_end)]
+        else:
+            run.scope = [(0, len(source))]
+        self._launch(run)
 
-        if partial_tail is not None:
-            tail_start, tail_text, append_start, append_prefix, before_pair = partial_tail
-            pieces = segment_text(tail_text, SEGMENT_LIMIT)
-            run = Translation(
-                generation=self.translate_generation,
-                source=source,
-                direction=direction,
-                target=target,
-                previous=before_pair,
-                append_start=append_start,
-                append_prefix=append_prefix,
-                source_base=tail_start,
-                count=sum(1 for p in pieces if p.core_end > p.core_start),
-            )
-            self.translate_run, self.translate_state = run, "waiting"
-            self.translate_task = asyncio.ensure_future(self.run_translation(run, None, tail_text, pieces))
-            self.translate_task.add_done_callback(lambda _task: self.translation_done(run))
-            self._translation_ui()
-            return
-
-        pairs = self._alignment.current_pairs(payload)
-        run = Translation(
-            generation=self.translate_generation,
-            source=source,
-            direction=direction,
-            target=target,
-            segment=None if pair is None else pair.source.core_start,
-            previous=self._alignment.adjacent_before_context(payload, pairs, pair) if pair is not None else None,
-        )
-        text = source if pair is None else source[pair.source.core_start:pair.source.core_end]
-        pieces = segment_text(text, SEGMENT_LIMIT)
-        run.count = sum(1 for piece in pieces if piece.core_end > piece.core_start)
-        self.translate_run, self.translate_state = run, "waiting"
-        self.translate_task = asyncio.ensure_future(self.run_translation(run, pair, text, pieces))
+    def _launch(self, run):
+        self.receipts = self._history(run)
+        self.basis = run.source, run.direction, run.target
+        self.translate_run = run
+        self.translate_state = "retrying" if run.retry else "waiting"
+        self.translate_task = asyncio.ensure_future(self.run_translation(run))
         self.translate_task.add_done_callback(lambda _task: self.translation_done(run))
         self._translation_ui()
 
-    def _launch_retranslate(self, pair: Any) -> None:
-        self.stop_translation()
-        self.translation_withdrawn = False
-        payload = self._edits.payload
-        source, target, direction = payload["source"], payload["target"], payload["direction"]
-        text = source[pair.source.core_start:pair.source.core_end]
-        pieces = segment_text(text, SEGMENT_LIMIT)
-        run = Translation(
-            generation=self.translate_generation,
-            source=source,
-            direction=direction,
-            target=target,
-            segment=pair.source.core_start,
-            retranslate=True,
-            previous=self._alignment.adjacent_before_context(payload, self._alignment.current_pairs(payload), pair),
-            count=sum(1 for piece in pieces if piece.core_end > piece.core_start),
-        )
-        self.translate_run, self.translate_state = run, "waiting"
-        self.translate_task = asyncio.ensure_future(self.run_translation(run, pair, text, pieces))
-        self.translate_task.add_done_callback(lambda _task: self.translation_done(run))
-        self._translation_ui()
-
-    def retranslate_segment(self, pair: Any = None) -> None:
-        target_pair = pair if pair is not None else self.host.selected_segment()
-        if (
-            target_pair is None
-            or target_pair.status != STATUS_READY
-            or target_pair.hard_cut
-            or not (0 < target_pair.source.core_end - target_pair.source.core_start <= SEGMENT_LIMIT)
-        ):
+    def retranslate_segment(self, pair=None):
+        pair = pair or self.host.selected_segment()
+        if pair is None or pair.status != STATUS_READY or pair.hard_cut:
             self.host.report_status(strings.MANUSCRIPT_TRANSLATE_ONLY_BLANK)
             return
-        self._launch_retranslate(target_pair)
+        self.stop_translation()
+        p = self._edits.payload
+        a, b = pair.source.core_start, pair.source.core_end
+        self._launch(Translation(self.translate_generation, p["source"], p["direction"], p["target"],
+                                 segment=a, scope=[(a, b)], retranslate=True,
+                                 replacement=(pair.target.core_start, pair.target.core_end)))
 
-    def _launch_batch_untranslated(self, base_run: Translation, *, retry: bool) -> None:
-        payload = self._edits.payload
-        run = Translation(
-            generation=self.translate_generation,
-            source=payload["source"],
-            direction=payload["direction"],
-            target=payload["target"],
-            segment=base_run.batch_remaining[0][0],
-            retry=retry,
-            previous=base_run.previous,
-            batch_remaining=list(base_run.batch_remaining),
-            batch_total=base_run.batch_total or len(base_run.batch_remaining),
-            batch_done=base_run.batch_done,
-            tm_reused=base_run.tm_reused,
-            tm_revision=base_run.tm_revision,
-            tm_game_version=base_run.tm_game_version,
-            tm_model_calls=base_run.tm_model_calls,
-            tm_baseline_requests=base_run.tm_baseline_requests,
-            established=base_run.established,
-        )
-        self.translate_run, self.translate_state = run, "retrying" if retry else "waiting"
-        self.translate_task = asyncio.ensure_future(self.run_batch_untranslated(run))
-        self.translate_task.add_done_callback(lambda _task: self.translation_done(run))
-        self._translation_ui()
+    def _history(self, run):
+        p = self._edits.payload
+        if self.receipts and self.basis == (run.source, run.direction, run.target):
+            return list(self.receipts)
+        if blank(run.target):
+            return []
+        if p["alignments"]:
+            return [Receipt(x["source"]["start"], x["source"]["end"],
+                            x["target"]["start"], x["target"]["end"])
+                    for x in p["alignments"] if x["target"]]
+        sources = seg_paragraph_ranges(run.source)
+        targets = seg_paragraph_ranges(run.target)
+        if len(targets) <= len(sources):
+            return [Receipt(a, b, x, y) for (a, b), (x, y) in zip(sources, targets)]
+        return [Receipt(pair.source.core_start, pair.source.core_end,
+                        pair.target.core_start, pair.target.core_end)
+                for pair in self._alignment.current_pairs(p) if pair.status == STATUS_READY]
 
-    async def run_batch_untranslated(self, run: Translation) -> None:
-        generation = run.generation
-        try:
-            capabilities = await self._api_client.get_capabilities()
-            self._set_capabilities(capabilities)
-            context_on = semantic.CAPABILITY_TRANSLATION_CONTEXT in capabilities
-            knowledge_on = knowledge.CAPABILITY_KNOWLEDGE_RETRIEVAL in capabilities
-            prompt_refs_on = knowledge.CAPABILITY_PROMPT_REFERENCES in capabilities
-            want_prompt_refs = prompt_refs_on and self._include_prompt_references()
-            memory_on = knowledge.CAPABILITY_USER_MEMORY_CONTEXT in capabilities
-            long_doc_on = knowledge.CAPABILITY_LONG_DOC_LEDGER in capabilities
-            anchor_on = context_on and memory_on
-            retrieval_mode = self._retrieval_mode()
-            payload = self._edits.payload
-            # The profiles of the manuscript when this run started: a later edit
-            # never changes what the requests already planned were built from.
-            entity_profiles = tuple(dict(profile) for profile in payload.get("entity_profiles") or ())
-            candidates = (
-                sessions.precedent_candidates(payload, self._alignment.current_pairs(payload))
-                if context_on and self.host.precedents_selected()
-                else []
-            )
-            doc_prompt_refs: list[knowledge.PromptReferences] = []
-            established = run.established
-            # Anchor segments and their position map are built once per run:
-            # the source side does not change as translations are written, so
-            # per-pair rescans only repeated the same segmentation work.
-            anchor_segments: list[str] = []
-            anchor_index_by_start: dict[int, int] = {}
-            anchor_paths: list[tuple[str, ...]] = []
-            if anchor_on:
-                initial_pairs = self._alignment.current_pairs(payload)
-                anchor_segments = [
-                    payload["source"][p.source.core_start:p.source.core_end]
-                    for p in initial_pairs
-                ]
-                anchor_index_by_start = {
-                    p.source.core_start: index for index, p in enumerate(initial_pairs)
-                }
-                anchor_paths = self._section_paths(anchor_segments)
-            last_request_id: str | None = None
-            last_kind = "llm"
-            template = strings.MANUSCRIPT_TRANSLATE_RETRYING if run.retry else strings.MANUSCRIPT_TRANSLATING
-            while run.batch_remaining:
-                core_start, _core_end = run.batch_remaining[0]
-                payload = self._edits.payload
-                pairs = self._alignment.current_pairs(payload)
-                pair = next(
-                    (p for p in pairs if p.status == STATUS_UNTRANSLATED and p.source.core_start == core_start),
-                    None,
-                )
-                if pair is None:
-                    run.batch_remaining.pop(0)
-                    continue
-                ctx_previous = self._alignment.adjacent_before_context(payload, pairs, pair)
-                pair_source = run.source[pair.source.core_start:pair.source.core_end]
-                anchor_index = anchor_index_by_start.get(pair.source.core_start)
-                pieces = segment_text(pair_source, SEGMENT_LIMIT)
-                self.host.report_status(template.format(index=run.batch_done + 1, total=run.batch_total))
-                translated_parts: list[str] = []
-                seg_prompt_refs: list[knowledge.PromptReferences] = []
-                seg_request_id: str | None = None
-                seg_kind = "llm"
-                for piece in pieces:
-                    core = pair_source[piece.core_start:piece.core_end]
-                    if not core:
-                        translated_parts.append(pair_source[piece.start:piece.end])
+    def sync_edits(self):
+        p = self._edits.payload
+        run = self.translate_run
+        if run and self.translating() and (
+            (p["source"], p["direction"]) != (run.source, run.direction)
+            or (run.authorized and not self._memory_authorized())
+            or (run.memory and not self.host.precedents_selected())
+        ):
+            self.stop_translation()
+            self.host.report_status(strings.MANUSCRIPT_TRANSLATE_CHANGED)
+            getattr(self.host, "show_translation_preview", lambda _: None)(None)
+        if self.writing or not self.receipts:
+            return
+        source, direction, target = self.basis
+        if direction != p["direction"]:
+            self.receipts = []
+            return
+        for side, before in (("source", source), ("target", target)):
+            change = compute_minimal_splice(before, p[side])
+            if not change:
+                continue
+            a, b, n = change
+            shift = n - (b - a)
+            moved = []
+            for r in self.receipts:
+                x, y = (r.start, r.end) if side == "source" else (r.left, r.right)
+                if b <= x and not (a == b == x and side == "target"):
+                    r = replace(r, start=x+shift, end=y+shift) if side == "source" else replace(
+                        r, left=x+shift, right=y+shift)
+                elif a < y or (a == y == len(before) and side == "target"):
+                    if side == "source" or a < x or b > y or y + shift <= x:
                         continue
-                    before = (
-                        semantic.context_before(*ctx_previous)
-                        if context_on and ctx_previous is not None
-                        else None
-                    )
-                    precedents = (
-                        semantic.select_precedents(
-                            candidates, core, pair.source.core_start + piece.core_start
-                        )
-                        if context_on
-                        else []
-                    )
-                    if anchor_on and precedents:
-                        established = self._merge_established(
-                            established,
-                            tuple(
-                                (item["surface"], item["rendering"])
-                                for item in precedents
-                                if isinstance(item.get("surface"), str)
-                                and isinstance(item.get("rendering"), str)
-                                and item["rendering"]
-                            ),
-                            authority=knowledge.RENDERING_AUTHORITY_HUMAN,
-                        )
-                        run.established = established
-                    context = self._build_translation_context(
-                        context_on=context_on,
-                        knowledge_on=knowledge_on,
-                        retrieval_mode=retrieval_mode,
-                        before=before,
-                        precedents=precedents,
-                        memory_on=memory_on,
-                        authorized=self._memory_authorized(),
-                        source_text=core,
-                        direction=run.direction,
-                        segments=anchor_segments,
-                        segment_index=anchor_index if anchor_on else None,
-                        established_renderings=established,
-                        long_doc=long_doc_on,
-                        section_path=(
-                            anchor_paths[anchor_index]
-                            if anchor_on
-                            and anchor_index is not None
-                            and anchor_index < len(anchor_paths)
-                            else ()
-                        ),
-                        entity_profiles=entity_profiles,
-                    )
-                    run.tm_model_calls += 1
-                    result = await self._call_translate(
-                        run, capabilities, core,
-                        pair=pair, completed=translated_parts, leading=pair_source[piece.start:piece.core_start],
-                        to=run.direction,
-                        context=context,
-                        include_prompt_references=want_prompt_refs,
-                    )
-                    if generation != self.translate_generation:
-                        return
-                    translated_parts.append(
-                        pair_source[piece.start:piece.core_start] + result.text + pair_source[piece.core_end:piece.end]
-                    )
-                    ctx_previous = (core, result.text)
-                    seg_kind = getattr(result, "kind", seg_kind)
-                    seg_request_id = getattr(result, "request_id", seg_request_id)
-                    last_kind = seg_kind
-                    last_request_id = seg_request_id
-                    refs = getattr(result, "prompt_references", None)
-                    if isinstance(refs, knowledge.PromptReferences):
-                        seg_prompt_refs.append(refs)
-                        doc_prompt_refs.append(refs)
-                    if anchor_on:
-                        established = self._harvest_established(
-                            core,
-                            result.text,
-                            direction=run.direction,
-                            references=refs if isinstance(refs, knowledge.PromptReferences) else None,
-                            already=established,
-                        )
-                        run.established = established
-                if generation != self.translate_generation:
-                    return
-                if not self.translation_basis_unchanged(run):
-                    self.translate_run, self.translate_state = None, TRANSLATION_IDLE
-                    self.host.report_status(strings.MANUSCRIPT_TRANSLATE_CHANGED)
-                    self._translation_ui()
-                    return
-                if not self.write_translation(run, "".join(translated_parts), pair):
-                    self.translate_run, self.translate_state = None, TRANSLATION_IDLE
-                    self.host.report_status(strings.MANUSCRIPT_EDIT_REJECTED)
-                    self._translation_ui()
-                    return
-                if want_prompt_refs:
-                    seg_snap = self._segment_snapshot_for_start(pair.source.core_start)
-                    if seg_snap is not None:
-                        seg_index, seg_source, seg_target = seg_snap
-                        self._record_prompt_references(
-                            knowledge.PromptReferenceRecord(
-                                scope="segment",
-                                segment_index=seg_index,
-                                entry_kind="translation",
-                                translation_kind=seg_kind,
-                                references=knowledge.merge_prompt_references(seg_prompt_refs)
-                                if seg_prompt_refs
-                                else None,
-                                request_id=seg_request_id,
-                                source_text=seg_source,
-                                target_text=seg_target,
-                                document_revision=None,
-                            )
-                        )
-                run.previous = ctx_previous
-                run.target = self._edits.payload["target"]
-                run.source = self._edits.payload["source"]
-                run.batch_remaining.pop(0)
-                run.batch_done += 1
-                run.done = run.batch_done
-                run.count = run.batch_total
-                run.segment = run.batch_remaining[0][0] if run.batch_remaining else None
-                run.written = True
-                run.retry = False
+                    r = replace(r, right=y+shift, human=True)
+                moved.append(r)
+            self.receipts = moved
+        self.basis = p["source"], p["direction"], p["target"]
+
+    def alignments_for_save(self):
+        self.sync_edits()
+        p = self._edits.payload
+        if p["alignments"] is not None or not self.receipts:
+            return p["alignments"]
+        source, target = p["source"], p["target"]
+        pairs = []
+        previous = 0
+        inferable = True
+        for r in self.receipts:
+            a, b = seg_core(source, r.start, r.end)
+            x, y = seg_core(target, r.left, r.right)
+            if source[previous:a].strip() or (
+                len(seg_paragraph_ranges(source[a:b])) != len(seg_paragraph_ranges(target[x:y]))
+            ) or (b < len(source) and source[b:r.end].count("\n") == 0
+                  and not source[b:].startswith("\n")):
+                inferable = False
+            previous = r.end
+            pairs.append(dict(source=dict(start=a, end=b, text=source[a:b]),
+                              target=dict(start=x, end=y, text=target[x:y])))
+        if not inferable and valid_alignments(pairs, source, target):
+            return pairs
+        return None
+
+    def _prepare(self, run, doc):
+        self.sync_edits()
+        if run.generation != self.translate_generation:
+            raise ClientError(ERROR_CANCELLED)
+        p = self._edits.payload
+        run.target = p["target"]
+        run.revision = self._edits.document_revision
+        run.authorized = self._memory_authorized()
+        run.memory = self.host.precedents_selected()
+        scope = [dict(start=doc.offset(a), end=doc.offset(b)) for a, b in run.scope
+                 if doc.offset(a) < doc.offset(b)]
+        body = dict(**doc.fields(), to=run.direction, scope=scope, done=[],
+                    include_drafts=True, include_prompt_references=self._include_prompt_references(),
+                    document_memory=run.memory, retrieval_mode=self._retrieval_mode())
+        for r in self.receipts:
+            if run.retranslate and r.start < run.scope[0][1] and r.end > run.scope[0][0]:
+                continue
+            a, b = doc.offset(r.start), doc.offset(r.end)
+            if a >= b:
+                continue
+            item = dict(start=a, end=b, origin="human" if r.human else "machine")
+            text = visible(run.target[r.left:r.right]).strip()
+            if run.memory:
+                item.update(target=text, refs=[ref for ref in r.refs
+                            if run.authorized or ref["kind"] != "user_glossary"])
+                if r.human and r.baseline is not None:
+                    item["baseline"] = r.baseline
+            body["done"].append(item)
+        if run.memory:
+            body["profiles"] = list(p.get("entity_profiles") or ())
+            pairs = self._alignment.current_pairs(p)
+            body["choices"] = [
+                dict(start=doc.offset(end-len(c["surface"])), end=doc.offset(end),
+                     choice=c["choice"], rendering=c["rendering"])
+                for end, c in sessions.precedent_candidates(p, pairs)
+                if doc.offset(end-len(c["surface"])) < doc.offset(end)
+            ]
+        else:
+            pos = scope[0]["start"] if scope else 0
+            for item in body["done"]:
+                if item["start"] == pos:
+                    pos = item["end"]
+            prior = next((r for r in reversed(self.receipts) if doc.offset(r.end) <= pos), None)
+            if prior:
+                for item in body["done"]:
+                    if item["end"] == doc.offset(prior.end):
+                        item["target"] = visible(run.target[prior.left:prior.right]).strip()
+        if run.authorized:
+            entries = self._termbase_entries()
+            hits, examples = set(), []
+            for start, end in seg_paragraph_ranges(run.source):
+                a, b = seg_core(run.source, start, end)
+                text = doc.source[doc.offset(a):doc.offset(b)]
+                if not text:
+                    continue
+                if entries:
+                    hits.update(m.entry["id"] for m in _match_termbase(entries, text, run.direction).matches)
+                for ref in self._memory_references(text, run.direction):
+                    src, tgt = visible(ref["source"]), visible(ref["target"])
+                    if src.strip() and tgt.strip():
+                        examples.append(dict(start=doc.offset(a), end=doc.offset(b),
+                                             source=src, target=tgt, match_kind=ref["match_kind"]))
+            body["glossary"] = [{k: entry[k] for k in ("id", "source", "target", "direction", "kind", "note")
+                                 if k in entry} for entry in entries if entry["id"] in hits]
+            body["examples"] = examples
+        return body
+
+    def _destination(self, run, a, b):
+        if run.replacement:
+            return (*run.replacement, "", "")
+        if not self.receipts and blank(run.target):
+            return 0, len(run.target), "", ""
+        prev = next((r for r in reversed(self.receipts) if r.end <= a), None)
+        after = next((r for r in self.receipts if r.start >= b), None)
+        if run.append_start is not None:
+            return run.append_start, len(run.target), run.append_prefix, ""
+        if prev and prev.end == a:
+            pos = prev.right
+        elif after:
+            pos = after.left
+        else:
+            pos = len(run.target)
+        left = "\n\n" if pos and run.target[pos-1] not in WHITESPACE and not (
+            prev and prev.end == a and prev.baseline is not None) else ""
+        right = "\n\n" if pos < len(run.target) and run.target[pos] not in WHITESPACE else ""
+        return pos, pos, left, right
+
+    def _receive(self, run, doc, event, item):
+        if run.generation != self.translate_generation:
+            raise ClientError(ERROR_CANCELLED)
+        p = self._edits.payload
+        if (p["source"], p["direction"]) != (run.source, run.direction):
+            raise ClientError(ERROR_CANCELLED)
+        if event == "start":
+            run.count = run.done + item["remaining"]
+            run.request_id = item["request_id"]
+        elif event == "complete":
+            run.tm_model_calls += item["usage"]["model_calls"]
+        elif event == "unit":
+            run.units[item["start"]] = item
+            template = strings.MANUSCRIPT_TRANSLATE_RETRYING if run.retry else strings.MANUSCRIPT_TRANSLATING
+            self.host.report_status(template.format(index=run.done+1, total=run.count))
+        elif event in ("draft", "segment"):
+            unit = run.units[item["start"]]
+            a, b = doc.original(unit["start"]), doc.original(unit["end"])
+            changed = self._edits.document_revision != run.revision
+            if run.target != p["target"]:
+                self.sync_edits()
+                change = compute_minimal_splice(run.target, p["target"])
+                start, end, _ = change
+                if run.replacement or not any(r.left <= start and end <= r.right
+                                              and r.end <= a for r in self.receipts):
+                    raise ClientError("destination_changed")
+                run.target = p["target"]
+            x, y, left, right = self._destination(run, a, b)
+            show = getattr(self.host, "show_translation_preview", None)
+            if event == "draft":
+                if show:
+                    show(item["text"], x, y, prefix=left+doc.source[unit["start"]:unit["core_start"]],
+                         suffix=right)
+                return
+            refs, evidence = references(item, run.direction)
+            added = doc.restore(item)
+            inserted = left + added + right
+            target = run.target[:x] + inserted + run.target[y:]
+            edit = ("target", x, y, len(inserted))
+            if x == y and added:
+                remap = remap_for_target_fill(p["alignments"], run.source, target, a, b,
+                                               x, x+len(left), x+len(left)+len(added), len(inserted))
+            else:
+                remap = remap_splice(p["alignments"], "target", run.source, target, x, y, len(inserted))
+            self.writing = True
+            self._edits.join_translation = run.undo_serial
+            try:
+                if not self.host.apply_target_write(target, edit, remap=remap):
+                    raise ClientError("write_rejected")
+            finally:
+                self.writing = False
+                self._edits.join_translation = None
+            run.undo_serial = self._edits.history.top_serial()
+            delta = len(target)-len(run.target)
+            self.receipts = [replace(r, left=r.left+delta, right=r.right+delta) if r.left >= y else r
+                             for r in self.receipts if r.end <= a or r.start >= b]
+            self.receipts.append(Receipt(a, b, x+len(left), x+len(left)+len(added),
+                                         False, item["text"], evidence))
+            self.receipts.sort(key=lambda r: r.start)
+            run.target = target
+            run.append_start = None
+            run.revision = self._edits.document_revision
+            self.basis = run.source, run.direction, target
+            run.done += 1
+            if refs:
+                run.references.append(refs)
+            run.kind = item["kind"]
+            return changed or run.authorized != self._memory_authorized() or run.memory != self.host.precedents_selected()
+
+    async def run_translation(self, run):
+        doc = DocumentText(run.source)
+        try:
+            await self._api_client.translate_document(
+                lambda: self._prepare(run, doc),
+                lambda event, item: self._receive(run, doc, event, item),
+                capabilities_changed=self._set_capabilities,
+            )
         except ClientError as exc:
-            if generation == self.translate_generation:
-                run.done = run.batch_done
-                run.count = run.batch_total
-                if exc.code == ERROR_CANCELLED:
-                    self.translation_stopped(run, "paused")
-                elif self._is_direct_llm_unconfigured(exc):
-                    self._notify_llm_not_configured()
-                    self.translation_stopped(
-                        run,
-                        "failed",
-                        strings.DIRECT_LLM_MISSING_KEY_STATUS,
-                    )
-                else:
-                    self.translation_stopped(
-                        run,
-                        "paused" if exc.code in QUOTA_CODES else "failed",
-                        exc.message,
-                        quota=exc.code in QUOTA_CODES,
-                    )
+            if run.generation != self.translate_generation:
+                return
+            if exc.code in ("write_rejected", "destination_changed"):
+                self.stop_translation()
+                self.host.report_status(strings.MANUSCRIPT_EDIT_REJECTED if exc.code == "write_rejected"
+                                        else strings.MANUSCRIPT_TRANSLATE_CHANGED)
+                return
+            reason = exc.message
+            if self._is_direct_llm_unconfigured(exc):
+                self._notify_llm_not_configured()
+                reason = strings.DIRECT_LLM_MISSING_KEY_STATUS
+            paused = exc.code in QUOTA_CODES or exc.code == ERROR_CANCELLED
+            self.translation_stopped(run, "paused" if paused else "failed", reason, quota=exc.code in QUOTA_CODES)
             return
-        if generation != self.translate_generation:
+        finally:
+            if run.generation == self.translate_generation:
+                getattr(self.host, "show_translation_preview", lambda _: None)(None)
+        if run.generation != self.translate_generation:
             return
-        self.translate_task = None
-        self.translate_run, self.translate_state = None, TRANSLATION_IDLE
+        self.translate_task = self.translate_run = None
+        self.translate_state = TRANSLATION_IDLE
+        if self._include_prompt_references():
+            snap = self._segment_snapshot_for_start(run.segment)
+            self._record_prompt_references(knowledge.PromptReferenceRecord(
+                scope="segment" if snap else "document", segment_index=snap[0] if snap else None,
+                entry_kind="translation", translation_kind=run.kind,
+                references=knowledge.merge_prompt_references(run.references) if run.references else None,
+                request_id=run.request_id, source_text=snap[1] if snap else run.source,
+                target_text=snap[2] if snap else run.target,
+                document_revision=None if snap else self._edits.document_revision))
         pairs = self._alignment.current_pairs(self._edits.payload)
-        mismatched = sum(1 for p in pairs if p.status == STATUS_NEEDS_MANUAL_SPLIT)
+        mismatched = sum(p.status == STATUS_NEEDS_MANUAL_SPLIT for p in pairs)
         self.host.report_translation_complete(mismatched)
-        if want_prompt_refs:
-            self._record_prompt_references(
-                knowledge.PromptReferenceRecord(
-                    scope="document",
-                    segment_index=None,
-                    entry_kind="translation",
-                    translation_kind=last_kind,
-                    references=knowledge.merge_prompt_references(doc_prompt_refs) if doc_prompt_refs else None,
-                    request_id=last_request_id,
-                    source_text=self._edits.payload["source"],
-                    target_text=self._edits.payload["target"],
-                    document_revision=self._edits.document_revision,
-                )
-            )
-        if run.tm_reused > 0:
-            l1_started = self._start_structure_check(restart=True)
-            summary_text = self._record_tm_summary(
-                reused=run.tm_reused,
-                translated=run.batch_done,
-                model_calls=run.tm_model_calls,
-                baseline_requests=run.tm_baseline_requests,
-                terms_rev=run.tm_revision,
-                game_ver=run.tm_game_version,
-                l1_started=l1_started,
-                pairs=pairs,
-            )
-            self.host.report_status(summary_text)
-            if l1_started:
-                self._note_structure_progress(summary_text)
-        self.host.refresh_segments_if_shown()
+        if run.retranslate and not mismatched:
+            self.host.report_status(strings.MANUSCRIPT_RETRANSLATED)
+        if run.tm_reused:
+            started = self._start_structure_check(restart=True)
+            summary = self._record_tm_summary(reused=run.tm_reused, translated=run.done,
+                model_calls=run.tm_model_calls, terms_rev=run.tm_revision, game_ver=run.tm_game_version,
+                l1_started=started, pairs=pairs)
+            self.host.report_status(summary)
+            if started:
+                self._note_structure_progress(summary)
 
     def _is_direct_llm_unconfigured(self, exc: ClientError) -> bool:
         if exc.code != ERROR_LLM_UNAVAILABLE:
@@ -1555,222 +1093,6 @@ class TranslationRunner:
             self.translation_stopped(run, "failed", strings.ERROR_MSG_UNKNOWN)
         self._translation_ui()
 
-    async def run_translation(self, run: Translation, pair: Any, text: str, pieces: list[Any]) -> None:
-        generation = run.generation
-        base = run.source_base if pair is None else pair.source.core_start
-        try:
-            capabilities = await self._api_client.get_capabilities()
-            self._set_capabilities(capabilities)
-            context_on = semantic.CAPABILITY_TRANSLATION_CONTEXT in capabilities
-            knowledge_on = knowledge.CAPABILITY_KNOWLEDGE_RETRIEVAL in capabilities
-            prompt_refs_on = knowledge.CAPABILITY_PROMPT_REFERENCES in capabilities
-            want_prompt_refs = prompt_refs_on and self._include_prompt_references()
-            memory_on = knowledge.CAPABILITY_USER_MEMORY_CONTEXT in capabilities
-            long_doc_on = knowledge.CAPABILITY_LONG_DOC_LEDGER in capabilities
-            anchor_on = context_on and memory_on
-            retrieval_mode = self._retrieval_mode()
-            payload = self._edits.payload
-            # The profiles of the manuscript when this run started.
-            entity_profiles = tuple(dict(profile) for profile in payload.get("entity_profiles") or ())
-            candidates = (
-                sessions.precedent_candidates(payload, self._alignment.current_pairs(payload))
-                if context_on and self.host.precedents_selected()
-                else []
-            )
-            # Anchor segments: the manuscript's pairs when this run has one,
-            # otherwise this run's own piece cores (whole-text / tail runs).
-            # Built once per run (and only when the anchor will be sent).
-            if not anchor_on:
-                anchor_segments = []
-                anchor_index = None
-                piece_anchor_indexes = {}
-            elif pair is not None:
-                anchor_pairs = self._alignment.current_pairs(payload)
-                anchor_segments = [
-                    payload["source"][p.source.core_start:p.source.core_end]
-                    for p in anchor_pairs
-                ]
-                anchor_index = next(
-                    (
-                        index
-                        for index, candidate in enumerate(anchor_pairs)
-                        if candidate.source.core_start == pair.source.core_start
-                    ),
-                    None,
-                )
-                piece_anchor_indexes: dict[int, int] = {}
-            else:
-                anchor_segments = [
-                    text[piece.core_start:piece.core_end]
-                    for piece in pieces
-                    if piece.core_end > piece.core_start
-                ]
-                anchor_index = None
-                piece_anchor_indexes = {}
-                ordinal = 0
-                for piece_position, piece in enumerate(pieces):
-                    if piece.core_end > piece.core_start:
-                        piece_anchor_indexes[piece_position] = ordinal
-                        ordinal += 1
-            anchor_paths = self._section_paths(anchor_segments) if anchor_on else []
-            established = run.established
-            collected_refs: list[knowledge.PromptReferences] = []
-            last_request_id: str | None = None
-            last_kind = "llm"
-            template = strings.MANUSCRIPT_TRANSLATE_RETRYING if run.retry else strings.MANUSCRIPT_TRANSLATING
-            for position in range(run.next_piece, len(pieces)):
-                piece = pieces[position]
-                core = text[piece.core_start:piece.core_end]
-                if not core:
-                    run.out.append(text[piece.start:piece.end])
-                    run.next_piece = position + 1
-                    continue
-                self.host.report_status(template.format(index=run.done + 1, total=run.count))
-                before = (
-                    semantic.context_before(*run.previous)
-                    if context_on and run.previous is not None
-                    else None
-                )
-                precedents = (
-                    semantic.select_precedents(candidates, core, base + piece.core_start)
-                    if context_on
-                    else []
-                )
-                anchor_position = (
-                    (anchor_index if pair is not None else piece_anchor_indexes.get(position))
-                    if anchor_on
-                    else None
-                )
-                if anchor_on and precedents:
-                    established = self._merge_established(
-                        established,
-                        tuple(
-                            (item["surface"], item["rendering"])
-                            for item in precedents
-                            if isinstance(item.get("surface"), str)
-                            and isinstance(item.get("rendering"), str)
-                            and item["rendering"]
-                        ),
-                        authority=knowledge.RENDERING_AUTHORITY_HUMAN,
-                    )
-                    run.established = established
-                context = self._build_translation_context(
-                    context_on=context_on,
-                    knowledge_on=knowledge_on,
-                    retrieval_mode=retrieval_mode,
-                    before=before,
-                    precedents=precedents,
-                    memory_on=memory_on,
-                    authorized=self._memory_authorized(),
-                    source_text=core,
-                    direction=run.direction,
-                    segments=anchor_segments,
-                    segment_index=anchor_position,
-                    established_renderings=established,
-                    long_doc=long_doc_on,
-                    section_path=(
-                        anchor_paths[anchor_position]
-                        if anchor_position is not None
-                        and anchor_position < len(anchor_paths)
-                        else ()
-                    ),
-                    entity_profiles=entity_profiles,
-                )
-                result = await self._call_translate(
-                    run, capabilities, core,
-                    pair=pair, completed=run.out, leading=text[piece.start:piece.core_start],
-                    to=run.direction,
-                    context=context,
-                    include_prompt_references=want_prompt_refs,
-                )
-                if generation != self.translate_generation:
-                    return
-                run.out.append(text[piece.start:piece.core_start] + result.text + text[piece.core_end:piece.end])
-                run.next_piece, run.previous = position + 1, (core, result.text)
-                run.done += 1
-                last_kind = getattr(result, "kind", last_kind)
-                last_request_id = getattr(result, "request_id", last_request_id)
-                refs = getattr(result, "prompt_references", None)
-                if isinstance(refs, knowledge.PromptReferences):
-                    collected_refs.append(refs)
-                if anchor_on:
-                    established = self._harvest_established(
-                        core,
-                        result.text,
-                        direction=run.direction,
-                        references=refs if isinstance(refs, knowledge.PromptReferences) else None,
-                        already=established,
-                    )
-                    run.established = established
-        except ClientError as exc:
-            if generation == self.translate_generation:
-                if exc.code == ERROR_CANCELLED:
-                    self.translation_stopped(run, "paused")
-                elif self._is_direct_llm_unconfigured(exc):
-                    self._notify_llm_not_configured()
-                    self.translation_stopped(
-                        run,
-                        "failed",
-                        strings.DIRECT_LLM_MISSING_KEY_STATUS,
-                    )
-                else:
-                    self.translation_stopped(
-                        run,
-                        "paused" if exc.code in QUOTA_CODES else "failed",
-                        exc.message,
-                        quota=exc.code in QUOTA_CODES,
-                    )
-            return
-        if generation != self.translate_generation:
-            return
-        self.translate_task = None
-        if not self.translation_basis_unchanged(run):
-            self.translate_run, self.translate_state = None, TRANSLATION_IDLE
-            self.host.report_status(strings.MANUSCRIPT_TRANSLATE_CHANGED)
-            self._translation_ui()
-            return
-        if not self.write_translation(run, "".join(run.out), pair):
-            self.translate_run, self.translate_state = None, TRANSLATION_IDLE
-            self.host.report_status(strings.MANUSCRIPT_EDIT_REJECTED)
-            self._translation_ui()
-            return
-        if want_prompt_refs:
-            seg_snap = self._segment_snapshot_for_start(pair.source.core_start) if pair is not None else None
-            if seg_snap is not None:
-                seg_index, seg_source, seg_target = seg_snap
-                record = knowledge.PromptReferenceRecord(
-                    scope="segment",
-                    segment_index=seg_index,
-                    entry_kind="translation",
-                    translation_kind=last_kind,
-                    references=knowledge.merge_prompt_references(collected_refs) if collected_refs else None,
-                    request_id=last_request_id,
-                    source_text=seg_source,
-                    target_text=seg_target,
-                    document_revision=None,
-                )
-            else:
-                record = knowledge.PromptReferenceRecord(
-                    scope="document",
-                    segment_index=None,
-                    entry_kind="translation",
-                    translation_kind=last_kind,
-                    references=knowledge.merge_prompt_references(collected_refs) if collected_refs else None,
-                    request_id=last_request_id,
-                    source_text=self._edits.payload["source"],
-                    target_text=self._edits.payload["target"],
-                    document_revision=self._edits.document_revision,
-                )
-            self._record_prompt_references(record)
-        self.translate_run, self.translate_state = None, TRANSLATION_IDLE
-        mismatched = sum(
-            1 for p in self._alignment.current_pairs(self._edits.payload) if p.status == STATUS_NEEDS_MANUAL_SPLIT
-        )
-        self.host.report_translation_complete(mismatched)
-        if run.retranslate and not mismatched:
-            self.host.report_status(strings.MANUSCRIPT_RETRANSLATED)
-        self.host.refresh_segments_if_shown()
-
     def translation_basis_unchanged(self, run: Translation) -> bool:
         payload = self._edits.payload
         return (
@@ -1778,40 +1100,6 @@ class TranslationRunner:
             and payload["direction"] == run.direction
             and payload["target"] == run.target
         )
-
-    @staticmethod
-    def _target_range(run: Translation, pair: Any) -> tuple[int, int, str, str]:
-        """The same replacement span and separators for a draft and its final write."""
-        target = run.target
-        if pair is None:
-            if run.append_start is not None and not run.written:
-                return run.append_start, len(target), run.append_prefix, ""
-            return len(target) if run.written else 0, len(target), "", ""
-        position = pair.target.core_start
-        if run.retranslate:
-            return position, pair.target.core_end, "", ""
-        left = "\n\n" if position > 0 and target[position - 1] not in WHITESPACE else ""
-        right = "\n\n" if position < len(target) and target[position] not in WHITESPACE else ""
-        return position, position, left, right
-
-    def write_translation(self, run: Translation, added: str, pair: Any = None) -> bool:
-        start, end, left, right = self._target_range(run, pair)
-        inserted = left + added + right
-        changed = run.target[:start] + inserted + run.target[end:]
-        edit = ("target", start, end, len(inserted))
-        payload = self._edits.payload
-        alignments = payload["alignments"]
-        if pair is None:
-            remap = AlignmentRemap(None if alignments is None else [])
-        elif run.retranslate or not added:
-            remap = remap_splice(alignments, "target", payload["source"], changed, start, end, len(inserted))
-        else:
-            fill_start = start + len(left)
-            remap = remap_for_target_fill(
-                alignments, payload["source"], changed, pair.source.start, pair.source.end,
-                start, fill_start, fill_start + len(added), len(inserted),
-            )
-        return self.host.apply_target_write(changed, edit, remap=remap)
 
     def translation_stopped(
         self,
@@ -1837,22 +1125,7 @@ class TranslationRunner:
             self.host.report_status(strings.MANUSCRIPT_TRANSLATE_CHANGED)
             self._translation_ui()
             return
-        segment = run.segment is not None and not run.batch_remaining
-        if not segment and not run.batch_remaining:
-            kept = "".join(run.out)
-            if kept:
-                # Written while the draft is still up, so the editor takes over its place.
-                if not self.write_translation(run, kept):
-                    show(None)
-                    self.translate_run, self.translate_state = None, TRANSLATION_IDLE
-                    self.host.report_status(strings.MANUSCRIPT_EDIT_REJECTED)
-                    self._translation_ui()
-                    return
-                run.target, run.written = self._edits.payload["target"], True
-                if run.append_start is not None:
-                    run.append_start = None
-                    run.append_prefix = ""
-            run.out = []
+        segment = run.segment is not None
         show(None)  # the run is over: what the reader chose during it is forgotten
         if state == "failed" and segment and not run.done:
             template = (strings.MANUSCRIPT_RETRANSLATE_FAILED if run.retranslate

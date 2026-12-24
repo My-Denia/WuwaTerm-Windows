@@ -1141,7 +1141,7 @@ class TranslationPreview(QPlainTextEdit):
             cursor.setPosition(self._span.selectionEnd())
             self.setTextCursor(cursor)
             # At the end of the document the scroll range grows a moment later.
-            QTimer.singleShot(0, self.ensureCursorVisible)
+            QTimer.singleShot(0, self, lambda: self._follow and self.ensureCursorVisible())
 
     def write_through(self, write) -> None:
         """Hide the draft while ``write`` puts the checked text into the editor,

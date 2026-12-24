@@ -312,7 +312,10 @@ class DocumentEditStore:
             return EditOutcome()
         self._typing = None
         self._composition = None
-        self._record_step(before, view_state)
+        # Consecutive checked segments form one undo step until a person edits.
+        serial = getattr(self, "join_translation", None)
+        if serial is None or serial != self.history.top_serial():
+            self._record_step(before, view_state)
         return self._commit_edit(
             before,
             merged,

@@ -79,12 +79,6 @@ __all__ = [
 ]
 
 
-class TranslationResponse(Protocol):
-    """One finished translation, as far as a run reads it."""
-
-    text: str
-
-
 @runtime_checkable
 class WorkbenchApiClient(Protocol):
     """The narrow client call surface this workbench makes, and nothing else."""
@@ -128,13 +122,7 @@ class WorkbenchApiClient(Protocol):
         segment_id: str | None = None,
         capabilities: Collection[str] | None = None,
     ) -> tr.TargetedRepairPreviewResult | None: ...
-    async def translate(
-        self,
-        text: str,
-        *,
-        to: str | None = None,
-        context: dict[str, Any] | None = None,
-    ) -> TranslationResponse: ...
+    async def translate_document(self, prepare, receive, *, capabilities_changed=None) -> None: ...
 
 
 @runtime_checkable
@@ -1301,21 +1289,6 @@ class DocumentRunController:
 
     def retranslate_segment(self, pair: Any = None) -> None:
         self.translator.retranslate_segment(pair)
-
-    async def run_batch_untranslated(self, run: Translation) -> None:
-        await self.translator.run_batch_untranslated(run)
-
-    def translation_done(self, run: Translation) -> None:
-        self.translator.translation_done(run)
-
-    async def run_translation(self, run: Translation, pair: Any, text: str, pieces: list[Any]) -> None:
-        await self.translator.run_translation(run, pair, text, pieces)
-
-    def translation_basis_unchanged(self, run: Translation) -> bool:
-        return self.translator.translation_basis_unchanged(run)
-
-    def write_translation(self, run: Translation, added: str, pair: Any = None) -> bool:
-        return self.translator.write_translation(run, added, pair)
 
     def translation_stopped(
         self, run: Translation | None, state: str, reason: str = "", *, quota: bool = False
