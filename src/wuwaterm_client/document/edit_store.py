@@ -163,10 +163,11 @@ def _splices(
     side: str, before: str, after: str, splice: Mapping[str, int] | None,
 ) -> list[tuple[int, int, str]]:
     """One step of one side as ownership edits, last first; ``splice`` is None
-    when the whole side was written. Source written over whole lines is compared
-    line by line: a shared "。" must not pass a new sentence off as the old one,
-    nor an untouched line count as rewritten. An edit inside a line stays as
-    typed, so a paragraph added with it is still translated."""
+    when the whole side was written. Source written over a line break, or
+    bringing one, is compared line by line over the lines it touches: a shared
+    "。" must not pass a new sentence off as the old one, nor an untouched line
+    count as rewritten, and new sentences pasted across two lines are not
+    passed over in silence. A replacement inside one line stays as typed."""
     if splice is None:
         if side == "source":
             return _line_splices(before, after)
@@ -174,11 +175,13 @@ def _splices(
         return [(start, end, after[start:start + length])]
     start, end, new_end = splice["start"], splice["old_end"], splice["new_end"]
     removed, inserted = before[start:end], after[start:new_end]
-    whole = ((start == 0 or before[start - 1] in "\r\n")
-             and (end == len(before) or before[end] in "\r\n" or before[end - 1] in "\r\n"))
-    if side != "source" or not (removed and inserted and whole):
+    if side != "source" or not (removed and inserted and _BREAK.search(removed + inserted)):
         return [(start, end, inserted)]
-    return [(start + a, start + b, text) for a, b, text in _line_splices(removed, inserted)]
+    first = max(before.rfind("\n", 0, start), before.rfind("\r", 0, start)) + 1
+    found = _BREAK.search(before, end)
+    last = found.start() if found else len(before)
+    lines = before[first:start] + inserted + before[end:last]
+    return [(first + a, first + b, text) for a, b, text in _line_splices(before[first:last], lines)]
 
 
 def _compose(span: tuple[int, int, int] | None, start: int, old_end: int, new_length: int) -> tuple[int, int, int]:
@@ -248,6 +251,12 @@ class DocumentEditStore:
     def forget_ownership(self) -> None:
         """The next payload is another document, even if its texts look the same."""
         self._foreign = True
+
+    def read_ownership(self, document: Document, inferred: bool) -> None:
+        """Hold what an opened file or draft says of who translated what, in place
+        of what its texts suggest. ``inferred``: pairs not yet told to the person."""
+        if (document.source, document.target) == (self.ownership.source, self.ownership.target):
+            self.ownership, self.inferred = document, inferred
 
     def adoption(
         self, raw_target: str, current: str, edits: Sequence[tuple[Any, ...]],

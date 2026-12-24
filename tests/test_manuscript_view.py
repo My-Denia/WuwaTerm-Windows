@@ -20,6 +20,12 @@ from wuwaterm_client.manuscript import empty_workfile, load_workfile, save_workf
 from wuwaterm_client.ui.manuscript_view import LosslessEditor, ManuscriptView
 
 
+def on_disk(path, draft: dict) -> dict:
+    """What the saved file holds of the draft's keys; a file names its own format."""
+    saved = load_workfile(path)
+    return {key: draft[key] if key == "format" else saved.get(key) for key in draft}
+
+
 @pytest.fixture(scope="module")
 def qapp():
     return QApplication.instance() or QApplication([])
@@ -204,7 +210,25 @@ def test_opening_same_file_after_save_reads_the_new_disk_contents(qapp, tmp_path
     assert view._payload != view._saved_payload
     view.open_document()
     assert view.source_edit.raw_text() == "source!"
-    assert view._payload == view._saved_payload == load_workfile(path)
+    assert view._payload == view._saved_payload == on_disk(path, view._payload)
+
+
+def test_opening_a_saved_manuscript_whose_translation_state_is_null_says_so(qapp, tmp_path: Path, monkeypatch) -> None:
+    from wuwaterm_client import strings
+
+    path = tmp_path / "draft.json"
+    value = empty_workfile()
+    value.update(source="source", target="target", translation_state={"version": 1})
+    save_workfile(path, value)
+    held = json.loads(path.read_text(encoding="utf-8"))
+    held["translation_state"] = None
+    path.write_text(json.dumps(held), encoding="utf-8")
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
+    view = ManuscriptView(ApiClient(None))
+    view.open_document()
+    assert view.source_edit.raw_text() == "source"
+    assert strings.MANUSCRIPT_STATE_UNREADABLE in view.status_label.text()
+    view.close()
 
 
 def test_editing_explicit_alignment_is_undoable_and_auto_can_be_restored(qapp) -> None:
@@ -368,7 +392,7 @@ def test_full_import_edit_undo_save_review_and_endpoint_lifecycle(qapp, tmp_path
         view.auto_align_button.click()
         assert view._payload["alignments"] is None
         assert view.save_document()
-        assert load_workfile(path) == view._payload == view._saved_payload
+        assert on_disk(path, view._payload) == view._payload == view._saved_payload
         view._start_review()
         await view._task
         await asyncio.sleep(0)
@@ -568,7 +592,7 @@ def test_mouse_save_during_preedit_keeps_focus_and_does_not_save(qapp, tmp_path,
             assert view._review_state == "stale" and view._report is None
             QTest.mouseClick(button, Qt.MouseButton.LeftButton)
             saved_path = alternate if save_as else path
-            assert load_workfile(saved_path) == view._payload == view._saved_payload
+            assert on_disk(saved_path, view._payload) == view._payload == view._saved_payload
             assert dialogs == ([True] if save_as else [])
             if save_as:
                 assert path.read_bytes() == original_bytes
@@ -600,11 +624,11 @@ def test_save_buttons_remain_reachable_by_keyboard_tab(qapp, tmp_path, monkeypat
         QTest.keyClick(view.open_button, Qt.Key.Key_Tab)
         assert view.save_button.hasFocus()
         QTest.keyClick(view.save_button, Qt.Key.Key_Space)
-        assert load_workfile(path) == view._payload == view._saved_payload
+        assert on_disk(path, view._payload) == view._payload == view._saved_payload
         QTest.keyClick(view.save_button, Qt.Key.Key_Tab)
         assert view.save_as_button.hasFocus()
         QTest.keyClick(view.save_as_button, Qt.Key.Key_Space)
-        assert load_workfile(alternate) == view._payload == view._saved_payload
+        assert on_disk(alternate, view._payload) == view._payload == view._saved_payload
     finally:
         view.close()
 
@@ -1089,11 +1113,14 @@ def test_conflicting_imported_choices_require_explicit_undoable_removal(qapp, tm
     view.redo_button.click()
     assert view._payload["choices"] == [first] and view._payload["history"] == value["history"]
     assert view.save_document()
-    assert load_workfile(path) == view._payload == view._saved_payload
+    assert on_disk(path, view._payload) == view._payload == view._saved_payload
+    lower = tmp_path / "compatible.json"  # the released Web does not read v8 yet
+    save_workfile(lower, view._payload)
     program = "import fs from 'node:fs'; import {parseWorkfile} from './lib/manuscript.js'; console.log(JSON.stringify(parseWorkfile(fs.readFileSync(process.argv[1], 'utf8'))));"
-    parsed = subprocess.run(["node", "--input-type=module", "-e", program, str(path)],
+    parsed = subprocess.run(["node", "--input-type=module", "-e", program, str(lower)],
                             cwd=os.environ["WUWATERM_WEB_ROOT"], capture_output=True, text=True, encoding="utf-8", check=True, timeout=20)
-    assert json.loads(parsed.stdout) == view._payload
+    assert json.loads(parsed.stdout) == load_workfile(lower)
+    assert (load_workfile(lower)["choices"], load_workfile(lower)["history"]) == ([first], view._payload["history"])
 
 
 @pytest.mark.parametrize("answer", [QMessageBox.StandardButton.Save, QMessageBox.StandardButton.Discard, QMessageBox.StandardButton.Cancel])
@@ -1114,7 +1141,8 @@ def test_open_same_file_save_discard_cancel_preserves_disk_and_baseline(qapp, tm
     view.open_document()
     assert view._path == path
     if answer == QMessageBox.StandardButton.Save:
-        assert load_workfile(path) == edited == view._payload == view._saved_payload
+        assert on_disk(path, edited) == edited and view._payload == view._saved_payload
+        assert (view._payload["source"], view._payload["target"]) == (edited["source"], edited["target"])
         assert path.read_bytes() != original_bytes
     elif answer == QMessageBox.StandardButton.Discard:
         assert path.read_bytes() == original_bytes

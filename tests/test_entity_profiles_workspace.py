@@ -64,7 +64,7 @@ def test_the_plain_prose_export_never_carries_profiles() -> None:
 def test_the_v6_compatible_copy_drops_only_profiles() -> None:
     payload = {**empty_workfile(), "source": "今汐", "target": "Jinhsi", "direction": "zh",
                "entity_profiles": [dict(PROFILE)], "paragraph_protection": [protection_for("Jinhsi")],
-               "format_envelope": None}
+               "format_envelope": None, "translation_state": {"version": 1}}
     copy = compatible_copy_payload(payload, COMPATIBLE_COPY_V6)
     assert "entity_profiles" not in copy
     assert copy["paragraph_protection"] == [protection_for("Jinhsi")]
@@ -102,7 +102,7 @@ def _accept_with(monkeypatch, profile: dict) -> None:
     monkeypatch.setattr(EntityProfilesDialog, "exec", fake_exec)
 
 
-def test_a_profile_edit_is_undoable_dirty_and_saved_as_v7(qapp, tmp_path: Path, monkeypatch) -> None:
+def test_a_profile_edit_is_undoable_dirty_and_saved(qapp, tmp_path: Path, monkeypatch) -> None:
     view = ManuscriptView(ApiClient(None))
     install(view)
     _accept_with(monkeypatch, {**PROFILE, "name": " 今汐 "})
@@ -121,7 +121,7 @@ def test_a_profile_edit_is_undoable_dirty_and_saved_as_v7(qapp, tmp_path: Path, 
     assert view.save_document()
     assert not view.document_dirty
     saved = load_workfile(path)
-    assert saved["format"] == manuscript.WORKFILE_FORMAT_V7
+    assert saved["format"] == manuscript.WORKFILE_FORMAT_V8
     assert saved["entity_profiles"] == [dict(PROFILE)]
 
 
@@ -182,6 +182,7 @@ def test_the_recovery_snapshot_of_a_profile_only_edit_holds_them(qapp, tmp_path:
     install(view)
     view._payload["entity_profiles"] = [dict(PROFILE)]
     view._save_recovery_snapshot()
+    view._drafts.wait()
     state = load_recovery(recovery)
     assert state.status == "valid" and state.payload is not None
     assert state.payload["entity_profiles"] == [dict(PROFILE)]

@@ -21,7 +21,7 @@ from PySide6.QtWidgets import QApplication, QFileDialog
 from wuwaterm_client import semantic, strings
 from wuwaterm_client import semantic_session as sessions
 from wuwaterm_client.api import ApiClient
-from wuwaterm_client.manuscript import WORKFILE_FORMAT_V2, empty_workfile, load_workfile
+from wuwaterm_client.manuscript import empty_workfile, load_workfile
 from wuwaterm_client.segmentation import SEGMENT_LIMIT
 from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, TRACK_SEMANTIC, ManuscriptView
 
@@ -389,7 +389,7 @@ def test_shortcuts_drive_the_issue_flow_without_editing_the_editor(qapp) -> None
     asyncio.run(scenario())
 
 
-def test_decisions_persist_in_v2_and_re_review_applies_the_merge_rules(qapp, tmp_path, monkeypatch) -> None:
+def test_decisions_persist_in_the_file_and_re_review_applies_the_merge_rules(qapp, tmp_path, monkeypatch) -> None:
     path = tmp_path / "draft.json"
 
     async def review_reopened(source=SOURCE, target=TARGET) -> tuple[ManuscriptView, Server]:
@@ -411,7 +411,7 @@ def test_decisions_persist_in_v2_and_re_review_applies_the_merge_rules(qapp, tmp
         view.ignore_button.click()
         view._path = path
         assert view.save_document()
-        assert json.loads(path.read_text(encoding="utf-8"))["format"] == WORKFILE_FORMAT_V2
+        assert load_workfile(path)["semantic_decisions"]
 
         # Same texts and spans, one issue with that fingerprint: the ignore carries over
         # (hidden by default until handled issues are expanded).
@@ -811,10 +811,9 @@ def test_saving_a_long_manuscript_over_1_mib_keeps_memory_and_file_in_step(qapp,
         view._path = tmp_path / "trimmed.json"
         assert view.save_document()
         written = load_workfile(view._path)
-        # A long manuscript carries its segment records, so it is written as v3
-        # (manuscript v3 SPEC "Which format"); v3 drops semantic history only
-        # over 44 MiB, not at the v1/v2 1 MiB cap.
-        assert written["format"] == "wuwaterm-manuscript-v3" and written["semantic_history"]
+        # A saved manuscript drops semantic history only over 44 MiB, not at the
+        # v1/v2 1 MiB cap.
+        assert written["format"] == "wuwaterm-manuscript-v8" and written["semantic_history"]
         assert written["semantic_history"] == view._payload["semantic_history"], "memory holds what was written"
         assert written["segments"] == view._payload["segments"]
         assert not view.document_dirty

@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication
 from wuwaterm_client import strings
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.document.edit_store import ownership_of
-from wuwaterm_client.document.ownership import untranslated_spans
+from wuwaterm_client.document.ownership import plan, untranslated_spans
 from wuwaterm_client.manuscript import empty_workfile
 from wuwaterm_client.recovery import load_recovery
 from wuwaterm_client.segmentation import SEGMENT_LIMIT
@@ -554,6 +554,7 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
             assert view._payload["alignments"][1]["target"]["text"] == t2
             assert view._payload["alignments"][2]["target"]["text"] == t3
             # Immediate recovery snapshot written on dirty translation.
+            view._drafts.wait()
             assert load_recovery(rec_path).status == "valid"
 
             # Single-segment retranslate + undo restores prior target and alignments.
@@ -578,6 +579,7 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
         # Simulate crash restart with draft.json present on disk.
         saved_draft = empty_workfile()
         saved_draft.update(source="甲一。", target="Recovered target.", direction="en")
+        view._drafts.wait()  # the closed view's last draft, not to land over this one
         save_recovery(rec_path, saved_draft)
         restarted = ManuscriptView(client, recovery_path=rec_path)
         try:
@@ -595,6 +597,7 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
             assert restarted._payload["target"] == "Recovered target."
             assert restarted.document_dirty
             restarted._discard_recovery_draft()
+            view._drafts.wait()
             assert load_recovery(rec_path).status == "missing"
         finally:
             restarted.close()
@@ -611,6 +614,7 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
             )
             discard_btn.click()
             assert not corrupt_view.recovery_banner.is_showing()
+            view._drafts.wait()
             assert load_recovery(rec_path).status == "missing"
         finally:
             corrupt_view.close()
@@ -622,6 +626,7 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
         try:
             assert untouched_view._recovery_pending
             untouched_view.cancel_background_work(clear_recovery_draft=True)
+            view._drafts.wait()
             assert load_recovery(rec_path).status == "valid"
         finally:
             untouched_view.close()
@@ -1033,12 +1038,22 @@ def test_a_crash_draft_does_not_call_newly_typed_text_translated(qapp, tmp_path)
     cursor = view.source_edit.textCursor()
     cursor.setPosition(len("Alpha line one.\n"))
     cursor.insertText("Gamma brand new.\n")
-    view._recovery_path = tmp_path / "draft.json"
-    view._save_recovery_snapshot()
-    saved = load_recovery(view._recovery_path).payload
-    restored = ownership_of(saved)
-    assert [saved["source"][a:b] for a, b in untranslated_spans(restored)] == ["Gamma brand new."]
+    restored = restored_from_draft(view, Transport(), tmp_path)
+    source = restored._payload["source"]
+    waiting = untranslated_spans(restored._controller.edits.ownership)
+    assert [source[a:b] for a, b in waiting] == ["Gamma brand new."]
     view.close()
+    restored.close()
+
+
+def restored_from_draft(view: ManuscriptView, transport: Transport, tmp_path) -> ManuscriptView:
+    """A new view holding what a crash now would give back."""
+    view._recovery_path = path = tmp_path / "draft.json"
+    view._save_recovery_snapshot()
+    view._drafts.wait()
+    restored = make_view(transport, source="")
+    restored._restore_recovery_draft(load_recovery(path))
+    return restored
 
 
 THREE = "甲段。\n\n乙段。\n\n丙段。"
@@ -1059,14 +1074,9 @@ def test_a_recovered_draft_translates_only_the_paragraph_whose_translation_was_d
         cursor.setPosition(view._payload["target"].index("乙段。"))
         cursor.setPosition(cursor.position() + len("乙段。"), QTextCursor.MoveMode.KeepAnchor)
         cursor.removeSelectedText()
-        view._recovery_path = tmp_path / "draft.json"
-        view._save_recovery_snapshot()
-        saved = load_recovery(view._recovery_path).payload
-        view.close()
-
         transport = Transport()
-        restored = make_view(transport, source=saved["source"], target=saved["target"],
-                             alignments=saved["alignments"])
+        restored = restored_from_draft(view, transport, tmp_path)
+        view.close()
         restored._translate()
         await settle(restored)
         assert [item["text"] for item in transport.sent] == ["乙段。"]
@@ -1076,7 +1086,8 @@ def test_a_recovered_draft_translates_only_the_paragraph_whose_translation_was_d
     asyncio.run(scenario())
 
 
-def test_a_recovered_draft_says_when_the_pairing_could_not_be_kept(qapp, tmp_path) -> None:
+@pytest.mark.parametrize("readable", [True, False])
+def test_a_recovered_draft_knows_which_line_translates_which(qapp, tmp_path, readable) -> None:
     async def scenario():
         _, view = await translated_view("甲段。\n乙段。\n丙段。\n")
         cursor = view.source_edit.textCursor()
@@ -1085,14 +1096,19 @@ def test_a_recovered_draft_says_when_the_pairing_could_not_be_kept(qapp, tmp_pat
         view.source_edit.cut()
         view.source_edit.moveCursor(QTextCursor.MoveOperation.End)
         view.source_edit.paste()
-        view._recovery_path = tmp_path / "draft.json"
+        live = plan(view._controller.edits.ownership)
+        view._recovery_path = path = tmp_path / "draft.json"
         view._save_recovery_snapshot()
-        view._restore_recovery_draft(load_recovery(view._recovery_path))
-        assert strings.RECOVERY_UNPAIRED_NOTE in view.status_label.text()
-        view.target_edit.moveCursor(QTextCursor.MoveOperation.End)
-        view.target_edit.insertPlainText("改")
-        view._save_recovery_snapshot()  # a second crash must still be told
-        assert load_recovery(view._recovery_path).unpaired
+        view._drafts.wait()
+        if not readable:
+            envelope = json.loads(path.read_text(encoding="utf-8"))
+            envelope["translation_state"]["version"] = 0
+            path.write_text(json.dumps(envelope), encoding="utf-8")
+        view._restore_recovery_draft(load_recovery(path))
+        restored = plan(view._controller.edits.ownership)
+        assert (strings.MANUSCRIPT_STATE_UNREADABLE in view.status_label.text()) is not readable
+        assert ((restored.pending, restored.done, restored.notices) == (live.pending, live.done, live.notices)) is readable
+        assert view._payload["source"] == "乙段。\n丙段。\n甲段。\n"  # the text comes back either way
         view.close()
 
     asyncio.run(scenario())
@@ -1109,6 +1125,23 @@ def test_a_pasted_source_flags_the_changed_line_and_translates_only_the_added_on
         assert [item["text"] for item in transport.sent[before:]] == ["丁段。"]
         assert "第 3 行：原文已改写" in view.status_label.text()
         assert "第 1 行" not in view.status_label.text() and "第 5 行" not in view.status_label.text()
+        view.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("pasted", ["New one.\nNew two. ", "New one. New two. "])
+def test_sentences_pasted_across_two_lines_are_not_passed_over_in_silence(qapp, pasted) -> None:
+    async def scenario():
+        source = "Alpha one. Alpha two.\nBeta one. Beta two."
+        _, view = await translated_view(source)
+        cursor = view.source_edit.textCursor()
+        cursor.setPosition(source.index("Alpha two."))
+        cursor.setPosition(source.index("Beta two."), QTextCursor.MoveMode.KeepAnchor)
+        cursor.insertText(pasted)
+        view._translate()
+        await settle(view)
+        assert "原文已改写" in view.status_label.text()
         view.close()
 
     asyncio.run(scenario())
@@ -1146,3 +1179,39 @@ def test_two_translations_on_one_line_keep_one_space_between_them(qapp) -> None:
 
     asyncio.run(scenario())
 
+
+
+@pytest.mark.parametrize("first, draft, shown", [
+    ("甲句。", "乙句", "甲句。乙句"),  # nothing between two Chinese sentences
+    ("One.", " Two", "One. Two"),  # Core's own leading space is not doubled
+])
+def test_a_draft_is_previewed_with_the_seam_it_will_be_written_with(qapp, first, draft, shown) -> None:
+    head = dict(start=0, end=4, core_start=0, core_end=4)
+    tail = dict(start=4, end=9, core_start=5, core_end=9)
+    previewed = []
+
+    class Frames(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield ds.begin(2) + ds.frame("unit", **head) + ds.frame("unit", **tail)
+            yield ds.frame("segment", **head, text=first, kind="llm", dictionary_miss=False)
+            yield ds.frame("draft", start=4, text=draft)
+            previewed.append(view.preview.toPlainText())
+            yield ds.frame("segment", **tail, text=draft, kind="llm", dictionary_miss=False)
+            yield ds.complete(2)
+
+    def handler(request):
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"api_version": "v1", "request_id": "caps",
+                                             "capabilities": ["document-translation-v1"]})
+        return httpx.Response(200, stream=Frames())
+
+    view = make_view(handler, source="One. Two.")
+
+    async def run():
+        view._translate()
+        await settle(view)
+
+    asyncio.run(run())
+    assert previewed == [shown]
+    assert view._payload["target"] == shown
+    view.close()
