@@ -25,8 +25,13 @@ from wuwaterm_client.config import (  # noqa: E402
     ClientConfig,
     config_path,
 )
+from wuwaterm_client.errors import (  # noqa: E402
+    ERROR_CORE_DISCONNECTED,
+    ERROR_CORE_START_FAILED,
+    ClientError,
+)
 from wuwaterm_client.managed_client import ManagedClient, ManagedDictionary
-from wuwaterm_client.core_manager import CoreDataStatus
+from wuwaterm_client.core_manager import CoreDataStatus, CoreManagerError
 from wuwaterm_client.services.dictionary_bootstrap import (  # noqa: E402
     STATE_ERROR,
     STATE_READY,
@@ -1831,3 +1836,97 @@ def test_closing_during_handshake_reaps_the_only_child(qapp, tmp_path, monkeypat
         assert not manager.running
 
     asyncio.run(exercise())
+
+
+def test_a_user_request_restarts_an_exited_core_once_and_background_reads_do_not(
+    tmp_path, managed_core
+):
+    async def exercise():
+        launches, fail = [], False
+
+        async def start(**kwargs):
+            launches.append(kwargs)
+            await asyncio.sleep(0)
+            if fail:
+                raise CoreManagerError("the child did not come up")
+            managed_core.running = True
+
+        managed_core.start = start
+        managed_core.data_status = _READY
+        client = ManagedClient(ClientConfig(), ManagedDictionary(data_dir=tmp_path))
+
+        def exit_core():
+            managed_core.running = False
+            client._offline()
+
+        client.publish(_READY)
+        exit_core()
+        assert client.is_configured
+        assert not client.official_collision_source().ready
+        with pytest.raises(ClientError) as caught:
+            await client.get_meta()
+        assert caught.value.code == ERROR_CORE_DISCONNECTED and not launches
+
+        await asyncio.gather(client.get_capabilities(), client.get_capabilities())
+        assert len(launches) == 1
+
+        exit_core()
+        fail = True
+        launches.clear()
+        results = await asyncio.gather(
+            client.get_capabilities(), client.get_capabilities(), return_exceptions=True
+        )
+        assert [error.code for error in results] == [ERROR_CORE_START_FAILED] * 2
+        assert len(launches) == 1
+        assert client.is_configured
+        await client.aclose()
+        with pytest.raises(ClientError):
+            await client.get_capabilities()
+        assert len(launches) == 1
+
+    asyncio.run(exercise())
+
+
+def test_status_refresh_is_not_offered_while_the_core_is_down(qapp, tmp_path, managed_core):
+    from PySide6.QtWidgets import QPushButton
+
+    feed = _make_bootstrap(tmp_path)
+    window = MainWindow(ClientConfig(), dictionary_bootstrap=feed)
+    status = window.status_view
+    meta = MetaResult("1", "v1", None, None, None, 1, False, "test")
+
+    async def start(**kwargs):
+        managed_core.running = True
+
+    async def refresh():
+        status.refresh_meta(silent=False)
+        await status._task
+
+    async def exercise():
+        managed_core.start = start
+        managed_core.data_status = _READY
+        managed_core.client.get_meta.return_value = meta
+        managed_core.client.get_capabilities.return_value = frozenset()
+        feed.publish(_READY)
+        await refresh()
+
+        # The process has died but the client has not noticed yet.
+        managed_core.client.get_meta.side_effect = ClientError(ERROR_CORE_DISCONNECTED)
+        await refresh()
+        assert status._banner.is_showing()
+        managed_core.running = False
+        window.api_client._offline()
+
+        assert not status.refresh_button.isEnabled()
+        assert not status._banner.is_showing()
+        entry = status._empty_card._action_host.findChildren(QPushButton)
+        assert [button.text() for button in entry] == [strings.ACTION_OPEN_DICTIONARY_SETTINGS]
+
+        managed_core.client.get_meta.side_effect = None
+        await window.api_client.get_capabilities()
+        assert status.refresh_button.isEnabled()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        window.close()
