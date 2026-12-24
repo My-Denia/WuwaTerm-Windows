@@ -1130,6 +1130,23 @@ def test_a_pasted_source_flags_the_changed_line_and_translates_only_the_added_on
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("pasted", ["New one.\nNew two. ", "New one. New two. "])
+def test_sentences_pasted_across_two_lines_are_not_passed_over_in_silence(qapp, pasted) -> None:
+    async def scenario():
+        source = "Alpha one. Alpha two.\nBeta one. Beta two."
+        _, view = await translated_view(source)
+        cursor = view.source_edit.textCursor()
+        cursor.setPosition(source.index("Alpha two."))
+        cursor.setPosition(source.index("Beta two."), QTextCursor.MoveMode.KeepAnchor)
+        cursor.insertText(pasted)
+        view._translate()
+        await settle(view)
+        assert "原文已改写" in view.status_label.text()
+        view.close()
+
+    asyncio.run(scenario())
+
+
 def test_two_translations_on_one_line_keep_one_space_between_them(qapp) -> None:
     async def scenario():
         source = "甲" * 1000 + "。" + "乙" * 1000 + "。"
