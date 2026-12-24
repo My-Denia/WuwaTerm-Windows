@@ -1126,10 +1126,16 @@ class TranslationPreview(QPlainTextEdit):
         top, length = top_position(self) or 0, self.document().characterCount()
         end = self._span.selectionEnd()
         self._hide()
+        policy = self.editor.verticalScrollBarPolicy()
+        if not self.editor.verticalScrollBar().maximum():
+            # The bar this write brings would re-wrap the text after the place is set.
+            self.editor.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         write()
         if top >= end:
             top += self.editor.document().characterCount() - length
-        scroll_to_position(self.editor, top)
+        # A pause drops the unfinished draft: a reader inside it lands on the last line written.
+        scroll_to_position(self.editor, min(top, self.editor.document().characterCount() - 1))
+        self.editor.setVerticalScrollBarPolicy(policy)
 
     def _hide(self):
         if not self.isHidden():

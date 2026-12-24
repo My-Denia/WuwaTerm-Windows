@@ -19,6 +19,7 @@ from wuwaterm_client import strings
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.manuscript import empty_workfile
 from wuwaterm_client.segmentation import SEGMENT_LIMIT, segment_text
+from wuwaterm_client.ui.editor_widget import scroll_to_position
 from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, ManuscriptView
 
 SOURCE = "\n\n".join(f"{name}段。" * 400 for name in "甲乙丙丁")
@@ -957,6 +958,78 @@ def test_batch_fill_keeps_the_reading_place_between_drafts(qapp, scrolled: str) 
         await settle(view)
         qapp.processEvents()
         assert top_text() == reading
+        await view._api_client.aclose()
+
+    try:
+        asyncio.run(run())
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+@pytest.mark.parametrize("ending", ["finish", "pause"])
+def test_a_blank_translation_keeps_the_reading_line_when_it_is_written(qapp, ending: str) -> None:
+    from PySide6.QtCore import QPoint
+
+    def translated(piece: int) -> str:  # every word differs, so a line of text names its place
+        return " ".join(f"w{piece}.{i}" for i in range(250))
+
+    held, release = asyncio.Event(), asyncio.Event()
+
+    class Streamed(httpx.AsyncByteStream):
+        """A piece's draft, then its checked text; the last piece waits for the test."""
+
+        def __init__(self, text: str) -> None:
+            self.length, self.piece = len(text), CORES.index(text)
+
+        async def __aiter__(self):
+            span = {"index": 0, "start": 0, "end": self.length}
+            text = translated(self.piece)
+            yield f"event: draft\ndata: {json.dumps({**span, 'text': text[:600]})}\n\n".encode()
+            if self.piece == len(CORES) - 1:
+                held.set()
+                await release.wait()
+            done = {"text": text, "kind": "llm", "direction": "en", "dictionary_miss": False, "request_id": "r"}
+            for kind, value in (("segment", {**span, "preview": True, "text": text}), ("complete", done)):
+                yield f"event: {kind}\ndata: {json.dumps(value)}\n\n".encode()
+
+    async def handler(request):
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"api_version": "v1", "request_id": "caps",
+                                             "capabilities": ["translation-stream-v1"]})
+        return httpx.Response(200, stream=Streamed(json.loads(request.content)["text"]))
+
+    view = make_view(handler)
+    view.resize(900, 600)
+    view.show()
+
+    def top_text(pane):
+        start = pane.cursorForPosition(QPoint(1, 1)).position()
+        return pane.toPlainText()[start:start + 40]
+
+    async def events():
+        for _ in range(20):
+            await asyncio.sleep(0)
+            qapp.processEvents()
+
+    async def run():
+        view._translate()
+        await asyncio.wait_for(held.wait(), 2)
+        await events()
+        # In the second finished piece: more than a page of written text follows it.
+        scroll_to_position(view.preview, view.preview.toPlainText().index("w1.50 "))
+        await events()
+        reading, source = top_text(view.preview), view.source_edit.verticalScrollBar().value()
+        if ending == "pause":
+            view.cancel_button.click()
+        else:
+            release.set()
+            await settle(view)
+        await events()
+        assert view.preview.isHidden() and top_text(view.target_edit) == reading
+        assert view.source_edit.verticalScrollBar().value() == source
+        release.set()
+        await events()
         await view._api_client.aclose()
 
     try:

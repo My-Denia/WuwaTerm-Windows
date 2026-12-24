@@ -1830,10 +1830,9 @@ class TranslationRunner:
             self._translation_ui()
             return
         self.translate_task = None
-        show = getattr(self.host, "show_translation_preview", None)
-        if show:
-            show(None)
+        show = getattr(self.host, "show_translation_preview", None) or (lambda _draft: None)
         if not self.translation_basis_unchanged(run):
+            show(None)
             self.translate_run, self.translate_state = None, TRANSLATION_IDLE
             self.host.report_status(strings.MANUSCRIPT_TRANSLATE_CHANGED)
             self._translation_ui()
@@ -1842,7 +1841,9 @@ class TranslationRunner:
         if not segment and not run.batch_remaining:
             kept = "".join(run.out)
             if kept:
+                # Written while the draft is still up, so the editor takes over its place.
                 if not self.write_translation(run, kept):
+                    show(None)
                     self.translate_run, self.translate_state = None, TRANSLATION_IDLE
                     self.host.report_status(strings.MANUSCRIPT_EDIT_REJECTED)
                     self._translation_ui()
@@ -1852,6 +1853,7 @@ class TranslationRunner:
                     run.append_start = None
                     run.append_prefix = ""
             run.out = []
+        show(None)  # the run is over: what the reader chose during it is forgotten
         if state == "failed" and segment and not run.done:
             template = (strings.MANUSCRIPT_RETRANSLATE_FAILED if run.retranslate
                         else strings.MANUSCRIPT_TRANSLATE_SEGMENT_EMPTY_FAILED)
