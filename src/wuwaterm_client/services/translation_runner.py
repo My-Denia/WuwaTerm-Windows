@@ -1074,18 +1074,24 @@ class TranslationRunner:
         """Land one translated unit as a single undoable write; the new target."""
         p = self._edits.payload
         ownership = self._edits.ownership
-        text = added.strip()
+        core = added.strip()
+        # Core starts a continuation on one line with a space. Keep it, past the
+        # source's own indentation: the module decides where it is written.
+        raw = run.source[a:b]
+        spaced = added.removeprefix(raw[:len(raw) - len(raw.lstrip())]).startswith(" ")
+        text = " " + core if spaced else core
         changed = self._edits.document_revision != run.revision
         if run.replacement == (0, len(ownership.target)) and run.scope == [(0, len(run.source))]:
             target, x, y, length = added, 0, len(ownership.target), len(added)
             lead = len(added) - len(added.lstrip())
-            unit = dict(start=a, end=b, left=lead, right=lead + len(text), refs=evidence)
+            unit = dict(start=a, end=b, left=lead, right=lead + len(core), refs=evidence)
             landing = Document.seed(run.source, added, [unit])
             remap = AlignmentRemap(None)
         elif run.replacement is not None:
             x, y = run.replacement
             landing = replace_pair(ownership, a, b, x, y, text, evidence)
-            target, length = landing.target, len(text)
+            target = landing.target
+            length = len(target) - len(ownership.target) + (y - x)
             remap = remap_splice(p["alignments"], "target", run.source, target, x, y, length)
         else:
             base = _landing_base(ownership)
@@ -1093,11 +1099,11 @@ class TranslationRunner:
             if landing is None:
                 raise ClientError("destination_changed")
             target = landing.target
-            x, inserted = _insertion(base.target, target, text)
+            x, inserted = _insertion(base.target, target, core)
             y, length = x + len(ownership.target) - len(base.target), len(inserted)
-            start = target.find(text, x)
+            start = target.find(core, x)
             remap = remap_for_target_fill(
-                p["alignments"], run.source, target, a, b, x, start, start + len(text), length
+                p["alignments"], run.source, target, a, b, x, start, start + len(core), length
             )
         self._edits.landing = landing
         self._edits.join_translation = run.undo_serial if not changed else None

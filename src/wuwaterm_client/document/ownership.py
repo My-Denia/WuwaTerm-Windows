@@ -20,6 +20,7 @@ pending ranges. Before sending store mark(plan, unique_request_id). Both
 adoptions replace the current snapshot without creating an undo step.
 Pass land the latest snapshot, request ID, sent source, segment.start/end
 (not core_start/core_end), unmodified segment.text without outer whitespace
+(except the one space Core puts before a continuation on the same line)
 and references. None invalidates the rest of this request. Never reuse an ID:
 undo can restore old marks. Apply only the inserted target difference between
 snapshots (includes indentation and line breaks), not just segment.text.
@@ -862,12 +863,22 @@ def translation_of(doc: Document, a, b):
     return spans[found[0]][0], spans[found[-1]][1]
 
 
+def _spacing(before, text):
+    """Core starts the translation of a continuation on one line with a space.
+    It separates the two and is no part of the translation: none is written where
+    whitespace already stands ``before`` it."""
+    if not text.startswith(" "):
+        return "", text
+    return ("" if before.isspace() else " "), text[1:]
+
+
 def replace_pair(doc: Document, a, b, x, y, text, refs=(), human=False) -> Document:
     """Write ``text`` over the translation [x, y) as the new pair of source [a, b)."""
+    lead, text = _spacing(doc.target[max(x - 1, 0):x], text)
     first, second = _pair(doc.source[a:b], text, refs=refs, human=human)
     return replace(doc, src=_bind(doc.src, [(a, b, first)]),
-                   target=doc.target[:x] + text + doc.target[y:],
-                   tgt=_bind(doc.tgt, [(x, y, second)]))
+                   target=doc.target[:x] + lead + text + doc.target[y:],
+                   tgt=_bind(doc.tgt, [(x, y, _pieces(lead) + second)]))
 
 
 def realign(doc: Document, alignments) -> Document:
@@ -1086,6 +1097,10 @@ def land(doc: Document, request, sent: str, start: int, end: int, text: str, ref
                 prefix = _break(before, "\n") + prefix
             if right.strip() and not _break(suffix) and (not slot.after or _break(after)):
                 suffix += _break(after, "\n")
+            # A removed translation leaves its space at the end of the line:
+            # that is the one this continuation needs.
+            if continuation and text.startswith(" ") and not prefix and not right.strip() and doc.target.startswith(" ", x):
+                x += 1
             if suffix and doc.target.startswith(suffix, x):
                 suffix = ""
             # An empty line at the landing spot is not yet a paragraph break:
@@ -1098,6 +1113,8 @@ def land(doc: Document, request, sent: str, start: int, end: int, text: str, ref
                 gap = doc.source[a + len(raw.rstrip()):slot.after[0]]
                 have = _NEWLINE.findall(suffix + doc.target[x:slot.after[1]])
                 suffix += "".join(_NEWLINE.findall(gap[:len(gap) - len(gap.lstrip())])[len(have):2])
+            lead, text = _spacing((prefix or doc.target[max(x - 1, 0):x])[-1:], text)
+            prefix += lead
             first, second = _pair(raw, text, refs=refs)
             new = _pieces(prefix) + second + _pieces(suffix)
             return replace(doc, src=_bind(doc.src, [(a, b, first)]),

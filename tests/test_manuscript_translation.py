@@ -42,8 +42,9 @@ class Transport:
     """Answers capabilities and translations. ``fail`` maps the nth translation
     request (1-based) to an error; ``gate`` to an event it waits on first."""
 
-    def __init__(self, fail=None, gate=None) -> None:
+    def __init__(self, fail=None, gate=None, spaced=False) -> None:
         self.fail, self.gate = fail or {}, gate or {}
+        self.spaced = spaced  # as Core does before a continuation on one line
         self.sent: list[dict] = []
         self.requests = []
 
@@ -76,7 +77,10 @@ class Transport:
                     if number in self.fail:
                         yield ds.frame("error", **self.fail[number].json()["error"])
                         return
-                    yield ds.frame("segment", **unit, text=f"[{text}]", kind="llm", dictionary_miss=False)
+                    space = " " if self.spaced and body["source"][:unit["core_start"]].strip(" \n") else ""
+                    if space and body["source"][unit["core_start"] - 1] == "\n":
+                        space = ""
+                    yield ds.frame("segment", **unit, text=f"{space}[{text}]", kind="llm", dictionary_miss=False)
                 yield ds.complete(len(units))
         return httpx.Response(200, stream=Stream())
 
@@ -1108,3 +1112,37 @@ def test_a_pasted_source_flags_the_changed_line_and_translates_only_the_added_on
         view.close()
 
     asyncio.run(scenario())
+
+
+def test_two_translations_on_one_line_keep_one_space_between_them(qapp) -> None:
+    async def scenario():
+        source = "甲" * 1000 + "。" + "乙" * 1000 + "。"
+        transport = Transport(spaced=True)
+        view = make_view(transport, source=source)
+        view._translate()
+        await settle(view)
+        first, second = f"[{source[:1001]}]", f"[{source[1001:]}]"
+        assert view._payload["target"] == f"{first} {second}"
+
+        cursor = view.source_edit.textCursor()
+        cursor.setPosition(1001)
+        cursor.setPosition(len(source), QTextCursor.MoveMode.KeepAnchor)
+        view.source_edit.setTextCursor(cursor)
+        view._translate_range(False)  # the selection alone: the space before it is already there
+        await settle(view)
+        assert len(transport.sent) == 3
+        assert view._payload["target"] == f"{first} {second}"
+
+        cursor = view.target_edit.textCursor()
+        cursor.setPosition(len(first) + 1)
+        cursor.setPosition(len(view._payload["target"]), QTextCursor.MoveMode.KeepAnchor)
+        cursor.removeSelectedText()
+        view.source_edit.moveCursor(QTextCursor.MoveOperation.Start)
+        view._translate()  # the space the removed translation left is used, not passed
+        await settle(view)
+        assert view._payload["target"] == f"{first} {second}"
+        assert len(transport.sent) == 4
+        view.close()
+
+    asyncio.run(scenario())
+
