@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 
 from ..segmentation import WHITESPACE
-from .ownership import Document, Owner, Parts, Unit, _pieces, _recover
+from .ownership import Document, Owner, Parts, Unit, _pieces, _recover, inferable, plan
 
 VERSION = 1
 _INK = re.compile(f"[^{''.join(map(re.escape, sorted(WHITESPACE)))}]")
@@ -32,6 +32,21 @@ def _lead(text):
     """How many blank characters ``text`` starts with."""
     ink = _INK.search(text)
     return len(text) if ink is None else ink.start()
+
+
+def needs_state(doc: Document, alignments=None) -> bool:
+    """Whether a manuscript has to carry its state. Only one that is translated
+    throughout, with no source rewritten since, and that pairing its paragraphs
+    again reads the same way, keeps the format older versions open. Alignments
+    are read instead of the paragraphs, so a manuscript that has them does too."""
+    if alignments or doc.uncertain:
+        return True
+    planned = plan(doc)
+    if planned.pending or any(n.kind == "align" for n in planned.notices):
+        return True
+    doc = planned.document
+    rewritten = any(p.owners and not p.original for p in doc.src)
+    return rewritten or any(p.mixed for side in (doc.src, doc.tgt) for p in side) or not inferable(doc)
 
 
 def encode(doc: Document, inferred: bool = False, *, draft: bool = True) -> dict:

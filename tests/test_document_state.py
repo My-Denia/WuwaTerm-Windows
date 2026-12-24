@@ -7,8 +7,8 @@ import pytest
 
 from test_document_ownership import FIXTURE as OWNERSHIP
 from test_document_ownership import consistent, played
-from wuwaterm_client.document.ownership import plan
-from wuwaterm_client.document.state import decode, encode
+from wuwaterm_client.document.ownership import Document, edit, plan
+from wuwaterm_client.document.state import decode, encode, needs_state
 
 CONTRACT = json.loads(
     (Path(__file__).parents[1] / "contracts/translation-state.json").read_text(encoding="utf-8")
@@ -53,3 +53,20 @@ def test_state_is_written_and_read_back(case):
 def test_state_that_does_not_fit_is_not_read(case):
     d = played(SCENARIOS[case["of"]])
     assert decode(json.loads(case["state"]), d.source, d.target) is None
+
+
+def test_only_a_settled_translation_that_reopens_from_its_texts_does_without_state():
+    done = Document.reopen("甲句。\n\n乙句。", "A.\n\nB.")
+    assert not needs_state(done)
+    assert not needs_state(Document.reopen("", ""))
+    # Alignments are read instead of the paragraphs.
+    assert needs_state(done, [{"source": {"start": 0, "end": 3}, "target": None}])
+    for case, document in {
+        "nothing translated": Document.reopen("甲句。", ""),
+        "a paragraph waiting": edit(done, "target", 4, 6, ""),
+        "a source rewritten": edit(done, "source", 0, 3, "改句。"),
+        "which pairs which is unknown": Document.reopen("甲句。", "A.\n\nB."),
+        "pairs the paragraphs would not find": Document.seed(
+            "甲句。\n\n乙句。", "A. B.", [dict(start=0, end=3, left=0, right=2), dict(start=5, end=8, left=3, right=5)]),
+    }.items():
+        assert needs_state(document), case
