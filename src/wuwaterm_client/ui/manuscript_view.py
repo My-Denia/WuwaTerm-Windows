@@ -1573,7 +1573,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._refresh_segments()
         self._render_mismatch_prompt()
         self._render_structure()
-        self._refresh_consistency_lqa()
+        # After an edit the terms refresh is due too and ends in this same scan:
+        # run that one now rather than scan twice.
+        if self._my_terms_timer.isActive():
+            self._refresh_my_terms()
+        else:
+            self._refresh_consistency_lqa()
         self._refresh_subtitle_qa()
         self._update_tracks()
         self._render_semantic_progress()

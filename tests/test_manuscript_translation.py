@@ -14,7 +14,7 @@ from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from wuwaterm_client import strings
+from wuwaterm_client import consistency_lqa, strings
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.document.edit_store import ownership_of
 from wuwaterm_client.document.ownership import plan, untranslated_spans
@@ -1202,6 +1202,21 @@ def test_scrolling_a_half_translated_manuscript_keeps_the_two_sides_on_the_same_
             assert top(view.source_edit) == top(view.target_edit) <= done
         show(view.source_edit, 2)
         assert top(view.target_edit) == 2
+        view.close()
+
+    asyncio.run(scenario())
+
+
+def test_one_edit_scans_the_terms_once(qapp, monkeypatch) -> None:
+    async def scenario():
+        _, view = await translated_view("Alpha one.\nBeta one.")
+        QTest.qWait(700)  # past what the translation itself left to do
+        scans, scan = [], consistency_lqa.scan_consistency_lqa
+        monkeypatch.setattr(consistency_lqa, "scan_consistency_lqa",
+                            lambda *args, **kwargs: scans.append(1) or scan(*args, **kwargs))
+        view.target_edit.textCursor().insertText("x")
+        QTest.qWait(700)
+        assert len(scans) == 1
         view.close()
 
     asyncio.run(scenario())
