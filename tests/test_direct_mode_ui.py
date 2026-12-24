@@ -5,17 +5,19 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 pytest.importorskip("PySide6")
 
 from PySide6.QtWidgets import QApplication, QDialog, QLineEdit  # noqa: E402
 
-from wuwaterm_client import credentials, strings  # noqa: E402
+from wuwaterm_client import credentials, managed_client, strings  # noqa: E402
 from wuwaterm_client.api import ApiClient, MetaResult  # noqa: E402
 from wuwaterm_client.config import (  # noqa: E402
     MODE_DIRECT,
@@ -1519,6 +1521,86 @@ def test_managed_model_save_refreshes_status_only_after_core_settles(qapp, tmp_p
         asyncio.run(exercise())
     finally:
         window.close()
+
+
+def _client_with_a_loaded_model(tmp_path, managed_core, monkeypatch, handler) -> ManagedClient:
+    monkeypatch.setattr(managed_client, "_model_settings", lambda config: {"model": config.llm_model})
+    managed_core.client = ApiClient("https://example.invalid", token_provider=lambda: "t",
+                                    _test_transport=httpx.MockTransport(handler))
+    managed_core.data_status = _READY
+    client = ManagedClient(ClientConfig(), ManagedDictionary(data_dir=tmp_path))
+    client._applied, client._configured = 0, True
+    return client
+
+
+def test_a_request_after_a_model_save_waits_for_the_switch(tmp_path, managed_core, monkeypatch):
+    """Core 0.37.0 switches only once the request in flight has ended, so a segmented
+    translation asks for its next segment while the switch is still pending."""
+    async def exercise():
+        sent, drained, reached, release = [], asyncio.Event(), asyncio.Event(), asyncio.Event()
+        model = "old"
+
+        async def handler(request):
+            sent.append(model)
+            reached.set()
+            await release.wait()
+            return httpx.Response(200, json={"text": "ok", "kind": "llm", "direction": "en",
+                                             "dictionary_miss": False, "request_id": "r"})
+
+        async def switch(**fields):
+            nonlocal model
+            await drained.wait()
+            model = fields["model"]
+            return {"configured": True}
+
+        client = _client_with_a_loaded_model(tmp_path, managed_core, monkeypatch, handler)
+        managed_core.update_llm_config = switch
+        first = asyncio.create_task(client.translate("一", to="en"))
+        await asyncio.wait_for(reached.wait(), 2)
+        client.invalidate_runtime(replace(client.config, llm_model="new"))
+        release.set()
+        await first
+        second = asyncio.create_task(client.translate("二", to="en"))
+        await asyncio.sleep(0)
+        assert not second.done()
+        drained.set()
+        await second
+        assert sent == ["old", "new"]
+        await client.aclose()
+
+    asyncio.run(exercise())
+
+
+def test_cancelling_a_request_that_waits_for_a_model_switch_leaves_it_running(tmp_path, managed_core, monkeypatch):
+    """The inner client reports a cancelled call as an error, so a cancel that reached
+    the switch would mark the saved model as failed."""
+    async def exercise():
+        started, finish, switches = asyncio.Event(), asyncio.Event(), []
+
+        async def handler(request):
+            started.set()
+            await finish.wait()
+            return httpx.Response(200, json={})
+
+        async def switch(**fields):  # through the inner client, as CoreManager does
+            switches.append(fields["model"])
+            await managed_core.client._request("POST", "/v1/local/llm-config", json=fields)
+            return {"configured": True}
+
+        client = _client_with_a_loaded_model(tmp_path, managed_core, monkeypatch, handler)
+        managed_core.update_llm_config = switch
+        # Queued ahead of the save's own task, as a segment already due would be.
+        request = asyncio.create_task(client.translate("一", to="en"))
+        client.invalidate_runtime(replace(client.config, llm_model="new"))
+        await asyncio.wait_for(started.wait(), 2)
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+        finish.set()
+        await client.start()
+        assert switches == ["new"] and client.has_llm_configured() and not client.model_failed
+        await client.aclose()
+
+    asyncio.run(exercise())
 
 
 def test_core_check_distinguishes_failures_without_rendering_transport_details(qapp, monkeypatch):

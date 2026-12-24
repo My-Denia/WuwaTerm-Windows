@@ -185,6 +185,11 @@ def _forward(method, *, uses_model=False):
 
     @wraps(method)
     async def request(self, *args, **kwargs):
+        if uses_model:
+            # A saved model setting may still be switching, so wait for it. The switch
+            # runs in the client's own task: cancelling this request must not abort it.
+            while self.active and self.model_pending:
+                await asyncio.shield(self.start_background())
         client = await self.connect()
         if not uses_model:
             return await method(client, *args, **kwargs)
