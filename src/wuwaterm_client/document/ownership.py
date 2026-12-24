@@ -685,6 +685,9 @@ def realign(doc: Document, alignments) -> Document:
     return doc
 
 
+_NEWLINE = re.compile(r"\r\n|\r|\n")
+
+
 def _break(text, default=""):
     match = re.search(r"(\r\n|\r|\n)\1?", text)
     return match[0] if match else default
@@ -852,6 +855,16 @@ def land(doc: Document, request, sent: str, start: int, end: int, text: str, ref
                 suffix += _break(after, "\n")
             if suffix and doc.target.startswith(suffix, x):
                 suffix = ""
+            # An empty line at the landing spot is not yet a paragraph break:
+            # add what the source has there and the translation lacks.
+            if slot.before and not continuation:
+                gap = doc.source[slot.before[0]:a + len(raw) - len(raw.lstrip())]
+                have = _NEWLINE.findall(doc.target[slot.before[1]:x] + prefix)
+                prefix = "".join(_NEWLINE.findall(gap[len(gap.rstrip()):])[len(have):2]) + prefix
+            if slot.after:
+                gap = doc.source[a + len(raw.rstrip()):slot.after[0]]
+                have = _NEWLINE.findall(suffix + doc.target[x:slot.after[1]])
+                suffix += "".join(_NEWLINE.findall(gap[:len(gap) - len(gap.lstrip())])[len(have):2])
             first, second = _pair(raw, text, refs=refs)
             new = _pieces(prefix) + second + _pieces(suffix)
             return replace(doc, src=_bind(doc.src, [(a, b, first)]),
