@@ -1035,3 +1035,72 @@ def test_a_crash_draft_does_not_call_newly_typed_text_translated(qapp, tmp_path)
     restored = ownership_of(saved)
     assert [saved["source"][a:b] for a, b in untranslated_spans(restored)] == ["Gamma brand new."]
     view.close()
+
+
+THREE = "甲段。\n\n乙段。\n\n丙段。"
+
+
+async def translated_view(source: str) -> tuple[Transport, ManuscriptView]:
+    transport = Transport()
+    view = make_view(transport, source=source)
+    view._translate()
+    await settle(view)
+    return transport, view
+
+
+def test_a_recovered_draft_translates_only_the_paragraph_whose_translation_was_deleted(qapp, tmp_path) -> None:
+    async def scenario():
+        _, view = await translated_view(THREE)
+        cursor = view.target_edit.textCursor()
+        cursor.setPosition(view._payload["target"].index("乙段。"))
+        cursor.setPosition(cursor.position() + len("乙段。"), QTextCursor.MoveMode.KeepAnchor)
+        cursor.removeSelectedText()
+        view._recovery_path = tmp_path / "draft.json"
+        view._save_recovery_snapshot()
+        saved = load_recovery(view._recovery_path).payload
+        view.close()
+
+        transport = Transport()
+        restored = make_view(transport, source=saved["source"], target=saved["target"],
+                             alignments=saved["alignments"])
+        restored._translate()
+        await settle(restored)
+        assert [item["text"] for item in transport.sent] == ["乙段。"]
+        assert [restored._payload["target"].count(part) for part in ("甲段。", "乙段。", "丙段。")] == [1, 1, 1]
+        restored.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_recovered_draft_says_when_the_pairing_could_not_be_kept(qapp, tmp_path) -> None:
+    async def scenario():
+        _, view = await translated_view("甲段。\n乙段。\n丙段。\n")
+        cursor = view.source_edit.textCursor()
+        cursor.setPosition(len("甲段。\n"), QTextCursor.MoveMode.KeepAnchor)
+        view.source_edit.setTextCursor(cursor)
+        view.source_edit.cut()
+        view.source_edit.moveCursor(QTextCursor.MoveOperation.End)
+        view.source_edit.paste()
+        view._recovery_path = tmp_path / "draft.json"
+        view._save_recovery_snapshot()
+        view._restore_recovery_draft(load_recovery(view._recovery_path))
+        assert strings.RECOVERY_UNPAIRED_NOTE in view.status_label.text()
+        view.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_pasted_source_flags_the_changed_line_and_translates_only_the_added_one(qapp) -> None:
+    async def scenario():
+        transport, view = await translated_view(THREE)
+        before = len(transport.sent)
+        QApplication.clipboard().setText("甲段。\r\n\r\n改过的段。\r\n\r\n丙段。\r\n\r\n丁段。")
+        view.paste_as("source")
+        view._translate()
+        await settle(view)
+        assert [item["text"] for item in transport.sent[before:]] == ["丁段。"]
+        assert "第 3 行：原文已改写" in view.status_label.text()
+        assert "第 1 行" not in view.status_label.text() and "第 5 行" not in view.status_label.text()
+        view.close()
+
+    asyncio.run(scenario())

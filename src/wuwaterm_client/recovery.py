@@ -5,8 +5,9 @@ JSON representation wrapped in a ``wuwaterm-recovery-v1`` envelope under
 ``%APPDATA%/WuwaTerm/recovery/draft.json`` (or an injected path).
 
 The envelope may also carry the session list of alignments edits invalidated
-(``alignment_invalidations``). It is session state, never part of the
-manuscript: the workfile inside the envelope holds only the kept alignments.
+(``alignment_invalidations``) and ``unpaired``, set when the workfile could not
+hold which translation belongs to which line. Both are session state, never part
+of the manuscript: the workfile inside holds only the kept alignments.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ class RecoveryState:
     dropped_conflicting_choices: int = 0
     error: str | None = None
     alignment_invalidations: tuple[dict[str, Any], ...] = ()
+    unpaired: bool = False
 
 
 def default_recovery_path(base_dir: Path | None = None) -> Path:
@@ -50,6 +52,7 @@ def save_recovery(
     *,
     source_path: Path | str | None = None,
     alignment_invalidations: Sequence[Mapping[str, Any]] = (),
+    unpaired: bool = False,
 ) -> None:
     """Atomically write ``payload`` (serialized as v1-v7 workfile) to ``path``,
     with the session list of invalidated alignments beside it."""
@@ -71,6 +74,8 @@ def save_recovery(
     invalidations = [dict(item) for item in alignment_invalidations if valid_invalidation(item)]
     if invalidations:
         envelope["alignment_invalidations"] = invalidations[-MAX_SESSION_INVALIDATIONS:]
+    if unpaired:
+        envelope["unpaired"] = True
     encoded = json.dumps(envelope, ensure_ascii=False, indent=2) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.tmp-{os.getpid()}")
@@ -121,6 +126,7 @@ def load_recovery(path: Path) -> RecoveryState:
             source_path=source_path if isinstance(source_path, str) else None,
             dropped_conflicting_choices=dropped,
             alignment_invalidations=invalidations,
+            unpaired=data.get("unpaired") is True,
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, manuscript.WorkfileError, ValueError, TypeError) as exc:
         return RecoveryState(status="corrupt", error=str(exc))

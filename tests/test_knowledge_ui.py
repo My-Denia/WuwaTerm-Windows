@@ -532,6 +532,33 @@ def test_interrupted_short_translation_discards_draft_and_allows_source_transfer
     view.close()
 
 
+def test_an_interrupted_short_translation_takes_only_the_source_to_the_manuscript(qapp) -> None:
+    source = "今汐。忌炎。"
+
+    def handler(request):
+        head = dict(start=0, end=3, core_start=0, core_end=3)
+        tail = dict(start=3, end=6, core_start=3, core_end=6)
+        return httpx.Response(200, content=(
+            ds.begin(2) + ds.frame("unit", **head)
+            + ds.frame("segment", **head, kind="llm", dictionary_miss=False, text="first half")
+            + ds.frame("unit", **tail) + ds.frame("error", code="internal", request_id="failed")))
+
+    client = _client(handler)
+    client._capabilities = frozenset({"document-translation-v1"})
+    view = TranslateView(client)
+    view.set_capabilities(client.capabilities)
+    view.input_edit.setPlainText(source)
+
+    async def run():
+        await view._run_translate(source, "en")
+        await client.aclose()
+
+    asyncio.run(run())
+    assert view.result_edit.toPlainText() == "first half"
+    assert view.manuscript_draft()[:2] == (source, "")
+    view.close()
+
+
 def test_stream_preview_cannot_replace_manual_edit(qapp, tmp_path) -> None:
     from wuwaterm_client.translation_memory import TranslationMemory
 

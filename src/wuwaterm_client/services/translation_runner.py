@@ -143,9 +143,15 @@ def _leaves_out(held: list[dict], rows: list[dict], target: str) -> bool:
     return False
 
 
+# The hints that say a line is still waiting.
+_WAITING_KINDS = ("blocked", "ambiguous", "mixed", "align")
+
+
 def _note(notices: Sequence[Notice]) -> str:
-    """Every hint of a press on one line; the first three in full."""
-    messages = list(dict.fromkeys(notice.message for notice in notices))
+    """Every hint of a press on one line; the first three in full, those about
+    a line still waiting ahead of the rest."""
+    ranked = sorted(notices, key=lambda notice: notice.kind not in _WAITING_KINDS)
+    messages = list(dict.fromkeys(notice.message for notice in ranked))
     more = len(messages) - 3
     return "".join(messages[:3]) + (strings.MANUSCRIPT_TRANSLATE_MORE_NOTICES.format(count=more) if more > 0 else "")
 
@@ -886,15 +892,6 @@ class TranslationRunner:
         if held is not None and not overstated and not _leaves_out(held, rows, p["target"]):
             return held, False  # still true, and possibly finer than the export
         return rows or held, False
-
-    def alignments_for_recovery(self) -> list[dict] | None:
-        """The alignment field for a crash draft: the held rows, unless they call
-        untranslated text translated. Only then is the export worth its cost."""
-        held = self._edits.payload["alignments"]
-        if held is None or not _overstates(
-                held, untranslated_spans(self._edits.ownership), self._edits.payload["source"]):
-            return held
-        return self.alignments_for_save()[0]
 
     async def _prepare(self, run: Translation, doc: DocumentText) -> dict:
         while True:

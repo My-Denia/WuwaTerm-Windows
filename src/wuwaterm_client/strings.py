@@ -192,7 +192,7 @@ ENTITY_PROFILES_DUPLICATE_NAME = "第 {index} 张与前面的人物同名（按�
 ENTITY_PROFILES_OVER_BUDGET = "人物档案合计 {used} 字符，超过上限 {limit}；请精简后再保存。"
 ENTITY_PROFILES_BACKEND_LEGACY = ("当前后端未启用人物档案背景（long-doc-ledger-v1）：档案仍随稿保存与恢复，"
                                  "但不会加入翻译提示。")
-ENTITY_PROFILES_BACKEND_READY = "当前后端支持人物档案背景（long-doc-ledger-v1），翻译时会随文档锚点发送。"
+ENTITY_PROFILES_BACKEND_READY = "当前后端支持人物档案背景（long-doc-ledger-v1），开启「沿用先例」翻译时会随稿件发送。"
 ENTITY_PROFILES_SAVED = "已更新人物档案（{count} 张）；可撤销，保存稿件后写入文件。"
 ENTITY_PROFILES_CLEARED = "已清空人物档案；可撤销。"
 MANUSCRIPT_SAVE_COMPATIBLE_COPY = "另存兼容副本"
@@ -819,6 +819,7 @@ MANUSCRIPT_TRANSLATE_CHANGED = "稿件或授权已更改，翻译已停止。已
 MANUSCRIPT_TRANSLATE_LEFT = "第 {line} 行起还没有译出，请再按一次“翻译”。"
 MANUSCRIPT_TRANSLATE_MORE_NOTICES = "另有 {count} 处需核对。"
 MANUSCRIPT_ALIGNMENT_NOT_SAVED = "重开后请核对对应位置。"
+RECOVERY_UNPAIRED_NOTE = "部分译文和原文的对应没能保留，请现在核对。"
 MANUSCRIPT_SHORTCUTS = "快捷键：F8 / Shift+F8 下一条/上一条，Ctrl+Enter 采纳，Ctrl+Shift+E 调整，Ctrl+Shift+I 忽略，Ctrl+Shift+R 检查译文，Ctrl+Shift+T 翻译；按 F1 查看全部快捷键。"
 
 
@@ -1632,7 +1633,7 @@ PROMPT_REFS_INCLUDE_TOOLTIP = (
 USER_MEMORY_SEND_TOGGLE = "发送个人参考"
 USER_MEMORY_SEND_TOOLTIP = (
     "仅在你显式开启后，命中的「我的术语」条目（含备注）与已确认的翻译记忆句对才会随翻译请求发送到你配置的模型端点（直连）或 API 服务端（远程），"
-    "作为只读翻译风格参考；服务端未声明 user-memory-context-v1 时不会发送。文档锚点只取自当前稿件本身，另随语境传输开关。"
+    "作为只读翻译风格参考；服务端未声明 user-memory-context-v1 时不会发送。翻译稿件时，整篇原文和已有译文会发给所选的 Core，与这个开关无关。"
 )
 SETTINGS_USER_MEMORY_SEND_NOTE = (
     "默认关闭。开启后，翻译时命中的「我的术语」条目（含备注）与已确认翻译记忆句对会发送到你配置的模型端点或 API 服务端，作为只读参考；"

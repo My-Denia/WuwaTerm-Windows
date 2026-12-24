@@ -8,8 +8,11 @@ dependencies.
 from __future__ import annotations
 
 import copy
+import difflib
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
+from itertools import accumulate
 from typing import Any
 
 from .. import markdown_report as mdr
@@ -116,6 +119,66 @@ def _text_steps(
         steps.append((current, following, {"start": start, "old_end": old_end, "new_end": start + new_length}))
         current = following
     return steps if current == after else None
+
+
+_BREAK = re.compile(r"(\r\n|\r|\n)")
+
+
+def _line_splices(old: str, new: str) -> list[tuple[int, int, str]]:
+    """``(start, end, replacement)`` turning ``old`` into ``new`` a run of changed
+    lines at a time, last first, so a line that stayed keeps its owners. Lines
+    are compared without their breaks, which may be of either kind."""
+    a, b = _BREAK.split(old), _BREAK.split(new)  # line, break, line, ..., line
+    x, y = a[::2], b[::2]
+    at, bt = ([0, *accumulate(map(len, parts))] for parts in (a, b))
+    splices = []
+
+    def keep(n: int, m: int) -> None:
+        """Line ``n`` stays as line ``m``: only its break may differ."""
+        if n < len(x) - 1 and m < len(y) - 1 and a[2 * n + 1] != b[2 * m + 1]:
+            # The smallest change, so the break stays one break while applied.
+            start, end, length = compute_minimal_splice(a[2 * n + 1], b[2 * m + 1])
+            splices.append((at[2 * n + 1] + start, at[2 * n + 1] + end, b[2 * m + 1][start:start + length]))
+
+    for tag, i, j, k, m in difflib.SequenceMatcher(None, x, y).get_opcodes():
+        if tag == "equal":
+            for n, o in zip(range(i, j), range(k, m)):
+                keep(n, o)
+        elif tag == "replace":
+            splices.append((at[2 * i], at[2 * j - 1], new[bt[2 * k]:bt[2 * m - 1]]))
+            keep(j - 1, m - 1)
+        elif tag == "delete":
+            if j < len(x):
+                splices.append((at[2 * i], at[2 * j], ""))
+            else:  # the last lines, with the break before them
+                splices.append((at[2 * i - 1] if i else 0, len(old), ""))
+        elif i < len(x):  # lines inserted before one that stays
+            splices.append((at[2 * i], at[2 * i], new[bt[2 * k]:bt[2 * m]]))
+        else:  # lines added after the last one
+            splices.append((len(old), len(old), new[bt[2 * k - 1] if k else 0:]))
+    return splices[::-1]
+
+
+def _splices(
+    side: str, before: str, after: str, splice: Mapping[str, int] | None,
+) -> list[tuple[int, int, str]]:
+    """One step of one side as ownership edits, last first; ``splice`` is None
+    when the whole side was written. Source written over whole lines is compared
+    line by line: a shared "。" must not pass a new sentence off as the old one,
+    nor an untouched line count as rewritten. An edit inside a line stays as
+    typed, so a paragraph added with it is still translated."""
+    if splice is None:
+        if side == "source":
+            return _line_splices(before, after)
+        start, end, length = compute_minimal_splice(before, after)
+        return [(start, end, after[start:start + length])]
+    start, end, new_end = splice["start"], splice["old_end"], splice["new_end"]
+    removed, inserted = before[start:end], after[start:new_end]
+    whole = ((start == 0 or before[start - 1] in "\r\n")
+             and (end == len(before) or before[end] in "\r\n" or before[end - 1] in "\r\n"))
+    if side != "source" or not (removed and inserted and whole):
+        return [(start, end, inserted)]
+    return [(start + a, start + b, text) for a, b, text in _line_splices(removed, inserted)]
 
 
 def _compose(span: tuple[int, int, int] | None, start: int, old_end: int, new_length: int) -> tuple[int, int, int]:
@@ -267,14 +330,9 @@ class DocumentEditStore:
             old, new = before[side], after[side]
             if old == new:
                 continue
-            steps = _text_steps(side, old, new, edits)
-            if steps is None:
-                start, end, length = compute_minimal_splice(old, new)
-                held = edit_ownership(held, side, start, end, new[start:start + length])
-                continue
-            for _, following, splice in steps:
-                held = edit_ownership(held, side, splice["start"], splice["old_end"],
-                                      following[splice["start"]:splice["new_end"]])
+            for current, following, splice in _text_steps(side, old, new, edits) or [(old, new, None)]:
+                for start, end, text in _splices(side, current, following, splice):
+                    held = edit_ownership(held, side, start, end, text)
         self.ownership = held
 
     # -- snapshots & normalization ------------------------------------------

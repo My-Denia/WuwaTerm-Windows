@@ -3596,7 +3596,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._refresh_subtitle_qa()
         self._set_review_state("history" if payload["history"] else "none")
         self._show_segment_term_report()
-        self.status_label.setText(v6_notice or strings.RECOVERY_RESTORED_STATUS)
+        self.status_label.setText((v6_notice or strings.RECOVERY_RESTORED_STATUS)
+                                  + (strings.RECOVERY_UNPAIRED_NOTE if state.unpaired else ""))
         self._update_controls()
         self._save_recovery_snapshot()
 
@@ -3628,11 +3629,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._recovery_timer.stop()
         if self.document_dirty and self._has_recovery_content(self._payload):
             try:
-                alignments = self._controller.translator.alignments_for_recovery()
+                # As saving would write it: restoring reads it back the same way.
+                alignments, unpaired = self._controller.translator.alignments_for_save()
                 snapshot = prepare_recovery_snapshot({**self._payload, "alignments": alignments},
                                                      self._controller.semantic_texts)
                 save_recovery(self._recovery_path, snapshot, source_path=self._path,
-                              alignment_invalidations=self._controller.alignment_invalidations)
+                              alignment_invalidations=self._controller.alignment_invalidations,
+                              unpaired=unpaired)
             except (OSError, WorkfileError):
                 pass
 

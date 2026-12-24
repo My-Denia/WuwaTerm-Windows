@@ -860,9 +860,6 @@ class TranslateView(QWidget):
         self._show_preview(None)
         presentation = presentation_for(exc.code)
         self.result_edit.setPlainText(self._partial.text())
-        if self._partial.done:
-            self._completed_source = self.input_edit.toPlainText()
-            self._completed_direction = self._partial.direction
         self.kind_badge.setVisible(False)
         self.miss_badge.setVisible(False)
         self.miss_note.clear()
