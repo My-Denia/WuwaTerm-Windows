@@ -1049,10 +1049,13 @@ class TranslationPreview(QPlainTextEdit):
     def linked_pane_scrolled(self, bar):
         """The reader scrolled a pane that scroll sync ties to the editor underneath."""
         self._user_scrolled(bar)
-        QTimer.singleShot(0, self._show_editor_place)  # sync moves the editor after this signal
+        before = self.editor.verticalScrollBar().value()  # sync moves the editor after this signal
+        QTimer.singleShot(0, self, lambda: self._show_editor_place(before))
 
-    def _show_editor_place(self):
-        if self.isHidden():
+    def _show_editor_place(self, before):
+        # Nothing to show when sync moved nothing: an empty editor under a blank
+        # translation, a wheel step past the end, an open composition.
+        if self.isHidden() or self.editor.verticalScrollBar().value() == before:
             return
         top = top_position(self.editor) or 0
         if top > self._span.selectionStart() - len(self._prefix):
