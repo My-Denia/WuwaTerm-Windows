@@ -12,7 +12,9 @@ import json
 
 import httpx
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QTextCursor
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from wuwaterm_client import strings
@@ -880,7 +882,7 @@ def test_batch_fill_keeps_the_reading_place_between_drafts(qapp, scrolled: str) 
         async def __aiter__(self):
             span = {"index": 0, "start": 0, "end": self.length}
             await self.draft.wait()
-            yield f"event: draft\ndata: {json.dumps({**span, 'text': 'Drafting'})}\n\n".encode()
+            yield f"event: draft\ndata: {json.dumps({**span, 'text': self.text})}\n\n".encode()
             self.drafted.set()
             await self.land.wait()
             done = {"text": self.text, "kind": "llm", "direction": "en", "dictionary_miss": False, "request_id": "r"}
@@ -914,7 +916,7 @@ def test_batch_fill_keeps_the_reading_place_between_drafts(qapp, scrolled: str) 
     def draft_on_screen():
         highlight, = view.preview.extraSelections()
         cursor = view.preview.textCursor()
-        cursor.setPosition(highlight.cursor.selectionStart())
+        cursor.setPosition(highlight.cursor.selectionEnd())
         return view.preview.viewport().rect().contains(view.preview.cursorRect(cursor).center())
 
     async def next_request():
@@ -1018,6 +1020,9 @@ def test_a_blank_translation_keeps_the_reading_line_when_it_is_written(qapp, end
         await events()
         # In the second finished piece: more than a page of written text follows it.
         scroll_to_position(view.preview, view.preview.toPlainText().index("w1.50 "))
+        bar = view.preview.verticalScrollBar()
+        bar.setSliderPosition(bar.value() - 1)
+        bar.setSliderPosition(bar.value() + 1)
         await events()
         reading, source = top_text(view.preview), view.source_edit.verticalScrollBar().value()
         if ending == "pause":
@@ -1036,4 +1041,43 @@ def test_a_blank_translation_keeps_the_reading_line_when_it_is_written(qapp, end
         asyncio.run(run())
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+@pytest.mark.parametrize("keys_in", ["translation", "source"])  # sync is on for the source
+def test_a_growing_draft_stays_on_screen_until_the_reader_pages_away(qapp, keys_in: str) -> None:
+    lines = "".join(f"paragraph {i} of the manuscript.\n" for i in range(200))
+    view = make_view(Transport(), source=lines, target=lines)
+    view.resize(900, 600)
+    view.show()
+    preview = view.preview
+    start = lines.index("paragraph 100 ")
+
+    def grow(count):
+        preview.display("".join(f"draft {i}\n" for i in range(count)), start, start + 10)
+        qapp.processEvents()
+
+    def last_line_on_screen():
+        highlight, = preview.extraSelections()
+        cursor = preview.textCursor()
+        cursor.setPosition(highlight.cursor.selectionEnd())
+        return preview.viewport().rect().contains(preview.cursorRect(cursor).center())
+
+    try:
+        qapp.processEvents()
+        grow(2)
+        grow(80)
+        assert last_line_on_screen()
+        pane = view.source_edit
+        if keys_in == "translation":
+            preview._hide()  # between two drafts of a run the reader is in the editor itself
+            pane = view.target_edit
+        QTest.keyClick(pane, Qt.Key.Key_PageUp if pane.textCursor().position() else Qt.Key.Key_PageDown)
+        qapp.processEvents()
+        grow(80)
+        reading = preview.verticalScrollBar().value()
+        grow(120)
+        assert preview.verticalScrollBar().value() == reading
+        assert not last_line_on_screen()
+    finally:
         view.close()

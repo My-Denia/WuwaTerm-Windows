@@ -1021,9 +1021,20 @@ class TranslationPreview(QPlainTextEdit):
             lambda _action: self._user_scrolled(editor.verticalScrollBar()))
         self.hide()
 
+    def link_pane(self, pane, synced):
+        """Scrolling ``pane`` chooses the place too, while ``synced()`` ties it to the editor."""
+        self._synced = synced
+        pane.installEventFilter(self)
+        pane.verticalScrollBar().actionTriggered.connect(
+            lambda _action: synced() and self.linked_pane_scrolled(pane.verticalScrollBar()))
+
     def eventFilter(self, obj, event):
         if obj is self.editor and event.type() == QEvent.Type.Resize:
             self.setGeometry(obj.rect())
+        elif event.type() == QEvent.Type.KeyPress:
+            # Paging and arrow keys scroll an editable pane without actionTriggered.
+            places = obj.verticalScrollBar().value(), self.editor.verticalScrollBar().value()
+            QTimer.singleShot(0, self, lambda: self._scrolled_by_key(obj, *places))
         elif (event.type() == QEvent.Type.MouseButtonPress and obj is self.editor.viewport()
               and not self.editor.document().isEmpty()):
             self._dismissed = True  # The user returned to the editor between two drafts.
@@ -1051,6 +1062,16 @@ class TranslationPreview(QPlainTextEdit):
         self._user_scrolled(bar)
         before = self.editor.verticalScrollBar().value()  # sync moves the editor after this signal
         QTimer.singleShot(0, self, lambda: self._show_editor_place(before))
+
+    def _scrolled_by_key(self, pane, before, editor_before):
+        bar = pane.verticalScrollBar()
+        if bar.value() == before:
+            return
+        if pane is self.editor:
+            self._user_scrolled(bar)
+        elif self._synced():
+            self._user_scrolled(bar)
+            self._show_editor_place(editor_before)
 
     def _show_editor_place(self, before):
         # Nothing to show when sync moved nothing: an empty editor under a blank
@@ -1110,12 +1131,17 @@ class TranslationPreview(QPlainTextEdit):
             cursor.setPosition(draft_start)
             self.setTextCursor(cursor)
             self.centerCursor()
-            # At the end of the document the scroll range grows a moment later.
-            QTimer.singleShot(0, self.ensureCursorVisible)
         elif first:
             scroll_to_position(self, top.position())
         else:
             self.verticalScrollBar().setValue(scroll)
+        if self._follow:
+            # Keep the line being written on screen as the draft grows.
+            cursor = self.textCursor()
+            cursor.setPosition(self._span.selectionEnd())
+            self.setTextCursor(cursor)
+            # At the end of the document the scroll range grows a moment later.
+            QTimer.singleShot(0, self.ensureCursorVisible)
 
     def write_through(self, write) -> None:
         """Hide the draft while ``write`` puts the checked text into the editor,
