@@ -43,7 +43,7 @@ from ..config import MAX_PANEL_WIDTH, MIN_PANEL_WIDTH
 from ..errors import ClientError
 from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
-from ..document.ownership import Document, translation_of
+from ..document.ownership import Document, translations_of
 from ..document.state import decode, encode
 from ..document_controller import (
     DOCUMENT_REVIEW_LIMIT as _DOCUMENT_REVIEW_LIMIT, Translation as _Translation,
@@ -6002,14 +6002,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         unmatched = len(classified) - fresh - stale
         skipped = len(classes) - len(classified)
         self._tm_fill_plan = []
-        for item, pair in zip(classes, pairs):
-            if item is None or item.status != tm.TM_STATUS_CONTEXT_EXACT_FRESH:
-                continue
-            # Only a segment with no translation at all: filling one that has
-            # text would replace somebody's work without them choosing it.
-            if (pair.target.core_end > pair.target.core_start
-                    or translation_of(self._controller.edits.ownership,
-                                      pair.source.core_start, pair.source.core_end) != ()):
+        # Only a segment with no translation at all: filling one that has
+        # text would replace somebody's work without them choosing it.
+        bare = [(item, pair) for item, pair in zip(classes, pairs)
+                if item is not None and item.status == tm.TM_STATUS_CONTEXT_EXACT_FRESH
+                and pair.target.core_end <= pair.target.core_start]
+        held = translations_of(self._controller.edits.ownership,
+                               [(pair.source.core_start, pair.source.core_end) for _, pair in bare])
+        for (item, pair), translation in zip(bare, held):
+            if translation != ():
                 continue
             text = item.match.entry.target_text if item.match is not None else ""
             if text.strip():
