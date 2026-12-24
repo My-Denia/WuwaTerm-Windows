@@ -1085,6 +1085,10 @@ def test_a_recovered_draft_says_when_the_pairing_could_not_be_kept(qapp, tmp_pat
         view._save_recovery_snapshot()
         view._restore_recovery_draft(load_recovery(view._recovery_path))
         assert strings.RECOVERY_UNPAIRED_NOTE in view.status_label.text()
+        view.target_edit.moveCursor(QTextCursor.MoveOperation.End)
+        view.target_edit.insertPlainText("改")
+        view._save_recovery_snapshot()  # a second crash must still be told
+        assert load_recovery(view._recovery_path).unpaired
         view.close()
 
     asyncio.run(scenario())

@@ -279,6 +279,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._tm_timer.setInterval(300)
         self._tm_timer.timeout.connect(self._refresh_tm_panel)
         self._recovery_pending = False
+        # A restored draft whose pairing was lost says so again until it is saved or left.
+        self._recovered_unpaired = False
         self._recovery_timer = QTimer(self)
         self._recovery_timer.setSingleShot(True)
         self._recovery_timer.setInterval(1500)
@@ -3599,6 +3601,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.status_label.setText((v6_notice or strings.RECOVERY_RESTORED_STATUS)
                                   + (strings.RECOVERY_UNPAIRED_NOTE if state.unpaired else ""))
         self._update_controls()
+        self._recovered_unpaired = state.unpaired
         self._save_recovery_snapshot()
 
     def _discard_recovery_draft(self) -> None:
@@ -3608,6 +3611,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.recovery_banner.clear()
 
     def _clear_recovery_draft(self) -> None:
+        self._recovered_unpaired = False
         if self._recovery_path is not None:
             clear_recovery(self._recovery_path)
 
@@ -3635,7 +3639,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                                                      self._controller.semantic_texts)
                 save_recovery(self._recovery_path, snapshot, source_path=self._path,
                               alignment_invalidations=self._controller.alignment_invalidations,
-                              unpaired=unpaired)
+                              unpaired=unpaired or self._recovered_unpaired)
             except (OSError, WorkfileError):
                 pass
 
