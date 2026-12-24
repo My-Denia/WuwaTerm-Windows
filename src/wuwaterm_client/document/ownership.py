@@ -736,12 +736,13 @@ def _export(doc):
     if any(id(row) in merged and even(*row) and len(_rows(s[row[0]:row[1]])) > 1 for row in rows):
         return None
 
-    # A row of equal line counts reads as its lines in order, so cut it there:
-    # one long unit still saves, and the joining below puts back what fits a row.
+    # A row too long for the file that has equal line counts reads as its lines
+    # in order, so cut it there; the joining below puts back what fits. A row that
+    # fits stays whole: its ends are what reopening calls one translated stretch.
     lines = []
     for row in rows:
         a, b, x, y = row
-        if x is None or id(row) in merged or not even(*row):
+        if x is None or id(row) in merged or max(b - a, y - x) <= _MAX_ROW or not even(*row):
             lines.append(row)
         else:
             lines.extend([a + i, a + j, x + k, x + m] for (i, j), (k, m) in zip(_rows(s[a:b]), _rows(t[x:y])))
