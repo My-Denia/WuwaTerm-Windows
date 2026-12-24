@@ -1885,3 +1885,48 @@ def test_a_user_request_restarts_an_exited_core_once_and_background_reads_do_not
         assert len(launches) == 1
 
     asyncio.run(exercise())
+
+
+def test_status_refresh_is_not_offered_while_the_core_is_down(qapp, tmp_path, managed_core):
+    from PySide6.QtWidgets import QPushButton
+
+    feed = _make_bootstrap(tmp_path)
+    window = MainWindow(ClientConfig(), dictionary_bootstrap=feed)
+    status = window.status_view
+    meta = MetaResult("1", "v1", None, None, None, 1, False, "test")
+
+    async def start(**kwargs):
+        managed_core.running = True
+
+    async def refresh():
+        status.refresh_meta(silent=False)
+        await status._task
+
+    async def exercise():
+        managed_core.start = start
+        managed_core.data_status = _READY
+        managed_core.client.get_meta.return_value = meta
+        managed_core.client.get_capabilities.return_value = frozenset()
+        feed.publish(_READY)
+        await refresh()
+
+        # The process has died but the client has not noticed yet.
+        managed_core.client.get_meta.side_effect = ClientError(ERROR_CORE_DISCONNECTED)
+        await refresh()
+        assert status._banner.is_showing()
+        managed_core.running = False
+        window.api_client._offline()
+
+        assert not status.refresh_button.isEnabled()
+        assert not status._banner.is_showing()
+        entry = status._empty_card._action_host.findChildren(QPushButton)
+        assert [button.text() for button in entry] == [strings.ACTION_OPEN_DICTIONARY_SETTINGS]
+
+        managed_core.client.get_meta.side_effect = None
+        await window.api_client.get_capabilities()
+        assert status.refresh_button.isEnabled()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        window.close()
