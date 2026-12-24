@@ -1176,6 +1176,37 @@ def test_typing_where_a_unit_is_about_to_be_written_keeps_the_rest_of_its_answer
     asyncio.run(scenario())
 
 
+def test_scrolling_a_half_translated_manuscript_keeps_the_two_sides_on_the_same_paragraph(qapp) -> None:
+    async def scenario():
+        source = "\n\n".join(f"第{i}段。" + "风从山谷吹来。" * 28 for i in range(1, 37))  # several units
+        transport = Transport(fail={2: failure()})
+        view = make_view(transport, source=source)
+        view.resize(1000, 400)
+        view.show()
+        view._translate()
+        await settle(view)
+        done = view._payload["target"].count("段。")
+        assert 3 < done < 30
+
+        def top(editor) -> int:  # the paragraph at the top of an editor
+            return editor.toPlainText()[: editor.raw_offset_at_top() + 1].count("第")
+
+        def show(editor, paragraph: int) -> None:
+            editor.scroll_to_raw_offset(editor.toPlainText().index(f"第{paragraph}段"))
+            QApplication.processEvents()
+
+        bar = view.target_edit.verticalScrollBar()
+        for value in (bar.maximum(), bar.maximum() - 1, bar.maximum() // 2, 1):  # scrolling back up
+            bar.setValue(value)
+            QApplication.processEvents()
+            assert top(view.source_edit) == top(view.target_edit) <= done
+        show(view.source_edit, 2)
+        assert top(view.target_edit) == 2
+        view.close()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("pasted", ["New one.\nNew two. ", "New one. New two. "])
 def test_sentences_pasted_across_two_lines_are_translated_again(qapp, pasted) -> None:
     async def scenario():

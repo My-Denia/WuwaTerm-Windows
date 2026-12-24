@@ -951,6 +951,33 @@ def untranslated(doc: Document) -> bool:
     return bool(_replaceable(doc, _changed(doc, translated)))
 
 
+def partial_correspondence(doc: Document) -> list[tuple[int, int]] | None:
+    """While some source has no translation: (source, target) offsets where each
+    translated stretch starts and ends, never going back. None otherwise."""
+    def stretches(parts):
+        lists = {}  # a list shared by thousands of lines is read once
+        for a, b, p in _ranges(parts):
+            if p.owners:
+                lists.setdefault(id(p.owners), [p.owners, a, b])[2] = b
+        spans = {}
+        for owners, a, b in lists.values():
+            for k in owners:
+                x, y = spans.get(k, (a, b))
+                spans[k] = min(x, a), max(y, b)
+        return spans
+
+    translated = _keys(doc.tgt)
+    if all(not translated.isdisjoint(p.owners) for _, _, p in _ranges(doc.src)):
+        return None
+    source, target = stretches(doc.src), stretches(doc.tgt)
+    points = [(0, 0)]
+    for (a, b), (x, y) in sorted((source[k], target[k]) for k in source.keys() & target.keys()):
+        for s, t in ((a, x), (b, y)):
+            if s >= points[-1][0] and t >= points[-1][1]:  # a moved line gives none
+                points.append((s, t))
+    return points
+
+
 def translation_of(doc: Document, a, b):
     """(x, y) holding the translation of exactly source [a, b), () when it has
     none, or None when [a, b) cuts a pair or other text sits inside that span:
