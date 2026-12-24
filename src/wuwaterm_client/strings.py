@@ -816,6 +816,7 @@ RECOVERY_DISCARD_BUTTON = "丢弃"
 RECOVERY_NEXT_BUTTON = "下一份"
 RECOVERY_OTHER_DRAFTS_NOTE = "（另有 {count} 份草稿。这一份开头是「{start}」）"
 RECOVERY_OTHER_DRAFTS_COUNT_NOTE = "（另有 {count} 份草稿）"
+RECOVERY_ANOTHER_DRAFT_NOTE = "（这是另一份，开头是「{start}」）"
 RECOVERY_RESTORED_STATUS = "已恢复上次未保存的草稿。请检查后再保存或继续处理。"
 MANUSCRIPT_TRANSLATE_ONLY_BLANK = "只翻译空白的译文或尚未翻译的段落，不会覆盖已有译文。"
 MANUSCRIPT_TRANSLATE_WHOLE_PARAGRAPHS = (

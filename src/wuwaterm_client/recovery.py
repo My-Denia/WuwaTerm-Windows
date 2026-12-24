@@ -78,6 +78,23 @@ def claim_draft(path: Path) -> Any:
     return None
 
 
+def _sweep(folder: Path) -> None:
+    """Remove what killed windows left that is no draft: a lock with none beside
+    it, and a half-written file. A live window's are left alone."""
+    for left in (*folder.glob("draft*.json.lock"), *folder.glob(".draft*.json.tmp-*")):
+        is_lock = left.suffix == ".lock"
+        draft = folder / (left.stem if is_lock else left.stem[1:])
+        if is_lock and draft.exists():
+            continue
+        lock = claim_draft(draft)
+        if lock is None:
+            continue
+        if not is_lock:
+            with contextlib.suppress(OSError):
+                left.unlink()
+        lock.unlock()  # which removes the lock file
+
+
 def _other_drafts(own: Path) -> list[Path]:
     """The drafts beside ``own`` that are not it, the newest first."""
     found = []
@@ -115,6 +132,7 @@ def offer_draft(own: Path, worth: Callable[[dict[str, Any]], bool],
                 after: Path | None = None) -> DraftOffer | None:
     """The newest draft beside ``own`` that no window holds, or the one
     following ``after``; one that reads but is not ``worth`` offering is passed."""
+    _sweep(own.parent)
     found = _other_drafts(own)
     if after in found:
         at = found.index(after) + 1

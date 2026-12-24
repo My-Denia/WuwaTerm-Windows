@@ -263,7 +263,7 @@ def test_every_draft_left_behind_can_be_had_back(tmp_path, monkeypatch, qapp) ->
     view._drafts.wait()
     assert view._payload["source"] == old and not (folder / "draft.json").exists()
     assert _on_disk(folder) == sorted([old, gone]) and gone not in view._payload["source"]
-    assert view.recovery_banner.is_showing()
+    assert "这是另一份" in view.recovery_banner.message_text and gone in view.recovery_banner.message_text
 
     # Replacing what was just restored asks first.
     monkeypatch.setattr(view, "confirm_discard", lambda: False)
@@ -292,3 +292,15 @@ def test_restoring_over_an_open_file_leaves_that_file_alone(tmp_path, monkeypatc
     assert asked and view._payload["source"] == "草稿。" and view._path is None
     assert opened.read_bytes() == before
     view.cancel_background_work(clear_recovery_draft=True)
+
+
+def test_only_drafts_are_left_of_killed_windows(tmp_path) -> None:
+    folder = tmp_path / "recovery"
+    live = recovery.claim_draft(folder / "draft-live.json")  # makes draft-live.json.lock
+    for name in (".draft-live.json.tmp-2", "draft-gone.json.lock", ".draft-gone.json.tmp-1", ".draft.json.tmp-3"):
+        (folder / name).write_text("", encoding="utf-8")
+
+    assert recovery.offer_draft(folder / "draft-own.json", bool) is None
+
+    assert sorted(path.name for path in folder.iterdir()) == [".draft-live.json.tmp-2", "draft-live.json.lock"]
+    live.unlock()

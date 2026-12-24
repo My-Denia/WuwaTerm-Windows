@@ -3568,8 +3568,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _has_recovery_content(payload: dict) -> bool:
         return has_recovery_content(payload)
 
-    def _offer_recovery_draft(self, after: Path | None = None) -> None:
-        """Offer a draft whose window is gone, the next one after ``after``."""
+    def _offer_recovery_draft(self, after: Path | None = None, *, again: bool = False) -> None:
+        """Offer a draft whose window is gone, the next one after ``after``.
+        ``again``: one was just dealt with, so say which this one is."""
         self._release_offer()
         self.recovery_banner.clear()
         if self._recovery_path is None:
@@ -3594,13 +3595,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                        discard]
         else:
             message, severity, actions = strings.RECOVERY_DRAFT_CORRUPT_BANNER, SEVERITY_WARN, [discard]
+        payload = state.payload or {}
+        start = (payload.get("source") or payload.get("target") or "").strip().partition("\n")[0][:20]
         if offer.others:
-            payload = state.payload or {}
-            start = (payload.get("source") or payload.get("target") or "").strip().partition("\n")[0][:20]
             note = strings.RECOVERY_OTHER_DRAFTS_NOTE if start else strings.RECOVERY_OTHER_DRAFTS_COUNT_NOTE
             message += note.format(count=offer.others, start=start)
             actions.append((strings.RECOVERY_NEXT_BUTTON,
                             lambda path=offer.path: self._offer_recovery_draft(path)))
+        elif again and start:
+            message += strings.RECOVERY_ANOTHER_DRAFT_NOTE.format(start=start)
         self.recovery_banner.show_message(message, severity, actions=actions, closable=True)
 
     def _release_offer(self) -> None:
@@ -3644,13 +3647,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._offer.move_to(self._recovery_path)
             self._offer = None
         self._save_recovery_snapshot()
-        self._offer_recovery_draft()  # the next one, if there is one
+        self._offer_recovery_draft(again=True)  # the next one, if there is one
 
     def _discard_recovery_draft(self) -> None:
         if self._offer is not None:
             self._offer.discard()
             self._offer = None
-        self._offer_recovery_draft()
+        self._offer_recovery_draft(again=True)
 
     def _hold_draft(self) -> None:
         if self._draft_lock is None:
