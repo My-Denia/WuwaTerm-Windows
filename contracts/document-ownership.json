@@ -180,7 +180,7 @@
     "target": "a\nb\nc",
     "units": [{"start": 0, "end": 1, "left": 0, "right": 1, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 2, "end": 3, "left": 2, "right": 3, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}, {"start": 4, "end": 5, "left": 4, "right": 5, "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}],
     "edits": [{"side": "source", "start": 0, "end": 5, "text": "0\n1\n2\n3\n4\n5\n6\n7\n8\n9"}],
-    "expected": {"source": "0\n1\n2\n3\n4\n5\n6\n7\n8\n9", "target": "a\nb\nc", "pending": [], "notices": [{"kind": "rewrite", "first": 1, "last": 10}, {"kind": "mismatch", "first": 1, "last": 10}], "done": [{"start": 0, "end": 19, "origin": "human", "target": "a\nb\nc", "baseline": "a\nb\nc", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
+    "expected": {"source": "0\n1\n2\n3\n4\n5\n6\n7\n8\n9", "target": "a\nb\nc", "pending": [], "notices": [{"kind": "rewrite", "first": 1, "last": 10}], "done": [{"start": 0, "end": 19, "origin": "human", "target": "a\nb\nc", "baseline": "a\nb\nc", "refs": [{"kind": "locked_term", "source": "A", "target": "a"}]}]}
   },
   {
     "name": "unequal-unit",

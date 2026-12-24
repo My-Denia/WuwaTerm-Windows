@@ -858,6 +858,12 @@ def _plan(doc):
         pending.append(Slot(max(line, done[-1]["end"] if done else prev.end) if prev else 0,
                             b if nxt else len(s), at, (prev.end, prev.right) if prev else None,
                             (nxt.start, nxt.left) if nxt else None))
+    # Lines already called rewritten need no second sentence about their counts.
+    covered = sorted((n.first, n.last) for n in notices if n.kind == "rewrite")
+    def said(n):
+        i = bisect_left(covered, (n.first + 1,)) - 1
+        return i >= 0 and n.last <= covered[i][1]
+    notices[:] = [n for n in notices if n.kind != "mismatch" or not said(n)]
     if patches:
         spans = sorted((a, b) for a, b, _ in translations)
         if any(b > c for (_, b), (c, _) in zip(spans, spans[1:])):
