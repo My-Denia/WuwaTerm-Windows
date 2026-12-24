@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from .. import knowledge, strings
+from .. import gc_pause, knowledge, strings
 from .. import semantic_session as sessions
 from .. import translation_memory as tm
 from ..document.alignment_state import AlignmentState
@@ -253,7 +253,8 @@ class TranslationRunner:
         if ownership.uncertain:
             return False
         if self._remainder[0] is not ownership:  # asked twice a keystroke; a Document never changes
-            self._remainder = (ownership, untranslated(ownership))
+            with gc_pause.paused():  # what it reads dies with it, yet would start a full collection
+                self._remainder = (ownership, untranslated(ownership))
         return self._remainder[1]
 
     def withdraw_translation_offer(self) -> str | None:

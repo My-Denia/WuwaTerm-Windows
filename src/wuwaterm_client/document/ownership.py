@@ -220,11 +220,12 @@ class _Run:
 
 class Parts:
     """Pieces kept in blocks: an edit rebuilds the blocks it touches and shares the rest."""
-    __slots__ = ("runs", "size")
+    __slots__ = ("runs", "size", "changed")
 
     def __init__(self, runs=()):
         self.runs = runs
         self.size = sum([run.size for run in runs])
+        self.changed = None  # of the source side, once untranslated() has read it
 
     @classmethod
     def of(cls, items):
@@ -697,9 +698,10 @@ def _changed(doc, translated):
                 found.setdefault(k, []).append(stretches)
     read, groups, odd = {}, [], set()
     for k, on in found.items():
-        a, b = min(x[0][0] for x in on), max(x[-1][1] for x in on)
+        one = len(on) == 1 and len(on[0]) == 1  # a stretch of its own, the usual case
+        a, b = on[0][0] if one else (min(x[0][0] for x in on), max(x[-1][1] for x in on))
         groups.append((a, b, k))
-        if len(on) == 1 and len(on[0]) == 1 and s.startswith(k.source, a) and b - a == len(k.source):
+        if one and b - a == len(k.source) and s.startswith(k.source, a):
             continue
         for x in on:  # a list shared by thousands of owners is read once
             if id(x) not in read:
@@ -948,7 +950,11 @@ def untranslated(doc: Document) -> bool:
     translated = _keys(doc.tgt)
     if not _keys(doc.src) <= translated:
         return True
-    return bool(_replaceable(doc, _changed(doc, translated)))
+    # Every owner of the source is translated here, so what changed follows from
+    # the source alone: typing in the translation does not read it all again.
+    if doc.src.changed is None:
+        doc.src.changed = _changed(doc, translated)
+    return bool(_replaceable(doc, doc.src.changed))
 
 
 def partial_correspondence(doc: Document) -> list[tuple[int, int]] | None:
@@ -991,53 +997,71 @@ def translations_of(doc: Document, spans):
 
     Lines written over one translated unit that do not pair off with what they
     replaced stay its translation, but may hold a paragraph added beside it: while
-    they span a line break, no span with that unit is replaced."""
+    they span a line break, no span with that unit is replaced.
+
+    Only blocks holding an owner found in a span are read through: a keystroke
+    asks about a line or two of a long manuscript."""
     starts, ends = [a for a, _ in spans], [b for _, b in spans]
+    wanted, pos = set(), 0  # at least every owner found in a span
+    for run in doc.src.runs:
+        if bisect_right(ends, pos) < bisect_left(starts, pos + run.size):
+            wanted |= run.keys
+        pos += run.size
     home, inside = {}, [{} for _ in spans]  # owner -> its one span, -1 when it has more than that
     pos, done = 0, set()
-    for p in doc.src:
-        end = pos + len(p.text)
-        first, last = bisect_right(ends, pos), bisect_left(starts, end)
-        at = -1
-        if last - first == 1:
-            a, b = spans[first]
-            # A boundary inside a piece cuts that pair too.
-            if not (p.text[:max(0, a - pos)].strip() or p.text[b - pos:].strip()):
-                at = first
-        for i in range(first, last):
-            if (id(p.owners), i) not in done:
-                done.add((id(p.owners), i))
-                inside[i].update(dict.fromkeys(p.owners))
-        if (id(p.owners), at, "home") not in done:
-            done.add((id(p.owners), at, "home"))
-            for k in p.owners:
-                if home.setdefault(k, at) != at:
-                    home[k] = -1
-        pos = end
+    for run in doc.src.runs:
+        if wanted.isdisjoint(run.keys):
+            pos += run.size
+            continue
+        for p in run.items:
+            end = pos + len(p.text)
+            first, last = bisect_right(ends, pos), bisect_left(starts, end)
+            at = -1
+            if last - first == 1:
+                a, b = spans[first]
+                # A boundary inside a piece cuts that pair too.
+                if not (p.text[:max(0, a - pos)].strip() or p.text[b - pos:].strip()):
+                    at = first
+            for i in range(first, last):
+                if (id(p.owners), i) not in done:
+                    done.add((id(p.owners), i))
+                    inside[i].update(dict.fromkeys(p.owners))
+            if (id(p.owners), at, "home") not in done:
+                done.add((id(p.owners), at, "home"))
+                for k in p.owners:
+                    if home.setdefault(k, at) != at:
+                        home[k] = -1
+            pos = end
     clean = [all(home[k] == i for k in keys) for i, keys in enumerate(inside)]
     own, count, homes, pos = [[] for _ in spans], 0, {}, 0
     sole, heads, beside = {}, {}, set()  # such lines: their unit, where its first starts, spans not to replace
-    for p in doc.tgt:
-        end = pos + len(p.text)
-        if p.text.strip():
-            found = homes.get(id(p.owners))
-            if found is None:
-                found = homes[id(p.owners)] = {home[k] for k in p.owners if k in home}
-            for i in found:
-                if i >= 0:
-                    # Another span's owner, or one with more than one place, shares it.
-                    clean[i] = clean[i] and len(found) == 1
-                    own[i].append((count, pos, end))
-                    if not p.mixed:
-                        continue
-                    unit = sole.get(id(p.owners))
-                    if unit is None:
-                        units = {k.unit for k in p.owners}
-                        unit = sole[id(p.owners)] = units.pop() if len(units) == 1 else False
-                    if unit and _NEWLINE.search(doc.target, heads.setdefault((i, unit), pos), end):
-                        beside.add(i)
-            count += 1
-        pos = end
+    written = _keys(doc.src)  # an owner not met above, but still in the source, is in no span
+    for run in doc.tgt.runs:
+        if wanted.isdisjoint(run.keys):
+            count += bool(run.ranges[0])  # its text still separates what is on either side
+            pos += run.size
+            continue
+        for p in run.items:
+            end = pos + len(p.text)
+            if p.text.strip():
+                found = homes.get(id(p.owners))
+                if found is None:
+                    found = homes[id(p.owners)] = {home.get(k, -1) for k in p.owners if k in written}
+                for i in found:
+                    if i >= 0:
+                        # Another span's owner, or one with more than one place, shares it.
+                        clean[i] = clean[i] and len(found) == 1
+                        own[i].append((count, pos, end))
+                        if not p.mixed:
+                            continue
+                        unit = sole.get(id(p.owners))
+                        if unit is None:
+                            units = {k.unit for k in p.owners}
+                            unit = sole[id(p.owners)] = units.pop() if len(units) == 1 else False
+                        if unit and _NEWLINE.search(doc.target, heads.setdefault((i, unit), pos), end):
+                            beside.add(i)
+                count += 1
+            pos = end
     result = []
     for i, (ok, found) in enumerate(zip(clean, own)):
         if not ok or i in beside or found and found[-1][0] - found[0][0] + 1 != len(found):
