@@ -93,15 +93,110 @@ def _pair(source, target, baseline=None, refs=(), human=False):
     return tuple(first) + _pieces(source[b:]), tuple(second) + _pieces(target[y:])
 
 
+def _same(p, q):
+    return p.owners == q.owners and p.original == q.original and not p.mixed and not q.mixed
+
+
+_BLOCK = 64
+
+
+class _Run:
+    """An immutable block of pieces, caching what whole-document passes ask of it."""
+    __slots__ = ("items", "size", "_keys", "_loose", "_ranges")
+
+    def __init__(self, items):
+        self.items = items
+        self.size = sum(len(p.text) for p in items)
+        self._keys = self._loose = self._ranges = None
+
+    @property
+    def keys(self):
+        if self._keys is None:
+            self._keys = frozenset(k for p in self.items for k in p.owners)
+        return self._keys
+
+    @property
+    def loose(self):
+        """Whether visible text here has no owner."""
+        if self._loose is None:
+            self._loose = any(not p.owners and p.text.strip() for p in self.items)
+        return self._loose
+
+    @property
+    def ranges(self):
+        """([start, end, piece, after a line break], ends with one)."""
+        if self._ranges is None:
+            found, pos, broken = [], 0, False
+            for p in self.items:
+                end = pos + len(p.text)
+                if not p.text.isspace():
+                    if found and not broken and _same(found[-1][2], p):
+                        found[-1] = (found[-1][0], end, p, found[-1][3])
+                    else:
+                        found.append((pos, end, p, broken))
+                    broken = False
+                elif "\n" in p.text or "\r" in p.text:
+                    broken = True
+                pos = end
+            self._ranges = found, broken
+        return self._ranges
+
+
+class Parts:
+    """Pieces kept in blocks: an edit rebuilds the blocks it touches and shares the rest."""
+    __slots__ = ("runs", "size")
+
+    def __init__(self, runs=()):
+        self.runs = runs
+        self.size = sum([run.size for run in runs])
+
+    @classmethod
+    def of(cls, items):
+        if type(items) is cls:
+            return items
+        items = tuple(items)
+        return cls(tuple(_Run(items[i:i + _BLOCK]) for i in range(0, len(items), _BLOCK)))
+
+    def __iter__(self):
+        for run in self.runs:
+            yield from run.items
+
+    def __reversed__(self):
+        for run in reversed(self.runs):
+            yield from reversed(run.items)
+
+    def __bool__(self):
+        return bool(self.runs)
+
+    def __len__(self):
+        return sum([len(run.items) for run in self.runs])
+
+    def __eq__(self, other):
+        return isinstance(other, Parts) and (self is other or tuple(self) == tuple(other))
+
+    def __hash__(self):
+        return hash(tuple(self))
+
+    def __add__(self, other):
+        left, right = self.runs, Parts.of(other).runs
+        if left and right and len(left[-1].items) + len(right[0].items) <= _BLOCK:
+            left, right = left[:-1], (_Run(left[-1].items + right[0].items),) + right[1:]
+        return Parts(left + right)
+
+
 @dataclass(frozen=True)
 class Document:
     source: str
     target: str
-    src: tuple
-    tgt: tuple
+    src: Parts
+    tgt: Parts
     uncertain: bool = False
     removed_src: tuple = ()
     removed_tgt: tuple = ()
+
+    def __post_init__(self):
+        for name in ("src", "tgt"):
+            object.__setattr__(self, name, Parts.of(getattr(self, name)))
 
     @classmethod
     def reopen(cls, source, target, alignments=None):
@@ -142,24 +237,48 @@ def _spans(source, target, alignments):
                 yield a, b, x, y
 
 
-def _cut(parts, at):
-    for i, p in enumerate(parts):
+def _split(items, at):
+    for i, p in enumerate(items):
         if not at:
-            return parts[:i], parts[i:]
+            return items[:i], items[i:]
         if at < len(p.text):
-            return parts[:i] + (p._replace(text=p.text[:at]),), (p._replace(text=p.text[at:], offset=p.offset + at),) + parts[i + 1:]
+            return items[:i] + (p._replace(text=p.text[:at]),), (p._replace(text=p.text[at:], offset=p.offset + at),) + items[i + 1:]
         at -= len(p.text)
+    return items, ()
+
+
+def _cut(parts, at):
+    runs = parts.runs
+    for i, run in enumerate(runs):
+        if at < run.size:
+            if not at:
+                return Parts(runs[:i]), Parts(runs[i:])
+            head, tail = _split(run.items, at)
+            return Parts(runs[:i] + (_Run(head),)), Parts((_Run(tail),) + runs[i + 1:])
+        at -= run.size
     if at:
         raise ValueError("offset outside manuscript")
-    return parts, ()
+    return parts, Parts()
 
 
 def _ranges(parts):
-    pos = 0
-    for p in parts:
-        if not p.text.isspace():
-            yield pos, pos + len(p.text), p
-        pos += len(p.text)
+    """Visible stretches as (start, end, piece). The words of
+    one line with the same ownership count as one."""
+    pos, held, broken = 0, None, False
+    for run in parts.runs:
+        ranges, trailing = run.ranges
+        for a, b, p, after_break in ranges:
+            if held and not broken and not after_break and _same(held[2], p):
+                held = (held[0], pos + b, p)
+            else:
+                if held:
+                    yield held
+                held = (pos + a, pos + b, p)
+            broken = False
+        broken = broken or trailing
+        pos += run.size
+    if held:
+        yield held
 
 
 def _bind(parts, patches):
@@ -169,15 +288,25 @@ def _bind(parts, patches):
         a, b, new = patches[0]
         return _cut(parts, a)[0] + new + _cut(parts, b)[1]
     # Batch adoptions have endpoints at existing piece boundaries.
-    output, pos, i = [], 0, 0
+    flat, output, pos, i = tuple(parts), [], 0, 0
     for a, b, new in sorted(patches, key=lambda x: x[0]):
         while pos < b:
             if pos < a:
-                output.append(parts[i])
-            pos += len(parts[i].text)
+                output.append(flat[i])
+            pos += len(flat[i].text)
             i += 1
         output.extend(new)
-    return tuple(output) + parts[i:]
+    return Parts.of(tuple(output) + flat[i:])
+
+
+def _line_span(pieces):
+    """Characters up to the first line break met in ``pieces``."""
+    total = 0
+    for p in pieces:
+        if _break(p.text):
+            break
+        total += len(p.text)
+    return total
 
 
 def _recover(doc, side, touched=None, lost=(), insertions=()):
@@ -187,9 +316,9 @@ def _recover(doc, side, touched=None, lost=(), insertions=()):
     records = list(getattr(doc, "removed_" + name)) + list(lost)
     if touched is not None and not records:
         return doc
-    if touched is None and not any(not p.owners and p.text.strip() for p in parts):
+    if touched is None and not any(run.loose for run in parts.runs):
         return doc
-    live = {k for p in parts for k in p.owners}
+    live = set().union(*[run.keys for run in parts.runs])
     if touched is None:
         # Recover the originally written spelling after a character-at-a-time cut.
         seen = set(live)
@@ -255,13 +384,12 @@ def edit(doc, side, start=None, end=None, text=None):
         for lo, hi in _rows(old[a:b]):
             group = _cut(_cut(original, a + lo)[1], hi - lo)[0]
             if any(k in lost for p in group for k in p.owners):
-                records.append((old[a + lo:a + hi], group))
+                records.append((old[a + lo:a + hi], tuple(group)))
     mixed = bool(lost) and any((not p.owners or p.mixed) and p.text.strip() for p in deleted)
     # Separate the touched line from untouched pieces on both sides.
-    i = next((k + 1 for k in range(len(left) - 1, -1, -1) if _break(left[k].text)), 0)
-    j = next((k for k, p in enumerate(right) if _break(p.text)), len(right))
-    left, lhs = left[:i], left[i:]
-    rhs, right = right[:j], right[j:]
+    left, lhs = _cut(left, left.size - _line_span(reversed(left)))
+    rhs, right = _cut(right, _line_span(right))
+    lhs, rhs = tuple(lhs), tuple(rhs)
     l = next((p for p in reversed(lhs) if p.text.strip()), None)
     r = next((p for p in rhs if p.text.strip()), None)
     added, moved, at = [], [], start
@@ -345,7 +473,7 @@ def _gather(spans, more):
 
 def _blocks(doc, warn):
     layout = doc.source.replace("\r", "\n")
-    live = {k for p in doc.src for k in p.owners}
+    live = set().union(*[run.keys for run in doc.src.runs])
     targets, manual, blocks = {}, [], []
     for x, y, p in _ranges(doc.tgt):
         if not p.owners:
@@ -628,22 +756,31 @@ def _plan(doc):
 def mark(result: Plan, request) -> Document:
     if request is None:
         raise ValueError("missing request identity")
-    slots = iter(result.pending)
-    slot = next(slots, None)
-    parts, pos = [], 0
-    for part in result.document.src:
-        if slot and pos >= slot.end:
-            slot = next(slots, None)
-        if slot and pos < slot.start < pos + len(part.text):
-            # An indent can straddle the start of a slot; only its second half belongs to it.
-            head, (part,) = _cut((part,), slot.start - pos)
-            parts.extend(head)
-            pos = slot.start
-        if slot and slot.start <= pos < slot.end:
-            part = part._replace(request=request, offset=pos)
-        parts.append(part)
-        pos += len(part.text)
-    return replace(result.document, src=tuple(parts))
+    slots, i = result.pending, 0
+    runs, pos = [], 0
+    for run in result.document.src.runs:
+        while i < len(slots) and slots[i].end <= pos:
+            i += 1
+        if i == len(slots) or slots[i].start >= pos + run.size:
+            runs.append(run)
+            pos += run.size
+            continue
+        items = []
+        for part in run.items:
+            while i < len(slots) and pos >= slots[i].end:
+                i += 1
+            slot = slots[i] if i < len(slots) else None
+            if slot and pos < slot.start < pos + len(part.text):
+                # An indent can straddle the start of a slot; only its second half belongs to it.
+                head, (part,) = _split((part,), slot.start - pos)
+                items.extend(head)
+                pos = slot.start
+            if slot and slot.start <= pos < slot.end:
+                part = Piece(part.text, part.owners, part.original, part.mixed, request, pos)
+            items.append(part)
+            pos += len(part.text)
+        runs.append(_Run(tuple(items)))
+    return replace(result.document, src=Parts(tuple(runs)))
 
 
 def land(doc: Document, request, sent: str, start: int, end: int, text: str, refs=()) -> Document | None:
