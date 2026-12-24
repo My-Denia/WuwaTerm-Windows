@@ -42,7 +42,10 @@ def test_state_is_written_and_read_back(case):
         was, now = plan(d), plan(back)
         assert (now.pending, now.done, now.notices) == (was.pending, was.done, was.notices)
         if not draft:
-            assert dumps(encode(back, flag)) == expected  # the autosave of an opened file
+            autosaved = encode(back, flag)
+            assert dumps(autosaved) == case.get("reopened", expected)
+            again = decode(autosaved, d.source, d.target)[0]
+            assert dumps(encode(again, flag, draft=False)) == expected
             assert_no_deleted_text(json.loads(expected))
 
 

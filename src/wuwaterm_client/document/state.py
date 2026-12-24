@@ -11,7 +11,8 @@ itself again. A manuscript file (``draft=False``) is sent to other people: it
 leaves out the records of cut lines, and every source or translation text that
 no longer stands in the document is null there (read as empty, which never
 equals the document). The only old text it keeps is the machine's draft of a
-translation a person has changed, while its pair is still whole.
+translation that has changed, while its pair is still whole; where a machine's
+translation is null, reading takes that draft for it.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from __future__ import annotations
 import re
 
 from ..segmentation import WHITESPACE
-from .ownership import Document, Owner, Parts, Unit, _pieces
+from .ownership import Document, Owner, Parts, Unit, _pieces, _recover
 
 VERSION = 1
 _INK = re.compile(f"[^{''.join(map(re.escape, sorted(WHITESPACE)))}]")
@@ -34,6 +35,9 @@ def _lead(text):
 
 
 def encode(doc: Document, inferred: bool = False, *, draft: bool = True) -> dict:
+    if not draft:
+        # What planning would recognise again must not be lost with its text.
+        doc = _recover(_recover(doc, "source"), "target")
     attrs, attr_ids = [[0]], {((), False, False): 0}
     owners, owner_ids = [], {}
 
@@ -174,7 +178,11 @@ def decode(state, source: str, target: str) -> tuple[Document, bool] | None:
         units = []
         for x, y, base, human, m, n, refs in state["units"]:
             refs = tuple(dict(kind=_string(k), source=_string(s), target=_string(t)) for k, s, t in refs)
-            units.append(Unit(*texts((x, y, base)), refs, bool(_count(human, 2)), (_count(m), _count(n))))
+            human = bool(_count(human, 2))
+            x, y, base = texts((x, y, base))
+            # A machine's translation is its own draft, which a file keeps.
+            y = y or ("" if human else base or "")
+            units.append(Unit(x, y, base, refs, human, (_count(m), _count(n))))
         owners = []
         for entry in state["owners"]:
             if type(entry) is int:
@@ -182,7 +190,10 @@ def decode(state, source: str, target: str) -> tuple[Document, bool] | None:
                 owners.append(Owner(unit, unit.source, unit.target, unit.baseline))
             else:
                 i, *rest = entry
-                owners.append(Owner(units[_count(i, len(units))], *texts(rest)))
+                unit = units[_count(i, len(units))]
+                x, y, base = texts(rest)
+                y = y or ("" if unit.human else (base or "").strip())
+                owners.append(Owner(unit, x, y, base))
         attrs = []
         for bits, *ids in state["attrs"]:
             bits = _count(bits, 4)
