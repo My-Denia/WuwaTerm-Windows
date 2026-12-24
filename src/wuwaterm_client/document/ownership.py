@@ -868,6 +868,17 @@ def _alone(s, a, b):
     return (not a or s[a - 1] in "\r\n") and (b == len(s) or s[b] in "\r\n")
 
 
+def _differing(now, then):
+    """Lines ``[first, last)`` of ``then`` that ``now`` no longer says."""
+    now, then = ([_words(text[a:b]) for a, b in _rows(text)] for text in (now, then))
+    head = tail = 0
+    while head < min(len(now), len(then)) and now[head] == then[head]:
+        head += 1
+    while tail < min(len(now), len(then)) - head and now[-1 - tail] == then[-1 - tail]:
+        tail += 1
+    return head, len(then) - tail
+
+
 def _done(block, targets, s, t, warn, floor):
     a, b, keys = block.start, block.end, block.keys
     first = next(iter(keys))
@@ -884,9 +895,19 @@ def _done(block, targets, s, t, warn, floor):
             row["refs"] = list(unit.refs)
         return row
     units = list(dict.fromkeys(k.unit for k in keys))
-    counts = len(_rows(s[a:b])), len(_rows(text))
+    rows = _rows(s[a:b])
+    counts = len(rows), len(_rows(text))
     if counts != unit.lines and (counts[0] != counts[1] or unit.lines[0] != unit.lines[1]):
-        warn(a, b, "mismatch")
+        # Lines only split or run together, every word kept, differ in nothing.
+        same = _words(s[a:b]) == "".join(_words(u.source) for u in units)
+        if not (same and _words(text) == "".join(_words(u.target) for u in units)):
+            # Each line had its own translation: name those whose translation differs.
+            if same and len(units) == 1 and unit.lines == (len(rows), len(rows)):
+                first_line, last_line = _differing(text, unit.target)
+                last_line = min(max(last_line, first_line + 1), len(rows))
+                warn(a + rows[min(first_line, len(rows) - 1)][0], a + rows[last_line - 1][1], "mismatch")
+            else:
+                warn(a, b, "mismatch")
     # The whole unit is still here, its source rewritten or not. A row sharing a
     # source line may be only a part of its unit, so units run together on one
     # line are compared only while their source is unchanged.
@@ -1178,8 +1199,8 @@ def _plan(doc):
     # Lines already called rewritten need no second sentence about their counts.
     covered = sorted((n.first, n.last) for n in notices if n.kind in ("rewrite", "changed"))
     def said(n):
-        i = bisect_left(covered, (n.first + 1,)) - 1
-        return i >= 0 and n.last <= covered[i][1]
+        i = bisect_left(covered, (n.last + 1,)) - 1
+        return i >= 0 and n.first <= covered[i][1]
     notices[:] = [n for n in notices if n.kind != "mismatch" or not said(n)]
     if patches:
         spans = sorted((a, b) for a, b, _ in translations)
