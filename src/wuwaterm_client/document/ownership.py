@@ -1,10 +1,8 @@
 """Immutable editor snapshots, with half-open Unicode scalar offsets (not UTF-16).
 
-Seed known Core/TM pairs with Document.seed. Never serialize Document: save
-export_alignments(doc), and leave alignments out when Document.reopen(source,
-target) would pair the same way. None means the file format cannot hold the
-pairs: save without them and tell the user 重开后请核对对应位置. Saving never
-fails over alignment. Document.reopen treats imported pairs as machine; pass
+Seed known Core/TM pairs with Document.seed. A file or crash draft carries a
+Document as state.encode writes it; Document.reopen reads the texts of a file
+without one and treats imported pairs as machine; pass
 confirmed=[(x, y)], the translation ranges the workfile marks as confirmed,
 hand-protected or finished, to send those as human with their loaded text as
 baseline (so only what the user changes later is claimed). Keep immutable
@@ -35,7 +33,7 @@ it changes which goes with which, never where the words came from.
 """
 from __future__ import annotations
 import re
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left
 from dataclasses import dataclass, replace
 from typing import NamedTuple
 
@@ -656,182 +654,6 @@ def _done(block, targets, s, t, warn, floor):
     return row
 
 
-# The workfile's limits (manuscript.valid_alignments).
-_MAX_ROWS, _MAX_ROW = 64, 2000
-
-
-def _adopt_orphans(doc, rows, merged):
-    """Put each translation whose source is gone into the translated row beside
-    it: reopening reads text no row covers as the translation of a waiting line.
-    False when no row can take it without taking a person's own words too."""
-    live = _keys(doc.src)
-    revised = {k for p in doc.tgt if not p.original for k in p.owners if k not in live}
-    orphans, hand = [], []  # hand: text a person wrote that no row has claimed
-    for x, y, p in _ranges(doc.tgt):
-        if not doc.target[x:y].strip():
-            continue
-        if not p.owners or not revised.isdisjoint(p.owners):
-            hand.append((x, y))
-        elif live.isdisjoint(p.owners):
-            orphans.append((x, y))
-    for x, y in orphans:
-        said = [row for row in rows if row[2] is not None]
-        before = next((row for row in reversed(said) if row[2] < y), None)
-        after = next((row for row in said if row[3] > x), None)
-        if before and before[3] >= y:
-            took = before
-        elif before and not any(before[3] <= i and j <= x for i, j in hand):
-            took, before[3] = before, y
-        elif after and not any(y <= i and j <= after[2] for i, j in hand):
-            took, after[2] = after, min(after[2], x)
-        else:
-            return False
-        merged[id(took)] = took
-    return True
-
-
-def export_alignments(doc: Document):
-    """Workfile rows in source order, or None when the format cannot hold them.
-
-    Crossed pairs merge until their translations are in order, and adjacent
-    pairs with matching line counts share a row (reopening pairs them line by
-    line again). An untranslated row keeps only where it starts. Hand
-    translations are paired first, as a press would.
-    """
-    built = _export(doc)
-    if built is None:
-        return None
-    s, t = doc.source, doc.target
-
-    def span(text, a, b):
-        return dict(start=a, end=b, text=text[a:b])
-
-    return [dict(source=span(s, a, b if x is not None else min(b, a + _MAX_ROW)),
-                 target=None if x is None else span(t, x, y)) for a, b, x, y in built[0]]
-
-
-def _export(doc):
-    """The rows as [a, b, x, y] and, by id, those that are not one pair or a run
-    of them: they hold a crossing, or they took in an orphaned translation."""
-    if doc.uncertain:
-        return None
-    doc = plan(doc).document
-    s, t = doc.source, doc.target
-    rows, merged = [], {}  # x is None for an untranslated row
-    crossed = []  # where the source is read out of its translation's order
-    for block in _blocks(doc, lambda a, b, kind: kind == "order" and crossed.append(a))[0]:
-        if not block.keys:
-            rows.append([block.start, block.end, None, None])
-            continue
-        row = [block.start, block.end, block.left, block.right]
-        while True:
-            last = next((i for i in range(len(rows) - 1, -1, -1) if rows[i][2] is not None), None)
-            if last is None or row[2] >= rows[last][3]:
-                break
-            if any(s[i:j].strip() for i, j, _, _ in rows[last + 1:]):
-                return None  # merging would call the untranslated lines between translated
-            a, _, x, y = rows[last]
-            del rows[last:]
-            row = [a, row[1], min(x, row[2]), max(y, row[3])]
-            merged[id(row)] = row
-        i = bisect_left(crossed, block.start)
-        if i < len(crossed) and crossed[i] < block.end:  # lines of one unit changed places
-            merged[id(row)] = row
-        rows.append(row)
-
-    if not _adopt_orphans(doc, rows, merged):
-        return None
-
-    def even(a, b, x, y):
-        return len(_rows(s[a:b])) == len(_rows(t[x:y]))
-
-    # Reopening cuts a row of equal line counts into lines and pairs them in
-    # order, which such a row does not promise.
-    if any(id(row) in merged and even(*row) and len(_rows(s[row[0]:row[1]])) > 1 for row in rows):
-        return None
-
-    # A row too long for the file that has equal line counts reads as its lines
-    # in order, so cut it there; the joining below puts back what fits. A row that
-    # fits stays whole: its ends are what reopening calls one translated stretch.
-    lines = []
-    for row in rows:
-        a, b, x, y = row
-        if x is None or id(row) in merged or max(b - a, y - x) <= _MAX_ROW or not even(*row):
-            lines.append(row)
-        else:
-            lines.extend([a + i, a + j, x + k, x + m] for (i, j), (k, m) in zip(_rows(s[a:b]), _rows(t[x:y])))
-
-    joined, open_ = [], False
-    for row in lines:
-        prev = joined[-1] if joined else None
-        fits = row[2] is not None and even(*row)
-        if (fits and open_ and not s[prev[1]:row[0]].strip() and not t[prev[3]:row[2]].strip()
-                and row[1] - prev[0] <= _MAX_ROW and row[3] - prev[2] <= _MAX_ROW
-                and even(prev[0], row[1], prev[2], row[3])):
-            prev[1], prev[3] = row[1], row[3]
-            if id(row) in merged:
-                merged[id(prev)] = prev
-        else:
-            joined.append(row)
-            open_ = fits
-    if len(joined) > _MAX_ROWS:
-        joined = [row for row in joined if row[2] is not None]
-    if len(joined) > _MAX_ROWS or any(x is not None and max(b - a, y - x) > _MAX_ROW for a, b, x, y in joined):
-        return None
-    return joined, merged
-
-
-def _said(doc):
-    """For each non-blank translation line, the source lines it translates."""
-    sources, targets = _rows(doc.source), _rows(doc.target)
-
-    def rows_in(rows, a, b):
-        i = max(bisect_right(rows, (a, len(doc.source) + len(doc.target))) - 1, 0)
-        while i < len(rows) and rows[i][0] < b:
-            if rows[i][1] > a:
-                yield i
-            i += 1
-
-    owned = {}
-    for a, b, p in _ranges(doc.src):
-        for i in rows_in(sources, a, b):
-            for k in p.owners:
-                owned.setdefault(k, set()).add(i)
-    said = [set() for _ in targets]
-    for x, y, p in _ranges(doc.tgt):
-        for j in rows_in(targets, x, y):
-            for k in p.owners:
-                said[j].update(owned.get(k, ()))
-    return said
-
-
-def inferable(doc: Document) -> bool:
-    """Whether reopening without alignments would pair the translations the same way."""
-    def trimmed(text, spans):
-        return [(a + len(text[a:b]) - len(text[a:b].lstrip()), b - len(text[a:b]) + len(text[a:b].rstrip()))
-                for a, b in spans]
-
-    src, tgt = map(trimmed, (doc.source, doc.target), _paired(doc.source, doc.target))
-    if len(tgt) > len(src):
-        return False
-    i, open_ = 0, False
-    for block in _blocks(doc, lambda *_: None)[0]:
-        if not block.keys:
-            if open_ or i < len(tgt):
-                return False
-            continue
-        if not open_ and (i >= len(tgt) or block.start != src[i][0] or block.left != tgt[i][0]):
-            return False
-        while i < len(tgt) and src[i][1] <= block.end and tgt[i][1] <= block.right:
-            i += 1
-        open_ = not i or block.end != src[i - 1][1] or block.right != tgt[i - 1][1]
-    if open_ or i != len(tgt):
-        return False
-    # Line by line too: a unit's own lines can have changed places.
-    inferred = _said(Document.reopen(doc.source, doc.target))
-    return all(then and then <= now for then, now in zip(inferred, _said(doc)))
-
-
 def untranslated_spans(doc: Document) -> list[tuple[int, int]]:
     """Source ranges that have no translation."""
     return [(block.start, block.end) for block in _blocks(doc, lambda *_: None)[0] if not block.keys]
@@ -914,15 +736,33 @@ def realign(doc: Document, alignments) -> Document:
     quiet = lambda *_: None
     blocks, targets, _ = _blocks(doc, quiet)
     old = [(k, _done(k, targets, doc.source, doc.target, quiet, 0)) for k in blocks if k.keys]
-    rows, merged = _export(doc) or ((), {})
-    held = [tuple(row) for row in rows if row[2] is not None and id(row) not in merged]
-    held += [(k.start, k.end, k.left, k.right) for k, _ in old]
-    held = {(*trim(doc.source, a, b), *trim(doc.target, x, y)) for a, b, x, y in held}
+    # What a press would hold, with what was typed paired too.
+    pairs = [(k.start, k.end, k.left, k.right) for k in _blocks(plan(doc).document, quiet)[0] if k.keys]
+
+    def trimmed(a, b, x, y):
+        return (*trim(doc.source, a, b), *trim(doc.target, x, y))
+
+    held = {trimmed(*pair) for pair in pairs + [(k.start, k.end, k.left, k.right) for k, _ in old]}
+    # A paragraph over neighbouring pairs whose lines go one to one says nothing
+    # more: where each begins and ends, by which run of neighbours it is in.
+    begins, ends, run, prev = {}, {}, 0, None
+    for a, b, x, y in pairs:
+        if len(_rows(doc.source[a:b])) != len(_rows(doc.target[x:y])):
+            prev = None
+            continue
+        gaps = (doc.source[prev[0]:a], doc.target[prev[1]:x]) if prev and x >= prev[1] else None
+        # Blank between them, and both sides go on to a new line or neither does.
+        if (gaps is None or (gaps[0] + gaps[1]).strip()
+                or len({bool(re.search(r"[\r\n]", gap)) for gap in gaps}) != 1):
+            run += 1
+        a, c, x, z = trimmed(a, b, x, y)
+        begins[a, x] = ends[c, z] = run
+        prev = b, y
     hand = [(x, y) for x, y, p in _ranges(doc.tgt) if not p.original]
     for a, b, x, y in _spans(doc.source, doc.target, alignments):
         a, b = trim(doc.source, a, b)
         x, y = trim(doc.target, x, y)
-        if (a, b, x, y) in held:
+        if (a, b, x, y) in held or (a, x) in begins and begins[a, x] == ends.get((b, y)):
             continue
         rows = [row for k, row in old if k.left < y and x < k.right]
         typed = any(left < y and x < right for left, right in hand)
