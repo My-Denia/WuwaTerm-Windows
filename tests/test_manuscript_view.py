@@ -1095,11 +1095,14 @@ def test_conflicting_imported_choices_require_explicit_undoable_removal(qapp, tm
     view.redo_button.click()
     assert view._payload["choices"] == [first] and view._payload["history"] == value["history"]
     assert view.save_document()
-    assert load_workfile(path) == view._payload == view._saved_payload
+    assert on_disk(path, view._payload) == view._payload == view._saved_payload
+    lower = tmp_path / "compatible.json"  # the released Web does not read v8 yet
+    save_workfile(lower, view._payload)
     program = "import fs from 'node:fs'; import {parseWorkfile} from './lib/manuscript.js'; console.log(JSON.stringify(parseWorkfile(fs.readFileSync(process.argv[1], 'utf8'))));"
-    parsed = subprocess.run(["node", "--input-type=module", "-e", program, str(path)],
+    parsed = subprocess.run(["node", "--input-type=module", "-e", program, str(lower)],
                             cwd=os.environ["WUWATERM_WEB_ROOT"], capture_output=True, text=True, encoding="utf-8", check=True, timeout=20)
-    assert json.loads(parsed.stdout) == view._payload
+    assert json.loads(parsed.stdout) == load_workfile(lower)
+    assert (load_workfile(lower)["choices"], load_workfile(lower)["history"]) == ([first], view._payload["history"])
 
 
 @pytest.mark.parametrize("answer", [QMessageBox.StandardButton.Save, QMessageBox.StandardButton.Discard, QMessageBox.StandardButton.Cancel])
