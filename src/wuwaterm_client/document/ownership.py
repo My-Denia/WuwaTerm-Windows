@@ -337,6 +337,12 @@ class _Block:
     cleared: bool = False
 
 
+def _gather(spans, more):
+    """Each owner keeps where it first starts and where it last ends."""
+    for key, (a, b) in more.items():
+        spans[key] = (spans[key][0] if key in spans else a, b)
+
+
 def _blocks(doc, warn):
     layout = doc.source.replace("\r", "\n")
     live = {k for p in doc.src for k in p.owners}
@@ -387,7 +393,7 @@ def _blocks(doc, warn):
         if prev and prev.keys and (key.unit is next(iter(prev.keys)).unit or x < prev.right and y > prev.left
                 or x >= prev.right and "\n" in layout[prev.end:a] and not _break(doc.target[prev.right:x])):
             prev.end, prev.left, prev.right = b, min(x, prev.left), max(y, prev.right)
-            prev.keys.update(keys)
+            _gather(prev.keys, keys)
             prev.changed |= changed
         else:
             blocks.append(_Block(a, b, keys, x, y, changed))
@@ -400,7 +406,7 @@ def _blocks(doc, warn):
             left, right = blocks[i - 1], blocks[i + 1]
             if left.right == right.left and "\n" in layout[left.end:right.start]:
                 left.right, left.changed = right.right, True
-                left.keys.update(right.keys)
+                _gather(left.keys, right.keys)
     return blocks, targets, manual
 
 
