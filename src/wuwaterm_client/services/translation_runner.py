@@ -1053,19 +1053,25 @@ class TranslationRunner:
         ]
         body["examples"] = examples
 
-    def _draft_spot(self, run: Translation, unit: dict, a: int, b: int) -> tuple[int, int, str, str] | None:
+    def _draft_spot(
+        self, run: Translation, unit: dict, a: int, b: int, draft: str
+    ) -> tuple[int, int, str, str] | None:
         """Where a draft will be written: the range and what surrounds it."""
         if run.replacement is not None:
             return (*run.replacement, "", "")
-        key = (unit["start"], self._edits.document_revision)
+        # Whether a seam takes a space turns on whether the draft starts with
+        # ASCII, and on the space Core starts a continuation with.
+        stand_in = "\x00" if draft.lstrip()[:1].isascii() else "\ue000"
+        sent = " " + stand_in if draft.startswith(" ") else stand_in
+        key = (unit["start"], self._edits.document_revision, sent)
         if run.spot is None or run.spot[0] != key:
             ownership = self._edits.ownership
             base = _landing_base(ownership)
-            probe = land(base, run.mark, run.source, a, b, "\x00")
+            probe = land(base, run.mark, run.source, a, b, sent)
             spot = None
             if probe is not None:
-                at, inserted = _insertion(base.target, probe.target, "\x00")
-                prefix, _, suffix = inserted.partition("\x00")
+                at, inserted = _insertion(base.target, probe.target, stand_in)
+                prefix, _, suffix = inserted.partition(stand_in)
                 spot = (at, at + len(ownership.target) - len(base.target), prefix, suffix)
             run.spot = (key, spot)
         return run.spot[1]
@@ -1147,12 +1153,17 @@ class TranslationRunner:
             self._check_destination(run)
             if event == "draft":
                 show = getattr(self.host, "show_translation_preview", None)
-                spot = self._draft_spot(run, unit, a, b) if show else None
+                text = item["text"]
+                spot = self._draft_spot(run, unit, a, b, text) if show else None
                 if spot is not None:
                     x, y, prefix, suffix = spot
-                    # A landing spot carries the unit's indentation already.
-                    indent = doc.source[unit["start"] : unit["core_start"]] if run.replacement is not None else ""
-                    show(item["text"], x, y, prefix=prefix + indent, suffix=suffix)
+                    # A landing spot carries the unit's indentation already, and
+                    # says itself whether the seam takes a space.
+                    if run.replacement is None:
+                        indent, text = "", text.removeprefix(" ")
+                    else:
+                        indent = doc.source[unit["start"] : unit["core_start"]]
+                    show(text, x, y, prefix=prefix + indent, suffix=suffix)
                 return
             refs, evidence = references(item, run.direction)
             added = doc.restore(item, start=a, end=b)

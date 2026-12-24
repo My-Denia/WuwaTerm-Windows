@@ -1146,3 +1146,39 @@ def test_two_translations_on_one_line_keep_one_space_between_them(qapp) -> None:
 
     asyncio.run(scenario())
 
+
+
+@pytest.mark.parametrize("first, draft, shown", [
+    ("甲句。", "乙句", "甲句。乙句"),  # nothing between two Chinese sentences
+    ("One.", " Two", "One. Two"),  # Core's own leading space is not doubled
+])
+def test_a_draft_is_previewed_with_the_seam_it_will_be_written_with(qapp, first, draft, shown) -> None:
+    head = dict(start=0, end=4, core_start=0, core_end=4)
+    tail = dict(start=4, end=9, core_start=5, core_end=9)
+    previewed = []
+
+    class Frames(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield ds.begin(2) + ds.frame("unit", **head) + ds.frame("unit", **tail)
+            yield ds.frame("segment", **head, text=first, kind="llm", dictionary_miss=False)
+            yield ds.frame("draft", start=4, text=draft)
+            previewed.append(view.preview.toPlainText())
+            yield ds.frame("segment", **tail, text=draft, kind="llm", dictionary_miss=False)
+            yield ds.complete(2)
+
+    def handler(request):
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"api_version": "v1", "request_id": "caps",
+                                             "capabilities": ["document-translation-v1"]})
+        return httpx.Response(200, stream=Frames())
+
+    view = make_view(handler, source="One. Two.")
+
+    async def run():
+        view._translate()
+        await settle(view)
+
+    asyncio.run(run())
+    assert previewed == [shown]
+    assert view._payload["target"] == shown
+    view.close()
