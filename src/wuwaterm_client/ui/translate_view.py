@@ -47,6 +47,7 @@ from .. import knowledge, semantic, strings
 from ..api import ApiClient, QuickDraft, TranslationResult
 from ..errors import ERROR_CANCELLED, ERROR_LLM_UNAVAILABLE, ClientError
 from ..client_factory import DirectClient
+from ..services.streaming import DocumentText
 from .components import (
     ChevronComboBox,
     Banner,
@@ -520,11 +521,20 @@ class TranslateView(QWidget):
     # -- request lifecycle -------------------------------------------------
 
     def manuscript_draft(self):
+        """``(source, translation, direction, segments)`` for the manuscript.
+        ``segments``: what an interrupted run had translated, each with the
+        source range it translates, so the manuscript can own it as such."""
         source = self.input_edit.toPlainText()
         direction = self._selected_direction()
         if source == self._completed_source and direction in (None, self._completed_direction):
-            return source, self.result_edit.toPlainText(), self._completed_direction
-        return source, "", direction
+            return source, self.result_edit.toPlainText(), self._completed_direction, []
+        draft = self._partial  # emptied by any change of input or direction
+        if not draft.done:
+            return source, "", direction, []
+        doc = DocumentText(source)
+        return source, "", draft.direction, [
+            (doc.original(d["start"]), doc.original(d["end"]), draft.output[d["start"]], d["refs"]) for d in draft.done
+        ]
 
     def _selected_direction(self) -> str | None:
         value = self.direction_combo.currentData()

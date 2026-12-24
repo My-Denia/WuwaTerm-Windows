@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from .. import knowledge, strings
+from .. import gc_pause, knowledge, strings
 from .. import semantic_session as sessions
 from .. import translation_memory as tm
 from ..document.alignment_state import AlignmentState
@@ -27,11 +27,13 @@ from ..document.ownership import (
     edit as edit_ownership,
     kept_notices,
     land,
+    land_over,
     mark,
     plan,
     replace_pair,
     translation_of,
     untranslated,
+    _rows,
     untranslated_spans,
 )
 from ..document_edits import (
@@ -91,6 +93,15 @@ def _landing_base(ownership: Document) -> Document:
     if ownership.target and blank(ownership.target):
         return edit_ownership(ownership, "target", 0, len(ownership.target), "")
     return ownership
+
+
+def _landing_text(raw: str, added: str) -> str:
+    """``added``, the translation of the unit ``raw``, as the module takes it.
+
+    Core starts a continuation on one line with a space. Keep it, past the
+    source's own indentation: the module decides where it is written."""
+    core = added.strip()
+    return " " + core if added.removeprefix(raw[:len(raw) - len(raw.lstrip())]).startswith(" ") else core
 
 
 def _within(slots: Sequence[Any], source: str, start: int, end: int) -> list[tuple[int, int]]:
@@ -194,6 +205,7 @@ class TranslationRunner:
 
         self._capabilities: frozenset[str] = frozenset()
         self.translate_generation = 0
+        self._remainder: tuple[Any, bool] = (None, False)  # the last document asked about
         self.translate_task: asyncio.Task | None = None
         self.provenance_task: asyncio.Task | None = None
         self.translate_state = TRANSLATION_IDLE
@@ -238,7 +250,12 @@ class TranslationRunner:
         if blank(payload["source"]) or blank(payload["target"]):
             return False
         ownership = self._edits.ownership
-        return not ownership.uncertain and untranslated(ownership)
+        if ownership.uncertain:
+            return False
+        if self._remainder[0] is not ownership:  # asked twice a keystroke; a Document never changes
+            with gc_pause.paused():  # what it reads dies with it, yet would start a full collection
+                self._remainder = (ownership, untranslated(ownership))
+        return self._remainder[1]
 
     def withdraw_translation_offer(self) -> str | None:
         if self.translate_state in TRANSLATION_RESUMABLE and self.resumable() is None:
@@ -484,7 +501,8 @@ class TranslationRunner:
             if whole and not blank(target):
                 return False, 0
             waiting = {(cs, ce) for cs, ce in cores
-                       if cs < ce and any(slot.start <= cs and ce <= slot.end for slot in planned.pending)}
+                       if cs < ce and any(slot.start <= cs and ce <= slot.end and not slot.replace
+                                          for slot in planned.pending)}
             if not waiting:
                 return False, 0
             # All of them: a match in context is judged by the neighbours too.
@@ -801,7 +819,7 @@ class TranslationRunner:
         else:
             replacement = translation_of(planned.document, start, end)
             if replacement is None:
-                self.host.report_status("请选中对应的完整原文段落再重译。")
+                self.host.report_status(strings.MANUSCRIPT_TRANSLATE_WHOLE_PARAGRAPHS)
                 return
             if not replacement:
                 if planned.document.uncertain:
@@ -1028,25 +1046,59 @@ class TranslationRunner:
         if run.spot is None or run.spot[0] != key:
             ownership = self._edits.ownership
             base = _landing_base(ownership)
-            probe = land(base, run.mark, run.source, a, b, sent)
+            probe, over = land_over(base, run.mark, run.source, a, b, sent) or (None, None)
             spot = None
-            if probe is not None:
+            if over:
+                spot = (*over, "", "")
+            elif probe is not None:
                 at, inserted = _insertion(base.target, probe.target, stand_in)
                 prefix, _, suffix = inserted.partition(stand_in)
                 spot = (at, at + len(ownership.target) - len(base.target), prefix, suffix)
             run.spot = (key, spot)
         return run.spot[1]
 
+    def take_translation(self, segments: Sequence[tuple[int, int, str, list[dict]]]) -> None:
+        """Write translations made elsewhere of this very source into the empty
+        translation, as a run here would have; what is left stays waiting."""
+        source = self._edits.payload["source"]
+        ownership = mark(self._plan(), 0)
+        for a, b, added, evidence in segments:
+            ownership = land(ownership, 0, source, a, b, _landing_text(source[a:b], added), evidence) or ownership
+        if not ownership.target:
+            return
+        self._edits.landing = ownership
+        try:
+            self.host.apply_target_write(
+                ownership.target, ("target", 0, 0, len(ownership.target)), remap=AlignmentRemap(None))
+        finally:
+            self._edits.landing = None
+
+    def _write_waiting(self, run: Translation, a: int, b: int, added: str, evidence: list[dict]) -> str:
+        """Someone typed a translation for part of this unit while it was on its
+        way. Where its lines answer the source one for one, they still fill the
+        paragraphs left waiting, so none of them is asked for again."""
+        lines, answers = _rows(run.source[a:b]), _rows(added)
+        planned = self._plan()
+        run.notices = list(dict.fromkeys((*run.notices, *planned.notices)))  # adopting is said once
+        waiting = _within(planned.pending, run.source, a, b)
+        if len(lines) != len(answers) or waiting == [(a, b)]:
+            raise ClientError("destination_changed")
+        target = run.target
+        for start, end in waiting:
+            ours = [i for i, (x, y) in enumerate(lines) if start < a + y and a + x < end]
+            first, last = a + lines[ours[0]][0], a + lines[ours[-1]][1]
+            if first < start or last > end:  # part of a line: no telling which words
+                raise ClientError("destination_changed")
+            text = added[answers[ours[0]][0]:answers[ours[-1]][1]]
+            target = run.target = self._write_segment(run, first, last, text, evidence)
+        return target
+
     def _write_segment(self, run: Translation, a: int, b: int, added: str, evidence: list[dict]) -> str:
         """Land one translated unit as a single undoable write; the new target."""
         p = self._edits.payload
         ownership = self._edits.ownership
         core = added.strip()
-        # Core starts a continuation on one line with a space. Keep it, past the
-        # source's own indentation: the module decides where it is written.
-        raw = run.source[a:b]
-        spaced = added.removeprefix(raw[:len(raw) - len(raw.lstrip())]).startswith(" ")
-        text = " " + core if spaced else core
+        text = _landing_text(run.source[a:b], added)
         changed = self._edits.document_revision != run.revision
         if run.replacement == (0, len(ownership.target)) and run.scope == [(0, len(run.source))]:
             target, x, y, length = added, 0, len(ownership.target), len(added)
@@ -1062,16 +1114,22 @@ class TranslationRunner:
             remap = remap_splice(p["alignments"], "target", run.source, target, x, y, length)
         else:
             base = _landing_base(ownership)
-            landing = land(base, run.mark, run.source, a, b, text, evidence)
-            if landing is None:
-                raise ClientError("destination_changed")
+            landed = land_over(base, run.mark, run.source, a, b, text, evidence)
+            if landed is None:
+                return self._write_waiting(run, a, b, added, evidence)
+            landing, over = landed
             target = landing.target
-            x, inserted = _insertion(base.target, target, core)
-            y, length = x + len(ownership.target) - len(base.target), len(inserted)
-            start = target.find(core, x)
-            remap = remap_for_target_fill(
-                p["alignments"], run.source, target, a, b, x, start, start + len(core), length
-            )
+            if over:  # the source changed since this translation was written
+                x, y = over
+                length = len(target) - len(base.target) + (y - x)
+                remap = remap_splice(p["alignments"], "target", run.source, target, x, y, length)
+            else:
+                x, inserted = _insertion(base.target, target, core)
+                y, length = x + len(ownership.target) - len(base.target), len(inserted)
+                start = target.find(core, x)
+                remap = remap_for_target_fill(
+                    p["alignments"], run.source, target, a, b, x, start, start + len(core), length
+                )
         self._edits.landing = landing
         self._edits.join_translation = run.undo_serial if not changed else None
         try:
@@ -1237,7 +1295,9 @@ class TranslationRunner:
         if run.generation != self.translate_generation:
             return
         planned = self._plan()
-        notices = list(dict.fromkeys((*run.notices, *planned.notices)))
+        # What was said of changed or mixed lines before the run may no longer hold.
+        before = (n for n in run.notices if n.kind not in ("changed", "rewrite", "mixed"))
+        notices = list(dict.fromkeys((*before, *planned.notices)))
         pairs = self._alignment.current_pairs(self._edits.payload)
         mismatched = sum(p.status == STATUS_NEEDS_MANUAL_SPLIT for p in pairs)
         left = [part for a, b in run.scope for part in _within(planned.pending, run.source, a, b)]

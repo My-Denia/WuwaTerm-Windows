@@ -12,12 +12,16 @@ leaves out the records of cut lines, and every source or translation text that
 no longer stands in the document is null there (read as empty, which never
 equals the document). The only old text it keeps is the machine's draft of a
 translation that has changed, while its pair is still whole; where a machine's
-translation is null, reading takes that draft for it.
+translation is null, reading takes that draft for it. A text whose words all
+still stand at its place, only blanks or line breaks different, is in the
+document and is written as the string: a line split in two must not read back as
+changed.
 """
 
 from __future__ import annotations
 
 import re
+from itertools import islice
 
 from ..segmentation import WHITESPACE
 from .ownership import Document, Owner, Parts, Unit, _pieces, _recover
@@ -114,6 +118,9 @@ def encode(doc: Document, inferred: bool = False, *, draft: bool = True) -> dict
             pos -= len(text) - len(text.lstrip())
             if pos >= 0 and body.startswith(text, pos):
                 return [pos, len(text)]
+            if not keep:  # every word of it is still here, only spaced otherwise
+                words = _INK.findall(text)
+                keep = words == [m[0] for m in islice(_INK.finditer(body, max(pos, 0)), len(words))]
         return (text or None) if keep else None
 
     def texts(item, at, whole):

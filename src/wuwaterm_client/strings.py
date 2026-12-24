@@ -818,6 +818,9 @@ RECOVERY_OTHER_DRAFTS_NOTE = "（另有 {count} 份草稿。这一份开头是�
 RECOVERY_OTHER_DRAFTS_COUNT_NOTE = "（另有 {count} 份草稿）"
 RECOVERY_RESTORED_STATUS = "已恢复上次未保存的草稿。请检查后再保存或继续处理。"
 MANUSCRIPT_TRANSLATE_ONLY_BLANK = "只翻译空白的译文或尚未翻译的段落，不会覆盖已有译文。"
+MANUSCRIPT_TRANSLATE_WHOLE_PARAGRAPHS = (
+    "请在原文里选中对应的完整段落再右键「翻译选区」。译文里另外补写过段落时，先删掉补写的文字，或右键「重新翻译整篇」。"
+)
 MANUSCRIPT_TRANSLATE_CHANGED = "稿件或授权已更改，翻译已停止。已写入的译文会保留。"
 MANUSCRIPT_TRANSLATE_LEFT = "第 {line} 行起还没有译出，请再按一次“翻译”。"
 MANUSCRIPT_TRANSLATE_MORE_NOTICES = "另有 {count} 处需核对。"
