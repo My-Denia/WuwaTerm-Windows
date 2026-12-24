@@ -1132,6 +1132,31 @@ def test_a_pasted_source_translates_the_changed_line_again_and_the_added_one(qap
     asyncio.run(scenario())
 
 
+def test_nothing_is_said_of_a_rewritten_line_once_its_selection_is_translated_again(qapp) -> None:
+    async def scenario():
+        _, view = await translated_view(THREE)
+        cursor = view.target_edit.textCursor()
+        cursor.setPosition(view._payload["target"].index("乙段。") + len("乙段。"))
+        cursor.insertText(" mine")  # a person's translation: only the notice may answer
+        cursor = view.source_edit.textCursor()
+        cursor.setPosition(THREE.index("乙段") + 1)
+        cursor.insertText("改")
+        view._translate()
+        await settle(view)
+        assert "原文已改写" in view.status_label.text()
+        cursor = view.source_edit.textCursor()
+        cursor.setPosition(view._payload["source"].index("乙改段"))
+        cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
+        view.source_edit.setTextCursor(cursor)
+        view._translate_range(False)
+        await settle(view)
+        assert "[乙改段。]" in view._payload["target"] and "mine" not in view._payload["target"]
+        assert "原文" not in view.status_label.text()
+        view.close()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("pasted", ["New one.\nNew two. ", "New one. New two. "])
 def test_sentences_pasted_across_two_lines_are_translated_again(qapp, pasted) -> None:
     async def scenario():
