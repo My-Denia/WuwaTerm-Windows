@@ -17,8 +17,8 @@ def consistent(d):
     assert "".join(p.text for p in d.tgt) == d.target
 
 
-@pytest.mark.parametrize("case", FIXTURE["cases"], ids=lambda case: case["name"])
-def test_editor_plan(case):
+def played(case):
+    """The document after the scenario's edits."""
     d = (
         Document.reopen(case["source"], case["target"], case.get("alignments"), case.get("confirmed", ()))
         if case.get("reopen")
@@ -61,6 +61,12 @@ def test_editor_plan(case):
             d = edit(d, **e)
         assert d is not None
         consistent(d)
+    return d
+
+
+@pytest.mark.parametrize("case", FIXTURE["cases"], ids=lambda case: case["name"])
+def test_editor_plan(case):
+    d = played(case)
     p = plan(d)
     consistent(p.document)
     expected = dict(case["expected"])

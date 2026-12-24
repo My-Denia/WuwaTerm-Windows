@@ -867,10 +867,10 @@ def translation_of(doc: Document, a, b):
 def _spacing(before, text):
     """Core starts the translation of a continuation on one line with a space.
     It separates the two and is no part of the translation: none is written where
-    whitespace already stands ``before`` it."""
+    nothing or whitespace already stands ``before`` it."""
     if not text.startswith(" "):
         return "", text
-    return ("" if before.isspace() else " "), text[1:]
+    return ("" if not before or before.isspace() else " "), text[1:]
 
 
 def replace_pair(doc: Document, a, b, x, y, text, refs=(), human=False) -> Document:

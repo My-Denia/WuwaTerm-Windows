@@ -3,19 +3,34 @@
 ``encode`` writes which source every translated character belongs to; ``decode``
 rebuilds the same Document over the same texts, or returns None when the state
 does not fit them. Requests in flight are not kept. Offsets and lengths count
-Unicode scalars. The layout is shared with the web client, byte for byte.
+Unicode scalars, and blank is the kernel's WHITESPACE. The layout is shared with
+the web client, byte for byte: see contracts/translation-state.json.
+
+A crash draft keeps the lines cut from the manuscript, so that one pasted back
+is itself again. A manuscript file (``removed=False``) is sent to other people:
+it leaves out the records of cut lines and whatever only they refer to.
 """
 
 from __future__ import annotations
 
+import re
+
+from ..segmentation import WHITESPACE
 from .ownership import Document, Owner, Parts, Unit, _pieces
 
 VERSION = 1
+_INK = re.compile(f"[^{''.join(map(re.escape, sorted(WHITESPACE)))}]")
 _UNCERTAIN, _BY_LINE, _INFERRED = 1, 2, 4
 _ORIGINAL, _MIXED = 1, 2
 
 
-def encode(doc: Document, inferred: bool = False) -> dict:
+def _lead(text):
+    """How many blank characters ``text`` starts with."""
+    ink = _INK.search(text)
+    return len(text) if ink is None else ink.start()
+
+
+def encode(doc: Document, inferred: bool = False, *, removed: bool = True) -> dict:
     attrs, attr_ids = [[0]], {((), False, False): 0}
     owners, owner_ids = [], {}
 
@@ -39,27 +54,30 @@ def encode(doc: Document, inferred: bool = False) -> dict:
         out, pos = [], 0
         for p in pieces:
             size = len(p.text)
-            if p.text.isspace():
+            # Only the leading blanks join the previous run: a blank piece of the
+            # module can also hold controls the shared constant counts as visible.
+            blank = _lead(p.text)
+            if blank:
                 if out:
-                    out[-2] += size
+                    out[-2] += blank
                 else:
-                    out += [size, 0]
-            else:
+                    out += [blank, 0]
+            if blank < size:
                 k = attr(p)
                 if out and out[-1] == k:
-                    out[-2] += size
+                    out[-2] += size - blank
                 else:
-                    out += [size, k]
-                if first is not None:
-                    for owner in p.owners:
-                        first.setdefault(owner, pos)
+                    out += [size - blank, k]
+            if first is not None:
+                for owner in p.owners:
+                    first.setdefault(owner, pos)
             pos += size
         return out
 
     at_source, at_target = {}, {}  # where each owner is first seen on each side
     source, target = runs(doc.src, at_source), runs(doc.tgt, at_target)
-    removed = [[[text, runs(pieces)] for text, pieces in records]
-               for records in (doc.removed_src, doc.removed_tgt)]
+    cut = [[[text, runs(pieces)] for text, pieces in records] if removed else []
+           for records in (doc.removed_src, doc.removed_tgt)]
 
     units, unit_ids, unit_at = [], {}, []
     for owner in owners:
@@ -76,7 +94,7 @@ def encode(doc: Document, inferred: bool = False) -> dict:
     def held(text, body, pos):
         """``[offset, length]`` when the text stands there, else the text."""
         if text and pos is not None:
-            pos -= len(text) - len(text.lstrip())
+            pos -= _lead(text)
             if pos >= 0 and body.startswith(text, pos):
                 return [pos, len(text)]
         return text
@@ -101,8 +119,8 @@ def encode(doc: Document, inferred: bool = False) -> dict:
         "units": [[*texts(unit, at), int(unit.human), *unit.lines,
                    [[ref["kind"], ref["source"], ref["target"]] for ref in unit.refs]]
                   for unit, at in zip(units, unit_at)],
-        "removed_source": removed[0],
-        "removed_target": removed[1],
+        "removed_source": cut[0],
+        "removed_target": cut[1],
     }
 
 
@@ -172,11 +190,11 @@ def decode(state, source: str, target: str) -> tuple[Document, bool] | None:
                 raise ValueError("invalid translation state")
             return tuple(out)
 
-        removed = [tuple((_string(value), pieces(runs, value)) for value, runs in state[key])
+        cut = [tuple((_string(value), pieces(runs, value)) for value, runs in state[key])
                    for key in ("removed_source", "removed_target")]
         doc = Document(source, target, Parts.of(pieces(state["source"], source)),
                        Parts.of(pieces(state["target"], target)),
-                       bool(flags & _UNCERTAIN), bool(flags & _BY_LINE), *removed)
+                       bool(flags & _UNCERTAIN), bool(flags & _BY_LINE), *cut)
     except (KeyError, TypeError, ValueError, IndexError):
         return None
     return doc, bool(flags & _INFERRED)
