@@ -21,18 +21,29 @@ def dumps(state):
     return json.dumps(state, ensure_ascii=False, separators=(",", ":"))
 
 
+def assert_no_deleted_text(state):
+    """A file holds no source or translation text except where it stands."""
+    assert state["removed_source"] == state["removed_target"] == []
+    texts = [value for unit in state["units"] for value in unit[:2]]
+    texts += [value for owner in state["owners"] if type(owner) is list for value in owner[1:3]]
+    assert not [value for value in texts if type(value) is str]
+
+
 @pytest.mark.parametrize("case", CONTRACT["cases"], ids=lambda case: case["name"])
 def test_state_is_written_and_read_back(case):
     d = played(SCENARIOS[case["name"]])
     inferred = case.get("inferred", False)
-    for removed, expected in ((True, case["state"]), (False, case.get("file", case["state"]))):
-        assert dumps(encode(d, inferred, removed=removed)) == expected
+    for draft, expected in ((True, case["state"]), (False, case.get("file", case["state"]))):
+        assert dumps(encode(d, inferred, draft=draft)) == expected
         back, flag = decode(json.loads(expected), d.source, d.target)
         consistent(back)
         assert flag == inferred
-        assert dumps(encode(back, flag, removed=removed)) == expected
+        assert dumps(encode(back, flag, draft=draft)) == expected
         was, now = plan(d), plan(back)
         assert (now.pending, now.done, now.notices) == (was.pending, was.done, was.notices)
+        if not draft:
+            assert dumps(encode(back, flag)) == expected  # the autosave of an opened file
+            assert_no_deleted_text(json.loads(expected))
 
 
 @pytest.mark.parametrize("case", CONTRACT["rejected"], ids=lambda case: case["name"])

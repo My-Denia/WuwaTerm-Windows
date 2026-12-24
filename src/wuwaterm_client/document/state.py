@@ -6,9 +6,12 @@ does not fit them. Requests in flight are not kept. Offsets and lengths count
 Unicode scalars, and blank is the kernel's WHITESPACE. The layout is shared with
 the web client, byte for byte: see contracts/translation-state.json.
 
-A crash draft keeps the lines cut from the manuscript, so that one pasted back
-is itself again. A manuscript file (``removed=False``) is sent to other people:
-it leaves out the records of cut lines and whatever only they refer to.
+A crash draft keeps what was deleted or changed, so that a line put back is
+itself again. A manuscript file (``draft=False``) is sent to other people: it
+leaves out the records of cut lines, and every source or translation text that
+no longer stands in the document is null there (read as empty, which never
+equals the document). The only old text it keeps is the machine's draft of a
+translation a person has changed, while its pair is still whole.
 """
 
 from __future__ import annotations
@@ -30,7 +33,7 @@ def _lead(text):
     return len(text) if ink is None else ink.start()
 
 
-def encode(doc: Document, inferred: bool = False, *, removed: bool = True) -> dict:
+def encode(doc: Document, inferred: bool = False, *, draft: bool = True) -> dict:
     attrs, attr_ids = [[0]], {((), False, False): 0}
     owners, owner_ids = [], {}
 
@@ -76,7 +79,7 @@ def encode(doc: Document, inferred: bool = False, *, removed: bool = True) -> di
 
     at_source, at_target = {}, {}  # where each owner is first seen on each side
     source, target = runs(doc.src, at_source), runs(doc.tgt, at_target)
-    cut = [[[text, runs(pieces)] for text, pieces in records] if removed else []
+    cut = [[[text, runs(pieces)] for text, pieces in records] if draft else []
            for records in (doc.removed_src, doc.removed_tgt)]
 
     units, unit_ids, unit_at = [], {}, []
@@ -91,24 +94,34 @@ def encode(doc: Document, inferred: bool = False, *, removed: bool = True) -> di
             if pos is not None and (spot[side] is None or pos < spot[side]):
                 spot[side] = pos
 
-    def held(text, body, pos):
-        """``[offset, length]`` when the text stands there, else the text."""
+    def held(text, body, pos, keep):
+        """``[offset, length]`` when the text stands there; else the text if it
+        is kept and known, or None. ``pos`` is its first owned piece, so what
+        leads it is blank as the module splits, not as runs are."""
         if text and pos is not None:
-            pos -= _lead(text)
+            pos -= len(text) - len(text.lstrip())
             if pos >= 0 and body.startswith(text, pos):
                 return [pos, len(text)]
-        return text
+        return (text or None) if keep else None
 
-    def texts(item, at):
+    def texts(item, at, whole):
         x, y = at
-        return [held(item.source, doc.source, x), held(item.target, doc.target, y),
-                held(item.baseline, doc.target, y)]
+        return [held(item.source, doc.source, x, draft), held(item.target, doc.target, y, draft),
+                None if item.baseline is None else held(item.baseline, doc.target, y, draft or whole)]
+
+    # A pair is whole while each of its owners still has both sides.
+    both = [owner in at_source and owner in at_target for owner in owners]
+    standing = [0] * len(units)
+    for owner, two in zip(owners, both):
+        standing[unit_ids[owner.unit]] += two
+    written = [texts(unit, at, n >= (unit.lines[0] if unit.lines[0] == unit.lines[1] else 1))
+               for unit, at, n in zip(units, unit_at, standing)]
 
     listed = []
-    for owner in owners:
-        unit, i = owner.unit, unit_ids[owner.unit]
-        same = (owner.source, owner.target, owner.baseline) == (unit.source, unit.target, unit.baseline)
-        listed.append(i if same else [i, *texts(owner, (at_source.get(owner), at_target.get(owner)))])
+    for owner, two in zip(owners, both):
+        i = unit_ids[owner.unit]
+        mine = texts(owner, (at_source.get(owner), at_target.get(owner)), two)
+        listed.append(i if mine == written[i] else [i, *mine])
     return {
         "version": VERSION,
         "flags": _UNCERTAIN * doc.uncertain | _BY_LINE * doc.by_line | _INFERRED * inferred,
@@ -116,9 +129,9 @@ def encode(doc: Document, inferred: bool = False, *, removed: bool = True) -> di
         "target": target,
         "attrs": attrs,
         "owners": listed,
-        "units": [[*texts(unit, at), int(unit.human), *unit.lines,
+        "units": [[*said, int(unit.human), *unit.lines,
                    [[ref["kind"], ref["source"], ref["target"]] for ref in unit.refs]]
-                  for unit, at in zip(units, unit_at)],
+                  for unit, said in zip(units, written)],
         "removed_source": cut[0],
         "removed_target": cut[1],
     }
@@ -144,8 +157,8 @@ def decode(state, source: str, target: str) -> tuple[Document, bool] | None:
             return None
         flags = _count(state["flags"], 8)
 
-        def text(value, body, optional=False):
-            if value is None and optional:
+        def text(value, body):
+            if value is None:
                 return None
             if type(value) is list:
                 pos, size = value
@@ -156,7 +169,7 @@ def decode(state, source: str, target: str) -> tuple[Document, bool] | None:
 
         def texts(entry):
             x, y, base = entry
-            return text(x, source), text(y, target), text(base, target, optional=True)
+            return text(x, source) or "", text(y, target) or "", text(base, target)
 
         units = []
         for x, y, base, human, m, n, refs in state["units"]:
