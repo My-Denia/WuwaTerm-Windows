@@ -171,7 +171,10 @@ class DocumentEditStore:
             previous = moved[-1].end if moved else 0
             prefix = (side == "target" and start == end == a
                       and not self.payload["source"][previous:r.start].strip())
-            if end <= a and not prefix:
+            if (side == "target" and start == end == b and r is self.receipts[-1]
+                    and not self.payload["source"][r.end:].strip()):
+                r = replace(r, right=b + delta, human=True)
+            elif end <= a and not prefix:
                 if not delta:
                     moved.append(r)
                     continue

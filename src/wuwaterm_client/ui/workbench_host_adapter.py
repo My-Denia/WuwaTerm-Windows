@@ -9,6 +9,7 @@ by the controller, so the runs stay testable without a widget.
 """
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -25,6 +26,19 @@ if TYPE_CHECKING:  # the view imports this module, so only the annotation needs 
 class _WorkbenchHostAdapter(WorkbenchHost):
     def __init__(self, view: "ManuscriptView") -> None:
         self._view = view
+
+    async def wait_for_composition(self) -> None:
+        # Replacing the editor document would discard Qt's uncommitted text.
+        editors = (self._view.source_edit, self._view.target_edit)
+        while any(editor._ime_active for editor in editors):
+            changed = asyncio.Event()
+            for editor in editors:
+                editor.compositionChanged.connect(changed.set)
+            try:
+                await changed.wait()
+            finally:
+                for editor in editors:
+                    editor.compositionChanged.disconnect(changed.set)
 
     def refresh_semantic(self) -> None:
         self._view._refresh_semantic()

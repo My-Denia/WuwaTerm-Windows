@@ -484,7 +484,7 @@ async def _read_document(response, body, receive):
             elif remaining is None:
                 raise ValueError
             elif event == "complete":
-                receive(event, item)
+                await receive(event, item)
                 if item["status"] == "done" and delivered == remaining:
                     return None
                 if item["status"] != "partial":
@@ -521,7 +521,7 @@ async def _read_document(response, body, receive):
                     delivered += 1
             else:
                 continue
-            if receive(event, item) and event == "segment" and delivered < remaining:
+            if await receive(event, item) and event == "segment" and delivered < remaining:
                 return 0
             event = ""
     raise ClientError(ERROR_OFFLINE)
@@ -913,7 +913,7 @@ class ApiClient:
             body["to"] = draft.direction or to
         output = draft.output
 
-        def receive(event, item):
+        async def receive(event, item):
             if event == "start":
                 body["to"] = item["direction"]
                 draft.request_id = item["request_id"]

@@ -624,6 +624,7 @@ class TranslationRunner:
     async def _start_translation_after_identity(self, single_segment: bool, basis: tuple[Any, ...]) -> None:
         generation = self.translate_generation
         await self._refresh_identity()
+        await self._wait_for_composition()
         if generation != self.translate_generation:
             return
         if self.provenance_task is asyncio.current_task():
@@ -1198,8 +1199,18 @@ class TranslationRunner:
                 or run.memory != self.host.precedents_selected()
             )
 
+    async def _wait_for_composition(self):
+        wait = getattr(self.host, "wait_for_composition", None)
+        if wait is not None:
+            await wait()
+
     async def run_translation(self, run: Translation) -> None:
         doc = DocumentText(run.source)
+
+        async def receive(event, item):
+            if event == "segment":
+                await self._wait_for_composition()
+            return self._receive(run, doc, event, item)
 
         def capabilities_changed(caps):
             self._capabilities = caps
@@ -1210,7 +1221,7 @@ class TranslationRunner:
                 raise ClientError(ERROR_CORE_DISCONNECTED)
             await self._api_client.translate_document(
                 lambda: self._prepare(run, doc),
-                lambda event, item: self._receive(run, doc, event, item),
+                receive,
                 capabilities_changed=capabilities_changed,
             )
         except ClientError as exc:

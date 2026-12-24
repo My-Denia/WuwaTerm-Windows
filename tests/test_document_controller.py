@@ -219,14 +219,14 @@ class FakeClient:
                 if a + piece.start not in done:
                     units.append(dict(start=a+piece.start, end=a+piece.end,
                                       core_start=a+piece.core_start, core_end=a+piece.core_end))
-        receive("start", dict(request_id="r", remaining=len(units)))
+        await receive("start", dict(request_id="r", remaining=len(units)))
         for unit in units:
-            receive("unit", unit)
+            await receive("unit", unit)
             call = {"text": source[unit["core_start"]:unit["core_end"]], "to": body["to"], "body": body}
             self.translation_calls.append(call)
             await self._before("translate")
-            receive("segment", dict(unit, text=self.translation(call).text, kind="llm"))
-        receive("complete", dict(usage={"model_calls": len(units)}))
+            await receive("segment", dict(unit, text=self.translation(call).text, kind="llm"))
+        await receive("complete", dict(usage={"model_calls": len(units)}))
 
 
 class StubHost:
