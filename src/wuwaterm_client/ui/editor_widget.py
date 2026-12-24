@@ -240,7 +240,7 @@ class LosslessEditor(QPlainTextEdit):
         try:
             if keep_view:
                 self._replace_changed(shown)
-            else:
+            if not keep_view or self.toPlainText() != shown:  # Qt drops a U+FEFF that starts an inserted piece
                 super().setPlainText(raw)
             if self.toPlainText() != shown:
                 raise ValueError("text cannot be represented by Qt")

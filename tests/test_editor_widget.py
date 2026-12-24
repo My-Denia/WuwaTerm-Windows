@@ -11,10 +11,15 @@ U+FDD1 become a newline anywhere).
 from __future__ import annotations
 
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QInputMethodEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
+from wuwaterm_client.api import ApiClient
+from wuwaterm_client.manuscript import empty_workfile
 from wuwaterm_client.ui.editor_widget import LosslessEditor
+from wuwaterm_client.ui.manuscript_view import ManuscriptView
 
 # One sample per character and position: leading, interior and trailing, because
 # Qt only drops a byte-order mark at the very start of a document.
@@ -74,3 +79,28 @@ def test_a_caret_and_its_composition_stay_with_their_paragraph_when_one_is_inser
     editor.set_raw_text("P1 one.\n\nP2 two.\n\nP4 four.", keep_view=True)
     assert editor.textCursor().position() == editor.toPlainText().index("P4")
     assert editor.textCursor().block().layout().preeditAreaText() == "zhong"
+
+
+def test_undoing_a_deletion_that_started_with_a_byte_order_mark_keeps_screen_and_manuscript_together(qapp) -> None:
+    # Qt drops a U+FEFF that starts an inserted piece, so putting only the deleted piece back falls short.
+    view = ManuscriptView(ApiClient("https://example.invalid", token_provider=lambda: "t"))
+    value = empty_workfile()
+    value.update(source="今汐站在这里。", target="Jinhsi \ufeffstood here.", direction="en")
+    view._set_payload(value)
+    editor = view.target_edit
+    try:
+        cursor = editor.textCursor()
+        cursor.setPosition(editor.toPlainText().index("\ufeff"))
+        cursor.setPosition(cursor.position() + len("\ufeffstood "), cursor.MoveMode.KeepAnchor)
+        editor.setTextCursor(cursor)
+        QTest.keyClick(editor, Qt.Key.Key_Delete)
+        QTest.keyClick(editor, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+        assert editor.toPlainText() == view._payload["target"] == "Jinhsi \ufeffstood here."
+        cursor = editor.textCursor()
+        cursor.setPosition(len(editor.toPlainText()))
+        editor.setTextCursor(cursor)
+        QTest.keyClick(editor, "!")
+        assert editor.toPlainText() == view._payload["target"] == "Jinhsi \ufeffstood here.!"
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
