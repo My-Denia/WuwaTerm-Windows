@@ -450,10 +450,11 @@ class Notice(NamedTuple):
     def message(self):
         lines = str(self.first) if self.first == self.last else f"{self.first}–{self.last}"
         return f"第 {lines} 行：" + {
-            "align": "请先确认原文和译文的对应位置。", "mixed": "混有未译内容，请选中重译。",
+            "align": "认不出哪段对哪段，请让译文段数不多于原文（用空行分段）后再按“翻译”。",
+            "kept": "按现有译文处理，请核对。", "mixed": "混有未译内容，请选中重译。",
             "manual": "按你写的译文处理，请核对。", "order": "请按原文顺序移动译文。",
             "rewrite": "原文已改写，译文还是旧的，要重译请选中。",
-            "ambiguous": "请补全或删去对应译文。", "mismatch": "段落不对应，请手动对齐。",
+            "ambiguous": "请补全或删去对应译文。", "mismatch": "两侧行数和翻译时不一样，请核对，要重译请选中。",
             "blocked": "没有安全落点，请选中相邻段一起重译。"}[self.kind]
 
 

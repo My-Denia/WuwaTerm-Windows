@@ -42,7 +42,7 @@ from ..config import MAX_PANEL_WIDTH, MIN_PANEL_WIDTH
 from ..errors import ClientError
 from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
-from ..document.ownership import Document
+from ..document.ownership import Document, translation_of
 from ..document_controller import (
     DOCUMENT_REVIEW_LIMIT as _DOCUMENT_REVIEW_LIMIT, Translation as _Translation,
     DocumentRunController, blank as _blank,
@@ -3735,7 +3735,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if reported is not None and editor.last_edit_view is not None:
                 view_state[side] = editor.last_edit_view
             outcome = self._controller.edit_text(side, texts[side], edit=reported, view_state=view_state,
-                                                 composing=editor._ime_active)
+                                                 composing=editor.composition_continues)
             self._finish(outcome, editors=False)
 
     def _start_review(self) -> None:
@@ -3752,6 +3752,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         recheck = self._records_with_input_change(None)
         value = self._draft_snapshot()
         value["alignments"] = None
+        edits = self._controller.edits
+        edits.landing, edits.inferred = edits.automatic(), bool(value["target"].strip())
         self._apply_edit(value, editors_already_updated=True, alignment_reset=True)
         self.status_label.setText(strings.MANUSCRIPT_AUTO_ALIGN_RECHECK.format(count=recheck) if recheck
                                   else strings.MANUSCRIPT_AUTO_ALIGN_SET)
@@ -5986,7 +5988,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 continue
             # Only a segment with no translation at all: filling one that has
             # text would replace somebody's work without them choosing it.
-            if pair.target.core_end > pair.target.core_start:
+            if (pair.target.core_end > pair.target.core_start
+                    or translation_of(self._controller.edits.ownership,
+                                      pair.source.core_start, pair.source.core_end) != ()):
                 continue
             text = item.match.entry.target_text if item.match is not None else ""
             if text.strip():
@@ -7080,8 +7084,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                                     value["source"], value["target"])
         value["alignments"] = remap.alignments
         if side == "target":
-            self._controller.edits.landing = Document.reopen(
-                value["source"], text, confirmed=[(0, len(text))] if pasted else ())
+            edits = self._controller.edits
+            edits.landing = edits.pasted(text) if pasted else Document.reopen(value["source"], text)
+            edits.inferred = True
         self._apply_edit(value, remap=remap)
         self._capture_tm_promote_baselines()
         self.status_label.setText(strings.IMPORT_REPLACED[side])

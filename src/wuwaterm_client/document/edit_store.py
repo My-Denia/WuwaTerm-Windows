@@ -50,7 +50,7 @@ from ..manuscript import (
 )
 from ..segmentation import SEGMENTATION_VERSION
 from .alignment_state import AlignmentState
-from .ownership import Document, replace_pair
+from .ownership import Document, plan, realign, replace_pair, translation_of
 from .ownership import edit as edit_ownership
 
 
@@ -73,6 +73,17 @@ def ownership_of(value: Mapping[str, Any]) -> Document:
         return Document.reopen(value["source"], value["target"], value.get("alignments"), confirmed)
     except ValueError:
         return Document.reopen(value["source"], value["target"], None, confirmed)
+
+
+def _paragraph_pairs(paired: Document) -> list[tuple[int, int, int, int]] | None:
+    """(source, target) spans of a document just paired by paragraphs."""
+    pairs = []
+    for row in plan(paired).done:
+        span = translation_of(paired, row["start"], row["end"])
+        if not span:
+            return None
+        pairs.append((row["start"], row["end"], *span))
+    return pairs
 
 
 def _text_steps(
@@ -139,6 +150,8 @@ class DocumentEditStore:
         self._payload: dict[str, Any] = empty_workfile()
         self.ownership: Document = ownership_of(self._payload)
         self._foreign = False
+        # The pairing was inferred from paragraphs and no press has said so yet.
+        self.inferred = False
         self.history = EditHistory()
         self.document_revision = 0
         self.alignment_invalidations: list[dict[str, Any]] = []
@@ -162,6 +175,7 @@ class DocumentEditStore:
         held = self.ownership
         if self._foreign or (held.source, held.target) != (value["source"], value["target"]):
             self.ownership, self._foreign = ownership_of(value), False
+            self.inferred = value["alignments"] is None and not value["target"].isspace() and bool(value["target"])
 
     def forget_ownership(self) -> None:
         """The next payload is another document, even if its texts look the same."""
@@ -188,6 +202,37 @@ class DocumentEditStore:
         for a, b, start, end, inserted in reversed(pieces):
             landing = replace_pair(landing, a, b, start, end, inserted, human=True)
         return landing
+
+    def pasted(self, text: str) -> Document | None:
+        """Ownership for a whole translation the person pasted: paired by
+        paragraphs as on reopening, theirs, and changed from whatever it covers.
+        None when it does not pair that way: then it is an ordinary edit."""
+        held = self.ownership
+        paired = Document.reopen(held.source, text)
+        pairs = None if paired.uncertain else _paragraph_pairs(paired)
+        if pairs is None:
+            return None
+        covered = plan(held).done
+        units = []
+        for a, b, x, y in pairs:
+            # What the machine had there, so only what differs stays claimed.
+            before = (old.get("baseline") if old["origin"] == "human" else old.get("target")
+                      for old in covered if a <= old["start"] and old["end"] <= b)
+            units.append(dict(start=a, end=b, left=x, right=y, human=True,
+                              baseline="\n".join(v for v in before if v) or None))
+        return Document.seed(held.source, text, units)
+
+    def automatic(self) -> Document:
+        """Ownership once the person drops a hand alignment for paragraph
+        pairing: those pairs, each keeping where its words came from. The held
+        one when paragraphs do not pair."""
+        held = self.ownership
+        paired = Document.reopen(held.source, held.target)
+        pairs = None if paired.uncertain else _paragraph_pairs(paired)
+        if pairs is None:
+            return held
+        return realign(held, [dict(source=dict(start=a, end=b), target=dict(start=x, end=y))
+                              for a, b, x, y in pairs])
 
     def _land(self, draft: Mapping[str, Any]) -> bool:
         """Take the pending ownership when it is over exactly these texts."""

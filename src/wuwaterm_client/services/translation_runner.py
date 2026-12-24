@@ -37,7 +37,6 @@ from ..document.ownership import (
 from ..document_edits import (
     MAX_SPAN_SCALARS,
     AlignmentRemap,
-    build_target_fill_transaction,
     remap_for_target_fill,
     remap_splice,
 )
@@ -102,6 +101,37 @@ def _within(slots: Sequence[Any], source: str, start: int, end: int) -> list[tup
 
 def _line(text: str, offset: int) -> int:
     return len(re.findall(r"\r\n|\r|\n", text[:offset])) + 1
+
+
+def _kept(source: str, planned: Any) -> list[Notice]:
+    """The lines that stay as they are already translated, by stretch."""
+    stretches: list[list[int]] = []
+    open_ = False
+    rows = [(row["start"], row["end"], True) for row in planned.done]
+    for start, end, done in sorted(rows + [(slot.start, slot.end, False) for slot in planned.pending]):
+        if done:
+            last = _line(source, end - 1)
+            if open_:
+                stretches[-1][1] = last
+            else:
+                stretches.append([_line(source, start), last])
+        open_ = done
+    return [Notice("kept", first, last) for first, last in stretches]
+
+
+def _leaves_out(held: list[dict], rows: list[dict]) -> bool:
+    """Whether the ``held`` alignments miss, or call untranslated, something
+    that ``rows`` show as translated: reopening them would translate it again."""
+    def meets(a: dict, b: dict) -> bool:
+        return a["start"] < b["end"] and b["start"] < a["end"]
+
+    for row in rows:
+        if row["target"] is None:
+            continue
+        said = [item["target"] is not None for item in held if meets(item["source"], row["source"])]
+        if not said or not all(said):
+            return True
+    return False
 
 
 def _note(notices: Sequence[Notice]) -> str:
@@ -388,42 +418,70 @@ class TranslationRunner:
         flush()
         return classes
 
-    def _apply_tm_fill_transaction(
-        self,
-        raw_target: str,
-        alignments: list[dict[str, Any]] | None,
-        fills: Sequence[tuple[int, int, str, int, int]],
-    ) -> bool:
-        source = self._edits.payload["source"]
-        current, edits, combined_remap = build_target_fill_transaction(
-            source,
-            raw_target,
-            copy.deepcopy(alignments),
-            fills,
-            whitespace=WHITESPACE,
-            separate_paragraphs=True,
-        )
-        landing = self._edits.adoption(raw_target, current, edits, fills)
-        if combined_remap.alignments is None and not inferable(landing):
-            rows = export_alignments(landing)
-            if rows and valid_alignments(rows, source, current):
-                combined_remap = AlignmentRemap(rows)
-        self._edits.landing = landing
+    def _adopt_from_memory(
+        self, matches: Sequence[tuple[int, int, str]], rows: list[dict[str, Any]] | None,
+    ) -> int | None:
+        """Write reused translations into their pending places as one undo step.
+
+        ``matches`` are ``(source_start, source_end, text)`` in source order;
+        ``rows`` the alignments to fill, or None to leave pairing to inference.
+        The module places each translation as it places a unit from Core, and it
+        is the person's: they confirmed it before. The count written, or None
+        when the editor refused the write.
+        """
+        payload = self._edits.payload
+        source, raw = payload["source"], payload["target"]
+        base = _landing_base(self._edits.ownership)
+        key = next(self._marks)
+        doc = mark(plan(base), key)
+        written: list[tuple[int, int]] = []  # position in ``base``, length
+        grown = 0
+        for a, b, text in matches:
+            text = text.strip()
+            # Spaces before a sentence are part of its unit, as in Core's: they
+            # are what separates the two translations on one line.
+            a = len(source[:a].rstrip(" \t\u3000"))
+            landed = land(doc, key, source, a, b, text)
+            if landed is None:
+                continue
+            at, added = _insertion(doc.target, landed.target, text)
+            x = landed.target.find(text, at)
+            rows = remap_for_target_fill(
+                rows, source, landed.target, a, b, at, x, x + len(text), len(added)
+            ).alignments
+            doc = replace_pair(landed, a, b, x, x + len(text), text, human=True)
+            written.append((at - grown, len(added)))
+            grown += len(added)
+        if not written:
+            return 0
+        if rows is None and not inferable(doc):
+            kept = export_alignments(doc)
+            if kept and valid_alignments(kept, source, doc.target):
+                rows = kept
+        # Last first, so every offset is in the text before it. A target of only
+        # whitespace is replaced by the first one.
+        cleared = len(raw) - len(base.target)
+        edits = [("target", at + cleared, at + cleared, length) for at, length in reversed(written[1:])]
+        edits.append(("target", written[0][0], written[0][0] + cleared, written[0][1]))
+        remap = AlignmentRemap(rows)
+        self._edits.landing = doc
         try:
             multi = getattr(self.host, "apply_target_edits", None)
             if callable(multi):
-                return bool(multi(current, edits, remap=combined_remap))
-            if len(edits) == 1:
-                return self.host.apply_target_write(current, edits[0], remap=combined_remap)
-            value = self._edits.draft_snapshot()
-            value["target"] = current
-            value["alignments"] = combined_remap.alignments
-            outcome = self._edits.apply_edit(value, edits=edits, remap=combined_remap)
-            return outcome.committed
+                ok = multi(doc.target, edits, remap=remap)
+            elif len(edits) == 1:
+                ok = self.host.apply_target_write(doc.target, edits[0], remap=remap)
+            else:
+                value = self._edits.draft_snapshot()
+                value["target"] = doc.target
+                value["alignments"] = rows
+                ok = self._edits.apply_edit(value, edits=edits, remap=remap).committed
         finally:
             self._edits.landing = None
+        return len(written) if ok else None
 
     def _prefill_from_translation_memory(self, terms_rev: str, game_ver: str | None) -> tuple[bool, int]:
+        """Reuse confirmed translations for what has none yet: (refused, filled)."""
         memory = self.translation_memory
         if memory is None or not memory.usable:
             return False, 0
@@ -432,105 +490,64 @@ class TranslationRunner:
         if blank(source):
             return False, 0
         try:
-            if payload["alignments"] is not None:
-                pairs = self._alignment.current_pairs(payload)
-                if not pairs:
-                    return False, 0
-                sources = [source[p.source.core_start:p.source.core_end] for p in pairs]
-                classes = self.classify_tm_sources(sources, direction, terms_rev, game_ver)
-                fills: list[tuple[int, int, str, int, int]] = []
-                for p, item in zip(pairs, classes):
-                    if p.status != STATUS_UNTRANSLATED:
-                        continue
-                    if item is None or item.status != tm.TM_STATUS_CONTEXT_EXACT_FRESH or item.match is None:
-                        continue
-                    text = item.match.entry.target_text
-                    if text.strip():
-                        fills.append((p.target.core_start, p.target.core_end, text, p.source.start, p.source.end))
-                if not fills:
-                    return False, 0
-                fills.sort(key=lambda item: (item[0], item[1], item[3], item[4]))
-                if not self._apply_tm_fill_transaction(target, payload["alignments"], fills):
-                    return True, 0
-                return False, len(fills)
-
-            if blank(target):
-                para_ranges = seg_paragraph_ranges(source)
-                if not para_ranges:
-                    return False, 0
-                para_cores = [seg_core(source, ps, pe) for ps, pe in para_ranges]
-                sources = [source[cs:ce] for cs, ce in para_cores]
-                classes = self.classify_tm_sources(sources, direction, terms_rev, game_ver)
-                matched = [
-                    i
-                    for i, item in enumerate(classes)
-                    if item is not None
-                    and item.status == tm.TM_STATUS_CONTEXT_EXACT_FRESH
-                    and item.match is not None
-                    and item.match.entry.target_text.strip()
-                ]
-                if not matched:
-                    return False, 0
-                if len(para_cores) > 64:
-                    if len(matched) == len(para_cores):
-                        texts = [classes[i].match.entry.target_text for i in matched]  # type: ignore[union-attr]
-                        changed = "\n\n".join(texts)
-                        units, left = [], 0
-                        for (cs, ce), text in zip(para_cores, texts):
-                            units.append(dict(start=cs, end=ce, left=left, right=left + len(text), human=True))
-                            left += len(text) + 2
-                        self._edits.landing = Document.seed(source, changed, units)
-                        try:
-                            ok = self.host.apply_target_write(
-                                changed, ("target", 0, 0, len(changed)), remap=AlignmentRemap(None),
-                                clear_protection=True,
-                            )
-                        finally:
-                            self._edits.landing = None
-                        return (not ok), (len(matched) if ok else 0)
-                    return False, 0
-                align_cores = [(cs, ce) for cs, ce in para_cores if 0 < ce - cs <= MAX_SPAN_SCALARS]
-                base_alignments = [
-                    {"source": {"start": cs, "end": ce, "text": source[cs:ce]}, "target": None}
-                    for cs, ce in align_cores
-                ]
-                fills = [
-                    (0, 0, classes[i].match.entry.target_text, para_cores[i][0], para_cores[i][1])  # type: ignore[union-attr]
-                    for i in matched
-                ]
-                if not self._apply_tm_fill_transaction("", base_alignments, fills):
-                    return True, 0
-                return False, len(fills)
-
-            # A partly translated manuscript: fill whole paragraphs still waiting.
             planned = self._plan()
-            waiting = [
-                (cs, ce, slot.at)
-                for cs, ce in (seg_core(source, ps, pe) for ps, pe in seg_paragraph_ranges(source))
-                for slot in planned.pending
-                if slot.start <= cs < ce <= slot.end
-            ]
+            if not planned.pending:
+                return False, 0
+            explicit = payload["alignments"] is not None
+            if explicit:
+                cores = [(p.source.core_start, p.source.core_end)
+                         for p in self._alignment.current_pairs(payload)]
+            else:
+                cores = [seg_core(source, ps, pe) for ps, pe in seg_paragraph_ranges(source)]
+            # Past what the file's alignments hold, reuse all of it or none.
+            whole = not explicit and len(cores) > 64
+            if whole and not blank(target):
+                return False, 0
+            waiting = {(cs, ce) for cs, ce in cores
+                       if cs < ce and any(slot.start <= cs and ce <= slot.end for slot in planned.pending)}
             if not waiting:
                 return False, 0
+            # All of them: a match in context is judged by the neighbours too.
             classes = self.classify_tm_sources(
-                [source[cs:ce] for cs, ce, _ in waiting], direction, terms_rev, game_ver
+                [source[cs:ce] for cs, ce in cores], direction, terms_rev, game_ver
             )
-            fills = [
-                (at, at, item.match.entry.target_text, cs, ce)
-                for (cs, ce, at), item in zip(waiting, classes)
-                if item is not None
+            matches = [
+                (cs, ce, item.match.entry.target_text)
+                for (cs, ce), item in zip(cores, classes)
+                if (cs, ce) in waiting
+                and item is not None
                 and item.status == tm.TM_STATUS_CONTEXT_EXACT_FRESH
                 and item.match is not None
                 and item.match.entry.target_text.strip()
             ]
-            if not fills:
+            if not matches:
                 return False, 0
-            if not self._apply_tm_fill_transaction(target, None, fills):
-                return True, 0
-            return False, len(fills)
+            if not whole:
+                rows = payload["alignments"]
+                if not explicit and blank(target):
+                    rows = [{"source": {"start": cs, "end": ce, "text": source[cs:ce]}, "target": None}
+                            for cs, ce in cores if 0 < ce - cs <= MAX_SPAN_SCALARS]
+                filled = self._adopt_from_memory(matches, rows)
+                return (True, 0) if filled is None else (False, filled)
+            if len(matches) != len(cores):
+                return False, 0
+            texts = [text for _, _, text in matches]
+            changed = "\n\n".join(texts)
+            units, left = [], 0
+            for (cs, ce), text in zip(cores, texts):
+                units.append(dict(start=cs, end=ce, left=left, right=left + len(text), human=True))
+                left += len(text) + 2
+            self._edits.landing = Document.seed(source, changed, units)
+            try:
+                ok = self.host.apply_target_write(
+                    changed, ("target", 0, 0, len(changed)), remap=AlignmentRemap(None),
+                    clear_protection=True,
+                )
+            finally:
+                self._edits.landing = None
+            return (not ok), (len(matches) if ok else 0)
         except (tm.TmError, OSError):
             return False, 0
-        return False, 0
 
     def _record_tm_summary(
         self,
@@ -659,6 +676,13 @@ class TranslationRunner:
             self._translate_selected(probed)
             return
 
+        kept: list[Notice] = []
+        if self._edits.inferred:
+            # A reopened or imported translation: say which of it is taken as done.
+            before = self._plan()
+            if before.pending:
+                kept = _kept(self._edits.payload["source"], before)
+                self._edits.inferred = False
         tm_reused = 0
         tm_revision: str | None = None
         tm_game_version: str | None = None
@@ -675,16 +699,17 @@ class TranslationRunner:
         payload = self._edits.payload
         source, target, direction = payload["source"], payload["target"], payload["direction"]
         planned = self._plan()
+        notices = [*kept, *planned.notices]
         if not planned.pending and not tm_reused:
-            self.host.report_status(_note(planned.notices) or strings.MANUSCRIPT_TRANSLATE_ONLY_BLANK)
+            self.host.report_status(_note(notices) or strings.MANUSCRIPT_TRANSLATE_ONLY_BLANK)
             return
         self.stop_translation()
         if not planned.pending:
-            self._report_reused(tm_reused, tm_revision, tm_game_version, planned.notices)
+            self._report_reused(tm_reused, tm_revision, tm_game_version, notices)
             return
         self._launch(Translation(
             self.translate_generation, source, direction, target,
-            scope=[(slot.start, slot.end) for slot in planned.pending], notices=list(planned.notices),
+            scope=[(slot.start, slot.end) for slot in planned.pending], notices=notices,
             probed=probed, tm_reused=tm_reused, tm_revision=tm_revision, tm_game_version=tm_game_version,
         ))
 
@@ -838,15 +863,16 @@ class TranslationRunner:
         """The alignment field to save, and whether the pairing could not be kept."""
         self.sync_edits()
         p = self._edits.payload
-        if p["alignments"] is not None:
-            return p["alignments"], False
+        held = p["alignments"]
         ownership = self._edits.ownership
-        if ownership.uncertain or inferable(ownership):
-            return None, False
+        if ownership.uncertain or (held is None and inferable(ownership)):
+            return held, False
         rows = export_alignments(ownership)
         if rows is None or not valid_alignments(rows, p["source"], p["target"]):
-            return None, True
-        return rows or None, False
+            return held, True
+        if held is not None and not _leaves_out(held, rows):
+            return held, False  # still true, and possibly finer than the export
+        return rows or held, False
 
     async def _prepare(self, run: Translation, doc: DocumentText) -> dict:
         while True:

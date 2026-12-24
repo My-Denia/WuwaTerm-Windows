@@ -173,6 +173,8 @@ class LosslessEditor(QPlainTextEdit):
         self._pending: str | None = None
         self._pending_range: tuple[int, int] | None = None
         self._ime_active = False
+        # A commit that leaves preedit behind: the composition is not over.
+        self.composition_continues = False
         self._ime_origin: tuple[int, int] | None = None
         self._ignore_ime_changes = False
         self._placeholder_text = self.placeholderText()
@@ -539,10 +541,12 @@ class LosslessEditor(QPlainTextEdit):
         elif event.replacementStart() or event.replacementLength():
             start = self.textCursor().position() + event.replacementStart()
             self._pending_range = (start, start + event.replacementLength())
+        self.composition_continues = bool(preedit)
         try:
             super().inputMethodEvent(event)
         finally:
             self._finalize_pending()
+            self.composition_continues = False
         if preedit:
             self._remember_cursor()
             self._ime_origin = self._pending_range
