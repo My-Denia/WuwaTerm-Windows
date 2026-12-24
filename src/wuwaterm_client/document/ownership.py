@@ -1,13 +1,17 @@
 """Immutable editor snapshots, with half-open Unicode scalar offsets (not UTF-16).
 
-Seed known Core/TM pairs with Document.seed. Save export_alignments(doc)
-through the workfile validator, never serialize Document. Document.reopen
-treats imported pairs as human. Keep immutable snapshots in the undo history.
+Seed known Core/TM pairs with Document.seed. Never serialize Document: save
+export_alignments(doc), and leave alignments out when Document.reopen(source,
+target) would pair the same way. None means the file format cannot hold the
+pairs: save without them and tell the user 重开后请核对对应位置. Saving never
+fails over alignment. Document.reopen treats imported pairs as human. Keep
+immutable snapshots in the undo history.
 Use Windows last_edit (raw offsets, not Qt contentsChange); on Web convert
 UTF-16 boundaries by counting Unicode scalars in the prefix. Call edit with
 one replacement or a list in application order. Queue checked results while
-IME is composing. On commit apply one replacement of the original selection
-before landing queued results; on cancel skip edit, then drain the queue.
+IME is composing. A whole composition is one replacement of its net change,
+applied before landing queued results. Skip it only when that net change is
+empty: a cancelled composition may not restore the selection it covered.
 On Translate call plan, display notices, adopt plan.document, send done and
 pending ranges. Before sending store mark(plan, unique_request_id). Both
 adoptions replace the current snapshot without creating an undo step.
@@ -16,7 +20,12 @@ Pass land the latest snapshot, request ID, sent source, segment.start/end
 and references. None invalidates the rest of this request. Never reuse an ID:
 undo can restore old marks. Apply only the inserted target difference between
 snapshots (includes indentation and line breaks), not just segment.text.
-Suppress edit callbacks during program writes and undo/redo. Never land drafts.
+A landed write is an undo step where the client's automatic writes can be
+undone; consecutive writes of one request join it. Suppress edit callbacks
+during program writes and undo/redo. Never land drafts.
+replace_pair writes one new translation over an existing one (retranslating a
+selection). A whole-manuscript retranslation replaces the target and seeds its
+units. realign applies a user's hand-made alignment to the pairs that differ.
 """
 from __future__ import annotations
 import re
@@ -94,16 +103,11 @@ class Document:
     removed_src: tuple = ()
     removed_tgt: tuple = ()
 
-    def __post_init__(self):
-        assert "".join(p.text for p in self.src) == self.source
-        assert "".join(p.text for p in self.tgt) == self.target
-
     @classmethod
     def reopen(cls, source, target, alignments=None):
         if alignments:
-            return cls.seed(source, target, [dict(start=r["source"]["start"], end=r["source"]["end"],
-                left=r["target"]["start"], right=r["target"]["end"], human=True)
-                for r in alignments if r["target"]])
+            return cls.seed(source, target, [dict(start=a, end=b, left=x, right=y, human=True)
+                for a, b, x, y in _spans(source, target, alignments)])
         src, tgt = _paragraphs(source), _paragraphs(target)
         if len(tgt) > len(src):
             return replace(cls.seed(source, target), uncertain=True)
@@ -126,6 +130,16 @@ class Document:
             src.extend(first)
             tgt.extend(second)
         return cls(source, target, tuple(src) + _pieces(source[a:]), tuple(tgt) + _pieces(target[x:]))
+
+
+def _spans(source, target, alignments):
+    """Aligned (a, b, x, y) rows with text on both sides."""
+    for row in alignments:
+        if row["target"]:
+            a, b = row["source"]["start"], row["source"]["end"]
+            x, y = row["target"]["start"], row["target"]["end"]
+            if source[a:b].strip() and target[x:y].strip():
+                yield a, b, x, y
 
 
 def _cut(parts, at):
@@ -166,7 +180,7 @@ def _bind(parts, patches):
     return tuple(output) + parts[i:]
 
 
-def _recover(doc, side, touched=None, lost=(), insertion=None):
+def _recover(doc, side, touched=None, lost=(), insertions=()):
     """Match whole lines in document order, retaining unowned runs inside a cut line."""
     name = "src" if side == "source" else "tgt"
     text, parts = getattr(doc, side), getattr(doc, name)
@@ -187,17 +201,16 @@ def _recover(doc, side, touched=None, lost=(), insertion=None):
                     seen.add(key)
     a, b = touched if touched and not lost else (0, len(text))
     spans = [(a + i, a + j) for i, j in _rows(text[a:b])]
-    if insertion and insertion not in spans:
-        spans.insert(0, insertion)
+    spans = list(insertions) + [span for span in spans if span not in insertions]
     available = {}
     for value, group in reversed(records):
         available.setdefault(value, []).append(group)
-    patches = []
+    patches, restored = [], set()
     for x, y in spans:
         queue = available.get(text[x:y])
         if not queue or any(x < r and l < y for l, r, _ in patches):
             continue
-        if (x, y) != insertion and any(p.owners for p in _cut(_cut(parts, x)[1], y - x)[0]):
+        if (x, y) not in insertions and any(p.owners for p in _cut(_cut(parts, x)[1], y - x)[0]):
             continue
         while queue:
             group = queue.pop()
@@ -205,9 +218,11 @@ def _recover(doc, side, touched=None, lost=(), insertion=None):
                                 for p in group)
             keys = {k for p in replacement for k in p.owners}
             if keys:
-                live.update(keys)
+                restored.update(keys)
                 patches.append((x, y, replacement))
                 break
+    # One owner may cover several lines: it counts as live once all are matched.
+    live |= restored
     saved = tuple((v, g) for v, g in records if any(k not in live for p in g for k in p.owners))
     return replace(doc, **{name: _bind(parts, patches), "removed_" + name: saved})
 
@@ -249,19 +264,23 @@ def edit(doc, side, start=None, end=None, text=None):
     rhs, right = right[:j], right[j:]
     l = next((p for p in reversed(lhs) if p.text.strip()), None)
     r = next((p for p in rhs if p.text.strip()), None)
-    added = []
+    added, moved, at = [], [], start
     lines = re.split(r"(\r\n|\r|\n)", text)
+    gone = {value for value, _ in getattr(doc, "removed_" + name)}
     for index, line in enumerate(lines):
+        here, at = at, at + len(line)
         if index % 2:
             added.append(Piece(line))
+            continue
+        if line.strip() in gone:
+            # A line that was cut earlier arrives as itself; recovery gives it its owners.
+            added.extend(_pieces(line))
+            moved.append((here + len(line) - len(line.lstrip()), here + len(line.rstrip())))
             continue
         choices = [p for p in (l if not added else None, r if index == len(lines) - 1 else None) if p]
         donor = next((p for p in choices if not p.owners), choices[0] if choices else None)
         keys = tuple(dict.fromkeys((*lost, *(donor.owners if donor else ()))))
         added.extend(_pieces(line, keys, False, mixed or bool(donor and donor.mixed)))
-    moving = text.strip() and any(text.strip() == v for v, _ in getattr(doc, "removed_" + name))
-    if moving:
-        added = _pieces(text)
     combined = list(lhs) + list(added) + list(rhs)
     before, after = any(p.original for p in lhs), any(p.original for p in rhs)
     if len(lines) > 1 and before != after:
@@ -270,8 +289,7 @@ def edit(doc, side, start=None, end=None, text=None):
                 break
             combined[n] = combined[n]._replace(owners=(), mixed=False)
     new = replace(doc, **{side: old[:start] + text + old[end:], name: left + tuple(combined) + right})
-    insertion = (start + len(text) - len(text.lstrip()), start + len(text.rstrip())) if moving else None
-    return _recover(new, side, (a, b + len(text) - (end - start)), records, insertion)
+    return _recover(new, side, (a, b + len(text) - (end - start)), records, moved)
 
 
 class Slot(NamedTuple):
@@ -427,20 +445,83 @@ def _done(block, targets, s, t, warn, floor):
     return row
 
 
+# The workfile's limits (manuscript.valid_alignments).
+_MAX_ROWS, _MAX_ROW = 64, 2000
+
+
 def export_alignments(doc: Document):
-    """Workfile spans in source order. Refuse crossed pairs rather than moving user text."""
+    """Workfile rows in source order, or None when the format cannot hold them.
+
+    Crossed pairs merge until their translations are in order, and adjacent
+    pairs with matching line counts share a row (reopening pairs them line by
+    line again). An untranslated row keeps only where it starts.
+    """
+    s, t = doc.source, doc.target
+    rows = []  # [a, b, x, y]; x is None for an untranslated row
+    for block in _blocks(doc, lambda *_: None)[0]:
+        if not block.keys:
+            rows.append([block.start, block.end, None, None])
+            continue
+        row = [block.start, block.end, block.left, block.right]
+        while True:
+            last = next((i for i in range(len(rows) - 1, -1, -1) if rows[i][2] is not None), None)
+            if last is None or row[2] >= rows[last][3]:
+                break
+            a, _, x, y = rows[last]
+            del rows[last:]
+            row = [a, row[1], min(x, row[2]), max(y, row[3])]
+        rows.append(row)
+
+    def even(a, b, x, y):
+        return len(_rows(s[a:b])) == len(_rows(t[x:y]))
+
+    joined, open_ = [], False
+    for row in rows:
+        prev = joined[-1] if joined else None
+        fits = row[2] is not None and even(*row)
+        if (fits and open_ and not s[prev[1]:row[0]].strip() and not t[prev[3]:row[2]].strip()
+                and row[1] - prev[0] <= _MAX_ROW and row[3] - prev[2] <= _MAX_ROW):
+            prev[1], prev[3] = row[1], row[3]
+        else:
+            joined.append(row)
+            open_ = fits
+    if len(joined) > _MAX_ROWS:
+        joined = [row for row in joined if row[2] is not None]
+    if len(joined) > _MAX_ROWS or any(x is not None and max(b - a, y - x) > _MAX_ROW for a, b, x, y in joined):
+        return None
+
     def span(text, a, b):
         return dict(start=a, end=b, text=text[a:b])
-    rows, end = [], 0
-    for block in _blocks(doc, lambda *_: None)[0]:
-        if block.keys and block.left < end:
-            return None
-        target = None
-        if block.keys:
-            target = span(doc.target, block.left, block.right)
-            end = block.right
-        rows.append(dict(source=span(doc.source, block.start, block.end), target=target))
-    return rows
+
+    return [dict(source=span(s, a, b if x is not None else min(b, a + _MAX_ROW)),
+                 target=None if x is None else span(t, x, y)) for a, b, x, y in joined]
+
+
+def replace_pair(doc: Document, a, b, x, y, text, refs=(), human=False) -> Document:
+    """Write ``text`` over the translation [x, y) as the new pair of source [a, b)."""
+    first, second = _pair(doc.source[a:b], text, refs=refs, human=human)
+    return replace(doc, src=_bind(doc.src, [(a, b, first)]),
+                   target=doc.target[:x] + text + doc.target[y:],
+                   tgt=_bind(doc.tgt, [(x, y, second)]))
+
+
+def realign(doc: Document, alignments) -> Document:
+    """Apply a hand-made alignment: rebuild, as the user's, only the pairs that
+    differ from what the document already holds. No text changes."""
+    def trim(text, a, b):
+        cut = text[a:b]
+        return a + len(cut) - len(cut.lstrip()), b - len(cut) + len(cut.rstrip())
+
+    held = [(r["source"]["start"], r["source"]["end"], r["target"]["start"], r["target"]["end"])
+            for r in export_alignments(doc) or () if r["target"]]
+    held += [(k.start, k.end, k.left, k.right) for k in _blocks(doc, lambda *_: None)[0] if k.keys]
+    held = {(*trim(doc.source, a, b), *trim(doc.target, x, y)) for a, b, x, y in held}
+    for a, b, x, y in _spans(doc.source, doc.target, alignments):
+        a, b = trim(doc.source, a, b)
+        x, y = trim(doc.target, x, y)
+        if (a, b, x, y) not in held:
+            doc = replace_pair(doc, a, b, x, y, doc.target[x:y], human=True)
+    return doc
 
 
 def _break(text, default=""):
@@ -453,7 +534,9 @@ def plan(doc: Document) -> Plan:
     ranges = [(r["start"], r["end"]) for r in result.done] + [(q.start, q.end) for q in result.pending]
     end = 0
     for a, b in sorted(ranges):
-        assert end <= a < b <= len(doc.source)
+        if not end <= a < b <= len(doc.source):
+            # A rule left a gap in the model: call no model and ask the user to look.
+            return Plan(doc, [], [Notice("align", 1, doc.source.count("\n") + 1)], [])
         end = b
     return result
 
@@ -545,6 +628,11 @@ def mark(result: Plan, request) -> Document:
     for part in result.document.src:
         if slot and pos >= slot.end:
             slot = next(slots, None)
+        if slot and pos < slot.start < pos + len(part.text):
+            # An indent can straddle the start of a slot; only its second half belongs to it.
+            head, (part,) = _cut((part,), slot.start - pos)
+            parts.extend(head)
+            pos = slot.start
         if slot and slot.start <= pos < slot.end:
             part = part._replace(request=request, offset=pos)
         parts.append(part)

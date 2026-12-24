@@ -5,9 +5,16 @@ from pathlib import Path
 
 import pytest
 
-from wuwaterm_client.document.ownership import Document, edit, export_alignments, land, mark, plan
+from wuwaterm_client.document.ownership import (
+    Document, edit, export_alignments, land, mark, plan, realign, replace_pair)
 
 FIXTURE = json.loads((Path(__file__).parents[1] / "contracts/document-ownership.json").read_text("utf-8"))
+
+
+def consistent(d):
+    """The pieces spell the two texts they index."""
+    assert "".join(p.text for p in d.src) == d.source
+    assert "".join(p.text for p in d.tgt) == d.target
 
 
 @pytest.mark.parametrize("case", FIXTURE["cases"], ids=lambda case: case["name"])
@@ -46,10 +53,19 @@ def test_editor_plan(case):
             d = plan(d).document
         elif op == "edit":
             d = edit(d, e["changes"])
+        elif op == "replace_pair":
+            d = replace_pair(d, e["a"], e["b"], e["x"], e["y"], e["text"])
+        elif op == "realign":
+            d = realign(d, e["alignments"])
         else:
             d = edit(d, **e)
         assert d is not None
+        consistent(d)
     p = plan(d)
+    consistent(p.document)
+    expected = dict(case["expected"])
+    if "alignments" in expected:
+        assert export_alignments(d) == expected.pop("alignments")
     assert all(q.end <= row["start"] or q.start >= row["end"] for q in p.pending for row in p.done)
     assert (
         dict(
@@ -59,7 +75,7 @@ def test_editor_plan(case):
             notices=[n._asdict() for n in p.notices],
             done=p.done,
         )
-        == case["expected"]
+        == expected
     )
 
 
