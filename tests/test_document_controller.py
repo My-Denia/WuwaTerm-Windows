@@ -2530,6 +2530,7 @@ def test_memory_off_replays_only_the_contiguous_block_before_the_gap():
 
 @pytest.mark.parametrize("where", ["inside", "paragraph_start", "append_sentence"])
 def test_source_correction_does_not_duplicate_an_existing_translation(where):
+    """The corrected paragraph is translated again and written over its old translation."""
     async def scenario():
         controller, client, _ = make(FakeClient(), translation_draft())
         controller.start_translation()
@@ -2544,8 +2545,11 @@ def test_source_correction_does_not_duplicate_an_existing_translation(where):
         client.translation_calls.clear()
         controller.start_translation()
         await settle(controller)
-        assert controller.payload["target"] == target == written(4)
-        assert not client.translation_calls
+        corrected = 3 if where == "append_sentence" else 1
+        said = controller.payload["source"].split("\n\n")[corrected]
+        assert [call["text"] for call in client.translation_calls] == [said]
+        assert target == written(4)
+        assert controller.payload["target"] == target.replace(f"[{CORES[corrected]}]", f"[{said}]")
 
     asyncio.run(scenario())
 
@@ -2561,8 +2565,9 @@ def test_handwritten_next_paragraph_wins_over_inflight_translation():
         controller.edit_text("target", manual)
         gate.set()
         await settle(controller)
-        assert controller.payload["target"] == manual
-        assert len(client.translation_calls) == 3
+        # The third paragraph is the person's; the run goes on to the fourth.
+        assert controller.payload["target"] == manual + "\n\n" + f"[{CORES[3]}]"
+        assert len(client.translation_calls) == 4
 
     asyncio.run(scenario())
 
