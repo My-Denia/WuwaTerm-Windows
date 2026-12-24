@@ -1207,10 +1207,14 @@ def test_scrolling_a_half_translated_manuscript_keeps_the_two_sides_on_the_same_
     asyncio.run(scenario())
 
 
-def test_one_edit_scans_the_terms_once(qapp, monkeypatch) -> None:
+@pytest.mark.parametrize("derived, terms", [(300, 360), (360, 300)])
+def test_one_edit_scans_the_terms_once(qapp, monkeypatch, derived, terms) -> None:
     async def scenario():
         _, view = await translated_view("Alpha one.\nBeta one.")
         QTest.qWait(700)  # past what the translation itself left to do
+        # Windows may fire two timers of one length in either order.
+        view._derived_timer.setInterval(derived)
+        view._my_terms_timer.setInterval(terms)
         scans, scan = [], consistency_lqa.scan_consistency_lqa
         monkeypatch.setattr(consistency_lqa, "scan_consistency_lqa",
                             lambda *args, **kwargs: scans.append(1) or scan(*args, **kwargs))

@@ -1564,6 +1564,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         return self._controller.cached_pairs()
 
     def _refresh_derived(self) -> None:
+        self._derived_timer.stop()  # this is that refresh, however it was reached
         self._current_pairs()
         self._records()
         # An edit cleared the list; what is still current comes straight back.
@@ -5268,7 +5269,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             official,
             self._cached_official_collision,
         )
-        self._refresh_consistency_lqa(official=official, schedule_lookup=False)
+        # A derived refresh still to come ends in this same scan. Windows may
+        # fire the two timers in either order.
+        if not self._derived_timer.isActive():
+            self._refresh_consistency_lqa(official=official, schedule_lookup=False)
 
     def show_termbase_dialog(
         self,
