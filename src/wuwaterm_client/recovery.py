@@ -36,6 +36,7 @@ from wuwaterm_client.document_edits import MAX_SESSION_INVALIDATIONS, valid_inva
 RECOVERY_FORMAT = "wuwaterm-recovery-v1"
 RECOVERY_DIR_NAME = "recovery"
 LEGACY_DRAFT_NAME = "draft.json"
+MAX_LEFT_DRAFTS = 20  # left-behind drafts kept; older ones go so they cannot pile up
 _MAX_ENVELOPE_BYTES = manuscript.MAX_V3_BYTES * 2 + 65536
 
 
@@ -105,6 +106,21 @@ def _other_drafts(own: Path) -> list[Path]:
     return [item[-1] for item in sorted(found, reverse=True)]
 
 
+def _drop_oldest(drafts: list[Path]) -> None:
+    """Of ``drafts``, newest first, keep ``MAX_LEFT_DRAFTS`` that no window holds."""
+    if len(drafts) <= MAX_LEFT_DRAFTS:
+        return
+    free = 0
+    for path in drafts:
+        lock = claim_draft(path)
+        if lock is None:
+            continue
+        free += 1
+        if free > MAX_LEFT_DRAFTS:
+            clear_recovery(path)
+        lock.unlock()
+
+
 @dataclass(slots=True)
 class DraftOffer:
     """A draft whose window is gone, held so no other window offers it."""
@@ -133,6 +149,7 @@ def offer_draft(own: Path, worth: Callable[[dict[str, Any]], bool],
     """The newest draft beside ``own`` that no window holds, or the one
     following ``after``; one that reads but is not ``worth`` offering is passed."""
     _sweep(own.parent)
+    _drop_oldest(_other_drafts(own))
     found = _other_drafts(own)
     if after in found:
         at = found.index(after) + 1

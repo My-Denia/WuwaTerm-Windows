@@ -304,3 +304,17 @@ def test_only_drafts_are_left_of_killed_windows(tmp_path) -> None:
 
     assert sorted(path.name for path in folder.iterdir()) == [".draft-live.json.tmp-2", "draft-live.json.lock"]
     live.unlock()
+
+
+def test_left_drafts_do_not_pile_up(tmp_path) -> None:
+    folder = tmp_path / "recovery"
+    kept = recovery.MAX_LEFT_DRAFTS
+    for age in range(kept + 2):
+        _left_behind(folder / f"draft-{age:02}.json", f"{age}", 1_000_000 - age)
+    live = recovery.claim_draft(folder / f"draft-{kept + 1:02}.json")  # the oldest, but its window is open
+
+    recovery.offer_draft(folder / "draft-own.json", bool).release()
+
+    left = sorted(path.name for path in folder.glob("draft-*.json"))
+    assert left == [f"draft-{age:02}.json" for age in (*range(kept), kept + 1)]
+    live.unlock()
