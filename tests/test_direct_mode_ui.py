@@ -1922,7 +1922,14 @@ def test_status_refresh_is_not_offered_while_the_core_is_down(qapp, tmp_path, ma
         assert [button.text() for button in entry] == [strings.ACTION_OPEN_DICTIONARY_SETTINGS]
 
         managed_core.client.get_meta.side_effect = None
-        await window.api_client.get_capabilities()
+        # Passive collision refresh must leave the child stopped. A person
+        # clicking the collision retry is a new foreground request.
+        view = window.manuscript_view
+        view._refresh_my_terms()
+        assert window.api_client.core_down
+        view.retry_official_collision_check()
+        await view._official_collision_task
+        assert not window.api_client.core_down
         assert status.refresh_button.isEnabled()
 
     try:

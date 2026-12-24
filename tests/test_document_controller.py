@@ -1521,7 +1521,7 @@ def test_incremental_prefill_preserves_middle_segment_review_and_reports_honest_
             assert controller.payload["target"][cs:ce] == expected_txt
 
         # 2. 3 short segments fitting into 1 packed request (baseline=1), middle hits TM -> actual=2 requests.
-        # Must NOT claim "节省 X% 请求", must report baseline vs actual honestly.
+        # The service reports actual calls, including repairs.
         short_sources = ["短句甲。", "短句乙。", "短句丙。"]
         memory.add(short_sources[1], "Short B.", "en", prev_source=short_sources[0], next_source=short_sources[2],
                    origin=tm.TM_ORIGIN_HUMAN, terms_db_revision=rev)
@@ -1583,7 +1583,7 @@ def test_incremental_prefill_preserves_middle_segment_review_and_reports_honest_
     asyncio.run(scenario())
 
 
-def test_baseline_requests_with_blank_target_and_explicit_null_alignments(tmp_path) -> None:
+def test_tm_summary_counts_actual_calls_with_blank_target_and_explicit_null_alignments(tmp_path) -> None:
     async def scenario() -> None:
         memory = tm.TranslationMemory(tmp_path / "tm.sqlite3")
         s1, s2, s3 = "First line.", "Second line.", "Third line."
@@ -2498,5 +2498,29 @@ def test_a_paused_run_that_no_longer_fits_asks_for_the_identity(tmp_path) -> Non
         await settle(controller)
 
         assert client.dictionary_calls == 1, "the identity was not asked for before a fresh run"
+
+    asyncio.run(scenario())
+
+
+def test_memory_off_replays_only_the_contiguous_block_before_the_gap():
+    async def scenario():
+        source = "甲\n\n乙\n\n丙\n\n丁\n\n戊"
+        target = "A\n\nB\n\nC"
+        draft = dict(empty_workfile(), source=source, target=target, direction="en")
+        draft["alignments"] = [
+            dict(source=dict(start=i, end=i+1, text=source[i]),
+                 target=None if j is None else dict(start=j, end=j+1, text=target[j]))
+            for i, j in ((0, 0), (3, None), (6, 3), (9, 6), (12, None))
+        ]
+        controller, client, host = make(FakeClient(), draft)
+        host.precedents = False
+        host.segment = controller.current_pairs()[-1]
+        controller.start_translation(single_segment=True)
+        await settle(controller)
+        body = client.translation_calls[0]["body"]
+        assert body["scope"] == [dict(start=12, end=13)]
+        assert [d.get("target") for d in body["done"]] == [None, "B", "C"]
+        assert not body["document_memory"] and not {"choices", "profiles"} & body.keys()
+        assert all(not {"refs", "baseline"} & row.keys() for row in body["done"])
 
     asyncio.run(scenario())

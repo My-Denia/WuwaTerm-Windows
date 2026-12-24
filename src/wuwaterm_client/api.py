@@ -16,7 +16,7 @@ import re
 import ssl
 import threading
 from collections.abc import AsyncIterator, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import certifi
@@ -208,6 +208,22 @@ class TranslationResult:
     dictionary_miss: bool
     request_id: str
     prompt_references: PromptReferences | None = None
+
+
+@dataclass
+class QuickDraft:
+    """Only checked text survives a quick translation interruption."""
+
+    direction: str | None = None
+    done: list[dict] = field(default_factory=list)
+    output: dict[int, str] = field(default_factory=dict)
+    request_id: str = ""
+    references: list[PromptReferences] = field(default_factory=list)
+    kind: str = ""
+    dictionary_miss: bool = False
+
+    def text(self):
+        return "".join(self.output[i] for i in sorted(self.output))
 
 
 @dataclass(frozen=True)
@@ -417,6 +433,18 @@ async def _sse_lines(response: httpx.Response) -> AsyncIterator[str]:
         yield "".join(fragments)
 
 
+def _scope_complete(body):
+    completed = {span["start"]: span["end"] for span in body["done"]}
+    for span in body.get("scope", [dict(start=0, end=len(body["source"]))]):
+        pos = span["start"]
+        while pos < span["end"]:
+            end = completed.get(pos)
+            if not end or not pos < end <= span["end"]:
+                return False
+            pos = end
+    return True
+
+
 async def _read_document(response, body, receive):
     event, data = "", []
     pending = {}
@@ -477,7 +505,7 @@ async def _read_document(response, body, receive):
             elif event in ("unit", "segment"):
                 bounds = tuple(_as_int(item[k], k) for k in ("start", "core_start", "core_end", "end"))
                 a, lo, hi, b = bounds
-                if not (a <= lo <= hi <= b and a < b and
+                if not (0 <= a <= lo <= hi <= b <= len(body["source"]) and a < b and
                         any(s["start"] <= a and b <= s["end"] for s in scope)):
                     raise ValueError
                 if event == "unit":
@@ -858,50 +886,64 @@ class ApiClient:
         except (ValueError, httpx.HTTPError) as exc:
             raise ClientError(ERROR_UNKNOWN) from exc
 
-    async def translate(self, text, *, to=None, retrieval_mode="auto",
-                        include_prompt_references=False, on_preview=None) -> TranslationResult:
+    async def translate(
+        self,
+        text,
+        *,
+        to=None,
+        retrieval_mode="auto",
+        include_prompt_references=False,
+        on_preview=None,
+        draft: QuickDraft | None = None,
+    ) -> TranslationResult:
         """Quick translation uses the same checked segments as the editor."""
         if len(text) > 200_000:
             raise ClientError("document_too_long")
         doc = DocumentText(text)
-        body = dict(**doc.fields(), done=[], include_drafts=bool(on_preview),
-                    retrieval_mode=validate_retrieval_mode(retrieval_mode),
-                    include_prompt_references=include_prompt_references)
-        if to:
-            body["to"] = to
-        output = {}
-        refs = []
-        result = {}
+        draft = draft or QuickDraft()
+        body = dict(
+            **doc.fields(),
+            done=draft.done,
+            include_drafts=bool(on_preview),
+            retrieval_mode=validate_retrieval_mode(retrieval_mode),
+            include_prompt_references=include_prompt_references,
+        )
+        if draft.direction or to:
+            body["to"] = draft.direction or to
+        output = draft.output
 
         def receive(event, item):
             if event == "start":
                 body["to"] = item["direction"]
-                result.update(direction=item["direction"], request_id=item["request_id"])
+                draft.request_id = item["request_id"]
+                draft.direction = item["direction"]
             elif event == "draft" and on_preview:
                 on_preview("".join(output[i] for i in sorted(output) if i < item["start"]) + item["text"])
             elif event == "segment":
                 a, b = item["start"], item["end"]
-                output[a] = doc.restore(item)
                 record, evidence = references(item, body["to"])
+                output[a] = doc.restore(item)
                 if record:
-                    refs.append(record)
-                body["done"].append(dict(start=a, end=b, origin="machine",
-                                         target=item["text"], refs=evidence))
+                    draft.references.append(record)
+                body["done"].append(dict(start=a, end=b, origin="machine", target=item["text"], refs=evidence))
                 body["done"].sort(key=lambda d: d["start"])
-                if item["kind"] == "llm" or "kind" not in result:
-                    result["kind"] = item["kind"]
-                result["dictionary_miss"] = result.get("dictionary_miss", False) or item["dictionary_miss"]
+                if item["kind"] == "llm" or not draft.kind:
+                    draft.kind = item["kind"]
+                draft.dictionary_miss |= item["dictionary_miss"]
 
         try:
             await self.translate_document(lambda: body, receive)
         finally:
             if on_preview:
                 on_preview(None)
-        return TranslationResult(text="".join(output[i] for i in sorted(output)) or text,
-                                 kind=result.get("kind", "noop"), direction=result["direction"],
-                                 dictionary_miss=result.get("dictionary_miss", False),
-                                 request_id=result["request_id"],
-                                 prompt_references=merge_prompt_references(refs) if refs else None)
+        return TranslationResult(
+            text=draft.text() or text,
+            kind=draft.kind or "noop",
+            direction=draft.direction,
+            dictionary_miss=draft.dictionary_miss,
+            request_id=draft.request_id,
+            prompt_references=merge_prompt_references(draft.references) if draft.references else None,
+        )
 
     async def translate_document(self, prepare, receive, *, capabilities_changed=None):
         """Keep all partial responses on this connection's Core generation."""
@@ -921,10 +963,16 @@ class ApiClient:
                 raise ClientError("document_core_required")
             while True:
                 body = prepare()
+                if body["done"] and _scope_complete(body):
+                    return
                 if len(body["source"]) > 200_000:
                     raise ClientError("document_too_long")
                 async with self._client.stream(
-                    "POST", url, json=body, headers=self._headers(), timeout=self._translate_timeout,
+                    "POST",
+                    url,
+                    json=body,
+                    headers=self._headers(),
+                    timeout=self._translate_timeout,
                 ) as response:
                     if response.status_code == 404:
                         self._capabilities = None

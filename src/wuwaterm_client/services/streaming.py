@@ -1,4 +1,5 @@
 """Document wire offsets count visible Unicode scalars, never local markup."""
+
 from bisect import bisect_left, bisect_right
 import re
 
@@ -39,7 +40,7 @@ class DocumentText:
     def fields(self):
         return dict(source=self.source, structures=[dict(at=i, hint="") for i in self.at])
 
-    def restore(self, event):
+    def restore(self, event, *, start=None, end=None):
         a, b = event["start"], event["end"]
         lo, hi = event["core_start"], event["core_end"]
         if not self.tags:
@@ -47,6 +48,9 @@ class DocumentText:
         # Reinsert even groups too large for Core to include in parts.
         first = bisect_left(self.at, a)
         last = len(self.tags) if b == len(self.source) else bisect_left(self.at, b)
+        if start is not None:
+            first = bisect_right(self.ends, start)
+            last = bisect_right(self.ends, end)
         parts = event.get("parts")
         if not parts and event["text"]:
             raise ValueError("missing protected parts")
@@ -55,11 +59,11 @@ class DocumentText:
         for i in range(first, last + 1):
             start = max(a, self.at[i - 1] if i else 0)
             end = min(b, self.at[i] if i < len(self.tags) else b)
-            out.append(self.source[start:min(end, lo)])
+            out.append(self.source[start : min(end, lo)])
             if max(start, lo) < min(end, hi) and i not in translated:
                 raise ValueError("missing protected text")
             out.append(translated.get(i, ""))
-            out.append(self.source[max(start, hi):end])
+            out.append(self.source[max(start, hi) : end])
             if i < last:
                 out.append(self.tags[i])
         return "".join(out)
@@ -72,6 +76,5 @@ def references(event, direction):
     refs = PromptReferences.from_json(raw)
     other = "en" if direction == "zh" else "zh"
     return refs, [
-        dict(kind=r.kind, source=r.source or getattr(r, other), target=getattr(r, direction))
-        for r in refs.items
+        dict(kind=r.kind, source=r.source or getattr(r, other), target=getattr(r, direction)) for r in refs.items
     ]

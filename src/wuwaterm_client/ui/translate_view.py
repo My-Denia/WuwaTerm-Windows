@@ -44,7 +44,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import knowledge, semantic, strings
-from ..api import ApiClient, TranslationResult
+from ..api import ApiClient, QuickDraft, TranslationResult
 from ..errors import ERROR_CANCELLED, ERROR_LLM_UNAVAILABLE, ClientError
 from ..client_factory import DirectClient
 from .components import (
@@ -160,7 +160,7 @@ class TranslateView(QWidget):
         # A coroutine compares the value it captured against this one before
         # touching a widget; see the module docstring.
         self._generation = 0
-        self._last_request: tuple[str, str | None] | None = None
+        self._partial = QuickDraft()
         self._request_id: str | None = None
         self._capabilities: frozenset[str] | None = None
         self._prompt_ref_record: knowledge.PromptReferenceRecord | None = None
@@ -504,7 +504,7 @@ class TranslateView(QWidget):
         self._cancel_in_flight()
         self._generation += 1
         self._task = None
-        self._last_request = None
+        self._partial = QuickDraft()
         self._capabilities = None
         self._prompt_ref_record = None
         self.retrieval_bar.set_capabilities(None)
@@ -537,6 +537,7 @@ class TranslateView(QWidget):
         self.preview.display(text)
 
     def _on_input_changed(self) -> None:
+        self._partial = QuickDraft()
         self._cancel_in_flight()
         self._show_preview(None)
         if self.field_error.is_showing():
@@ -558,7 +559,6 @@ class TranslateView(QWidget):
     def _start_translate(self, text: str, to: str | None) -> None:
         self._generation += 1
         generation = self._generation
-        self._last_request = (text, to)
         self._clear_outcome_surfaces()
         self._set_busy(True)
         self._task = asyncio.ensure_future(self._run_translate(text, to))
@@ -625,7 +625,6 @@ class TranslateView(QWidget):
         # may only be drawn while the view still cares about it, and every
         # exit below - success, error, cancellation - checks against it.
         generation = self._generation
-        self._last_request = (text, to)
         caps = self._capabilities
         context_on = caps is not None and semantic.CAPABILITY_TRANSLATION_CONTEXT in caps
         knowledge_on = caps is not None and knowledge.CAPABILITY_KNOWLEDGE_RETRIEVAL in caps
@@ -644,7 +643,7 @@ class TranslateView(QWidget):
 
             result = await self._api_client.translate(
                 text, to=to, retrieval_mode=context["retrieval_mode"] if context else "auto",
-                include_prompt_references=want_prompt_refs, on_preview=render,
+                include_prompt_references=want_prompt_refs, on_preview=render, draft=self._partial,
             )
         except ClientError as exc:
             if self._is_current(generation):
@@ -657,6 +656,7 @@ class TranslateView(QWidget):
                 self._show_error(ClientError(ERROR_CANCELLED))
         else:
             if self._is_current(generation):
+                self._partial = QuickDraft()
                 self._show_result(result, source_text=text, want_prompt_refs=want_prompt_refs)
         finally:
             if self._is_current(generation):
@@ -855,7 +855,10 @@ class TranslateView(QWidget):
     def _show_error(self, exc: ClientError) -> None:
         self._show_preview(None)
         presentation = presentation_for(exc.code)
-        self.result_edit.setPlainText("")
+        self.result_edit.setPlainText(self._partial.text())
+        if self._partial.done:
+            self._completed_source = self.input_edit.toPlainText()
+            self._completed_direction = self._partial.direction
         self.kind_badge.setVisible(False)
         self.miss_badge.setVisible(False)
         self.miss_note.clear()

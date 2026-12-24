@@ -1,4 +1,5 @@
 """Synthetic document events for desktop transport and editor tests."""
+
 import json
 
 import httpx
@@ -23,7 +24,7 @@ def spans(body):
         a, b = scope["start"], scope["end"]
         text = source[a:b]
         if a not in done:
-            yield dict(start=a, end=b, core_start=b-len(text.lstrip()), core_end=a+len(text.rstrip()))
+            yield dict(start=a, end=b, core_start=b - len(text.lstrip()), core_end=a + len(text.rstrip()))
 
 
 def answer(request, text, *, kind="llm", request_id="r", direction="en", dictionary_miss=False, **extra):
@@ -31,8 +32,14 @@ def answer(request, text, *, kind="llm", request_id="r", direction="en", diction
     units = list(spans(body))
     stream = begin(len(units), body.get("to", direction), request_id)
     for unit in units:
-        source = body["source"][unit["core_start"]:unit["core_end"]]
+        source = body["source"][unit["core_start"] : unit["core_end"]]
         stream += frame("unit", **unit)
-        stream += frame("segment", **unit, text=text(source) if callable(text) else text,
-                        kind=kind, dictionary_miss=dictionary_miss, **extra)
+        stream += frame(
+            "segment",
+            **unit,
+            text=text(source) if callable(text) else text,
+            kind=kind,
+            dictionary_miss=dictionary_miss,
+            **extra,
+        )
     return httpx.Response(200, content=stream + complete(len(units)))

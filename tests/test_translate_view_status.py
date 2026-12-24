@@ -264,7 +264,7 @@ def test_retry_sends_what_the_editor_shows_now(qapp) -> None:
         import json as _json
 
         body = _json.loads(request.content.decode("utf-8"))
-        sent.append(body["text"])
+        sent.append(body["source"])
         return ds.answer(request, **{
                 "kind": "exact",
                 "text": "Resonance Circuit",
@@ -274,17 +274,10 @@ def test_retry_sends_what_the_editor_shows_now(qapp) -> None:
             },
         )
 
-    view = TranslateView(
-        ApiClient(
-            "https://test",
-            _test_transport=httpx.MockTransport(handler),
-            token_provider=lambda: "wtd1.device.secret",
-        )
-    )
+    view = _view(handler)
 
     async def scenario() -> None:
         view.input_edit.setPlainText("原文甲")
-        view._last_request = ("原文甲", None)
         # 用户在失败之后把原文改成了别的东西。
         view.input_edit.setPlainText("原文乙")
         view._retry_last_request()

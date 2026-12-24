@@ -1191,3 +1191,81 @@ def test_official_collisions_map_target_direction_to_source_and_project_hits() -
     }
     # A reply on the wrong side is not a collision answer for this request.
     assert refusal.code == ERROR_UNKNOWN
+
+
+def test_document_continuation_preserves_direction_structure_and_checked_text():
+    sent = []
+
+    def handler(request):
+        assert request.url.path == "/v1/documents/translations"
+        body = json.loads(request.content)
+        sent.append(body)
+        assert "name" not in request.content.decode()
+        assert body["source"] == "甲乙" and body["structures"] == [{"at": 1, "hint": ""}]
+        start = len(sent) - 1
+        unit = dict(start=start, end=start+1, core_start=start, core_end=start+1)
+        stream = ds.begin(2-start) + b": keepalive\n\n" + ds.frame("unit", **unit)
+        parts = [dict(index=0, lo=0, hi=1, text="A")] if not start else [
+            dict(index=0, lo=1, hi=1, text=""), dict(index=1, lo=0, hi=1, text="B")]
+        stream += ds.frame("segment", **unit, text="AB"[start], parts=parts, kind="llm", dictionary_miss=False)
+        stream += ds.complete(1) if start else ds.frame("complete", status="partial", reason="unit_limit",
+                                                        usage={"model_calls": 1})
+        return httpx.Response(200, content=stream)
+
+    async def run():
+        client = _client(handler)
+        client._capabilities = frozenset({"document-translation-v1"})
+        try:
+            result = await client.translate("甲{name}乙")
+            assert result.text == "A{name}B"
+            assert "to" not in sent[0] and sent[1]["to"] == "en"
+            assert sent[1]["done"] == [dict(start=0, end=1, origin="machine", target="A", refs=[])]
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ending,code", [
+    (b"", "offline"),
+    (ds.frame("complete", status="partial", reason="call_limit", usage={"model_calls": 0}),
+     "document_no_progress"),
+])
+def test_interrupted_or_stalled_document_never_replays_on_its_own(ending, code):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, content=ds.begin(1) + ending)
+
+    async def run():
+        client = _client(handler)
+        client._capabilities = frozenset({"document-translation-v1"})
+        try:
+            with pytest.raises(ClientError) as caught:
+                await client.translate("甲")
+            assert caught.value.code == code
+            assert calls == ["/v1/documents/translations"]
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_old_core_still_answers_lookups_without_receiving_the_manuscript():
+    def handler(request):
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json=dict(request_id="r", api_version="v1", capabilities=[]))
+        assert request.url.path == "/v1/terms"
+        return httpx.Response(200, json=dict(request_id="r", query="甲", matches=[]))
+
+    async def run():
+        client = _client(handler)
+        try:
+            with pytest.raises(ClientError, match="更新 Core"):
+                await client.translate("甲")
+            assert not (await client.lookup_terms("甲")).matches
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
