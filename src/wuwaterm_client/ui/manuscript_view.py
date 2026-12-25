@@ -4040,11 +4040,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 self._show_dictionary_hint()
             return
         if self._translate_ready():
-            asked = self.missing_banner.is_showing()
             if self._ask_missing():
-                # The first press only shows what is asked; seen, the next is its first answer.
-                if asked:
-                    self._answer_missing("last")
+                self.missing_banner.focus_action()  # only its own buttons answer
                 return
             self.preview.display(None)
             self._controller.start_translation()

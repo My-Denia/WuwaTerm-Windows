@@ -293,6 +293,10 @@ class Banner(QFrame):
         self._showing = True
         self.setVisible(True)
 
+    def focus_action(self) -> None:
+        """Put the keyboard on the first action."""
+        self._actions_layout.itemAt(0).widget().setFocus()
+
     def _dismiss(self) -> None:
         key = self._dismissal_key
         self.clear()

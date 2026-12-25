@@ -12,7 +12,7 @@ import qasync
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QPushButton
 
 from wuwaterm_client import consistency_lqa, strings
 from wuwaterm_client.api import ApiClient
@@ -1163,12 +1163,12 @@ def test_which_paragraphs_a_translation_lacks_is_asked_before_anything_is_sent(q
             view._undo_replace()  # the answer goes with what it translated
             assert view._payload["target"] == "Kept."
             transport.requests.clear()
-        # The first press on it only asks; seen, the next one gives the first answer.
-        view.missing_banner.clear()
-        view._translate()
-        await settle(view)
-        assert view.missing_banner.is_showing() and not transport.requests
-        view._translate()
+        # Pressing translate is not an answer, however often; the first button is.
+        for _ in range(2):
+            view._translate()
+            await settle(view)
+            assert view.missing_banner.is_showing() and not transport.requests
+        view.missing_banner.findChild(QPushButton, "primaryButton").click()
         await settle(view)
         assert view._payload["target"] == "Kept.\n\n[乙段。\n\n丙段。]"
         view.close()
