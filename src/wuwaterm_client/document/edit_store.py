@@ -46,10 +46,8 @@ from ..manuscript import (
     MAX_V4_CHOICES,
     WorkfileError,
     empty_workfile,
-    minimal_splice,
     protected_paragraph_ranges,
     recover_span,
-    remap_paragraph_protection,
     sanitize_duplicate_choices,
 )
 from ..segmentation import SEGMENTATION_VERSION
@@ -483,47 +481,6 @@ class DocumentEditStore:
         if parts is not None:
             self.put_parts(parts)
 
-    def _remap_protection(
-        self,
-        before_target: str,
-        after_target: str,
-        edits: list[tuple[Any, ...]] | None,
-        entries: list[dict[str, Any]],
-        *,
-        protect_touched: bool,
-        clear_protection: bool,
-    ) -> None:
-        """Carry v6 paragraph protection across a target edit.
-
-        ``clear_protection`` is set only by a whole-document machine
-        retranslation, which replaces the target: the v6 SPEC clears the list
-        then. Every other edit remaps each entry by paragraph content, never by
-        a bare index. ``protect_touched`` is set only by a person's edit, so a
-        touched paragraph becomes a manual protection; an automatic write
-        keeps only entries that were already protected.
-        """
-        if clear_protection:
-            self.payload.pop("paragraph_protection", None)
-            return
-        envelope = self.payload.get("format_envelope")
-        if not entries and envelope is None:
-            self.payload.pop("paragraph_protection", None)
-            return
-        steps = _text_steps("target", before_target, after_target, edits)
-        if steps is None:
-            splice = minimal_splice(before_target, after_target)
-            if splice is None:
-                return
-            steps = [(before_target, after_target, splice)]
-        protection = entries
-        for current, following, splice in steps:
-            protection = remap_paragraph_protection(
-                current, following, protection, splice=splice, protect_touched=protect_touched)
-        if protection:
-            self.payload["paragraph_protection"] = protection
-        else:
-            self.payload.pop("paragraph_protection", None)
-
     def _commit_edit(
         self,
         before: dict[str, Any],
@@ -533,12 +490,7 @@ class DocumentEditStore:
         remap: AlignmentRemap | None,
         reset: bool,
         base_invalidations: list[dict[str, Any]],
-        *,
-        protect_touched: bool = False,
-        clear_protection: bool = False,
     ) -> EditOutcome:
-        protection_before = list(before.get("paragraph_protection") or ())
-        target_changed = before["target"] != merged["target"]
         self.restore_draft(merged)
         self.document_revision += 1
         cleared = False
@@ -547,9 +499,6 @@ class DocumentEditStore:
         elif edits is not None or before["source"] != merged["source"] or before["target"] != merged["target"]:
             self._apply_text_edits(before, merged, edits, exempt)
         self._follow_edit(before, merged, edits)
-        if target_changed:
-            self._remap_protection(before["target"], merged["target"], edits, protection_before,
-                                   protect_touched=protect_touched, clear_protection=clear_protection)
         if reset:
             self.alignment_invalidations = []
         else:
@@ -579,8 +528,6 @@ class DocumentEditStore:
         exempt: sessions.LiveIssue | None = None,
         remap: AlignmentRemap | None = None,
         alignment_reset: bool = False,
-        protect_touched: bool = False,
-        clear_protection: bool = False,
     ) -> EditOutcome:
         before = self.draft_snapshot()
         merged = merge_draft(before, value)
@@ -601,8 +548,6 @@ class DocumentEditStore:
             remap,
             alignment_reset or before["direction"] != merged["direction"],
             self.alignment_invalidations,
-            protect_touched=protect_touched,
-            clear_protection=clear_protection,
         )
 
     def edit_text(
@@ -684,8 +629,7 @@ class DocumentEditStore:
             self._composition = (side, origin, list(base_invalidations), owned, span) if composing else None
         edits = [(side, *edit)] if edit is not None else [(side, start, old_end, new_length)]
         merged = merge_draft(before, value)
-        return self._commit_edit(before, merged, edits, exempt, remap, False, base_invalidations,
-                                 protect_touched=True)
+        return self._commit_edit(before, merged, edits, exempt, remap, False, base_invalidations)
 
     def end_composition(self) -> None:
         """The input method closed; what comes next is a new step."""

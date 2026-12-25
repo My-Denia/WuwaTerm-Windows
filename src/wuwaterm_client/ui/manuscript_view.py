@@ -43,7 +43,7 @@ from ..config import MAX_PANEL_WIDTH, MIN_PANEL_WIDTH
 from ..errors import ClientError
 from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
-from ..document.ownership import Document, numbered, partial_correspondence, release, translations_of
+from ..document.ownership import Document, numbered, partial_correspondence, release, translations_of, wrote
 from ..document.state import decode, encode
 from ..document_controller import (
     DOCUMENT_REVIEW_LIMIT as _DOCUMENT_REVIEW_LIMIT, Translation as _Translation,
@@ -56,10 +56,10 @@ from ..document_edits import (
     remap_for_free_edit, remap_for_target_fill, remap_splice,
 )
 from ..manuscript import (
-    MAX_SEGMENT_CHOICE_HISTORY, WorkfileError, choice_conflict_groups, empty_workfile, is_ambiguous_mention,
-    load_workfile, paragraph_protection_for_save, parse_workfile, protected_paragraph_indices,
-    restore_paragraph_protection, sanitize_duplicate_choices, save_workfile, serialize_workfile,
-    _paragraphs as _manuscript_paragraphs,
+    MAX_PROTECTED_PARAGRAPHS, MAX_SEGMENT_CHOICE_HISTORY, WorkfileError, choice_conflict_groups,
+    empty_workfile, hand_paragraph_indices, is_ambiguous_mention, load_workfile,
+    paragraph_protection_from_ownership, parse_workfile, restore_paragraph_protection,
+    sanitize_duplicate_choices, save_workfile, serialize_workfile, _paragraphs as _manuscript_paragraphs,
 )
 from ..recovery import (LEGACY_DRAFT_NAME, DraftOffer, DraftWriter, RecoveryState, claim_draft,
                         offer_draft, remove_draft, save_recovery)
@@ -3547,8 +3547,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _apply_edit(self, value: dict, *, editors_already_updated: bool = False, edits: list | None = None,
                     exempt: sessions.LiveIssue | None = None, remap: AlignmentRemap | None = None,
-                    alignment_reset: bool = False, protect_touched: bool = False,
-                    clear_protection: bool = False) -> None:
+                    alignment_reset: bool = False) -> None:
         editor_state = self._editor_state()
         if editors_already_updated:
             for side, *_range in edits or []:
@@ -3556,9 +3555,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 if editor.last_edit_view is not None:
                     editor_state[side] = editor.last_edit_view
         outcome = self._controller.apply_edit(value, view_state=editor_state, edits=edits, exempt=exempt,
-                                              remap=remap, alignment_reset=alignment_reset,
-                                              protect_touched=protect_touched,
-                                              clear_protection=clear_protection)
+                                              remap=remap, alignment_reset=alignment_reset)
         self._finish(outcome, editors=not editors_already_updated)
         # No baseline recapture here: this path is shared with the person's
         # own replacements (find/replace), whose edits must stay visible as
@@ -4254,8 +4251,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                              span["start"], span["end"], len(replacement))
         value["alignments"] = remap.alignments
         written = self._tm_promote_segment_indexes_for_edits([("target", span["start"], span["end"], len(replacement))])
-        self._apply_edit(value, edits=[("target", span["start"], span["end"], len(replacement))], remap=remap,
-                         protect_touched=True)
+        self._apply_edit(value, edits=[("target", span["start"], span["end"], len(replacement))], remap=remap)
         self._capture_tm_promote_baselines(written)
         self.status_label.setText(strings.MANUSCRIPT_REPLACED)
         self._update_controls()
@@ -4632,9 +4628,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._restore_editor_state(context.editor_view_state)
 
     def _current_protected_segments(self) -> set[int]:
-        return protected_paragraph_indices(
-            self._payload.get("paragraph_protection"),
+        return hand_paragraph_indices(
             self._payload["target"],
+            wrote(self._controller.edits.ownership),
         )
 
     def _current_consistency_snapshot(self) -> clqa.ConsistencyDraftSnapshot:
@@ -6545,7 +6541,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if "semantic_decisions" in copy:
             copy["semantic_texts"] = self._semantic_texts(copy)
         if target == COMPATIBLE_COPY_V6:
-            protection = paragraph_protection_for_save(copy.get("paragraph_protection"), copy["target"])
+            protection = paragraph_protection_from_ownership(
+                copy["target"], wrote(self._controller.edits.ownership), copy.get("paragraph_protection")
+            )
             if protection:
                 copy["paragraph_protection"] = protection
             else:
@@ -6604,8 +6602,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         to_write["alignments"] = self._controller.translator.alignments_for_file()
         edits = self._controller.edits
         to_write["translation_state"] = encode(edits.ownership, edits.inferred, draft=False)
-        protection = paragraph_protection_for_save(to_write.get("paragraph_protection"), to_write["target"])
-        if protection:
+        protection = paragraph_protection_from_ownership(
+            to_write["target"], wrote(edits.ownership), to_write.get("paragraph_protection")
+        )
+        if protection and len(protection) <= MAX_PROTECTED_PARAGRAPHS:
             to_write["paragraph_protection"] = protection
         else:
             to_write.pop("paragraph_protection", None)

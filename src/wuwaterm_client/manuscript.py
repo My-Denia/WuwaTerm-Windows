@@ -43,6 +43,7 @@ import math
 import os
 import re
 import tempfile
+from bisect import bisect_right
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict
@@ -1189,30 +1190,6 @@ def restore_paragraph_protection(entries: Any, target: str) -> list[dict[str, An
     return _normalized_protection(restored)
 
 
-def paragraph_protection_for_save(entries: Any, target: str) -> list[dict[str, Any]]:
-    """Re-anchor protection to the paragraphs being saved (v6 SPEC, save rules).
-
-    Each entry is anchored to the paragraph now at its index, so the next
-    session starts from current content; an entry past the end or on an empty
-    paragraph is dropped, and one whose text changed keeps its index only as a
-    ``manual`` edit. Nothing is truncated: over 512 entries the writer refuses.
-    """
-    if not entries:
-        return []
-    cores = _paragraph_cores(target)
-    kept: list[dict[str, Any]] = []
-    for entry in entries:
-        index = entry["target_index"]
-        core = cores[index] if index < len(cores) else None
-        if core is None or not any(char not in _WS_CHARS and char != "\ufeff" for char in core):
-            continue
-        value = paragraph_hash(core)
-        kept.append(entry if value == entry["target_hash"]
-                    else {**entry, "target_hash": value, "origin": "manual",
-                          "source_hash": None, "direction": None})
-    return _normalized_protection(kept)
-
-
 def protected_paragraph_indices(entries: Any, target: str) -> set[int]:
     """The target paragraphs automatic work must not overwrite.
 
@@ -1244,115 +1221,43 @@ def protected_paragraph_ranges(entries: Any, target: str) -> list[tuple[int, int
     return [(paragraphs[i]["core_start"], paragraphs[i]["core_end"])
             for i in sorted(protected_paragraph_indices(entries, target)) if i < len(paragraphs)]
 
-def minimal_splice(old: str, new: str) -> dict[str, int] | None:
-    """The single replacement turning ``old`` into ``new``: longest common
-    prefix and suffix, never overlapping. ``None`` when the texts are equal.
-    Offsets are Unicode scalar indices, as everywhere in this module."""
-    if old == new:
-        return None
-    prefix = 0
-    limit = min(len(old), len(new))
-    while prefix < limit and old[prefix] == new[prefix]:
-        prefix += 1
-    suffix = 0
-    while (suffix < len(old) - prefix and suffix < len(new) - prefix
-           and old[len(old) - 1 - suffix] == new[len(new) - 1 - suffix]):
-        suffix += 1
-    return {"start": prefix, "old_end": len(old) - suffix, "new_end": len(new) - suffix}
+_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
 
 
-def remap_paragraph_protection(
-    before_target: str,
-    after_target: str,
-    entries: Any,
-    *,
-    splice: Mapping[str, int] | None = None,
-    protect_touched: bool = False,
+def hand_paragraph_indices(target: str, line_kinds: Sequence[str | None]) -> set[int]:
+    """0-based target paragraph indices holding at least one hand-written line."""
+    if not any(kind == "hand" for kind in line_kinds):
+        return set()
+    starts = [0] + [m.end() for m in _LINE_BREAK_RE.finditer(target)]
+    return {
+        p["index"] for p in _paragraphs(target)
+        if any(line_kinds[i] == "hand" for i in range(
+            max(0, bisect_right(starts, p["core_start"]) - 1),
+            min(len(line_kinds), bisect_right(starts, max(p["core_start"], p["core_end"] - 1))),
+        ))
+    }
+
+
+def paragraph_protection_from_ownership(
+    target: str, line_kinds: Sequence[str | None], stored: Any = (),
 ) -> list[dict[str, Any]]:
-    """Carry protection across a target edit (the Web's ``remapParagraphProtection``).
-
-    - a paragraph outside the splice keeps its entry only through a 1-to-1
-      match of core coordinates and text, so an inserted, split or deleted
-      paragraph above never re-anchors P1's entry onto P2;
-    - a paragraph the splice touched keeps its protection, downgraded to
-      ``manual`` because its text changed, when a protected paragraph covered
-      the edit;
-    - with ``protect_touched``, each touched non-empty paragraph also becomes
-      a manual protection (a person edited it);
-    - an entry whose paragraph no longer exists is dropped.
-    """
-    entries = list(entries or ())
-    if before_target == after_target:
-        return _normalized_protection([dict(entry) for entry in entries])
-    if not entries and not protect_touched:
+    """Build v6 paragraph protection for save from ownership plus stored confirmed entries."""
+    hand = hand_paragraph_indices(target, line_kinds)
+    if not hand:
         return []
-    before = _paragraphs(before_target)
-    after = _paragraphs(after_target)
-    splice = dict(splice) if splice is not None else minimal_splice(before_target, after_target)
-    if splice is None:
-        # No minimal splice between different texts: keep only entries whose
-        # paragraph is unchanged at its index.
-        return _normalized_protection([
-            dict(entry) for entry in entries
-            if entry["target_index"] < len(before) and entry["target_index"] < len(after)
-            and before[entry["target_index"]]["text"] == after[entry["target_index"]]["text"]
-            and paragraph_hash(after[entry["target_index"]]["text"]) == entry["target_hash"]
-        ])
-    by_index = {entry["target_index"]: entry for entry in entries}
-    before_by_core = {f'{paragraph["core_start"]}:{paragraph["core_end"]}': paragraph
-                       for paragraph in before}
-    delta = splice["new_end"] - splice["old_end"]
-    pure_insert = splice["old_end"] == splice["start"]
-    protected_before = [before[entry["target_index"]] for entry in entries
-                        if entry["target_index"] < len(before)]
-    out: list[dict[str, Any]] = []
-    for paragraph in after:
-        if not any(char not in _WS_CHARS and char != "\ufeff" for char in paragraph["text"]):
-            continue
-        if pure_insert:
-            strictly_before = (paragraph["core_end"] <= splice["start"]
-                               and paragraph["core_start"] < splice["start"])
-            strictly_after = (paragraph["core_start"] >= splice["new_end"]
-                              and paragraph["core_end"] > splice["new_end"])
-        else:
-            strictly_before = paragraph["core_end"] < splice["start"]
-            strictly_after = paragraph["core_start"] > splice["new_end"]
-        if strictly_before or strictly_after:
-            shift = 0 if strictly_before else delta
-            previous = before_by_core.get(f'{paragraph["core_start"] - shift}:{paragraph["core_end"] - shift}')
-            entry = by_index.get(previous["index"]) if previous is not None else None
-            if previous is not None and entry is not None and previous["text"] == paragraph["text"]:
-                out.append({**entry, "target_index": paragraph["index"],
-                            "target_hash": paragraph_hash(paragraph["text"])})
-            continue
-        # A paragraph that merely shifted may sit exactly on the splice
-        # boundary: try the exact mapping with both shifts first.
-        shifts = (delta, 0) if paragraph["start"] >= splice["start"] else (0, delta)
-        exact = None
-        for shift in shifts:
-            previous = before_by_core.get(f'{paragraph["core_start"] - shift}:{paragraph["core_end"] - shift}')
-            if (previous is not None and previous["text"] == paragraph["text"]
-                    and previous["index"] in by_index):
-                exact = previous
-                break
-        if exact is not None:
-            out.append({**by_index[exact["index"]], "target_index": paragraph["index"],
-                        "target_hash": paragraph_hash(paragraph["text"])})
-            continue
-        # Touched by the splice: a covering protected paragraph keeps
-        # protection here, downgraded to manual.
-        covered = any(
-            paragraph["end"] > (protected["start"] if protected["start"] <= splice["start"]
-                                else protected["start"] + delta)
-            and paragraph["start"] < (protected["end"] if protected["end"] <= splice["start"]
-                                      else protected["end"] + delta)
-            for protected in protected_before
-        )
-        if covered or protect_touched:
-            out.append({"target_index": paragraph["index"],
-                        "target_hash": paragraph_hash(paragraph["text"]),
-                        "origin": "manual", "source_hash": None, "direction": None})
-    return _normalized_protection(out)
+    cores = _paragraph_cores(target)
+    hashes = [paragraph_hash(core) for core in cores]
+    confirmed = [e for e in (stored or ()) if e.get("origin") == "confirmed"]
+    by_idx = {
+        e["target_index"]: e for e in restore_paragraph_protection(confirmed, target)
+        if e["origin"] == "confirmed" and e["target_index"] in hand
+    }
+    entries = list(by_idx.values()) + [
+        {"target_index": i, "target_hash": hashes[i], "origin": "manual", "source_hash": None, "direction": None}
+        for i in sorted(hand - by_idx.keys())
+        if i < len(cores) and any(char not in _WS_CHARS and char != "\ufeff" for char in cores[i])
+    ]
+    return _normalized_protection(entries)
 
 
 def is_ambiguous_mention(finding: Any) -> bool:

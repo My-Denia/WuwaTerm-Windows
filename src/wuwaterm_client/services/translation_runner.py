@@ -584,7 +584,6 @@ class TranslationRunner:
             try:
                 ok = self.host.apply_target_write(
                     changed, ("target", 0, 0, len(changed)), remap=AlignmentRemap(None),
-                    clear_protection=True,
                 )
             finally:
                 self._edits.landing = None

@@ -153,9 +153,8 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         edit: tuple,
         *,
         remap: AlignmentRemap | None = None,
-        clear_protection: bool = False,
     ) -> bool:
-        return self.apply_target_edits(changed, [edit], remap=remap, clear_protection=clear_protection)
+        return self.apply_target_edits(changed, [edit], remap=remap)
 
     def apply_target_edits(
         self,
@@ -163,7 +162,6 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         edits: list[tuple],
         *,
         remap: AlignmentRemap | None = None,
-        clear_protection: bool = False,
     ) -> bool:
         view = self._view
         if not view.target_edit.can_display(changed):
@@ -179,7 +177,7 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         # segments the run did not touch keep theirs (a manual edit there
         # is still unconfirmed and must stay comparable).
         written = view._tm_promote_segment_indexes_for_edits(edits)
-        view._apply_edit(value, edits=edits, remap=remap, clear_protection=clear_protection)
+        view._apply_edit(value, edits=edits, remap=remap)
         view._capture_tm_promote_baselines(written)
         view._save_recovery_snapshot()
         return True

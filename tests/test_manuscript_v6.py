@@ -289,15 +289,14 @@ def test_restore_strengthens_a_confirmed_entry_at_the_same_index() -> None:
     assert len(restored) == 1 and restored[0]["origin"] == "confirmed"
 
 
-def test_save_reanchors_changed_paragraphs_and_drops_missing_ones() -> None:
-    target = "Edited\n\nP1"
-    entries = [_protection(0, "Old", origin="confirmed", source_hash=_sha("S"), direction="en-zh"),
-               _protection(1, "P1"), _protection(4, "gone")]
-    kept = manuscript.paragraph_protection_for_save(entries, target)
+def test_save_builds_protection_from_ownership_and_keeps_untouched_confirmed() -> None:
+    target = "Edited\n\nP1\n\nMachine"
+    stored = [_protection(0, "Old", origin="confirmed", source_hash=_sha("S"), direction="en-zh"),
+              _protection(2, "P1", origin="confirmed", source_hash=_sha("S1"), direction="en-zh")]
+    kept = manuscript.paragraph_protection_from_ownership(target, ["hand", None, "hand", None, "machine"], stored)
     assert [entry["target_index"] for entry in kept] == [0, 1]
-    assert kept[0]["target_hash"] == _sha("Edited")
-    assert kept[0]["origin"] == "manual" and kept[0]["source_hash"] is None and kept[0]["direction"] is None
-    assert kept[1] == _protection(1, "P1")
+    assert kept[0] == _protection(0, "Edited")
+    assert kept[1] == _protection(1, "P1", origin="confirmed", source_hash=_sha("S1"), direction="en-zh")
 
 
 def test_paragraph_cores_follow_the_segmentation_whitespace_rules() -> None:
@@ -340,37 +339,30 @@ def test_the_generated_python_contract_carries_the_v6_dtos(contract_source) -> N
         sys.modules.pop("_wuwaterm_v6_contract_check", None)
 
 
-# ---- the runtime: remapping across a target edit -----------------------------
+# ---- the runtime: ownership query and reopening old protected files ----------
 
-def test_minimal_splice_is_the_longest_common_prefix_and_suffix() -> None:
-    assert manuscript.minimal_splice("same", "same") is None
-    assert manuscript.minimal_splice("abcd", "abXcd") == {"start": 2, "old_end": 2, "new_end": 3}
-    assert manuscript.minimal_splice("aXbc", "aYbc") == {"start": 1, "old_end": 2, "new_end": 2}
+def test_reopen_preserves_protection_for_aligned_and_unaligned_old_files() -> None:
+    from wuwaterm_client.document.ownership import Document, wrote
+    from wuwaterm_client.document.state import decode, encode
 
+    # Aligned 2-vs-2 old v6 file: paragraph 1 protected -> 'hand', paragraph 0 -> 'unknown'.
+    target2 = "P0\n\nP1"
+    ranges2 = manuscript.protected_paragraph_ranges([_protection(1, "P1")], target2)
+    doc2 = Document.reopen("S0\n\nS1", target2, None, ranges2)
+    assert wrote(doc2) == ["unknown", None, "hand"]
+    assert manuscript.hand_paragraph_indices(target2, wrote(doc2)) == {1}
 
-def test_remap_moves_protection_with_an_inserted_paragraph() -> None:
-    entry = _protection(1, "P1")
-    remapped = manuscript.remap_paragraph_protection(
-        "P0\n\nP1", "New\n\nP0\n\nP1", [entry], splice={"start": 0, "old_end": 0, "new_end": 5})
-    assert [(item["target_index"], item["target_hash"]) for item in remapped] == [
-        (2, _sha("P1"))]
-    assert manuscript.remap_paragraph_protection(
-        "P0\n\nP1", "New\n\nP0\n\nP1", [entry],
-        splice={"start": 0, "old_end": 0, "new_end": 5}, protect_touched=True,
-    )[0]["target_hash"] == _sha("New")
+    # Unaligned fewer-target (3-vs-2) and more-target (1-vs-2) old v6 files must keep protection too.
+    doc_fewer = Document.reopen("S0\n\nS1\n\nS2", target2, None, ranges2)
+    assert wrote(doc_fewer) == ["unknown", None, "hand"]
+    doc_more = Document.reopen("S0", target2, None, ranges2)
+    assert wrote(doc_more) == ["unknown", None, "hand"]
 
-
-def test_remap_downgrades_a_changed_paragraph_but_keeps_protecting_it() -> None:
-    entry = _protection(1, "P1", origin="confirmed", source_hash=_sha("S"), direction="en-zh")
-    remapped = manuscript.remap_paragraph_protection(
-        "P0\n\nP1", "P0\n\nEdited", [entry], splice={"start": 4, "old_end": 6, "new_end": 10},
-        protect_touched=True)
-    assert remapped == [_protection(1, "Edited")]
-
-
-def test_remap_of_an_unchanged_target_keeps_every_entry() -> None:
-    entries = [_protection(0, "P0"), _protection(1, "P1")]
-    assert manuscript.remap_paragraph_protection("P0\n\nP1", "P0\n\nP1", entries) == entries
+    # Round-trip through v8 translation_state keeps unaligned protection intact.
+    reloaded = decode(encode(doc_fewer, draft=False), doc_fewer.source, doc_fewer.target)
+    assert reloaded is not None
+    assert wrote(reloaded[0]) == ["unknown", None, "hand"]
+    assert manuscript.hand_paragraph_indices(target2, wrote(reloaded[0])) == {1}
 
 
 def test_protected_paragraph_indices_resolve_like_restore() -> None:
