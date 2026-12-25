@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from wuwaterm_client import manuscript
 
+V8 = manuscript.WORKFILE_FORMAT_V8
 V7 = manuscript.WORKFILE_FORMAT_V7
 V6 = manuscript.WORKFILE_FORMAT_V6
 
@@ -349,12 +352,187 @@ def test_the_generated_python_contract_carries_the_v7_dtos(contract_source) -> N
     sys.modules["_wuwaterm_v7_contract_check"] = module
     try:
         spec.loader.exec_module(module)
-        assert module.WORKFILE_FORMAT_VALUES[-1] == V7
+        assert V7 in module.WORKFILE_FORMAT_VALUES
+        assert module.WORKFILE_FORMAT_VALUES[-1] == V8
         assert module.ENTITY_PROFILE_PRONOUN_VALUES == manuscript.ENTITY_PROFILE_PRONOUNS
-        for name in ("ContractEntityProfileV7", "ContractManuscriptV7"):
+        for name in ("ContractEntityProfileV7", "ContractManuscriptV7", "ContractManuscriptV8"):
             typing.get_type_hints(getattr(module, name), include_extras=True)
         annotations = list(module.ContractManuscriptV7.__annotations__)
         assert annotations[-1] == "entity_profiles"
         assert len(annotations) == 17
+        v8_annotations = list(module.ContractManuscriptV8.__annotations__)
+        assert v8_annotations[-1] == "translation_state"
+        assert len(v8_annotations) == 18
     finally:
         sys.modules.pop("_wuwaterm_v7_contract_check", None)
+
+
+# ---- Manuscript v8 (``wuwaterm-manuscript-v8``): Web fixtures & interchange --
+
+def _require_node() -> None:
+    if not shutil.which("node"):
+        if os.environ.get("WUWATERM_CONTRACTS_REQUIRED") == "1":
+            pytest.fail("Node is required for the Web manuscript contract")
+        pytest.skip("Node is required for the Web manuscript contract")
+
+
+def test_web_v8_fixtures_match_web_on_both_sides(contract_source) -> None:
+    """Every valid/invalid Web v8 fixture round-trips to identical canonical bytes
+    or returns the exact same error code on both Windows and Web."""
+    web = contract_source("web")
+    _require_node()
+    root = web / "contracts" / "manuscript-v8"
+    index = json.loads((root / "cases.json").read_text(encoding="utf-8"))
+    assert index["format"] == V8
+
+    valid_inputs = []
+    for case in index["valid"]:
+        raw = (root / case["file"]).read_text(encoding="utf-8")
+        if case.get("pad_to_bytes"):
+            raw = _padded(raw, case["pad_to_bytes"])
+        canonical = (root / case["canonical"]).read_text(encoding="utf-8")
+        parsed = manuscript.parse_workfile(raw)
+        assert parsed["format"] == V8, case["file"]
+        assert manuscript.serialize_workfile(parsed) == canonical, case["file"]
+        valid_inputs.append({"file": case["file"], "raw": raw, "canonical": canonical, "parsed": parsed})
+
+    invalid_inputs = []
+    for case in index["invalid"]:
+        raw = (root / case["file"]).read_text(encoding="utf-8")
+        if case.get("pad_to_bytes"):
+            raw = _padded(raw, case["pad_to_bytes"])
+        assert _err(raw) == case["error"], case["file"]
+        invalid_inputs.append({"file": case["file"], "raw": raw, "error": case["error"]})
+
+    program = """
+      import { readFileSync } from 'node:fs';
+      import { parseWorkfile, serializeWorkfile } from './lib/manuscript.js';
+      const { valid, invalid } = JSON.parse(readFileSync(0, 'utf8'));
+      const validOut = valid.map(c => {
+        const parsed = parseWorkfile(c.raw);
+        return { file: c.file, parsed, canonical: serializeWorkfile(parsed) };
+      });
+      const invalidOut = invalid.map(c => {
+        let code = null;
+        try { parseWorkfile(c.raw); } catch (err) { code = err.code ?? null; }
+        return { file: c.file, code };
+      });
+      process.stdout.write(JSON.stringify({ validOut, invalidOut }));
+    """
+    result = subprocess.run(
+        ["node", "--no-warnings", "--input-type=module", "-e", program],
+        cwd=web,
+        input=json.dumps({
+            "valid": [{"file": c["file"], "raw": c["raw"]} for c in valid_inputs],
+            "invalid": [{"file": c["file"], "raw": c["raw"]} for c in invalid_inputs],
+        }, ensure_ascii=False),
+        text=True, encoding="utf-8", capture_output=True, check=True, timeout=60,
+    )
+    out = json.loads(result.stdout)
+    for win, theirs in zip(valid_inputs, out["validOut"], strict=True):
+        assert theirs["parsed"] == win["parsed"], win["file"]
+        assert theirs["canonical"] == win["canonical"], win["file"]
+    for win, theirs in zip(invalid_inputs, out["invalidOut"], strict=True):
+        assert theirs["code"] == win["error"], win["file"]
+
+
+def test_v8_unanswered_missing_question_interchanges_with_web(contract_source) -> None:
+    """A v8 manuscript saved with an unanswered missing-paragraph question does
+    not auto-pair on either side and asks about the exact same missing stretch."""
+    from wuwaterm_client.document.ownership import Document, edit, numbered, plan
+    from wuwaterm_client.document.state import decode, encode
+
+    web = contract_source("web")
+    _require_node()
+
+    source = "甲。\n\n乙。\n\n丙。\n\n丁。"
+    target = "a.\n\nb."
+    expected_question = {
+        "paragraphs": [[0, 2], [4, 6], [8, 10], [12, 14]],
+        "translated": 2,
+        "unit": "paragraph",
+        "numbers": [1, 2, 3, 4],
+    }
+
+    doc = edit(Document.seed(source, ""), "target", 0, 0, target)
+    win_before = plan(doc)
+    assert win_before.done == [] and win_before.pending == []
+    assert len(win_before.short) == 1
+    q = win_before.short[0]
+    unit, numbers = numbered(source, q)
+    assert {
+        "paragraphs": [list(span) for span in q.paragraphs],
+        "translated": q.translated,
+        "unit": unit,
+        "numbers": list(numbers),
+    } == expected_question
+
+    payload = manuscript.empty_workfile()
+    payload.update(
+        format=V8,
+        source=source,
+        target=target,
+        direction="en",
+        translation_state=encode(doc, False, draft=False),
+    )
+    win_file = manuscript.serialize_workfile(payload)
+
+    program = """
+      import { readFileSync } from 'node:fs';
+      import { parseWorkfile, serializeWorkfile } from './lib/manuscript.js';
+      import { numbered, plan } from './lib/ownership.ts';
+      import { decodeState, encodeState } from './lib/ownership-state.ts';
+      const { winFile } = JSON.parse(readFileSync(0, 'utf8'));
+      const parsed = parseWorkfile(winFile);
+      const found = decodeState(parsed.translation_state, parsed.source, parsed.target);
+      if (!found) throw new Error('Web failed to decode translation_state');
+      const planned = plan(found.document);
+      const short = planned.short.map(item => ({
+        paragraphs: item.paragraphs.map(([a, b]) => [a, b]),
+        translated: item.translated,
+        ...numbered(parsed.source, item),
+      }));
+      const webFile = serializeWorkfile({
+        ...parsed,
+        translation_state: encodeState(found.document, found.inferred, false),
+      });
+      process.stdout.write(JSON.stringify({
+        format: parsed.format,
+        inferred: found.inferred,
+        done: planned.done,
+        pending: planned.pending,
+        short,
+        webFile,
+      }));
+    """
+    result = subprocess.run(
+        ["node", "--no-warnings", "--experimental-strip-types", "--input-type=module", "-e", program],
+        cwd=web,
+        input=json.dumps({"winFile": win_file}, ensure_ascii=False),
+        text=True, encoding="utf-8", capture_output=True, check=True, timeout=60,
+    )
+    web_out = json.loads(result.stdout)
+    assert web_out["format"] == V8
+    assert web_out["inferred"] is False
+    assert web_out["done"] == [] and web_out["pending"] == []
+    assert web_out["short"] == [expected_question]
+    assert web_out["webFile"] == win_file
+
+    # Round-trip back from Web's v8 file into Windows.
+    reopened = manuscript.parse_workfile(web_out["webFile"])
+    assert reopened["format"] == V8
+    decoded = decode(reopened["translation_state"], reopened["source"], reopened["target"])
+    assert decoded is not None
+    back_doc, back_inferred = decoded
+    assert back_inferred is False
+    win_after = plan(back_doc)
+    assert win_after.done == [] and win_after.pending == []
+    assert len(win_after.short) == 1
+    q2 = win_after.short[0]
+    unit2, numbers2 = numbered(reopened["source"], q2)
+    assert {
+        "paragraphs": [list(span) for span in q2.paragraphs],
+        "translated": q2.translated,
+        "unit": unit2,
+        "numbers": list(numbers2),
+    } == expected_question
