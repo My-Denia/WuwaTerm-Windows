@@ -20,6 +20,7 @@ from ..manuscript import (
     MAX_PROTECTED_PARAGRAPHS,
     _paragraph_cuts,
     _paragraphs,
+    language_direction_of,
     paragraph_hash,
 )
 from .ownership import KEEP, MANUAL, Document, Line, guarded, stand, target_lines
@@ -126,6 +127,46 @@ def open_protection(
         doc,
         lambda line, idx: held[idx] if held[idx] is not None else (MANUAL if full and line.by != "machine" else None),
     )
+
+
+def confirm_protection(
+    doc: Document,
+    protecting: bool,
+    rows: Sequence[tuple[int, int, str]],
+    direction: str,
+) -> Document:
+    """Stamp ``confirmed`` protection onto target lines overlapping ``rows``
+    (each ``(target_start, target_end, source_text)``). Preserves earlier
+    brought lines via ``standing`` and returns ``doc`` unchanged if already held."""
+    if not rows:
+        return doc
+    base = standing(doc, protecting)
+    lines = target_lines(base)
+    if not lines:
+        return doc
+    paragraphs = holding(_paragraphs(base.target), lines)
+    spans = [{"start": a, "end": b, "source": src} for a, b, src in sorted(rows)]
+    confirmed = holding(spans, lines)
+    lang_dir = language_direction_of(direction)
+    changed = False
+    entries: list[dict[str, Any] | None] = []
+    for line, row, para in zip(lines, confirmed, paragraphs):
+        if row is None or para is None:
+            entries.append(None)
+            continue
+        entry = {
+            "target_index": para["index"],
+            "target_hash": paragraph_hash(para["text"]),
+            "origin": "confirmed",
+            "source_hash": paragraph_hash(row["source"]),
+            "direction": lang_dir,
+        }
+        if line.stood is None or line.stood.kept != entry:
+            changed = True
+        entries.append(entry)
+    if not changed:
+        return doc
+    return stand(base, lambda _line, idx: entries[idx] if entries[idx] is not None else KEEP)
 
 
 def same_protection(before: Document, after: Document, protecting: bool) -> Document:

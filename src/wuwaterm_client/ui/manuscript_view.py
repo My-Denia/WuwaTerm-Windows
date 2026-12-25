@@ -307,6 +307,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             on_meta_refresh_requested=self.serviceMetaRefreshRequested.emit,
         )
         self._workspace = WorkspaceState(self._payload)
+        self._saved_ownership: Document | None = self._controller.edits.ownership
         self._controller.edits.protecting = self._protecting
         self._protected_cache: tuple[Document, bool, set[int]] | None = None
         self._report: dict | None = None
@@ -2559,7 +2560,16 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     @property
     def document_dirty(self) -> bool:
-        return self._payload != self._saved_payload
+        if self._payload != self._saved_payload:
+            return True
+        doc = self._controller.edits.ownership
+        if doc is self._saved_ownership:
+            return False
+        saved = self._saved_payload.get("paragraph_protection") or []
+        if paragraph_protection_of(doc, self._protecting()) == saved:
+            self._saved_ownership = doc
+            return False
+        return True
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -3596,6 +3606,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._controller.restore_invalidations(state.alignment_invalidations)
         structured, v6_notice = self._adopt_v6_state(payload, stated=read is not None)
         self._workspace.mark_recovered(state.source_path, structured)
+        self._saved_ownership = None
         self._records()
         self._refresh_subtitle_qa()
         self._set_review_state("history" if payload["history"] else "none")
@@ -5632,14 +5643,19 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _game_version(self) -> str | None:
         return self._controller.provenance.game_version()
 
+    def _memory_pairs(self) -> list:
+        """Paragraph/alignment-granularity pairs for TM lookup, reuse and confirmation."""
+        return self._controller.memory_pairs()
+
     def _active_segment_pair(self):
-        """The segment the memory is read for: the selected row, else the caret's."""
-        pairs = self._current_pairs()
+        """The segment the memory is read for: the selected row when aligned 1:1
+        with the segment list, else the paragraph/alignment pair at the caret."""
+        pairs = self._memory_pairs()
         if not pairs:
             return None
         pair = self._current_segment()
-        if pair is not None:
-            return pair
+        if pair is not None and len(pairs) == len(self._current_pairs()):
+            return pairs[pair.index]
         side = self._caret_side
         return pairs[self._pair_index_at(pairs, side, self._caret_offset(side))]
 
@@ -5654,12 +5670,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """
         return text if text.strip() and len(text) <= tm.SOURCE_SCALARS[1] else None
 
-    def _active_segment_context(self) -> ActiveSegment | None:
+    def _active_segment_context(self, pair=None) -> ActiveSegment | None:
         """The active segment's texts and neighbours, as the memory wants them."""
-        pair = self._active_segment_pair()
+        if pair is None:
+            pair = self._active_segment_pair()
         if pair is None:
             return None
-        pairs = self._current_pairs()
+        pairs = self._memory_pairs()
         source, target = self._payload["source"], self._payload["target"]
         index = pair.index
 
@@ -5789,8 +5806,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self._caret_timer.isActive():
             self._caret_timer.stop()
             self._follow_caret()
-        active = self._active_segment_context()
-        if active is None:
+        pair = self._active_segment_pair()
+        active = self._active_segment_context(pair)
+        if pair is None or active is None:
             self.status_label.setText(strings.TM_PANEL_CONFIRM_NO_SEGMENT)
             return
         if not active.source.strip() or not active.target.strip():
@@ -5817,6 +5835,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(strings.TM_PANEL_CONFIRM_FAILED.format(reason=tm_refusal_text(error)))
             self._refresh_tm_panel()
             return
+        if self._controller.confirm_protection(
+            [(pair.target.core_start, pair.target.core_end, active.source)],
+            active.direction,
+            view_state=self._editor_state(),
+        ):
+            self._refresh_consistency_lqa(schedule_lookup=False)
+            self._schedule_recovery_save()
+            self._update_controls()
+            self.workbenchStatusChanged.emit()
         self._refresh_tm_panel()
         self.status_label.setText(strings.TM_PANEL_CONFIRMED.format(count=entry.use_count))
         self._offer_term_promotion(active)
@@ -5834,7 +5861,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         machine write to one segment never washes another segment's
         unconfirmed manual edit out of its baseline.
         """
-        pairs = self._current_pairs()
+        pairs = self._memory_pairs()
         source, target = self._payload["source"], self._payload["target"]
         captured: dict[tuple[int, str], str] = {}
         ambiguous: set[tuple[int, str]] = set()
@@ -5870,7 +5897,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _tm_promote_segment_indexes_for_edits(self, edits) -> set[int]:
         """Segment indexes a set of target edits touches, read before they land."""
         indexes: set[int] = set()
-        pairs = self._current_pairs()
+        pairs = self._memory_pairs()
         for edit in edits or []:
             if not edit or edit[0] != "target":
                 continue
@@ -5892,9 +5919,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 references.append(key)
 
         records = []
-        pair = self._active_segment_pair()
-        if pair is not None:
-            records.append(self._segment_prompt_refs.get(pair.index))
+        review_idx = self._active_segment_index()
+        if review_idx is not None:
+            records.append(self._segment_prompt_refs.get(review_idx))
         records.append(self._document_prompt_ref)
         for record in records:
             if record is None or record.references is None:
@@ -6071,7 +6098,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if problem is not None:
             self.status_label.setText(problem)
             return
-        pairs = self._current_pairs()
+        pairs = self._memory_pairs()
         if not pairs:
             self.status_label.setText(strings.TM_PANEL_CHECK_EMPTY)
             return
@@ -6135,7 +6162,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             raw,
             self._payload["alignments"],
             plan,
-            separate_paragraphs=False,
+            whitespace=WHITESPACE,
+            separate_paragraphs=not self._payload.get("alignments"),
         )
         if not self.target_edit.can_display(changed):
             self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
@@ -6450,7 +6478,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def confirm_discard(self) -> bool:
         if not self._input_ready():
             return False
-        if self._payload == self._saved_payload:
+        if not self.document_dirty:
             return True
         box = QMessageBox(self)
         box.setWindowTitle(strings.MANUSCRIPT_UNSAVED_TITLE)
@@ -6538,6 +6566,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._conflict_mode = False
         self._refresh_conflicts()
         self._workspace.mark_saved(path, self._payload)
+        self._saved_ownership = self._controller.edits.ownership
         self._recovery_timer.stop()
         self._clear_recovery_draft()
         self.status_label.setText(strings.MANUSCRIPT_SAVE_DONE)
@@ -6591,6 +6620,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._records()
         structured, v6_notice = self._adopt_v6_state(value, stated=read is not None)
         self._workspace.mark_opened(Path(name), self._payload, structured)
+        self._saved_ownership = self._controller.edits.ownership
         self._refresh_subtitle_qa()
         self._recovery_timer.stop()
         self._clear_recovery_draft()
@@ -6651,6 +6681,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._replace_document(value, None)
         self._controller.reset_known_texts()
         self._workspace.mark_new(_copy_payload(value))
+        self._saved_ownership = self._controller.edits.ownership
         self._refresh_subtitle_qa()
         self._recovery_timer.stop()
         self._clear_recovery_draft()
