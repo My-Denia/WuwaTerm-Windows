@@ -539,7 +539,7 @@ class TranslationRunner:
             explicit = payload["alignments"] is not None
             if explicit:
                 cores = [(p.source.core_start, p.source.core_end)
-                         for p in self._alignment.current_pairs(payload)]
+                         for p in self._alignment.memory_pairs(payload)]
             else:
                 cores = [seg_core(source, ps, pe) for ps, pe in seg_paragraph_ranges(source)]
             # Over 64 paragraphs, more than alignments name, reuse only into an empty translation.
@@ -1084,10 +1084,14 @@ class TranslationRunner:
             if pos < span["end"]:
                 pending.append((pos, span["end"]))
         hits, examples = set(), []
-        for start, end in seg_paragraph_ranges(run.source):
+        payload = self._edits.payload
+        if payload.get("alignments") and payload["source"] == run.source:
+            source_spans = [(p.source.core_start, p.source.core_end) for p in self._alignment.memory_pairs(payload)]
+        else:
+            source_spans = [seg_core(run.source, start, end) for start, end in seg_paragraph_ranges(run.source)]
+        for a, b in source_spans:
             if run.generation != self.translate_generation:
                 return
-            a, b = seg_core(run.source, start, end)
             if not any(lo < doc.offset(b) and doc.offset(a) < hi for lo, hi in pending):
                 continue
             text = doc.source[doc.offset(a) : doc.offset(b)]

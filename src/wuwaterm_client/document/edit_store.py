@@ -56,7 +56,7 @@ from .ownership import (
     MANUAL, Document, plan, realign, replace_pair, translations_of, untranslated_spans,
 )
 from .ownership import edit as edit_ownership
-from .protection import carried_protection, needs_protection, open_protection, same_protection
+from .protection import carried_protection, confirm_protection, needs_protection, open_protection, same_protection
 
 
 def _approved_translation(value: Mapping[str, Any]) -> list[tuple[int, int]]:
@@ -468,6 +468,21 @@ class DocumentEditStore:
         serial = self._record_step(self.draft_snapshot(), None)
         self.ownership, self._typing, self._composition = paired, None, None
         return serial
+
+    def confirm(
+        self,
+        rows: Sequence[tuple[int, int, str]],
+        direction: str,
+        *,
+        view_state: dict[str, Any] | None = None,
+    ) -> bool:
+        """Record confirmed paragraph protection as one undoable step."""
+        updated = confirm_protection(self.ownership, self.protecting(), rows, direction)
+        if updated is self.ownership:
+            return False
+        self._record_step(self.draft_snapshot(), view_state)
+        self.ownership, self._typing, self._composition = updated, None, None
+        return True
 
     def _apply_text_edits(
         self,

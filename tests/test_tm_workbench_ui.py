@@ -271,6 +271,204 @@ def test_a_confirmed_pair_stays_out_of_the_saved_manuscript(qapp, memory, tmp_pa
         view.close()
 
 
+def test_confirm_button_stores_and_protects_only_caret_paragraph_in_short_and_aligned_drafts(
+    qapp, memory, tmp_path
+) -> None:
+    """Short unaligned draft (1 review chunk): confirming at paragraph 3 stores
+    only paragraph 3, protects only paragraph 3 with undo/redo/recovery/save
+    round-trip, skips it in unify, and prompts only when retranslating it.
+    In a 1-to-2 alignment, confirming follows the aligned pair."""
+    from wuwaterm_client import consistency_lqa as clqa, manuscript as ms, recovery as rc
+    from wuwaterm_client.document.ownership import Document
+    from wuwaterm_client.document.protection import paragraph_protection_of
+    from wuwaterm_client.document.state import encode
+
+    s_paras = [f"秧秧：第{i}句，请看这里。" for i in range(1, 6)]
+    t_paras = [
+        "Yanyang: line 1, look.", "Yangyang: line 2, look.", "Yanyang: line 3, look.",
+        "Yanyang: line 4, look.", "Yanyang: line 5, look.",
+    ]
+    source, target = "\n\n".join(s_paras), "\n\n".join(t_paras)
+    units, a, x = [], 0, 0
+    for sp, tp in zip(s_paras, t_paras):
+        units.append(dict(start=a, end=a + len(sp), left=x, right=x + len(tp), drafted=True))
+        a += len(sp) + 2
+        x += len(tp) + 2
+    path = tmp_path / "short.v8.json"
+    payload = {
+        **empty_workfile(), "source": source, "target": target, "direction": "en",
+        "translation_state": encode(Document.seed(source, target, units), False, draft=False),
+    }
+    path.write_text(ms.serialize_workfile(payload), encoding="utf-8")
+
+    view = ManuscriptView(ApiClient(None), translation_memory=memory)
+    try:
+        view._record_live_review_dictionary({"revision": REVISION})
+        assert view.open_path(path)
+        assert len(view._current_pairs()) == 1
+        caret = ms._paragraphs(target)[2]["core_start"] + 1
+        view._caret_side = "target"
+        view.target_edit.set_raw_cursor_offset(caret)
+        view._follow_caret()
+        view.tm_panel.confirm_button.click()
+
+        assert [e.source_text for e in memory.entries()] == [s_paras[2]]
+        assert memory.entries()[0].target_text == t_paras[2]
+        assert view._current_protected_segments() == {2}
+        assert view.document_dirty is True
+        entries = paragraph_protection_of(view._controller.edits.ownership, view._protecting())
+        assert len(entries) == 1 and entries[0]["origin"] == "confirmed"
+        assert entries[0]["source_hash"] == ms.paragraph_hash(s_paras[2])
+
+        # Undo reverts confirmed protection and dirty state; redo restores both.
+        view._undo_replace()
+        assert view._current_protected_segments() == set() and view.document_dirty is False
+        view._redo_edit()
+        assert view._current_protected_segments() == {2} and view.document_dirty is True
+
+        # Crash recovery and save/reopen preserve confirmed protection.
+        draft_path = tmp_path / "crash.json"
+        view._recovery_path = draft_path
+        assert view._save_recovery_snapshot() and view._drafts.wait()
+        rec_view = ManuscriptView(ApiClient(None))
+        try:
+            rec_view._restore_recovery_draft(rc.load_recovery(draft_path))
+            assert rec_view._current_protected_segments() == {2}
+            assert paragraph_protection_of(rec_view._controller.edits.ownership, False)[0]["origin"] == "confirmed"
+        finally:
+            rec_view.cancel_background_work(clear_recovery_draft=True)
+            rec_view.close()
+
+        saved_path = tmp_path / "saved.v8.json"
+        view._path = saved_path
+        assert view.save_document()
+        reopened = ManuscriptView(ApiClient(None))
+        try:
+            assert reopened.open_path(saved_path)
+            assert reopened._current_protected_segments() == {2}
+            assert paragraph_protection_of(reopened._controller.edits.ownership, False)[0]["origin"] == "confirmed"
+        finally:
+            reopened.cancel_background_work(clear_recovery_draft=True)
+            reopened.close()
+
+        # Retranslate prompts on confirmed paragraph 3, not on unprotected paragraph 2.
+        prompts: list[int] = []
+        launched: list[tuple] = []
+        view._confirm_retranslate_protected = lambda n: (prompts.append(n), False)[1]
+        view._controller.translator._launch = lambda run: launched.append((run.scope, run.replacement))
+        s_spans = ms._paragraphs(source)
+        view._controller.translator.translate_range(s_spans[2]["core_start"], s_spans[2]["core_end"])
+        assert prompts == [1] and not launched
+        prompts.clear()
+        view._controller.translator.translate_range(s_spans[1]["core_start"], s_spans[1]["core_end"])
+        assert prompts == [] and len(launched) == 1
+
+        # Consistency unify skips paragraph 3 and updates paragraphs 1, 4, 5.
+        req = clqa.ConsistencyPropagationRequest(
+            kind="source_rendering_inconsistency", source="秧秧", chosen_target="Yangyang",
+        )
+        view._open_consistency_preview(req, "秧秧", "Yangyang")
+        preview = view._active_consistency_preview
+        assert preview is not None
+        assert [i.patch.segment_index for i in preview.items] == [0, 3, 4]
+        assert (2, "protected") in {(s.segment_index, s.reason) for s in preview.skipped_segments}
+        view._apply_active_consistency_preview(tuple(i.patch.segment_index for i in preview.items))
+        assert ms._paragraph_cores(view._payload["target"])[2] == t_paras[2]
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+    # 1-to-2 explicit alignment: confirming protects both target paragraphs of that pair only.
+    s3 = "秧秧：甲。\n\n秧秧：乙。\n\n秧秧：丙。"
+    t4 = "Yangyang: A.\n\nYanyang: B1.\n\nYanyang: B2.\n\nYanyang: C."
+    al = alignments_for(s3, t4, [
+        ("秧秧：甲。", "Yangyang: A."),
+        ("秧秧：乙。", "Yanyang: B1.\n\nYanyang: B2."),
+        ("秧秧：丙。", "Yanyang: C."),
+    ])
+    al_view = ManuscriptView(ApiClient(None), translation_memory=memory)
+    try:
+        install(al_view, s3, t4, alignments=al)
+        al_view._caret_side = "target"
+        al_view.target_edit.set_raw_cursor_offset(t4.index("B1."))
+        al_view._follow_caret()
+        al_view.tm_panel.confirm_button.click()
+        assert al_view._current_protected_segments() == {1, 2}
+        assert any(e.source_text == "秧秧：乙。" and e.target_text == "Yanyang: B1.\n\nYanyang: B2."
+                   for e in memory.entries())
+    finally:
+        al_view.cancel_background_work(clear_recovery_draft=True)
+        al_view.close()
+
+
+def test_confirm_button_protects_single_paragraph_in_long_draft_and_hits_tm_reuse(
+    qapp, memory, tmp_path
+) -> None:
+    """Long draft crossing the 1,800-char review boundary: confirming paragraph 21
+    stores and protects only paragraph 21, and another unaligned draft hits it
+    in both the TM panel and batch reuse check."""
+    from wuwaterm_client import consistency_lqa as clqa, manuscript as ms
+    from wuwaterm_client.document.ownership import Document
+    from wuwaterm_client.document.state import encode
+
+    s40 = [
+        f"秧秧：第{i:02d}段说明文字，用于构造超过一千八百字的跨分段长稿，请确认这一段的译名与上下文保持一致。补充内容甲乙丙丁戊己庚辛壬癸。"
+        for i in range(1, 41)
+    ]
+    t40 = ["Yangyang: para 01 detail text."] + [f"Yanyang: para {i:02d} detail text." for i in range(2, 41)]
+    source, target = "\n\n".join(s40), "\n\n".join(t40)
+    units, a, x = [], 0, 0
+    for sp, tp in zip(s40, t40):
+        units.append(dict(start=a, end=a + len(sp), left=x, right=x + len(tp), drafted=True))
+        a += len(sp) + 2
+        x += len(tp) + 2
+    path = tmp_path / "long.v8.json"
+    path.write_text(ms.serialize_workfile({
+        **empty_workfile(), "source": source, "target": target, "direction": "en",
+        "translation_state": encode(Document.seed(source, target, units), False, draft=False),
+    }), encoding="utf-8")
+
+    view = ManuscriptView(ApiClient(None), translation_memory=memory)
+    try:
+        view._record_live_review_dictionary({"revision": REVISION})
+        assert view.open_path(path)
+        assert len(view._current_pairs()) >= 2
+        view._caret_side = "target"
+        view.target_edit.set_raw_cursor_offset(ms._paragraphs(target)[20]["core_start"] + 1)
+        view._follow_caret()
+        view.tm_panel.confirm_button.click()
+
+        assert [e.source_text for e in memory.entries()] == [s40[20]]
+        assert view._current_protected_segments() == {20}
+        req = clqa.ConsistencyPropagationRequest(
+            kind="source_rendering_inconsistency", source="秧秧", chosen_target="Yangyang",
+        )
+        view._open_consistency_preview(req, "秧秧", "Yangyang")
+        preview = view._active_consistency_preview
+        assert preview is not None
+        assert len(preview.items) == 38
+        assert (20, "protected") in {(s.segment_index, s.reason) for s in preview.skipped_segments}
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+    # Another unaligned draft hits the per-paragraph entry in both panel lookup and reuse check.
+    view2 = ManuscriptView(ApiClient(None), translation_memory=memory)
+    try:
+        view2._record_live_review_dictionary({"revision": REVISION})
+        install(view2, source, "", list_segments=False)
+        view2._caret_side = "source"
+        view2.source_edit.set_raw_cursor_offset(ms._paragraphs(source)[20]["core_start"] + 1)
+        view2._follow_caret()
+        assert [m.entry.target_text for m in view2.tm_panel.matches] == [t40[20]]
+        view2._check_memory_reuse()
+        assert view2.tm_panel.summary is not None
+        assert view2.tm_panel.summary.fresh == 1 and view2.tm_panel.summary.fillable == 1
+    finally:
+        view2.cancel_background_work(clear_recovery_draft=True)
+        view2.close()
+
+
 def test_a_segment_with_only_a_translation_is_not_read_as_a_broken_memory(qapp, memory) -> None:
     source = "First line."
     target = "甲句。Extra target text."

@@ -220,6 +220,136 @@ def pair_segments_with_gaps(
     return _materialize_pairs(rows), str(version)
 
 
+def _paragraph_pairs(
+    source: str, target: str, s_base: int = 0, t_base: int = 0
+) -> list[SegmentPair] | None:
+    """1-to-1 paragraph pairs (or untranslated source paragraphs when target is blank).
+    Returns None when both sides have text and their paragraph counts differ."""
+    s_ranges = _paragraph_ranges(source)
+    t_ranges = _paragraph_ranges(target)
+    if not s_ranges:
+        return None
+    if len(s_ranges) == len(t_ranges):
+        out: list[SegmentPair] = []
+        for idx, ((s_s, s_e), (t_s, t_e)) in enumerate(zip(s_ranges, t_ranges, strict=True)):
+            s_cs, s_ce = _core(source, s_s, s_e)
+            t_cs, t_ce = _core(target, t_s, t_e)
+            out.append(SegmentPair(
+                index=idx,
+                status=STATUS_READY,
+                hard_cut=False,
+                source=Region(s_base + s_s, s_base + s_e, s_base + s_cs, s_base + s_ce),
+                target=Region(t_base + t_s, t_base + t_e, t_base + t_cs, t_base + t_ce),
+            ))
+        return out
+    if not t_ranges:
+        out = []
+        for idx, (s_s, s_e) in enumerate(s_ranges):
+            s_cs, s_ce = _core(source, s_s, s_e)
+            out.append(SegmentPair(
+                index=idx,
+                status=STATUS_UNTRANSLATED,
+                hard_cut=False,
+                source=Region(s_base + s_s, s_base + s_e, s_base + s_cs, s_base + s_ce),
+                target=Region(t_base, t_base, t_base, t_base),
+            ))
+        return out
+    return None
+
+
+def _aligned_entries_in(
+    pair: SegmentPair, source: str, target: str, alignments: Sequence[Mapping]
+) -> list[SegmentPair] | None:
+    """When ``pair_segments_with_gaps`` packed several explicit alignment entries
+    into one <=1,800-char ready chunk, unpack them back into one pair per entry."""
+    inside = [
+        e for e in alignments
+        if isinstance(e.get("source"), Mapping) and isinstance(e.get("target"), Mapping)
+        and pair.source.start <= int(e["source"]["start"])
+        and int(e["source"]["end"]) <= pair.source.end
+        and pair.target.start <= int(e["target"]["start"])
+        and int(e["target"]["end"]) <= pair.target.end
+    ]
+    if len(inside) <= 1:
+        return None
+    inside.sort(key=lambda e: int(e["source"]["start"]))
+    out: list[SegmentPair] = []
+    for e in inside:
+        s_s, s_e = int(e["source"]["start"]), int(e["source"]["end"])
+        t_s, t_e = int(e["target"]["start"]), int(e["target"]["end"])
+        s_cs, s_ce = _core(source, s_s, s_e)
+        t_cs, t_ce = _core(target, t_s, t_e)
+        out.append(SegmentPair(
+            index=len(out),
+            status=STATUS_READY,
+            hard_cut=False,
+            source=Region(s_s, s_e, s_cs, s_ce),
+            target=Region(t_s, t_e, t_cs, t_ce),
+        ))
+    return out
+
+
+def memory_pairs(
+    source: str,
+    target: str,
+    alignments: Sequence[Mapping] | None = None,
+    review_pairs: Sequence[SegmentPair] | None = None,
+) -> list[SegmentPair]:
+    """Paragraph-granularity pairs for translation memory lookup, reuse and confirmation.
+
+    Explicit ``alignments`` (including 1-to-many / many-to-1 / untranslated slots)
+    define the pairs directly without packing across entries up to 1,800 chars,
+    with any equal-count unaligned gap expanded into 1-to-1 paragraphs. Without
+    explicit alignments, 1-to-1 paragraphs (including structured formats) and
+    empty-target source paragraphs are kept one per paragraph instead of being
+    packed into 1,800-char review chunks.
+    """
+    if alignments:
+        base = (
+            list(review_pairs)
+            if review_pairs is not None
+            else pair_segments_with_gaps(source, target, SEGMENT_LIMIT, alignments)[0]
+        )
+        out: list[SegmentPair] = []
+        for pair in base:
+            expanded: list[SegmentPair] | None = None
+            if pair.status == STATUS_READY:
+                expanded = _aligned_entries_in(pair, source, target, alignments)
+            elif pair.status == STATUS_NEEDS_MANUAL_SPLIT:
+                expanded = _paragraph_pairs(
+                    source[pair.source.start:pair.source.end],
+                    target[pair.target.start:pair.target.end],
+                    pair.source.start,
+                    pair.target.start,
+                )
+            if expanded is not None and len(expanded) > 1:
+                for sub in expanded:
+                    out.append(SegmentPair(
+                        index=len(out),
+                        status=sub.status,
+                        hard_cut=False,
+                        source=sub.source,
+                        target=sub.target,
+                    ))
+                continue
+            out.append(SegmentPair(
+                index=len(out),
+                status=pair.status,
+                hard_cut=pair.hard_cut,
+                source=pair.source,
+                target=pair.target,
+            ))
+        return out
+    direct = _paragraph_pairs(source, target)
+    if direct is not None:
+        return direct
+    return (
+        list(review_pairs)
+        if review_pairs is not None
+        else pair_segments_with_gaps(source, target, SEGMENT_LIMIT, None)[0]
+    )
+
+
 def _region_ok(text: str, region: Region, limit: int) -> bool:
     return (
         0 <= region.start <= region.core_start < region.core_end <= region.end <= len(text)
