@@ -227,6 +227,9 @@ class TranslationRunner:
         self._remainder: tuple[Any, bool] = (None, False)  # the last document asked about
         # The step in which the person last said what is missing, and what was paired for it.
         self._answered: tuple[int | None, list[Notice]] = (None, [])
+        # The mark of a run that stopped partway, once an edit has withdrawn it: what is
+        # typed where it would have gone on still answers its first paragraphs.
+        self._stopped: int | None = None
         self.translate_task: asyncio.Task | None = None
         self.provenance_task: asyncio.Task | None = None
         self.translate_state = TRANSLATION_IDLE
@@ -280,7 +283,9 @@ class TranslationRunner:
 
     def withdraw_translation_offer(self) -> str | None:
         if self.translate_state in TRANSLATION_RESUMABLE and self.resumable() is None:
-            previous = self.translate_status
+            previous, run = self.translate_status, self.translate_run
+            if run is not None and run.segment is None and run.replacement is None:
+                self._stopped = run.mark
             self.translate_run, self.translate_state = None, TRANSLATION_IDLE
             return previous
         return None
@@ -292,13 +297,13 @@ class TranslationRunner:
         if self.translating() or self.resumable() is not None or not unpaired(self._edits.ownership):
             return None
         with gc_pause.paused():
-            return next(iter(plan(self._edits.ownership).short), None)
+            return next(iter(plan(self._edits.ownership, request=self._stopped).short), None)
 
     def answer(self, missing: str | tuple[int, int]) -> None:
         """Which paragraphs the translation lacks (``plan``): the rest are paired and
         these translated, as one step that undo takes back whole."""
         self.sync_edits()
-        planned = plan(self._edits.ownership, missing=missing)
+        planned = plan(self._edits.ownership, missing=missing, request=self._stopped)
         if planned.document is self._edits.ownership:
             return
         self._answered = self._edits.answer(planned.document), [n for n in planned.notices if n.kind == "manual"]
@@ -307,7 +312,7 @@ class TranslationRunner:
     def _plan(self, run: Translation | None = None):
         """What still needs a model, adopting what the module decided on the way.
         While ``run`` fills a stretch, what is typed there answers its first paragraphs."""
-        planned = plan(self._edits.ownership, request=run and run.mark)
+        planned = plan(self._edits.ownership, request=run.mark if run else self._stopped)
         self._edits.ownership = planned.document
         return planned
 
@@ -718,7 +723,7 @@ class TranslationRunner:
 
         # A look before anything below adopts: what it says once (a hand
         # translation taken as is, a pairing kept) would not be said again.
-        look = plan(self._edits.ownership)
+        look = plan(self._edits.ownership, request=self._stopped)
         answered, paired = self._answered if self._answered[0] == self._edits.history.top_serial() else (None, [])
         once = [*paired, *(n for n in look.notices if n.kind in ("manual", "kept"))]
         if self._edits.inferred and look.pending:
@@ -825,7 +830,7 @@ class TranslationRunner:
         ))
 
     def _launch(self, run: Translation) -> None:
-        run.mark = next(self._marks)
+        run.mark, self._stopped = next(self._marks), None
         self.translate_run = run
         self.translate_state = "retrying" if run.retry else "waiting"
         self.translate_task = asyncio.ensure_future(self.run_translation(run))

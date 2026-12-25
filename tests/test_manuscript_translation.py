@@ -1144,6 +1144,38 @@ def test_a_recovered_draft_knows_which_line_translates_which(qapp, tmp_path, rea
     asyncio.run(scenario())
 
 
+def test_which_paragraphs_a_translation_lacks_is_asked_before_anything_is_sent(qapp) -> None:
+    async def scenario():
+        transport = Transport()
+        view = make_view(transport, source=THREE, target="Kept.")
+        for missing, sent, target in (
+            ("last", "乙段。\n\n丙段。", "Kept.\n\n[乙段。\n\n丙段。]"),
+            ((0, 2), "甲段。\n\n乙段。", "[甲段。\n\n乙段。]\n\nKept."),
+        ):
+            transport.sent.clear()
+            view._ask_missing()
+            assert view.missing_banner.message_text == "原文第 1–3 段，译文只有 1 段。"
+            assert not transport.requests
+            view._answer_missing(missing)
+            await settle(view)
+            assert [item["text"] for item in transport.sent] == [sent]
+            assert view._payload["target"] == target and not view.missing_banner.is_showing()
+            view._undo_replace()  # the answer goes with what it translated
+            assert view._payload["target"] == "Kept."
+            transport.requests.clear()
+        # The first press on it only asks; seen, the next one gives the first answer.
+        view.missing_banner.clear()
+        view._translate()
+        await settle(view)
+        assert view.missing_banner.is_showing() and not transport.requests
+        view._translate()
+        await settle(view)
+        assert view._payload["target"] == "Kept.\n\n[乙段。\n\n丙段。]"
+        view.close()
+
+    asyncio.run(scenario())
+
+
 def test_a_pasted_source_translates_the_changed_line_again_and_the_added_one(qapp) -> None:
     async def scenario():
         transport, view = await translated_view(THREE)

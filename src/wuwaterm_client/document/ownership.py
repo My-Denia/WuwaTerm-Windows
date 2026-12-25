@@ -571,18 +571,26 @@ def _moves_lines(doc, splice):
     return bool(text.strip() or t[first:a].strip() and t[b:last].strip())
 
 
-def unpaired(doc: Document) -> bool:
+def _loose(doc):
     """Whether source and translation both have text nobody has given a pair."""
     return all(any(run.loose for run in parts.runs) for parts in (doc.src, doc.tgt))
+
+
+def unpaired(doc: Document) -> bool:
+    """Whether source and translation both have text whose pair is missing: none
+    was given, or it has been deleted. Cheap enough for every keystroke."""
+    source, target = _keys(doc.src), _keys(doc.tgt)
+    return all(any(run.loose for run in parts.runs) or not mine <= other
+               for parts, mine, other in ((doc.src, source, target), (doc.tgt, target, source)))
 
 
 def _settled(doc):
     """``doc`` with translation nobody has given a source paired where its
     paragraphs answer the waiting ones one to one."""
-    if doc.held or not unpaired(doc):
+    if doc.held or not _loose(doc):
         return doc
     paired = plan(doc, exact=True).document
-    return replace(paired, by_line=doc.by_line, held=unpaired(paired))
+    return replace(paired, by_line=doc.by_line, held=_loose(paired))
 
 
 def _reaches(parts):
