@@ -342,3 +342,18 @@ def test_data_generation_owns_the_content_revision() -> None:
         assert failing.identity_requests == 1
 
     asyncio.run(scenario())
+
+
+def test_data_status_parses_optional_data_current() -> None:
+    base = {
+        "state": "ready",
+        "revision": "rev-1",
+        "terms_ready": True,
+        "knowledge_ready": True,
+        "updating": False,
+    }
+    assert CoreDataStatus.from_json(base).data_current is None
+    assert CoreDataStatus.from_json({**base, "data_current": True}).data_current is True
+    assert CoreDataStatus.from_json({**base, "data_current": False}).data_current is False
+    with pytest.raises(ValueError, match="data_current"):
+        CoreDataStatus.from_json({**base, "data_current": "false"})

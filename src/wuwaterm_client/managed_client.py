@@ -81,6 +81,7 @@ class ManagedDictionary(DictionaryFeed):
             else None,
             source_game_version=status.source_game_version,
             pinned_commit=status.pinned_commit,
+            data_current=status.data_current,
             error=status.error,
         )
 

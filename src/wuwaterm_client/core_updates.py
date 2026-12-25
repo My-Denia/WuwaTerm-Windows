@@ -84,6 +84,7 @@ INNER_MANIFEST_NAME = "core-manifest.json"
 _VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
 _STABLE_TAG = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)\Z")
 _PROTOCOL = re.compile(r"v([0-9]+)\Z")
+DICTIONARY_UPDATE_SUPPLEMENT = "supplement"
 
 FetchBytes = Callable[[str], bytes]
 
@@ -637,19 +638,22 @@ class RuntimeChoice:
         )
 
     def dictionary_update_for(self, snapshot: DictionarySnapshot) -> str | None:
-        if not snapshot.terms_ready or not self._dictionary_target:
+        if not snapshot.terms_ready:
             return None
+        supplement = DICTIONARY_UPDATE_SUPPLEMENT if snapshot.data_current is False else None
+        if not self._dictionary_target:
+            return supplement
         version, commit = self._dictionary_target
         if snapshot.pinned_commit == commit or not _VERSION.fullmatch(version):
-            return None
+            return supplement
         current = snapshot.source_game_version
         if current and _VERSION.fullmatch(current):
             if _version_key(current) > _version_key(version):
                 return None
             if not snapshot.pinned_commit and current == version:
-                return None
+                return supplement
         elif not snapshot.pinned_commit:
-            return None
+            return supplement
         return version
 
 

@@ -67,6 +67,7 @@ class DictionarySnapshot:
     source_game_version: str | None = None
     error: str | None = None
     pinned_commit: str | None = None
+    data_current: bool | None = None
 
     @property
     def preparing(self) -> bool:
@@ -169,6 +170,7 @@ class DictionaryFeed:
         source_game_version: str | None = None,
         error: str | None = None,
         pinned_commit: str | None = None,
+        data_current: bool | None = None,
     ) -> None:
         snapshot = DictionarySnapshot(
             state=state,
@@ -178,6 +180,7 @@ class DictionaryFeed:
             source_game_version=source_game_version,
             error=error,
             pinned_commit=pinned_commit,
+            data_current=data_current,
         )
         self._store_snapshot(snapshot)
         self._emit_progress(
