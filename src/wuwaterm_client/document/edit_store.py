@@ -48,12 +48,16 @@ from ..manuscript import (
     empty_workfile,
     protected_paragraph_ranges,
     recover_span,
+    restore_paragraph_protection,
     sanitize_duplicate_choices,
 )
 from ..segmentation import SEGMENTATION_VERSION
 from .alignment_state import AlignmentState
-from .ownership import Document, plan, realign, replace_pair, translations_of, untranslated_spans
+from .ownership import (
+    Document, plan, realign, replace_pair, translations_of, untranslated_spans,
+)
 from .ownership import edit as edit_ownership
+from .protection import open_protection, same_protection
 
 
 def _approved_translation(value: Mapping[str, Any]) -> list[tuple[int, int]]:
@@ -72,9 +76,11 @@ def ownership_of(value: Mapping[str, Any]) -> Document:
     session history: the alignment field when it fits, else paragraph inference."""
     confirmed = _approved_translation(value)
     try:
-        return Document.reopen(value["source"], value["target"], value.get("alignments"), confirmed)
+        doc = Document.reopen(value["source"], value["target"], value.get("alignments"), confirmed)
     except ValueError:
-        return Document.reopen(value["source"], value["target"], None, confirmed)
+        doc = Document.reopen(value["source"], value["target"], None, confirmed)
+    entries = restore_paragraph_protection(value.get("paragraph_protection"), value["target"])
+    return open_protection(doc, entries)
 
 
 def _waiting(document: Document) -> set[int]:
@@ -251,6 +257,7 @@ class DocumentEditStore:
         self.clock: Callable[[], float] = clock or (lambda: time.monotonic() * 1000.0)
 
         self._payload: dict[str, Any] = empty_workfile()
+        self.has_envelope: Callable[[], bool] = lambda: False
         self.ownership: Document = ownership_of(self._payload)
         self._foreign = False
         # The pairing was inferred from paragraphs and no press has said so yet.
@@ -359,15 +366,14 @@ class DocumentEditStore:
 
     def _follow_edit(
         self, before: Mapping[str, Any], after: Mapping[str, Any], edits: list[tuple[Any, ...]] | None,
+        *, preserve_origin: bool = False,
     ) -> None:
         if self._land(after):
-            return
-        if before["direction"] != after["direction"]:
-            self.ownership = ownership_of(after)
             return
         held = self.ownership
         if (held.source, held.target) != (before["source"], before["target"]):
             held = ownership_of(before)
+        prev = held
         for side in ("source", "target"):
             old, new = before[side], after[side]
             if old == new:
@@ -376,6 +382,8 @@ class DocumentEditStore:
                 dict(side=side, start=start, end=end, text=text, rewrite="".join(rewrite))
                 for current, following, splice in _text_steps(side, old, new, edits) or [(old, new, None)]
                 for start, end, text, *rewrite in _splices(side, current, following, splice)])
+        if preserve_origin and before["source"] == after["source"] and before["target"] != after["target"]:
+            held = same_protection(prev, held, self.has_envelope() or None)
         self.ownership = held
 
     # -- snapshots & normalization ------------------------------------------
@@ -490,6 +498,8 @@ class DocumentEditStore:
         remap: AlignmentRemap | None,
         reset: bool,
         base_invalidations: list[dict[str, Any]],
+        *,
+        preserve_origin: bool = False,
     ) -> EditOutcome:
         self.restore_draft(merged)
         self.document_revision += 1
@@ -498,7 +508,7 @@ class DocumentEditStore:
             cleared = bool(self._on_direction_changed())
         elif edits is not None or before["source"] != merged["source"] or before["target"] != merged["target"]:
             self._apply_text_edits(before, merged, edits, exempt)
-        self._follow_edit(before, merged, edits)
+        self._follow_edit(before, merged, edits, preserve_origin=preserve_origin)
         if reset:
             self.alignment_invalidations = []
         else:
@@ -528,6 +538,7 @@ class DocumentEditStore:
         exempt: sessions.LiveIssue | None = None,
         remap: AlignmentRemap | None = None,
         alignment_reset: bool = False,
+        preserve_origin: bool = False,
     ) -> EditOutcome:
         before = self.draft_snapshot()
         merged = merge_draft(before, value)
@@ -548,6 +559,7 @@ class DocumentEditStore:
             remap,
             alignment_reset or before["direction"] != merged["direction"],
             self.alignment_invalidations,
+            preserve_origin=preserve_origin,
         )
 
     def edit_text(

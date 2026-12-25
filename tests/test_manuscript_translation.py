@@ -1247,8 +1247,11 @@ def test_nothing_is_said_of_a_rewritten_line_once_its_selection_is_translated_ag
         cursor.setPosition(view._payload["source"].index("乙改段"))
         cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
         view.source_edit.setTextCursor(cursor)
+        asked: list[int] = []
+        view._confirm_retranslate_protected = lambda count: (asked.append(count), True)[1]
         view._translate_range(False)
         await settle(view)
+        assert asked == [1]
         assert "[乙改段。]" in view._payload["target"] and "mine" not in view._payload["target"]
         assert "原文" not in view.status_label.text()
         view.close()

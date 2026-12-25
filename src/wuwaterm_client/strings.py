@@ -834,6 +834,10 @@ MANUSCRIPT_MISSING_WHOLE = "如果已经译完，请把译文也分成 {count} {
 MANUSCRIPT_TRANSLATE_WHOLE_PARAGRAPHS = (
     "请在原文里选中对应的完整段落再右键「翻译选区」。译文里另外补写过段落时，先删掉补写的文字，或右键「重新翻译整篇」。"
 )
+MANUSCRIPT_RETRANSLATE_PROTECTED_TITLE = "重译会覆盖已修改的译文"
+MANUSCRIPT_RETRANSLATE_PROTECTED_QUESTION = "这次重译覆盖的范围里有 {count} 段已手动修改或受保护的译文，是否继续重译？"
+MANUSCRIPT_RETRANSLATE_PROTECTED_YES = "继续重译"
+MANUSCRIPT_RETRANSLATE_PROTECTED_CANCELLED = "已取消重译：保留了范围内受保护的译文。"
 MANUSCRIPT_TRANSLATE_CHANGED = "稿件或授权已更改，翻译已停止。已写入的译文会保留。"
 MANUSCRIPT_TRANSLATE_LEFT = "第 {line} 行起还没有译出，请再按一次“翻译”。"
 MANUSCRIPT_TRANSLATE_MORE_NOTICES = "另有 {count} 处需核对。"

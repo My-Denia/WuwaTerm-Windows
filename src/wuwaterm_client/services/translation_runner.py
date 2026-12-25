@@ -45,7 +45,8 @@ from ..document_edits import (
     remap_splice,
 )
 from ..errors import ERROR_CANCELLED, ERROR_CORE_DISCONNECTED, ERROR_LLM_UNAVAILABLE, ClientError
-from ..manuscript import valid_alignments
+from ..document.protection import holding, protected_lines, standing
+from ..manuscript import _paragraphs, valid_alignments
 from ..termbase import match_termbase as _match_termbase
 from ..segmentation import (
     SEGMENT_LIMIT,
@@ -828,6 +829,7 @@ class TranslationRunner:
         ))
 
     def _launch(self, run: Translation) -> None:
+        self._edits.ownership = standing(self._edits.ownership, self._edits.has_envelope() or None)
         run.mark, self._stopped = next(self._marks), None
         self.translate_run = run
         self.translate_state = "retrying" if run.retry else "waiting"
@@ -841,9 +843,6 @@ class TranslationRunner:
         payload = self._edits.payload
         if len(payload["source"]) > 200_000:
             self.host.report_status(ClientError("document_too_long").message)
-            return
-        if payload.get("paragraph_protection"):
-            self.host.report_status("稿件里有受保护的段落，请先解除保护再重译。")
             return
         if 0 <= start < end <= len(payload["source"]):
             self._retranslate(start, end)
@@ -875,6 +874,16 @@ class TranslationRunner:
                 replacement, scope = None, _within(planned.pending, source, start, end)
                 if not scope:
                     self.host.report_status(_note(planned.notices) or strings.MANUSCRIPT_TRANSLATE_ONLY_BLANK)
+                    return
+        if replacement is not None:
+            x, y = replacement
+            hit = [ln for ln in protected_lines(planned.document, self._edits.has_envelope() or None)
+                   if ln.start < y and x < ln.end]
+            if hit:
+                touched = len({p["index"] for p in holding(_paragraphs(target), hit) if p is not None})
+                confirm = getattr(self.host, "confirm_retranslate_protected", None)
+                if touched and (confirm is None or not confirm(touched)):
+                    self.host.report_status(strings.MANUSCRIPT_RETRANSLATE_PROTECTED_CANCELLED)
                     return
         self.stop_translation()
         self._launch(Translation(
@@ -1135,6 +1144,7 @@ class TranslationRunner:
     def take_translation(self, segments: Sequence[tuple[int, int, str, list[dict]]]) -> None:
         """Write translations made elsewhere of this very source into the empty
         translation, as a run here would have; what is left stays waiting."""
+        self._edits.ownership = standing(self._edits.ownership, self._edits.has_envelope() or None)
         source = self._edits.payload["source"]
         ownership = mark(self._plan(), 0)
         for a, b, added, evidence in segments:

@@ -43,7 +43,10 @@ from ..config import MAX_PANEL_WIDTH, MIN_PANEL_WIDTH
 from ..errors import ClientError
 from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
-from ..document.ownership import Document, numbered, partial_correspondence, release, translations_of, wrote
+from ..document.ownership import Document, numbered, partial_correspondence, release, translations_of
+from ..document.protection import (
+    listed_protection, open_protection, paragraph_protection_of, protected_paragraphs,
+)
 from ..document.state import decode, encode
 from ..document_controller import (
     DOCUMENT_REVIEW_LIMIT as _DOCUMENT_REVIEW_LIMIT, Translation as _Translation,
@@ -57,8 +60,8 @@ from ..document_edits import (
 )
 from ..manuscript import (
     MAX_PROTECTED_PARAGRAPHS, MAX_SEGMENT_CHOICE_HISTORY, WorkfileError, choice_conflict_groups,
-    empty_workfile, hand_paragraph_indices, is_ambiguous_mention, load_workfile,
-    paragraph_protection_from_ownership, parse_workfile, restore_paragraph_protection,
+    empty_workfile, is_ambiguous_mention, load_workfile,
+    parse_workfile, restore_paragraph_protection,
     sanitize_duplicate_choices, save_workfile, serialize_workfile, _paragraphs as _manuscript_paragraphs,
 )
 from ..recovery import (LEGACY_DRAFT_NAME, DraftOffer, DraftWriter, RecoveryState, claim_draft,
@@ -304,6 +307,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             on_meta_refresh_requested=self.serviceMetaRefreshRequested.emit,
         )
         self._workspace = WorkspaceState(self._payload)
+        self._controller.edits.has_envelope = lambda: self._workspace.structured is not None
+        self._protected_cache: tuple[Document, bool, set[int]] | None = None
         self._report: dict | None = None
         self._updating = False
         # Document history excludes report snapshots, saved baseline and path:
@@ -3547,7 +3552,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _apply_edit(self, value: dict, *, editors_already_updated: bool = False, edits: list | None = None,
                     exempt: sessions.LiveIssue | None = None, remap: AlignmentRemap | None = None,
-                    alignment_reset: bool = False) -> None:
+                    alignment_reset: bool = False, preserve_origin: bool = False) -> None:
         editor_state = self._editor_state()
         if editors_already_updated:
             for side, *_range in edits or []:
@@ -3555,7 +3560,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 if editor.last_edit_view is not None:
                     editor_state[side] = editor.last_edit_view
         outcome = self._controller.apply_edit(value, view_state=editor_state, edits=edits, exempt=exempt,
-                                              remap=remap, alignment_reset=alignment_reset)
+                                              remap=remap, alignment_reset=alignment_reset,
+                                              preserve_origin=preserve_origin)
         self._finish(outcome, editors=not editors_already_updated)
         # No baseline recapture here: this path is shared with the person's
         # own replacements (find/replace), whose edits must stay visible as
@@ -3774,8 +3780,21 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 alignment_invalidations=copy.deepcopy(list(self._controller.alignment_invalidations)),
                 alignments=copy.deepcopy(self._payload["alignments"]))
             edits = self._controller.edits
-            ownership, inferred = edits.ownership, edits.inferred
-            self._drafts.submit(lambda: write(translation_state=encode(ownership, inferred)))
+            ownership, inferred, structured = edits.ownership, edits.inferred, self._workspace.structured
+
+            def write_draft() -> None:
+                state = encode(ownership, inferred)
+                protection = listed_protection(
+                    paragraph_protection_of(ownership, structured),
+                    state, snapshot["source"], snapshot["target"],
+                )
+                if protection and len(protection) <= MAX_PROTECTED_PARAGRAPHS:
+                    snapshot["paragraph_protection"] = protection
+                else:
+                    snapshot.pop("paragraph_protection", None)
+                write(translation_state=state)
+
+            self._drafts.submit(write_draft)
             return True
         return False
 
@@ -4140,6 +4159,16 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.missing_banner.clear()
         self.preview.display(None)
         self._controller.translator.answer(missing)
+
+    def _confirm_retranslate_protected(self, count: int) -> bool:
+        box = QMessageBox(self)
+        box.setWindowTitle(strings.MANUSCRIPT_RETRANSLATE_PROTECTED_TITLE)
+        box.setText(strings.MANUSCRIPT_RETRANSLATE_PROTECTED_QUESTION.format(count=count))
+        box.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+        box.button(QMessageBox.StandardButton.Ok).setText(strings.MANUSCRIPT_RETRANSLATE_PROTECTED_YES)
+        box.button(QMessageBox.StandardButton.Cancel).setText(strings.CANCEL_BUTTON)
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        return box.exec() == QMessageBox.StandardButton.Ok
 
     def _translate_range(self, whole: bool) -> None:
         if not self._translate_ready():
@@ -4628,10 +4657,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._restore_editor_state(context.editor_view_state)
 
     def _current_protected_segments(self) -> set[int]:
-        return hand_paragraph_indices(
-            self._payload["target"],
-            wrote(self._controller.edits.ownership),
-        )
+        doc = self._controller.edits.ownership
+        has_env = self._workspace.structured is not None
+        cached = self._protected_cache
+        if cached is not None and cached[0] is doc and cached[1] is has_env:
+            return cached[2]
+        result = protected_paragraphs(doc, has_env or None)
+        self._protected_cache = (doc, has_env, result)
+        return result
 
     def _current_consistency_snapshot(self) -> clqa.ConsistencyDraftSnapshot:
         return clqa.make_draft_snapshot(
@@ -6541,9 +6574,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if "semantic_decisions" in copy:
             copy["semantic_texts"] = self._semantic_texts(copy)
         if target == COMPATIBLE_COPY_V6:
-            protection = paragraph_protection_from_ownership(
-                copy["target"], wrote(self._controller.edits.ownership), copy.get("paragraph_protection")
-            )
+            protection = paragraph_protection_of(self._controller.edits.ownership, self._workspace.structured)
             if protection:
                 copy["paragraph_protection"] = protection
             else:
@@ -6602,10 +6633,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         to_write["alignments"] = self._controller.translator.alignments_for_file()
         edits = self._controller.edits
         to_write["translation_state"] = encode(edits.ownership, edits.inferred, draft=False)
-        protection = paragraph_protection_from_ownership(
-            to_write["target"], wrote(edits.ownership), to_write.get("paragraph_protection")
+        protection = listed_protection(
+            paragraph_protection_of(edits.ownership, self._workspace.structured),
+            to_write["translation_state"],
+            to_write["source"],
+            to_write["target"],
         )
-        if protection and len(protection) <= MAX_PROTECTED_PARAGRAPHS:
+        if protection:
             to_write["paragraph_protection"] = protection
         else:
             to_write.pop("paragraph_protection", None)
@@ -6728,9 +6762,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             # document looking edited against a baseline that held [] (the v6
             # protection below is normalized the same way).
             self._payload.pop("entity_profiles", None)
+        protection = restore_paragraph_protection(value.get("paragraph_protection"), value["target"])
+        self._controller.edits.ownership = open_protection(self._controller.edits.ownership, protection)
         if "format_envelope" not in value and "paragraph_protection" not in value:
             return None, None
-        protection = restore_paragraph_protection(value.get("paragraph_protection"), value["target"])
         if protection:
             self._payload["paragraph_protection"] = protection
         else:
@@ -7326,7 +7361,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         value["alignments"] = remap.alignments
         if side == "target":
             edits = self._controller.edits
-            edits.landing = edits.pasted(text) if pasted else Document.reopen(value["source"], text)
+            edits.landing = edits.pasted(text) if pasted else open_protection(Document.reopen(value["source"], text), [])
             edits.inferred = True
         self._apply_edit(value, remap=remap)
         self._capture_tm_promote_baselines()

@@ -1090,6 +1090,10 @@ def _parse_json(content: str) -> Any:
     return value
 
 
+_WS_STR = "".join(sorted(_WS_CHARS))
+_PARA_BREAK_RE = re.compile(rf"[{re.escape(_WS_STR)}]*\n[{re.escape(_WS_STR)}]*\n[{re.escape(_WS_STR)}]*")
+
+
 def _paragraphs(text: str) -> list[dict[str, Any]]:
     """Each paragraph with its range, core range and core text.
 
@@ -1099,40 +1103,18 @@ def _paragraphs(text: str) -> list[dict[str, Any]]:
     scalar has no paragraph. This is ``segmentParagraphs`` of the Web.
     """
     length = len(text)
-    if not length:
+    if not length or not text.strip(_WS_STR):
         return []
-    first = 0
-    while first < length and text[first] in _WS_CHARS:
-        first += 1
-    if first == length:
-        return []
-    cuts: list[int] = []
-    i = 0
-    while i < length:
-        if text[i] not in _WS_CHARS:
-            i += 1
-            continue
-        j, newlines = i, 0
-        while j < length and text[j] in _WS_CHARS:
-            if text[j] == "\n":
-                newlines += 1
-            j += 1
-        if newlines >= 2 and i > 0 and j < length:
-            cuts.append(j)
-        i = j
+    cuts = [m.end() for m in _PARA_BREAK_RE.finditer(text) if m.start() > 0 and m.end() < length]
     paragraphs: list[dict[str, Any]] = []
     for index, (start, end) in enumerate(itertools.pairwise([0, *cuts, length])):
-        core_start, core_end = start, end
-        while core_start < core_end and text[core_start] in _WS_CHARS:
-            core_start += 1
-        if core_start == core_end:
-            core_end = core_start
-        else:
-            while core_end > core_start and text[core_end - 1] in _WS_CHARS:
-                core_end -= 1
+        raw = text[start:end]
+        left = raw.lstrip(_WS_STR)
+        core = left.rstrip(_WS_STR)
+        core_start = start + len(raw) - len(left)
         paragraphs.append({"index": index, "start": start, "end": end,
-                           "core_start": core_start, "core_end": core_end,
-                           "text": text[core_start:core_end]})
+                           "core_start": core_start, "core_end": core_start + len(core),
+                           "text": core})
     return paragraphs
 
 
@@ -1191,28 +1173,8 @@ def restore_paragraph_protection(entries: Any, target: str) -> list[dict[str, An
 
 
 def protected_paragraph_indices(entries: Any, target: str) -> set[int]:
-    """The target paragraphs automatic work must not overwrite.
-
-    An entry protects the paragraph at its index while the hash still matches,
-    else the one index its hash is found at, else its original index while it
-    exists (fail-safe: never silently re-enable an overwrite of a human text).
-    """
-    protected: set[int] = set()
-    if not entries:
-        return protected
-    hashes = [paragraph_hash(core) for core in _paragraph_cores(target)]
-    for entry in entries:
-        index = entry["target_index"]
-        if index < len(hashes) and hashes[index] == entry["target_hash"]:
-            protected.add(index)
-            continue
-        matches = [position for position, value in enumerate(hashes) if value == entry["target_hash"]]
-        if len(matches) == 1:
-            protected.add(matches[0])
-        elif index < len(hashes):
-            protected.add(index)
-    return protected
-
+    """The target paragraphs automatic work must not overwrite."""
+    return {entry["target_index"] for entry in restore_paragraph_protection(entries, target)}
 
 
 def protected_paragraph_ranges(entries: Any, target: str) -> list[tuple[int, int]]:
@@ -1220,44 +1182,6 @@ def protected_paragraph_ranges(entries: Any, target: str) -> list[tuple[int, int
     paragraphs = _paragraphs(target)
     return [(paragraphs[i]["core_start"], paragraphs[i]["core_end"])
             for i in sorted(protected_paragraph_indices(entries, target)) if i < len(paragraphs)]
-
-_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
-
-
-def hand_paragraph_indices(target: str, line_kinds: Sequence[str | None]) -> set[int]:
-    """0-based target paragraph indices holding at least one hand-written line."""
-    if not any(kind == "hand" for kind in line_kinds):
-        return set()
-    starts = [0] + [m.end() for m in _LINE_BREAK_RE.finditer(target)]
-    return {
-        p["index"] for p in _paragraphs(target)
-        if any(line_kinds[i] == "hand" for i in range(
-            max(0, bisect_right(starts, p["core_start"]) - 1),
-            min(len(line_kinds), bisect_right(starts, max(p["core_start"], p["core_end"] - 1))),
-        ))
-    }
-
-
-def paragraph_protection_from_ownership(
-    target: str, line_kinds: Sequence[str | None], stored: Any = (),
-) -> list[dict[str, Any]]:
-    """Build v6 paragraph protection for save from ownership plus stored confirmed entries."""
-    hand = hand_paragraph_indices(target, line_kinds)
-    if not hand:
-        return []
-    cores = _paragraph_cores(target)
-    hashes = [paragraph_hash(core) for core in cores]
-    confirmed = [e for e in (stored or ()) if e.get("origin") == "confirmed"]
-    by_idx = {
-        e["target_index"]: e for e in restore_paragraph_protection(confirmed, target)
-        if e["origin"] == "confirmed" and e["target_index"] in hand
-    }
-    entries = list(by_idx.values()) + [
-        {"target_index": i, "target_hash": hashes[i], "origin": "manual", "source_hash": None, "direction": None}
-        for i in sorted(hand - by_idx.keys())
-        if i < len(cores) and any(char not in _WS_CHARS and char != "\ufeff" for char in cores[i])
-    ]
-    return _normalized_protection(entries)
 
 
 def is_ambiguous_mention(finding: Any) -> bool:

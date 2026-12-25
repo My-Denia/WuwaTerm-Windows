@@ -593,7 +593,12 @@ class ReviewCoordinator:
         edits = None
         if replaced is not None:
             edits = [("target", replaced["start"], replaced["end"], len(applied_text or ""))]
-        return CommandOutcome(True, edit=self._edits.apply_edit(value, edits=edits, exempt=issue, remap=remap))
+        return CommandOutcome(
+            True,
+            edit=self._edits.apply_edit(
+                value, edits=edits, exempt=issue, remap=remap, preserve_origin=decision == "accepted"
+            ),
+        )
 
     def accept_issue(
         self,

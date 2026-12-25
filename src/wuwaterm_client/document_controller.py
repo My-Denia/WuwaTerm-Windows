@@ -720,10 +720,11 @@ class DocumentRunController:
         exempt: sessions.LiveIssue | None = None,
         remap: AlignmentRemap | None = None,
         alignment_reset: bool = False,
+        preserve_origin: bool = False,
     ) -> EditOutcome:
         return self.edits.apply_edit(
             value, view_state=view_state, edits=edits, exempt=exempt, remap=remap,
-            alignment_reset=alignment_reset,
+            alignment_reset=alignment_reset, preserve_origin=preserve_origin,
         )
 
     def edit_text(
@@ -822,6 +823,7 @@ class DocumentRunController:
             view_state=view_state,
             edits=applied.edits,
             remap=applied.remap,
+            preserve_origin=True,
         )
         return (
             clqa.ConsistencyPropagationResult(

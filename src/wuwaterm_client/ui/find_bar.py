@@ -329,7 +329,7 @@ class FindReplaceBar(QFrame):
         value["alignments"] = remap.alignments
         self.suppress_refresh = True
         try:
-            self._apply_edit(value, edits=[result.edit], remap=remap)
+            self._apply_edit(value, edits=[result.edit], remap=remap, preserve_origin=side == "target")
         finally:
             self.suppress_refresh = False
         editor.set_raw_cursor_offset(result.new_cursor_offset)
@@ -384,7 +384,7 @@ class FindReplaceBar(QFrame):
         remap = AlignmentRemap(value["alignments"], tuple(invalidated), tuple(emptied))
         self.suppress_refresh = True
         try:
-            self._apply_edit(value, edits=list(result.edits), remap=remap)
+            self._apply_edit(value, edits=list(result.edits), remap=remap, preserve_origin=side == "target")
         finally:
             self.suppress_refresh = False
         editor.set_raw_cursor_offset(result.new_cursor_offset)
