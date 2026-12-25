@@ -131,7 +131,7 @@ jobs:
           ### 已知限制
 
           - 以下 4 类情况程序仍无法仅凭段数判断，请粘贴或打开后先核对：打开前单侧已调换段落顺序；译文多出独立标题的同时又少了一段导致两边段数巧合一致；先拆分或合并了译文段落，又增删其他段落使段数重新一致；同一缺口两侧同时各做了增删或拆分。
-          - 约 1 万段的极长稿停下打字后约 0.3 秒，界面偶尔仍会有一次超过 50 ms 的短暂停顿，主要是停键后自动运行的一致性检查，稿件段数越多耗时越长。【待补：Windows 真机实测万段粘贴首次配对与打字数字，待测完后据实填写或删去】。
+          - 约 1 万段的极长稿停下打字后约 0.3 秒，界面偶尔仍会有一次超过 50 ms 的短暂停顿，主要是停键后自动运行的一致性检查，稿件段数越多耗时越长。
           - 选中一整行译文并一次性替换成「空行＋新文字」时，新文字仍可能归到相邻的原段落里（下一段仍会被当作未译）。如果要写给下一段，请先删掉该行，再换行留空后输入新文字。
           - 同时开着 0.26.0 及更早版本的窗口时，它的草稿也会列在恢复提示里，请先关闭旧版窗口再恢复或丢弃。退回 0.26.0 时看不到 0.27.0 及之后版本留下的恢复草稿；草稿文件仍在，换回新版能恢复。
           - `.wuwaterm` v8 稿件在 Windows 0.26.0 及更早、网页 0.22.0 及更早打不开（网页 0.23.0／0.24.0 能打开正文但读不出翻译进度）。需要给旧版打开时，请点「文件 → 另存兼容副本」。
@@ -157,7 +157,7 @@ jobs:
           ### Known Limitations (English)
 
           - Four edge cases still cannot be distinguished from paragraph counts alone—please review after opening or pasting: paragraphs reordered on one side before opening; a translation with an extra heading and a missing paragraph whose counts match by chance; translation paragraphs split/joined and then others added/removed until counts match; edits on both sides of the same gap.
-          - On a ~10,000-paragraph manuscript, a brief UI pause over 50 ms can still occur ~0.3 s after typing stops, mainly from the automatic consistency check (scales with paragraph count). [TODO: add real-Windows 10k first-pairing / typing figures once measured, or remove].
+          - On a ~10,000-paragraph manuscript, a brief UI pause over 50 ms can still occur ~0.3 s after typing stops, mainly from the automatic consistency check (scales with paragraph count).
           - Replacing a whole translated line in one step with a blank line plus new text may attach the new text to the adjacent paragraph; delete the line first, then add a blank line and type.
           - While a 0.26.0 or older window is open, its recovery draft also appears in the recovery prompt; close the older window first. Rolling back to 0.26.0 hides 0.27.0+ recovery drafts (files stay on disk and return when switching back).
           - `.wuwaterm` v8 manuscripts cannot be opened by Windows 0.26.0 or earlier, or Web 0.22.0 or earlier (Web 0.23.0/0.24.0 open the text without translation progress). Use 「文件 → 另存兼容副本」 (File → Save compatible copy) for older clients.
