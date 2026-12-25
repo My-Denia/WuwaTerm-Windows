@@ -1261,7 +1261,8 @@ class TranslationMemory:
                 stat = path.stat()
             except OSError:
                 return None
-            return (stat.st_mtime_ns, stat.st_size)
+            # Opening the store to read leaves a new, empty -wal beside it.
+            return (stat.st_mtime_ns, stat.st_size) if stat.st_size else None
 
         # WAL commits land in the -wal sidecar and may leave the main file
         # untouched, so both stats (plus this instance's write version)

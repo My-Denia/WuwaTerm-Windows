@@ -29,11 +29,8 @@ from .ownership import (
     MANUAL,
     Document,
     Line,
-    Stood,
     all_stood,
-    apply_stood,
     guarded,
-    lines_overlapping,
     stand,
     target_lines,
 )
@@ -173,32 +170,6 @@ def confirm_protection(
     if not rows or not doc.target.strip():
         return doc
     lang_dir = language_direction_of(direction)
-    if needs_protection(doc, protecting) or all_stood(doc):
-        marks: list[tuple[int, int, Stood]] = []
-        para_cache: dict[int, dict[str, Any] | None] = {}
-        cuts = _paragraph_cuts(doc.target)
-        for a, b, src in sorted(rows):
-            src_hash = paragraph_hash(src)
-            for la, lb, prev_stood in lines_overlapping(doc, a, b):
-                p_idx = bisect_right(cuts, la)
-                if p_idx not in para_cache:
-                    para_cache[p_idx] = _paragraph_at(doc.target, la)
-                para = para_cache[p_idx]
-                if para is None:
-                    continue
-                entry = {
-                    "target_index": para["index"],
-                    "target_hash": paragraph_hash(para["text"]),
-                    "origin": "confirmed",
-                    "source_hash": src_hash,
-                    "direction": lang_dir,
-                }
-                want = Stood(doc.target[la:lb], entry)
-                if prev_stood != want:
-                    marks.append((la, lb, want))
-        return apply_stood(doc, marks) if marks else doc
-
-    # Cold path: first protection on a draft whose existing lines are not yet marked brought.
     lines = target_lines(doc)
     if not lines:
         return doc
@@ -217,7 +188,8 @@ def confirm_protection(
             "source_hash": paragraph_hash(row["source"]),
             "direction": lang_dir,
         })
-    return stand(doc, lambda _line, idx: entries[idx] if entries[idx] is not None else None)
+    rest = KEEP if needs_protection(doc, protecting) else None
+    return stand(doc, lambda _line, idx: rest if entries[idx] is None else entries[idx])
 
 
 def same_protection(before: Document, after: Document, protecting: bool) -> Document:
