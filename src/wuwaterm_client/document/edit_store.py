@@ -11,7 +11,6 @@ import copy
 import difflib
 import re
 import time
-from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
 from itertools import accumulate
 from typing import Any
@@ -54,10 +53,10 @@ from ..manuscript import (
 from ..segmentation import SEGMENTATION_VERSION
 from .alignment_state import AlignmentState
 from .ownership import (
-    Document, keeping, plan, realign, replace_pair, translations_of, untranslated_spans,
+    MANUAL, Document, plan, realign, replace_pair, translations_of, untranslated_spans,
 )
 from .ownership import edit as edit_ownership
-from .protection import needs_protection, open_protection, same_protection
+from .protection import carried_protection, needs_protection, open_protection, same_protection
 
 
 def _approved_translation(value: Mapping[str, Any]) -> list[tuple[int, int]]:
@@ -322,25 +321,23 @@ class DocumentEditStore:
             landing = replace_pair(landing, a, b, start, end, inserted, human=True)
         return landing
 
+    def imported(self, text: str) -> Document:
+        """Ownership for a whole translation read from a file: paired by
+        paragraphs as on reopening."""
+        opened = open_protection(Document.reopen(self.ownership.source, text), [])
+        return carried_protection(self.ownership, opened, self.protecting(), False)
+
     def pasted(self, text: str) -> Document | None:
         """Ownership for a whole translation the person pasted: paired by
-        paragraphs as on reopening, theirs, and changed from whatever it covers.
-        None when it does not pair that way: then it is an ordinary edit."""
+        paragraphs as on reopening, and theirs. None when it does not pair
+        that way: then it is an ordinary edit."""
         held = self.ownership
         paired = Document.reopen(held.source, text)
         pairs = None if paired.uncertain else _paragraph_pairs(paired)
         if not pairs:
             return None
-        covered = plan(held).done  # in source order, apart
-        starts = [old["start"] for old in covered]
-        units = []
-        for a, b, x, y in pairs:
-            # What the machine had there, so only what differs stays claimed.
-            before = (old.get("baseline") if old["origin"] == "human" else old.get("target")
-                      for old in covered[bisect_left(starts, a):bisect_left(starts, b)] if old["end"] <= b)
-            units.append(dict(start=a, end=b, left=x, right=y, human=True, drafted=True,
-                              baseline="\n".join(v for v in before if v) or None))
-        return keeping(held, Document.seed(held.source, text, units))
+        units = [dict(start=a, end=b, left=x, right=y, human=True) for a, b, x, y in pairs]
+        return carried_protection(held, Document.seed(held.source, text, units), self.protecting(), MANUAL)
 
     def automatic(self) -> Document:
         """Ownership once the person drops a hand alignment for paragraph

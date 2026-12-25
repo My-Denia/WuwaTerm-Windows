@@ -7208,7 +7208,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         value["alignments"] = remap.alignments
         if side == "target":
             edits = self._controller.edits
-            edits.landing = edits.pasted(text) if pasted else open_protection(Document.reopen(value["source"], text), [])
+            edits.landing = edits.pasted(text) if pasted else edits.imported(text)
             edits.inferred = True
         self._apply_edit(value, remap=remap)
         self._capture_tm_promote_baselines()
