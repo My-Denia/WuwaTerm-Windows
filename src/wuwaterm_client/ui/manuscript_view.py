@@ -5295,13 +5295,27 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         target_key = clqa._collision_key(source_term)
         if not target_key or self._report is None:
             return
+        first_match: int | None = None
+        target_row: int | None = None
         for row_idx, finding in enumerate(self._report.get("findings") or ()):
             span = finding.get("source_span") if isinstance(finding, Mapping) else None
             text = str(span.get("text") or "") if isinstance(span, Mapping) else ""
             if text and clqa._collision_key(text) == target_key:
-                if row_idx < self.findings.count():
-                    self.findings.setCurrentRow(row_idx)
-                break
+                if first_match is None:
+                    first_match = row_idx
+                if self.is_finding_visible(row_idx):
+                    target_row = row_idx
+                    break
+        if target_row is None:
+            target_row = first_match
+        if target_row is None:
+            return
+        if not self.is_finding_visible(target_row):
+            self.term_filter_combo.setCurrentIndex(max(0, self.term_filter_combo.findData("all")))
+        if self.current_finding_index() == target_row:
+            self._select_finding(target_row)
+        elif not self.select_finding_index(target_row):
+            self._select_finding(target_row)
 
     def _apply_active_consistency_preview(self, selected_segments: tuple[int, ...]) -> None:
         preview = self._active_consistency_preview
