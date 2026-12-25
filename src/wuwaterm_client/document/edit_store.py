@@ -53,7 +53,7 @@ from ..manuscript import (
 from ..segmentation import SEGMENTATION_VERSION
 from .alignment_state import AlignmentState
 from .ownership import (
-    MANUAL, Document, plan, realign, replace_pair, translations_of, untranslated_spans,
+    MANUAL, Document, _paired, plan, realign, replace_pair, translations_of, untranslated_spans,
 )
 from .ownership import edit as edit_ownership
 from .protection import carried_protection, confirm_protection, needs_protection, open_protection, same_protection
@@ -332,11 +332,15 @@ class DocumentEditStore:
         paragraphs as on reopening, and theirs. None when it does not pair
         that way: then it is an ordinary edit."""
         held = self.ownership
-        paired = Document.reopen(held.source, text)
-        pairs = None if paired.uncertain else _paragraph_pairs(paired)
-        if not pairs:
+        src, tgt = _paired(held.source, text)
+        if not src or len(src) != len(tgt):
             return None
-        units = [dict(start=a, end=b, left=x, right=y, human=True) for a, b, x, y in pairs]
+        units = []
+        for (a, b), (x, y) in zip(src, tgt):
+            seg = text[x:y]
+            left = x + len(seg) - len(seg.lstrip())
+            right = x + len(seg.rstrip())
+            units.append(dict(start=a, end=b, left=left, right=right, human=True))
         return carried_protection(held, Document.seed(held.source, text, units), self.protecting(), MANUAL)
 
     def automatic(self) -> Document:
