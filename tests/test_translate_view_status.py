@@ -303,3 +303,26 @@ def test_cancelling_before_the_first_step_restores_controls(qapp):
     asyncio.run(scenario())
     assert view.translate_button.isEnabled()
     assert not view.cancel_button.isEnabled()
+
+
+def test_llm_unavailable_detail_is_shown_in_translate_banner(qapp) -> None:
+    def handler(request):
+        return httpx.Response(
+            503,
+            json={
+                "error": {
+                    "code": "llm_unavailable",
+                    "detail": "auth_failed",
+                    "message": "raw upstream text",
+                },
+                "request_id": "req-auth",
+            },
+        )
+
+    view = _view(handler)
+    view.input_edit.setPlainText("今汐")
+    asyncio.run(view._run_translate("今汐", None))
+
+    assert view.banner.is_showing() is True
+    assert view.banner.message_text == strings.ERROR_MSG_LLM_DETAIL_AUTH_FAILED
+    assert view.current_request_id == "req-auth"

@@ -1118,7 +1118,7 @@ class FirstRunDialog(QDialog):
         except ClientError as exc:
             if generation != self._test_generation:
                 return
-            presentation = error_presentation.presentation_for(exc.code, exc.detail)
+            presentation = error_presentation.presentation_for(exc.code)
             severity = (
                 SEVERITY_DANGER
                 if presentation.severity == SEVERITY_DANGER

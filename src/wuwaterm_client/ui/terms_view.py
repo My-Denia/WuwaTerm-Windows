@@ -1577,7 +1577,7 @@ class TermsView(QWidget):
     def _render_error(self, exc: ClientError) -> None:
         """Put a failed search where its own error code says it belongs."""
         self.invalidate_manuscript_context()
-        presentation = presentation_for(exc.code, exc.detail)
+        presentation = presentation_for(exc.code)
         # The rows on screen answered the PREVIOUS query and this one has no
         # answer at all, so they are taken down before anything else is drawn.
         # Leaving them up under a failure banner lets them be read as this
