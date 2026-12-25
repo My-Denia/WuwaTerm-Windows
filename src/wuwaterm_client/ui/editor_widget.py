@@ -94,7 +94,11 @@ def _scalar_boundary(text: str, position: int) -> int | None:
 
 def _is_safe_bmp(text: str) -> bool:
     """Ordinary BMP text: identity-mapped by Qt (UTF-16 == scalar == raw)."""
-    return not text or (_FAST_SAFE_CHARS.match(text) is not None and _ASTRAL.search(text) is None)
+    return not text or (
+        _NEEDS_DISPLAY_MAP.search(text) is None
+        and _FAST_SAFE_CHARS.match(text) is not None
+        and _ASTRAL.search(text) is None
+    )
 
 
 def _astral_indexes(text: str) -> list[int]:
@@ -614,6 +618,8 @@ class LosslessEditor(QPlainTextEdit):
                     if removed == 0 and added == 0:
                         return
                     actual = self._slice_document(position, added)
+                    if actual == old[position : position + removed]:
+                        return
                     if _is_safe_bmp(actual):
                         raw = old[:position] + actual + old[position + removed :]
                         self.last_edit = (position, position + removed, added)

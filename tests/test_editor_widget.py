@@ -12,13 +12,13 @@ from __future__ import annotations
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QInputMethodEvent, QKeyEvent
+from PySide6.QtGui import QInputMethodEvent, QKeyEvent, QTextCharFormat
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.manuscript import empty_workfile
-from wuwaterm_client.ui.editor_widget import LosslessEditor
+from wuwaterm_client.ui.editor_widget import LosslessEditor, _is_safe_bmp
 from wuwaterm_client.ui.manuscript_view import ManuscriptView
 
 # One sample per character and position: leading, interior and trailing, because
@@ -127,3 +127,19 @@ def test_fast_bmp_typing_backspace_and_fallback_stay_exact(qapp) -> None:
     QTest.keyClick(editor, Qt.Key.Key_Backspace)
     assert editor._safe_bmp
     assert editor.raw_text() == editor.toPlainText() == "第一段。\n\n第二段。"
+    # CR is display-mapped to LF and must not pass _is_safe_bmp.
+    assert not _is_safe_bmp("a\rb") and not _is_safe_bmp("a\r\nb")
+    # Format-only changes or replacing text with itself must not emit rawChanged or alter last_edit.
+    editor.set_raw_text("hello world")
+    editor.last_edit = None
+    fired: list[int] = []
+    editor.rawChanged.connect(lambda: fired.append(1))
+    sel = editor.textCursor()
+    sel.setPosition(0)
+    sel.setPosition(5, sel.MoveMode.KeepAnchor)
+    fmt = QTextCharFormat()
+    fmt.setFontItalic(True)
+    sel.mergeCharFormat(fmt)
+    assert fired == [] and editor.last_edit is None
+    sel.insertText("hello")
+    assert fired == [] and editor.last_edit is None

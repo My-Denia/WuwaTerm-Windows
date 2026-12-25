@@ -1748,9 +1748,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.l2_covered.setVisible(bool(covered))
         self.low_toggle.setText((strings.MANUSCRIPT_L2_LOW_HIDE if open_low else strings.MANUSCRIPT_L2_LOW_SHOW)
                                 .format(count=len(low)))
-        if self.low_toggle.property("_iconOpen") != open_low:
-            self.low_toggle.setProperty("_iconOpen", open_low)
-            self.low_toggle.setIcon(icon("chevron-down" if open_low else "chevron-right"))
+        self.low_toggle.setIcon(icon("chevron-down" if open_low else "chevron-right"))
         self.low_toggle.setVisible(bool(low))
         self.l2_note.setVisible(bool(low) and not open_low)
         show_handled = not hide_handled
@@ -1758,9 +1756,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             (strings.MANUSCRIPT_L2_HANDLED_HIDE if show_handled else strings.MANUSCRIPT_L2_HANDLED_SHOW)
             .format(count=len(handled))
         )
-        if self.handled_toggle.property("_iconOpen") != show_handled:
-            self.handled_toggle.setProperty("_iconOpen", show_handled)
-            self.handled_toggle.setIcon(icon("chevron-down" if show_handled else "chevron-right"))
+        self.handled_toggle.setIcon(icon("chevron-down" if show_handled else "chevron-right"))
         self.handled_toggle.setVisible(bool(handled))
         same = len(rows) == len(self._issue_rows) and all(a is b for a, b in zip(rows, self._issue_rows))
         visible = self.track_stack.currentIndex() == TRACK_SEMANTIC
@@ -3101,9 +3097,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         expanded = self.ambiguous_toggle.isChecked()
         self.ambiguous_toggle.setText((strings.MANUSCRIPT_AMBIGUOUS_HIDE if expanded
                                        else strings.MANUSCRIPT_AMBIGUOUS_SHOW).format(count=count))
-        if self.ambiguous_toggle.property("_iconOpen") != expanded:
-            self.ambiguous_toggle.setProperty("_iconOpen", expanded)
-            self.ambiguous_toggle.setIcon(icon("chevron-down" if expanded else "chevron-right"))
+        self.ambiguous_toggle.setIcon(icon("chevron-down" if expanded else "chevron-right"))
         self.ambiguous_toggle.setVisible(bool(count))
         row = self.ambiguous_list.currentRow()
         self.ambiguous_list.blockSignals(True)

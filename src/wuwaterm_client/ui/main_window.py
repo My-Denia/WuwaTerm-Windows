@@ -1070,9 +1070,7 @@ class MainWindow(QMainWindow):
     def _update_window_title(self) -> None:
         title = self.manuscript_view.document_title
         dirty = " *" if self.manuscript_view.document_dirty else ""
-        full = f"{title}{dirty} — {strings.APP_TITLE}"
-        if self.windowTitle() != full:
-            self.setWindowTitle(full)
+        self.setWindowTitle(f"{title}{dirty} — {strings.APP_TITLE}")
 
     def _continue_in_manuscript(self) -> None:
         source, target, direction, segments = self.translate_view.manuscript_draft()
