@@ -601,7 +601,8 @@ def test_translation_fills_only_a_blank_target_and_keeps_separators(qapp) -> Non
 
         server = Server()
         view = make_view(server, source, "已有译文")
-        view._translate()
+        view._translate()  # asks which one is missing
+        view._answer_missing((source.index("Second"), 1))
         await settle(view)
         assert view._payload["target"] == "已有译文\n\n[Second paragraph.]\n"
     asyncio.run(scenario())

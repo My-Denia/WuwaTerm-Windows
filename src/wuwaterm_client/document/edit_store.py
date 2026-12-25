@@ -321,7 +321,7 @@ class DocumentEditStore:
         held = self.ownership
         paired = Document.reopen(held.source, text)
         pairs = None if paired.uncertain else _paragraph_pairs(paired)
-        if pairs is None:
+        if not pairs:
             return None
         covered = plan(held).done  # in source order, apart
         starts = [old["start"] for old in covered]
@@ -455,6 +455,12 @@ class DocumentEditStore:
                 ownership=self.ownership,
             )
         )
+
+    def answer(self, paired: Document) -> int:
+        """Take ``paired``, what the person said goes with what, as a step of its own."""
+        serial = self._record_step(self.draft_snapshot(), None)
+        self.ownership, self._typing, self._composition = paired, None, None
+        return serial
 
     def _apply_text_edits(
         self,

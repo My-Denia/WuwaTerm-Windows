@@ -43,7 +43,7 @@ from ..config import MAX_PANEL_WIDTH, MIN_PANEL_WIDTH
 from ..errors import ClientError
 from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
-from ..document.ownership import Document, partial_correspondence, translations_of
+from ..document.ownership import Document, numbered, partial_correspondence, release, translations_of
 from ..document.state import decode, encode
 from ..document_controller import (
     DOCUMENT_REVIEW_LIMIT as _DOCUMENT_REVIEW_LIMIT, Translation as _Translation,
@@ -111,7 +111,7 @@ from ..termbase import (
     extract_term_promotion_candidate,
 )
 from . import review_states
-from .components import Banner, ChevronComboBox, TranslationPreview
+from .components import Banner, ChevronComboBox, ChevronSpinBox, TranslationPreview
 from .entity_profiles_dialog import EntityProfilesDialog
 from .editor_widget import (
     LosslessEditor,
@@ -340,6 +340,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._derived_timer.setSingleShot(True)
         self._derived_timer.setInterval(300)
         self._derived_timer.timeout.connect(self._refresh_derived)
+        # So does reading which paragraphs go together; the next edit reads it again for nothing.
+        self._missing_timer = QTimer(self)
+        self._missing_timer.setSingleShot(True)
+        self._missing_timer.setInterval(300)
+        self._missing_timer.timeout.connect(self._ask_missing)
+        self._asked_of: Document | None = None
         # The selected segment: written to progress.current only on save, so
         # navigating never makes the manuscript look edited.
         self._segment_cursor: int | None = None
@@ -702,6 +708,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._page_layout.addWidget(self.recovery_banner)
         self.llm_hint_banner = Banner(self)
         self._page_layout.addWidget(self.llm_hint_banner)
+        self.missing_banner = Banner(self)
+        self._page_layout.addWidget(self.missing_banner)
 
         self.editor_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.editor_splitter.setChildrenCollapsible(False)
@@ -3281,6 +3289,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if hasattr(self, "knowledge_panel") and self.knowledge_panel._task is None:
             self.knowledge_panel._sync_controls()
         self._render_translate_offer()
+        if self._controller.edits.ownership is not self._asked_of or busy:
+            self._missing_timer.start()
+            if busy:
+                self.missing_banner.clear()
         self.auto_align_button.setEnabled(self._payload["alignments"] is not None)
         self.findings.setEnabled(not composing)
         self.term_groups.setEnabled(not composing)
@@ -3553,6 +3565,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def cancel_background_work(self, *, clear_recovery_draft: bool = False) -> None:
         """Stop every request this view started (window close)."""
         self._clear_transient_views()
+        self._missing_timer.blockSignals(True)  # a run stopped here still refreshes the controls, which start it again
         self._recovery_timer.stop()
         if clear_recovery_draft:
             self._clear_recovery_draft()
@@ -3771,6 +3784,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._update_controls()
 
     def _clear_transient_views(self):
+        self._missing_timer.stop()
+        self._asked_of = None
+        self.missing_banner.clear()
+        release()
         self.preview.display(None)
         if self.context_dialog is not None:
             self.context_dialog.reject()
@@ -4028,8 +4045,64 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 self._show_dictionary_hint()
             return
         if self._translate_ready():
+            if self._ask_missing():
+                self.missing_banner.focus_action()  # only its own buttons answer
+                return
             self.preview.display(None)
             self._controller.start_translation()
+
+    def _ask_missing(self) -> bool:
+        """Ask which paragraphs the translation lacks, while that is not known.
+        Nothing is sent before the person answers."""
+        self._missing_timer.stop()
+        self._asked_of = self._controller.edits.ownership
+        short = self._controller.translator.question()
+        if short is None:
+            self.missing_banner.clear()
+            return False
+        source = self._payload["source"]
+        kind, numbers = numbered(source, short)
+        unit = strings.MANUSCRIPT_MISSING_UNIT[kind]
+
+        every = len(short.paragraphs) - short.translated
+        ask = strings.MANUSCRIPT_MISSING_ASK.format(first=numbers[0], last=numbers[-1], unit=unit, count=short.translated)
+
+        def others() -> None:
+            start, count = ChevronComboBox(self), ChevronSpinBox(self)
+            start.setAccessibleName(strings.MANUSCRIPT_MISSING_START.format(unit=unit))
+            start.setSizeAdjustPolicy(start.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            start.setMinimumContentsLength(12)
+            start.addItems([f"{number} {' '.join(source[a:min(b, a + 16)].split())}"
+                            for (a, b), number in zip(short.paragraphs[:short.translated], numbers)])
+            count.setAccessibleName(strings.MANUSCRIPT_MISSING_COUNT.format(unit=unit))
+            count.setRange(1, every)
+            words = [QLabel(text, self) for text in strings.MANUSCRIPT_MISSING_CHOOSE.format(
+                start="\n", count="\n", unit=unit).split("\n")]
+            self.missing_banner.show_message(
+                ask + strings.MANUSCRIPT_MISSING_WHOLE.format(count=len(numbers), unit=unit), SEVERITY_INFO,
+                primary=True, fields=(words[0], start, words[1], count, words[2]), actions=(
+                    (strings.MANUSCRIPT_TRANSLATE_CONTINUE, lambda: self._answer_missing(
+                        (short.paragraphs[start.currentIndex()][0], count.value()))),
+                ))
+            start.setFocus()
+
+        self.missing_banner.show_message(
+            ask, SEVERITY_INFO, primary=True, actions=(
+                (strings.MANUSCRIPT_MISSING_LAST.format(number=numbers[short.translated], unit=unit),
+                 lambda: self._answer_missing((short.paragraphs[short.translated][0], every))),
+                (strings.MANUSCRIPT_MISSING_OTHER.format(some=strings.MANUSCRIPT_MISSING_SOME[every > 1], unit=unit), others),
+            ))
+        return True
+
+    def _answer_missing(self, missing: tuple[int, int]) -> None:
+        if not self._input_ready() or not self._translate_ready():
+            return
+        if self._controller.edits.ownership is not self._asked_of:
+            self._ask_missing()  # edited since: what was asked may no longer hold
+            return
+        self.missing_banner.clear()
+        self.preview.display(None)
+        self._controller.translator.answer(missing)
 
     def _translate_range(self, whole: bool) -> None:
         if not self._translate_ready():

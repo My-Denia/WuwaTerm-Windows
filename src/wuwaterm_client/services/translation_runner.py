@@ -24,6 +24,7 @@ from ..document.edit_store import DocumentEditStore
 from ..document.ownership import (
     Document,
     Notice,
+    Short,
     edit as edit_ownership,
     kept_notices,
     land,
@@ -32,6 +33,7 @@ from ..document.ownership import (
     plan,
     replace_pair,
     translation_of,
+    unpaired,
     untranslated,
     _rows,
     untranslated_spans,
@@ -124,7 +126,7 @@ def _overstates(held: list[dict], waiting: list[tuple[int, int]], source: str) -
 
 
 # The hints that say a line is still waiting.
-_WAITING_KINDS = ("blocked", "ambiguous", "mixed", "align")
+_WAITING_KINDS = ("blocked", "short", "ambiguous", "mixed", "align")
 
 
 def _note(notices: Sequence[Notice]) -> str:
@@ -223,6 +225,11 @@ class TranslationRunner:
         self._capabilities: frozenset[str] = frozenset()
         self.translate_generation = 0
         self._remainder: tuple[Any, bool] = (None, False)  # the last document asked about
+        # The step in which the person last said what is missing, and what was paired for it.
+        self._answered: tuple[int | None, list[Notice]] = (None, [])
+        # The mark of a run that stopped partway, once an edit has withdrawn it: what is
+        # typed where it would have gone on still answers its first paragraphs.
+        self._stopped: int | None = None
         self.translate_task: asyncio.Task | None = None
         self.provenance_task: asyncio.Task | None = None
         self.translate_state = TRANSLATION_IDLE
@@ -276,14 +283,35 @@ class TranslationRunner:
 
     def withdraw_translation_offer(self) -> str | None:
         if self.translate_state in TRANSLATION_RESUMABLE and self.resumable() is None:
-            previous = self.translate_status
+            previous, run = self.translate_status, self.translate_run
+            if run is not None and run.segment is None and run.replacement is None:
+                self._stopped = run.mark
             self.translate_run, self.translate_state = None, TRANSLATION_IDLE
             return previous
         return None
 
-    def _plan(self):
-        """What still needs a model, adopting what the module decided on the way."""
-        planned = plan(self._edits.ownership)
+    def question(self) -> Short | None:
+        """The first stretch with fewer paragraphs of translation than of source,
+        while nobody has said which are missing. Reads the whole manuscript: not
+        for every keystroke."""
+        if self.translating() or self.resumable() is not None or not unpaired(self._edits.ownership):
+            return None
+        return next(iter(plan(self._edits.ownership, request=self._stopped).short), None)
+
+    def answer(self, missing: tuple[int, int]) -> None:
+        """Which paragraphs the translation lacks (``plan``): the rest of that stretch
+        are paired and these translated, as one step that undo takes back whole."""
+        self.sync_edits()
+        planned = plan(self._edits.ownership, missing=missing, request=self._stopped)
+        if planned.document is self._edits.ownership:
+            return
+        self._answered = self._edits.answer(planned.document), [n for n in planned.notices if n.kind in ("manual", "counted")]
+        self.start_translation()
+
+    def _plan(self, run: Translation | None = None):
+        """What still needs a model, adopting what the module decided on the way.
+        While ``run`` fills a stretch, what is typed there answers its first paragraphs."""
+        planned = plan(self._edits.ownership, request=run.mark if run else self._stopped)
         self._edits.ownership = planned.document
         return planned
 
@@ -694,8 +722,9 @@ class TranslationRunner:
 
         # A look before anything below adopts: what it says once (a hand
         # translation taken as is, a pairing kept) would not be said again.
-        look = plan(self._edits.ownership)
-        once = [n for n in look.notices if n.kind in ("manual", "kept")]
+        look = plan(self._edits.ownership, request=self._stopped)
+        answered, paired = self._answered if self._answered[0] == self._edits.history.top_serial() else (None, [])
+        once = [*paired, *(n for n in look.notices if n.kind in ("manual", "counted", "kept"))]
         if self._edits.inferred and look.pending:
             # A reopened or imported translation: say which of it is taken as done.
             once = [n for n in once if n.kind != "kept"] + kept_notices(self._edits.payload["source"], look)
@@ -728,6 +757,7 @@ class TranslationRunner:
         self._launch(Translation(
             self.translate_generation, source, direction, target,
             scope=[(slot.start, slot.end) for slot in planned.pending], notices=notices,
+            undo_serial=answered,
             probed=probed, tm_reused=tm_reused, tm_revision=tm_revision, tm_game_version=tm_game_version,
         ))
 
@@ -799,7 +829,7 @@ class TranslationRunner:
         ))
 
     def _launch(self, run: Translation) -> None:
-        run.mark = next(self._marks)
+        run.mark, self._stopped = next(self._marks), None
         self.translate_run = run
         self.translate_state = "retrying" if run.retry else "waiting"
         self.translate_task = asyncio.ensure_future(self.run_translation(run))
@@ -934,7 +964,7 @@ class TranslationRunner:
         if run.replacement is None:
             p = self._edits.payload
             source_changed = p["source"] != run.source
-            planned = self._plan()
+            planned = self._plan(run)
             run.notices = list(dict.fromkeys((*run.notices, *planned.notices)))
             rows = planned.done
             if run.segment is None and (source_changed or run.rescoped):
@@ -1124,7 +1154,7 @@ class TranslationRunner:
         way. Where its lines answer the source one for one, they still fill the
         paragraphs left waiting, so none of them is asked for again."""
         lines, answers = _rows(run.source[a:b]), _rows(added)
-        planned = self._plan()
+        planned = self._plan(run)
         run.notices = list(dict.fromkeys((*run.notices, *planned.notices)))  # adopting is said once
         waiting = _within(planned.pending, run.source, a, b)
         if not waiting:  # all of it was typed: nothing to write, however the answer is cut
@@ -1281,7 +1311,7 @@ class TranslationRunner:
                 if run.replacement is not None:
                     # What Core has not sent yet lands like any other pending text.
                     run.replacement = None
-                    self._edits.ownership = mark(self._plan(), run.mark)
+                    self._edits.ownership = mark(self._plan(run), run.mark)
             run.landed.add((live_a, live_b))
             run.revision = self._edits.document_revision
             run.units.pop(item["start"])
@@ -1334,7 +1364,7 @@ class TranslationRunner:
             elif req_skipped:
                 empty_skips += 1
                 if empty_skips >= 2:
-                    if not self._plan().pending:
+                    if not self._plan(run).pending:
                         raise _NothingLeft()
                     raise ClientError("destination_changed")
 
@@ -1384,7 +1414,7 @@ class TranslationRunner:
                 if run.generation != self.translate_generation:
                     return
                 settle_request()
-                if not self._plan().pending:
+                if not self._plan(run).pending:
                     break
                 if not req_landed and not req_skipped:
                     break
@@ -1440,7 +1470,7 @@ class TranslationRunner:
         await self._wait_for_composition()
         if run.generation != self.translate_generation:
             return
-        planned = self._plan()
+        planned = self._plan(run)
         # What was said of changed or mixed lines before the run may no longer hold.
         before = (n for n in run.notices if n.kind not in ("changed", "rewrite", "mixed"))
         notices = list(dict.fromkeys((*before, *planned.notices)))
