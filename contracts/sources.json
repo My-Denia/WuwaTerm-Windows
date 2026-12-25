@@ -1,10 +1,10 @@
 {
   "core": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "e1312d9b799c2b6e4570c12d86423ee3d49e2e65",
+    "commit": "3e63811c7e331af7f57c6fb1511a60a743eca50c",
     "files": {
       "src/wuwaterm_api/__init__.py": "899c04b074cc81c315c5d97c951bc26046d23abd10d0fb0f7ebb3dfed0dc47c6",
-      "docs/api/openapi.json": "523c0c6c68eb4cb83d442f3049ec4e3c45f259ea7e69d6077175f6db71fa356d",
+      "docs/api/openapi.json": "a9032c844ac803d15041041f86e52083bec7f4f38a1dbdae2f4d32ac36737f50",
       "contracts/established-renderings-v1.json": "0ad431f3fd22ea6171c8e3bba1a32c306f02368ee1654eb70772b1d22f6fd787",
       "contracts/segmentation-v1.json": "23886d22236e69ac44c2d824ac95d0c0d24a137596015fa3715b9567a425ab8a",
       "contracts/structured-formats-v1/cases.json": "632804d84fc340dd7162e618925d288c2ce993226d53862b29d2cc188f955d16",
