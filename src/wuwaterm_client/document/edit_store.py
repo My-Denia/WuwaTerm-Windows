@@ -85,6 +85,7 @@ class _MemoryEntry:
     pair: SegmentPair
     src_spans: tuple[tuple[int, int], ...]
     tgt_spans: tuple[tuple[int, int], ...]
+    replaceable: bool = False
     cut: bool = False
 
 
@@ -95,16 +96,18 @@ def _entries_of(doc: Document, spans: Sequence[tuple[int, int]], index: int = 0)
     loose = STATUS_NEEDS_MANUAL_SPLIT if unpaired(doc) else STATUS_UNTRANSLATED
     out: list[_MemoryEntry] = []
     last = 0
-    for first_i, src_spans, tgt_spans, ready, cut in memory_groups(doc, cores):
+    for first_i, src_spans, tgt_spans, ready, clean, cut in memory_groups(doc, cores):
         a, b = src_spans[0][0], src_spans[-1][1]
         if tgt_spans:
             x, last = tgt_spans[0][0], tgt_spans[-1][1]
             status = STATUS_READY if ready else STATUS_NEEDS_MANUAL_SPLIT
+            replaceable = clean
         else:
             x = last  # untranslated: where its translation would go
             status = loose
+            replaceable = status == STATUS_UNTRANSLATED
         pair = SegmentPair(index + first_i, status, False, Region(a, b, a, b), Region(x, last, x, last))
-        out.append(_MemoryEntry(pair, src_spans, tgt_spans, cut))
+        out.append(_MemoryEntry(pair, src_spans, tgt_spans, replaceable, cut))
     return out
 
 
@@ -358,7 +361,9 @@ class DocumentEditStore:
         self.clock: Callable[[], float] = clock or (lambda: time.monotonic() * 1000.0)
 
         self._payload: dict[str, Any] = empty_workfile()
-        self._memory: tuple[Document, Any, list[SegmentPair]] | None = None
+        self._memory: tuple[
+            Document, Any, list[SegmentPair], list[_MemoryEntry], dict[SegmentPair, _MemoryEntry]
+        ] | None = None
         self.protecting: Callable[[], bool] = lambda: False
         self._preloaded: tuple[Document, bool] | None = None
         self.ownership: Document = ownership_of(self._payload)
@@ -580,7 +585,7 @@ class DocumentEditStore:
         doc, alignments = self.ownership, self.payload.get("alignments") or None
         if self._memory is None or self._memory[0] is not doc or self._memory[1] != alignments:
             entries = _memory_entries(doc, alignments)
-            self._memory = doc, alignments, [e.pair for e in entries], entries
+            self._memory = doc, alignments, [e.pair for e in entries], entries, {e.pair: e for e in entries}
         return self._memory[3]
 
     def memory_pairs(self) -> list[SegmentPair]:
@@ -589,16 +594,41 @@ class DocumentEditStore:
         self._cached_memory_entries()
         return self._memory[2]
 
-    def can_replace_memory_pair(self, pair: SegmentPair) -> bool:
-        """Whether replacing ``pair.target`` touches only ``pair``'s own translation."""
-        if pair.status != STATUS_NEEDS_MANUAL_SPLIT or pair.target.core_start >= pair.target.core_end:
-            return pair.status in (STATUS_READY, STATUS_UNTRANSLATED)
-        entry = next((e for e in self._cached_memory_entries() if e.pair == pair), None)
-        if entry is None or len(entry.src_spans) != 1 or len(entry.tgt_spans) != 1 or entry.cut:
-            return False
-        return translations_of(self.ownership, [(pair.source.core_start, pair.source.core_end)]) == [
-            (pair.target.core_start, pair.target.core_end)
-        ]
+    def replaceable_target(
+        self,
+        pair: SegmentPair | None = None,
+        *,
+        span: tuple[int, int] | None = None,
+    ) -> tuple[int, int] | tuple[()] | None:
+        """Exact target range replaceable for ``pair`` or source ``span``; ``()`` if untranslated, else ``None``."""
+        entries = self._cached_memory_entries()
+        if pair is not None:
+            if pair.status == STATUS_UNPAIRED_TARGET:
+                return None
+            entry = self._memory[4].get(pair)
+            if entry is None or not entry.replaceable:
+                return None
+            return entry.tgt_spans[0] if entry.tgt_spans else ()
+        assert span is not None
+        start, end = span
+        doc = self.ownership
+        source, target = doc.source, doc.target
+        matched = [e for e in entries if any(a < end and start < b for a, b in e.src_spans)]
+        if not matched or not all(e.replaceable for e in matched):
+            return None
+        covered = sorted(s for e in matched for s in e.src_spans)
+        if covered[0][0] < start or covered[-1][1] > end:
+            return None
+        if source[start:covered[0][0]].strip() or source[covered[-1][1]:end].strip():
+            return None
+        if any(source[a[1]:b[0]].strip() for a, b in zip(covered, covered[1:])):
+            return None
+        targets = sorted(e.tgt_spans[0] for e in matched if e.tgt_spans)
+        if not targets:
+            return ()
+        if any(target[a[1]:b[0]].strip() for a, b in zip(targets, targets[1:])):
+            return None
+        return (targets[0][0], targets[-1][1])
 
     def active_memory_context(self, side: str, offset: int) -> tuple[SegmentPair, str | None, str | None] | None:
         """The memory pair at ``(side, offset)`` and the source before and after it.

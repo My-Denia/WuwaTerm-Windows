@@ -1454,12 +1454,13 @@ def translations_of(doc: Document, spans):
 def memory_groups(doc: Document, spans: Sequence[tuple[int, int]]):
     """Minimal connected components of ``spans`` joined by live owners.
 
-    Returns ``(first_i, src_spans, tgt_spans, ready, cut)`` per component in
-    ascending ``first_i`` order. ``ready`` holds iff both sides are contiguous,
-    every non-blank source piece has a live translation, no foreign or unowned
-    target text lies inside, and no multi-line ``mixed`` rewrite spans a
-    newline. ``cut`` is True when a live owner of the component also appears in
-    source outside ``spans`` or shares a target piece with an outside owner.
+    Returns ``(first_i, src_spans, tgt_spans, ready, clean, cut)`` per component
+    in ascending ``first_i`` order. ``clean`` holds iff both sides are single
+    contiguous runs (with only whitespace between merged source spans), no
+    foreign or unowned target text lies inside, no live owner escapes or shares
+    a target piece outside ``spans``, and no multi-line ``mixed`` rewrite spans
+    a newline. ``ready`` additionally requires every non-blank source piece to
+    have a live translation.
     """
     if not spans:
         return []
@@ -1554,10 +1555,10 @@ def memory_groups(doc: Document, spans: Sequence[tuple[int, int]]):
                     count += 1
                 pos = end
 
-    def merge_runs(items):
+    def merge_runs(items, text=None):
         runs, (c0, a0, b0) = [], items[0]
         for c, a, b in items[1:]:
-            if c == c0 + 1:
+            if c == c0 + 1 and (text is None or not text[b0:a].strip()):
                 c0, b0 = c, b
             else:
                 runs.append((a0, b0))
@@ -1570,20 +1571,21 @@ def memory_groups(doc: Document, spans: Sequence[tuple[int, int]]):
         if ks:
             comp_spans.setdefault(find(ks[0]), []).append(i)
         else:
-            groups.append((i, ((starts[i], ends[i]),), (), False, False))
+            groups.append((i, ((starts[i], ends[i]),), (), False, False, False))
     comp_tgt: dict = {}
     for k, hits in tgt_hits.items():
         comp_tgt.setdefault(find(k), []).extend(hits)
     cut_roots = {find(k) for k in escaped if k in wanted}
     mixed_roots = {find(k) for k in mixed_keys}
     for root, idxs in comp_spans.items():
-        s_runs = merge_runs([(i, starts[i], ends[i]) for i in idxs])
+        s_runs = merge_runs([(i, starts[i], ends[i]) for i in idxs], doc.source)
         hits = sorted(comp_tgt.get(root, ()))
         t_runs = merge_runs(hits) if hits else ()
         cut = root in cut_roots
-        ready = (len(s_runs) == 1 and len(t_runs) == 1 and not cut
-                 and root not in mixed_roots and not any(incomplete[i] for i in idxs))
-        groups.append((idxs[0], s_runs, t_runs, ready, cut))
+        clean = (len(s_runs) == 1 and len(t_runs) == 1 and not cut
+                 and root not in mixed_roots)
+        ready = clean and not any(incomplete[i] for i in idxs)
+        groups.append((idxs[0], s_runs, t_runs, ready, clean, cut))
     return sorted(groups, key=lambda g: g[0])
 
 
