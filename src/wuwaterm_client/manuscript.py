@@ -1091,7 +1091,14 @@ def _parse_json(content: str) -> Any:
 
 
 _WS_STR = "".join(sorted(_WS_CHARS))
-_PARA_BREAK_RE = re.compile(rf"[{re.escape(_WS_STR)}]*\n[{re.escape(_WS_STR)}]*\n[{re.escape(_WS_STR)}]*")
+_PARA_BREAK_RE = re.compile(
+    rf"(?<![{re.escape(_WS_STR)}])[{re.escape(_WS_STR)}]*\n[{re.escape(_WS_STR)}]*\n[{re.escape(_WS_STR)}]*"
+)
+
+
+def _paragraph_cuts(text: str) -> list[int]:
+    length = len(text)
+    return [m.end() for m in _PARA_BREAK_RE.finditer(text) if m.start() > 0 and m.end() < length]
 
 
 def _paragraphs(text: str) -> list[dict[str, Any]]:
@@ -1105,7 +1112,7 @@ def _paragraphs(text: str) -> list[dict[str, Any]]:
     length = len(text)
     if not length or not text.strip(_WS_STR):
         return []
-    cuts = [m.end() for m in _PARA_BREAK_RE.finditer(text) if m.start() > 0 and m.end() < length]
+    cuts = _paragraph_cuts(text)
     paragraphs: list[dict[str, Any]] = []
     for index, (start, end) in enumerate(itertools.pairwise([0, *cuts, length])):
         raw = text[start:end]

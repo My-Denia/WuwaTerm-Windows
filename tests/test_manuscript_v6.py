@@ -302,7 +302,7 @@ def test_save_builds_protection_from_ownership_and_keeps_untouched_confirmed() -
               _protection(1, "P1", origin="confirmed", source_hash=_sha("S1"), direction="en-zh")]
     doc = open_protection(doc, stored)
     doc = edit(doc, "target", 0, 3, "Edited")
-    kept = paragraph_protection_of(doc, None)
+    kept = paragraph_protection_of(doc, False)
     assert [entry["target_index"] for entry in kept] == [0, 1]
     assert kept[0] == _protection(0, "Edited")
     assert kept[1] == _protection(1, "P1", origin="confirmed", source_hash=_sha("S1"), direction="en-zh")
@@ -363,13 +363,13 @@ def test_reopen_preserves_protection_for_aligned_and_unaligned_old_files() -> No
     entry1 = _protection(1, "P1")
     ranges2 = manuscript.protected_paragraph_ranges([entry1], target2)
     doc2 = open_protection(Document.reopen("S0\n\nS1", target2, None, ranges2), [entry1])
-    assert protected_paragraphs(doc2, None) == {1}
+    assert protected_paragraphs(doc2, False) == {1}
 
     # Unaligned fewer-target (3-vs-2) and more-target (1-vs-2) old v6 files must keep protection too.
     doc_fewer = open_protection(Document.reopen("S0\n\nS1\n\nS2", target2, None, ranges2), [entry1])
-    assert protected_paragraphs(doc_fewer, None) == {1}
+    assert protected_paragraphs(doc_fewer, False) == {1}
     doc_more = open_protection(Document.reopen("S0", target2, None, ranges2), [entry1])
-    assert protected_paragraphs(doc_more, None) == {1}
+    assert protected_paragraphs(doc_more, False) == {1}
 
     # Round-trip through v8 translation_state + paragraph_protection keeps confirmed intact.
     v8_doc = Document.seed("S0\n\nS1", target2, [
@@ -380,8 +380,8 @@ def test_reopen_preserves_protection_for_aligned_and_unaligned_old_files() -> No
     reloaded = decode(encode(v8_doc, draft=False), v8_doc.source, v8_doc.target)
     assert reloaded is not None
     opened_v8 = open_protection(reloaded[0], [confirmed1])
-    assert protected_paragraphs(opened_v8, None) == {1}
-    assert paragraph_protection_of(opened_v8, None) == [confirmed1]
+    assert protected_paragraphs(opened_v8, False) == {1}
+    assert paragraph_protection_of(opened_v8, False) == [confirmed1]
 
     # Splitting \r and \n across adjacent pieces must not shift line indices.
     s_cr, t_cr = "a\r\n\r\nb\r\n\r\nc", "m1\r\n\r\nH2\r\n\r\nm3"
@@ -400,9 +400,9 @@ def test_reopen_preserves_protection_for_aligned_and_unaligned_old_files() -> No
             split_pieces.append(p)
     d_split = replace(d_cr, tgt=Parts.of(split_pieces))
     assert [ln.by for ln in target_lines(d_split)] == ["machine", "hand", "machine"]
-    assert protected_paragraphs(d_split, None) == {1}
+    assert protected_paragraphs(d_split, False) == {1}
 
-    # Over 512 edited paragraphs: listed_protection trims to 512 and reopen recovers all of them.
+    # Over 512 edited or hand paragraphs: listed_protection trims to 512 and reopen recovers all of them.
     n = 520
     big_s = "\n\n".join(f"原{i}" for i in range(n))
     big_t = "\n\n".join(f"m{i}" for i in range(n))
@@ -416,14 +416,48 @@ def test_reopen_preserves_protection_for_aligned_and_unaligned_old_files() -> No
     for i in range(n - 1, -1, -1):
         at = big.target.rfind(f"m{i}")
         big = edit(big, "target", at, at + len(f"m{i}"), f"E{i}")
-    raw_entries = paragraph_protection_of(big, None)
+    raw_entries = paragraph_protection_of(big, False)
     assert len(raw_entries) == n
     state = encode(big, draft=False)
-    trimmed = listed_protection(raw_entries, state, big.source, big.target)
+    trimmed, next_state = listed_protection(raw_entries, state, big.source, big.target)
     assert len(trimmed) == manuscript.MAX_PROTECTED_PARAGRAPHS
-    reopened_big = decode(state, big.source, big.target)
+    reopened_big = decode(next_state, big.source, big.target)
     assert reopened_big is not None
-    assert len(protected_paragraphs(open_protection(reopened_big[0], trimmed), None)) == n
+    assert len(protected_paragraphs(open_protection(reopened_big[0], trimmed, stated=True), False)) == n
+
+    # One machine paragraph followed by >512 pure-hand paragraphs must trim and restore too.
+    hand_doc = Document.seed("原0", "m0", [dict(start=0, end=2, left=0, right=2, drafted=True)])
+    hand_doc = edit(hand_doc, "source", len(hand_doc.source), len(hand_doc.source),
+                    "\n\n" + "\n\n".join(f"原{i}" for i in range(1, n + 1)))
+    hand_doc = edit(hand_doc, "target", len(hand_doc.target), len(hand_doc.target),
+                    "\n\n" + "\n\n".join(f"H{i}" for i in range(1, n + 1)))
+    hand_entries = paragraph_protection_of(hand_doc, False)
+    assert len(hand_entries) == n
+    h_trimmed, h_next_state = listed_protection(
+        hand_entries, encode(hand_doc, draft=False), hand_doc.source, hand_doc.target
+    )
+    assert len(h_trimmed) == manuscript.MAX_PROTECTED_PARAGRAPHS
+    h_reopened = decode(h_next_state, hand_doc.source, hand_doc.target)
+    assert h_reopened is not None
+    assert protected_paragraphs(open_protection(h_reopened[0], h_trimmed, stated=True), False) == set(range(1, n + 1))
+
+    # Over 512 confirmed untouched-machine paragraphs: omitted entries clear baseline in state
+    # so all 520 reopen protected and resave without losing any protection.
+    mach_doc = Document.seed(big_s, big_t, units)
+    confirmed_entries = [
+        _protection(i, f"m{i}", origin="confirmed", source_hash=_sha(f"原{i}"), direction="zh-en")
+        for i in range(n)
+    ]
+    mach_doc = open_protection(mach_doc, confirmed_entries, stated=True)
+    m_state = encode(mach_doc, draft=False)
+    m_trimmed, m_next_state = listed_protection(
+        paragraph_protection_of(mach_doc, False), m_state, mach_doc.source, mach_doc.target
+    )
+    assert len(m_trimmed) == manuscript.MAX_PROTECTED_PARAGRAPHS
+    m_reopened = decode(m_next_state, mach_doc.source, mach_doc.target)
+    assert m_reopened is not None
+    m_restored = open_protection(m_reopened[0], m_trimmed, stated=True)
+    assert len(protected_paragraphs(m_restored, False)) == n
 
 
 def test_protected_paragraph_indices_resolve_like_restore() -> None:

@@ -829,7 +829,7 @@ class TranslationRunner:
         ))
 
     def _launch(self, run: Translation) -> None:
-        self._edits.ownership = standing(self._edits.ownership, self._edits.has_envelope() or None)
+        self._edits.ownership = standing(self._edits.ownership, self._edits.protecting())
         run.mark, self._stopped = next(self._marks), None
         self.translate_run = run
         self.translate_state = "retrying" if run.retry else "waiting"
@@ -877,7 +877,7 @@ class TranslationRunner:
                     return
         if replacement is not None:
             x, y = replacement
-            hit = [ln for ln in protected_lines(planned.document, self._edits.has_envelope() or None)
+            hit = [ln for ln in protected_lines(planned.document, self._edits.protecting())
                    if ln.start < y and x < ln.end]
             if hit:
                 touched = len({p["index"] for p in holding(_paragraphs(target), hit) if p is not None})
@@ -1144,7 +1144,7 @@ class TranslationRunner:
     def take_translation(self, segments: Sequence[tuple[int, int, str, list[dict]]]) -> None:
         """Write translations made elsewhere of this very source into the empty
         translation, as a run here would have; what is left stays waiting."""
-        self._edits.ownership = standing(self._edits.ownership, self._edits.has_envelope() or None)
+        self._edits.ownership = standing(self._edits.ownership, self._edits.protecting())
         source = self._edits.payload["source"]
         ownership = mark(self._plan(), 0)
         for a, b, added, evidence in segments:

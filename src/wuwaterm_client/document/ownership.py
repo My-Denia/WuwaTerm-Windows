@@ -212,12 +212,22 @@ _NEAR = 64  # pieces on either side of a splice that reach the next line
 
 class _Run:
     """An immutable block of pieces, caching what whole-document passes ask of it."""
-    __slots__ = ("items", "size", "_keys", "_loose", "_ranges", "_encoded", "_suspect")
+    __slots__ = ("items", "size", "_keys", "_loose", "_ranges", "_encoded", "_suspect", "_guarded")
 
     def __init__(self, items):
         self.items = items
         self.size = sum(len(p.text) for p in items)
-        self._keys = self._loose = self._ranges = self._encoded = self._suspect = None
+        self._keys = self._loose = self._ranges = self._encoded = self._suspect = self._guarded = None
+
+    @property
+    def guarded(self) -> bool:
+        """Whether any piece here has a machine baseline or non-null stood."""
+        if self._guarded is None:
+            self._guarded = (
+                any(k.baseline is not None for k in self.keys)
+                or any(p.stood is not None and p.stood.kept is not None for p in self.items)
+            )
+        return self._guarded
 
     @property
     def keys(self):
@@ -554,6 +564,10 @@ def edit(doc, side, start=None, end=None, text=None):
     Paragraphs that pair one to one before an edit moves them are paired first:
     afterwards their numbers say something else."""
     splices = [dict(side=side, start=start, end=end, text=text)] if isinstance(side, str) else list(side)
+    return keeping(doc, _edit(doc, splices))
+
+
+def _edit(doc, splices):
     if any(q["side"] == "source" or _moves_lines(doc, q) for q in splices):
         doc = _settled(doc)
     gained = dict(source=0, target=0)
@@ -1858,37 +1872,55 @@ def target_lines(doc: Document) -> tuple[Line, ...]:
             parts = base_lines[k] = {part.strip() for part in _NEWLINE.split(k.baseline)}
         return text in parts
 
-    ranges = list(_ranges(doc.tgt))
-    i, total, t = 0, len(ranges), doc.target
+    it = iter(_ranges(doc.tgt))
+    nxt = next(it, None)
+    t = doc.target
     out: list[Line] = []
     for a, b in _rows(t):
         text = t[a:b]
         held: list[list] = []
         whole, machine, stood = True, False, None
-        while i < total and ranges[i][1] <= b:
-            ra, rb, p = ranges[i]
-            i += 1
+        while nxt is not None and nxt[1] <= b:
+            ra, rb, p = nxt
+            nxt = next(it, None)
             if ra < a:
                 continue
             if p.stood is not None and p.stood.text == text:
                 stood = p.stood
-            if not machine and p.owners:
-                machine = drafted(p.owners)
-            if len(p.owners) != 1:
+            owners = p.owners
+            n_own = len(owners)
+            if not machine and n_own:
+                machine = owners[0].baseline is not None if n_own == 1 else drafted(owners)
+            if n_own != 1:
                 whole = False
-            elif held and held[-1][0] is p.owners[0]:
+            elif held and held[-1][0] is owners[0]:
                 held[-1][2] = rb
             else:
-                held.append([p.owners[0], ra, rb])
+                held.append([owners[0], ra, rb])
         if whole:
-            whole = bool(held) and all(
-                wrote_line(k, t[x:y]) and (
-                    n == 0 or ((hk := home(k)) is not None
-                               and (hp := home(held[n - 1][0])) is not None
-                               and hp[1] == hk[0])
+            if len(held) == 1:
+                k, x, y = held[0]
+                b0 = k.baseline
+                if b0 is None:
+                    whole = False
+                elif y - x == len(b0) and t.startswith(b0, x):
+                    whole = True
+                elif _break(b0):
+                    parts = base_lines.get(k)
+                    if parts is None:
+                        parts = base_lines[k] = {part.strip() for part in _NEWLINE.split(b0)}
+                    whole = t[x:y] in parts
+                else:
+                    whole = False
+            else:
+                whole = bool(held) and all(
+                    wrote_line(k, t[x:y]) and (
+                        n == 0 or ((hk := home(k)) is not None
+                                   and (hp := home(held[n - 1][0])) is not None
+                                   and hp[1] == hk[0])
+                    )
+                    for n, (k, x, y) in enumerate(held)
                 )
-                for n, (k, x, y) in enumerate(held)
-            )
         out.append(Line(a, b, "machine" if whole else ("edited" if machine else "hand"), stood))
     result = tuple(out)
     _lines_cache.append((doc, result))
@@ -1925,3 +1957,20 @@ def stand(doc: Document, kept) -> Document:
             items.append(p)
         runs.append(_Run(tuple(items)))
     return replace(doc, tgt=Parts(tuple(runs)))
+
+
+MANUAL = {"origin": "manual", "source_hash": None, "direction": None}
+
+
+def guarded(doc: Document) -> bool:
+    """Whether hand edits need protection: a machine baseline or non-null stood."""
+    return any(run.guarded for run in doc.tgt.runs)
+
+
+def keeping(doc: Document, nxt: Document) -> Document:
+    """When an edit removes the last thing that called for protection, keep
+    already-written/edited lines protected and mark brought lines ``False``
+    so subsequent edits stay protected."""
+    if not guarded(doc) or guarded(nxt):
+        return nxt
+    return stand(nxt, lambda line, _i: False if line.stood is not None else MANUAL)

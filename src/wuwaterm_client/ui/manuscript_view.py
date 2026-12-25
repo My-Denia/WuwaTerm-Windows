@@ -307,7 +307,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             on_meta_refresh_requested=self.serviceMetaRefreshRequested.emit,
         )
         self._workspace = WorkspaceState(self._payload)
-        self._controller.edits.has_envelope = lambda: self._workspace.structured is not None
+        self._controller.edits.protecting = self._protecting
         self._protected_cache: tuple[Document, bool, set[int]] | None = None
         self._report: dict | None = None
         self._updating = False
@@ -3686,7 +3686,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._replace_document(payload, (payload.get("progress") or {}).get("current"), read)
         self._controller.reset_known_texts(payload)
         self._controller.restore_invalidations(state.alignment_invalidations)
-        structured, v6_notice = self._adopt_v6_state(payload)
+        structured, v6_notice = self._adopt_v6_state(payload, stated=read is not None)
         self._workspace.mark_recovered(state.source_path, structured)
         self._records()
         self._refresh_subtitle_qa()
@@ -3780,12 +3780,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 alignment_invalidations=copy.deepcopy(list(self._controller.alignment_invalidations)),
                 alignments=copy.deepcopy(self._payload["alignments"]))
             edits = self._controller.edits
-            ownership, inferred, structured = edits.ownership, edits.inferred, self._workspace.structured
+            ownership, inferred, protecting = edits.ownership, edits.inferred, self._protecting()
 
             def write_draft() -> None:
                 state = encode(ownership, inferred)
-                protection = listed_protection(
-                    paragraph_protection_of(ownership, structured),
+                protection, state = listed_protection(
+                    paragraph_protection_of(ownership, protecting),
                     state, snapshot["source"], snapshot["target"],
                 )
                 if protection and len(protection) <= MAX_PROTECTED_PARAGRAPHS:
@@ -4656,14 +4656,17 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self.matches_lookup_context(context) and context.editor_view_state is not None:
             self._restore_editor_state(context.editor_view_state)
 
+    def _protecting(self) -> bool:
+        return self._workspace.structured is not None
+
     def _current_protected_segments(self) -> set[int]:
         doc = self._controller.edits.ownership
-        has_env = self._workspace.structured is not None
+        protecting = self._protecting()
         cached = self._protected_cache
-        if cached is not None and cached[0] is doc and cached[1] is has_env:
+        if cached is not None and cached[0] is doc and cached[1] is protecting:
             return cached[2]
-        result = protected_paragraphs(doc, has_env or None)
-        self._protected_cache = (doc, has_env, result)
+        result = protected_paragraphs(doc, protecting)
+        self._protected_cache = (doc, protecting, result)
         return result
 
     def _current_consistency_snapshot(self) -> clqa.ConsistencyDraftSnapshot:
@@ -6574,7 +6577,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if "semantic_decisions" in copy:
             copy["semantic_texts"] = self._semantic_texts(copy)
         if target == COMPATIBLE_COPY_V6:
-            protection = paragraph_protection_of(self._controller.edits.ownership, self._workspace.structured)
+            protection = paragraph_protection_of(self._controller.edits.ownership, self._protecting())
+            if len(protection) > MAX_PROTECTED_PARAGRAPHS:
+                self.status_label.setText(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_V6_TOO_MANY_PROTECTED)
+                return False
             if protection:
                 copy["paragraph_protection"] = protection
             else:
@@ -6632,13 +6638,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         to_write = _copy_payload(payload)
         to_write["alignments"] = self._controller.translator.alignments_for_file()
         edits = self._controller.edits
-        to_write["translation_state"] = encode(edits.ownership, edits.inferred, draft=False)
-        protection = listed_protection(
-            paragraph_protection_of(edits.ownership, self._workspace.structured),
-            to_write["translation_state"],
+        state = encode(edits.ownership, edits.inferred, draft=False)
+        protection, state = listed_protection(
+            paragraph_protection_of(edits.ownership, self._protecting()),
+            state,
             to_write["source"],
             to_write["target"],
         )
+        to_write["translation_state"] = state
         if protection:
             to_write["paragraph_protection"] = protection
         else:
@@ -6733,7 +6740,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # A file this client wrote normalizes to itself; anything else is
         # mapped now, before the baseline, so opening never looks edited.
         self._records()
-        structured, v6_notice = self._adopt_v6_state(value)
+        structured, v6_notice = self._adopt_v6_state(value, stated=read is not None)
         self._workspace.mark_opened(Path(name), self._payload, structured)
         self._refresh_subtitle_qa()
         self._recovery_timer.stop()
@@ -6747,7 +6754,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.documentOpened.emit(name)
         return True
 
-    def _adopt_v6_state(self, value: dict) -> tuple[sf.StructuredEnvelope | None, str | None]:
+    def _adopt_v6_state(self, value: dict, *, stated: bool = False) -> tuple[sf.StructuredEnvelope | None, str | None]:
         """Resolve a v6 file's protection and skeleton against this draft.
 
         Protection is carried over losslessly (exact index, then a unique hash
@@ -6763,7 +6770,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             # protection below is normalized the same way).
             self._payload.pop("entity_profiles", None)
         protection = restore_paragraph_protection(value.get("paragraph_protection"), value["target"])
-        self._controller.edits.ownership = open_protection(self._controller.edits.ownership, protection)
+        if stated:
+            self._controller.edits.ownership = open_protection(
+                self._controller.edits.ownership, protection, stated=True,
+            )
         if "format_envelope" not in value and "paragraph_protection" not in value:
             return None, None
         if protection:
@@ -6842,9 +6852,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._lookup_official_matches = ()
         self._official_collision_extra_queries.clear()
         self._cancel_official_collision_work()
-        self._set_payload(value)
         if read is not None:
-            self._controller.edits.read_ownership(*read)
+            self._controller.edits.preload_ownership(*read)
+        self._set_payload(value)
         # Opening or clearing a document has not moved the caret: cancel the
         # follow timer started by _set_payload so a restored progress.current
         # (or None) is not overwritten by caret offset 0, and update counts now.
