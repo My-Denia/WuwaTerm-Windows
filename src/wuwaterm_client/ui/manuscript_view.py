@@ -3484,7 +3484,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._cancel_pending()
         self._stop_semantic()
         self._stop_translation()
-        self._cancel_official_collision_work()
+        self._reset_official_collision_state(clear_cache=False, clear_extra=True)
         # A Layer 1 check or repair preview in flight would otherwise answer into a closed view.
         self._controller.cancel_structure_check()
         self._controller.cancel_repair_preview()
@@ -4176,10 +4176,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         source = self._api_client.official_collision_source()
         return source.uses_dictionary, source.ready, source.revision
 
-    def _current_official_revision(self) -> tuple[bool, str | None]:
-        _, ready, revision = self._official_collision_capability()
-        return ready, revision
-
     def _reset_official_collision_state(self, *, clear_cache: bool, clear_extra: bool) -> None:
         self._official_collision_generation += 1
         self._official_collision_pending.clear()
@@ -4199,11 +4195,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if task is not None and not task.done():
             task.cancel()
 
-    def _cancel_official_collision_work(self) -> None:
-        self._reset_official_collision_state(clear_cache=False, clear_extra=True)
-
     def _sync_official_collision_state(self) -> tuple[bool, str | None]:
-        ready, revision = self._current_official_revision()
+        _, ready, revision = self._official_collision_capability()
         revision_changed = revision != self._official_collision_revision
         became_unready = (not ready) and bool(
             self._official_collision_cache
@@ -4215,7 +4208,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._reset_official_collision_state(clear_cache=True, clear_extra=False)
         return ready, revision
 
-    def _collision_entry_state(self, source: str, direction: str) -> str:
+    def _official_collision_state(self, source: str, direction: str) -> str:
         uses_local, ready, _ = self._official_collision_capability()
         self._sync_official_collision_state()
         if direction not in ("en", "zh") or not uses_local:
@@ -4243,46 +4236,22 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return None
         return self._official_collision_cache.get((key, direction))
 
-    def _collect_unscheduled_collision_queries(self, personal_entries=None) -> list[tuple[str, str]]:
-        seen: set[tuple[str, str]] = set()
-        pending: list[tuple[str, str]] = []
-        for entry in personal_entries or ():
-            src = entry.get("source") if isinstance(entry, Mapping) else getattr(entry, "source", "")
-            direction = entry.get("direction") if isinstance(entry, Mapping) else getattr(entry, "direction", "")
-            clean_source = str(src or "").strip()
-            key = clqa._collision_key(clean_source)
-            if not key or direction not in ("en", "zh"):
-                continue
-            cache_key = (key, str(direction))
-            if (
-                cache_key in seen
-                or cache_key in self._official_collision_cache
-                or cache_key in self._official_collision_pending
-                or cache_key in self._official_collision_failed
-            ):
-                continue
-            seen.add(cache_key)
-            pending.append((clean_source, str(direction)))
-        for (key, direction), clean_source in self._official_collision_extra_queries.items():
-            if (
-                (key, direction) in seen
-                or (key, direction) in self._official_collision_cache
-                or (key, direction) in self._official_collision_pending
-                or (key, direction) in self._official_collision_failed
-            ):
-                continue
-            seen.add((key, direction))
-            pending.append((clean_source, direction))
-        return pending
-
     def _schedule_pending_official_collisions(
         self,
         expected_revision: str | None,
         personal_entries=None,
     ) -> bool:
-        queries = self._collect_unscheduled_collision_queries(personal_entries)
-        if not queries:
-            return False
+        queries: list[tuple[str, str]] = [
+            (
+                str((entry.get("source") if isinstance(entry, Mapping) else getattr(entry, "source", "")) or ""),
+                str((entry.get("direction") if isinstance(entry, Mapping) else getattr(entry, "direction", "")) or ""),
+            )
+            for entry in (personal_entries or ())
+        ]
+        queries.extend(
+            (clean_source, direction)
+            for (_, direction), clean_source in self._official_collision_extra_queries.items()
+        )
         return self._schedule_official_collision_batch(expected_revision, queries)
 
     def _request_official_collision(self, source: str, direction: str) -> None:
@@ -4421,9 +4390,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._official_collision_task = task
         return True
 
-    def _official_collision_state(self, source: str, direction: str) -> str:
-        return self._collision_entry_state(source, direction)
-
     @property
     def document_token(self) -> int:
         return self._document_token
@@ -4518,8 +4484,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         scan: clqa.ConsistencyScanResult | None = None,
         official: clqa.OfficialTermIndex | None = None,
     ) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
-        uses_local, ready, _ = self._official_collision_capability()
-        self._sync_official_collision_state()
         direction = self._payload.get("direction")
         if direction not in ("en", "zh"):
             return frozenset(), frozenset(), frozenset(), frozenset()
@@ -4538,17 +4502,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if official is not None and clqa.find_official_term_collision(src, direction, official) is not None:
                 blocked.add(key)
                 continue
-            if not uses_local:
-                continue
-            if not ready:
-                unready.add(key)
-                continue
-            cache_key = (key, direction)
-            if cache_key in self._official_collision_cache:
-                if self._official_collision_cache[cache_key] is not None:
+            state = self._official_collision_state(src, direction)
+            if state == "checked":
+                if self._official_collision_cache.get((key, direction)) is not None:
                     blocked.add(key)
-                continue
-            if cache_key in self._official_collision_failed:
+            elif state == "unready":
+                unready.add(key)
+            elif state == "failed":
                 failed.add(key)
             else:
                 pending.add(key)
@@ -4558,6 +4518,16 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 if key and clqa.find_official_term_collision(issue.source, direction, official) is not None:
                     blocked.add(key)
         return frozenset(pending), frozenset(failed), frozenset(blocked), frozenset(unready)
+
+    @staticmethod
+    def _collision_state_notice(state: str, source_label: str) -> str | None:
+        if state in ("checking", "unscheduled"):
+            return strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.format(source=source_label)
+        if state == "unready":
+            return strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY.format(source=source_label)
+        if state == "failed":
+            return strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=source_label)
+        return None
 
     def _clear_collision_status_feedback(self) -> None:
         if not self._consistency_feedback:
@@ -5069,12 +5039,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=source_label))
         elif preview.truncated:
             self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_TRUNCATED)
-        elif preview.collision_state in ("checking", "unscheduled"):
-            self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.format(source=source_label))
-        elif preview.collision_state == "unready":
-            self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY.format(source=source_label))
-        elif preview.collision_state == "failed":
-            self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=source_label))
+        elif (notice := self._collision_state_notice(preview.collision_state, source_label)) is not None:
+            self.status_label.setText(notice)
         return preview
 
     def _open_termbase_entry_preview(
@@ -5181,12 +5147,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             preview.request, direction, personal_entries, official
         )
         if collision_state != "checked":
-            if collision_state in ("unscheduled", "checking"):
-                feedback = strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.format(source=preview.source_label)
-            elif collision_state == "unready":
-                feedback = strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY.format(source=preview.source_label)
-            else:
-                feedback = strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=preview.source_label)
+            feedback = self._collision_state_notice(collision_state, preview.source_label) or (
+                strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=preview.source_label)
+            )
             self._consistency_feedback = feedback
             self._sync_active_consistency_preview(personal_entries=personal_entries, official=official)
             self.status_label.setText(feedback)
@@ -6637,7 +6600,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._refresh_conflicts()
         self._lookup_official_matches = ()
         self._official_collision_extra_queries.clear()
-        self._cancel_official_collision_work()
+        self._reset_official_collision_state(clear_cache=False, clear_extra=True)
         self._set_payload(value)
         if read is not None:
             self._controller.edits.read_ownership(*read)
