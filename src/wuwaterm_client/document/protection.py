@@ -1,8 +1,8 @@
 """Paragraph protection derived from character-level ownership.
 
 Shared semantics with Web ``workbench-protection.ts``:
-- ``needs_protection``: true when the manuscript has a structured skeleton, any
-  machine-written translation, or an approved/confirmed line.
+- ``needs_protection``: true when the manuscript has a structured skeleton,
+  saved protection, any machine-written translation, or an approved line.
 - ``protected_lines``: lines automatic tools (consistency unify, find-replace,
   retranslate) must not silently overwrite.
 - ``standing`` / ``open_protection`` / ``same_protection``: stamp ``Stood`` onto
@@ -18,120 +18,120 @@ from typing import Any
 
 from ..manuscript import (
     MAX_PROTECTED_PARAGRAPHS,
+    _paragraph_cuts,
     _paragraphs,
     paragraph_hash,
 )
-from .ownership import KEEP, Document, Line, stand, target_lines
-from .state import decode
-
-_MANUAL = {"origin": "manual", "source_hash": None, "direction": None}
+from .ownership import KEEP, MANUAL, Document, Line, guarded, stand, target_lines
+from .state import decode, written_by_hand
 
 
-def needs_protection(doc: Document, envelope: Any) -> bool:
-    """Whether hand edits need protection: skeleton, machine translation, or approval."""
-    return envelope is not None or any(
-        any(k.baseline is not None for k in run.keys)
-        or any(p.stood is not None and p.stood.kept is not None for p in run.items)
-        for run in doc.tgt.runs
-    )
+def needs_protection(doc: Document, protecting: bool) -> bool:
+    """Whether hand edits need protection: skeleton, machine draft, or approval."""
+    return bool(protecting) or guarded(doc)
 
 
-def protected_lines(doc: Document, envelope: Any) -> list[Line]:
+def protected_lines(doc: Document, protecting: bool) -> list[Line]:
     """Target lines nothing automatic may change."""
-    needed = needs_protection(doc, envelope)
+    if not needs_protection(doc, protecting):
+        return []
     return [
         line for line in target_lines(doc)
-        if (bool(line.stood.kept) if line.stood is not None else needed and line.by != "machine")
+        if (bool(line.stood.kept) if line.stood is not None else line.by != "machine")
     ]
 
 
-def standing(doc: Document, envelope: Any) -> Document:
+def standing(doc: Document, protecting: bool) -> Document:
     """Before the first machine translation or approval: mark existing lines as brought."""
-    return doc if needs_protection(doc, envelope) else stand(doc, lambda *_: None)
+    return doc if needs_protection(doc, protecting) else stand(doc, lambda *_: None)
 
 
-def holding(spans: Sequence[Any], ranges: Sequence[Any]) -> list[Any]:
-    """For each of ``ranges``, the first non-overlapping span in ``spans`` overlapping it."""
-    ends = [s["end"] if isinstance(s, Mapping) else s.end for s in spans]
-    out: list[Any] = []
-    for r in ranges:
-        start, end = (r["start"], r["end"]) if isinstance(r, Mapping) else (r.start, r.end)
-        idx = bisect_right(ends, start)
-        if idx < len(spans):
-            s = spans[idx]
-            s_start = s["start"] if isinstance(s, Mapping) else s.start
-            out.append(s if s_start < end else None)
-        else:
-            out.append(None)
+def holding(paragraphs: Sequence[Mapping[str, Any]], lines: Sequence[Line]) -> list[Mapping[str, Any] | None]:
+    """For each of ``lines``, the first non-overlapping paragraph in ``paragraphs`` holding it."""
+    ends = [p["end"] for p in paragraphs]
+    out: list[Mapping[str, Any] | None] = []
+    for line in lines:
+        idx = bisect_right(ends, line.start)
+        out.append(paragraphs[idx] if idx < len(paragraphs) and paragraphs[idx]["start"] < line.end else None)
     return out
 
 
-def protected_paragraphs(doc: Document, envelope: Any) -> set[int]:
+def protected_paragraphs(doc: Document, protecting: bool) -> set[int]:
     """0-based target paragraph indices holding at least one protected line."""
-    lines = protected_lines(doc, envelope)
+    lines = protected_lines(doc, protecting)
     if not lines:
         return set()
-    return {p["index"] for p in holding(_paragraphs(doc.target), lines) if p is not None}
+    cuts = _paragraph_cuts(doc.target)
+    return {bisect_right(cuts, line.start) for line in lines}
 
 
-def paragraph_protection_of(doc: Document, envelope: Any) -> list[dict[str, Any]]:
+def paragraph_protection_of(doc: Document, protecting: bool) -> list[dict[str, Any]]:
     """Protection entries for save: each paragraph with a protected line."""
-    lines = protected_lines(doc, envelope)
+    lines = protected_lines(doc, protecting)
     if not lines:
         return []
     found: dict[int, dict[str, Any]] = {}
     for line, p in zip(lines, holding(_paragraphs(doc.target), lines)):
-        if p is None or p["index"] in found:
+        kept = line.stood.kept if line.stood is not None and isinstance(line.stood.kept, Mapping) else MANUAL
+        if p is None or (p["index"] in found and (found[p["index"]]["source_hash"] or not kept["source_hash"])):
             continue
-        target_hash = paragraph_hash(p["text"])
-        kept = line.stood.kept if line.stood is not None and isinstance(line.stood.kept, Mapping) else None
-        base = kept if kept and kept.get("origin") == "confirmed" and kept.get("target_hash") == target_hash else _MANUAL
-        found[p["index"]] = {**base, "target_index": p["index"], "target_hash": target_hash}
+        existing = found.get(p["index"])
+        target_hash = existing["target_hash"] if existing is not None else paragraph_hash(p["text"])
+        base = kept if kept["source_hash"] else MANUAL
+        origin = "confirmed" if base["origin"] == "confirmed" and base["target_hash"] == target_hash else "manual"
+        found[p["index"]] = {**base, "origin": origin, "target_index": p["index"], "target_hash": target_hash}
     return list(found.values())
 
 
+def _held_by(
+    entries: Sequence[Mapping[str, Any]], target: str, lines: Sequence[Line],
+) -> list[dict[str, Any] | None]:
+    by_idx = {e["target_index"]: dict(e) for e in entries}
+    named = [by_idx.get(p["index"]) if p is not None else None for p in holding(_paragraphs(target), lines)]
+    told = {
+        id(e) for e, line in zip(named, lines)
+        if e and not e["source_hash"] and line.by != "machine"
+    }
+    return [None if e is not None and line.by == "machine" and id(e) in told else e for e, line in zip(named, lines)]
+
+
 def listed_protection(
-    entries: Sequence[dict[str, Any]], state: Mapping[str, Any] | None, source: str, target: str,
-) -> list[dict[str, Any]]:
-    """When over 512 entries, omit manual ones ``state`` already recovers as edited."""
+    entries: Sequence[dict[str, Any]], state: dict | None, source: str, target: str,
+) -> tuple[list[dict[str, Any]], dict | None]:
+    """When over 512 entries, omit excess (manual first, then confirmed) and
+    clear machine baselines in ``state`` for any omitted machine-exact lines."""
     over = len(entries) - MAX_PROTECTED_PARAGRAPHS
     if over <= 0 or state is None:
-        return list(entries)
+        return list(entries), state
     reopened = decode(state, source, target)
     if reopened is None:
-        return list(entries)
-    edited = [line for line in target_lines(reopened[0]) if line.by == "edited"]
-    told = {p["index"] for p in holding(_paragraphs(target), edited) if p is not None}
-    out = []
-    for entry in entries:
-        if entry["origin"] == "manual" and entry["target_index"] in told and over > 0:
-            over -= 1
-            continue
-        out.append(entry)
-    return out
+        return list(entries), state
+    ordered = sorted(entries, key=lambda e: e["origin"] == "confirmed")
+    left_ids = {id(e) for e in ordered[:over]}
+    left = [e for e in entries if id(e) in left_ids]
+    lines = target_lines(reopened[0])
+    held = _held_by(left, target, lines)
+    machine_dropped = [line for line, entry in zip(lines, held) if entry is not None and line.by == "machine"]
+    return [e for e in entries if id(e) not in left_ids], written_by_hand(state, machine_dropped)
 
 
-def open_protection(doc: Document, entries: Sequence[Mapping[str, Any]]) -> Document:
-    """Stamp an opened/restored document with its file's protection entries."""
-    lines = target_lines(doc)
-    by_idx = {e["target_index"]: dict(e) for e in entries}
-    named = [by_idx.get(p["index"]) if p is not None else None for p in holding(_paragraphs(doc.target), lines)]
-    told = {id(e) for e, line in zip(named, lines) if e and e.get("origin") == "manual" and line.by != "machine"}
-    full = len(entries) == MAX_PROTECTED_PARAGRAPHS
-
-    def choose(line: Line, idx: int) -> Any:
-        entry = named[idx]
-        if entry is not None and not (line.by == "machine" and id(entry) in told):
-            return entry
-        return KEEP if line.by == "edited" and full else None
-
-    return stand(doc, choose)
+def open_protection(
+    doc: Document, entries: Sequence[Mapping[str, Any]], *, stated: bool = False,
+) -> Document:
+    """Stamp an opened/restored document with its file's protection entries.
+    A full 512-entry list beside a translation_state protects every non-machine line."""
+    held = _held_by(entries, doc.target, target_lines(doc))
+    full = stated and len(entries) == MAX_PROTECTED_PARAGRAPHS
+    return stand(
+        doc,
+        lambda line, idx: held[idx] if held[idx] is not None else (MANUAL if full and line.by != "machine" else None),
+    )
 
 
-def same_protection(before: Document, after: Document, envelope: Any) -> Document:
-    """Keep every line's protection unchanged across unify / find-replace / semantic accept."""
-    held = {line: (line.stood.kept if line.stood is not None else _MANUAL)
-            for line in protected_lines(before, envelope)}
+def same_protection(before: Document, after: Document, protecting: bool) -> Document:
+    """Keep every line's protection unchanged across unify / find-replace / alignments."""
+    held = {line: (line.stood.kept if line.stood is not None else MANUAL)
+            for line in protected_lines(before, protecting)}
     old_lines = target_lines(before)
     if len(old_lines) != len(target_lines(after)):
         return after

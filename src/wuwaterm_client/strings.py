@@ -205,6 +205,9 @@ MANUSCRIPT_SAVE_COMPATIBLE_COPY_V5 = "v5 及更早兼容副本（不含骨架与
 MANUSCRIPT_SAVE_COMPATIBLE_COPY_FILTER = "WuwaTerm 稿件 (*.wuwaterm *.json);;所有文件 (*)"
 MANUSCRIPT_SAVE_COMPATIBLE_COPY_DONE = "已另存兼容副本（{format}）：{path}；当前稿件的保存状态不变。"
 MANUSCRIPT_SAVE_COMPATIBLE_COPY_FAILED = "无法另存兼容副本：{reason}"
+MANUSCRIPT_SAVE_COMPATIBLE_COPY_V6_TOO_MANY_PROTECTED = (
+    "受保护段落超过 512 段，v6 兼容副本存不下；请改选「v5 及更早兼容副本」（不含骨架与保护段），或直接保存为当前 v8 稿件。"
+)
 MANUSCRIPT_SAVE_COMPATIBLE_COPY_OVER_MANUSCRIPT = "不能把兼容副本写到当前打开的稿件文件，请换一个文件名。"
 RECOVERY_DROPPED_CONFLICTS_NOTE = "（自动恢复时已移除 {count} 条位置冲突的历史选择以保全当前正文。）"
 CREDENTIAL_NEEDS_SERVER_MESSAGE = "尚未配置服务器地址，请先在设置中填写服务器地址，再保存设备令牌。"

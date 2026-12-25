@@ -140,7 +140,7 @@ def test_nothing_is_offered_for_a_rewritten_line_whose_translation_was_added_to_
 
 
 def _confirm_for_test(doc: Document, step: dict, direction: str) -> Document:
-    doc = standing(doc, None)
+    doc = standing(doc, False)
     lines = target_lines(doc)
     paras = holding(_paragraphs(doc.target), lines)
     confirmed = holding([step], lines)
@@ -169,7 +169,7 @@ def test_target_lines_contract(case):
     doc = (
         Document.seed(case["source"], case["target"], units)
         if units
-        else open_protection(Document.reopen(case["source"], case["target"]), [])
+        else Document.reopen(case["source"], case["target"])
     )
     direction = "en"
     undo: list[tuple[Document, str]] = []
@@ -181,14 +181,14 @@ def test_target_lines_contract(case):
         elif op == "machine":
             undo.append((doc, direction))
             sent = doc.source
-            doc = mark(plan(standing(doc, None)), sent)
+            doc = mark(plan(standing(doc, False)), sent)
         elif op == "land":
             undo.append((doc, direction))
             doc = land(doc, sent, sent, step["start"], step["end"], step["text"])
             assert doc is not None
         elif op == "retranslate":
             undo.append((doc, direction))
-            doc = replace_pair(standing(doc, None), step["a"], step["b"], step["x"], step["y"], step["text"])
+            doc = replace_pair(standing(doc, False), step["a"], step["b"], step["x"], step["y"], step["text"])
         elif op == "realign":
             undo.append((doc, direction))
             doc = realign(doc, step["alignments"])
@@ -199,14 +199,14 @@ def test_target_lines_contract(case):
             undo.append((doc, direction))
             direction = "zh" if direction == "en" else "en"
         elif op == "open":
-            entries = paragraph_protection_of(doc, None)
+            entries = paragraph_protection_of(doc, False)
             if step.get("without_state"):
                 doc = Document.reopen(doc.source, doc.target)
             else:
                 reloaded = decode(encode(doc, True, draft=False), doc.source, doc.target)
                 assert reloaded is not None
                 doc = reloaded[0]
-            doc = open_protection(doc, entries)
+            doc = open_protection(doc, entries, stated=not step.get("without_state"))
         else:
             undo.append((doc, direction))
             prev = doc
@@ -216,11 +216,11 @@ def test_target_lines_contract(case):
                 for c in sc:
                     doc = replaced(doc, side, c["start"], c["end"], c["text"])
             if op == "unify":
-                doc = same_protection(prev, doc, None)
+                doc = same_protection(prev, doc, False)
         consistent(doc)
     held = {
         ln: (ln.stood.kept["origin"] if ln.stood and isinstance(ln.stood.kept, dict) else "manual")
-        for ln in protected_lines(doc, None)
+        for ln in protected_lines(doc, False)
     }
     got = [[doc.target[ln.start:ln.end], ln.by, held.get(ln)] for ln in target_lines(doc)]
     assert got == case["expected"]

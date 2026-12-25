@@ -3121,19 +3121,11 @@ def test_consistency_propagation_receives_protected_paragraphs(qapp, monkeypatch
 def test_a_whole_single_paragraph_replacement_keeps_protection_as_manual(qapp) -> None:
     """Selecting all of one paragraph and rewriting it is a human edit: it
     downgrades the entry, it does not clear protection."""
-    from wuwaterm_client.document.ownership import Document
-    from wuwaterm_client.document.protection import open_protection, paragraph_protection_of
+    from wuwaterm_client.document.protection import paragraph_protection_of
 
     view = ManuscriptView(ApiClient(None))
     original = _protection(0, "Jinhsi", origin="confirmed", source_hash="c" * 64, direction="en-zh")
     install(view, "S0", "Jinhsi", paragraph_protection=[original])
-    view._controller.edits.read_ownership(
-        open_protection(
-            Document.seed("S0", "Jinhsi", [dict(start=0, end=2, left=0, right=6, drafted=True)]),
-            [original],
-        ),
-        False,
-    )
     assert view._current_protected_segments() == {0}
     view._apply_edit({**view._draft_snapshot(), "target": "Rover"},
                      edits=[("target", 0, len("Jinhsi"), len("Rover"))])
