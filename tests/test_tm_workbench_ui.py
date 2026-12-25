@@ -3761,7 +3761,7 @@ def test_large_document_adopt_lands_in_place_and_context_matches_before_and_afte
         view.close()
 
 
-@pytest.mark.parametrize("case", ["1a", "1b", "2a", "2b", "3a", "3b", "4"])
+@pytest.mark.parametrize("case", ["1a", "1b", "2a", "2b", "3a", "3b", "4", "5", "5b", "6"])
 def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qapp, memory) -> None:
     """Live-ownership grouping, READY criteria, positional locate, and window parity."""
     from wuwaterm_client import manuscript
@@ -3785,7 +3785,7 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
             {"start": 16, "end": 18, "left": 8, "right": 10},
         ])
         got = [(p.index, p.status, src[p.source.start:p.source.end], tgt[p.target.start:p.target.end])
-               for p in es._memory_pairs(doc, None)]
+               for p in store_for(doc).memory_pairs()]
         assert got == [(0, "ready", "A1\n\nA2", "TA"), (2, "ready", "B1\n\nB2", "TB"), (4, "ready", "C1", "TC")]
     elif case == "1b":
         src = "\n\n".join(f"P{i}" for i in range(9))
@@ -3831,7 +3831,7 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
             doc = ow.edit(ow.Document.reopen("Hello.\n\nBye.", "你好。\n\n再见。"), "source", 6, 6, "\nWorld.")
         else:
             doc = ow.edit(ow.Document.reopen("Hello.\nWorld.\n\nBye.", "你好。\n世界。\n\n再见。"), "target", 3, 7, "")
-        assert [(p.index, p.status) for p in es._memory_pairs(doc, None)] == [
+        assert [(p.index, p.status) for p in store_for(doc).memory_pairs()] == [
             (0, "needs_manual_split"), (1, "ready")
         ]
         view = ManuscriptView(ApiClient(None), translation_memory=memory)
@@ -3871,3 +3871,48 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
         st.memory_pairs()
         hot = st.active_memory_context("target", run0_end)
         assert cold == hot and cold[0].index == 133
+    elif case in ("5", "5b"):
+        # Foreign text stands inside the bounding range of a non-ready group: adopting must not drop it.
+        if case == "5":
+            src, tgt = "P0\n\nP1\n\nP2", "T0a\nT0b\n\nT1\n\nT2"
+            doc = ow.Document.seed(src, tgt, [
+                {"start": 0, "end": 2, "left": 0, "right": 7},
+                {"start": 4, "end": 6, "left": 9, "right": 11},
+                {"start": 8, "end": 10, "left": 13, "right": 15},
+            ])
+            doc = ow.edit(doc, "target", 4, 8, "")
+            doc = ow.edit(doc, "target", doc.target.index("T2"), doc.target.index("T2"), "T0b\n")
+            memory.add("P0", "MEM0", "en", origin="human_confirmed")
+        else:
+            # Non-contiguous source AND target spans around an unrelated ready segment P1 -> T1.
+            doc = ow.Document.seed("P0 P2", "T0\n\nT2", [{"start": 0, "end": 5, "left": 0, "right": 6}])
+            doc = ow.edit(doc, "source", 2, 3, "\n\nP1\n\n")
+            doc = ow.replace_pair(doc, 4, 6, 3, 3, "T1\n\n")
+            memory.add(doc.source, "MEM0", "en", origin="human_confirmed")
+        view = ManuscriptView(ApiClient(None), translation_memory=memory)
+        try:
+            wf = manuscript.empty_workfile()
+            wf.update(source=doc.source, target=doc.target, direction="en")
+            view._replace_document(wf, None)
+            view._controller.edits.ownership = doc
+            view._controller.edits.inferred = False
+            view.source_edit.set_raw_cursor_offset(1)
+            view._caret_side = "source"
+            view._follow_caret()
+            view._refresh_tm_panel()
+            pair = view._active_segment_pair()
+            assert "T1" in doc.target[pair.target.start:pair.target.end]
+            view._apply_tm_match(view.tm_panel.matches[0])
+            assert view._payload["target"] == doc.target
+            assert view.status_label.text() == strings.TM_PANEL_APPLY_NO_SEGMENT
+        finally:
+            view.close()
+    elif case == "6":
+        # P2 and what was typed for it are not paired yet: P0 and P1 stay confirmable, P2 is not filled over it.
+        doc = ow.edit(ow.Document.reopen("P0\n\nP1", "T0\n\nT1"), "source", 6, 6, "\n\nP2")
+        doc = ow.edit(doc, "target", 6, 6, "\n\nT2")
+        assert ow.unpaired(doc)
+        st = store_for(doc)
+        cold = st.active_memory_context("source", 1)
+        assert [p.status for p in st.memory_pairs()] == ["ready", "ready", "needs_manual_split", "unpaired_target"]
+        assert cold == st.active_memory_context("source", 1)
