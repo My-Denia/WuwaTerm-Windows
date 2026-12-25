@@ -20,6 +20,8 @@ _ICON_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 # These familiar names were renamed in the pinned Lucide source. Keep the
 # upstream SVGs unmodified and resolve callers to their current filenames.
 _ALIASES = {"history": "rotate-ccw-clock", "waves": "waves-horizontal"}
+_SVG_CACHE: dict[tuple[tuple[object, ...], str], bytes | None] = {}
+_ICON_CACHE: dict[tuple[tuple[object, ...], str, str | None], QIcon] = {}
 
 
 class _ThemedIconEngine(QIconEngine):
@@ -84,13 +86,27 @@ def icon(name: str, color: str | None = None) -> QIcon:
     if not isinstance(name, str) or _ICON_NAME.fullmatch(name) is None:
         return QIcon()
     name = _ALIASES.get(name, name)
-    path = theme.resource_path(f"icons/{name}.svg")
-    if path is None:
+    roots = tuple(theme._resource_roots())
+    cache_key = (roots, name, color)
+    cached = _ICON_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    svg_key = (roots, name)
+    if svg_key in _SVG_CACHE:
+        source = _SVG_CACHE[svg_key]
+    else:
+        path = theme.resource_path(f"icons/{name}.svg")
+        source = None
+        if path is not None:
+            try:
+                raw = path.read_bytes()
+            except OSError:
+                raw = None
+            if raw is not None and QSvgRenderer(raw).isValid():
+                source = raw
+        _SVG_CACHE[svg_key] = source
+    if source is None:
         return QIcon()
-    try:
-        source = path.read_bytes()
-    except OSError:
-        return QIcon()
-    if not QSvgRenderer(source).isValid():
-        return QIcon()
-    return QIcon(_ThemedIconEngine(source, color))
+    built = QIcon(_ThemedIconEngine(source, color))
+    _ICON_CACHE[cache_key] = built
+    return built

@@ -97,7 +97,28 @@ def _keyset(lists):
 
 def _keys(parts):
     """The owners found on one side."""
-    return set().union(*{id(keys): keys for keys in (run.keys for run in parts.runs)}.values())
+    if parts._keys is None:
+        parts._keys = frozenset().union(*{id(keys): keys for keys in (run.keys for run in parts.runs)}.values())
+    return parts._keys
+
+
+def _multi(parts):
+    """Owners appearing in more than one block of ``parts``."""
+    if parts._multi is None:
+        runs = parts.runs
+        all_keys = _keys(parts)
+        if sum(len(run.keys) for run in runs) == len(all_keys):
+            parts._multi = frozenset()
+        else:
+            seen, multi = set(), set()
+            for run in runs:
+                rk = run.keys
+                if rk:
+                    if not seen.isdisjoint(rk):
+                        multi.update(seen & rk)
+                    seen.update(rk)
+            parts._multi = frozenset(multi)
+    return parts._multi
 
 
 class _Cuts:
@@ -178,12 +199,12 @@ _NEAR = 64  # pieces on either side of a splice that reach the next line
 
 class _Run:
     """An immutable block of pieces, caching what whole-document passes ask of it."""
-    __slots__ = ("items", "size", "_keys", "_loose", "_ranges", "_encoded")
+    __slots__ = ("items", "size", "_keys", "_loose", "_ranges", "_encoded", "_suspect")
 
     def __init__(self, items):
         self.items = items
         self.size = sum(len(p.text) for p in items)
-        self._keys = self._loose = self._ranges = self._encoded = None
+        self._keys = self._loose = self._ranges = self._encoded = self._suspect = None
 
     @property
     def keys(self):
@@ -217,15 +238,43 @@ class _Run:
             self._ranges = found, broken
         return self._ranges
 
+    @property
+    def suspect(self):
+        """Owners in this block that are not a single, unshared range matching
+        ``owner.source`` inside this block."""
+        if self._suspect is None:
+            ranges, _ = self.ranges
+            seen, bad, seen_lists = set(), set(), set()
+            text = "".join(p.text for p in self.items)
+            for a, b, p, _ in ranges:
+                owners = p.owners
+                if not owners:
+                    continue
+                if len(owners) == 1:
+                    k = owners[0]
+                    if k in seen:
+                        bad.add(k)
+                    else:
+                        seen.add(k)
+                        if b - a != len(k.source) or not text.startswith(k.source, a):
+                            bad.add(k)
+                elif id(owners) not in seen_lists:
+                    seen_lists.add(id(owners))
+                    bad.update(owners)
+                    seen.update(owners)
+            self._suspect = frozenset(bad)
+        return self._suspect
+
 
 class Parts:
     """Pieces kept in blocks: an edit rebuilds the blocks it touches and shares the rest."""
-    __slots__ = ("runs", "size", "changed")
+    __slots__ = ("runs", "size", "changed", "_keys", "_multi")
 
     def __init__(self, runs=()):
         self.runs = runs
         self.size = sum([run.size for run in runs])
         self.changed = None  # of the source side, once untranslated() has read it
+        self._keys = self._multi = None
 
     @classmethod
     def of(cls, items):
@@ -443,7 +492,7 @@ def _recover(doc, side):
         return doc
     cuts = _Cuts(doc, side)
     kept = cuts.count  # what follows is rebuilt each time, never remembered
-    seen = _keys(parts)
+    seen = set(_keys(parts))
     known = {(value, key) for value, pieces in cuts.held.values()
              for owners in _owner_lists(pieces) for key in owners}
     spelled = []
@@ -687,17 +736,54 @@ def _changed(doc, translated):
     """(a, b, owners) of each stretch of source that no longer says what its
     translation was written from, in order. Owners whose text interleaves or is
     shared are one stretch. ``translated``: the owners found on the target."""
-    lists, held, spans = {}, None, None  # id(owner list) -> (owners, its stretches)
-    for a, b, p in _ranges(doc.src):
-        if p.owners is not held:
-            held = p.owners
-            spans = lists.setdefault(id(held), (held, []))[1] if held else None
+    runs = doc.src.runs
+    candidates = set(_multi(doc.src))
+    for run in runs:
+        if run.suspect:
+            candidates.update(run.suspect)
+    candidates &= translated
+    if not candidates:
+        return []
+    lists, last_owners, spans = {}, None, None  # id(owner list) -> (owners, its stretches)
+    pos, held, broken = 0, None, False
+
+    def record(a, b, p):
+        nonlocal last_owners, spans
+        if p.owners is not last_owners:
+            last_owners = p.owners
+            spans = lists.setdefault(id(last_owners), (last_owners, []))[1] if last_owners else None
         if spans is not None:
             spans.append((a, b))
+
+    for run in runs:
+        if candidates.isdisjoint(run.keys):
+            if held is not None:
+                ranges, trailing = run.ranges
+                if ranges or trailing:
+                    record(*held)
+                    held = None
+                    broken = True
+            else:
+                broken = True
+            pos += run.size
+            continue
+        ranges, trailing = run.ranges
+        for a, b, p, after_break in ranges:
+            if held and not broken and not after_break and _same(held[2], p):
+                held = (held[0], pos + b, p)
+            else:
+                if held:
+                    record(*held)
+                held = (pos + a, pos + b, p)
+            broken = False
+        broken = broken or trailing
+        pos += run.size
+    if held:
+        record(*held)
     s, found = doc.source, {}  # owner -> the lists it is on
     for owners, stretches in lists.values():
         for k in owners:
-            if k in translated:
+            if k in candidates:
                 found.setdefault(k, []).append(stretches)
     read, groups, odd = {}, [], set()
     for k, on in found.items():
@@ -732,7 +818,35 @@ def _changed(doc, translated):
             joined[-1][2].append(k)
         else:
             joined.append([a, b, [k]])
-    return [(a, b, keys) for a, b, keys in joined
+    odd_joined = [entry for entry in joined if not odd.isdisjoint(entry[2])]
+    starts = [entry[0] for entry in odd_joined]
+    ends = [entry[1] for entry in odd_joined]
+    extra = []
+    pos = 0
+    for run in runs:
+        run_end = pos + run.size
+        if bisect_right(ends, pos) < bisect_left(starts, run_end):
+            ranges, _ = run.ranges
+            for a, b, p, _ in ranges:
+                if len(p.owners) == 1:
+                    k = p.owners[0]
+                    if k in translated and k not in candidates:
+                        ga, gb = pos + a, pos + b
+                        if bisect_right(ends, ga) < bisect_left(starts, gb):
+                            extra.append((ga, gb, k))
+        pos = run_end
+    if extra:
+        keep_keys = {k for _, _, ks in odd_joined for k in ks}
+        combined = [g for g in groups if g[2] in keep_keys]
+        combined.extend(extra)
+        odd_joined = []
+        for a, b, k in sorted(combined, key=itemgetter(0, 1)):
+            if odd_joined and a < odd_joined[-1][1]:
+                odd_joined[-1][1] = max(odd_joined[-1][1], b)
+                odd_joined[-1][2].append(k)
+            else:
+                odd_joined.append([a, b, [k]])
+    return [(a, b, keys) for a, b, keys in odd_joined
             # Several run onto one line still say, in order, what each said; one
             # whose words a saved file could not quote says nothing to compare.
             if not odd.isdisjoint(keys)
@@ -747,12 +861,12 @@ def _drafted(owners):
 def _replaceable(doc, changed):
     """(a, b, owners, (x, y)) for those of ``changed`` whose translation still is
     what a model wrote: only there may a new one be written over it."""
-    if not changed:
+    drafted = [(a, b, owners) for a, b, owners in changed if _drafted(owners)]
+    if not drafted:
         return []
-    spans = translations_of(doc, [(a, b) for a, b, _ in changed])
-    return [(a, b, owners, span) for (a, b, owners), span in zip(changed, spans)
-            if span and _drafted(owners)
-            and _words(doc.target[slice(*span)]) == "".join(_words(k.baseline) for k in owners)]
+    spans = translations_of(doc, [(a, b) for a, b, _ in drafted])
+    return [(a, b, owners, span) for (a, b, owners), span in zip(drafted, spans)
+            if span and _words(doc.target[slice(*span)]) == "".join(_words(k.baseline) for k in owners)]
 
 
 def _gather(spans, more):

@@ -3445,7 +3445,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if outcome.semantic_cleared:
             self.status_label.setText(strings.MANUSCRIPT_SEMANTIC_DIRECTION_CHANGED)
         if outcome.review_inputs_changed:
-            self._invalidate_report()
+            self._invalidate_report(update_controls=False)
         notice = self._alignment_notice_text(outcome)
         if notice:
             self.status_label.setText(notice)
@@ -3731,7 +3731,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return True
         return False
 
-    def _invalidate_report(self) -> None:
+    def _invalidate_report(self, *, update_controls: bool = True) -> None:
         previous = self._review_state
         self._cancel_pending()
         current_index = self.current_finding_index()
@@ -3762,7 +3762,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._set_review_state(state)
         self.source_edit.setExtraSelections([])
         self.target_edit.setExtraSelections([])
-        self._update_controls()
+        if update_controls:
+            self._update_controls()
 
     def set_api_client(self, api_client) -> None:
         """Replace the active client across controller, runners and knowledge panel."""
@@ -4698,7 +4699,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 protected_segments=protected,
             )
         self._consistency_scan = scan
-        snapshot = self._current_consistency_snapshot()
+        snapshot = self._current_consistency_snapshot() if scan.issues else None
         if hasattr(self, "consistency_overview"):
             self.consistency_overview.setText(
                 strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=len(scan.issues))

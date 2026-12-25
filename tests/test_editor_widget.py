@@ -12,13 +12,13 @@ from __future__ import annotations
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QInputMethodEvent
+from PySide6.QtGui import QInputMethodEvent, QKeyEvent, QTextCharFormat
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.manuscript import empty_workfile
-from wuwaterm_client.ui.editor_widget import LosslessEditor
+from wuwaterm_client.ui.editor_widget import LosslessEditor, _is_safe_bmp
 from wuwaterm_client.ui.manuscript_view import ManuscriptView
 
 # One sample per character and position: leading, interior and trailing, because
@@ -104,3 +104,42 @@ def test_undoing_a_deletion_that_started_with_a_byte_order_mark_keeps_screen_and
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
+
+
+def test_fast_bmp_typing_backspace_and_fallback_stay_exact(qapp) -> None:
+    """Fast BMP edit path handles typing/backspace without toPlainText and falls back on astral/CRLF."""
+    editor = LosslessEditor()
+    editor.set_raw_text("第一段。\n\n第二段。")
+    assert editor._safe_bmp
+    cur = editor.textCursor()
+    cur.setPosition(3)
+    editor.setTextCursor(cur)
+    editor.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, 0, Qt.KeyboardModifier.NoModifier, "新"))
+    assert editor.raw_text() == editor.toPlainText() == "第一段新。\n\n第二段。"
+    assert editor.last_edit == (3, 3, 1)
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+    assert editor.raw_text() == editor.toPlainText() == "第一段。\n\n第二段。"
+    assert editor.last_edit == (3, 4, 0)
+    # Astral emoji drops out of BMP fast path and recovers once removed.
+    editor.insertPlainText("😀")
+    assert not editor._safe_bmp
+    assert editor.raw_text() == editor.toPlainText() == "第一段😀。\n\n第二段。"
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+    assert editor._safe_bmp
+    assert editor.raw_text() == editor.toPlainText() == "第一段。\n\n第二段。"
+    # CR is display-mapped to LF and must not pass _is_safe_bmp.
+    assert not _is_safe_bmp("a\rb") and not _is_safe_bmp("a\r\nb")
+    # Format-only changes or replacing text with itself must not emit rawChanged or alter last_edit.
+    editor.set_raw_text("hello world")
+    editor.last_edit = None
+    fired: list[int] = []
+    editor.rawChanged.connect(lambda: fired.append(1))
+    sel = editor.textCursor()
+    sel.setPosition(0)
+    sel.setPosition(5, sel.MoveMode.KeepAnchor)
+    fmt = QTextCharFormat()
+    fmt.setFontItalic(True)
+    sel.mergeCharFormat(fmt)
+    assert fired == [] and editor.last_edit is None
+    sel.insertText("hello")
+    assert fired == [] and editor.last_edit is None

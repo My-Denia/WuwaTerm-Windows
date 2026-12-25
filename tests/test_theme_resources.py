@@ -365,3 +365,30 @@ def test_the_theme_and_the_configuration_agree_on_the_three_values() -> None:
         theme.SCHEME_DARK,
     )
     assert config.DEFAULT_APPEARANCE == theme.SCHEME_SYSTEM
+
+
+def test_icon_cache_avoids_repeated_disk_probes_and_respects_resource_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QApplication
+    from wuwaterm_client.ui import icons
+
+    QApplication.instance() or QApplication([])
+    icons._ICON_CACHE.clear()
+    icons._SVG_CACHE.clear()
+    calls: list[str] = []
+    real_resource_path = theme.resource_path
+
+    def counting_resource_path(name: str):
+        calls.append(name)
+        return real_resource_path(name)
+
+    monkeypatch.setattr(theme, "resource_path", counting_resource_path)
+    first = icons.icon("chevron-right")
+    second = icons.icon("chevron-right")
+    colored = icons.icon("chevron-right", "accent-fg")
+    assert not first.isNull() and first is second and not colored.isNull()
+    assert calls == ["icons/chevron-right.svg"]
+
+    monkeypatch.setattr(theme, "_resource_roots", lambda: [tmp_path / "absent"])
+    assert icons.icon("chevron-right").isNull()

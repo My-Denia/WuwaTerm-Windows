@@ -92,6 +92,15 @@ def _scalar_boundary(text: str, position: int) -> int | None:
     return len(text) if units == position else None
 
 
+def _is_safe_bmp(text: str) -> bool:
+    """Ordinary BMP text: identity-mapped by Qt (UTF-16 == scalar == raw)."""
+    return not text or (
+        _NEEDS_DISPLAY_MAP.search(text) is None
+        and _FAST_SAFE_CHARS.match(text) is not None
+        and _ASTRAL.search(text) is None
+    )
+
+
 def _astral_indexes(text: str) -> list[int]:
     """Scalar indexes of the characters UTF-16 stores as two units."""
     return [match.start() for match in _ASTRAL.finditer(text)]
@@ -169,6 +178,7 @@ class LosslessEditor(QPlainTextEdit):
         self._raw = ""
         self._shown = ""
         self._bounds: Sequence[int] = range(1)
+        self._safe_bmp = True
         self._setting = False
         self._pending: str | None = None
         self._pending_range: tuple[int, int] | None = None
@@ -248,6 +258,7 @@ class LosslessEditor(QPlainTextEdit):
             if self.toPlainText() != shown:
                 raise ValueError("text cannot be represented by Qt")
             self._raw, self._shown, self._bounds = raw, shown, bounds
+            self._safe_bmp = isinstance(bounds, range) and _is_safe_bmp(raw)
         finally:
             self._setting = False
 
@@ -559,10 +570,65 @@ class LosslessEditor(QPlainTextEdit):
             self._ime_view = None
             self.compositionChanged.emit()
 
+    def _slice_document(self, position: int, added: int) -> str:
+        if added <= 0:
+            return ""
+        cur = QTextCursor(self.document())
+        cur.setPosition(position)
+        cur.setPosition(position + added, QTextCursor.MoveMode.KeepAnchor)
+        return cur.selectedText().replace("\u2029", "\n")
+
     def _content_changed(self, position: int, removed: int, added: int) -> None:
         if self._setting or self._ignore_ime_changes:
             return
-        old, new = self._shown, self.toPlainText()
+        old = self._shown
+        if self._safe_bmp and 0 <= position <= position + removed <= len(old):
+            doc_len = self.document().characterCount() - 1
+            if doc_len == len(old) - removed + added:
+                pending, prange = self._pending, self._pending_range
+                if pending is not None and prange is not None:
+                    p_start, p_end = prange
+                    if (
+                        position == p_start
+                        and removed == p_end - p_start
+                        and added == len(pending)
+                        and _is_safe_bmp(pending)
+                        and self._slice_document(position, added) == pending
+                    ):
+                        raw = old[:p_start] + pending + old[p_end:]
+                        self.last_edit = (p_start, p_end, added)
+                        self.last_edit_view = self._pending_view
+                        self._raw = self._shown = raw
+                        self._bounds = range(len(raw) + 1)
+                        self._pending = None
+                        self._pending_range = None
+                        self.rawChanged.emit()
+                        return
+                    if pending in ("\x08", "\x7f") and added == 0 and removed > 0:
+                        raw = old[:position] + old[position + removed :]
+                        self.last_edit = (position, position + removed, 0)
+                        self.last_edit_view = self._pending_view
+                        self._raw = self._shown = raw
+                        self._bounds = range(len(raw) + 1)
+                        self._pending = None
+                        self._pending_range = None
+                        self.rawChanged.emit()
+                        return
+                elif pending is None and added <= 4096:
+                    if removed == 0 and added == 0:
+                        return
+                    actual = self._slice_document(position, added)
+                    if actual == old[position : position + removed]:
+                        return
+                    if _is_safe_bmp(actual):
+                        raw = old[:position] + actual + old[position + removed :]
+                        self.last_edit = (position, position + removed, added)
+                        self.last_edit_view = self._pending_view
+                        self._raw = self._shown = raw
+                        self._bounds = range(len(raw) + 1)
+                        self.rawChanged.emit()
+                        return
+        new = self.toPlainText()
         if self._pending is not None and self._pending_range is not None:
             left = _scalar_boundary(old, self._pending_range[0])
             right = _scalar_boundary(old, self._pending_range[1])
@@ -583,6 +649,7 @@ class LosslessEditor(QPlainTextEdit):
                     self.last_edit = (raw_left, raw_right, len(raw) - len(self._raw) + raw_right - raw_left)
                     self.last_edit_view = self._pending_view
                     self._raw, self._shown, self._bounds = raw, shown, bounds
+                    self._safe_bmp = isinstance(bounds, range) and _is_safe_bmp(raw)
                     self._pending = None
                     self._pending_range = None
                     self.rawChanged.emit()
@@ -640,6 +707,7 @@ class LosslessEditor(QPlainTextEdit):
                 self.last_edit = (old_start, old_end, len(raw) - len(self._raw) + old_end - old_start)
                 self.last_edit_view = self._pending_view
                 self._raw, self._shown, self._bounds = raw, shown, bounds
+                self._safe_bmp = isinstance(bounds, range) and _is_safe_bmp(raw)
                 self.rawChanged.emit()
                 return
         saved_view = dict(self._pending_view) if self._pending_view is not None else None
