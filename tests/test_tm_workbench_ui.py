@@ -659,17 +659,20 @@ def test_a_segment_longer_than_the_memory_holds_is_not_a_broken_file(qapp, memor
         assert view.tm_panel.notice_label.text() == strings.TM_PANEL_SOURCE_TOO_LONG.format(
             length=limit + 1, max=limit)
         assert strings.TM_PANEL_UNUSABLE.split("{")[0] not in view.tm_panel.notice_label.text()
-        assert view.tm_panel.confirm_button.isEnabled() is False
+        assert view.tm_panel.confirm_button.isEnabled() is True
         # The check still runs: it skips this segment and says so.
         assert view.tm_panel.check_button.isEnabled() is True
         view._check_memory_reuse()
         assert view.tm_panel.summary.skipped == 1
         assert strings.TM_PANEL_UNUSABLE.split("{")[0] not in view.status_label.text()
-        # Confirming is refused in the workbench's words, not the file's.
+        # Confirming still protects a recognized long paragraph, without writing to TM.
+        from wuwaterm_client.document.protection import paragraph_protection_of
+
         view._confirm_segment_to_memory()
-        assert view.status_label.text() == strings.TM_PANEL_CONFIRM_TOO_LONG.format(
-            length=limit + 1, max=limit)
+        assert view.status_label.text() == strings.TM_PANEL_CONFIRMED_PROTECTED_ONLY.format(max=limit)
         assert len(memory) == 1
+        prot = paragraph_protection_of(view._controller.edits.ownership, view._controller.edits.protecting())
+        assert [(p["target_index"], p["origin"]) for p in prot] == [(0, "confirmed")]
     finally:
         view.close()
 
@@ -3614,3 +3617,84 @@ def test_foreground_waiting_on_capabilities_gets_fresh_seq_for_dictionary_and_wi
             window.close()
 
     asyncio.run(scenario())
+
+
+def test_confirm_uses_ownership_pairing_across_splits_mismatches_and_single_newline_docs(qapp, memory) -> None:
+    """Confirming follows ownership rather than review-chunk indexes or blank-line-only cuts."""
+    from wuwaterm_client import manuscript
+    from wuwaterm_client.document import ownership as ow
+    from wuwaterm_client.document.protection import paragraph_protection_of, protected_lines
+    from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS
+
+    def translated_doc(src: str, tgt: str) -> ow.Document:
+        doc = ow.mark(ow.plan(ow.Document.reopen(src, "", None)), 1)
+        for (sa, sb), (ta, tb) in zip(ow._paragraphs(src), ow._paragraphs(tgt)):
+            doc = ow.land(doc, 1, src, sa, sb, tgt[ta:tb])
+        return doc
+
+    def load_with_doc(view: ManuscriptView, doc: ow.Document) -> None:
+        wf = manuscript.empty_workfile()
+        wf.update(source=doc.source, target=doc.target, direction="en")
+        view._replace_document(wf, None)
+        view._controller.edits.ownership = doc
+        view._controller.edits.inferred = False
+
+    def prot_indices(view: ManuscriptView) -> list[int]:
+        return [
+            p["target_index"]
+            for p in paragraph_protection_of(
+                view._controller.edits.ownership,
+                view._controller.edits.protecting(),
+            )
+        ]
+
+    # 1. Long first paragraph (>1800 chars) + short second paragraph with Segments tab open:
+    #    caret at end of para 1 must confirm & protect para 1, never drift to para 2.
+    long_p1 = "鸣潮" * 951  # 1,902 chars
+    short_p2 = "短句二。"
+    src_long = f"{long_p1}\n\n{short_p2}"
+    tgt_long = f"{'Wuwa ' * 380}end\n\nShort two."
+    view = ManuscriptView(ApiClient(None), translation_memory=memory)
+    try:
+        load_with_doc(view, translated_doc(src_long, tgt_long))
+        view._show_track(TRACK_SEGMENTS)
+        view.target_edit.setFocus()
+        view.target_edit.set_raw_cursor_offset(len(tgt_long.split("\n\n")[0]))
+        view._caret_side = "target"
+        view._follow_caret()
+        view._confirm_segment_to_memory()
+        assert prot_indices(view) == [0]
+        assert any(e.source_text == long_p1 for e in memory.entries())
+        assert not any(e.source_text == short_p2 for e in memory.entries())
+
+        # 2. Delete para 2 + split para 4 so source/target counts coincide (4 vs 4):
+        #    confirming para 4 must store its own ownership pair and lock both halves, not para 3.
+        src4 = "甲一\n\n甲二\n\n甲三\n\n甲四"
+        tgt4 = "T1\n\nT2\n\nT3\n\nT4a, T4b"
+        doc4 = translated_doc(src4, tgt4)
+        # Delete target para 2 ("T2\n\n") and split target para 4 ("T4a, T4b" -> "T4a,\n\nT4b").
+        doc4 = ow.edit(doc4, "target", 4, 8, "")
+        split_at = doc4.target.index(" T4b")
+        doc4 = ow.edit(doc4, "target", split_at, split_at + 1, "\n\n")
+        load_with_doc(view, doc4)
+        view.target_edit.set_raw_cursor_offset(len(doc4.target) - 1)
+        view._caret_side = "target"
+        view._follow_caret()
+        view._confirm_segment_to_memory()
+        assert prot_indices(view) == [2, 3]
+        assert any(e.source_text == "甲四" and e.target_text == "T4a,\n\nT4b" for e in memory.entries())
+
+        # 3. Single-newline document (>2000 chars total, short lines): Confirm works per line.
+        src_lines = "\n".join(f"第{i}行文本内容" for i in range(300))
+        tgt_lines = "\n".join(f"Line {i} content" for i in range(300))
+        load_with_doc(view, translated_doc(src_lines, tgt_lines))
+        line50_off = sum(len(f"Line {i} content\n") for i in range(50)) + 2
+        view.target_edit.set_raw_cursor_offset(line50_off)
+        view._caret_side = "target"
+        view._follow_caret()
+        assert view.tm_panel.confirm_button.isEnabled() is True
+        view._confirm_segment_to_memory()
+        held = protected_lines(view._controller.edits.ownership, view._controller.edits.protecting())
+        assert [view._payload["target"][ln.start:ln.end] for ln in held] == ["Line 50 content"]
+    finally:
+        view.close()

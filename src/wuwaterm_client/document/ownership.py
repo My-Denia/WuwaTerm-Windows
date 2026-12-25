@@ -212,12 +212,19 @@ _NEAR = 64  # pieces on either side of a splice that reach the next line
 
 class _Run:
     """An immutable block of pieces, caching what whole-document passes ask of it."""
-    __slots__ = ("items", "size", "_keys", "_loose", "_ranges", "_encoded", "_suspect", "_guarded")
+    __slots__ = ("items", "size", "_keys", "_loose", "_ranges", "_encoded", "_suspect", "_guarded", "_all_stood")
 
     def __init__(self, items):
         self.items = items
         self.size = sum(len(p.text) for p in items)
-        self._keys = self._loose = self._ranges = self._encoded = self._suspect = self._guarded = None
+        self._keys = self._loose = self._ranges = self._encoded = self._suspect = self._guarded = self._all_stood = None
+
+    @property
+    def all_stood(self) -> bool:
+        """Whether every non-blank piece here already carries a ``Stood`` mark."""
+        if self._all_stood is None:
+            self._all_stood = all(p.stood is not None or not p.text.strip() for p in self.items)
+        return self._all_stood
 
     @property
     def guarded(self) -> bool:
@@ -1922,16 +1929,12 @@ def target_lines(doc: Document) -> tuple[Line, ...]:
     return result
 
 
-def stand(doc: Document, kept) -> Document:
-    """Stamp ``Stood(line_text, kept(line, index))`` onto target lines where ``kept`` is not ``KEEP``."""
-    marks = []
-    for idx, line in enumerate(target_lines(doc)):
-        said = kept(line, idx)
-        if said is not KEEP:
-            marks.append((line.start, line.end, Stood(doc.target[line.start:line.end], said)))
+def apply_stood(doc: Document, marks: Sequence[tuple[int, int, Stood]]) -> Document:
+    """Stamp ``marks`` (ascending ``(start, end, Stood)`` spans) onto ``doc.tgt``,
+    cloning only the ``_Run`` blocks whose pieces actually change."""
     if not marks:
         return doc
-    runs, i, pos = [], 0, 0
+    runs, i, pos, changed = [], 0, 0, False
     for run in doc.tgt.runs:
         end = pos + run.size
         while i < len(marks) and marks[i][1] <= pos:
@@ -1941,15 +1944,85 @@ def stand(doc: Document, kept) -> Document:
             pos = end
             continue
         items = []
+        run_changed = False
         for p in run.items:
             at, pos = pos, pos + len(p.text)
             while i < len(marks) and marks[i][1] <= at:
                 i += 1
             if i < len(marks) and marks[i][0] <= at and p.text.strip():
-                p = p._replace(stood=marks[i][2])
+                want = marks[i][2]
+                if p.stood != want:
+                    p = p._replace(stood=want)
+                    run_changed = True
             items.append(p)
-        runs.append(_Run(tuple(items)))
-    return replace(doc, tgt=Parts(tuple(runs)))
+        if run_changed:
+            runs.append(_Run(tuple(items)))
+            changed = True
+        else:
+            runs.append(run)
+    return replace(doc, tgt=Parts(tuple(runs))) if changed else doc
+
+
+def stand(doc: Document, kept) -> Document:
+    """Stamp ``Stood(line_text, kept(line, index))`` onto target lines where ``kept`` is not ``KEEP``."""
+    marks = []
+    for idx, line in enumerate(target_lines(doc)):
+        said = kept(line, idx)
+        if said is not KEEP:
+            want = Stood(doc.target[line.start:line.end], said)
+            if line.stood != want:
+                marks.append((line.start, line.end, want))
+    return apply_stood(doc, marks)
+
+
+def lines_overlapping(doc: Document, start: int, end: int) -> list[tuple[int, int, Stood | None]]:
+    """Non-blank target lines overlapping ``[start, end)`` with their existing ``Stood``,
+    reading only the ``_Run`` blocks that intersect ``[start, end)``."""
+    t = doc.target
+    if not t or start >= end:
+        return []
+    line_start = max(t.rfind("\n", 0, start), t.rfind("\r", 0, start)) + 1
+    after = _NEWLINE.search(t, end)
+    line_end = after.start() if after else len(t)
+    rows = [(line_start + a, line_start + b) for a, b in _rows(t[line_start:line_end])
+            if line_start + a < end and start < line_start + b]
+    if not rows:
+        return []
+    lo, hi = rows[0][0], rows[-1][1]
+    pieces: list[tuple[int, int, Piece]] = []
+    pos = 0
+    for run in doc.tgt.runs:
+        run_end = pos + run.size
+        if run_end > lo and pos < hi:
+            p_pos = pos
+            for p in run.items:
+                p_end = p_pos + len(p.text)
+                if p_end > lo and p_pos < hi and p.text.strip():
+                    pieces.append((p_pos, p_end, p))
+                p_pos = p_end
+        pos = run_end
+        if pos >= hi:
+            break
+    out: list[tuple[int, int, Stood | None]] = []
+    pi = 0
+    for a, b in rows:
+        text = t[a:b]
+        stood = None
+        while pi < len(pieces) and pieces[pi][1] <= a:
+            pi += 1
+        j = pi
+        while j < len(pieces) and pieces[j][0] < b:
+            p = pieces[j][2]
+            if p.stood is not None and p.stood.text == text:
+                stood = p.stood
+            j += 1
+        out.append((a, b, stood))
+    return out
+
+
+def all_stood(doc: Document) -> bool:
+    """Whether every non-blank piece in ``doc.tgt`` already carries a ``Stood`` mark."""
+    return all(run.all_stood for run in doc.tgt.runs)
 
 
 MANUAL = {"origin": "manual", "source_hash": None, "direction": None}

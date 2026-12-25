@@ -839,6 +839,7 @@ MANUSCRIPT_TRANSLATE_WHOLE_PARAGRAPHS = (
 )
 MANUSCRIPT_RETRANSLATE_PROTECTED_TITLE = "重译会覆盖已修改的译文"
 MANUSCRIPT_RETRANSLATE_PROTECTED_QUESTION = "这次重译覆盖的范围里有 {count} 段已手动修改或受保护的译文，是否继续重译？"
+MANUSCRIPT_RETRANSLATE_HAND_QUESTION = "这段译文会重新翻译并替换现有译文，可以撤销。"
 MANUSCRIPT_RETRANSLATE_PROTECTED_YES = "继续重译"
 MANUSCRIPT_RETRANSLATE_PROTECTED_CANCELLED = "已取消重译：保留了范围内受保护的译文。"
 MANUSCRIPT_TRANSLATE_CHANGED = "稿件或授权已更改，翻译已停止。已写入的译文会保留。"
@@ -1512,6 +1513,8 @@ TM_PANEL_CONFIRM_TOOLTIP = "把当前段的原文与译文存进本机翻译记�
 TM_PANEL_CHECK = "检查记忆复用"
 TM_PANEL_CHECK_TOOLTIP = "按当前分段统计有多少段可信复用（上下文一致且版本已核验）、多少段仅供参考；只读，不改稿件。"
 TM_PANEL_CONFIRMED = "已存入翻译记忆（这一条用过 {count} 次）。"
+TM_PANEL_CONFIRMED_UNPROTECTED = "这一处不是单独对应的一段，没有加保护。"
+TM_PANEL_CONFIRMED_PROTECTED_ONLY = "已保护当前段；超过 {max} 字，未存入翻译记忆。"
 TM_PANEL_CONFIRM_EMPTY = "当前段的原文或译文为空，没有可以确认的内容。"
 TM_PANEL_CONFIRM_NO_SEGMENT = "没有选中的段落：先把光标放到一段上。"
 TM_PANEL_CONFIRM_FAILED = "没有存入，翻译记忆保持原样：{reason}"
