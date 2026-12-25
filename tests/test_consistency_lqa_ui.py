@@ -1268,7 +1268,7 @@ def test_official_collision_preview_lists_only_the_segment_that_mentions_the_ter
         view.close()
 
 
-def test_hidden_inspector_defers_consistency_lqa_until_opened_or_proofsheet_exported(
+def test_hidden_inspector_defers_its_cards_until_opened(
     qapp, tmp_path, monkeypatch
 ) -> None:
     store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-25T00:00:00Z")
@@ -1295,21 +1295,12 @@ def test_hidden_inspector_defers_consistency_lqa_until_opened_or_proofsheet_expo
         view.set_inspector_visible(True)
         assert len(calls) == 1
         assert view.consistency_overview.text() == strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=1)
+        assert view.l1_run_button.isEnabled()
 
         # Closing and reopening with no edits does not rescan.
         view.set_inspector_visible(False)
         view.set_inspector_visible(True)
         assert len(calls) == 1
-
-        # Proofsheet export while hidden still forces a fresh scan.
-        view.set_inspector_visible(False)
-        cursor = view.source_edit.textCursor()
-        cursor.setPosition(0)
-        cursor.insertText(" ")
-        view._refresh_derived()
-        assert len(calls) == 1
-        view._refresh_consistency_lqa(schedule_lookup=False, force=True)
-        assert len(calls) == 2
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()

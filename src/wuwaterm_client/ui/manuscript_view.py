@@ -6968,14 +6968,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                        self.find_scope_check, self.find_prev_button, self.find_next_button,
                        self.find_replace_toggle, self.find_close_button,
                        self.find_replace_one_button, self.find_replace_segment_button,
-                       self.source_edit, self.target_edit, self.inspector):
+                       self.source_edit, self.target_edit):
             widget.installEventFilter(self)
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
-        if watched is getattr(self, "inspector", None):
-            if event.type() == QEvent.Type.Show:
-                self._flush_deferred_inspector_refresh()
-            return super().eventFilter(watched, event)
         if event.type() == QEvent.Type.KeyPress:
             if (
                 event.key() == Qt.Key.Key_Escape

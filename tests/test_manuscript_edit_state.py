@@ -187,6 +187,11 @@ def test_incremental_char_counts_match_full_recompute(qapp):
         assert view._char_counts() == (5, 6)
         view._redo_edit()
         assert view._char_counts() == (6, 6)
+        cursor.setPosition(0)
+        cursor.setPosition(5, QTextCursor.MoveMode.KeepAnchor)  # a selection with a space in it
+        view.source_edit.setTextCursor(cursor)
+        QTest.keyClick(view.source_edit, Qt.Key.Key_Delete)
+        assert view._char_counts() == (3, 6)
     finally:
         view.close()
         view.deleteLater()
