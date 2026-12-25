@@ -1423,9 +1423,9 @@ def replace_pair(doc: Document, a, b, x, y, text, refs=(), human=False) -> Docum
     """Write ``text`` over the translation [x, y) as the new pair of source [a, b)."""
     lead, text = _spacing(doc.target[max(x - 1, 0):x], text)
     first, second = _pair(doc.source[a:b], text, refs=refs, human=human, drafted=not human)
-    return replace(doc, src=_bind(doc.src, [(a, b, first)]),
-                   target=doc.target[:x] + lead + text + doc.target[y:],
-                   tgt=_bind(doc.tgt, [(x, y, _pieces(lead) + second)], keep_stood=False))
+    return keeping(doc, replace(doc, src=_bind(doc.src, [(a, b, first)]),
+                                target=doc.target[:x] + lead + text + doc.target[y:],
+                                tgt=_bind(doc.tgt, [(x, y, _pieces(lead) + second)], keep_stood=False)))
 
 
 def realign(doc: Document, alignments) -> Document:
@@ -1899,19 +1899,7 @@ def target_lines(doc: Document) -> tuple[Line, ...]:
                 held.append([owners[0], ra, rb])
         if whole:
             if len(held) == 1:
-                k, x, y = held[0]
-                b0 = k.baseline
-                if b0 is None:
-                    whole = False
-                elif y - x == len(b0) and t.startswith(b0, x):
-                    whole = True
-                elif _break(b0):
-                    parts = base_lines.get(k)
-                    if parts is None:
-                        parts = base_lines[k] = {part.strip() for part in _NEWLINE.split(b0)}
-                    whole = t[x:y] in parts
-                else:
-                    whole = False
+                whole = wrote_line(held[0][0], t[held[0][1]:held[0][2]])
             else:
                 whole = bool(held) and all(
                     wrote_line(k, t[x:y]) and (

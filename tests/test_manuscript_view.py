@@ -3030,6 +3030,24 @@ def _protection(index: int, text: str, *, origin: str = "manual", source_hash=No
             "origin": origin, "source_hash": source_hash, "direction": direction}
 
 
+def _open_seeded(view: ManuscriptView, tmp_path: Path, source: str, target: str, units: list[dict]) -> None:
+    """Open a v8 workfile carrying seeded machine ownership through the real ``open_path`` entry."""
+    from wuwaterm_client.document.ownership import Document
+    from wuwaterm_client.document.state import encode
+    from wuwaterm_client.manuscript import serialize_workfile
+
+    path = tmp_path / "seeded.v8.json"
+    payload = {
+        **empty_workfile(),
+        "source": source,
+        "target": target,
+        "direction": "en",
+        "translation_state": encode(Document.seed(source, target, units), False, draft=False),
+    }
+    path.write_text(serialize_workfile(payload), encoding="utf-8")
+    assert view.open_path(path)
+
+
 def test_target_edit_remaps_protection_and_undo_redo_carry_it(qapp) -> None:
     from wuwaterm_client.document.protection import paragraph_protection_of
 
@@ -3182,18 +3200,16 @@ def test_splitting_a_hand_edited_paragraph_with_enter_keeps_both_halves_protecte
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
     from wuwaterm_client import consistency_lqa as clqa
-    from wuwaterm_client.document.ownership import Document
 
     view = ManuscriptView(ApiClient(None))
     try:
         src = "秧秧：第一句。\n\n秧秧：看这里，快走。\n\n秧秧：第三句。"
         tgt = "Yangyang: First.\n\nYanyang: look here, hurry.\n\nYanyang: Third."
-        install(view, src, tgt)
-        view._controller.edits.read_ownership(Document.seed(src, tgt, [
+        _open_seeded(view, tmp_path, src, tgt, [
             dict(start=0, end=7, left=0, right=16, drafted=True),
             dict(start=9, end=18, left=18, right=44, drafted=True),
             dict(start=20, end=27, left=46, right=61, drafted=True),
-        ]), False)
+        ])
         view.show()
         qapp.processEvents()
 
@@ -3326,23 +3342,21 @@ def test_v8_reopen_and_recovery_keep_confirmed_protection_and_resave(qapp, tmp_p
         view.close()
 
 
-def test_unify_find_replace_and_direction_toggle_preserve_protection_semantics(qapp) -> None:
+def test_unify_find_replace_and_direction_toggle_preserve_protection_semantics(qapp, tmp_path: Path) -> None:
     """Automatic rewrites (consistency unify, find-bar replace on target) keep
     machine paragraphs unprotected and hand paragraphs protected; toggling
     direction keeps hand-edit protection intact."""
     from wuwaterm_client import consistency_lqa as clqa
-    from wuwaterm_client.document.ownership import Document
 
     view = ManuscriptView(ApiClient(None))
     try:
         src = "秧秧：第一句。\n\n秧秧：第二句。\n\n秧秧：第三句。"
         tgt = "Yangyang: First.\n\nYanyang: Second.\n\nYanyang: Third."
-        install(view, src, tgt)
-        view._controller.edits.read_ownership(Document.seed(src, tgt, [
+        _open_seeded(view, tmp_path, src, tgt, [
             dict(start=0, end=7, left=0, right=16, drafted=True),
             dict(start=9, end=16, left=18, right=34, drafted=True),
             dict(start=18, end=25, left=36, right=51, drafted=True),
-        ]), False)
+        ])
 
         # Consistency unification leaves machine paragraphs unprotected.
         req = clqa.ConsistencyPropagationRequest(
@@ -3386,22 +3400,19 @@ def test_unify_find_replace_and_direction_toggle_preserve_protection_semantics(q
         view.close()
 
 
-def test_retranslate_prompts_only_when_target_range_overlaps_protected_paragraphs(qapp) -> None:
+def test_retranslate_prompts_only_when_target_range_overlaps_protected_paragraphs(qapp, tmp_path: Path) -> None:
     """Whole-doc and range retranslation check ownership over the target range
     being overwritten: cancel preserves unsaved hand edits, unrelated ranges do
     not prompt."""
-    from wuwaterm_client.document.ownership import Document
-
     view = ManuscriptView(ApiClient(None))
     try:
         src = "甲。\n\n乙。\n\n丙。"
         tgt = "A.\n\nB.\n\nC."
-        install(view, src, tgt)
-        view._controller.edits.read_ownership(Document.seed(src, tgt, [
+        _open_seeded(view, tmp_path, src, tgt, [
             dict(start=0, end=2, left=0, right=2, drafted=True),
             dict(start=4, end=6, left=4, right=6, drafted=True),
             dict(start=8, end=10, left=8, right=10, drafted=True),
-        ]), False)
+        ])
         # Hand-edit paragraph 2 without saving.
         pos = view.target_edit.raw_text().index("B.")
         view.target_edit.set_raw_cursor_offset(pos)
