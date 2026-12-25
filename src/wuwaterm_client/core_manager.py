@@ -297,6 +297,7 @@ class CoreDataStatus:
     terms_schema_version: int | None = None
     min_readable_terms_schema: int | None = None
     request_id: str | None = None
+    data_current: bool | None = None
 
     @property
     def is_ready(self) -> bool:
@@ -315,6 +316,8 @@ class CoreDataStatus:
         progress = payload.get("progress")
         if progress is not None and not isinstance(progress, Mapping):
             raise ValueError("the data status progress is not an object")
+        raw_current = payload.get("data_current")
+        data_current = None if raw_current is None else _strict_bool(raw_current, "data_current")
         return cls(
             state=_bounded_text(payload.get("state"), "state", _MAX_STATE_CHARS),
             revision=_optional_text(
@@ -344,6 +347,7 @@ class CoreDataStatus:
             request_id=_optional_text(
                 payload.get("request_id"), "request_id", _MAX_REQUEST_ID_CHARS
             ),
+            data_current=data_current,
         )
 
 

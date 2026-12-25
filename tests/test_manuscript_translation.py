@@ -1585,8 +1585,9 @@ def test_source_edits_and_undo_while_translating_keep_unchanged_and_protect_huma
         assert state == "idle" and reqs == 2 and segs == [2, 1] and status != strings.MANUSCRIPT_TRANSLATE_CHANGED
         assert tgt == "EN-第一段今汐在.\n\nEN-第二段椿静静.\n\nEN-第三段忌炎在."
 
-        # 2e. After a first empty skip, deleting the remaining pending text finishes cleanly instead of
-        # raising a false MANUSCRIPT_TRANSLATE_CHANGED.
+        # 2e. Clearing the source during translation (before any segment lands, after one segment
+        # lands, or after an empty skip) finishes cleanly without falsely reporting completion or
+        # MANUSCRIPT_TRANSLATE_CHANGED.
         def skip_then_delete_all(v, _c, r, _t):
             if r == 1:
                 replace_text(v.source_edit, p0[:6], "删前改首段今")
@@ -1594,7 +1595,20 @@ def test_source_edits_and_undo_while_translating_keep_unchanged_and_protect_huma
                 v.source_edit.selectAll()
                 v.source_edit.textCursor().removeSelectedText()
         tgt, state, status, reqs, _ = await run_case(skip_then_delete_all, source_text=p0)
-        assert state == "idle" and reqs == 2 and tgt == "" and status != strings.MANUSCRIPT_TRANSLATE_CHANGED
+        assert state == "idle" and reqs == 2 and tgt == "" and status == ""
+
+        def clear_source_on(call_num: int):
+            def hook(v, c, _r, _t):
+                if c == call_num:
+                    v.source_edit.selectAll()
+                    v.source_edit.textCursor().removeSelectedText()
+            return hook
+
+        tgt, state, status, _, _ = await run_case(clear_source_on(1), source_text=f"{p0}\n\n{p1}")
+        assert state == "idle" and tgt == "" and strings.MANUSCRIPT_TRANSLATED not in status and status == ""
+
+        tgt, state, status, _, _ = await run_case(clear_source_on(2), source_text=f"{p0}\n\n{p1}")
+        assert state == "idle" and "EN-第一段今汐在." in tgt and strings.MANUSCRIPT_TRANSLATED not in status and status == ""
 
         # 3. Edit untranslated paragraph -> translates with updated text.
         tgt, _, _, reqs, _ = await run_case(

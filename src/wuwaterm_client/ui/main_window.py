@@ -1311,19 +1311,22 @@ class MainWindow(QMainWindow):
                 return
             if snap.terms_ready and (version := core_updates.session_runtime().dictionary_update_for(snap)):
                 failed = snap.state == STATE_ERROR
+                supplement = version == core_updates.DICTIONARY_UPDATE_SUPPLEMENT
                 key = (version, failed)
                 if key in self._dismissed_dictionary_notices:
                     self.global_banner.clear()
                     return
                 if snap.preparing:
                     self.global_banner.show_message(
-                        f"正在更新到 {version} 词库，仍可查询当前词库。",
+                        "正在补充官方词库内容，仍可查询当前词库。" if supplement
+                        else f"正在更新到 {version} 词库，仍可查询当前词库。",
                         error_presentation.SEVERITY_INFO,
                         dismissal_key=key,
                     )
                 else:
                     self.global_banner.show_message(
                         describe_dictionary_snapshot(snap) if failed
+                        else "官方词库有补充内容。更新期间仍可查词。" if supplement
                         else f"官方词库 {version} 可用。更新期间仍可查词。",
                         error_presentation.SEVERITY_WARN if failed else error_presentation.SEVERITY_INFO,
                         actions=((strings.SETTINGS_DICTIONARY_UPDATE_BUTTON,

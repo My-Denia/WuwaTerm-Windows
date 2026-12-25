@@ -1417,7 +1417,12 @@ class TranslationRunner:
             return
         self.translate_task = self.translate_run = None
         self.translate_state = TRANSLATION_IDLE
-        if self._include_prompt_references() and len(run.scope) == 1:
+        if (
+            run.done
+            and not blank(self._edits.payload["source"])
+            and self._include_prompt_references()
+            and len(run.scope) == 1
+        ):
             snap = self._segment_snapshot_for_start(run.segment)
             self._record_prompt_references(
                 knowledge.PromptReferenceRecord(
@@ -1453,11 +1458,14 @@ class TranslationRunner:
             self.host.report_status(
                 strings.MANUSCRIPT_TRANSLATE_LEFT.format(line=_line(live_source, first)) + _note(notices))
             self._translation_ui()
+        elif blank(live_source) or (not run.done and not run.tm_reused):
+            self.host.report_status(_note(notices))
+            self._translation_ui()
         else:
             self._report_complete(mismatched, notices)
             if run.retranslate and run.segment is not None and not mismatched:
                 self.host.report_status(strings.MANUSCRIPT_RETRANSLATED + _note(notices))
-        if run.tm_reused:
+        if run.tm_reused and not blank(live_source):
             started = self._start_structure_check(restart=True)
             summary = self._record_tm_summary(
                 reused=run.tm_reused,

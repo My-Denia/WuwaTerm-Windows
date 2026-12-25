@@ -995,6 +995,61 @@ def test_active_dictionary_update_uses_running_core_pin_and_one_click(
         window.close()
 
 
+def test_same_commit_supplementary_data_update_banner_requires_click_and_keeps_lookup(
+    managed_core, qapp, tmp_path: Path, monkeypatch, memory_vault
+) -> None:
+    """Core 0.41.0 reporting data_current=False at the same pinned_commit prompts
+    with a click-to-update banner; older Cores omitting data_current do not prompt."""
+    from PySide6.QtWidgets import QPushButton
+
+    from wuwaterm_client import core_updates
+
+    commit = "a" * 40
+    runtime = core_updates.RuntimeChoice(tmp_path / "wuwaterm-core.exe", "1.0.0", "selected")
+    (tmp_path / "core-manifest.json").write_text(json.dumps({
+        "version": runtime.version, "platform": "windows-x64", "entrypoint": runtime.executable.name,
+        "api_protocol": {}, "data_contract": {"game_version": "4.0.0", "data_commit": commit},
+    }), encoding="utf-8")
+    monkeypatch.setattr(core_updates, "session_runtime", lambda: runtime)
+    feed = ManagedDictionary(data_dir=tmp_path)
+    window = MainWindow(ClientConfig(), dictionary_bootstrap=feed)
+    same_commit_old_core = replace(_READY, source_game_version="4.0.0", pinned_commit=commit, data_current=None)
+    stale = replace(same_commit_old_core, data_current=False)
+    managed_core.data_status = stale
+    try:
+        # Older Core omitting data_current: no banner at the same pinned_commit.
+        feed.publish(same_commit_old_core)
+        assert not window.global_banner.is_showing()
+
+        # Core 0.41.0 reporting data_current=False: prompt without silent download.
+        feed.publish(stale)
+        assert "官方词库有补充内容" in window.global_banner.message_text
+        assert "更新期间仍可查词" in window.global_banner.message_text
+        managed_core.request_dictionary_update.assert_not_called()
+
+        async def settle(*, on_status):
+            downloading = replace(stale, state="downloading", updating=True)
+            on_status(downloading)
+            assert "正在补充官方词库内容" in window.global_banner.message_text
+            assert window.terms_view.search_button.isEnabled()
+            on_status(replace(stale, data_current=True))
+
+        async def update():
+            managed_core.wait_until_data_settles = settle
+            button = next(b for b in window.global_banner.findChildren(QPushButton)
+                          if b.text() == strings.SETTINGS_DICTIONARY_UPDATE_BUTTON)
+            button.click()
+            await window._bootstrap_task
+
+        asyncio.run(update())
+        managed_core.request_dictionary_update.assert_awaited_once_with(
+            force=False, base_url_prefix=None, protected_revisions=None
+        )
+        assert not window.global_banner.is_showing()
+    finally:
+        window.close()
+
+
 def test_direct_mode_missing_dictionary_guides_to_local_dictionary_and_refreshes_on_ready(
     managed_core,
     qapp, tmp_path: Path, memory_vault
