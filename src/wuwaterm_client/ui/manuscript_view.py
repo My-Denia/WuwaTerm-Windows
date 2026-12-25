@@ -1403,11 +1403,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._render_finding(index)
         # What _select_finding does besides locating: the replacement offered
         # is this finding's own, never the previous one's.
-        candidates = findings[index]["candidates"]
-        if len(candidates) == 1:
-            self.replacement_edit.setText(candidates[0][self._payload["direction"]])
-        else:
-            self.replacement_edit.clear()
+        self._offer_replacement(index)
         self._update_controls()
 
     def _highlight_issue_at(self, side: str, offset: int) -> None:
@@ -4204,18 +4200,20 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.segment_list.setCurrentRow(target_pair.index)
         self.status_label.setText(strings.MANUSCRIPT_MISMATCH_JUMPED.format(number=target_pair.index + 1))
 
+    def _offer_replacement(self, index: int) -> None:
+        findings = self._report["findings"] if self._report is not None else ()
+        candidates = findings[index]["candidates"] if 0 <= index < len(findings) else ()
+        self.replacement_edit.setText(candidates[0][self._payload["direction"]] if len(candidates) == 1 else "")
+
     def _reveal_finding(self, index: int) -> None:
         if not self.is_finding_visible(index):
             self.term_filter_combo.setCurrentIndex(max(0, self.term_filter_combo.findData("all")))
-        if self.current_finding_index() == index:
-            self._select_finding(index, keep_replacement=True)
-        elif not self.select_finding_index(index):
+        if self.current_finding_index() == index or not self.select_finding_index(index):
             self._select_finding(index)
 
-    def _select_finding(self, index: int, *, keep_replacement: bool = False) -> None:
-        if not keep_replacement:
-            self._sync_group_row_to_finding(index)
-            self._render_finding(index)
+    def _select_finding(self, index: int) -> None:
+        self._sync_group_row_to_finding(index)
+        self._render_finding(index)
         if self._report is None or not 0 <= index < len(self._report["findings"]):
             self._update_controls()
             return
@@ -4224,12 +4222,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             source_ok = self.source_edit.select_raw_span(finding.get("source_span"))
             target_ok = self.target_edit.select_raw_span(finding.get("target_span"))
         self.status_label.setText(strings.MANUSCRIPT_LOCATED if source_ok and target_ok else strings.MANUSCRIPT_PARTIAL_LOCATION)
-        candidates = finding["candidates"]
-        if not (keep_replacement and self.replacement_edit.text()):
-            if len(candidates) == 1:
-                self.replacement_edit.setText(candidates[0][self._payload["direction"]])
-            else:
-                self.replacement_edit.clear()
+        self._offer_replacement(index)
         self._update_controls()
 
     def _replace_one(self) -> None:
