@@ -932,6 +932,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     @_saved_payload.setter
     def _saved_payload(self, value: dict) -> None:
         self._workspace.saved_payload = value
+        self._saved_ownership = self._controller.edits.ownership if value == self._payload else None
 
     @property
     def _service_meta(self) -> MetaResult | None:
