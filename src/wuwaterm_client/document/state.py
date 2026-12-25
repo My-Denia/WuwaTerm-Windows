@@ -21,6 +21,7 @@ changed.
 from __future__ import annotations
 
 import re
+import time
 from itertools import islice
 
 from ..segmentation import WHITESPACE
@@ -28,14 +29,50 @@ from .ownership import Document, Owner, Parts, Unit, _changed, _keys, _pieces, _
 
 VERSION = 2
 _INK = re.compile(f"[^{''.join(map(re.escape, sorted(WHITESPACE)))}]")
+_WS_STR = "".join(sorted(WHITESPACE))
 _UNCERTAIN, _BY_LINE, _INFERRED = 1, 2, 4
 _ORIGINAL, _MIXED = 1, 2
 
 
-def _lead(text):
-    """How many blank characters ``text`` starts with."""
-    ink = _INK.search(text)
-    return len(text) if ink is None else ink.start()
+def _run_encoded(run):
+    """Cached per-block runs and first-seen relative owner offsets for ``_Run``."""
+    cached = run._encoded
+    if cached is not None:
+        return cached
+    ws, ws_str = WHITESPACE, _WS_STR
+    lead = 0
+    spans = []
+    first = []
+    pos = 0
+    seen_owners, seen_lists = set(), set()
+    for p in run.items:
+        text = p.text
+        size = len(text)
+        blank = 0 if (not size or text[0] not in ws) else size - len(text.lstrip(ws_str))
+        if blank:
+            if spans:
+                spans[-1][0] += blank
+            else:
+                lead += blank
+        if blank < size:
+            po = p.owners
+            if (spans and spans[-1][1] is po
+                    and spans[-1][2] is p.original and spans[-1][3] is p.mixed):
+                spans[-1][0] += size - blank
+            else:
+                spans.append([size - blank, po, p.original, p.mixed])
+        if p.owners:
+            oid = id(p.owners)
+            if oid not in seen_lists:
+                seen_lists.add(oid)
+                for owner in p.owners:
+                    if owner not in seen_owners:
+                        seen_owners.add(owner)
+                        first.append((owner, pos))
+        pos += size
+    cached = (lead, tuple(tuple(s) for s in spans), tuple(first))
+    run._encoded = cached
+    return cached
 
 
 def encode(doc: Document, inferred: bool = False, *, draft: bool = True) -> dict:
@@ -49,20 +86,22 @@ def encode(doc: Document, inferred: bool = False, *, draft: bool = True) -> dict
 
     lists = {}  # by identity first: hashing a long owner list for every piece adds up
 
-    def attr(p):
-        quick = (id(p.owners), p.original, p.mixed)
+    def attr(p_owners, p_original, p_mixed):
+        quick = (id(p_owners), p_original, p_mixed)
         found = lists.get(quick)
         if found is not None:
             return found
-        key = (p.owners, p.original, p.mixed)
+        key = (p_owners, p_original, p_mixed)
         found = attr_ids.get(key)
         if found is None:
-            entry = [_ORIGINAL * p.original | _MIXED * p.mixed]
-            for owner in p.owners:
-                if owner not in owner_ids:
-                    owner_ids[owner] = len(owners)
+            entry = [_ORIGINAL * p_original | _MIXED * p_mixed]
+            for owner in p_owners:
+                oid = owner_ids.get(owner)
+                if oid is None:
+                    oid = len(owners)
+                    owner_ids[owner] = oid
                     owners.append(owner)
-                entry.append(owner_ids[owner])
+                entry.append(oid)
             found = attr_ids[key] = len(attrs)
             attrs.append(entry)
         lists[quick] = found
@@ -71,28 +110,30 @@ def encode(doc: Document, inferred: bool = False, *, draft: bool = True) -> dict
     def runs(pieces, first=None):
         """[length, attr, ...] over the text. A run starts at a visible character
         whose attribute differs; whitespace stays with the run before it."""
-        out, pos, read = [], 0, set()  # owner lists already noted: a rewrite repeats one
-        for p in pieces:
-            size = len(p.text)
-            # Only the leading blanks join the previous run: a blank piece of the
-            # module can also hold controls the shared constant counts as visible.
-            blank = _lead(p.text)
-            if blank:
+        out, pos = [], 0
+        blocks = pieces.runs if isinstance(pieces, Parts) else Parts.of(pieces).runs
+        for idx, run in enumerate(blocks):
+            if draft and idx and idx % 32 == 0:
+                time.sleep(0)
+            lead, spans, block_first = _run_encoded(run)
+            if lead:
                 if out:
-                    out[-2] += blank
+                    out[-2] += lead
                 else:
-                    out += [blank, 0]
-            if blank < size:
-                k = attr(p)
+                    out.append(lead)
+                    out.append(0)
+            for span_len, po, orig, mixed in spans:
+                k = attr(po, orig, mixed)
                 if out and out[-1] == k:
-                    out[-2] += size - blank
+                    out[-2] += span_len
                 else:
-                    out += [size - blank, k]
-            if first is not None and id(p.owners) not in read:
-                read.add(id(p.owners))
-                for owner in p.owners:
-                    first.setdefault(owner, pos)
-            pos += size
+                    out.append(span_len)
+                    out.append(k)
+            if first is not None:
+                for owner, rel in block_first:
+                    if owner not in first:
+                        first[owner] = pos + rel
+            pos += run.size
         return out
 
     at_source, at_target = {}, {}  # where each owner is first seen on each side
@@ -102,35 +143,36 @@ def encode(doc: Document, inferred: bool = False, *, draft: bool = True) -> dict
 
     units, unit_ids, unit_at = [], {}, []
     for owner in owners:
-        if owner.unit not in unit_ids:
-            unit_ids[owner.unit] = len(units)
-            units.append(owner.unit)
+        u = owner.unit
+        uid = unit_ids.get(u)
+        if uid is None:
+            uid = len(units)
+            unit_ids[u] = uid
+            units.append(u)
             unit_at.append([None, None])
-        spot = unit_at[unit_ids[owner.unit]]
-        for side, seen in enumerate((at_source, at_target)):
-            pos = seen.get(owner)
-            if pos is not None and (spot[side] is None or pos < spot[side]):
-                spot[side] = pos
+        spot = unit_at[uid]
+        pos = at_source.get(owner)
+        if pos is not None and (spot[0] is None or pos < spot[0]):
+            spot[0] = pos
+        pos = at_target.get(owner)
+        if pos is not None and (spot[1] is None or pos < spot[1]):
+            spot[1] = pos
+
+    doc_source, doc_target = doc.source, doc.target
 
     def held(text, body, pos, keep):
         """``[offset, length]`` when the text stands there; else the text if it
         is kept and known, or None. ``pos`` is its first owned piece, so what
         leads it is blank as the module splits, not as runs are."""
         if text and pos is not None:
-            pos -= len(text) - len(text.lstrip())
+            if text[0].isspace():
+                pos -= len(text) - len(text.lstrip())
             if pos >= 0 and body.startswith(text, pos):
                 return [pos, len(text)]
             if not keep:  # every word of it is still here, only spaced otherwise
                 words = _INK.findall(text)
                 keep = words == [m[0] for m in islice(_INK.finditer(body, max(pos, 0)), len(words))]
         return (text or None) if keep else None
-
-    def texts(item, at, whole, says):
-        """``says``: the source standing still says what it was written from, so
-        it is quoted also out of place."""
-        x, y = at
-        return [held(item.source, doc.source, x, draft or says), held(item.target, doc.target, y, draft),
-                None if item.baseline is None else held(item.baseline, doc.target, y, draft or whole)]
 
     # A pair is whole while each of its owners still has both sides.
     both = [owner in at_source and owner in at_target for owner in owners]
@@ -139,13 +181,45 @@ def encode(doc: Document, inferred: bool = False, *, draft: bool = True) -> dict
         standing[unit_ids[owner.unit]] += two
     stale = {owner.unit for owner in changed}
     whole = [n >= (unit.lines[0] if unit.lines[0] == unit.lines[1] else 1) for unit, n in zip(units, standing)]
-    written = [texts(unit, at, full, full and unit not in stale) for unit, at, full in zip(units, unit_at, whole)]
+
+    written = []
+    for idx, (unit, at, full) in enumerate(zip(units, unit_at, whole)):
+        if draft and idx and idx % 500 == 0:
+            time.sleep(0)
+        x, y = at
+        hs = held(unit.source, doc_source, x, draft or (full and unit not in stale))
+        ht = held(unit.target, doc_target, y, draft)
+        if unit.baseline is None:
+            hb = None
+        elif unit.baseline == unit.target and (draft or not full):
+            hb = ht
+        else:
+            hb = held(unit.baseline, doc_target, y, draft or full)
+        written.append([hs, ht, hb])
 
     listed = []
-    for owner, two in zip(owners, both):
+    for idx, (owner, two) in enumerate(zip(owners, both)):
+        if draft and idx and idx % 500 == 0:
+            time.sleep(0)
         i = unit_ids[owner.unit]
-        mine = texts(owner, (at_source.get(owner), at_target.get(owner)), two, two and owner not in changed)
-        listed.append(i if mine == written[i] else [i, *mine])
+        unit = units[i]
+        u_at = unit_at[i]
+        ox, oy = at_source.get(owner), at_target.get(owner)
+        w = written[i]
+        o_says = draft or (two and owner not in changed)
+        u_says = draft or (whole[i] and unit not in stale)
+        hs = w[0] if (owner.source == unit.source and ox == u_at[0] and o_says == u_says) else held(
+            owner.source, doc_source, ox, o_says)
+        ht = w[1] if (owner.target == unit.target and oy == u_at[1]) else held(
+            owner.target, doc_target, oy, draft)
+        if owner.baseline is None:
+            hb = None
+        elif owner.baseline == unit.baseline and oy == u_at[1] and (draft or two == whole[i]):
+            hb = w[2]
+        else:
+            hb = held(owner.baseline, doc_target, oy, draft or two)
+        mine = [hs, ht, hb]
+        listed.append(i if mine == w else [i, hs, ht, hb])
     return {
         "version": VERSION,
         "flags": _UNCERTAIN * doc.uncertain | _BY_LINE * doc.by_line | _INFERRED * inferred,

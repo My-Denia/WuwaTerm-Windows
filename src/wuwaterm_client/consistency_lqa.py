@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import unicodedata
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
+from . import gc_pause
 from . import manuscript as ms
 from . import segmentation as seg
 from .document_edits import AlignmentRemap, remap_splice
@@ -52,8 +54,7 @@ class PersonalTermRule:
     kind: PersonalRuleKind
 
 
-@dataclass(frozen=True)
-class ConsistencySegment:
+class ConsistencySegment(NamedTuple):
     index: int
     source: str
     target: str
@@ -283,13 +284,15 @@ def _native_kernel() -> Any:
     return require_native_module()
 
 
+_CONTROL_CHARS_RE = re.compile("[\u0000\ud800-\udfff]")
+_WHITESPACE_STR = "".join(sorted(seg.WHITESPACE))
+
+
 def clean_control_text(text: str) -> str:
     """Strip lone surrogates and NUL characters before crossing the PyO3 UTF-8 boundary."""
-    if not text:
-        return ""
-    if "\u0000" not in text and not any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+    if not text or not _CONTROL_CHARS_RE.search(text):
         return text
-    return "".join(ch for ch in text if ch != "\u0000" and not (0xD800 <= ord(ch) <= 0xDFFF))
+    return _CONTROL_CHARS_RE.sub("", text)
 
 
 def _source_key(text: str) -> str:
@@ -545,18 +548,33 @@ def extract_consistency_segments(
         s_ranges = seg._paragraph_ranges(source)
         t_ranges = seg._paragraph_ranges(target)
         if s_ranges and len(s_ranges) == len(t_ranges):
+            ws = _WHITESPACE_STR
+            has_protected = bool(protected_spans)
             out: list[ConsistencySegment] = []
             for idx, ((s_start, s_end), (t_start, t_end)) in enumerate(zip(s_ranges, t_ranges, strict=True)):
-                cs, ce = seg._core(source, s_start, s_end)
-                ts, te = seg._core(target, t_start, t_end)
-                s_text, t_text = source[cs:ce], target[ts:te]
-                if not s_text.strip() or not t_text.strip():
+                s_raw = source[s_start:s_end]
+                s_left = s_raw.lstrip(ws)
+                if not s_left:
                     continue
+                s_text = s_left.rstrip(ws)
+                if not s_text.strip():
+                    continue
+                t_raw = target[t_start:t_end]
+                t_left = t_raw.lstrip(ws)
+                if not t_left:
+                    continue
+                t_text = t_left.rstrip(ws)
+                if not t_text.strip():
+                    continue
+                cs = s_start + len(s_raw) - len(s_left)
+                ce = cs + len(s_text)
+                ts = t_start + len(t_raw) - len(t_left)
+                te = ts + len(t_text)
                 out.append(ConsistencySegment(
                     index=idx, source=s_text, target=t_text,
                     source_start=cs, source_end=ce,
                     target_start=ts, target_end=te,
-                    protected=_overlaps_any(ts, te, protected_spans),
+                    protected=_overlaps_any(ts, te, protected_spans) if has_protected else False,
                 ))
             return out
     elif ms.valid_alignments(alignments, source, target):
@@ -605,6 +623,7 @@ def _prepare_snapshot(
     official_terms: OfficialTermIndex | Iterable[KnownOfficialTerm | Mapping[str, Any]] | None,
     *,
     preferred_entry_id: str = "",
+    texts_clean: bool = False,
 ) -> tuple[dict[str, Any], list[_RuleMeta], OfficialTermIndex]:
     official_index = _coerce_official_index(official_terms)
     rules_meta: list[_RuleMeta] = []
@@ -664,15 +683,22 @@ def _prepare_snapshot(
 
     snapshot = {
         "direction": direction,
-        "segments": [
-            {
-                "source": clean_control_text(s.source),
-                "target": clean_control_text(s.target),
-                "protected": s.protected,
-                "ignored": s.ignored,
-            }
-            for s in segments
-        ],
+        "segments": (
+            [
+                {"source": s.source, "target": s.target, "protected": s.protected, "ignored": s.ignored}
+                for s in segments
+            ]
+            if texts_clean
+            else [
+                {
+                    "source": clean_control_text(s.source),
+                    "target": clean_control_text(s.target),
+                    "protected": s.protected,
+                    "ignored": s.ignored,
+                }
+                for s in segments
+            ]
+        ),
         "terms": kernel_terms,
         "official_pairs": official_pairs,
     }
@@ -699,6 +725,34 @@ def _extract_segment_pairs(segments: Sequence[ConsistencySegment]) -> list[list[
     return [[(str(p[0]), str(p[1])) for p in item.get("renderings") or ()] for item in resp["data"]]
 
 
+def _fast_aligned_snapshot_segments(
+    source: str,
+    target: str,
+    *,
+    texts_clean: bool,
+) -> list[dict[str, Any]] | None:
+    """Direct segment dicts for the common 1-to-1 paragraph case with no alignments
+    or protection, avoiding ``ConsistencySegment`` allocation unless issues exist."""
+    s_ranges = seg._paragraph_ranges(source)
+    t_ranges = seg._paragraph_ranges(target)
+    if not s_ranges or len(s_ranges) != len(t_ranges):
+        return None
+    ws = _WHITESPACE_STR
+    out: list[dict[str, Any]] = []
+    for (s_start, s_end), (t_start, t_end) in zip(s_ranges, t_ranges, strict=True):
+        s_text = source[s_start:s_end].strip(ws)
+        if not s_text or not s_text.strip():
+            continue
+        t_text = target[t_start:t_end].strip(ws)
+        if not t_text or not t_text.strip():
+            continue
+        if not texts_clean:
+            s_text = clean_control_text(s_text)
+            t_text = clean_control_text(t_text)
+        out.append({"source": s_text, "target": t_text, "protected": False, "ignored": False})
+    return out
+
+
 def scan_consistency_lqa(
     source: str,
     target: str,
@@ -710,20 +764,45 @@ def scan_consistency_lqa(
     protected_segments: Collection[int] = (),
 ) -> ConsistencyScanResult:
     """Run the 0-LLM consistency scan via the shared Rust kernel ``lqa_scan_v1_json``."""
-    segments = extract_consistency_segments(source, target, alignments=alignments, protected_segments=protected_segments)
-    if not segments:
-        return EMPTY_CONSISTENCY_SCAN
-    snapshot, rules_meta, _ = _prepare_snapshot(segments, direction, personal_terms, official_terms)
-    resp = json.loads(_native_kernel().lqa_scan_v1_json(json.dumps(snapshot, ensure_ascii=False)))
+    with gc_pause.paused():
+        texts_clean = not _CONTROL_CHARS_RE.search(source) and not _CONTROL_CHARS_RE.search(target)
+        segments: list[ConsistencySegment] | None = None
+        fast_segs: list[dict[str, Any]] | None = None
+        if not alignments and not protected_segments and source.strip() and target.strip():
+            fast_segs = _fast_aligned_snapshot_segments(source, target, texts_clean=texts_clean)
+        if fast_segs is not None:
+            if not fast_segs:
+                return EMPTY_CONSISTENCY_SCAN
+            snapshot, rules_meta, _ = _prepare_snapshot(
+                (), direction, personal_terms, official_terms, texts_clean=texts_clean
+            )
+            snapshot["segments"] = fast_segs
+            scanned_count = len(fast_segs)
+        else:
+            segments = extract_consistency_segments(
+                source, target, alignments=alignments, protected_segments=protected_segments
+            )
+            if not segments:
+                return EMPTY_CONSISTENCY_SCAN
+            snapshot, rules_meta, _ = _prepare_snapshot(
+                segments, direction, personal_terms, official_terms, texts_clean=texts_clean
+            )
+            scanned_count = len(segments)
+        resp = json.loads(_native_kernel().lqa_scan_v1_json(json.dumps(snapshot, ensure_ascii=False)))
     if not resp.get("ok"):
-        return ConsistencyScanResult((), (), (), (), len(segments), truncated=True)
+        return ConsistencyScanResult((), (), (), (), scanned_count, truncated=True)
     data = resp["data"]
     truncated = bool(data.get("truncated"))
     collisions = tuple(int(i) for i in (data.get("collisions") or ()))
 
     raw_variants: Mapping[str, Mapping[str, Mapping[str, Any]]] = data.get("variants") or {}
     conflicting_keys = {sk: vm for sk, vm in raw_variants.items() if isinstance(vm, Mapping) and len(vm) >= 2}
-    per_seg_pairs = _extract_segment_pairs(segments) if conflicting_keys else []
+    raw_drifts = data.get("drifts") or {}
+    if segments is None and (conflicting_keys or any(raw_drifts.values())):
+        segments = extract_consistency_segments(
+            source, target, alignments=alignments, protected_segments=protected_segments
+        )
+    per_seg_pairs = _extract_segment_pairs(segments) if conflicting_keys and segments is not None else []
 
     inconsistencies: list[SourceInconsistencyIssue] = []
     for skey, vmap in sorted(conflicting_keys.items()):
@@ -807,7 +886,7 @@ def scan_consistency_lqa(
         inconsistencies=tuple(inconsistencies),
         glossary_drifts=tuple(glossary_drifts),
         collisions=collisions,
-        scanned_segments=len(segments),
+        scanned_segments=scanned_count,
         truncated=truncated,
     )
 

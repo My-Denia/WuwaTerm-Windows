@@ -536,3 +536,20 @@ def test_explicit_segment_indices_still_reach_the_kernel_unfiltered() -> None:
 def test_source_term_matching_mirrors_kernel_ascii_folding(text: str, term: str, expected: bool) -> None:
     """The kernel automaton is ASCII-case-insensitive over raw text: no NFKC or Unicode folding."""
     assert clqa._source_contains_term(text, term) is expected
+
+
+def test_clean_control_text_strips_nul_and_lone_surrogates_in_fast_lqa_scan() -> None:
+    assert clqa.clean_control_text("plain文本😀") == "plain文本😀"
+    assert clqa.clean_control_text("a\u0000b\ud800c\udfffd") == "abcd"
+    rule = clqa.PersonalTermRule(
+        id="tb-ctrl", source="主C", target="main DPS", direction="en", kind="preferred_term"
+    )
+    scan = clqa.scan_consistency_lqa(
+        "主\u0000C：第一段。\n\n普通\u0000段落。",
+        "Carry: First segment.\n\nPlain paragraph.",
+        "en",
+        personal_terms=[rule],
+    )
+    assert scan.scanned_segments == 2
+    assert len(scan.glossary_drifts) == 1
+    assert scan.glossary_drifts[0].segments[0].segment_index == 0
