@@ -13,7 +13,7 @@ import re
 import time
 from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from itertools import accumulate
 from typing import Any
 
@@ -61,7 +61,6 @@ from ..segmentation import (
     Region,
     SegmentPair,
     _core,
-    pair_segments_with_gaps,
 )
 from .alignment_state import AlignmentState
 from .ownership import (
@@ -92,6 +91,8 @@ class _MemoryEntry:
 def _entries_of(doc: Document, spans: Sequence[tuple[int, int]], index: int = 0) -> list[_MemoryEntry]:
     """Minimal live-ownership groups over ``spans``, numbered from ``index``."""
     cores = [_core(doc.source, a, b) for a, b in spans]
+    # Text nobody has paired yet may be the translation of any that has none.
+    loose = STATUS_NEEDS_MANUAL_SPLIT if unpaired(doc) else STATUS_UNTRANSLATED
     out: list[_MemoryEntry] = []
     last = 0
     for first_i, src_spans, tgt_spans, ready, cut in memory_groups(doc, cores):
@@ -101,7 +102,7 @@ def _entries_of(doc: Document, spans: Sequence[tuple[int, int]], index: int = 0)
             status = STATUS_READY if ready else STATUS_NEEDS_MANUAL_SPLIT
         else:
             x = last  # untranslated: where its translation would go
-            status = STATUS_UNTRANSLATED
+            status = loose
         pair = SegmentPair(index + first_i, status, False, Region(a, b, a, b), Region(x, last, x, last))
         out.append(_MemoryEntry(pair, src_spans, tgt_spans, cut))
     return out
@@ -109,16 +110,6 @@ def _entries_of(doc: Document, spans: Sequence[tuple[int, int]], index: int = 0)
 
 def _memory_entries(doc: Document, alignments: Sequence[Mapping[str, Any]] | None) -> list[_MemoryEntry]:
     """Each source paragraph (or line in single-newline text), or explicit alignment, paired."""
-    if unpaired(doc):
-        cut = pair_segments_with_gaps(doc.source, doc.target, alignments=alignments)[0]
-        return [
-            _MemoryEntry(
-                replace(p, status=STATUS_NEEDS_MANUAL_SPLIT),
-                ((p.source.start, p.source.end),) if p.source.start < p.source.end else (),
-                ((p.target.start, p.target.end),) if p.target.start < p.target.end else (),
-            )
-            for p in cut
-        ]
     spans = (
         [(e["source"]["start"], e["source"]["end"]) for e in alignments if e.get("source")]
         if alignments
@@ -134,10 +125,6 @@ def _memory_entries(doc: Document, alignments: Sequence[Mapping[str, Any]] | Non
             entries.append(_MemoryEntry(pair, (), ((a, b),)))
         at = max(at, y)
     return entries
-
-
-def _memory_pairs(doc: Document, alignments: Sequence[Mapping[str, Any]] | None) -> list[SegmentPair]:
-    return [entry.pair for entry in _memory_entries(doc, alignments)]
 
 
 def _source_near(doc: Document, offset: int) -> tuple[int, int] | None:
@@ -602,6 +589,17 @@ class DocumentEditStore:
         self._cached_memory_entries()
         return self._memory[2]
 
+    def can_replace_memory_pair(self, pair: SegmentPair) -> bool:
+        """Whether replacing ``pair.target`` touches only ``pair``'s own translation."""
+        if pair.status != STATUS_NEEDS_MANUAL_SPLIT or pair.target.core_start >= pair.target.core_end:
+            return pair.status in (STATUS_READY, STATUS_UNTRANSLATED)
+        entry = next((e for e in self._cached_memory_entries() if e.pair == pair), None)
+        if entry is None or len(entry.src_spans) != 1 or len(entry.tgt_spans) != 1 or entry.cut:
+            return False
+        return translations_of(self.ownership, [(pair.source.core_start, pair.source.core_end)]) == [
+            (pair.target.core_start, pair.target.core_end)
+        ]
+
     def active_memory_context(self, side: str, offset: int) -> tuple[SegmentPair, str | None, str | None] | None:
         """The memory pair at ``(side, offset)`` and the source before and after it.
 
@@ -612,7 +610,7 @@ class DocumentEditStore:
         at: int | None = None
         fresh = self._memory is not None and self._memory[0] is doc and self._memory[1] == alignments
         near = (offset, offset) if side == "source" else _source_near(doc, offset)
-        if near and not (fresh or alignments or unpaired(doc)):
+        if near and not (fresh or alignments):
             spans = ow_paragraphs(source)
             lo = max(0, bisect_right(spans, (near[0], len(source))) - 4)
             hi = bisect_right(spans, (near[1], len(source))) + 3

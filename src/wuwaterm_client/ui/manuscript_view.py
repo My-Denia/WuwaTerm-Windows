@@ -43,7 +43,7 @@ from ..config import MAX_PANEL_WIDTH, MIN_PANEL_WIDTH
 from ..errors import ClientError
 from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
-from ..document.ownership import Document, numbered, partial_correspondence, release, translations_of
+from ..document.ownership import Document, numbered, partial_correspondence, release
 from ..document.protection import (
     listed_protection, open_protection, paragraph_protection_of, protected_paragraphs,
 )
@@ -5768,7 +5768,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(problem)
             return
         pair = self._active_segment_pair()
-        if pair is None or pair.status == STATUS_NEEDS_MANUAL_SPLIT and pair.target.core_start == pair.target.core_end:
+        if pair is None or not self._controller.edits.can_replace_memory_pair(pair):
             self.status_label.setText(strings.TM_PANEL_APPLY_NO_SEGMENT)
             return
         text = match.entry.target_text
@@ -6169,13 +6169,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._tm_fill_plan = []
         # Only a segment with no translation at all: filling one that has
         # text would replace somebody's work without them choosing it.
-        bare = [(item, pair) for item, pair in zip(classes, pairs)
-                if item is not None and item.status == tm.TM_STATUS_CONTEXT_EXACT_FRESH
-                and pair.target.core_end <= pair.target.core_start]
-        held = translations_of(self._controller.edits.ownership,
-                               [(pair.source.core_start, pair.source.core_end) for _, pair in bare])
-        for (item, pair), translation in zip(bare, held):
-            if translation != ():
+        for item, pair in zip(classes, pairs):
+            if item is None or item.status != tm.TM_STATUS_CONTEXT_EXACT_FRESH or pair.status != STATUS_UNTRANSLATED:
                 continue
             text = item.match.entry.target_text if item.match is not None else ""
             if text.strip():
