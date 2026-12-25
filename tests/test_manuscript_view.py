@@ -3155,8 +3155,8 @@ def test_a_multi_edit_machine_write_keeps_the_untouched_confirmed_paragraph(qapp
 def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(qapp) -> None:
     """Jumping to an official term finding under the default 'unhandled' filter
     maps business finding indices through the filter proxy, expands the filter
-    to 'all' for hidden confirmed findings, and re-selects spans even when the
-    target finding is already current."""
+    to 'all' for hidden confirmed findings, and refreshes the offered
+    replacement when a quiet re-check advances selection to another finding."""
     client, view = _make_d2_multi_status_scenario(qapp)
     try:
         # Findings in source order: 0=今汐 (confirmed, hidden under unhandled),
@@ -3192,23 +3192,47 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
         group_row = view.term_groups.row_at_proxy(view.term_groups.currentRow())
         assert view._finding_index_for_group_row(group_row) == 0
 
-        # Jumping again while a finding is already selected must re-select its spans
-        # without overwriting a hand-edited replacement or collapsing the editor.
-        view._goto_official_term_finding("红椿蕊")
-        qapp.processEvents()
-        assert view.current_finding_index() == 1
-        view.replace_toggle.setChecked(True)
-        view.replacement_edit.setText("Manual Camellia")
-        view.source_edit.set_raw_cursor_offset(0)
-        view.target_edit.set_raw_cursor_offset(0)
-        assert view.source_edit.selected_raw_text() == ""
-        view._goto_official_term_finding("红椿蕊")
-        qapp.processEvents()
-        assert view.current_finding_index() == 1
-        assert view.source_edit.selected_raw_text() == "红椿蕊"
-        assert view.target_edit.selected_raw_text() == "Red Petal"
-        assert view.replacement_edit.text() == "Manual Camellia"
-        assert view.replace_toggle.isChecked()
+        # Replacing the first unhandled finding and re-checking quietly advances
+        # selection to the next finding ('椿'); both direct Replace and F7 -> Replace
+        # must write '椿's own candidate ('Camellya'), never the previous 'Red Camellia'.
+        async def recheck(target_view: ManuscriptView) -> None:
+            target_view._start_review()
+            for _ in range(400):
+                tasks = [t for t in (target_view._task, target_view._semantic_task) if t is not None and not t.done()]
+                if not tasks:
+                    await asyncio.sleep(0)
+                    break
+                await asyncio.wait(tasks)
+            target_view._refresh_derived()
+            qapp.processEvents()
+
+        for press_f7 in (False, True):
+            c2, v2 = _make_d2_multi_status_scenario(qapp)
+            try:
+                v2._goto_official_term_finding("红椿蕊")
+                qapp.processEvents()
+                assert v2.replacement_edit.text() == "Red Camellia"
+                v2._replace_one()
+                assert "Red Camellia" in v2.target_edit.raw_text()
+                assert "Red Petal" not in v2.target_edit.raw_text()
+
+                asyncio.run(recheck(v2))
+                assert v2.finding_title.text() == "椿"
+                assert v2.replacement_edit.text() == "Camellya"
+                if press_f7:
+                    v2._step_term_problem(1)
+                    qapp.processEvents()
+                    assert v2.finding_title.text() == "椿"
+                    assert v2.replacement_edit.text() == "Camellya"
+
+                v2._replace_one()
+                raw = v2.target_edit.raw_text()
+                assert "Camelia" not in raw
+                assert raw.count("Red Camellia") == 1
+                assert raw.count("Camellya") == 2
+            finally:
+                v2.close()
+                asyncio.run(c2.aclose())
     finally:
         view.close()
         asyncio.run(client.aclose())
