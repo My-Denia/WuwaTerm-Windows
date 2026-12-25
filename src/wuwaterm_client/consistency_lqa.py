@@ -739,29 +739,17 @@ def _fast_aligned_snapshot_segments(
         return None
     ws = _WHITESPACE_STR
     out: list[dict[str, Any]] = []
-    if texts_clean:
-        for (s_start, s_end), (t_start, t_end) in zip(s_ranges, t_ranges, strict=True):
-            s_text = source[s_start:s_end].strip(ws)
-            if not s_text or not s_text.strip():
-                continue
-            t_text = target[t_start:t_end].strip(ws)
-            if not t_text or not t_text.strip():
-                continue
-            out.append({"source": s_text, "target": t_text, "protected": False, "ignored": False})
-    else:
-        for (s_start, s_end), (t_start, t_end) in zip(s_ranges, t_ranges, strict=True):
-            s_text = source[s_start:s_end].strip(ws)
-            if not s_text or not s_text.strip():
-                continue
-            t_text = target[t_start:t_end].strip(ws)
-            if not t_text or not t_text.strip():
-                continue
-            out.append({
-                "source": clean_control_text(s_text),
-                "target": clean_control_text(t_text),
-                "protected": False,
-                "ignored": False,
-            })
+    for (s_start, s_end), (t_start, t_end) in zip(s_ranges, t_ranges, strict=True):
+        s_text = source[s_start:s_end].strip(ws)
+        if not s_text or not s_text.strip():
+            continue
+        t_text = target[t_start:t_end].strip(ws)
+        if not t_text or not t_text.strip():
+            continue
+        if not texts_clean:
+            s_text = clean_control_text(s_text)
+            t_text = clean_control_text(t_text)
+        out.append({"source": s_text, "target": t_text, "protected": False, "ignored": False})
     return out
 
 

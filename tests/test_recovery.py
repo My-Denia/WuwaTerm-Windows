@@ -434,3 +434,39 @@ def test_collection_stays_off_until_the_last_holder_leaves() -> None:
     assert not gc.isenabled()
     second.__exit__(None, None, None)
     assert gc.isenabled()
+
+
+def test_chunked_recovery_write_matches_plain_json_byte_for_byte(tmp_path: Path) -> None:
+    """Chunked C-speed envelope encoding must match a single json.dumps across chunk boundaries."""
+    path = tmp_path / "recovery" / "draft-chunked.json"
+    # Exceed _STRING_CHUNK (65536), _INT_LIST_CHUNK (4000), and _ITEM_LIST_CHUNK (1000).
+    line_s = '第"段"：包含\\反斜杠与😀表情。'
+    line_t = 'Para "x": backslash \\ and emoji 😀.'
+    count = 1200
+    payload = manuscript.empty_workfile()
+    payload.update(
+        source="\n\n".join(f"{line_s}{i}" for i in range(count)),
+        target="\n\n".join(f"{line_t}{i}" for i in range(count)),
+        direction="en",
+    )
+    ts = {
+        "version": 2,
+        "flags": 0,
+        "source": [1, 0] * 2500,
+        "target": [1, 0] * 2500,
+        "attrs": [[0]] + [[1, i] for i in range(1200)],
+        "owners": list(range(1200)),
+        "units": [[[0, 1], [0, 1], [0, 1], 0, 1, 1, []] for _ in range(1200)],
+        "removed_source": [],
+        "removed_target": [],
+    }
+    recovery.save_recovery(path, payload, translation_state=ts)
+    raw = path.read_bytes()
+    parsed = json.loads(raw.decode("utf-8"))
+    expected = (json.dumps(parsed, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    assert raw == expected
+    loaded = recovery.load_recovery(path)
+    assert loaded.status == "valid"
+    assert loaded.payload["source"] == payload["source"]
+    assert loaded.payload["target"] == payload["target"]
+    assert loaded.translation_state == ts
