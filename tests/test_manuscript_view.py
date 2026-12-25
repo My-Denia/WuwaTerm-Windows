@@ -61,9 +61,11 @@ def client_with(handler) -> ApiClient:
     return ApiClient("https://example.invalid", token_provider=lambda: "test-token", _test_transport=httpx.MockTransport(routed))
 
 
-def install(view: ManuscriptView, source: str, target: str) -> None:
+def install(view: ManuscriptView, source: str, target: str, *, paragraph_protection: list[dict] | None = None) -> None:
     value = empty_workfile()
     value.update(source=source, target=target, direction="zh")
+    if paragraph_protection is not None:
+        value["paragraph_protection"] = paragraph_protection
     view._set_payload(value)
     view._update_controls()
 
@@ -3033,9 +3035,8 @@ def test_target_edit_remaps_protection_and_undo_redo_carry_it(qapp) -> None:
     from wuwaterm_client.manuscript import paragraph_protection_from_ownership
 
     view = ManuscriptView(ApiClient(None))
-    install(view, "S0\n\nS1\n\nS2", "P0\n\nP1\n\nP2")
     entry = _protection(1, "P1", origin="confirmed", source_hash="a" * 64, direction="en-zh")
-    view._payload["paragraph_protection"] = [entry]
+    install(view, "S0\n\nS1\n\nS2", "P0\n\nP1\n\nP2", paragraph_protection=[entry])
     assert view._current_protected_segments() == {1}
 
     inserted = "New\n\n"
@@ -3061,9 +3062,8 @@ def test_deleting_a_paragraph_above_moves_protection_back(qapp) -> None:
     from wuwaterm_client.manuscript import paragraph_protection_from_ownership
 
     view = ManuscriptView(ApiClient(None))
-    install(view, "S0\n\nS1", "P0\n\nP1")
     entry = _protection(1, "P1")
-    view._payload["paragraph_protection"] = [entry]
+    install(view, "S0\n\nS1", "P0\n\nP1", paragraph_protection=[entry])
     assert view._current_protected_segments() == {1}
     view._apply_edit({**view._draft_snapshot(), "target": "P1"},
                      edits=[("target", 0, len("P0\n\n"), 0)])
@@ -3079,9 +3079,8 @@ def test_a_failed_save_keeps_the_open_protection(qapp, tmp_path: Path, monkeypat
     from wuwaterm_client.manuscript import WorkfileError
 
     view = ManuscriptView(ApiClient(None))
-    install(view, "S0", "P0")
     stale = _protection(0, "old", origin="confirmed", source_hash="c" * 64, direction="en-zh")
-    view._payload["paragraph_protection"] = [stale]
+    install(view, "S0", "P0", paragraph_protection=[stale])
     view._path = tmp_path / "draft.json"
 
     def refuse(*_args, **_kwargs):
@@ -3095,9 +3094,8 @@ def test_a_failed_save_keeps_the_open_protection(qapp, tmp_path: Path, monkeypat
 
 def test_a_successful_save_anchors_protection_and_updates_memory(qapp, tmp_path: Path) -> None:
     view = ManuscriptView(ApiClient(None))
-    install(view, "S0", "P0")
-    view._payload["paragraph_protection"] = [
-        _protection(0, "old", origin="confirmed", source_hash="c" * 64, direction="en-zh")]
+    install(view, "S0", "P0", paragraph_protection=[
+        _protection(0, "old", origin="confirmed", source_hash="c" * 64, direction="en-zh")])
     view._path = tmp_path / "draft.json"
     assert view.save_document()
     written = load_workfile(view._path)
@@ -3111,8 +3109,7 @@ def test_consistency_propagation_receives_protected_paragraphs(qapp, monkeypatch
     from wuwaterm_client import consistency_lqa as clqa
 
     view = ManuscriptView(ApiClient(None))
-    install(view, "S0\n\nS1", "T0\n\nT1")
-    view._payload["paragraph_protection"] = [_protection(1, "T1")]
+    install(view, "S0\n\nS1", "T0\n\nT1", paragraph_protection=[_protection(1, "T1")])
     captured: dict = {}
 
     def fake(request, **kwargs):
@@ -3134,9 +3131,8 @@ def test_a_whole_single_paragraph_replacement_keeps_protection_as_manual(qapp) -
     from wuwaterm_client.manuscript import paragraph_protection_from_ownership
 
     view = ManuscriptView(ApiClient(None))
-    install(view, "S0", "Jinhsi")
     original = _protection(0, "Jinhsi", origin="confirmed", source_hash="c" * 64, direction="en-zh")
-    view._payload["paragraph_protection"] = [original]
+    install(view, "S0", "Jinhsi", paragraph_protection=[original])
     assert view._current_protected_segments() == {0}
     view._apply_edit({**view._draft_snapshot(), "target": "Rover"},
                      edits=[("target", 0, len("Jinhsi"), len("Rover"))])
@@ -3155,8 +3151,7 @@ def test_only_an_explicit_whole_document_retranslation_clears_protection(qapp) -
     from wuwaterm_client.manuscript import paragraph_protection_from_ownership
 
     view = ManuscriptView(ApiClient(None))
-    install(view, "S0", "P0\n\nP1")
-    view._payload["paragraph_protection"] = [_protection(0, "P0")]
+    install(view, "S0", "P0\n\nP1", paragraph_protection=[_protection(0, "P0")])
     assert view._current_protected_segments() == {0}
     view._controller.edits.landing = Document.seed(
         "S0", "Whole new text", [dict(start=0, end=2, left=0, right=len("Whole new text"), drafted=True)]
@@ -3180,9 +3175,8 @@ def test_a_multi_edit_machine_write_keeps_the_untouched_confirmed_paragraph(qapp
     source = "S0\n\nS1\n\nS2"
     before = "Yanyang: A\n\nConfirmed: B\n\nYanyang: C"
     after = "Yangyang: A\n\nConfirmed: B\n\nYangyang: C"
-    install(view, source, before)
     entry = _protection(1, "Confirmed: B", origin="confirmed", source_hash="a" * 64, direction="en-zh")
-    view._payload["paragraph_protection"] = [entry]
+    install(view, source, before, paragraph_protection=[entry])
     assert view._current_protected_segments() == {1}
     view._controller.edits.landing = Document.seed(source, after, [
         dict(start=0, end=2, left=0, right=len("Yangyang: A"), drafted=True),
