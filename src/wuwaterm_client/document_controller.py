@@ -579,6 +579,12 @@ class DocumentRunController:
     def current_pairs(self) -> list[Any]:
         return self.alignment.current_pairs(self.edits.payload)
 
+    def memory_pairs(self) -> list[Any]:
+        return self.edits.memory_pairs()
+
+    def active_memory_context(self, side: str, offset: int) -> tuple[Any, str | None, str | None] | None:
+        return self.edits.active_memory_context(side, offset)
+
     def cached_pairs(self) -> list[Any] | None:
         return self.alignment.cached_pairs(self.edits.payload)
 
@@ -710,6 +716,15 @@ class DocumentRunController:
 
     def issue_state(self, issue: sessions.LiveIssue) -> str:
         return self.reviews.issue_state(issue)
+
+    def confirm_protection(
+        self,
+        rows: Sequence[tuple[int, int, str]],
+        direction: str,
+        *,
+        view_state: dict[str, Any] | None = None,
+    ) -> bool:
+        return self.edits.confirm(rows, direction, view_state=view_state)
 
     def apply_edit(
         self,

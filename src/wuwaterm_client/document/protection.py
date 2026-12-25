@@ -18,12 +18,25 @@ from typing import Any
 
 from ..manuscript import (
     MAX_PROTECTED_PARAGRAPHS,
+    _paragraph_at,
     _paragraph_cuts,
     _paragraphs,
+    language_direction_of,
     paragraph_hash,
 )
-from .ownership import KEEP, MANUAL, Document, Line, guarded, stand, target_lines
+from .ownership import (
+    KEEP,
+    MANUAL,
+    Document,
+    Line,
+    all_stood,
+    guarded,
+    stand,
+    target_lines,
+)
 from .state import decode, written_by_hand
+
+_PROT_CACHE: list[tuple[Document, bool, tuple[dict[str, Any], ...]]] = []
 
 
 def needs_protection(doc: Document, protecting: bool) -> bool:
@@ -43,7 +56,9 @@ def protected_lines(doc: Document, protecting: bool) -> list[Line]:
 
 def standing(doc: Document, protecting: bool) -> Document:
     """Before the first machine translation or approval: mark existing lines as brought."""
-    return doc if needs_protection(doc, protecting) else stand(doc, lambda *_: None)
+    if needs_protection(doc, protecting) or all_stood(doc):
+        return doc
+    return stand(doc, lambda *_: None)
 
 
 def holding(paragraphs: Sequence[Mapping[str, Any]], lines: Sequence[Line]) -> list[Mapping[str, Any] | None]:
@@ -67,20 +82,35 @@ def protected_paragraphs(doc: Document, protecting: bool) -> set[int]:
 
 def paragraph_protection_of(doc: Document, protecting: bool) -> list[dict[str, Any]]:
     """Protection entries for save: each paragraph with a protected line."""
-    lines = protected_lines(doc, protecting)
+    flag = bool(protecting)
+    for cached_doc, cached_flag, cached_entries in _PROT_CACHE:
+        if cached_doc is doc and cached_flag is flag:
+            return [dict(e) for e in cached_entries]
+    lines = protected_lines(doc, flag)
     if not lines:
-        return []
-    found: dict[int, dict[str, Any]] = {}
-    for line, p in zip(lines, holding(_paragraphs(doc.target), lines)):
-        kept = line.stood.kept if line.stood is not None and isinstance(line.stood.kept, Mapping) else MANUAL
-        if p is None or (p["index"] in found and (found[p["index"]]["source_hash"] or not kept["source_hash"])):
-            continue
-        existing = found.get(p["index"])
-        target_hash = existing["target_hash"] if existing is not None else paragraph_hash(p["text"])
-        base = kept if kept["source_hash"] else MANUAL
-        origin = "confirmed" if base["origin"] == "confirmed" and base["target_hash"] == target_hash else "manual"
-        found[p["index"]] = {**base, "origin": origin, "target_index": p["index"], "target_hash": target_hash}
-    return list(found.values())
+        result: list[dict[str, Any]] = []
+    else:
+        found: dict[int, dict[str, Any]] = {}
+        para_cache: dict[int, dict[str, Any] | None] = {}
+        cuts = _paragraph_cuts(doc.target)
+        for line in lines:
+            p_idx = bisect_right(cuts, line.start)
+            if p_idx not in para_cache:
+                para_cache[p_idx] = _paragraph_at(doc.target, line.start)
+            p = para_cache[p_idx]
+            kept = line.stood.kept if line.stood is not None and isinstance(line.stood.kept, Mapping) else MANUAL
+            if p is None or (p["index"] in found and (found[p["index"]]["source_hash"] or not kept["source_hash"])):
+                continue
+            existing = found.get(p["index"])
+            target_hash = existing["target_hash"] if existing is not None else paragraph_hash(p["text"])
+            base = kept if kept["source_hash"] else MANUAL
+            origin = "confirmed" if base["origin"] == "confirmed" and base["target_hash"] == target_hash else "manual"
+            found[p["index"]] = {**base, "origin": origin, "target_index": p["index"], "target_hash": target_hash}
+        result = list(found.values())
+    _PROT_CACHE.append((doc, flag, tuple(dict(e) for e in result)))
+    if len(_PROT_CACHE) > 4:
+        _PROT_CACHE.pop(0)
+    return result
 
 
 def _held_by(
@@ -126,6 +156,40 @@ def open_protection(
         doc,
         lambda line, idx: held[idx] if held[idx] is not None else (MANUAL if full and line.by != "machine" else None),
     )
+
+
+def confirm_protection(
+    doc: Document,
+    protecting: bool,
+    rows: Sequence[tuple[int, int, str]],
+    direction: str,
+) -> Document:
+    """Stamp ``confirmed`` protection onto target lines overlapping ``rows``
+    (each ``(target_start, target_end, source_text)``). Preserves earlier
+    brought lines via ``standing`` and returns ``doc`` unchanged if already held."""
+    if not rows or not doc.target.strip():
+        return doc
+    lang_dir = language_direction_of(direction)
+    lines = target_lines(doc)
+    if not lines:
+        return doc
+    paragraphs = holding(_paragraphs(doc.target), lines)
+    spans = [{"start": a, "end": b, "source": src} for a, b, src in sorted(rows)]
+    confirmed = holding(spans, lines)
+    entries: list[dict[str, Any] | None] = []
+    for row, para in zip(confirmed, paragraphs):
+        if row is None or para is None:
+            entries.append(None)
+            continue
+        entries.append({
+            "target_index": para["index"],
+            "target_hash": paragraph_hash(para["text"]),
+            "origin": "confirmed",
+            "source_hash": paragraph_hash(row["source"]),
+            "direction": lang_dir,
+        })
+    rest = KEEP if needs_protection(doc, protecting) else None
+    return stand(doc, lambda _line, idx: rest if entries[idx] is None else entries[idx])
 
 
 def same_protection(before: Document, after: Document, protecting: bool) -> Document:

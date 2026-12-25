@@ -68,6 +68,7 @@ jobs:
     if: ${{ inputs.run_test }}
     needs: core-wheels
     runs-on: windows-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:

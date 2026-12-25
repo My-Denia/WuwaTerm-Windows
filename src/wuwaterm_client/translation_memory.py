@@ -815,10 +815,11 @@ class TranslationMemory:
             connection.close()
 
     def _write_connection(self) -> sqlite3.Connection:
-        # Every write path goes through here: retire the few-shot index now,
+        # Every write path goes through here: retire derived read indexes now,
         # before the write lands, so no later read can serve pre-write pairs
         # (the WAL sidecar stat in the key covers other connections).
         self._few_shot_cache = None
+        self._legacy_split_cache = None
         self._few_shot_version = getattr(self, "_few_shot_version", 0) + 1
         self.path.parent.mkdir(parents=True, exist_ok=True)
         connection = self._connect()
@@ -1260,7 +1261,8 @@ class TranslationMemory:
                 stat = path.stat()
             except OSError:
                 return None
-            return (stat.st_mtime_ns, stat.st_size)
+            # Opening the store to read leaves a new, empty -wal beside it.
+            return (stat.st_mtime_ns, stat.st_size) if stat.st_size else None
 
         # WAL commits land in the -wal sidecar and may leave the main file
         # untouched, so both stats (plus this instance's write version)
@@ -1417,6 +1419,88 @@ class TranslationMemory:
             results.append(TmSegmentClassification(index=index, source=sources[index], status=status, match=best))
         return results
 
+    def _legacy_split_index(
+        self, connection: sqlite3.Connection | None,
+    ) -> dict[str, dict[tuple[object, ...], list[TmEntry]]]:
+        """In-memory paragraph/line lookup index derived from legacy multi-paragraph
+        TM entries without mutating the SQLite store or competing for the
+        ``MAX_TM_ENTRIES`` cap. Cached by ``reference_revision()``."""
+        if connection is None:
+            return {}
+        rev = self.reference_revision()
+        cached = getattr(self, "_legacy_split_cache", None)
+        if cached is not None and cached[0] == rev:
+            return cached[1]
+        rows = connection.execute(
+            "SELECT * FROM tm_entries"
+            " WHERE instr(source_text, char(10)) > 0 AND instr(target_text, char(10)) > 0"
+            f" ORDER BY {_LOOKUP_ORDER}"
+        ).fetchall()
+        by_ctx: dict[tuple[object, ...], list[TmEntry]] = {}
+        by_hash: dict[tuple[object, ...], list[TmEntry]] = {}
+        by_mask: dict[tuple[object, ...], list[TmEntry]] = {}
+        by_norm: dict[tuple[object, ...], list[TmEntry]] = {}
+        parsed: list[tuple[TmEntry, list[str], list[str], list[str]]] = []
+        chunk_ends: dict[tuple[str, str], tuple[str, str]] = {}
+        for row in rows:
+            entry = _entry_from_row(row)
+            parts = _split_legacy_pair(entry.source_text, entry.target_text)
+            if not parts:
+                continue
+            src_parts, tgt_parts = parts
+            hashes = [source_hash(p) for p in src_parts]
+            parsed.append((entry, src_parts, tgt_parts, hashes))
+            chunk_ends.setdefault((entry.direction, entry.source_hash), (hashes[0], hashes[-1]))
+        seq = 0
+        for entry, src_parts, tgt_parts, hashes in parsed:
+            last_i = len(src_parts) - 1
+            for i, (sp, tp) in enumerate(zip(src_parts, tgt_parts)):
+                seq += 1
+                if i > 0:
+                    prev_h = hashes[i - 1]
+                elif entry.prev_source_hash is None:
+                    prev_h = None
+                else:
+                    prev_end = chunk_ends.get((entry.direction, entry.prev_source_hash))
+                    prev_h = prev_end[1] if prev_end is not None else entry.prev_source_hash
+                if i < last_i:
+                    next_h = hashes[i + 1]
+                elif entry.next_source_hash is None:
+                    next_h = None
+                else:
+                    next_end = chunk_ends.get((entry.direction, entry.next_source_hash))
+                    next_h = next_end[0] if next_end is not None else entry.next_source_hash
+                derived = TmEntry(
+                    id=-seq,
+                    direction=entry.direction,
+                    source_text=sp,
+                    target_text=tp,
+                    prev_source_hash=prev_h,
+                    next_source_hash=next_h,
+                    origin=entry.origin,
+                    terms_db_revision=entry.terms_db_revision,
+                    game_version=entry.game_version,
+                    note=entry.note,
+                    use_count=entry.use_count,
+                    created_at=entry.created_at,
+                    updated_at=entry.updated_at,
+                    source_hash=hashes[i],
+                    source_norm=normalize_source(sp),
+                    source_masked=numeric_mask(sp),
+                )
+                by_ctx.setdefault((entry.direction, derived.source_hash, prev_h, next_h), []).append(derived)
+                by_hash.setdefault((entry.direction, derived.source_hash), []).append(derived)
+                by_mask.setdefault((entry.direction, derived.source_masked), []).append(derived)
+                by_norm.setdefault((entry.direction, derived.source_norm), []).append(derived)
+        index = {
+            TM_MATCH_CONTEXT_EXACT: by_ctx,
+            TM_MATCH_EXACT: by_hash,
+            TM_MATCH_NUMERIC_VARIANT: by_mask,
+            TM_MATCH_NORMALIZED_EXACT: by_norm,
+        }
+        self._legacy_split_cache = (rev, index)
+        return index
+
     def _ranked(
         self,
         queries: Sequence[TmQuery],
@@ -1427,28 +1511,48 @@ class TranslationMemory:
         The order is the one ``lookup_segment`` documents: best kind first, then
         most used, most recent, then the lowest id. Rows are ordered before they
         are read into records, so only the matches an answer keeps are built.
+        Legacy multi-paragraph entries with matching paragraph/line counts are
+        also searched via an in-memory split index without touching the DB.
         """
-        found: list[list[tuple[int, str, sqlite3.Row]]] = [[] for _ in queries]
+        found: list[list[tuple[int, str, TmEntry]]] = [[] for _ in queries]
+        seen_pairs: list[set[tuple[str, str]]] = [set() for _ in queries]
         for position, kind, row in _lookup_rows(connection, queries):
-            found[position].append((_RANK[kind], kind, row))
+            entry = _entry_from_row(row)
+            found[position].append((_RANK[kind], kind, entry))
+            seen_pairs[position].add((entry.source_text, entry.target_text))
+        split_index = self._legacy_split_index(connection)
+        if any(split_index.values()):
+            for kind, _columns, key_fn in _LOOKUP_READS:
+                bucket_map = split_index[kind]
+                if not bucket_map:
+                    continue
+                for position, query in enumerate(queries):
+                    if kind == TM_MATCH_CONTEXT_EXACT and not query.needs_context:
+                        continue
+                    for entry in bucket_map.get((query.direction, *key_fn(query)), ()):
+                        pair_key = (entry.source_text, entry.target_text)
+                        if pair_key in seen_pairs[position]:
+                            continue
+                        seen_pairs[position].add(pair_key)
+                        found[position].append((_RANK[kind], kind, entry))
         instants: dict[str, datetime.datetime] = {}
         best: list[list[TmMatch]] = []
         for candidates, query in zip(found, queries):
-            # ``sorted`` is stable, so equal kinds keep the order the reads
-            # returned: most used, most recent, then the lowest id.
+            # Real stored entries (id > 0) rank ahead of derived splits (id < 0) on ties.
             ranked = sorted(
                 candidates,
                 key=lambda candidate: (
                     candidate[0],
-                    -int(candidate[2]["use_count"]),
-                    -_timestamp(instants, candidate[2]["updated_at"]),
-                    int(candidate[2]["id"]),
+                    -candidate[2].use_count,
+                    -_timestamp(instants, candidate[2].updated_at),
+                    0 if candidate[2].id > 0 else 1,
+                    abs(candidate[2].id),
                 ),
             )
             terms, game = query.terms, query.game
             best.append([
-                self._match(_entry_from_row(row), kind, terms, game)
-                for _, kind, row in ranked[:query.limit]
+                self._match(entry, kind, terms, game)
+                for _, kind, entry in ranked[:query.limit]
             ])
         return best
 
@@ -1746,6 +1850,25 @@ def _lookup_read(
         f" ORDER BY {_LOOKUP_ORDER} LIMIT ?",
         (query.direction, *values, query.row_limit),
     ).fetchall()
+
+
+_LEGACY_BLANK = re.compile(r"(?:\r\n|\r(?!\n)|\n)[^\S\r\n]*(?:\r\n|\r|\n)")
+_LEGACY_LINE = re.compile(r"\r\n|\r|\n")
+
+
+def _split_legacy_pair(source: str, target: str) -> tuple[list[str], list[str]] | None:
+    """Split a legacy multi-paragraph or multi-line TM entry into matching parts,
+    or None when the two sides do not share the same structure or count."""
+    s_blank = bool(_LEGACY_BLANK.search(source))
+    t_blank = bool(_LEGACY_BLANK.search(target))
+    if s_blank != t_blank:
+        return None
+    splitter = _LEGACY_BLANK if s_blank else _LEGACY_LINE
+    s_parts = [part.strip() for part in splitter.split(source) if part.strip()]
+    t_parts = [part.strip() for part in splitter.split(target) if part.strip()]
+    if len(s_parts) <= 1 or len(s_parts) != len(t_parts):
+        return None
+    return s_parts, t_parts
 
 
 @contextlib.contextmanager

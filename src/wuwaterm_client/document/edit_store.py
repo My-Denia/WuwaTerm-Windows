@@ -11,7 +11,9 @@ import copy
 import difflib
 import re
 import time
+from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from itertools import accumulate
 from typing import Any
 
@@ -50,13 +52,116 @@ from ..manuscript import (
     restore_paragraph_protection,
     sanitize_duplicate_choices,
 )
-from ..segmentation import SEGMENTATION_VERSION
+from ..segmentation import (
+    SEGMENTATION_VERSION,
+    STATUS_NEEDS_MANUAL_SPLIT,
+    STATUS_READY,
+    STATUS_UNPAIRED_TARGET,
+    STATUS_UNTRANSLATED,
+    Region,
+    SegmentPair,
+    _core,
+)
 from .alignment_state import AlignmentState
 from .ownership import (
-    MANUAL, Document, _paired, plan, realign, replace_pair, translations_of, untranslated_spans,
+    MANUAL,
+    Document,
+    _paired,
+    _paragraphs as ow_paragraphs,
+    memory_groups,
+    plan,
+    realign,
+    replace_pair,
+    translations_of,
+    unpaired,
+    untranslated_spans,
 )
 from .ownership import edit as edit_ownership
-from .protection import carried_protection, needs_protection, open_protection, same_protection
+from .protection import carried_protection, confirm_protection, needs_protection, open_protection, same_protection
+
+
+@dataclass(frozen=True)
+class _MemoryEntry:
+    pair: SegmentPair
+    src_spans: tuple[tuple[int, int], ...]
+    tgt_spans: tuple[tuple[int, int], ...]
+    replaceable: bool = False
+    cut: bool = False
+
+
+def _entries_of(doc: Document, spans: Sequence[tuple[int, int]], index: int = 0) -> list[_MemoryEntry]:
+    """Minimal live-ownership groups over ``spans``, numbered from ``index``."""
+    cores = [_core(doc.source, a, b) for a, b in spans]
+    # Text nobody has paired yet may be the translation of any that has none.
+    loose = STATUS_NEEDS_MANUAL_SPLIT if unpaired(doc) else STATUS_UNTRANSLATED
+    out: list[_MemoryEntry] = []
+    last = 0
+    for first_i, src_spans, tgt_spans, ready, clean, cut in memory_groups(doc, cores):
+        a, b = src_spans[0][0], src_spans[-1][1]
+        if tgt_spans:
+            x, last = tgt_spans[0][0], tgt_spans[-1][1]
+            status = STATUS_READY if ready else STATUS_NEEDS_MANUAL_SPLIT
+            replaceable = clean
+        else:
+            x = last  # untranslated: where its translation would go
+            status = loose
+            replaceable = status == STATUS_UNTRANSLATED
+        pair = SegmentPair(index + first_i, status, False, Region(a, b, a, b), Region(x, last, x, last))
+        out.append(_MemoryEntry(pair, src_spans, tgt_spans, replaceable, cut))
+    return out
+
+
+def _memory_entries(doc: Document, alignments: Sequence[Mapping[str, Any]] | None) -> list[_MemoryEntry]:
+    """Each source paragraph (or line in single-newline text), or explicit alignment, paired."""
+    spans = (
+        [(e["source"]["start"], e["source"]["end"]) for e in alignments if e.get("source")]
+        if alignments
+        else ow_paragraphs(doc.source)
+    )
+    entries = _entries_of(doc, spans)
+    covered = sorted(span for entry in entries for span in entry.tgt_spans)
+    at = 0  # translation of nothing here, after them: it is nobody's neighbour
+    for x, y in [*covered, (len(doc.target),) * 2]:
+        a, b = _core(doc.target, at, max(at, x))
+        if doc.target[a:b].strip():
+            pair = SegmentPair(-1, STATUS_UNPAIRED_TARGET, False, Region(0, 0, 0, 0), Region(a, b, a, b))
+            entries.append(_MemoryEntry(pair, (), ((a, b),)))
+        at = max(at, y)
+    return entries
+
+
+def _source_near(doc: Document, offset: int) -> tuple[int, int] | None:
+    """A source range around what the translation at ``offset`` was made from."""
+    at, keys = 0, None
+    for run in doc.tgt.runs:
+        if at + run.size > offset:
+            keys = run.keys
+            break
+        if run.keys:
+            keys = run.keys
+        at += run.size
+    if not keys:
+        return None
+    at, found = 0, []
+    for run in doc.src.runs:
+        if not keys.isdisjoint(run.keys):
+            found += at, at + run.size
+        at += run.size
+    return (found[0], found[-1]) if found else None
+
+
+def _locate(entries: Sequence[_MemoryEntry], side: str, offset: int) -> tuple[int | None, bool]:
+    """The entry whose interval on ``side`` holds ``offset`` (exact interior),
+    else the one ending at ``offset`` (``on_end=True``)."""
+    ends = None
+    attr = "src_spans" if side == "source" else "tgt_spans"
+    for i, entry in enumerate(entries):
+        for s, e in getattr(entry, attr):
+            if s <= offset < e and (ends is None or entry.pair.source.end):
+                return i, False
+            if s < e == offset:
+                ends = i
+    return ends, ends is not None
 
 
 def _approved_translation(value: Mapping[str, Any]) -> list[tuple[int, int]]:
@@ -256,6 +361,9 @@ class DocumentEditStore:
         self.clock: Callable[[], float] = clock or (lambda: time.monotonic() * 1000.0)
 
         self._payload: dict[str, Any] = empty_workfile()
+        self._memory: tuple[
+            Document, Any, list[SegmentPair], list[_MemoryEntry], dict[SegmentPair, _MemoryEntry]
+        ] | None = None
         self.protecting: Callable[[], bool] = lambda: False
         self._preloaded: tuple[Document, bool] | None = None
         self.ownership: Document = ownership_of(self._payload)
@@ -472,6 +580,133 @@ class DocumentEditStore:
         serial = self._record_step(self.draft_snapshot(), None)
         self.ownership, self._typing, self._composition = paired, None, None
         return serial
+
+    def _cached_memory_entries(self) -> list[_MemoryEntry]:
+        doc, alignments = self.ownership, self.payload.get("alignments") or None
+        if self._memory is None or self._memory[0] is not doc or self._memory[1] != alignments:
+            entries = _memory_entries(doc, alignments)
+            self._memory = doc, alignments, [e.pair for e in entries], entries, {e.pair: e for e in entries}
+        return self._memory[3]
+
+    def memory_pairs(self) -> list[SegmentPair]:
+        """Each source paragraph (or line), or explicit alignment, with the text
+        that translates it. ``ready`` only where the pair is exact."""
+        self._cached_memory_entries()
+        return self._memory[2]
+
+    def replaceable_target(
+        self,
+        pair: SegmentPair | None = None,
+        *,
+        span: tuple[int, int] | None = None,
+    ) -> tuple[int, int] | tuple[()] | None:
+        """Exact target range replaceable for ``pair`` or source ``span``; ``()`` if untranslated, else ``None``."""
+        entries = self._cached_memory_entries()
+        if pair is not None:
+            if pair.status == STATUS_UNPAIRED_TARGET:
+                return None
+            entry = self._memory[4].get(pair)
+            if entry is None or not entry.replaceable:
+                return None
+            return entry.tgt_spans[0] if entry.tgt_spans else ()
+        assert span is not None
+        start, end = span
+        doc = self.ownership
+        source, target = doc.source, doc.target
+        matched = [e for e in entries if any(a < end and start < b for a, b in e.src_spans)]
+        if not matched or not all(e.replaceable for e in matched):
+            return None
+        covered = sorted(s for e in matched for s in e.src_spans)
+        if covered[0][0] < start or covered[-1][1] > end:
+            return None
+        if source[start:covered[0][0]].strip() or source[covered[-1][1]:end].strip():
+            return None
+        if any(source[a[1]:b[0]].strip() for a, b in zip(covered, covered[1:])):
+            return None
+        targets = sorted(e.tgt_spans[0] for e in matched if e.tgt_spans)
+        if not targets:
+            return ()
+        if any(target[a[1]:b[0]].strip() for a, b in zip(targets, targets[1:])):
+            return None
+        return (targets[0][0], targets[-1][1])
+
+    def active_memory_context(self, side: str, offset: int) -> tuple[SegmentPair, str | None, str | None] | None:
+        """The memory pair at ``(side, offset)`` and the source before and after it.
+
+        Only the paragraphs around the caret are paired where they settle it."""
+        doc, alignments = self.ownership, self.payload.get("alignments") or None
+        source, text = doc.source, doc.source if side == "source" else doc.target
+        entries: list[_MemoryEntry] = []
+        at: int | None = None
+        fresh = self._memory is not None and self._memory[0] is doc and self._memory[1] == alignments
+        near = (offset, offset) if side == "source" else _source_near(doc, offset)
+        if near and not (fresh or alignments):
+            spans = ow_paragraphs(source)
+            lo = max(0, bisect_right(spans, (near[0], len(source))) - 4)
+            hi = bisect_right(spans, (near[1], len(source))) + 3
+            entries = _entries_of(doc, spans[lo:hi], lo)
+            at, on_end = _locate(entries, side, offset)
+            if at is not None:
+                # Reject if the window edge cut this group or a neighbour, an
+                # outside group could start right at ``offset``, or an
+                # untranslated group cannot settle its insertion point locally.
+                if (
+                    (on_end and offset < len(text) and not text[offset].isspace())
+                    or (lo and at < 1)
+                    or (hi < len(spans) and at + 1 >= len(entries))
+                    or any(e.cut for e in entries[max(0, at - 1):at + 2])
+                ):
+                    at = None
+                elif lo and not entries[at].tgt_spans:
+                    settled = False
+                    for k in range(at - 1, -1, -1):
+                        if entries[k].cut:
+                            break
+                        if entries[k].tgt_spans:
+                            settled = True
+                            break
+                    if not settled:
+                        at = None
+        if at is None:
+            entries = self._cached_memory_entries()
+            if not entries:
+                return None
+            at, _ = _locate(entries, side, offset)
+        if at is None:
+            attr = "src_spans" if side == "source" else "tgt_spans"
+            before = [(e, i) for i, entry in enumerate(entries) for s, e in getattr(entry, attr) if s < e <= offset]
+            if before:
+                at = max(before)[1]
+            else:
+                after = [(s, i) for i, entry in enumerate(entries) for s, e in getattr(entry, attr) if s < e]
+                at = min(after)[1] if after else 0
+        pair = entries[at].pair
+        if pair.status == STATUS_UNPAIRED_TARGET:
+            return pair, None, None
+        prev_s = (
+            source[entries[at - 1].pair.source.core_start:entries[at - 1].pair.source.core_end] or None
+            if at > 0 and entries[at - 1].pair.status != STATUS_UNPAIRED_TARGET else None
+        )
+        next_s = (
+            source[entries[at + 1].pair.source.core_start:entries[at + 1].pair.source.core_end] or None
+            if at + 1 < len(entries) and entries[at + 1].pair.status != STATUS_UNPAIRED_TARGET else None
+        )
+        return pair, prev_s, next_s
+
+    def confirm(
+        self,
+        rows: Sequence[tuple[int, int, str]],
+        direction: str,
+        *,
+        view_state: dict[str, Any] | None = None,
+    ) -> bool:
+        """Record confirmed paragraph protection as one undoable step."""
+        updated = confirm_protection(self.ownership, self.protecting(), rows, direction)
+        if updated is self.ownership:
+            return False
+        self._record_step(self.draft_snapshot(), view_state)
+        self.ownership, self._typing, self._composition = updated, None, None
+        return True
 
     def _apply_text_edits(
         self,

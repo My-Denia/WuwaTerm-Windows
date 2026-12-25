@@ -75,6 +75,7 @@ class ActiveSegment:
     next_unhashable: bool = False
     terms_db_revision: str | None = None
     game_version: str | None = None
+    confirmable: bool = True
 
 
 @dataclass(frozen=True)
@@ -291,14 +292,13 @@ class TranslationMemoryPanel(QFrame):
             self._set_actions_enabled(False, True)
             return
         if len(active.source) > MAX_SOURCE:
-            # Longer than the store holds: the value would be refused, so it is
-            # not looked up and not reported as a file problem. Checking reuse
-            # still works, because it skips only the segments it cannot read.
+            # Longer than the store holds: skip memory lookup, but keep Confirm
+            # enabled so a recognized long paragraph can still be protected.
             self._set_notice(strings.TM_PANEL_SOURCE_TOO_LONG.format(
                 length=len(active.source), max=MAX_SOURCE))
-            self._set_actions_enabled(False, True)
+            self._set_actions_enabled(active.confirmable and bool(active.target.strip()), True)
             return
-        self._set_actions_enabled(bool(active.target.strip()), True)
+        self._set_actions_enabled(active.confirmable and bool(active.target.strip()), True)
         try:
             self._matches = memory.lookup_segment(
                 active.source,
@@ -316,7 +316,11 @@ class TranslationMemoryPanel(QFrame):
             self._set_actions_enabled(False, False)
             return
         if not self._matches:
-            self._set_notice(strings.TM_PANEL_NO_MATCH)
+            self._set_notice(
+                strings.TM_PANEL_CONFIRM_NOT_READY
+                if not active.confirmable and active.target.strip()
+                else strings.TM_PANEL_NO_MATCH
+            )
             return
         self.count_label.setText(
             strings.TM_PANEL_COUNT.format(n=len(memory))
