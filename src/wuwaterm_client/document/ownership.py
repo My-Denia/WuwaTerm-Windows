@@ -178,12 +178,12 @@ _NEAR = 64  # pieces on either side of a splice that reach the next line
 
 class _Run:
     """An immutable block of pieces, caching what whole-document passes ask of it."""
-    __slots__ = ("items", "size", "_keys", "_loose", "_ranges")
+    __slots__ = ("items", "size", "_keys", "_loose", "_ranges", "_changed")
 
     def __init__(self, items):
         self.items = items
         self.size = sum(len(p.text) for p in items)
-        self._keys = self._loose = self._ranges = None
+        self._keys = self._loose = self._ranges = self._changed = None
 
     @property
     def keys(self):
@@ -216,6 +216,33 @@ class _Run:
                 pos = end
             self._ranges = found, broken
         return self._ranges
+
+    @property
+    def changed_parts(self):
+        """(suspect, exact_keys): local owned ranges in ``self.ranges`` that do not
+        stand alone matching ``k.source``, and the owners that do."""
+        if self._changed is None:
+            ranges, _ = self.ranges
+            multi = set().union(*{id(p.owners): p.owners for _, _, p, _ in ranges if len(p.owners) > 1}.values())
+            counts = {}
+            for _, _, p, _ in ranges:
+                if len(p.owners) == 1:
+                    k = p.owners[0]
+                    counts[k] = counts.get(k, 0) + 1
+            text = "".join(p.text for p in self.items)
+            suspect, exact = [], []
+            n = len(ranges)
+            for idx, (a, b, p, after_break) in enumerate(ranges):
+                if not p.owners:
+                    continue
+                k = p.owners[0]
+                if (len(p.owners) == 1 and counts[k] == 1 and k not in multi and k.source
+                        and b - a == len(k.source) and text.startswith(k.source, a)):
+                    exact.append(k)
+                else:
+                    suspect.append((idx == 0, idx == n - 1, a, b, p, after_break))
+            self._changed = tuple(suspect), frozenset(exact)
+        return self._changed
 
 
 class Parts:
@@ -687,13 +714,46 @@ def _changed(doc, translated):
     """(a, b, owners) of each stretch of source that no longer says what its
     translation was written from, in order. Owners whose text interleaves or is
     shared are one stretch. ``translated``: the owners found on the target."""
+    if not translated:
+        return []
+    runs = doc.src.runs
+    # Owners appearing in more than one block cannot be judged from one block alone.
+    seen, dup = set(), set()
+    for run in runs:
+        rk = run.keys
+        if not seen.isdisjoint(rk):
+            dup |= seen & rk
+        seen |= rk
     lists, held, spans = {}, None, None  # id(owner list) -> (owners, its stretches)
-    for a, b, p in _ranges(doc.src):
-        if p.owners is not held:
-            held = p.owners
-            spans = lists.setdefault(id(held), (held, []))[1] if held else None
-        if spans is not None:
-            spans.append((a, b))
+    prev_tail = None  # (piece, trailing_break, span_list) when a block ended in a suspect range
+    pos, run_starts = 0, []
+    for run in runs:
+        run_starts.append(pos)
+        suspect, exact = run.changed_parts
+        ranges, trailing = run.ranges
+        if dup and not dup.isdisjoint(exact):
+            n = len(ranges)
+            items = [(idx == 0, idx == n - 1, a, b, p, after_break)
+                     for idx, (a, b, p, after_break) in enumerate(ranges)
+                     if p.owners and (len(p.owners) > 1 or p.owners[0] not in exact or p.owners[0] in dup)]
+        else:
+            items = suspect
+        next_tail = None
+        for is_first, is_last, a, b, p, after_break in items:
+            if is_first and prev_tail is not None and not prev_tail[1] and not after_break and _same(prev_tail[0], p):
+                prev_tail[2][-1] = (prev_tail[2][-1][0], pos + b)
+                if is_last:
+                    next_tail = (p, trailing, prev_tail[2])
+                continue
+            if p.owners is not held:
+                held = p.owners
+                spans = lists.setdefault(id(held), (held, []))[1]
+            spans.append((pos + a, pos + b))
+            if is_last:
+                next_tail = (p, trailing, spans)
+        prev_tail = (next_tail if ranges
+                     else (prev_tail[0], prev_tail[1] or trailing, prev_tail[2]) if prev_tail else None)
+        pos += run.size
     s, found = doc.source, {}  # owner -> the lists it is on
     for owners, stretches in lists.values():
         for k in owners:
@@ -725,13 +785,42 @@ def _changed(doc, translated):
         odd.add(k)
     if not odd:
         return []
-    joined = []
-    for a, b, k in sorted(groups, key=itemgetter(0, 1)):
-        if joined and a < joined[-1][1]:
-            joined[-1][1] = max(joined[-1][1], b)
-            joined[-1][2].append(k)
-        else:
-            joined.append([a, b, [k]])
+
+    def join_groups(items):
+        out = []
+        for a, b, k in sorted(items, key=itemgetter(0, 1)):
+            if out and a < out[-1][1]:
+                out[-1][1] = max(out[-1][1], b)
+                out[-1][2].append(k)
+            else:
+                out.append([a, b, [k]])
+        return out
+
+    joined = join_groups(groups)
+    # A changed stretch may span over untouched owners that were skipped above.
+    added, seen_exact = False, set()
+    for lo, hi, keys in joined:
+        if odd.isdisjoint(keys):
+            continue
+        ri = max(0, bisect_right(run_starts, lo) - 1)
+        rj = bisect_left(run_starts, hi)
+        for idx in range(ri, rj):
+            run = runs[idx]
+            _, exact = run.changed_parts
+            if not exact:
+                continue
+            rpos = run_starts[idx]
+            for a, b, p, _ in run.ranges[0]:
+                if len(p.owners) == 1:
+                    k = p.owners[0]
+                    if k in exact and k not in dup and k in translated and k not in seen_exact:
+                        ga, gb = rpos + a, rpos + b
+                        if ga < hi and lo < gb:
+                            groups.append((ga, gb, k))
+                            seen_exact.add(k)
+                            added = True
+    if added:
+        joined = join_groups(groups)
     return [(a, b, keys) for a, b, keys in joined
             # Several run onto one line still say, in order, what each said; one
             # whose words a saved file could not quote says nothing to compare.

@@ -292,6 +292,7 @@ class TranslateView(QWidget):
         self.open_manuscript.setEnabled(False)
         self._completed_source = None
         self._completed_direction = None
+        self._completed_draft = QuickDraft()
 
         def editor_surface(label: QLabel, editor: QPlainTextEdit) -> QFrame:
             surface = QFrame(self)
@@ -506,6 +507,7 @@ class TranslateView(QWidget):
         self._generation += 1
         self._task = None
         self._partial = QuickDraft()
+        self._completed_draft = QuickDraft()
         self._capabilities = None
         self._prompt_ref_record = None
         self.retrieval_bar.set_capabilities(None)
@@ -522,15 +524,17 @@ class TranslateView(QWidget):
 
     def manuscript_draft(self):
         """``(source, translation, direction, segments)`` for the manuscript.
-        ``segments``: what an interrupted run had translated, each with the
-        source range it translates, so the manuscript can own it as such."""
+        ``segments``: untouched machine-translated units, each with the source
+        range it translates, so the manuscript owns them as machine drafts."""
         source = self.input_edit.toPlainText()
         direction = self._selected_direction()
-        if source == self._completed_source and direction in (None, self._completed_direction):
-            return source, self.result_edit.toPlainText(), self._completed_direction, []
-        draft = self._partial  # emptied by any change of input or direction
+        shown = self.result_edit.toPlainText()
+        completed = source == self._completed_source and direction in (None, self._completed_direction)
+        draft = self._completed_draft if completed else self._partial  # emptied by any change of input or direction
         if not draft.done:
-            return source, "", direction, []
+            return (source, shown, self._completed_direction, []) if completed else (source, "", direction, [])
+        if shown != draft.text().replace("\r\n", "\n").replace("\r", "\n"):
+            return source, shown, draft.direction, []
         doc = DocumentText(source)
         return source, "", draft.direction, [
             (doc.original(d["start"]), doc.original(d["end"]), draft.output[d["start"]], d["refs"]) for d in draft.done
@@ -670,8 +674,9 @@ class TranslateView(QWidget):
                 self._show_error(ClientError(ERROR_CANCELLED))
         else:
             if self._is_current(generation):
-                self._partial = QuickDraft()
+                completed_draft, self._partial = self._partial, QuickDraft()
                 self._show_result(result, source_text=text, want_prompt_refs=want_prompt_refs)
+                self._completed_draft = completed_draft
         finally:
             if self._is_current(generation):
                 self._set_idle()
@@ -753,6 +758,7 @@ class TranslateView(QWidget):
         input, and a failed request is exactly when they need it kept.
         """
         self._completed_source = None
+        self._completed_draft = QuickDraft()
         self._show_preview(None)
         self.banner.clear()
         self.field_error.clear()

@@ -1077,7 +1077,11 @@ class MainWindow(QMainWindow):
         view = self.manuscript_view
         if not source.strip() or not view._input_ready():
             return
-        if not view.source_edit.can_display(source) or not view.target_edit.can_display(target):
+        if (
+            not view.source_edit.can_display(source)
+            or not view.target_edit.can_display(target)
+            or any(not view.target_edit.can_display(seg[2]) for seg in segments)
+        ):
             self.translate_view.status_label.set_text(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
             return
         if not view.new_document():

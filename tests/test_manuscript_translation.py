@@ -1429,3 +1429,152 @@ def test_a_request_left_early_is_closed_before_the_next_is_sent(qapp) -> None:
     finally:
         loop.close()
         asyncio.set_event_loop(None)
+
+
+def test_source_edits_and_undo_while_translating_keep_unchanged_and_protect_human_text(qapp) -> None:
+    p0 = "第一段今汐在今州城主持议事。" + "风从山谷吹来。" * 140
+    p1 = "第二段椿静静站在红椿蕊树下。" + "夜色逐渐深沉。" * 140
+    p2 = "第三段忌炎在营帐中部署防线。" + "战鼓隐约回响。" * 140
+    p_new = "新增段漂泊者抵达黑海岸。" + "潮声轻轻拍岸。" * 140
+    three = "\n\n".join((p0, p1, p2))
+
+    def replace_text(editor, old: str, new: str) -> None:
+        idx = editor.toPlainText().index(old)
+        cur = editor.textCursor()
+        cur.setPosition(idx)
+        cur.setPosition(idx + len(old), QTextCursor.MoveMode.KeepAnchor)
+        cur.insertText(new)
+
+    def cut_units(body: dict) -> list[dict]:
+        src = body["source"]
+        done = {d["start"] for d in body.get("done", [])}
+        out = []
+        for sp in body.get("scope", [{"start": 0, "end": len(src)}]):
+            a, b = sp["start"], sp["end"]
+            for piece in segment_text(src[a:b], SEGMENT_LIMIT):
+                if a + piece.start not in done and piece.core_end > piece.core_start:
+                    out.append(dict(
+                        start=a + piece.start, end=a + piece.end,
+                        core_start=a + piece.core_start, core_end=a + piece.core_end,
+                    ))
+        return out
+
+    async def run_case(hook):
+        calls, reqs = 0, 0
+        view_ref: list[ManuscriptView] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls, reqs
+            if request.url.path == "/v1/capabilities":
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": ["document-translation-v1"], "request_id": "caps"})
+            body = json.loads(request.content)
+            reqs += 1
+            req_num = reqs
+            units = cut_units(body)
+            src = body["source"]
+
+            class Stream(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    nonlocal calls
+                    yield ds.begin(len(units))
+                    for u in units:
+                        calls += 1
+                        text = src[u["core_start"]:u["core_end"]]
+                        yield ds.frame("unit", **u)
+                        hook(view_ref[0], calls, req_num, text)
+                        yield ds.frame("segment", **u, text=f"EN-{text.strip()[:6]}.", kind="llm", dictionary_miss=False)
+                    yield ds.complete(len(units))
+
+            return httpx.Response(200, stream=Stream())
+
+        view = make_view(handler, source=three)
+        view_ref.append(view)
+        try:
+            view._translate()
+            await settle(view)
+            return view._payload["target"], view._translate_state, view.status_label.text(), reqs
+        finally:
+            await view._api_client.aclose()
+            view.close()
+
+    async def scenario():
+        # 1a. Edit already-translated machine paragraph -> retranslates with new source.
+        tgt, state, _, reqs = await run_case(
+            lambda v, c, _r, _t: replace_text(v.source_edit, p0[:6], "改后首段今汐") if c == 2 else None
+        )
+        assert state == "idle" and reqs == 2 and tgt == "EN-改后首段今汐.\n\nEN-第二段椿静静.\n\nEN-第三段忌炎在."
+
+        # 1b. Edit already-translated paragraph whose translation was edited by hand -> NEVER replaced.
+        def edit_human_and_source(v, c, _r, _t):
+            if c == 2:
+                replace_text(v.target_edit, "EN-第一段今汐在.", "MY_HAND_T0.")
+                replace_text(v.source_edit, p0[:6], "改后首段今汐")
+        tgt, state, status, _ = await run_case(edit_human_and_source)
+        assert state == "idle" and tgt == "MY_HAND_T0.\n\nEN-第二段椿静静.\n\nEN-第三段忌炎在."
+        assert "原文已改写" in status
+
+        # 2a. Edit in-flight paragraph once -> stale answer skipped, new text translated.
+        tgt, state, _, reqs = await run_case(
+            lambda v, c, _r, _t: replace_text(v.source_edit, p0[:6], "在译改首段今") if c == 1 else None
+        )
+        assert state == "idle" and reqs == 2 and tgt == "EN-在译改首段今.\n\nEN-第二段椿静静.\n\nEN-第三段忌炎在."
+
+        # 2b. Continuous typing on paragraph 1 -> untouched paragraphs land and requests stay bounded.
+        tgt, state, status, reqs = await run_case(
+            lambda v, _c, r, t: replace_text(v.source_edit, t[:6], f"连打{r}次首段")
+            if t.startswith(("第一", "连打")) else None
+        )
+        assert state == "idle" and reqs <= 3 and status == strings.MANUSCRIPT_TRANSLATE_CHANGED
+        assert "EN-第二段椿静静." in tgt and "EN-第三段忌炎在." in tgt
+
+        # 3. Edit untranslated paragraph -> translates with updated text.
+        tgt, _, _, reqs = await run_case(
+            lambda v, c, _r, _t: replace_text(v.source_edit, p2[:6], "未译改三段忌") if c == 1 else None
+        )
+        assert reqs == 2 and tgt == "EN-第一段今汐在.\n\nEN-第二段椿静静.\n\nEN-未译改三段忌."
+
+        # 4. Delete untranslated paragraph and delete in-flight paragraph.
+        tgt, _, _, _ = await run_case(
+            lambda v, c, _r, _t: replace_text(v.source_edit, "\n\n" + p2, "") if c == 1 else None
+        )
+        assert tgt == "EN-第一段今汐在.\n\nEN-第二段椿静静."
+        tgt, _, _, _ = await run_case(
+            lambda v, c, _r, _t: replace_text(v.source_edit, "\n\n" + p1, "") if c == 2 else None
+        )
+        assert tgt == "EN-第一段今汐在.\n\nEN-第三段忌炎在."
+
+        # 5. Insert a new paragraph between P0 and P1 while P1 is in flight.
+        tgt, _, _, _ = await run_case(
+            lambda v, c, _r, _t: replace_text(v.source_edit, "\n\n" + p1[:6], "\n\n" + p_new + "\n\n" + p1[:6]) if c == 2 else None
+        )
+        assert tgt == "EN-第一段今汐在.\n\nEN-新增段漂泊者.\n\nEN-第二段椿静静.\n\nEN-第三段忌炎在."
+
+        # 6. Merge already-translated P0 with in-flight P1 -> lands on the same line, P2 stays separate.
+        tgt, _, _, _ = await run_case(
+            lambda v, c, _r, _t: replace_text(v.source_edit, p0[-6:] + "\n\n" + p1[:6], p0[-6:] + p1[:6]) if c == 2 else None
+        )
+        assert tgt.startswith("EN-第一段今汐在.") and "\n\nEN-第三段忌炎在." in tgt and "EN-第一段今汐在.\n\n" not in tgt
+
+        # 7a. Undo user's own source edit -> run continues and finishes original text.
+        def edit_then_undo(v, c, _r, _t):
+            if c == 1:
+                replace_text(v.source_edit, p0[:6], "手滑首段今汐")
+            elif c == 2:
+                v._undo_replace()
+        tgt, _, _, _ = await run_case(edit_then_undo)
+        assert tgt == "EN-第一段今汐在.\n\nEN-第二段椿静静.\n\nEN-第三段忌炎在."
+
+        # 7b. Undo then redo user's own edit -> run continues with redone text.
+        def edit_undo_redo(v, c, _r, _t):
+            if c == 1:
+                replace_text(v.source_edit, p2[:6], "重做改三段忌")
+                v._undo_replace()
+                v._redo_edit()
+        tgt, _, _, _ = await run_case(edit_undo_redo)
+        assert tgt == "EN-第一段今汐在.\n\nEN-第二段椿静静.\n\nEN-重做改三段忌."
+
+        # 7c. Undo a step written by the run itself -> run stops instead of rewriting it.
+        tgt, state, _, reqs = await run_case(lambda v, c, _r, _t: v._undo_replace() if c == 2 else None)
+        assert state == "idle" and reqs == 1 and tgt == ""
+
+    asyncio.run(scenario())

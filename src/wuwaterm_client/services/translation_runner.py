@@ -136,6 +136,21 @@ def _note(notices: Sequence[Notice]) -> str:
     return "".join(messages[:3]) + (strings.MANUSCRIPT_TRANSLATE_MORE_NOTICES.format(count=more) if more > 0 else "")
 
 
+class _NothingLeft(Exception):
+    """The live manuscript no longer has anything pending for this run."""
+
+
+def _live_span(doc: Document, request: int | None, start: int, end: int) -> tuple[int, int]:
+    """Where sent range ``[start, end)`` marked with ``request`` stands in ``doc.source``."""
+    pos = 0
+    for part in doc.src:
+        if part.request == request and part.offset <= start < part.offset + len(part.text):
+            live_a = pos + start - part.offset
+            return live_a, live_a + (end - start)
+        pos += len(part.text)
+    return start, end
+
+
 @dataclass
 class Translation:
     """One translation run and, once it stops, the cursor to resume it."""
@@ -164,6 +179,9 @@ class Translation:
     authorized: bool = False
     memory: bool = False
     undo_serial: int | None = None
+    serials: set[int] = field(default_factory=set)
+    rescoped: bool = False
+    history_stepped: bool = False
     examples: dict[str, list[dict]] = field(default_factory=dict)
     example_basis: tuple | None = None
     probed: bool = False
@@ -668,6 +686,7 @@ class TranslationRunner:
             retry = self.translate_state == "failed"
             self.stop_translation()
             self._launch(replace(cursor, generation=self.translate_generation, retry=retry, undo_serial=None,
+                                 serials=set(), history_stepped=False,
                                  probed=False, examples={}, example_basis=None, spot=None))
             return
         if single_segment:
@@ -836,27 +855,43 @@ class TranslationRunner:
             notices=list(planned.notices),
         ))
 
-    def stop_for_history(self) -> None:
-        """Undo and redo take back what the run was answering."""
-        if self.translating():
-            self.stop_translation()
-            self.host.report_status(strings.MANUSCRIPT_TRANSLATE_CHANGED)
-            getattr(self.host, "show_translation_preview", lambda _: None)(None)
+    def _stop_changed(self) -> None:
+        self.stop_translation()
+        self.host.report_status(strings.MANUSCRIPT_TRANSLATE_CHANGED)
+        getattr(self.host, "show_translation_preview", lambda _: None)(None)
 
-    def sync_edits(self) -> None:
+    def stop_for_history(self, *, undo: bool = True) -> None:
+        """Stop when history takes back what this run wrote, or alters an
+        explicit single-segment/range replacement. Undoing or redoing the user's
+        own edit lets a whole-manuscript run continue on the restored text."""
+        run = self.translate_run
+        if not (run and self.translating()):
+            return
+        if (
+            run.replacement is not None
+            or run.segment is not None
+            or (undo and self._edits.history.top_serial() in run.serials)
+        ):
+            self._stop_changed()
+
+    def sync_edits(self, *, history: bool = False) -> None:
         p = self._edits.payload
         run = self.translate_run
+        if not (run and self.translating()):
+            return
         if (
-            run
-            and self.translating()
-            and (
-                (p["source"], p["direction"]) != (run.source, run.direction)
-                or (run.authorized and not self._memory_authorized())
-                or (run.memory and not self.host.precedents_selected())
-            )
+            p["direction"] != run.direction
+            or ((run.replacement is not None or run.segment is not None) and p["source"] != run.source)
+            or (run.authorized and not self._memory_authorized())
+            or (run.memory and not self.host.precedents_selected())
         ):
-            self.stop_translation()
-            self.host.report_status(strings.MANUSCRIPT_TRANSLATE_CHANGED)
+            self._stop_changed()
+            return
+        if history or p["source"] != run.source:
+            run.rescoped = True
+            if history:
+                run.history_stepped = True
+            run.spot = None
             getattr(self.host, "show_translation_preview", lambda _: None)(None)
 
     def alignments_for_file(self, *, stateless: bool = False) -> list[dict] | None:
@@ -872,12 +907,12 @@ class TranslationRunner:
             return None
         return held
 
-    async def _prepare(self, run: Translation, doc: DocumentText) -> dict:
+    async def _prepare(self, run: Translation) -> tuple[DocumentText, dict]:
         while True:
             await self._wait_for_composition()
-            body = self._document_body(run, doc)
+            doc, body = self._document_body(run)
             if not run.authorized:
-                return body
+                return doc, body
             entries = self._termbase_entries()
             memory = self.translation_memory
             provenance = self._tm_provenance()
@@ -885,9 +920,9 @@ class TranslationRunner:
             self.sync_edits()
             if run.generation != self.translate_generation:
                 raise ClientError(ERROR_CANCELLED)
-            if (run.revision == self._edits.document_revision and self._memory_authorized()
-                    and run.memory == self.host.precedents_selected()):
-                return body
+            if (run.revision == self._edits.document_revision and not run.history_stepped
+                    and self._memory_authorized() and run.memory == self.host.precedents_selected()):
+                return doc, body
 
     def _check_destination(self, run: Translation) -> None:
         target = self._edits.payload["target"]
@@ -900,22 +935,33 @@ class TranslationRunner:
     def _done_rows(self, run: Translation) -> list[dict]:
         """What is already translated, in editor offsets."""
         if run.replacement is None:
+            p = self._edits.payload
+            source_changed = p["source"] != run.source
             planned = self._plan()
             run.notices = list(dict.fromkeys((*run.notices, *planned.notices)))
             rows = planned.done
-            # Anything translated in scope that this run did not land (typed by
-            # hand meanwhile) leaves a smaller remainder: a new scope.
-            if any((row["start"], row["end"]) not in run.landed
-                   and any(row["start"] < b and a < row["end"] for a, b in run.scope) for row in rows):
+            if run.segment is None and (source_changed or run.rescoped):
+                run.source = p["source"]
+                run.target = p["target"]
+                run.scope = [(slot.start, slot.end) for slot in planned.pending]
+                run.landed = set()
+                run.mark = next(self._marks)
+            elif any((row["start"], row["end"]) not in run.landed
+                     and any(row["start"] < b and a < row["end"] for a, b in run.scope) for row in rows):
+                # Anything translated in scope that this run did not land (typed by
+                # hand meanwhile) leaves a smaller remainder: a new scope.
                 run.scope = [part for a, b in run.scope for part in _within(planned.pending, run.source, a, b)]
                 run.landed = set()
+            run.history_stepped = False
+            run.units.clear()
+            run.spot = None
             self._edits.ownership = mark(planned, run.mark)
             return rows
         lo, hi = run.scope[0]
         cleared = plan(edit_ownership(self._edits.ownership, "target", *run.replacement, ""))
         return [row for row in cleared.done if not (row["start"] < hi and row["end"] > lo)]
 
-    def _document_body(self, run: Translation, doc: DocumentText) -> dict:
+    def _document_body(self, run: Translation) -> tuple[DocumentText, dict]:
         self.sync_edits()
         if run.generation != self.translate_generation:
             raise ClientError(ERROR_CANCELLED)
@@ -925,9 +971,12 @@ class TranslationRunner:
         run.authorized = self._memory_authorized()
         run.memory = self.host.precedents_selected()
         rows = self._done_rows(run)
+        doc = DocumentText(run.source)
         scope = [
             dict(start=doc.offset(a), end=doc.offset(b)) for a, b in run.scope if doc.offset(a) < doc.offset(b)
         ]
+        if not scope:
+            raise _NothingLeft()
         body = dict(
             **doc.fields(),
             to=run.direction,
@@ -984,7 +1033,7 @@ class TranslationRunner:
                         break
                     item["target"] = text
                     pos = item["start"]
-        return body
+        return doc, body
 
     def _personal_references(self, run, doc, body, entries, memory, provenance):
         key = (memory, memory.reference_revision() if memory is not None else None, provenance)
@@ -1095,16 +1144,21 @@ class TranslationRunner:
             while first > start and run.source[first - 1] not in "\r\n" and run.source[first - 1].isspace():
                 first -= 1
             text = added[answers[ours[0]][0]:answers[ours[-1]][1]]
-            target = run.target = self._write_segment(run, first, last, text, evidence)
+            written = self._write_segment(run, first, last, text, evidence)
+            if written is None:
+                raise ClientError("destination_changed")
+            target = run.target = written[0]
         return target
 
-    def _write_segment(self, run: Translation, a: int, b: int, added: str, evidence: list[dict]) -> str:
-        """Land one translated unit as a single undoable write; the new target."""
+    def _write_segment(self, run: Translation, a: int, b: int, added: str, evidence: list[dict]) -> tuple[str, int, int] | None:
+        """Land one translated unit as a single undoable write: (target, live_a, live_b),
+        or None when a source edit or history step invalidated this unit."""
         p = self._edits.payload
         ownership = self._edits.ownership
         core = added.strip()
         text = _landing_text(run.source[a:b], added)
-        changed = self._edits.document_revision != run.revision
+        changed = self._edits.document_revision != run.revision or run.history_stepped
+        live_a, live_b = a, b
         if run.replacement == (0, len(ownership.target)) and run.scope == [(0, len(run.source))]:
             target, x, y, length = added, 0, len(ownership.target), len(added)
             lead = len(added) - len(added.lstrip())
@@ -1121,19 +1175,22 @@ class TranslationRunner:
             base = _landing_base(ownership)
             landed = land_over(base, run.mark, run.source, a, b, text, evidence)
             if landed is None:
-                return self._write_waiting(run, a, b, added, evidence)
+                if p["source"] != run.source or run.history_stepped:
+                    return None
+                return self._write_waiting(run, a, b, added, evidence), a, b
             landing, over = landed
+            live_a, live_b = _live_span(base, run.mark, a, b)
             target = landing.target
             if over:  # the source changed since this translation was written
                 x, y = over
                 length = len(target) - len(base.target) + (y - x)
-                remap = remap_splice(p["alignments"], "target", run.source, target, x, y, length)
+                remap = remap_splice(p["alignments"], "target", p["source"], target, x, y, length)
             else:
                 x, inserted = _insertion(base.target, target, core)
                 y, length = x + len(ownership.target) - len(base.target), len(inserted)
                 start = target.find(core, x)
                 remap = remap_for_target_fill(
-                    p["alignments"], run.source, target, a, b, x, start, start + len(core), length
+                    p["alignments"], p["source"], target, live_a, live_b, x, start, start + len(core), length
                 )
         self._edits.landing = landing
         self._edits.join_translation = run.undo_serial if not changed else None
@@ -1143,13 +1200,15 @@ class TranslationRunner:
         finally:
             self._edits.landing = None
             self._edits.join_translation = None
-        return target
+        return target, live_a, live_b
 
-    def _receive(self, run: Translation, doc: DocumentText, event: str, item: dict) -> bool | None:
+    def _receive(self, run: Translation, doc: DocumentText, event: str, item: dict) -> bool | str | None:
         if run.generation != self.translate_generation:
             raise ClientError(ERROR_CANCELLED)
         p = self._edits.payload
-        if (p["source"], p["direction"]) != (run.source, run.direction):
+        if p["direction"] != run.direction or (
+            (run.replacement is not None or run.segment is not None) and p["source"] != run.source
+        ):
             raise ClientError(ERROR_CANCELLED)
         if event == "start":
             run.count = run.done + item["remaining"]
@@ -1173,7 +1232,7 @@ class TranslationRunner:
                 )
                 a = lo if doc.offset(lo) == unit["start"] else a
                 b = hi if doc.offset(hi) == unit["end"] else b
-            changed = self._edits.document_revision != run.revision
+            changed = self._edits.document_revision != run.revision or run.history_stepped
             self._check_destination(run)
             if event == "draft":
                 show = getattr(self.host, "show_translation_preview", None)
@@ -1188,26 +1247,37 @@ class TranslationRunner:
                     else:
                         indent = doc.source[unit["start"] : unit["core_start"]]
                     show(text, x, y, prefix=prefix + indent, suffix=suffix)
+                elif show:
+                    show(None)
                 return
             refs, evidence = references(item, run.direction)
             added = doc.restore(item, start=a, end=b)
+            live_a, live_b = a, b
             if added.strip():
                 before = run.target
-                target = self._write_segment(run, a, b, added, evidence)
+                written = self._write_segment(run, a, b, added, evidence)
+                if written is None:
+                    getattr(self.host, "show_translation_preview", lambda _: None)(None)
+                    run.units.pop(item["start"])
+                    run.revision = self._edits.document_revision
+                    return "skipped"
+                target, live_a, live_b = written
                 run.undo_serial = self._edits.history.top_serial() if target != before else None
+                if run.undo_serial is not None:
+                    run.serials.add(run.undo_serial)
                 run.target = target
                 if run.replacement is not None:
                     # What Core has not sent yet lands like any other pending text.
                     run.replacement = None
                     self._edits.ownership = mark(self._plan(), run.mark)
-            run.landed.add((a, b))
+            run.landed.add((live_a, live_b))
             run.revision = self._edits.document_revision
             run.units.pop(item["start"])
             run.done += 1
             if refs:
                 run.references.append(refs)
                 if len(run.scope) > 1:
-                    snap = self._segment_snapshot_for_start(a)
+                    snap = self._segment_snapshot_for_start(live_a)
                     if snap:
                         self._record_prompt_references(
                             knowledge.PromptReferenceRecord(
@@ -1225,6 +1295,7 @@ class TranslationRunner:
             run.kind = item["kind"]
             return (
                 changed
+                or p["source"] != run.source
                 or run.authorized != self._memory_authorized()
                 or run.memory != self.host.precedents_selected()
             )
@@ -1235,12 +1306,32 @@ class TranslationRunner:
             await wait()
 
     async def run_translation(self, run: Translation) -> None:
-        doc = DocumentText(run.source)
+        sent_doc: DocumentText | None = None
+        req_landed = 0
+        req_skipped = False
+        prior_skip = False
+
+        async def prepare() -> dict:
+            nonlocal sent_doc, req_landed, req_skipped, prior_skip
+            if req_skipped:
+                prior_skip = True
+            req_landed = 0
+            req_skipped = False
+            sent_doc, body = await self._prepare(run)
+            return body
 
         async def receive(event, item):
+            nonlocal req_landed, req_skipped
             if event == "segment":
                 await self._wait_for_composition()
-            return self._receive(run, doc, event, item)
+            assert sent_doc is not None
+            outcome = self._receive(run, sent_doc, event, item)
+            if outcome == "skipped":
+                req_skipped = True
+                return False
+            if event == "segment":
+                req_landed += 1
+            return bool(outcome)
 
         def capabilities_changed(caps):
             self._capabilities = caps
@@ -1249,23 +1340,41 @@ class TranslationRunner:
         try:
             if run.probed and getattr(self._api_client, "core_down", False):
                 raise ClientError(ERROR_CORE_DISCONNECTED)
-            await self._api_client.translate_document(
-                lambda: self._prepare(run, doc),
-                receive,
-                capabilities_changed=capabilities_changed,
-            )
+            while True:
+                await self._api_client.translate_document(
+                    prepare,
+                    receive,
+                    capabilities_changed=capabilities_changed,
+                )
+                if run.generation != self.translate_generation:
+                    return
+                if run.segment is not None or run.replacement is not None:
+                    break
+                await self._wait_for_composition()
+                if run.generation != self.translate_generation:
+                    return
+                if not self._plan().pending:
+                    break
+                if not req_landed:
+                    if not req_skipped:
+                        break
+                    if prior_skip:
+                        raise ClientError("destination_changed")
+                prior_skip = req_skipped
+        except _NothingLeft:
+            pass
         except ClientError as exc:
             if run.generation != self.translate_generation:
                 return
-            if exc.code in ("write_rejected", "destination_changed"):
+            if exc.code == "write_rejected":
                 getattr(self.host, "show_translation_preview", lambda _: None)(None)
                 self.translate_task = None
                 self.stop_translation()
-                self.host.report_status(
-                    strings.MANUSCRIPT_EDIT_REJECTED
-                    if exc.code == "write_rejected"
-                    else strings.MANUSCRIPT_TRANSLATE_CHANGED
-                )
+                self.host.report_status(strings.MANUSCRIPT_EDIT_REJECTED)
+                return
+            if exc.code == "destination_changed":
+                self.translate_task = None
+                self._stop_changed()
                 return
             reason = exc.message
             if self._is_direct_llm_unconfigured(exc):
@@ -1291,8 +1400,8 @@ class TranslationRunner:
                     translation_kind=run.kind,
                     references=knowledge.merge_prompt_references(run.references) if run.references else None,
                     request_id=run.request_id,
-                    source_text=snap[1] if snap else run.source,
-                    target_text=snap[2] if snap else run.target,
+                    source_text=snap[1] if snap else self._edits.payload["source"],
+                    target_text=snap[2] if snap else self._edits.payload["target"],
                     document_revision=None if snap else self._edits.document_revision,
                 )
             )
@@ -1305,12 +1414,17 @@ class TranslationRunner:
         notices = list(dict.fromkeys((*before, *planned.notices)))
         pairs = self._alignment.current_pairs(self._edits.payload)
         mismatched = sum(p.status == STATUS_NEEDS_MANUAL_SPLIT for p in pairs)
-        left = [part for a, b in run.scope for part in _within(planned.pending, run.source, a, b)]
+        live_source = self._edits.payload["source"]
+        left = (
+            [(slot.start, slot.end) for slot in planned.pending]
+            if run.segment is None and run.replacement is None
+            else [part for a, b in run.scope for part in _within(planned.pending, live_source, a, b)]
+        )
         if left:
             start, end = left[0]
-            first = end - len(run.source[start:end].lstrip())
+            first = end - len(live_source[start:end].lstrip())
             self.host.report_status(
-                strings.MANUSCRIPT_TRANSLATE_LEFT.format(line=_line(run.source, first)) + _note(notices))
+                strings.MANUSCRIPT_TRANSLATE_LEFT.format(line=_line(live_source, first)) + _note(notices))
             self._translation_ui()
         else:
             self._report_complete(mismatched, notices)
