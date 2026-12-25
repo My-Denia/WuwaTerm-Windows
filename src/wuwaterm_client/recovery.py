@@ -23,6 +23,7 @@ import contextlib
 import json
 import os
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent import futures
 from dataclasses import dataclass
@@ -40,6 +41,67 @@ LEGACY_DRAFT_NAME = "draft.json"
 _MAX_ENVELOPE_BYTES = manuscript.MAX_V3_BYTES * 2 + 65536
 # A draft with nothing in it is a few hundred bytes, so a bigger file holds something.
 _MAY_HOLD_NOTHING_BYTES = 4096
+# Chunk sizes keep each C json.dumps call below ~2 ms so the background writer
+# releases the GIL between chunks instead of stalling the UI thread.
+_STRING_CHUNK = 65536
+_INT_LIST_CHUNK = 4000
+_ITEM_LIST_CHUNK = 1000
+
+
+def _dump_compact(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _write_json_string(handle: Any, text: str) -> None:
+    handle.write(b'"')
+    for i in range(0, len(text), _STRING_CHUNK):
+        handle.write(_dump_compact(text[i:i + _STRING_CHUNK])[1:-1].encode("utf-8"))
+        time.sleep(0)
+    handle.write(b'"')
+
+
+def _write_json_list(handle: Any, items: Sequence[Any], chunk: int) -> None:
+    handle.write(b"[")
+    for i in range(0, len(items), chunk):
+        if i:
+            handle.write(b",")
+        handle.write(_dump_compact(items[i:i + chunk])[1:-1].encode("utf-8"))
+        time.sleep(0)
+    handle.write(b"]")
+
+
+def _write_envelope(handle: Any, envelope: Mapping[str, Any]) -> None:
+    """Write ``envelope`` as compact UTF-8 JSON (identical to ``json.dumps``) in
+    chunks, releasing the GIL between chunks."""
+    handle.write(b"{")
+    first = True
+    for key, value in envelope.items():
+        if not first:
+            handle.write(b",")
+        first = False
+        handle.write((_dump_compact(key) + ":").encode("utf-8"))
+        if key == "workfile_json" and isinstance(value, str) and len(value) > _STRING_CHUNK:
+            _write_json_string(handle, value)
+        elif key == "translation_state" and isinstance(value, Mapping):
+            handle.write(b"{")
+            tfirst = True
+            for tkey, tval in value.items():
+                if not tfirst:
+                    handle.write(b",")
+                tfirst = False
+                handle.write((_dump_compact(tkey) + ":").encode("utf-8"))
+                if isinstance(tval, Sequence) and not isinstance(tval, (str, bytes, bytearray)):
+                    chunk = _INT_LIST_CHUNK if tkey in ("source", "target") else _ITEM_LIST_CHUNK
+                    if len(tval) > chunk:
+                        _write_json_list(handle, tval, chunk)
+                        continue
+                handle.write(_dump_compact(tval).encode("utf-8"))
+            handle.write(b"}")
+        elif key == "alignments" and isinstance(value, Sequence) and len(value) > _ITEM_LIST_CHUNK:
+            _write_json_list(handle, value, _ITEM_LIST_CHUNK)
+        else:
+            handle.write(_dump_compact(value).encode("utf-8"))
+    handle.write(b"}\n")
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,12 +294,11 @@ def save_recovery(
         envelope["alignments"] = alignments
     if translation_state is not None:
         envelope["translation_state"] = translation_state
-    encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.tmp-{os.getpid()}")
     try:
-        with tmp_path.open("w", encoding="utf-8") as handle:
-            handle.write(encoded)
+        with tmp_path.open("wb") as handle:
+            _write_envelope(handle, envelope)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, path)
