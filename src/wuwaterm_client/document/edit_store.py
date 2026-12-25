@@ -54,7 +54,7 @@ from ..manuscript import (
 )
 from ..segmentation import SEGMENTATION_VERSION
 from .alignment_state import AlignmentState
-from .ownership import Document, plan, realign, replace_pair, translations_of, untranslated_spans
+from .ownership import Document, _paired, plan, realign, replace_pair, translations_of, untranslated_spans
 from .ownership import edit as edit_ownership
 
 
@@ -319,18 +319,20 @@ class DocumentEditStore:
         paragraphs as on reopening, theirs, and changed from whatever it covers.
         None when it does not pair that way: then it is an ordinary edit."""
         held = self.ownership
-        paired = Document.reopen(held.source, text)
-        pairs = None if paired.uncertain else _paragraph_pairs(paired)
-        if not pairs:
+        src, tgt = _paired(held.source, text)
+        if not src or len(src) != len(tgt):
             return None
-        covered = plan(held).done  # in source order, apart
+        covered = plan(held).done if held.target.strip() else ()  # in source order, apart
         starts = [old["start"] for old in covered]
         units = []
-        for a, b, x, y in pairs:
+        for (a, b), (x, y) in zip(src, tgt):
+            seg = text[x:y]
+            left = x + len(seg) - len(seg.lstrip())
+            right = x + len(seg.rstrip())
             # What the machine had there, so only what differs stays claimed.
             before = (old.get("baseline") if old["origin"] == "human" else old.get("target")
                       for old in covered[bisect_left(starts, a):bisect_left(starts, b)] if old["end"] <= b)
-            units.append(dict(start=a, end=b, left=x, right=y, human=True, drafted=True,
+            units.append(dict(start=a, end=b, left=left, right=right, human=True, drafted=True,
                               baseline="\n".join(v for v in before if v) or None))
         return Document.seed(held.source, text, units)
 
