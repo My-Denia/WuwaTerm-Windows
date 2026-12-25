@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import gc
 import json
+import os
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
 import pytest
+from PySide6.QtWidgets import QApplication
 
-from wuwaterm_client import gc_pause, manuscript, recovery
+from wuwaterm_client import gc_pause, manuscript, recovery, strings
+from wuwaterm_client.api import ApiClient
+from wuwaterm_client.services.workspace_io import has_recovery_content
+from wuwaterm_client.ui import manuscript_view
+from wuwaterm_client.ui.manuscript_view import ManuscriptView
 
 
 def _sample_v4_payload() -> dict:
@@ -30,7 +38,9 @@ def _sample_v4_payload() -> dict:
 
 def test_default_recovery_path_uses_appdata(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
-    assert recovery.default_recovery_path() == tmp_path / "Roaming" / "WuwaTerm" / "recovery" / "draft.json"
+    first, second = recovery.default_recovery_path(), recovery.default_recovery_path()
+    assert first.parent == second.parent == tmp_path / "Roaming" / "WuwaTerm" / "recovery"
+    assert first != second and first.match("draft-*.json")
 
 
 def test_save_load_and_clear_round_trip(tmp_path: Path) -> None:
@@ -155,6 +165,264 @@ def test_drafts_of_two_writers_are_written_one_at_a_time() -> None:
     for writer in writers:
         writer.wait()
     assert order == ["first", "second"] and gc.isenabled()
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    return QApplication.instance() or QApplication([])
+
+
+def _view(path: Path) -> ManuscriptView:
+    return ManuscriptView(ApiClient(None), recovery_path=path)
+
+
+def _on_disk(folder: Path) -> list[str]:
+    return sorted(recovery.load_recovery(path).payload["source"] for path in folder.glob("draft*.json"))
+
+
+def test_closing_an_idle_second_window_keeps_the_first_windows_draft(tmp_path, monkeypatch, qapp) -> None:
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    first, second = (_view(recovery.default_recovery_path()) for _ in range(2))
+    first.source_edit.textCursor().insertText("第一个窗口打的字。")
+    first._save_recovery_snapshot()
+    first._drafts.wait()
+
+    second.cancel_background_work(clear_recovery_draft=True)
+
+    assert _on_disk(tmp_path / "WuwaTerm" / "recovery") == ["第一个窗口打的字。"]
+    first.cancel_background_work(clear_recovery_draft=True)
+
+
+_OTHER_WINDOW = """
+import os
+import sys
+from pathlib import Path
+from wuwaterm_client import manuscript, recovery
+draft = Path(sys.argv[1])
+lock = recovery.claim_draft(draft)
+recovery.save_recovery(draft, manuscript.empty_workfile() | {"source": "another window", "direction": "en"})
+print("ready", flush=True)
+sys.stdin.read()
+os._exit(0)  # gone as a killed window is: nothing unlocks
+"""
+
+
+def test_a_draft_is_offered_only_once_its_window_is_gone(tmp_path) -> None:
+    folder = tmp_path / "recovery"
+    theirs, own = folder / "draft-theirs.json", folder / "draft-own.json"
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    window = subprocess.Popen([sys.executable, "-c", _OTHER_WINDOW, str(theirs)],
+                              env={**os.environ, "PYTHONPATH": src + os.pathsep + os.environ.get("PYTHONPATH", "")},
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert window.stdout.readline() == "ready\n"
+        assert recovery.offer_draft(own, bool) is None and theirs.exists()
+    finally:
+        window.communicate(timeout=30)
+    assert theirs.with_name("draft-theirs.json.lock").exists()
+
+    offer = recovery.offer_draft(own, bool)
+    assert offer.path == theirs and offer.state.payload["source"] == "another window"
+    offer.release()
+
+
+def _left_behind(path: Path, source: str, written: int) -> None:
+    recovery.save_recovery(path, manuscript.empty_workfile() | {"source": source, "direction": "en"})
+    os.utime(path, (written, written))
+
+
+def _press(view: ManuscriptView, label: str) -> None:
+    layout = view.recovery_banner._actions_layout
+    buttons = [layout.itemAt(index).widget() for index in range(layout.count())]
+    next(button for button in buttons if button.text() == label).click()
+
+
+def test_every_draft_left_behind_can_be_had_back(tmp_path, monkeypatch, qapp) -> None:
+    folder = tmp_path / "recovery"
+    old, gone = "旧版本留下的。", "后来那个窗口打的。"
+    _left_behind(folder / "draft.json", old, 1_000_000)  # the one draft of 0.26.0
+    _left_behind(folder / "draft-gone.json", gone, 2_000_000)
+    view = _view(folder / "draft-own.json")
+    monkeypatch.setattr(view, "confirm_discard", lambda: True)
+    assert gone in view.recovery_banner.message_text and "另有 1 份" in view.recovery_banner.message_text
+    _press(view, strings.RECOVERY_NEXT_BUTTON)
+    assert old in view.recovery_banner.message_text
+
+    # This window's own work, and leaving it for a new document, touch neither.
+    view.source_edit.textCursor().insertText("自己打的。")
+    view._save_recovery_snapshot()
+    view._drafts.wait()
+    assert view.new_document() and view.recovery_banner.is_showing()
+    assert _on_disk(folder) == sorted([old, gone])
+
+    # A window opened meanwhile is offered the one this window is not showing.
+    second = _view(folder / "draft-second.json")
+    assert second._offer.path == folder / "draft-gone.json" and second._offer.others == 0
+    second.cancel_background_work(clear_recovery_draft=True)
+
+    # Restoring copies the old single draft to this window's and removes it, then the other is offered.
+    _press(view, strings.RECOVERY_RESTORE_BUTTON)
+    view._drafts.wait()
+    assert view._payload["source"] == old and not (folder / "draft.json").exists()
+    assert _on_disk(folder) == sorted([old, gone]) and gone not in view._payload["source"]
+    assert "这是另一份" in view.recovery_banner.message_text and gone in view.recovery_banner.message_text
+
+    # Replacing what was just restored asks first.
+    monkeypatch.setattr(view, "confirm_discard", lambda: False)
+    _press(view, strings.RECOVERY_RESTORE_BUTTON)
+    assert view._payload["source"] == old and _on_disk(folder) == sorted([old, gone])
+
+    _press(view, strings.RECOVERY_DISCARD_BUTTON)
+    assert not view.recovery_banner.is_showing() and _on_disk(folder) == [old]
+    view.cancel_background_work(clear_recovery_draft=True)
+    assert list(folder.iterdir()) == []
+
+
+def test_restoring_over_an_open_file_leaves_that_file_alone(tmp_path, monkeypatch, qapp) -> None:
+    folder, opened = tmp_path / "recovery", tmp_path / "opened.json"
+    _left_behind(folder / "draft-gone.json", "草稿。", 1_000_000)
+    manuscript.save_workfile(opened, manuscript.empty_workfile() | {"source": "打开的文件。", "direction": "en"})
+    before = opened.read_bytes()
+    view = _view(folder / "draft-own.json")
+    assert view.open_path(opened)
+    view.source_edit.textCursor().insertText("改过。")
+    asked: list[int] = []
+    monkeypatch.setattr(view, "confirm_discard", lambda: asked.append(1) or True)
+
+    _press(view, strings.RECOVERY_RESTORE_BUTTON)
+
+    assert asked and view._payload["source"] == "草稿。" and view._path is None
+    assert opened.read_bytes() == before
+    view.cancel_background_work(clear_recovery_draft=True)
+
+
+def test_only_drafts_are_left_of_killed_windows(tmp_path) -> None:
+    folder = tmp_path / "recovery"
+    live = recovery.claim_draft(folder / "draft-live.json")  # makes draft-live.json.lock
+    for name in (".draft-live.json.tmp-2", "draft-gone.json.lock", ".draft-gone.json.tmp-1", ".draft.json.tmp-3"):
+        (folder / name).write_text("", encoding="utf-8")
+
+    assert recovery.offer_draft(folder / "draft-own.json", bool) is None
+
+    assert sorted(path.name for path in folder.iterdir()) == [".draft-live.json.tmp-2", "draft-live.json.lock"]
+    live.unlock()
+
+
+def test_only_a_draft_with_nothing_in_it_is_removed(tmp_path) -> None:
+    folder = tmp_path / "recovery"
+    _left_behind(folder / "draft-real.json", "有字。", 3_000_000)
+    _left_behind(folder / "draft-empty.json", "", 2_000_000)
+    recovery.save_recovery(folder / "draft-profiles.json",  # no text, but something the person set
+                           manuscript.empty_workfile() | {"entity_profiles": [
+                               {"name": "今汐", "rendering": "Jinhsi", "pronoun": "she", "address": ""}]})
+    os.utime(folder / "draft-profiles.json", (1_000_000, 1_000_000))
+    _left_behind(folder / "draft-long.json", "长" * 5000, 500_000)  # counted by its size
+
+    offer = recovery.offer_draft(folder / "draft-own.json", has_recovery_content)
+
+    assert offer.path == folder / "draft-real.json" and offer.others == 2
+    kept = ["draft-long.json", "draft-profiles.json", "draft-real.json"]
+    assert sorted(path.name for path in folder.glob("*.json")) == kept
+    offer.release()
+
+
+def test_no_draft_is_written_without_its_lock(tmp_path, monkeypatch, qapp) -> None:
+    folder = tmp_path / "recovery"
+    held, claim = [False], manuscript_view.claim_draft
+    monkeypatch.setattr(manuscript_view, "claim_draft", lambda path: claim(path) if held[0] else None)
+    view = _view(folder / "draft-own.json")
+    view.source_edit.textCursor().insertText("打的字。")
+
+    def tries(count: int) -> None:
+        for _ in range(count):
+            assert view._recovery_timer.isActive()  # it tries again with no further edit
+            view._recovery_timer.timeout.emit()
+        view._drafts.wait()
+
+    tries(2)
+    assert not _on_disk(folder) and view.status_label.text() != strings.RECOVERY_SAVE_FAILED
+    tries(1)
+    assert view.status_label.text() == strings.RECOVERY_SAVE_FAILED
+    view.status_label.setText("别的提示")
+    tries(1)
+    assert view.status_label.text() == "别的提示"  # told once
+
+    view.status_label.setText(strings.RECOVERY_SAVE_FAILED)
+    held[0] = True
+    tries(1)
+    assert _on_disk(folder) == ["打的字。"] and view.status_label.text() == ""
+    view.cancel_background_work(clear_recovery_draft=True)
+
+
+def test_a_restored_draft_stays_in_its_file_and_becomes_the_windows(tmp_path, monkeypatch, qapp) -> None:
+    folder = tmp_path / "recovery"
+    gone = folder / "draft-gone.json"
+    _left_behind(gone, "别的窗口打的。", 1_000_000)
+    view = _view(folder / "draft-own.json")
+    view.source_edit.textCursor().insertText("自己打的。")
+    view._save_recovery_snapshot()
+    view._drafts.wait()
+    monkeypatch.setattr(view, "confirm_discard", lambda: True)  # give up what was typed
+
+    _press(view, strings.RECOVERY_RESTORE_BUTTON)
+    view._drafts.wait()
+
+    assert view._recovery_path == gone and _on_disk(folder) == ["别的窗口打的。"]
+    assert not view.recovery_banner.is_showing() and recovery.claim_draft(gone) is None
+    view.cancel_background_work(clear_recovery_draft=True)
+    assert list(folder.iterdir()) == []
+
+
+@pytest.mark.parametrize("fails", ["writing the copy", "removing the old file"])
+def test_the_old_single_draft_goes_only_once_its_copy_is_on_disk(tmp_path, monkeypatch, qapp, fails) -> None:
+    folder = tmp_path / "recovery"
+    legacy, own = folder / "draft.json", folder / "draft-own.json"
+    _left_behind(legacy, "旧版本留下的。", 1_000_000)
+    view = _view(own)
+    if fails == "writing the copy":
+        def refuse(*args, **kwargs):
+            raise PermissionError("in use")
+
+        monkeypatch.setattr(manuscript_view, "save_recovery", refuse)
+    else:
+        unlink = Path.unlink
+
+        def held(path, missing_ok=False):
+            if path == legacy:
+                raise PermissionError("in use")
+            unlink(path, missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", held)
+
+    _press(view, strings.RECOVERY_RESTORE_BUTTON)
+    view._drafts.wait()
+
+    assert view._payload["source"] == "旧版本留下的。" and legacy.exists()
+    assert own.exists() == (fails == "removing the old file")
+    assert not view.recovery_banner.is_showing()  # not offered to the window that has it
+    second = _view(folder / "draft-second.json")
+    assert not second.recovery_banner.is_showing()  # nor again in this run
+    second.cancel_background_work()
+    view.cancel_background_work()
+
+
+def test_a_draft_that_cannot_be_removed_is_not_offered_again(tmp_path, monkeypatch, qapp) -> None:
+    folder = tmp_path / "recovery"
+    stuck = folder / "draft-stuck.json"
+    _left_behind(stuck, "删不掉的。", 1_000_000)
+    view = _view(folder / "draft-own.json")
+    unlink = Path.unlink
+
+    def held(path, missing_ok=False):
+        if path == stuck:
+            raise PermissionError("in use")
+        unlink(path, missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", held)
+    _press(view, strings.RECOVERY_DISCARD_BUTTON)
+
+    assert stuck.exists() and not view.recovery_banner.is_showing()
+    view.cancel_background_work()
 
 
 def test_collection_stays_off_until_the_last_holder_leaves() -> None:
