@@ -5759,12 +5759,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(problem)
             return
         pair = self._active_segment_pair()
-        if pair is None or not self._controller.edits.can_replace_memory_pair(pair):
+        target_span = None if pair is None else self._controller.edits.replaceable_target(pair)
+        if target_span is None:
             self.status_label.setText(strings.TM_PANEL_APPLY_NO_SEGMENT)
             return
         text = match.entry.target_text
         raw = self._payload["target"]
-        start, end = pair.target.core_start, pair.target.core_end
+        start, end = target_span if target_span else (pair.target.core_start, pair.target.core_start)
         if start == end:
             # An untranslated segment: this is a fill, and a fill is what tells
             # the alignment which entry it completes (remap_for_target_fill). A
@@ -6161,7 +6162,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # Only a segment with no translation at all: filling one that has
         # text would replace somebody's work without them choosing it.
         for item, pair in zip(classes, pairs):
-            if item is None or item.status != tm.TM_STATUS_CONTEXT_EXACT_FRESH or pair.status != STATUS_UNTRANSLATED:
+            if item is None or item.status != tm.TM_STATUS_CONTEXT_EXACT_FRESH:
+                continue
+            if self._controller.edits.replaceable_target(pair) != ():
                 continue
             text = item.match.entry.target_text if item.match is not None else ""
             if text.strip():
