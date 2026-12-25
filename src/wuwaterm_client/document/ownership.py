@@ -581,7 +581,6 @@ def _edit(doc, splices):
             gained[name] += _gain(getattr(before, name), splice["start"], splice["end"], splice["text"])
         doc = replace(doc, **{cuts.name: tuple(cuts.held.values())})
     grown = any(n > 0 for n in gained.values())
-    grown = any(n > 0 for n in gained.values())
     return replace(doc, held=not grown) if any(gained.values()) else doc
 
 
