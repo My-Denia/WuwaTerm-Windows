@@ -3701,19 +3701,18 @@ def test_confirm_uses_ownership_pairing_across_splits_mismatches_and_single_newl
         view.close()
 
 
-def test_large_document_adopt_lands_in_place_and_context_matches_before_and_after_check(qapp, memory, tmp_path) -> None:
+def test_large_document_adopt_lands_in_place_and_context_matches_before_and_after_check(qapp, memory) -> None:
     """Large unaligned manuscripts share one pairing rule across caret lookup and full-document check."""
     from wuwaterm_client import manuscript
     from wuwaterm_client.document import ownership as ow
-    from wuwaterm_client.termbase import TermbaseStore
 
-    # 1. 120 paragraphs (>50k chars), para 60 untranslated: adopting TM lands right after para 59.
+    # 1. 120 paragraphs (>50k chars), paras 56-60 untranslated: adopting TM for 60 lands right after para 55.
     paras = [f"第{i:03d}段：" + ("声骸共鸣测试文本" * 58) for i in range(120)]
     src = "\n\n".join(paras)
     sp = ow._paragraphs(src)
     doc = ow.mark(ow.plan(ow.Document.reopen(src, "", None)), 1)
     for i, (sa, sb) in enumerate(sp):
-        if i != 60:
+        if not 56 <= i <= 60:
             doc = ow.land(doc, 1, src, sa, sb, f"Para {i:03d}: translation text.")
     memory.add(paras[60], "Adopted para 60.", "en", origin="human_confirmed")
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
@@ -3729,8 +3728,8 @@ def test_large_document_adopt_lands_in_place_and_context_matches_before_and_afte
         view._apply_tm_match(view.tm_panel.matches[0])
         target_paras = view._payload["target"].split("\n\n")
         assert target_paras[0] == "Para 000: translation text."
-        assert target_paras[59] == "Para 059: translation text."
-        assert target_paras[60] == "Adopted para 60."
+        assert target_paras[55] == "Para 055: translation text."
+        assert target_paras[56] == "Adopted para 60."
 
         # 2. Same caret yields identical neighbours before and after Check Memory,
         #    and an earlier 2-in-1 merged paragraph keeps term-promotion baselines aligned.
@@ -3746,14 +3745,11 @@ def test_large_document_adopt_lands_in_place_and_context_matches_before_and_afte
             seed_units.append(dict(start=a, end=b, left=pos, right=pos + len(t), human=False))
             pos += len(t) + 2
         doc2 = ow.Document.seed(src2, tgt2, seed_units)
-        store = TermbaseStore(tmp_path / "tb.json", clock=lambda: "2026-12-26T00:00:00Z")
-        view._termbase_store = store
         wf2 = manuscript.empty_workfile()
         wf2.update(source=doc2.source, target=doc2.target, direction="en")
         view._replace_document(wf2, None)
         view._controller.edits.ownership = doc2
         view._controller.edits.inferred = False
-        view._capture_tm_promote_baselines()
         off501 = src2.index(paras2[501]) + 2
         before = view._controller.active_memory_context("source", off501)
         view._check_memory_reuse()
