@@ -1212,6 +1212,17 @@ def _differing(now, then):
     return head, len(then) - tail
 
 
+def _drafts(block, s):
+    """What a machine wrote for the lines of ``block``."""
+    base, stop = "", None
+    for k, (start, end) in block.keys.items():
+        if k.baseline is not None:
+            between = s[stop:start] if stop is not None and start >= stop else None
+            base += ("" if stop is None else between if between is not None and not between.strip() else "\n") + k.baseline
+            stop = end
+    return base
+
+
 def _done(block, targets, s, t, warn, floor):
     a, b, keys = block.start, block.end, block.keys
     first = next(iter(keys))
@@ -1248,14 +1259,7 @@ def _done(block, targets, s, t, warn, floor):
     edited = any(not targets[k][2] for k in keys) or (whole and text != unit.target.strip())
     if edited or len(units) > 1 or any(u.human for u in units):
         row["origin"] = "human"
-        base = unit.baseline if len(units) == 1 and whole else None
-        if not base:
-            base, stop = "", None
-            for k, (start, end) in keys.items():
-                if k.baseline is not None:
-                    between = s[stop:start] if stop is not None and start >= stop else None
-                    base += ("" if stop is None else between if between is not None and not between.strip() else "\n") + k.baseline
-                    stop = end
+        base = (unit.baseline if len(units) == 1 and whole else None) or _drafts(block, s)
         if base:
             row["baseline"] = base
     refs = []
@@ -1465,14 +1469,16 @@ def realign(doc: Document, alignments) -> Document:
         x, y = trim(doc.target, x, y)
         if (a, b, x, y) in held or (a, x) in begins and begins[a, x] == ends.get((b, y)):
             continue
-        rows = [row for k, row in old if k.left < y and x < k.right]
+        rows = [(k, row) for k, row in old if k.left < y and x < k.right]
         typed = any(left < y and x < right for left, right in hand)
-        human = typed or any(row["origin"] == "human" for row in rows)
+        human = typed or any(row["origin"] == "human" for _, row in rows)
         # What the machine had, so that only what the user changed stays claimed.
-        had = [key for k, _ in old if k.left < y and x < k.right for key in k.keys]
+        had = [key for k, _ in rows for key in k.keys]
         drafted = bool(had) and all(key.baseline is not None for key in had)
-        before = (row.get("baseline") if row["origin"] == "human" else row["target"] for row in rows)
-        refs = tuple(dict.fromkeys(tuple(sorted(ref.items())) for row in rows for ref in row.get("refs", ())))
+        # Not what stands there: a translation whose source was deleted, and that a person changed, may be in it.
+        before = (row.get("baseline") if row["origin"] == "human" else (_drafts(k, doc.source) or row["target"])
+                  for k, row in rows)
+        refs = tuple(dict.fromkeys(tuple(sorted(ref.items())) for _, row in rows for ref in row.get("refs", ())))
         first, second = _pair(doc.source[a:b], doc.target[x:y], "\n".join(v for v in before if v) or None,
                               tuple(map(dict, refs)), human, typed, drafted)
         doc = replace(doc, src=_bind(doc.src, [(a, b, first)]), tgt=_bind(doc.tgt, [(x, y, second)]))
