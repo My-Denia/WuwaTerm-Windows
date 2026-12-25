@@ -539,6 +539,7 @@ class DocumentEditStore:
     ) -> EditOutcome:
         protection_before = list(before.get("paragraph_protection") or ())
         target_changed = before["target"] != merged["target"]
+        self._alignment.note_edit(before, merged, edits)
         self.restore_draft(merged)
         self.document_revision += 1
         cleared = False

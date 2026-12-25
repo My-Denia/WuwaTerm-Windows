@@ -1266,3 +1266,50 @@ def test_official_collision_preview_lists_only_the_segment_that_mentions_the_ter
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
+
+
+def test_hidden_inspector_defers_consistency_lqa_until_opened_or_proofsheet_exported(
+    qapp, tmp_path, monkeypatch
+) -> None:
+    store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-25T00:00:00Z")
+    view = ManuscriptView(_dummy_client(), termbase_store=store)
+    calls: list[tuple[str, str]] = []
+    real_scan = clqa.scan_consistency_lqa
+
+    def counting_scan(source, target, *args, **kwargs):
+        calls.append((source, target))
+        return real_scan(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(clqa, "scan_consistency_lqa", counting_scan)
+    try:
+        view.set_inspector_visible(False)
+        src = "秧秧：请看这里。\n\n秧秧：快跟我来。\n\n秧秧：等等我。"
+        tgt = "Yangyang: Look over here.\n\nYanyang: Follow me quickly.\n\nYanyang: Wait for me."
+        payload = empty_workfile()
+        payload.update(source=src, target=tgt, direction="en")
+        view._replace_document(payload, None)
+        view._refresh_derived()
+        assert calls == []
+
+        # Opening the inspector flushes the deferred scan once.
+        view.set_inspector_visible(True)
+        assert len(calls) == 1
+        assert view.consistency_overview.text() == strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=1)
+
+        # Closing and reopening with no edits does not rescan.
+        view.set_inspector_visible(False)
+        view.set_inspector_visible(True)
+        assert len(calls) == 1
+
+        # Proofsheet export while hidden still forces a fresh scan.
+        view.set_inspector_visible(False)
+        cursor = view.source_edit.textCursor()
+        cursor.setPosition(0)
+        cursor.insertText(" ")
+        view._refresh_derived()
+        assert len(calls) == 1
+        view._refresh_consistency_lqa(schedule_lookup=False, force=True)
+        assert len(calls) == 2
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()

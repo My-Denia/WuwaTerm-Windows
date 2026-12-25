@@ -164,3 +164,64 @@ def test_real_edit_history_restores_utf16_selection_focus_and_scroll(qapp, side,
         view.close()
         view.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_incremental_pairing_and_char_counts_match_full_recompute(qapp):
+    from wuwaterm_client.document.alignment_state import AlignmentState
+    from wuwaterm_client.segmentation import SEGMENT_LIMIT, pair_segments_with_gaps
+
+    # 1. AlignmentState fast path and boundary fallbacks match the native kernel.
+    paras_s = [f"第{i}段：" + "测试文本" * 10 for i in range(60)]
+    paras_t = [f"Para {i}: " + "sample text " * 6 for i in range(60)]
+    payload = {"source": "\n\n".join(paras_s), "target": "\n\n".join(paras_t), "alignments": None}
+    state = AlignmentState()
+    initial = state.snapshot(payload)
+    assert len(initial.pairs) >= 2
+
+    # In-segment typing uses pending delta and matches native kernel exactly.
+    before = dict(payload)
+    pos = 10
+    ins = "新增文字"
+    payload = dict(payload, source=before["source"][:pos] + ins + before["source"][pos:])
+    state.note_edit(before, payload, [("source", pos, pos, len(ins))])
+    assert state.cached_pairs(payload) is None
+    assert state._pending is not None
+    updated = state.snapshot(payload)
+    ref_pairs, ref_ver = pair_segments_with_gaps(payload["source"], payload["target"], SEGMENT_LIMIT, None)
+    assert list(updated.pairs) == ref_pairs and updated.version == ref_ver
+
+    # Typing on a blank line merges two paragraphs and must fall back to native kernel.
+    before = dict(payload)
+    gap = before["source"].index("\n\n") + 1
+    payload = dict(payload, source=before["source"][:gap] + "X" + before["source"][gap:])
+    state.note_edit(before, payload, [("source", gap, gap, 1)])
+    assert state._pending is None
+    updated = state.snapshot(payload)
+    ref_pairs, ref_ver = pair_segments_with_gaps(payload["source"], payload["target"], SEGMENT_LIMIT, None)
+    assert list(updated.pairs) == ref_pairs and updated.version == ref_ver
+
+    # 2. ManuscriptView._char_counts stays exact across typing, backspace, undo, redo.
+    view = ManuscriptView(ApiClient(None))
+    try:
+        wf = empty_workfile()
+        wf.update(source="甲乙 丙\n\n丁戊", target="ab cd\n\nef", direction="en")
+        view._set_payload(wf)
+        view.show()
+        assert view._char_counts() == (5, 6)
+        cursor = view.source_edit.textCursor()
+        cursor.setPosition(2)
+        view.source_edit.setTextCursor(cursor)
+        QTest.keyClicks(view.source_edit, " xy")
+        qapp.processEvents()
+        assert view._char_counts() == (7, 6)
+        QTest.keyClick(view.source_edit, Qt.Key.Key_Backspace)
+        qapp.processEvents()
+        assert view._char_counts() == (6, 6)
+        view._undo_replace()
+        assert view._char_counts() == (5, 6)
+        view._redo_edit()
+        assert view._char_counts() == (6, 6)
+    finally:
+        view.close()
+        view.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
