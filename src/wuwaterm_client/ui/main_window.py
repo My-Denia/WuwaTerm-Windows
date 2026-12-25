@@ -1495,7 +1495,7 @@ class MainWindow(QMainWindow):
         statement that nothing is being sent - and is dismissable once there
         is a working address to fall back on.
         """
-        presentation = error_presentation.presentation_for(exc.code)
+        presentation = error_presentation.presentation_for(exc.code, exc.detail)
         self._show_global_banner(
             exc.message,
             presentation.severity,

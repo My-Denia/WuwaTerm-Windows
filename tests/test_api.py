@@ -13,9 +13,10 @@ import document_stream as ds
 import pytest
 
 from wuwaterm_client import errors, strings
-from wuwaterm_client.api import ApiClient, MetaResult
+from wuwaterm_client.api import ApiClient, MetaResult, QuickDraft
 from wuwaterm_client.errors import ERROR_TIMEOUT, ERROR_UNKNOWN, ClientError
 from wuwaterm_client.services.streaming import DocumentText
+from wuwaterm_client.ui import error_presentation
 
 
 def _client(handler, **kwargs) -> ApiClient:
@@ -163,6 +164,108 @@ def test_each_stable_error_code_renders_mapped_message(
     assert exc.message == expected_message
     assert exc.request_id == "req-err"
     assert exc.status_code == status
+
+
+LLM_FAILURE_DETAIL_CASES = [
+    (errors.ERROR_LLM_UNAVAILABLE, "not_configured", "not_configured", strings.ERROR_MSG_LLM_DETAIL_NOT_CONFIGURED),
+    (errors.ERROR_LLM_UNAVAILABLE, "auth_failed", "auth_failed", strings.ERROR_MSG_LLM_DETAIL_AUTH_FAILED),
+    (errors.ERROR_LLM_UNAVAILABLE, "insufficient_balance", "insufficient_balance", strings.ERROR_MSG_LLM_DETAIL_INSUFFICIENT_BALANCE),
+    (errors.ERROR_LLM_UNAVAILABLE, "model_not_found", "model_not_found", strings.ERROR_MSG_LLM_DETAIL_MODEL_NOT_FOUND),
+    (errors.ERROR_LLM_UNAVAILABLE, "invalid_parameters", "invalid_parameters", strings.ERROR_MSG_LLM_DETAIL_INVALID_PARAMETERS),
+    (errors.ERROR_LLM_UNAVAILABLE, "timeout", "timeout", strings.ERROR_MSG_LLM_DETAIL_TIMEOUT),
+    (errors.ERROR_LLM_UNAVAILABLE, "truncated_output", "truncated_output", strings.ERROR_MSG_LLM_DETAIL_TRUNCATED_OUTPUT),
+    (errors.ERROR_LLM_UNAVAILABLE, "upstream_error", "upstream_error", strings.ERROR_MSG_LLM_DETAIL_UPSTREAM_ERROR),
+    (errors.ERROR_LLM_UNAVAILABLE, "invalid_response", "invalid_response", strings.ERROR_MSG_LLM_DETAIL_INVALID_RESPONSE),
+    (errors.ERROR_LLM_UNAVAILABLE, "connection_failed", "connection_failed", strings.ERROR_MSG_LLM_DETAIL_CONNECTION_FAILED),
+    (errors.ERROR_LLM_UNAVAILABLE, ..., None, strings.ERROR_MSG_LLM_UNAVAILABLE),
+    (errors.ERROR_LLM_UNAVAILABLE, None, None, strings.ERROR_MSG_LLM_UNAVAILABLE),
+    (errors.ERROR_LLM_UNAVAILABLE, "future_unmapped_reason", None, strings.ERROR_MSG_LLM_UNAVAILABLE),
+    (errors.ERROR_INTERNAL, "auth_failed", None, strings.ERROR_MSG_INTERNAL),
+]
+
+
+@pytest.mark.parametrize("code,raw_detail,expected_detail,expected_message", LLM_FAILURE_DETAIL_CASES)
+def test_llm_unavailable_detail_maps_across_sync_stream_and_review(
+    code: str,
+    raw_detail: object,
+    expected_detail: str | None,
+    expected_message: str,
+) -> None:
+    raw_server_text = "raw-upstream-secret-do-not-expose"
+    detail_field = {} if raw_detail is ... else {"detail": raw_detail}
+
+    def check(exc: ClientError, req_id: str) -> None:
+        assert exc.code == code
+        assert exc.detail == expected_detail
+        assert exc.message == expected_message
+        assert exc.request_id == req_id
+        assert error_presentation.presentation_for(exc.code, exc.detail).message == expected_message
+        status = errors.error_status(exc)
+        assert status.startswith(expected_message) and req_id in status
+        assert raw_server_text not in exc.message and raw_server_text not in status
+        assert "future_unmapped_reason" not in exc.message and "future_unmapped_reason" not in status
+
+    async def scenario() -> None:
+        # 1. Synchronous HTTP 503 error (translation pre-stream)
+        sync_client = _client(
+            lambda _req: httpx.Response(
+                503,
+                json={"error": {"code": code, "message": raw_server_text, **detail_field}, "request_id": "req-sync"},
+            )
+        )
+        sync_client._capabilities = frozenset({"document-translation-v1"})
+        try:
+            with pytest.raises(ClientError) as sync_exc:
+                await sync_client.translate("甲")
+            check(sync_exc.value, "req-sync")
+        finally:
+            await sync_client.aclose()
+
+        # 2. Mid-stream SSE error after first paragraph landed (preserves landed text)
+        def stream_handler(_req: httpx.Request) -> httpx.Response:
+            unit1 = dict(start=0, end=3, core_start=0, core_end=1)
+            stream = (
+                ds.begin(2, direction="en", request_id="req-stream")
+                + ds.frame("unit", **unit1)
+                + ds.frame("segment", **unit1, text="A", kind="llm", dictionary_miss=False)
+                + ds.frame(
+                    "error",
+                    request_id="req-stream",
+                    code=code,
+                    message=raw_server_text,
+                    retryable=True,
+                    usage={"model_calls": 1},
+                    **detail_field,
+                )
+            )
+            return httpx.Response(200, content=stream)
+
+        draft = QuickDraft()
+        stream_client = _client(stream_handler)
+        stream_client._capabilities = frozenset({"document-translation-v1"})
+        try:
+            with pytest.raises(ClientError) as stream_exc:
+                await stream_client.translate("甲\n\n乙", draft=draft)
+            check(stream_exc.value, "req-stream")
+            assert draft.text() == "A\n\n"
+        finally:
+            await stream_client.aclose()
+
+        # 3. Review HTTP 503 error (/v1/semantic-reviews)
+        review_client = _client(
+            lambda _req: httpx.Response(
+                503,
+                json={"error": {"code": code, "message": raw_server_text, **detail_field}, "request_id": "req-rev"},
+            )
+        )
+        try:
+            with pytest.raises(ClientError) as review_exc:
+                await review_client.semantic_review("甲", "A", "en")
+            check(review_exc.value, "req-rev")
+        finally:
+            await review_client.aclose()
+
+    asyncio.run(scenario())
 
 
 def test_unrecognized_error_code_falls_back_to_unknown_message() -> None:

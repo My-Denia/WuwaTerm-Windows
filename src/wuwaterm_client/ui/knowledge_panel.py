@@ -801,7 +801,7 @@ class KnowledgePanel(QFrame):
 
     def render_error(self, exc: ClientError) -> None:
         self._clear_results()
-        presentation = presentation_for(exc.code)
+        presentation = presentation_for(exc.code, exc.detail)
         if presentation.surface == SURFACE_FIELD:
             self.field_error.show_error(presentation.message)
             mark_field_invalid(self.query_edit, True)

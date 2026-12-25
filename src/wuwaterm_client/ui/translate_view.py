@@ -874,7 +874,7 @@ class TranslateView(QWidget):
 
     def _show_error(self, exc: ClientError) -> None:
         self._show_preview(None)
-        presentation = presentation_for(exc.code)
+        presentation = presentation_for(exc.code, exc.detail)
         self.result_edit.setPlainText(self._partial.text())
         self.kind_badge.setVisible(False)
         self.miss_badge.setVisible(False)
