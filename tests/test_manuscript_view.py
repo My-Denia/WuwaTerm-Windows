@@ -3233,6 +3233,53 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
             finally:
                 v2.close()
                 asyncio.run(c2.aclose())
+
+        # Repro 1: when only '椿' remains unhandled, editing its paragraph and re-checking
+        # must preserve a manual replacement for the same finding instead of clearing/resetting it.
+        c3, v3 = _make_d2_multi_status_scenario(qapp)
+        try:
+            clean_src = v3._payload["source"].replace("，声骸微鸣", "")
+            clean_tgt = v3._payload["target"].replace("Red Petal", "Red Camellia")
+            v3._apply_edit({**v3._draft_snapshot(), "source": clean_src, "target": clean_tgt})
+            asyncio.run(recheck(v3))
+            assert v3.finding_title.text() == "椿"
+            assert v3.replacement_edit.text() == "Camellya"
+            v3.replacement_edit.setText("Manual Camellya")
+            edited_tgt = v3._payload["target"].replace("walked through the hall.", "walked through the quiet hall.")
+            v3._apply_edit({**v3._draft_snapshot(), "target": edited_tgt})
+            asyncio.run(recheck(v3))
+            assert v3.finding_title.text() == "椿"
+            assert v3.replacement_edit.text() == "Manual Camellya"
+        finally:
+            v3.close()
+            asyncio.run(c3.aclose())
+
+        # Repro 2: edit + recheck on '红椿蕊', switch to '椿', then recheck without editing ->
+        # list jumps back to '红椿蕊' and replacement_edit must switch back to 'Red Camellia'.
+        c4, v4 = _make_d2_multi_status_scenario(qapp)
+        try:
+            v4._goto_official_term_finding("红椿蕊")
+            qapp.processEvents()
+            assert v4.replacement_edit.text() == "Red Camellia"
+            edited_p0 = v4._payload["target"].replace("Prologue opens,", "Prologue now opens,")
+            v4._apply_edit({**v4._draft_snapshot(), "target": edited_p0})
+            asyncio.run(recheck(v4))
+            assert v4.finding_title.text() == "红椿蕊"
+            v4._goto_official_term_finding("椿")
+            qapp.processEvents()
+            assert v4.finding_title.text() == "椿"
+            assert v4.replacement_edit.text() == "Camellya"
+            asyncio.run(recheck(v4))
+            assert v4.finding_title.text() == "红椿蕊"
+            assert v4.replacement_edit.text() == "Red Camellia"
+            v4._replace_one()
+            raw4 = v4.target_edit.raw_text()
+            assert "Red Camellia" in raw4
+            assert "Red Petal" not in raw4
+            assert raw4.count("Camellya") == 1
+        finally:
+            v4.close()
+            asyncio.run(c4.aclose())
     finally:
         view.close()
         asyncio.run(client.aclose())
