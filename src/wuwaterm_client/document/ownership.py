@@ -664,6 +664,7 @@ class _Block:
     vacant: bool = False
     cleared: bool = False
     stale: tuple | None = None  # the translation to write over, of changed source
+    others: tuple = ()  # stretches of [left, right) that translate another block's text
 
 
 def _words(text):
@@ -765,6 +766,7 @@ def _blocks(doc, warn, replaced=()):
     layout = doc.source.replace("\r", "\n")
     live = _keys(doc.src)
     targets, manual, blocks = {}, [], []
+    starts, ends, holders = [], [], []  # the owned ranges of the translation
     # Owners whose translation is read again after another's: part of it moved.
     last, split = (), set()
     held, reach, kept = None, 0, True  # one list on range after range only reaches further
@@ -775,6 +777,9 @@ def _blocks(doc, warn, replaced=()):
         if not p.owners:
             manual.append((x, y, not p.original))
             continue
+        starts.append(x)
+        ends.append(y)
+        holders.append(p.owners)
         if p.owners is held:
             reach, kept = y, kept and p.original
             continue
@@ -866,7 +871,49 @@ def _blocks(doc, warn, replaced=()):
                     and not (left.stale or right.stale)):
                 left.right, left.changed = right.right, True
                 _gather(left.keys, right.keys)
+    _find_others(blocks, starts, ends, holders, live)
     return blocks, targets, manual
+
+
+def _find_others(blocks, starts, ends, holders, live):
+    """A block's translation runs from the first to the last word of its owners'.
+    Note what lies between that translates live source of other blocks."""
+    other = {}
+    for block in blocks:
+        if not block.keys or block.stale:
+            continue
+        mine, others = block.keys.keys(), []
+        other.clear()
+        for i in range(bisect_left(starts, block.left), bisect_left(starts, block.right)):
+            owners = holders[i]
+            found = other.get(id(owners))
+            if found is None:  # a list shared by many ranges is read once
+                found = other[id(owners)] = mine.isdisjoint(owners) and not live.isdisjoint(owners)
+            if found:
+                others.append((starts[i], ends[i]))
+        if others:
+            block.others = tuple(others)
+
+
+def _own_text(t, block):
+    """[left, right) of ``t`` less the other blocks' stretches. Of the blanks around
+    and between those taken out together one run stays: the first that breaks the
+    line, else the first there is."""
+    if not block.others:
+        return t[block.left:block.right]
+    parts, before, pos = [], "", block.left
+    for x, y in (*block.others, (block.right, block.right)):
+        chunk, pos = t[pos:x], y
+        words = chunk.strip()
+        head = chunk[:len(chunk) - len(chunk.lstrip())]  # all of it when blank
+        if head and (not before or _NEWLINE.search(head) and not _NEWLINE.search(before)):
+            before = head
+        if words:
+            if parts:
+                parts.append(before)
+            parts.append(words)
+            before = chunk[len(chunk.rstrip()):]
+    return "".join(parts)
 
 
 def _alone(s, a, b):
@@ -898,7 +945,7 @@ def _done(block, targets, s, t, warn, floor):
     lo = a - (len(raw) - len(raw.lstrip()))
     if lo >= floor and raw.strip() == s[a:b] and s.startswith(raw, lo):
         a, b = lo, lo + len(raw)
-    text = t[block.left:block.right]
+    text = _own_text(t, block)
     full = s[a:b] == raw
     row = dict(start=a, end=b, origin="machine", target=text)
     if full and not block.changed and not unit.human and text == unit.target.strip() and all(targets[k][2] and k.unit is unit for k in keys):
