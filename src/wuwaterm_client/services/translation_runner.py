@@ -558,15 +558,22 @@ class TranslationRunner:
             if not planned.pending:
                 return False, 0
             explicit = payload["alignments"] is not None
-            cores = [(p.source.core_start, p.source.core_end)
-                     for p in self._edits.memory_pairs()]
+            pairs = self._edits.memory_pairs()
+            cores = [(p.source.core_start, p.source.core_end) for p in pairs]
             # Over 64 paragraphs, more than alignments name, reuse only into an empty translation.
             whole = not explicit and len(cores) > 64
             if whole and not blank(target):
                 return False, 0
-            waiting = {(cs, ce) for cs, ce in cores
-                       if cs < ce and any(slot.start <= cs and ce <= slot.end and not slot.replace
-                                          for slot in planned.pending)}
+            waiting = {
+                (p.source.core_start, p.source.core_end)
+                for p in pairs
+                if self._edits.replaceable_target(p) == ()
+                and p.source.core_start < p.source.core_end
+                and any(
+                    slot.start <= p.source.core_start and p.source.core_end <= slot.end and not slot.replace
+                    for slot in planned.pending
+                )
+            }
             if not waiting:
                 return False, 0
             # All of them: a match in context is judged by the neighbours too.
@@ -880,10 +887,14 @@ class TranslationRunner:
         source, target = payload["source"], payload["target"]
         planned = self._plan()
         replacement, scope = None, [(start, end)]
-        if (start, end) == (0, len(source)):
+        if segment is None and (start, end) == (0, len(source)):
             replacement = (0, len(target))
         else:
-            replacement = translation_of(planned.document, start, end)
+            replacement = (
+                self._edits.replaceable_target(span=(start, end))
+                if segment is not None
+                else translation_of(planned.document, start, end)
+            )
             if replacement is None:
                 self.host.report_status(strings.MANUSCRIPT_TRANSLATE_WHOLE_PARAGRAPHS)
                 return
