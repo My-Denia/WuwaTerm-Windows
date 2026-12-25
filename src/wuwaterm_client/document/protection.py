@@ -136,3 +136,14 @@ def same_protection(before: Document, after: Document, protecting: bool) -> Docu
     if len(old_lines) != len(target_lines(after)):
         return after
     return stand(after, lambda line, i: held.get(old_lines[i], KEEP if line.by == "machine" else False))
+
+
+def carried_protection(before: Document, after: Document, protecting: bool, new: object) -> Document:
+    """A whole translation put over another: a line that reads as one there did
+    is protected as that one was, and any other as ``new`` says."""
+    if not needs_protection(before, protecting):
+        return after
+    held = {before.target[line.start:line.end]: False for line in target_lines(before)}
+    held.update((before.target[line.start:line.end], line.stood.kept if line.stood is not None else MANUAL)
+                for line in protected_lines(before, protecting))
+    return stand(after, lambda line, _i: held.get(after.target[line.start:line.end], new))
