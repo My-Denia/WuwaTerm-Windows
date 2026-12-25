@@ -13,7 +13,7 @@ import re
 import time
 from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import accumulate
 from typing import Any
 
@@ -69,6 +69,7 @@ from .ownership import (
     Document,
     _paired,
     _paragraphs as ow_paragraphs,
+    memory_groups,
     plan,
     realign,
     replace_pair,
@@ -80,71 +81,97 @@ from .ownership import edit as edit_ownership
 from .protection import carried_protection, confirm_protection, needs_protection, open_protection, same_protection
 
 
-def _pairs_of(doc: Document, spans: Sequence[tuple[int, int]], index: int = 0) -> list[SegmentPair]:
-    """Each of ``spans``, numbered from ``index``, with the exact target text it
-    owns; those sharing one translation are together, under the first's number."""
-    units = [(index + i, *_core(doc.source, a, b)) for i, (a, b) in enumerate(spans)]
-    held = translations_of(doc, [unit[1:] for unit in units])
-    if None in held:
-        joined: list[tuple[int, int, int]] = []
-        for i, unit in enumerate(units):
-            if i and held[i] is None and held[i - 1] is None:
-                joined[-1] = (*joined[-1][:2], unit[2])
-            else:
-                joined.append(unit)
-        units, held = joined, translations_of(doc, [unit[1:] for unit in joined])
-    out: list[SegmentPair] = []
+@dataclass(frozen=True)
+class _MemoryEntry:
+    pair: SegmentPair
+    src_spans: tuple[tuple[int, int], ...]
+    tgt_spans: tuple[tuple[int, int], ...]
+    cut: bool = False
+
+
+def _entries_of(doc: Document, spans: Sequence[tuple[int, int]], index: int = 0) -> list[_MemoryEntry]:
+    """Minimal live-ownership groups over ``spans``, numbered from ``index``."""
+    cores = [_core(doc.source, a, b) for a, b in spans]
+    out: list[_MemoryEntry] = []
     last = 0
-    for (n, a, b), found in zip(units, held):
-        x, last = found or (last, last)  # untranslated: where its translation would go
-        status = STATUS_READY if found else STATUS_NEEDS_MANUAL_SPLIT if found is None else STATUS_UNTRANSLATED
-        out.append(SegmentPair(n, status, False, Region(a, b, a, b), Region(x, last, x, last)))
+    for first_i, src_spans, tgt_spans, ready, cut in memory_groups(doc, cores):
+        a, b = src_spans[0][0], src_spans[-1][1]
+        if tgt_spans:
+            x, last = tgt_spans[0][0], tgt_spans[-1][1]
+            status = STATUS_READY if ready else STATUS_NEEDS_MANUAL_SPLIT
+        else:
+            x = last  # untranslated: where its translation would go
+            status = STATUS_UNTRANSLATED
+        pair = SegmentPair(index + first_i, status, False, Region(a, b, a, b), Region(x, last, x, last))
+        out.append(_MemoryEntry(pair, src_spans, tgt_spans, cut))
     return out
 
 
-def _memory_pairs(doc: Document, alignments: Sequence[Mapping[str, Any]] | None) -> list[SegmentPair]:
+def _memory_entries(doc: Document, alignments: Sequence[Mapping[str, Any]] | None) -> list[_MemoryEntry]:
     """Each source paragraph (or line in single-newline text), or explicit alignment, paired."""
     if unpaired(doc):
         cut = pair_segments_with_gaps(doc.source, doc.target, alignments=alignments)[0]
-        return [replace(p, status=STATUS_NEEDS_MANUAL_SPLIT) for p in cut]
-    pairs = _pairs_of(doc, [(e["source"]["start"], e["source"]["end"]) for e in alignments if e.get("source")]
-                      if alignments else ow_paragraphs(doc.source))
+        return [
+            _MemoryEntry(
+                replace(p, status=STATUS_NEEDS_MANUAL_SPLIT),
+                ((p.source.start, p.source.end),) if p.source.start < p.source.end else (),
+                ((p.target.start, p.target.end),) if p.target.start < p.target.end else (),
+            )
+            for p in cut
+        ]
+    spans = (
+        [(e["source"]["start"], e["source"]["end"]) for e in alignments if e.get("source")]
+        if alignments
+        else ow_paragraphs(doc.source)
+    )
+    entries = _entries_of(doc, spans)
+    covered = sorted(span for entry in entries for span in entry.tgt_spans)
     at = 0  # translation of nothing here, after them: it is nobody's neighbour
-    for x, y in [*sorted((p.target.start, p.target.end) for p in pairs), (len(doc.target),) * 2]:
+    for x, y in [*covered, (len(doc.target),) * 2]:
         a, b = _core(doc.target, at, max(at, x))
         if doc.target[a:b].strip():
-            pairs.append(SegmentPair(-1, STATUS_UNPAIRED_TARGET, False, Region(0, 0, 0, 0), Region(a, b, a, b)))
+            pair = SegmentPair(-1, STATUS_UNPAIRED_TARGET, False, Region(0, 0, 0, 0), Region(a, b, a, b))
+            entries.append(_MemoryEntry(pair, (), ((a, b),)))
         at = max(at, y)
-    return pairs
+    return entries
+
+
+def _memory_pairs(doc: Document, alignments: Sequence[Mapping[str, Any]] | None) -> list[SegmentPair]:
+    return [entry.pair for entry in _memory_entries(doc, alignments)]
 
 
 def _source_near(doc: Document, offset: int) -> tuple[int, int] | None:
     """A source range around what the translation at ``offset`` was made from."""
     at, keys = 0, None
     for run in doc.tgt.runs:
+        if at + run.size > offset:
+            keys = run.keys
+            break
         if run.keys:
             keys = run.keys
-            if at + run.size >= offset:
-                break
         at += run.size
+    if not keys:
+        return None
     at, found = 0, []
     for run in doc.src.runs:
-        if keys and not keys.isdisjoint(run.keys):
+        if not keys.isdisjoint(run.keys):
             found += at, at + run.size
         at += run.size
     return (found[0], found[-1]) if found else None
 
 
-def _pair_at(pairs: Sequence[SegmentPair], side: str, offset: int) -> int | None:
-    """The pair whose text on ``side`` holds ``offset``, else the one ending there."""
+def _locate(entries: Sequence[_MemoryEntry], side: str, offset: int) -> tuple[int | None, bool]:
+    """The entry whose interval on ``side`` holds ``offset`` (exact interior),
+    else the one ending at ``offset`` (``on_end=True``)."""
     ends = None
-    for i, pair in enumerate(pairs):
-        span = getattr(pair, side)
-        if span.start <= offset < span.end and (ends is None or pair.source.end):
-            return i
-        if span.start < span.end == offset:
-            ends = i
-    return ends
+    attr = "src_spans" if side == "source" else "tgt_spans"
+    for i, entry in enumerate(entries):
+        for s, e in getattr(entry, attr):
+            if s <= offset < e and (ends is None or entry.pair.source.end):
+                return i, False
+            if s < e == offset:
+                ends = i
+    return ends, ends is not None
 
 
 def _approved_translation(value: Mapping[str, Any]) -> list[tuple[int, int]]:
@@ -562,12 +589,17 @@ class DocumentEditStore:
         self.ownership, self._typing, self._composition = paired, None, None
         return serial
 
+    def _cached_memory_entries(self) -> list[_MemoryEntry]:
+        doc, alignments = self.ownership, self.payload.get("alignments") or None
+        if self._memory is None or self._memory[0] is not doc or self._memory[1] != alignments:
+            entries = _memory_entries(doc, alignments)
+            self._memory = doc, alignments, [e.pair for e in entries], entries
+        return self._memory[3]
+
     def memory_pairs(self) -> list[SegmentPair]:
         """Each source paragraph (or line), or explicit alignment, with the text
         that translates it. ``ready`` only where the pair is exact."""
-        doc, alignments = self.ownership, self.payload.get("alignments") or None
-        if self._memory is None or self._memory[0] is not doc or self._memory[1] != alignments:
-            self._memory = doc, alignments, _memory_pairs(doc, alignments)
+        self._cached_memory_entries()
         return self._memory[2]
 
     def active_memory_context(self, side: str, offset: int) -> tuple[SegmentPair, str | None, str | None] | None:
@@ -575,30 +607,63 @@ class DocumentEditStore:
 
         Only the paragraphs around the caret are paired where they settle it."""
         doc, alignments = self.ownership, self.payload.get("alignments") or None
-        source, pairs, at = doc.source, [], None
+        source, text = doc.source, doc.source if side == "source" else doc.target
+        entries: list[_MemoryEntry] = []
+        at: int | None = None
         fresh = self._memory is not None and self._memory[0] is doc and self._memory[1] == alignments
         near = (offset, offset) if side == "source" else _source_near(doc, offset)
         if near and not (fresh or alignments or unpaired(doc)):
             spans = ow_paragraphs(source)
             lo = max(0, bisect_right(spans, (near[0], len(source))) - 4)
             hi = bisect_right(spans, (near[1], len(source))) + 3
-            pairs = _pairs_of(doc, spans[lo:hi], lo)
-            at = _pair_at(pairs, side, offset)
-            # The outermost may go on outside, and an untranslated one goes after a translation.
-            if at is not None and (lo and (at < 2 or not pairs[at].target.end) or hi < len(spans) and at > len(pairs) - 3):
-                at = None
+            entries = _entries_of(doc, spans[lo:hi], lo)
+            at, on_end = _locate(entries, side, offset)
+            if at is not None:
+                # Reject if the window edge cut this group or a neighbour, an
+                # outside group could start right at ``offset``, or an
+                # untranslated group cannot settle its insertion point locally.
+                if (
+                    (on_end and offset < len(text) and not text[offset].isspace())
+                    or (lo and at < 1)
+                    or (hi < len(spans) and at + 1 >= len(entries))
+                    or any(e.cut for e in entries[max(0, at - 1):at + 2])
+                ):
+                    at = None
+                elif lo and not entries[at].tgt_spans:
+                    settled = False
+                    for k in range(at - 1, -1, -1):
+                        if entries[k].cut:
+                            break
+                        if entries[k].tgt_spans:
+                            settled = True
+                            break
+                    if not settled:
+                        at = None
         if at is None:
-            pairs = self.memory_pairs()
-            if not pairs:
+            entries = self._cached_memory_entries()
+            if not entries:
                 return None
-            at = _pair_at(pairs, side, offset)
+            at, _ = _locate(entries, side, offset)
         if at is None:
-            before = [i for i, pair in enumerate(pairs) if (r := getattr(pair, side)).start < r.end <= offset]
-            at = before[-1] if before else 0
-        texts = [source[p.source.core_start:p.source.core_end] for p in pairs[max(0, at - 1):at + 2]]
-        prev_s = (texts[0] or None) if at else None
-        next_s = (texts[-1] or None) if at + 1 < len(pairs) else None
-        return pairs[at], prev_s, next_s
+            attr = "src_spans" if side == "source" else "tgt_spans"
+            before = [(e, i) for i, entry in enumerate(entries) for s, e in getattr(entry, attr) if s < e <= offset]
+            if before:
+                at = max(before)[1]
+            else:
+                after = [(s, i) for i, entry in enumerate(entries) for s, e in getattr(entry, attr) if s < e]
+                at = min(after)[1] if after else 0
+        pair = entries[at].pair
+        if pair.status == STATUS_UNPAIRED_TARGET:
+            return pair, None, None
+        prev_s = (
+            source[entries[at - 1].pair.source.core_start:entries[at - 1].pair.source.core_end] or None
+            if at > 0 and entries[at - 1].pair.status != STATUS_UNPAIRED_TARGET else None
+        )
+        next_s = (
+            source[entries[at + 1].pair.source.core_start:entries[at + 1].pair.source.core_end] or None
+            if at + 1 < len(entries) and entries[at + 1].pair.status != STATUS_UNPAIRED_TARGET else None
+        )
+        return pair, prev_s, next_s
 
     def confirm(
         self,
