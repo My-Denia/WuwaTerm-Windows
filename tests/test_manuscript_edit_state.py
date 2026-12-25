@@ -164,3 +164,35 @@ def test_real_edit_history_restores_utf16_selection_focus_and_scroll(qapp, side,
         view.close()
         view.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_incremental_char_counts_match_full_recompute(qapp):
+    view = ManuscriptView(ApiClient(None))
+    try:
+        wf = empty_workfile()
+        wf.update(source="甲乙 丙\n\n丁戊", target="ab cd\n\nef", direction="en")
+        view._set_payload(wf)
+        view.show()
+        assert view._char_counts() == (5, 6)
+        cursor = view.source_edit.textCursor()
+        cursor.setPosition(2)
+        view.source_edit.setTextCursor(cursor)
+        QTest.keyClicks(view.source_edit, " xy")
+        qapp.processEvents()
+        assert view._char_counts() == (7, 6)
+        QTest.keyClick(view.source_edit, Qt.Key.Key_Backspace)
+        qapp.processEvents()
+        assert view._char_counts() == (6, 6)
+        view._undo_replace()
+        assert view._char_counts() == (5, 6)
+        view._redo_edit()
+        assert view._char_counts() == (6, 6)
+        cursor.setPosition(0)
+        cursor.setPosition(5, QTextCursor.MoveMode.KeepAnchor)  # a selection with a space in it
+        view.source_edit.setTextCursor(cursor)
+        QTest.keyClick(view.source_edit, Qt.Key.Key_Delete)
+        assert view._char_counts() == (3, 6)
+    finally:
+        view.close()
+        view.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
