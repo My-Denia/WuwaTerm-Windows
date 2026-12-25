@@ -1567,6 +1567,35 @@ def test_source_edits_and_undo_while_translating_keep_unchanged_and_protect_huma
         assert state == "idle" and reqs == 3 and status != strings.MANUSCRIPT_TRANSLATE_CHANGED
         assert tgt == "EN-再改首段今汐.\n\nEN-第二段椿静静.\n\nEN-第三段忌炎在."
 
+        # 2d. Delete a character and retype the exact same character (same source string, broken mark)
+        # in both an in-flight paragraph and a later waiting paragraph -> neither stops with destination_changed.
+        def delete_and_retype(v, prefix: str) -> None:
+            replace_text(v.source_edit, prefix, prefix[1:])
+            replace_text(v.source_edit, prefix[1:], prefix)
+
+        tgt, state, status, reqs, _ = await run_case(
+            lambda v, c, _r, _t: delete_and_retype(v, p0[:6]) if c == 1 else None
+        )
+        assert state == "idle" and reqs == 2 and status != strings.MANUSCRIPT_TRANSLATE_CHANGED
+        assert tgt == "EN-第一段今汐在.\n\nEN-第二段椿静静.\n\nEN-第三段忌炎在."
+
+        tgt, state, status, reqs, segs = await run_case(
+            lambda v, c, _r, _t: delete_and_retype(v, p2[:6]) if c == 1 else None
+        )
+        assert state == "idle" and reqs == 2 and segs == [2, 1] and status != strings.MANUSCRIPT_TRANSLATE_CHANGED
+        assert tgt == "EN-第一段今汐在.\n\nEN-第二段椿静静.\n\nEN-第三段忌炎在."
+
+        # 2e. After a first empty skip, deleting the remaining pending text finishes cleanly instead of
+        # raising a false MANUSCRIPT_TRANSLATE_CHANGED.
+        def skip_then_delete_all(v, _c, r, _t):
+            if r == 1:
+                replace_text(v.source_edit, p0[:6], "删前改首段今")
+            elif r == 2:
+                v.source_edit.selectAll()
+                v.source_edit.textCursor().removeSelectedText()
+        tgt, state, status, reqs, _ = await run_case(skip_then_delete_all, source_text=p0)
+        assert state == "idle" and reqs == 2 and tgt == "" and status != strings.MANUSCRIPT_TRANSLATE_CHANGED
+
         # 3. Edit untranslated paragraph -> translates with updated text.
         tgt, _, _, reqs, _ = await run_case(
             lambda v, c, _r, _t: replace_text(v.source_edit, p2[:6], "未译改三段忌") if c == 1 else None

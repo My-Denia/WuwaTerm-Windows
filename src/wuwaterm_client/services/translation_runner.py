@@ -181,7 +181,6 @@ class Translation:
     undo_serial: int | None = None
     serials: set[int] = field(default_factory=set)
     rescoped: bool = False
-    history_stepped: bool = False
     examples: dict[str, list[dict]] = field(default_factory=dict)
     example_basis: tuple | None = None
     probed: bool = False
@@ -686,7 +685,7 @@ class TranslationRunner:
             retry = self.translate_state == "failed"
             self.stop_translation()
             self._launch(replace(cursor, generation=self.translate_generation, retry=retry, undo_serial=None,
-                                 serials=set(cursor.serials), history_stepped=False,
+                                 serials=set(cursor.serials),
                                  probed=False, examples={}, example_basis=None, spot=None))
             return
         if single_segment:
@@ -889,8 +888,6 @@ class TranslationRunner:
             return
         if history or p["source"] != run.source:
             run.rescoped = True
-            if history:
-                run.history_stepped = True
             run.spot = None
             getattr(self.host, "show_translation_preview", lambda _: None)(None)
 
@@ -920,7 +917,7 @@ class TranslationRunner:
             self.sync_edits()
             if run.generation != self.translate_generation:
                 raise ClientError(ERROR_CANCELLED)
-            if (run.revision == self._edits.document_revision and not run.history_stepped
+            if (run.revision == self._edits.document_revision and not run.rescoped
                     and self._memory_authorized() and run.memory == self.host.precedents_selected()):
                 return doc, body
 
@@ -953,7 +950,6 @@ class TranslationRunner:
                 # hand meanwhile) leaves a smaller remainder: a new scope.
                 run.scope = [part for a, b in run.scope for part in _within(planned.pending, run.source, a, b)]
                 run.landed = set()
-            run.history_stepped = False
             run.units.clear()
             run.spot = None
             self._edits.ownership = mark(planned, run.mark)
@@ -1158,7 +1154,7 @@ class TranslationRunner:
         ownership = self._edits.ownership
         core = added.strip()
         text = _landing_text(run.source[a:b], added)
-        changed = self._edits.document_revision != run.revision or run.history_stepped
+        changed = self._edits.document_revision != run.revision or run.rescoped
         live_a, live_b = a, b
         if run.replacement == (0, len(ownership.target)) and run.scope == [(0, len(run.source))]:
             target, x, y, length = added, 0, len(ownership.target), len(added)
@@ -1176,7 +1172,7 @@ class TranslationRunner:
             base = _landing_base(ownership)
             landed = land_over(base, run.mark, run.source, a, b, text, evidence)
             if landed is None:
-                if p["source"] != run.source or run.history_stepped:
+                if p["source"] != run.source or run.rescoped:
                     return None
                 return self._write_waiting(run, a, b, added, evidence), a, b
             landing, over = landed
@@ -1236,7 +1232,7 @@ class TranslationRunner:
             if (
                 run.segment is None
                 and run.replacement is None
-                and (p["source"] != run.source or run.history_stepped)
+                and (p["source"] != run.source or run.rescoped)
             ):
                 a, b = self._unit_span(run, doc, item)
                 if not land_over(_landing_base(self._edits.ownership), run.mark, run.source, a, b, "x"):
@@ -1248,7 +1244,7 @@ class TranslationRunner:
             unit = run.units[item["start"]]
             a, b = self._unit_span(run, doc, unit)
             target_edited = p["target"] != run.target
-            changed = self._edits.document_revision != run.revision or run.history_stepped
+            changed = self._edits.document_revision != run.revision or run.rescoped
             self._check_destination(run)
             if event == "draft":
                 show = getattr(self.host, "show_translation_preview", None)
@@ -1311,7 +1307,7 @@ class TranslationRunner:
             run.kind = item["kind"]
             return (
                 target_edited
-                or (changed and p["source"] == run.source)
+                or (changed and not run.rescoped)
                 or run.authorized != self._memory_authorized()
                 or run.memory != self.host.precedents_selected()
             )
@@ -1338,6 +1334,8 @@ class TranslationRunner:
             elif req_skipped:
                 empty_skips += 1
                 if empty_skips >= 2:
+                    if not self._plan().pending:
+                        raise _NothingLeft()
                     raise ClientError("destination_changed")
 
         async def prepare() -> dict:
