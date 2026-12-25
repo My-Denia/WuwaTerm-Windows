@@ -577,6 +577,76 @@ def test_an_interrupted_short_translation_takes_what_was_translated_to_the_manus
     window.close()
 
 
+def test_a_completed_short_translation_carries_machine_ownership_unless_edited(qapp) -> None:
+    from PySide6.QtGui import QTextCursor
+    from wuwaterm_client.document.ownership import plan as ownership_plan
+
+    source = "今汐。\n\n忌炎。"
+    head = dict(start=0, end=5, core_start=0, core_end=3)
+    tail = dict(start=5, end=8, core_start=5, core_end=8)
+    sent = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        sent.append(body)
+        if len(sent) == 1:
+            return httpx.Response(200, content=b"".join([
+                ds.begin(2),
+                ds.frame("unit", **head),
+                ds.frame("segment", **head, kind="llm", dictionary_miss=False, text="Jinhsi."),
+                ds.frame("unit", **tail),
+                ds.frame("segment", **tail, kind="llm", dictionary_miss=False, text="Jiyan."),
+                ds.complete(2),
+            ]))
+        return ds.answer(request, "Changli.")
+
+    client = _client(handler)
+    client._capabilities = frozenset({"document-translation-v1"})
+    window = MainWindow(ClientConfig(mode="remote"))
+    quick, manuscript = window.translate_view, window.manuscript_view
+    quick.set_api_client(client)
+    manuscript.set_api_client(client)
+    quick.input_edit.setPlainText(source)
+
+    async def run():
+        await quick._run_translate(source, "en")
+        assert quick.result_edit.toPlainText() == "Jinhsi.\n\nJiyan."
+
+        # 1. Untouched machine translation transferred to manuscript keeps ownership and retranslates on source edit.
+        window._continue_in_manuscript()
+        assert manuscript._payload["target"] == "Jinhsi.\n\nJiyan."
+        cur = manuscript.source_edit.textCursor()
+        cur.setPosition(0)
+        cur.setPosition(2, QTextCursor.MoveMode.KeepAnchor)
+        cur.insertText("长离")
+        planned = ownership_plan(manuscript._controller.edits.ownership)
+        assert [n.kind for n in planned.notices] == ["changed"]
+        assert len(planned.pending) == 1 and planned.pending[0].replace is not None
+        assert manuscript.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RESUME
+        manuscript._translate()
+        await manuscript._translate_task
+        assert manuscript._payload["target"] == "Changli.\n\nJiyan."
+
+        # 2. A result edited on the quick-translate page does NOT carry machine ownership -> rewrite only, never replaced.
+        quick.result_edit.setPlainText("My Jinhsi.\n\nJiyan.")
+        manuscript._saved_payload = manuscript._payload.copy()
+        window._continue_in_manuscript()
+        assert manuscript._payload["target"] == "My Jinhsi.\n\nJiyan."
+        cur = manuscript.source_edit.textCursor()
+        cur.setPosition(0)
+        cur.setPosition(2, QTextCursor.MoveMode.KeepAnchor)
+        cur.insertText("长离")
+        planned_edited = ownership_plan(manuscript._controller.edits.ownership)
+        assert [n.kind for n in planned_edited.notices] == ["rewrite"]
+        assert not planned_edited.pending
+        await client.aclose()
+
+    asyncio.run(run())
+    assert len(sent) == 2
+    manuscript._saved_payload = manuscript._payload.copy()
+    window.close()
+
+
 def test_stream_preview_cannot_replace_manual_edit(qapp, tmp_path) -> None:
     from wuwaterm_client.translation_memory import TranslationMemory
 

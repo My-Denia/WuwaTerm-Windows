@@ -532,7 +532,10 @@ async def _read_events(lines, body, receive):
                     delivered += 1
             else:
                 continue
-            if await receive(event, item) and event == "segment" and delivered < remaining:
+            restart = await receive(event, item)
+            if restart == "replan" and event == "unit":
+                return 0
+            if restart and event == "segment" and delivered < remaining:
                 return 0
             event = ""
     raise ClientError(ERROR_OFFLINE)

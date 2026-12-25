@@ -991,13 +991,19 @@ class DocumentRunController:
 
     def undo(self, *, view_state: dict[str, Any] | None = None) -> HistoryOutcome | None:
         if self.edits.can_undo():
-            self.translator.stop_for_history()
-        return self.edits.step_history(undo=True, view_state=view_state)
+            self.translator.stop_for_history(undo=True)
+        outcome = self.edits.step_history(undo=True, view_state=view_state)
+        if outcome is not None:
+            self.translator.sync_edits(history=True)
+        return outcome
 
     def redo(self, *, view_state: dict[str, Any] | None = None) -> HistoryOutcome | None:
         if self.edits.can_redo():
-            self.translator.stop_for_history()
-        return self.edits.step_history(undo=False, view_state=view_state)
+            self.translator.stop_for_history(undo=False)
+        outcome = self.edits.step_history(undo=False, view_state=view_state)
+        if outcome is not None:
+            self.translator.sync_edits(history=True)
+        return outcome
 
     def reconfirmable(self, index: int, choice: dict[str, Any]) -> bool:
         return self.edits.reconfirmable(index, choice, self.reviews.term_basis)
