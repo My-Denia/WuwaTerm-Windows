@@ -291,12 +291,11 @@ class TranslationMemoryPanel(QFrame):
             self._set_actions_enabled(False, True)
             return
         if len(active.source) > MAX_SOURCE:
-            # Longer than the store holds: the value would be refused, so it is
-            # not looked up and not reported as a file problem. Checking reuse
-            # still works, because it skips only the segments it cannot read.
+            # Longer than the store holds: skip memory lookup, but keep Confirm
+            # enabled so a recognized long paragraph can still be protected.
             self._set_notice(strings.TM_PANEL_SOURCE_TOO_LONG.format(
                 length=len(active.source), max=MAX_SOURCE))
-            self._set_actions_enabled(False, True)
+            self._set_actions_enabled(bool(active.target.strip()), True)
             return
         self._set_actions_enabled(bool(active.target.strip()), True)
         try:

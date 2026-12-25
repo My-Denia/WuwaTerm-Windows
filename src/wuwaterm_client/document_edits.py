@@ -19,6 +19,7 @@ an :class:`EditOutcome` says changed.
 from __future__ import annotations
 
 import copy
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -555,6 +556,15 @@ def remap_for_target_fill(alignments: list | None, source: str, next_target: str
                         fill=fill, ambiguous=matching if len(matching) > 1 else ())
 
 
+_BLANK_LINE_RE = re.compile(r"\r?\n[ \t]*\r?\n")
+
+
+def paragraph_separator(source: str) -> str:
+    """Separator matching ``ownership._paragraphs``: ``\\n`` for single-newline
+    documents, ``\\n\\n`` otherwise."""
+    return "\n" if "\n" in source and _BLANK_LINE_RE.search(source) is None else "\n\n"
+
+
 def build_target_fill_transaction(
     source: str,
     raw_target: str,
@@ -578,11 +588,12 @@ def build_target_fill_transaction(
     invalidated: list[dict[str, Any]] = []
     emptied: list[dict[str, Any]] = []
     applied: list[tuple[int, int, int]] = []
+    separator = paragraph_separator(source) if separate_paragraphs else ""
     for start, end, text, source_start, source_end in ordered:
         position = start + shift
         if separate_paragraphs:
-            left = "\n\n" if position > 0 and current[position - 1] not in whitespace else ""
-            right = "\n\n" if position < len(current) and current[position] not in whitespace else ""
+            left = separator if position > 0 and current[position - 1] not in whitespace else ""
+            right = separator if position < len(current) and current[position] not in whitespace else ""
         else:
             left = right = ""
         inserted = left + text + right

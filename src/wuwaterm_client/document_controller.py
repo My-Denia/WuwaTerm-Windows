@@ -580,7 +580,10 @@ class DocumentRunController:
         return self.alignment.current_pairs(self.edits.payload)
 
     def memory_pairs(self) -> list[Any]:
-        return self.alignment.memory_pairs(self.edits.payload)
+        return self.edits.memory_pairs()
+
+    def active_memory_context(self, side: str, offset: int) -> tuple[Any, str | None, str | None] | None:
+        return self.edits.active_memory_context(side, offset)
 
     def cached_pairs(self) -> list[Any] | None:
         return self.alignment.cached_pairs(self.edits.payload)

@@ -24,7 +24,6 @@ from ..document_edits import (
 from ..segmentation import (
     SEGMENT_LIMIT,
     SEGMENTATION_VERSION,
-    memory_pairs as build_memory_pairs,
     pair_segments,
     pair_segments_with_gaps,
 )
@@ -60,8 +59,6 @@ class AlignmentState:
     def __init__(self) -> None:
         self._snapshot: PairingSnapshot | None = None
         self._pairs_list: list[Any] = []
-        self._memory_key: tuple[str, str, str] | None = None
-        self._memory_list: list[Any] = []
 
     @staticmethod
     def key_for(payload: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -121,8 +118,6 @@ class AlignmentState:
     def invalidate(self) -> None:
         self._snapshot = None
         self._pairs_list = []
-        self._memory_key = None
-        self._memory_list = []
 
     def snapshot(self, payload: Mapping[str, Any]) -> PairingSnapshot:
         """Compute (or return cached) immutable ``PairingSnapshot`` for ``payload``."""
@@ -159,19 +154,6 @@ class AlignmentState:
 
     def cached_pairs(self, payload: Mapping[str, Any]) -> list[Any] | None:
         return self._pairs_list if self.cached_snapshot(payload) is not None else None
-
-    def memory_pairs(self, payload: Mapping[str, Any]) -> list[Any]:
-        """Cached paragraph/alignment-granularity pairs for TM lookup and confirmation."""
-        key = self.key_for(payload)
-        if self._memory_key == key:
-            return self._memory_list
-        alignments = payload.get("alignments") or None
-        cached_review = self._pairs_list if self._snapshot is not None and self._snapshot.key == key else None
-        self._memory_list = build_memory_pairs(
-            payload["source"], payload["target"], alignments, review_pairs=cached_review,
-        )
-        self._memory_key = key
-        return self._memory_list
 
     @staticmethod
     def segment_key(pair: Any, payload: Mapping[str, Any]) -> tuple[Any, ...]:
