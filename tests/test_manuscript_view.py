@@ -61,9 +61,11 @@ def client_with(handler) -> ApiClient:
     return ApiClient("https://example.invalid", token_provider=lambda: "test-token", _test_transport=httpx.MockTransport(routed))
 
 
-def install(view: ManuscriptView, source: str, target: str) -> None:
+def install(view: ManuscriptView, source: str, target: str, *, paragraph_protection: list[dict] | None = None) -> None:
     value = empty_workfile()
     value.update(source=source, target=target, direction="zh")
+    if paragraph_protection is not None:
+        value["paragraph_protection"] = paragraph_protection
     view._set_payload(value)
     view._update_controls()
 
@@ -3028,45 +3030,69 @@ def _protection(index: int, text: str, *, origin: str = "manual", source_hash=No
             "origin": origin, "source_hash": source_hash, "direction": direction}
 
 
+def _open_seeded(view: ManuscriptView, tmp_path: Path, source: str, target: str, units: list[dict]) -> None:
+    """Open a v8 workfile carrying seeded machine ownership through the real ``open_path`` entry."""
+    from wuwaterm_client.document.ownership import Document
+    from wuwaterm_client.document.state import encode
+    from wuwaterm_client.manuscript import serialize_workfile
+
+    path = tmp_path / "seeded.v8.json"
+    payload = {
+        **empty_workfile(),
+        "source": source,
+        "target": target,
+        "direction": "en",
+        "translation_state": encode(Document.seed(source, target, units), False, draft=False),
+    }
+    path.write_text(serialize_workfile(payload), encoding="utf-8")
+    assert view.open_path(path)
+
+
 def test_target_edit_remaps_protection_and_undo_redo_carry_it(qapp) -> None:
+    from wuwaterm_client.document.protection import paragraph_protection_of
+
     view = ManuscriptView(ApiClient(None))
-    install(view, "S0\n\nS1\n\nS2", "P0\n\nP1\n\nP2")
     entry = _protection(1, "P1", origin="confirmed", source_hash="a" * 64, direction="en-zh")
-    view._payload["paragraph_protection"] = [entry]
+    install(view, "S0\n\nS1\n\nS2", "P0\n\nP1\n\nP2", paragraph_protection=[entry])
+    assert view._current_protected_segments() == {1}
 
     inserted = "New\n\n"
     view._apply_edit({**view._draft_snapshot(), "target": inserted + "P0\n\nP1\n\nP2"},
-                     edits=[("target", 0, 0, len(inserted))], protect_touched=True)
-    moved = view._payload["paragraph_protection"]
+                     edits=[("target", 0, 0, len(inserted))])
+    assert view._current_protected_segments() == {0, 2}
+    moved = paragraph_protection_of(view._controller.edits.ownership, view._workspace.structured)
     assert [(item["target_index"], item["origin"]) for item in moved] == [(0, "manual"), (2, "confirmed")]
     assert next(item for item in moved if item["origin"] == "confirmed")["source_hash"] == "a" * 64
 
     view._undo_replace()
-    assert view._payload["paragraph_protection"] == [entry]
+    assert view._current_protected_segments() == {1}
+    assert paragraph_protection_of(view._controller.edits.ownership, view._workspace.structured) == [entry]
     view._redo_edit()
-    assert view._payload["paragraph_protection"] == moved
+    assert view._current_protected_segments() == {0, 2}
 
 
 def test_deleting_a_paragraph_above_moves_protection_back(qapp) -> None:
+    from wuwaterm_client.document.protection import paragraph_protection_of
+
     view = ManuscriptView(ApiClient(None))
-    install(view, "S0\n\nS1", "P0\n\nP1")
     entry = _protection(1, "P1")
-    view._payload["paragraph_protection"] = [entry]
+    install(view, "S0\n\nS1", "P0\n\nP1", paragraph_protection=[entry])
+    assert view._current_protected_segments() == {1}
     view._apply_edit({**view._draft_snapshot(), "target": "P1"},
                      edits=[("target", 0, len("P0\n\n"), 0)])
-    assert view._payload["paragraph_protection"][0]["target_index"] == 0
-    assert view._payload["paragraph_protection"][0]["target_hash"] == entry["target_hash"]
+    assert view._current_protected_segments() == {0}
+    saved = paragraph_protection_of(view._controller.edits.ownership, view._workspace.structured)
+    assert saved[0]["target_index"] == 0 and saved[0]["target_hash"] == entry["target_hash"]
     view._undo_replace()
-    assert view._payload["paragraph_protection"] == [entry]
+    assert view._current_protected_segments() == {1}
 
 
 def test_a_failed_save_keeps_the_open_protection(qapp, tmp_path: Path, monkeypatch) -> None:
     from wuwaterm_client.manuscript import WorkfileError
 
     view = ManuscriptView(ApiClient(None))
-    install(view, "S0", "P0")
     stale = _protection(0, "old", origin="confirmed", source_hash="c" * 64, direction="en-zh")
-    view._payload["paragraph_protection"] = [stale]
+    install(view, "S0", "P0", paragraph_protection=[stale])
     view._path = tmp_path / "draft.json"
 
     def refuse(*_args, **_kwargs):
@@ -3080,9 +3106,8 @@ def test_a_failed_save_keeps_the_open_protection(qapp, tmp_path: Path, monkeypat
 
 def test_a_successful_save_anchors_protection_and_updates_memory(qapp, tmp_path: Path) -> None:
     view = ManuscriptView(ApiClient(None))
-    install(view, "S0", "P0")
-    view._payload["paragraph_protection"] = [
-        _protection(0, "old", origin="confirmed", source_hash="c" * 64, direction="en-zh")]
+    install(view, "S0", "P0", paragraph_protection=[
+        _protection(0, "old", origin="confirmed", source_hash="c" * 64, direction="en-zh")])
     view._path = tmp_path / "draft.json"
     assert view.save_document()
     written = load_workfile(view._path)
@@ -3096,8 +3121,7 @@ def test_consistency_propagation_receives_protected_paragraphs(qapp, monkeypatch
     from wuwaterm_client import consistency_lqa as clqa
 
     view = ManuscriptView(ApiClient(None))
-    install(view, "S0\n\nS1", "T0\n\nT1")
-    view._payload["paragraph_protection"] = [_protection(1, "T1")]
+    install(view, "S0\n\nS1", "T0\n\nT1", paragraph_protection=[_protection(1, "T1")])
     captured: dict = {}
 
     def fake(request, **kwargs):
@@ -3114,42 +3138,347 @@ def test_consistency_propagation_receives_protected_paragraphs(qapp, monkeypatch
 
 def test_a_whole_single_paragraph_replacement_keeps_protection_as_manual(qapp) -> None:
     """Selecting all of one paragraph and rewriting it is a human edit: it
-    downgrades the entry, it does not clear the list."""
+    downgrades the entry, it does not clear protection."""
+    from wuwaterm_client.document.protection import paragraph_protection_of
+
     view = ManuscriptView(ApiClient(None))
-    install(view, "S0", "Jinhsi")
     original = _protection(0, "Jinhsi", origin="confirmed", source_hash="c" * 64, direction="en-zh")
-    view._payload["paragraph_protection"] = [original]
+    install(view, "S0", "Jinhsi", paragraph_protection=[original])
+    assert view._current_protected_segments() == {0}
     view._apply_edit({**view._draft_snapshot(), "target": "Rover"},
-                     edits=[("target", 0, len("Jinhsi"), len("Rover"))], protect_touched=True)
-    assert view._payload["paragraph_protection"] == [_protection(0, "Rover")]
+                     edits=[("target", 0, len("Jinhsi"), len("Rover"))])
+    assert view._current_protected_segments() == {0}
+    assert paragraph_protection_of(view._controller.edits.ownership, view._workspace.structured) == [
+        _protection(0, "Rover")
+    ]
     view._undo_replace()
-    assert view._payload["paragraph_protection"] == [original]
+    assert paragraph_protection_of(view._controller.edits.ownership, view._workspace.structured) == [original]
 
 
 def test_only_an_explicit_whole_document_retranslation_clears_protection(qapp) -> None:
+    from wuwaterm_client.document.ownership import Document
+    from wuwaterm_client.document.protection import paragraph_protection_of
+
     view = ManuscriptView(ApiClient(None))
-    install(view, "S0", "P0\n\nP1")
-    view._payload["paragraph_protection"] = [_protection(0, "P0")]
-    view._apply_edit({**view._draft_snapshot(), "target": "Whole new text"}, clear_protection=True)
-    assert "paragraph_protection" not in view._payload
+    install(view, "S0", "P0\n\nP1", paragraph_protection=[_protection(0, "P0")])
+    assert view._current_protected_segments() == {0}
+    view._controller.edits.landing = Document.seed(
+        "S0", "Whole new text", [dict(start=0, end=2, left=0, right=len("Whole new text"), drafted=True)]
+    )
+    view._apply_edit({**view._draft_snapshot(), "target": "Whole new text"})
+    assert view._current_protected_segments() == set()
+    assert paragraph_protection_of(view._controller.edits.ownership, view._workspace.structured) == []
     view._undo_replace()
-    assert view._payload["paragraph_protection"] == [_protection(0, "P0")]
+    assert view._current_protected_segments() == {0}
 
 
 def test_a_multi_edit_machine_write_keeps_the_untouched_confirmed_paragraph(qapp) -> None:
     """Two automatic rewrites around an untouched confirmed paragraph keep it
     confirmed, and the rewritten paragraphs are not marked manual."""
+    from wuwaterm_client.document.protection import paragraph_protection_of
+
     view = ManuscriptView(ApiClient(None))
+    source = "S0\n\nS1\n\nS2"
     before = "Yanyang: A\n\nConfirmed: B\n\nYanyang: C"
     after = "Yangyang: A\n\nConfirmed: B\n\nYangyang: C"
-    install(view, "S0\n\nS1\n\nS2", before)
     entry = _protection(1, "Confirmed: B", origin="confirmed", source_hash="a" * 64, direction="en-zh")
-    view._payload["paragraph_protection"] = [entry]
+    install(view, source, before, paragraph_protection=[entry])
+    assert view._current_protected_segments() == {1}
     first = len(before) - len("Yanyang: C")
     edits = [("target", first, len(before), len("Yangyang: C")),
              ("target", 0, len("Yanyang: A"), len("Yangyang: A"))]
-    view._apply_edit({**view._draft_snapshot(), "target": after}, edits=edits)
-    assert view._payload["paragraph_protection"] == [entry]
+    view._apply_edit({**view._draft_snapshot(), "target": after}, edits=edits, preserve_origin=True)
+    assert view._current_protected_segments() == {1}
+    assert paragraph_protection_of(view._controller.edits.ownership, view._workspace.structured) == [entry]
+
+
+def test_splitting_a_hand_edited_paragraph_with_enter_keeps_both_halves_protected_against_unify(
+    qapp, tmp_path: Path
+) -> None:
+    """Edit paragraph 2 -> Enter -> Enter (split into two paragraphs): both
+    halves stay protected from consistency unification, and survive save/reopen."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from wuwaterm_client import consistency_lqa as clqa
+
+    view = ManuscriptView(ApiClient(None))
+    try:
+        src = "秧秧：第一句。\n\n秧秧：看这里，快走。\n\n秧秧：第三句。"
+        tgt = "Yangyang: First.\n\nYanyang: look here, hurry.\n\nYanyang: Third."
+        _open_seeded(view, tmp_path, src, tgt, [
+            dict(start=0, end=7, left=0, right=16, drafted=True),
+            dict(start=9, end=18, left=18, right=44, drafted=True),
+            dict(start=20, end=27, left=46, right=61, drafted=True),
+        ])
+        view.show()
+        qapp.processEvents()
+
+        # Step 1: edit a word in paragraph 2 (0-based index 1) via the real editor widget.
+        pos = view.target_edit.raw_text().index("here")
+        view.target_edit.set_raw_cursor_offset(pos)
+        QTest.keyClicks(view.target_edit, "over ")
+        qapp.processEvents()
+        assert view._current_protected_segments() == {1}
+
+        # Step 2: press Enter twice in the middle of paragraph 2 to split it into two paragraphs.
+        split_pos = view.target_edit.raw_text().index("hurry.")
+        view.target_edit.set_raw_cursor_offset(split_pos)
+        QTest.keyClick(view.target_edit, Qt.Key.Key_Return)
+        qapp.processEvents()
+        assert view._current_protected_segments() == {1}
+        QTest.keyClick(view.target_edit, Qt.Key.Key_Return)
+        qapp.processEvents()
+        assert view._current_protected_segments() == {1, 2}
+
+        # Split source paragraph 2 as well so paragraphs align 4-to-4 for consistency unification.
+        s_split = view.source_edit.raw_text().index("快走。")
+        view.source_edit.set_raw_cursor_offset(s_split)
+        QTest.keyClick(view.source_edit, Qt.Key.Key_Return)
+        QTest.keyClick(view.source_edit, Qt.Key.Key_Return)
+        qapp.processEvents()
+        assert view._current_protected_segments() == {1, 2}
+
+        # Step 3: run '统一译名' (consistency unification); only unprotected paragraph 3 changes.
+        req = clqa.ConsistencyPropagationRequest(
+            kind="source_rendering_inconsistency", source="秧秧", chosen_target="Yangyang",
+        )
+        view._open_consistency_preview(req, "秧秧", "Yangyang")
+        qapp.processEvents()
+        preview = view._active_consistency_preview
+        assert preview is not None
+        assert [item.patch.segment_index for item in preview.items] == [3]
+        assert any(s.segment_index == 1 and s.reason == "protected" for s in preview.skipped_segments)
+        view.consistency_card.preview_apply_button.click()
+        qapp.processEvents()
+        assert "Yanyang: look over here," in view.target_edit.raw_text()
+        assert "Yangyang: Third." in view.target_edit.raw_text()
+
+        # Save and reopen: protection on both split halves survives round-trip.
+        saved_path = tmp_path / "split.wuwaterm.json"
+        view._path = saved_path
+        assert view.save_document()
+        reopened = ManuscriptView(ApiClient(None))
+        try:
+            assert reopened.open_path(saved_path)
+            assert {1, 2}.issubset(reopened._current_protected_segments())
+        finally:
+            reopened.cancel_background_work(clear_recovery_draft=True)
+            reopened.close()
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+def test_v8_reopen_and_recovery_keep_confirmed_protection_and_resave(qapp, tmp_path: Path) -> None:
+    """Reopening a v8 workfile or restoring a recovery draft with confirmed
+    paragraph_protection keeps that paragraph protected and confirmed on resave."""
+    from wuwaterm_client.document.ownership import Document
+    from wuwaterm_client.document.state import encode
+    from wuwaterm_client.manuscript import serialize_workfile
+    from wuwaterm_client.recovery import RecoveryState
+
+    src = "秧秧：第一句。\n\n秧秧：第二句。\n\n秧秧：第三句。"
+    tgt = "Yangyang: First.\n\nYanyang: Second.\n\nYanyang: Third."
+    doc = Document.seed(src, tgt, [
+        dict(start=0, end=7, left=0, right=16, drafted=True),
+        dict(start=9, end=16, left=18, right=34, drafted=True),
+        dict(start=18, end=25, left=36, right=51, drafted=True),
+    ])
+    entry = _protection(1, "Yanyang: Second.", origin="confirmed",
+                        source_hash=hashlib.sha256("秧秧：第二句。".encode()).hexdigest(), direction="zh-en")
+    payload = {
+        **empty_workfile(),
+        "source": src,
+        "target": tgt,
+        "direction": "en",
+        "paragraph_protection": [entry],
+        "translation_state": encode(doc, False, draft=False),
+    }
+    path = tmp_path / "confirmed.v8.json"
+    path.write_text(serialize_workfile(payload), encoding="utf-8")
+
+    view = ManuscriptView(ApiClient(None))
+    try:
+        assert view.open_path(path)
+        assert view._current_protected_segments() == {1}
+        resaved = tmp_path / "resaved.v8.json"
+        view._path = resaved
+        assert view.save_document()
+        assert load_workfile(resaved)["paragraph_protection"] == [entry]
+
+        # Recovery draft with translation_state + paragraph_protection keeps protection too,
+        # and an unsaved hand-edit written by _save_recovery_snapshot survives restore.
+        draft_payload = {k: v for k, v in payload.items() if k != "translation_state"}
+        recovered = ManuscriptView(ApiClient(None))
+        try:
+            recovered._restore_recovery_draft(RecoveryState(
+                status="valid", payload=draft_payload, source_path=None,
+                translation_state=payload["translation_state"],
+            ))
+            assert recovered._current_protected_segments() == {1}
+
+            pos = recovered.target_edit.raw_text().index("Third")
+            recovered.target_edit.set_raw_cursor_offset(pos)
+            recovered.target_edit.textCursor().insertText("HAND ")
+            assert recovered._current_protected_segments() == {1, 2}
+            draft_path = tmp_path / "crash-draft.json"
+            recovered._recovery_path = draft_path
+            assert recovered._save_recovery_snapshot()
+            assert recovered._drafts.wait()
+            from wuwaterm_client.recovery import load_recovery
+            loaded_draft = load_recovery(draft_path)
+            recovered2 = ManuscriptView(ApiClient(None))
+            try:
+                recovered2._restore_recovery_draft(loaded_draft)
+                assert recovered2._current_protected_segments() == {1, 2}
+            finally:
+                recovered2.cancel_background_work(clear_recovery_draft=True)
+                recovered2.close()
+        finally:
+            recovered.cancel_background_work(clear_recovery_draft=True)
+            recovered.close()
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+def test_unify_find_replace_and_direction_toggle_preserve_protection_semantics(qapp, tmp_path: Path) -> None:
+    """Automatic rewrites (consistency unify, find-bar replace on target) keep
+    machine paragraphs unprotected and hand paragraphs protected; toggling
+    direction keeps hand-edit protection intact."""
+    from wuwaterm_client import consistency_lqa as clqa
+
+    view = ManuscriptView(ApiClient(None))
+    try:
+        src = "秧秧：第一句。\n\n秧秧：第二句。\n\n秧秧：第三句。"
+        tgt = "Yangyang: First.\n\nYanyang: Second.\n\nYanyang: Third."
+        _open_seeded(view, tmp_path, src, tgt, [
+            dict(start=0, end=7, left=0, right=16, drafted=True),
+            dict(start=9, end=16, left=18, right=34, drafted=True),
+            dict(start=18, end=25, left=36, right=51, drafted=True),
+        ])
+
+        # Consistency unification leaves machine paragraphs unprotected.
+        req = clqa.ConsistencyPropagationRequest(
+            kind="source_rendering_inconsistency", source="秧秧", chosen_target="Yangyang",
+        )
+        view._open_consistency_preview(req, "秧秧", "Yangyang")
+        assert view._active_consistency_preview is not None
+        view._apply_active_consistency_preview(
+            tuple(item.patch.segment_index for item in view._active_consistency_preview.items)
+        )
+        assert view._current_protected_segments() == set()
+
+        # Hand-editing paragraph 2 after unification protects paragraph 2.
+        pos = view.target_edit.raw_text().index("Second")
+        view.target_edit.set_raw_cursor_offset(pos)
+        view.target_edit.textCursor().insertText("HAND ")
+        assert view._current_protected_segments() == {1}
+
+        # Find-bar replace on machine paragraph 3 keeps it unprotected; on hand paragraph 2 keeps it protected.
+        view.find_side_combo.setCurrentIndex(view.find_side_combo.findData("target"))
+        view.find_query_edit.setText("Third")
+        view.find_replace_edit.setText("3rd")
+        view.find_bar.refresh_matches(preserve_current=False)
+        view.find_bar.replace_current()
+        assert view._current_protected_segments() == {1}
+
+        view.find_query_edit.setText("HAND")
+        view.find_replace_edit.setText("EDITED")
+        view.find_bar.refresh_matches(preserve_current=False)
+        view.find_bar.replace_current()
+        assert view._current_protected_segments() == {1}
+
+        # Switching direction away and back keeps hand-edit protection intact.
+        idx = view.direction_combo.currentIndex()
+        view.direction_combo.setCurrentIndex(1 - idx)
+        assert view._current_protected_segments() == {1}
+        view.direction_combo.setCurrentIndex(idx)
+        assert view._current_protected_segments() == {1}
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+def test_whole_target_paste_and_import_carry_line_protection(qapp, tmp_path: Path) -> None:
+    """Whole-target paste_as over a machine-translated draft keeps untouched lines
+    unprotected and protects only newly edited lines; old v6 files keep listed
+    protection across both paste_as and import_files without locking imported new lines."""
+    from wuwaterm_client.document.protection import paragraph_protection_of
+
+    src = "秧秧：第一句。\n\n秧秧：第二句。\n\n秧秧：第三句。"
+    tgt = "Yangyang: First.\n\nYanyang: Second.\n\nYanyang: Third."
+    view = ManuscriptView(ApiClient(None))
+    try:
+        _open_seeded(view, tmp_path, src, tgt, [
+            dict(start=0, end=9, left=0, right=18, drafted=True),
+            dict(start=9, end=18, left=18, right=36, drafted=True),
+            dict(start=18, end=25, left=36, right=51, drafted=True),
+        ])
+        QApplication.clipboard().setText("Yangyang: First.\n\nYanyang: Second EDITED.\n\nYanyang: Third.")
+        assert view.paste_as("target")
+        assert view._current_protected_segments() == {1}
+
+        confirmed = _protection(1, "P1", origin="confirmed", source_hash="c" * 64, direction="en-zh")
+        install(view, "S0\n\nS1\n\nS2", "P0\n\nP1\n\nP2", paragraph_protection=[confirmed])
+        QApplication.clipboard().setText("P0\n\nP1\n\nP2 pasted")
+        assert view.paste_as("target")
+        assert view._current_protected_segments() == {1, 2}
+        assert [e["origin"] for e in paragraph_protection_of(view._controller.edits.ownership, False)] == [
+            "confirmed", "manual"
+        ]
+        txt_path = tmp_path / "target.txt"
+        txt_path.write_text("P0\n\nP1\n\nP2 imported", encoding="utf-8")
+        assert view.import_files([str(txt_path)], "target")
+        assert view._current_protected_segments() == {1}
+        assert paragraph_protection_of(view._controller.edits.ownership, False) == [confirmed]
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+def test_retranslate_prompts_only_when_target_range_overlaps_protected_paragraphs(qapp, tmp_path: Path) -> None:
+    """Whole-doc and range retranslation check ownership over the target range
+    being overwritten: cancel preserves unsaved hand edits, unrelated ranges do
+    not prompt."""
+    view = ManuscriptView(ApiClient(None))
+    try:
+        src = "甲。\n\n乙。\n\n丙。"
+        tgt = "A.\n\nB.\n\nC."
+        _open_seeded(view, tmp_path, src, tgt, [
+            dict(start=0, end=2, left=0, right=2, drafted=True),
+            dict(start=4, end=6, left=4, right=6, drafted=True),
+            dict(start=8, end=10, left=8, right=10, drafted=True),
+        ])
+        # Hand-edit paragraph 2 without saving.
+        pos = view.target_edit.raw_text().index("B.")
+        view.target_edit.set_raw_cursor_offset(pos)
+        view.target_edit.textCursor().insertText("HAND ")
+        assert view._current_protected_segments() == {1}
+
+        prompts: list[int] = []
+        launched: list[tuple] = []
+        view._confirm_retranslate_protected = lambda n: (prompts.append(n), False)[1]
+        view._controller.translator._launch = lambda run: launched.append((run.scope, run.replacement))
+
+        # Whole-document retranslation overlaps paragraph 2 -> prompts and cancels.
+        view._controller.translator.translate_range(0, len(src))
+        assert prompts == [1] and not launched
+        assert "HAND B." in view._payload["target"]
+
+        # Unrelated range (paragraph 3) does not prompt and launches immediately.
+        prompts.clear()
+        view._controller.translator.translate_range(8, 10)
+        assert prompts == [] and len(launched) == 1
+
+        # Confirming the prompt allows whole-document retranslation to proceed.
+        launched.clear()
+        view._confirm_retranslate_protected = lambda n: (prompts.append(n), True)[1]
+        view._controller.translator.translate_range(0, len(src))
+        assert prompts == [1] and len(launched) == 1
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
 
 
 def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(qapp) -> None:

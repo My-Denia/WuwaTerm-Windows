@@ -62,6 +62,13 @@ class Owner:
     baseline: str | None
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class Stood:
+    """How a target line read when taken as-is; ``kept`` is its approval or None."""
+    text: str
+    kept: object = None
+
+
 class Piece(NamedTuple):
     text: str
     owners: tuple = ()
@@ -69,6 +76,7 @@ class Piece(NamedTuple):
     mixed: bool = False
     request: object = None
     offset: int = 0
+    stood: Stood | None = None
 
 
 _NEWLINE = re.compile(r"\r\n|\r|\n")
@@ -194,7 +202,8 @@ def _pair(source, target, baseline=None, refs=(), human=False, typed=False, draf
 
 def _same(p, q):
     return ((p.owners is q.owners or p.owners == q.owners)
-            and p.original == q.original and not p.mixed and not q.mixed)
+            and p.original == q.original and not p.mixed and not q.mixed
+            and p.stood is q.stood)
 
 
 _BLOCK = 256  # pieces: an English line is some twenty-five
@@ -203,12 +212,22 @@ _NEAR = 64  # pieces on either side of a splice that reach the next line
 
 class _Run:
     """An immutable block of pieces, caching what whole-document passes ask of it."""
-    __slots__ = ("items", "size", "_keys", "_loose", "_ranges", "_encoded", "_suspect")
+    __slots__ = ("items", "size", "_keys", "_loose", "_ranges", "_encoded", "_suspect", "_guarded")
 
     def __init__(self, items):
         self.items = items
         self.size = sum(len(p.text) for p in items)
-        self._keys = self._loose = self._ranges = self._encoded = self._suspect = None
+        self._keys = self._loose = self._ranges = self._encoded = self._suspect = self._guarded = None
+
+    @property
+    def guarded(self) -> bool:
+        """Whether any piece here has a machine baseline or non-null stood."""
+        if self._guarded is None:
+            self._guarded = (
+                any(k.baseline is not None for k in self.keys)
+                or any(p.stood is not None and p.stood.kept is not None for p in self.items)
+            )
+        return self._guarded
 
     @property
     def keys(self):
@@ -428,20 +447,37 @@ def _ranges(parts):
         yield held
 
 
-def _bind(parts, patches):
+def _standing(old, added):
+    """Carry ``stood`` from ``old`` onto ``added`` at matching character offsets."""
+    marks = tuple(old)
+    if not any(p.stood is not None for p in marks):
+        return added
+    i, left, out = 0, 0, []
+    for p in added:
+        while i < len(marks) and left >= len(marks[i].text):
+            left -= len(marks[i].text)
+            i += 1
+        left += len(p.text)
+        out.append(p._replace(stood=marks[i].stood if i < len(marks) else None))
+    return tuple(out)
+
+
+def _bind(parts, patches, *, keep_stood=True):
     if len(patches) <= 8:  # cheaper than rebuilding every block
         for a, b, new in sorted(patches, key=itemgetter(0), reverse=True):
-            parts = _cut(parts, a)[0] + new + _cut(parts, b)[1]
+            head, rest = _cut(parts, a)
+            old, tail = _cut(rest, b - a)
+            parts = head + (_standing(old, new) if keep_stood else new) + tail
         return parts
     # Batch adoptions have endpoints at existing piece boundaries.
     flat, output, pos, i = tuple(parts), [], 0, 0
     for a, b, new in sorted(patches, key=lambda x: x[0]):
+        old = []
         while pos < b:
-            if pos < a:
-                output.append(flat[i])
+            (output if pos < a else old).append(flat[i])
             pos += len(flat[i].text)
             i += 1
-        output.extend(new)
+        output.extend(_standing(old, new) if keep_stood else new)
     return Parts.of(tuple(output) + flat[i:])
 
 
@@ -480,7 +516,7 @@ def _match(text, parts, spans, cuts, insertions=()):
         if (x, y) not in insertions and any(p.owners for p in _cut(_cut(parts, x)[1], y - x)[0]):
             continue
         starts.insert(i, x)
-        patches.insert(i, (x, y, tuple(Piece(p.text, p.owners, p.original, p.mixed) for p in cuts.take(value)[1])))
+        patches.insert(i, (x, y, tuple(p._replace(request=None, offset=0) for p in cuts.take(value)[1])))
     return patches
 
 
@@ -528,6 +564,10 @@ def edit(doc, side, start=None, end=None, text=None):
     Paragraphs that pair one to one before an edit moves them are paired first:
     afterwards their numbers say something else."""
     splices = [dict(side=side, start=start, end=end, text=text)] if isinstance(side, str) else list(side)
+    return keeping(doc, _edit(doc, splices))
+
+
+def _edit(doc, splices):
     if any(q["side"] == "source" or _moves_lines(doc, q) for q in splices):
         doc = _settled(doc)
     gained = dict(source=0, target=0)
@@ -979,7 +1019,8 @@ def _replaceable(doc, changed):
         return []
     spans = translations_of(doc, [(a, b) for a, b, _ in drafted])
     return [(a, b, owners, span) for (a, b, owners), span in zip(drafted, spans)
-            if span and _words(doc.target[slice(*span)]) == "".join(_words(k.baseline) for k in owners)]
+            if span and _words(doc.target[slice(*span)]) == "".join(_words(k.baseline) for k in owners)
+            and not any(p.stood and p.stood.kept for p in _cut(_cut(doc.tgt, span[0])[1], span[1] - span[0])[0])]
 
 
 def _gather(spans, more):
@@ -1170,6 +1211,17 @@ def _differing(now, then):
     return head, len(then) - tail
 
 
+def _drafts(block, s):
+    """What a machine wrote for the lines of ``block``."""
+    base, stop = "", None
+    for k, (start, end) in block.keys.items():
+        if k.baseline is not None:
+            between = s[stop:start] if stop is not None and start >= stop else None
+            base += ("" if stop is None else between if between is not None and not between.strip() else "\n") + k.baseline
+            stop = end
+    return base
+
+
 def _done(block, targets, s, t, warn, floor):
     a, b, keys = block.start, block.end, block.keys
     first = next(iter(keys))
@@ -1206,14 +1258,7 @@ def _done(block, targets, s, t, warn, floor):
     edited = any(not targets[k][2] for k in keys) or (whole and text != unit.target.strip())
     if edited or len(units) > 1 or any(u.human for u in units):
         row["origin"] = "human"
-        base = unit.baseline if len(units) == 1 and whole else None
-        if not base:
-            base, stop = "", None
-            for k, (start, end) in keys.items():
-                if k.baseline is not None:
-                    between = s[stop:start] if stop is not None and start >= stop else None
-                    base += ("" if stop is None else between if between is not None and not between.strip() else "\n") + k.baseline
-                    stop = end
+        base = (unit.baseline if len(units) == 1 and whole else None) or _drafts(block, s)
         if base:
             row["baseline"] = base
     refs = []
@@ -1381,9 +1426,9 @@ def replace_pair(doc: Document, a, b, x, y, text, refs=(), human=False) -> Docum
     """Write ``text`` over the translation [x, y) as the new pair of source [a, b)."""
     lead, text = _spacing(doc.target[max(x - 1, 0):x], text)
     first, second = _pair(doc.source[a:b], text, refs=refs, human=human, drafted=not human)
-    return replace(doc, src=_bind(doc.src, [(a, b, first)]),
-                   target=doc.target[:x] + lead + text + doc.target[y:],
-                   tgt=_bind(doc.tgt, [(x, y, _pieces(lead) + second)]))
+    return keeping(doc, replace(doc, src=_bind(doc.src, [(a, b, first)]),
+                                target=doc.target[:x] + lead + text + doc.target[y:],
+                                tgt=_bind(doc.tgt, [(x, y, _pieces(lead) + second)], keep_stood=False)))
 
 
 def realign(doc: Document, alignments) -> Document:
@@ -1423,14 +1468,16 @@ def realign(doc: Document, alignments) -> Document:
         x, y = trim(doc.target, x, y)
         if (a, b, x, y) in held or (a, x) in begins and begins[a, x] == ends.get((b, y)):
             continue
-        rows = [row for k, row in old if k.left < y and x < k.right]
+        rows = [(k, row) for k, row in old if k.left < y and x < k.right]
         typed = any(left < y and x < right for left, right in hand)
-        human = typed or any(row["origin"] == "human" for row in rows)
+        human = typed or any(row["origin"] == "human" for _, row in rows)
         # What the machine had, so that only what the user changed stays claimed.
-        had = [key for k, _ in old if k.left < y and x < k.right for key in k.keys]
+        had = [key for k, _ in rows for key in k.keys]
         drafted = bool(had) and all(key.baseline is not None for key in had)
-        before = (row.get("baseline") if row["origin"] == "human" else row["target"] for row in rows)
-        refs = tuple(dict.fromkeys(tuple(sorted(ref.items())) for row in rows for ref in row.get("refs", ())))
+        # Not what stands there: a translation whose source was deleted, and that a person changed, may be in it.
+        before = (row.get("baseline") if row["origin"] == "human" else (_drafts(k, doc.source) or row["target"])
+                  for k, row in rows)
+        refs = tuple(dict.fromkeys(tuple(sorted(ref.items())) for _, row in rows for ref in row.get("refs", ())))
         first, second = _pair(doc.source[a:b], doc.target[x:y], "\n".join(v for v in before if v) or None,
                               tuple(map(dict, refs)), human, typed, drafted)
         doc = replace(doc, src=_bind(doc.src, [(a, b, first)]), tgt=_bind(doc.tgt, [(x, y, second)]))
@@ -1446,6 +1493,7 @@ def _break(text, default=""):
 # The last document read: the window asks after every edit what a press would do,
 # and the next edit asks the same.
 _pressed: tuple[Document, Plan] | None = None
+_lines_cache: list[tuple[Document, tuple[Line, ...]]] = []
 
 
 def plan(doc: Document, *, exact: bool = False, missing=None, request=None) -> Plan:
@@ -1472,6 +1520,7 @@ def release() -> None:
     """Let go of the last document read: it is closed."""
     global _pressed
     _pressed = None
+    _lines_cache.clear()
 
 
 def _sound(doc, exact, missing, request):
@@ -1489,7 +1538,9 @@ def _sound(doc, exact, missing, request):
 def _plan(doc, exact, missing, request):
     s, t = doc.source, doc.target
     if doc.uncertain:
+        given = doc
         doc = Document.reopen(s, t)
+        doc = replace(doc, tgt=Parts.of(_standing(given.tgt, doc.tgt)))
         if doc.uncertain:
             return Plan(doc, [], [Notice("align", 1, s.count("\n") + 1)], [])
     notices, pending, done, short = [], [], [], []
@@ -1756,3 +1807,163 @@ def land_over(doc: Document, request, sent: str, start: int, end: int, text: str
                            target=doc.target[:x] + prefix + text + suffix + doc.target[x:],
                            tgt=_bind(doc.tgt, [(x, x, new)])), None
     return None
+
+
+class Line(NamedTuple):
+    """A non-blank target line and who wrote it: 'machine', 'edited', or 'hand'."""
+    start: int
+    end: int
+    by: str
+    stood: Stood | None
+
+
+KEEP = object()  # sentinel for stand(): leave a line's stood attribute as-is
+
+
+def _homes(doc: Document) -> dict[Owner, list[int]]:
+    """First and last source line index each owner stands on."""
+    lists: dict[int, tuple[tuple[Owner, ...], list[int]]] = {}
+    rows = _rows(doc.source)
+    line, pos = 0, 0
+    for p in doc.src:
+        while line < len(rows) and rows[line][1] <= pos:
+            line += 1
+        if p.owners:
+            entry = lists.get(id(p.owners))
+            if entry is not None:
+                entry[1][1] = line
+            else:
+                lists[id(p.owners)] = (p.owners, [line, line])
+        pos += len(p.text)
+    found: dict[Owner, list[int]] = {}
+    for owners, (first, last) in lists.values():
+        for k in owners:
+            span = found.get(k)
+            if span is not None:
+                span[1] = last
+            else:
+                found[k] = [first, last]
+    return found
+
+
+def target_lines(doc: Document) -> tuple[Line, ...]:
+    """Who wrote each non-blank line of the target and how it stood."""
+    for cached_doc, cached_lines in _lines_cache:
+        if cached_doc is doc:
+            return cached_lines
+    drafts: dict[int, bool] = {}
+
+    def drafted(owners: tuple[Owner, ...]) -> bool:
+        hit = drafts.get(id(owners))
+        if hit is None:
+            hit = drafts[id(owners)] = any(k.baseline is not None for k in owners)
+        return hit
+
+    homes: dict[Owner, list[int]] | None = None
+
+    def home(k: Owner) -> list[int] | None:
+        nonlocal homes
+        if homes is None:
+            homes = _homes(doc)
+        return homes.get(k)
+
+    base_lines: dict[Owner, set[str]] = {}
+
+    def wrote_line(k: Owner, text: str) -> bool:
+        if k.baseline is None or text == k.baseline or not _break(k.baseline):
+            return text == k.baseline
+        parts = base_lines.get(k)
+        if parts is None:
+            parts = base_lines[k] = {part.strip() for part in _NEWLINE.split(k.baseline)}
+        return text in parts
+
+    it = iter(_ranges(doc.tgt))
+    nxt = next(it, None)
+    t = doc.target
+    out: list[Line] = []
+    for a, b in _rows(t):
+        text = t[a:b]
+        held: list[list] = []
+        whole, machine, stood = True, False, None
+        while nxt is not None and nxt[1] <= b:
+            ra, rb, p = nxt
+            nxt = next(it, None)
+            if ra < a:
+                continue
+            if p.stood is not None and p.stood.text == text:
+                stood = p.stood
+            owners = p.owners
+            n_own = len(owners)
+            if not machine and n_own:
+                machine = owners[0].baseline is not None if n_own == 1 else drafted(owners)
+            if n_own != 1:
+                whole = False
+            elif held and held[-1][0] is owners[0]:
+                held[-1][2] = rb
+            else:
+                held.append([owners[0], ra, rb])
+        if whole:
+            if len(held) == 1:
+                whole = wrote_line(held[0][0], t[held[0][1]:held[0][2]])
+            else:
+                whole = bool(held) and all(
+                    wrote_line(k, t[x:y]) and (
+                        n == 0 or ((hk := home(k)) is not None
+                                   and (hp := home(held[n - 1][0])) is not None
+                                   and hp[1] == hk[0])
+                    )
+                    for n, (k, x, y) in enumerate(held)
+                )
+        out.append(Line(a, b, "machine" if whole else ("edited" if machine else "hand"), stood))
+    result = tuple(out)
+    _lines_cache.append((doc, result))
+    if len(_lines_cache) > 4:
+        _lines_cache.pop(0)
+    return result
+
+
+def stand(doc: Document, kept) -> Document:
+    """Stamp ``Stood(line_text, kept(line, index))`` onto target lines where ``kept`` is not ``KEEP``."""
+    marks = []
+    for idx, line in enumerate(target_lines(doc)):
+        said = kept(line, idx)
+        if said is not KEEP:
+            marks.append((line.start, line.end, Stood(doc.target[line.start:line.end], said)))
+    if not marks:
+        return doc
+    runs, i, pos = [], 0, 0
+    for run in doc.tgt.runs:
+        end = pos + run.size
+        while i < len(marks) and marks[i][1] <= pos:
+            i += 1
+        if i == len(marks) or marks[i][0] >= end:
+            runs.append(run)
+            pos = end
+            continue
+        items = []
+        for p in run.items:
+            at, pos = pos, pos + len(p.text)
+            while i < len(marks) and marks[i][1] <= at:
+                i += 1
+            if i < len(marks) and marks[i][0] <= at and p.text.strip():
+                p = p._replace(stood=marks[i][2])
+            items.append(p)
+        runs.append(_Run(tuple(items)))
+    return replace(doc, tgt=Parts(tuple(runs)))
+
+
+MANUAL = {"origin": "manual", "source_hash": None, "direction": None}
+
+
+def guarded(doc: Document) -> bool:
+    """Whether hand edits need protection: a machine baseline or non-null stood."""
+    return any(run.guarded for run in doc.tgt.runs)
+
+
+def keeping(doc: Document, nxt: Document) -> Document:
+    """When an edit removes the last thing that called for protection, keep
+    already-written/edited lines protected and mark brought lines ``False``
+    so subsequent edits stay protected."""
+    if not guarded(doc) or guarded(nxt):
+        return nxt
+    return stand(nxt, lambda line, _i: False if line.stood is not None else MANUAL)
