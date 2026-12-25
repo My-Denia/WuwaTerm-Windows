@@ -3150,3 +3150,57 @@ def test_a_multi_edit_machine_write_keeps_the_untouched_confirmed_paragraph(qapp
              ("target", 0, len("Yanyang: A"), len("Yangyang: A"))]
     view._apply_edit({**view._draft_snapshot(), "target": after}, edits=edits)
     assert view._payload["paragraph_protection"] == [entry]
+
+
+def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(qapp) -> None:
+    """Jumping to an official term finding under the default 'unhandled' filter
+    maps business finding indices through the filter proxy, expands the filter
+    to 'all' for hidden confirmed findings, and re-selects spans even when the
+    target finding is already current."""
+    client, view = _make_d2_multi_status_scenario(qapp)
+    try:
+        # Findings in source order: 0=今汐 (confirmed, hidden under unhandled),
+        # 1=红椿蕊 (needs_review), 2=椿 (confirmed_conflict), 3=椿 (verified), 4=声骸 (not_evaluated).
+        assert view.term_filter_combo.currentData() == "unhandled"
+        assert view.findings.count() == 4
+        assert not view.is_finding_visible(0)
+
+        # Visible findings under 'unhandled' must select the exact business finding, not offset by hidden row 0.
+        for term, expected_idx, expected_replacement in (
+            ("红椿蕊", 1, "Red Camellia"),
+            ("椿", 2, "Camellya"),
+            ("声骸", 4, ""),
+        ):
+            view._goto_official_term_finding(term)
+            qapp.processEvents()
+            assert view.term_filter_combo.currentData() == "unhandled"
+            assert view.current_finding_index() == expected_idx
+            assert view.finding_title.text() == term
+            assert view.replacement_edit.text() == expected_replacement
+            group_row = view.term_groups.row_at_proxy(view.term_groups.currentRow())
+            assert view._finding_index_for_group_row(group_row) == expected_idx
+
+        # Hidden confirmed finding ('今汐', index 0) must expand the filter to 'all' instead of landing on '红椿蕊'.
+        view._goto_official_term_finding("今汐")
+        qapp.processEvents()
+        assert view.term_filter_combo.currentData() == "all"
+        assert view.current_finding_index() == 0
+        assert view.finding_title.text() == "今汐"
+        assert view.replacement_edit.text() == "Jinhsi"
+        assert view.source_edit.selected_raw_text() == "今汐"
+        assert view.target_edit.selected_raw_text() == "Jinhsi"
+        group_row = view.term_groups.row_at_proxy(view.term_groups.currentRow())
+        assert view._finding_index_for_group_row(group_row) == 0
+
+        # Jumping again while finding 0 is already selected must still re-select its spans in both editors.
+        view.source_edit.set_raw_cursor_offset(0)
+        view.target_edit.set_raw_cursor_offset(0)
+        assert view.source_edit.selected_raw_text() == ""
+        view._goto_official_term_finding("今汐")
+        qapp.processEvents()
+        assert view.current_finding_index() == 0
+        assert view.source_edit.selected_raw_text() == "今汐"
+        assert view.target_edit.selected_raw_text() == "Jinhsi"
+    finally:
+        view.close()
+        asyncio.run(client.aclose())
