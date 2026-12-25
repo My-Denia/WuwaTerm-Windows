@@ -17,7 +17,9 @@ from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
 from wuwaterm_client import knowledge, semantic, strings  # noqa: E402
 from wuwaterm_client.api import ApiClient  # noqa: E402
 from wuwaterm_client.manuscript import empty_workfile  # noqa: E402
+from wuwaterm_client.config import ClientConfig  # noqa: E402
 from wuwaterm_client.ui.knowledge_panel import KnowledgePanel  # noqa: E402
+from wuwaterm_client.ui.main_window import MainWindow  # noqa: E402
 from wuwaterm_client.ui.manuscript_view import ManuscriptView  # noqa: E402
 from wuwaterm_client.ui.prompt_references_panel import (  # noqa: E402
     PromptReferencesPanel,
@@ -532,31 +534,47 @@ def test_interrupted_short_translation_discards_draft_and_allows_source_transfer
     view.close()
 
 
-def test_an_interrupted_short_translation_takes_only_the_source_to_the_manuscript(qapp) -> None:
-    source = "今汐。忌炎。"
+def test_an_interrupted_short_translation_takes_what_was_translated_to_the_manuscript(qapp) -> None:
+    source = "今汐。\n\n忌炎。"
+    head = dict(start=0, end=5, core_start=0, core_end=3)
+    tail = dict(start=5, end=8, core_start=5, core_end=8)
+    sent = []
 
     def handler(request):
-        head = dict(start=0, end=3, core_start=0, core_end=3)
-        tail = dict(start=3, end=6, core_start=3, core_end=6)
-        return httpx.Response(200, content=(
-            ds.begin(2) + ds.frame("unit", **head)
-            + ds.frame("segment", **head, kind="llm", dictionary_miss=False, text="first half")
-            + ds.frame("unit", **tail) + ds.frame("error", code="internal", request_id="failed")))
+        sent.append(json.loads(request.content))
+        unit = [ds.begin(1), ds.frame("unit", **tail)]
+        if len(sent) == 1:
+            unit = [ds.begin(2), ds.frame("unit", **head),
+                    ds.frame("segment", **head, kind="llm", dictionary_miss=False, text="first half"),
+                    ds.frame("unit", **tail), ds.frame("error", code="internal", request_id="failed")]
+        else:
+            unit += [ds.frame("segment", **tail, kind="llm", dictionary_miss=False, text="second half"), ds.complete(1)]
+        return httpx.Response(200, content=b"".join(unit))
 
     client = _client(handler)
     client._capabilities = frozenset({"document-translation-v1"})
-    view = TranslateView(client)
-    view.set_capabilities(client.capabilities)
-    view.input_edit.setPlainText(source)
+    window = MainWindow(ClientConfig(mode="remote"))
+    quick, manuscript = window.translate_view, window.manuscript_view
+    quick.set_api_client(client)
+    manuscript.set_api_client(client)
+    quick.input_edit.setPlainText(source)
 
     async def run():
-        await view._run_translate(source, "en")
+        await quick._run_translate(source, "en")
+        assert quick.result_edit.toPlainText() == "first half\n\n"
+        window._continue_in_manuscript()
+        assert manuscript._payload["source"] == source
+        assert manuscript._payload["target"].strip() == "first half"
+        assert manuscript.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RESUME
+        manuscript._translate()
+        await manuscript._translate_task
         await client.aclose()
 
     asyncio.run(run())
-    assert view.result_edit.toPlainText() == "first half"
-    assert view.manuscript_draft()[:2] == (source, "")
-    view.close()
+    assert [row["start"] for row in sent[1]["done"]] == [0] and len(sent) == 2
+    assert manuscript._payload["target"] == "first half\n\nsecond half"
+    manuscript._saved_payload = manuscript._payload.copy()
+    window.close()
 
 
 def test_stream_preview_cannot_replace_manual_edit(qapp, tmp_path) -> None:

@@ -1073,7 +1073,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{title}{dirty} — {strings.APP_TITLE}")
 
     def _continue_in_manuscript(self) -> None:
-        source, target, direction = self.translate_view.manuscript_draft()
+        source, target, direction, segments = self.translate_view.manuscript_draft()
         view = self.manuscript_view
         if not source.strip() or not view._input_ready():
             return
@@ -1087,6 +1087,8 @@ class MainWindow(QMainWindow):
         view._replace_side("source", source)
         if target:
             view._replace_side("target", target)
+        if segments:
+            view.take_translation(segments)
         self.show_page(PAGE_MANUSCRIPT)
 
     def _on_lookup_requested(self, query: str) -> None:

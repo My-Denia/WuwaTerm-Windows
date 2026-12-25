@@ -446,13 +446,24 @@ def _scope_complete(body):
 
 
 async def _read_document(response, body, receive):
+    lines = _sse_lines(response)
+    try:
+        return await _read_events(lines, body, receive)
+    finally:
+        # Close while ``lines`` still holds the readers. Dropped first, they are
+        # closed by the garbage collector where the loop has no hook for that
+        # (qasync), and the connection stays open with its request still running.
+        await response.aclose()
+
+
+async def _read_events(lines, body, receive):
     event, data = "", []
     pending = {}
     remaining = None
     delivered = 0
     checked = [(d["start"], d["end"]) for d in body.get("done", [])]
     scope = body.get("scope", [dict(start=0, end=len(body["source"]))])
-    async for line in _sse_lines(response):
+    async for line in lines:
         if line.startswith(":"):
             continue
         if line.startswith("event:"):
