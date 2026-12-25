@@ -877,6 +877,7 @@ def test_generated_python_contract_dtos_load_and_resolve(contract_source) -> Non
             manuscript.WORKFILE_FORMAT_V5,
             manuscript.WORKFILE_FORMAT_V6,
             manuscript.WORKFILE_FORMAT_V7,
+            manuscript.WORKFILE_FORMAT_V8,
         )
         assert module.REASON_VALUES == manuscript.REASON_VALUES
         assert module.REASON_VALUES_V5 == manuscript.REASON_VALUES_V5
