@@ -3761,7 +3761,7 @@ def test_large_document_adopt_lands_in_place_and_context_matches_before_and_afte
         view.close()
 
 
-@pytest.mark.parametrize("case", ["1a", "1b", "2a", "2b", "3a", "3b", "4", "5", "5b", "6"])
+@pytest.mark.parametrize("case", ["1a", "1b", "2a", "2b", "3a", "3b", "4", "5", "5b", "5c", "5d", "5e", "6"])
 def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qapp, memory) -> None:
     """Live-ownership grouping, READY criteria, positional locate, and window parity."""
     from wuwaterm_client import manuscript
@@ -3871,8 +3871,8 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
         st.memory_pairs()
         hot = st.active_memory_context("target", run0_end)
         assert cold == hot and cold[0].index == 133
-    elif case in ("5", "5b"):
-        # Foreign text stands inside the bounding range of a non-ready group: adopting must not drop it.
+    elif case in ("5", "5b", "5c", "5d"):
+        # Non-contiguous target or source spans around another paragraph: adopting and single-segment retranslate must refuse.
         if case == "5":
             src, tgt = "P0\n\nP1\n\nP2", "T0a\nT0b\n\nT1\n\nT2"
             doc = ow.Document.seed(src, tgt, [
@@ -3883,11 +3883,22 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
             doc = ow.edit(doc, "target", 4, 8, "")
             doc = ow.edit(doc, "target", doc.target.index("T2"), doc.target.index("T2"), "T0b\n")
             memory.add("P0", "MEM0", "en", origin="human_confirmed")
+        elif case == "5b":
+            # S0 / S1 / S2 with T02a / T1 / T02b / T02c: S0 and S2 share translation while S1 -> T1 sits between.
+            doc = ow.Document.seed("S0\n\nS2", "T02a\n\nT02b\n\nT02c", [{"start": 0, "end": 6, "left": 0, "right": 16}])
+            doc = ow.edit(doc, "source", 3, 3, "\nS1\n")
+            doc = ow.replace_pair(doc, 4, 6, 5, 5, "\nT1\n")
+            memory.add(doc.source, "MEM0", "en", origin="human_confirmed")
+        elif case == "5c":
+            # S0 / S_MID / S2 with T02 / T_MID: S0 and S2 share T02 while S_MID -> T_MID sits between in source.
+            doc = ow.Document.seed("S0\n\nS2", "T02", [{"start": 0, "end": 6, "left": 0, "right": 3}])
+            doc = ow.edit(doc, "source", 3, 3, "\nS_MID\n")
+            doc = ow.replace_pair(doc, 4, 9, len(doc.target), len(doc.target), "\n\nT_MID")
+            memory.add(doc.source, "MEM0", "en", origin="human_confirmed")
         else:
-            # Non-contiguous source AND target spans around an unrelated ready segment P1 -> T1.
-            doc = ow.Document.seed("P0 P2", "T0\n\nT2", [{"start": 0, "end": 5, "left": 0, "right": 6}])
-            doc = ow.edit(doc, "source", 2, 3, "\n\nP1\n\n")
-            doc = ow.replace_pair(doc, 4, 6, 3, 3, "T1\n\n")
+            # S0 / NEW / S2 with T02: untranslated NEW sits between S0 and S2.
+            doc = ow.Document.seed("S0\n\nS2", "T02", [{"start": 0, "end": 6, "left": 0, "right": 3}])
+            doc = ow.edit(doc, "source", 3, 3, "\nNEW\n")
             memory.add(doc.source, "MEM0", "en", origin="human_confirmed")
         view = ManuscriptView(ApiClient(None), translation_memory=memory)
         try:
@@ -3901,12 +3912,31 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
             view._follow_caret()
             view._refresh_tm_panel()
             pair = view._active_segment_pair()
-            assert "T1" in doc.target[pair.target.start:pair.target.end]
+            assert view._controller.edits.replaceable_target(pair) is None
+            assert view._controller.edits.replaceable_target(span=(pair.source.core_start, pair.source.core_end)) is None
             view._apply_tm_match(view.tm_panel.matches[0])
             assert view._payload["target"] == doc.target
+            assert view._controller.edits.ownership == doc
             assert view.status_label.text() == strings.TM_PANEL_APPLY_NO_SEGMENT
+            if case == "5d":
+                assert any(
+                    p.status == "untranslated" and doc.source[p.source.start:p.source.end] == "NEW"
+                    for p in view._controller.memory_pairs()
+                )
         finally:
             view.close()
+    elif case == "5e":
+        # Manual alignments with unaligned GAP between P0 and P1 must not merge into a ready/replaceable group.
+        doc = ow.Document.seed("P0\n\nGAP\n\nP1", "T01", [{"start": 0, "end": 11, "left": 0, "right": 3}])
+        st = store_for(doc)
+        st.payload["alignments"] = [
+            {"source": {"start": 0, "end": 2, "text": "P0"}, "target": {"start": 0, "end": 3, "text": "T01"}},
+            {"source": {"start": 9, "end": 11, "text": "P1"}, "target": {"start": 0, "end": 3, "text": "T01"}},
+        ]
+        pairs = st.memory_pairs()
+        assert len(pairs) == 1 and pairs[0].status == "needs_manual_split"
+        assert st.replaceable_target(pairs[0]) is None
+        assert st.replaceable_target(span=(0, 11)) is None
     elif case == "6":
         # P2 and what was typed for it are not paired yet: P0 and P1 stay confirmable, P2 is not filled over it.
         doc = ow.edit(ow.Document.reopen("P0\n\nP1", "T0\n\nT1"), "source", 6, 6, "\n\nP2")
