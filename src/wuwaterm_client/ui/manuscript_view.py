@@ -5666,6 +5666,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         matches a memory pair exactly, else the pair at the caret."""
         row = self._current_segment()
         if row is not None:
+            if row.source.core_start == row.source.core_end:
+                return row, None, None
             found = self._controller.active_memory_context("source", row.source.core_start)
             if found is not None:
                 pair = found[0]
@@ -5695,27 +5697,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """
         return text if text.strip() and len(text) <= tm.SOURCE_SCALARS[1] else None
 
-    def _active_segment_context(self, pair=None, *, neighbours: tuple[str | None, str | None] | None = None) -> ActiveSegment | None:
+    def _active_segment_context(self, pair=None, *, neighbours: tuple[str | None, str | None] = (None, None)) -> ActiveSegment | None:
         """The active segment's texts and neighbours, as the memory wants them."""
         if pair is None:
             triple = self._active_memory_triple()
             if triple is None:
                 return None
             pair, prev_raw, next_raw = triple
-        elif neighbours is not None:
-            prev_raw, next_raw = neighbours
         else:
-            pairs = self._memory_pairs()
-            index = pair.index
-            source_all = self._payload["source"]
-            prev_raw = (
-                source_all[pairs[index - 1].source.core_start:pairs[index - 1].source.core_end]
-                if 0 <= index - 1 < len(pairs) else None
-            )
-            next_raw = (
-                source_all[pairs[index + 1].source.core_start:pairs[index + 1].source.core_end]
-                if 0 <= index + 1 < len(pairs) else None
-            )
+            prev_raw, next_raw = neighbours
         source, target = self._payload["source"], self._payload["target"]
 
         def neighbour(text: str | None) -> tuple[str | None, bool]:

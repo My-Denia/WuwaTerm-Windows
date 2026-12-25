@@ -33,6 +33,7 @@ it changes which goes with which, never where the words came from.
 """
 from __future__ import annotations
 import re
+from functools import lru_cache
 from bisect import bisect_left, bisect_right
 from collections import deque
 from collections.abc import Sequence
@@ -878,6 +879,7 @@ _BLANK = re.compile(r"(?:\r\n|\r(?!\n)|\n)[^\S\r\n]*(?:\r\n|\r|\n)")
 _PARAGRAPH = re.compile(r"{0}(?:(?:{1}){0})*".format(r"[^\S\r\n]*\S[^\r\n]*", _NEWLINE.pattern))
 
 
+@lru_cache(maxsize=4)
 def _paragraphs(text, blank=None):
     if blank is None:
         blank = bool(_BLANK.search(text))
@@ -2031,51 +2033,6 @@ def stand(doc: Document, kept) -> Document:
             if line.stood != want:
                 marks.append((line.start, line.end, want))
     return apply_stood(doc, marks)
-
-
-def lines_overlapping(doc: Document, start: int, end: int) -> list[tuple[int, int, Stood | None]]:
-    """Non-blank target lines overlapping ``[start, end)`` with their existing ``Stood``,
-    reading only the ``_Run`` blocks that intersect ``[start, end)``."""
-    t = doc.target
-    if not t or start >= end:
-        return []
-    line_start = max(t.rfind("\n", 0, start), t.rfind("\r", 0, start)) + 1
-    after = _NEWLINE.search(t, end)
-    line_end = after.start() if after else len(t)
-    rows = [(line_start + a, line_start + b) for a, b in _rows(t[line_start:line_end])
-            if line_start + a < end and start < line_start + b]
-    if not rows:
-        return []
-    lo, hi = rows[0][0], rows[-1][1]
-    pieces: list[tuple[int, int, Piece]] = []
-    pos = 0
-    for run in doc.tgt.runs:
-        run_end = pos + run.size
-        if run_end > lo and pos < hi:
-            p_pos = pos
-            for p in run.items:
-                p_end = p_pos + len(p.text)
-                if p_end > lo and p_pos < hi and p.text.strip():
-                    pieces.append((p_pos, p_end, p))
-                p_pos = p_end
-        pos = run_end
-        if pos >= hi:
-            break
-    out: list[tuple[int, int, Stood | None]] = []
-    pi = 0
-    for a, b in rows:
-        text = t[a:b]
-        stood = None
-        while pi < len(pieces) and pieces[pi][1] <= a:
-            pi += 1
-        j = pi
-        while j < len(pieces) and pieces[j][0] < b:
-            p = pieces[j][2]
-            if p.stood is not None and p.stood.text == text:
-                stood = p.stood
-            j += 1
-        out.append((a, b, stood))
-    return out
 
 
 def all_stood(doc: Document) -> bool:
