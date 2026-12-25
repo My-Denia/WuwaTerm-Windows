@@ -541,6 +541,7 @@ def edit(doc, side, start=None, end=None, text=None):
             gained[name] += _gain(getattr(before, name), splice["start"], splice["end"], splice["text"])
         doc = replace(doc, **{cuts.name: tuple(cuts.held.values())})
     grown = any(n > 0 for n in gained.values())
+    grown = any(n > 0 for n in gained.values())
     return replace(doc, held=not grown) if any(gained.values()) else doc
 
 
@@ -743,7 +744,8 @@ class Notice(NamedTuple):
         return f"第 {lines} 行：" + {
             "align": "认不出哪段对哪段，请让译文段数不多于原文（用空行分段）后再按“翻译”。",
             "kept": "按现有译文处理，请核对。", "mixed": "混有未译内容，请在原文里选中后右键「翻译选区」。",
-            "manual": "按你写的译文处理，请核对。", "order": "请按原文顺序移动译文。",
+            "manual": "按你写的译文处理，请核对。",
+            "counted": "段落减少后，两边段数才一样。译文按顺序对应，请核对。", "order": "请按原文顺序移动译文。",
             "rewrite": "原文已改写，译文还是旧的，要重译请在原文里选中后右键「翻译选区」。",
             "changed": "原文改过了，继续翻译会重译。",
             "short": "译文比原文少，不知道缺的是哪些。",
@@ -1492,7 +1494,8 @@ def _plan(doc, exact, missing, request):
         if doc.uncertain:
             return Plan(doc, [], [Notice("align", 1, s.count("\n") + 1)], [])
     notices, pending, done, short = [], [], [], []
-    lumps, told = set(), set()
+    lumped, told = False, set()
+    taken = []  # what is said of the translation paired here
     breaks = None
     def warn(a, b, kind):
         nonlocal breaks
@@ -1549,12 +1552,15 @@ def _plan(doc, exact, missing, request):
             if any(t[r:l].strip() for (_, r, _), (l, _, _) in zip(fills, fills[1:])):
                 warn(a, b, "ambiguous")
                 continue
+            counted = doc.held and len(written) == len(source)
+            if counted:
+                taken.append((a, b, "counted"))
             if len(written) == len(source):
                 rows = zip(source, written)
             elif len(written) > len(source):
                 if exact:
                     continue
-                lumps.add(a)
+                lumped = True
                 rows = [((0, b - a), (0, y - x))]
             else:
                 start, count = missing or (None, 0)
@@ -1576,6 +1582,10 @@ def _plan(doc, exact, missing, request):
                 first, second = _pair(s[a + u:a + v], t[x + l:x + r], human=typed, typed=typed)
                 patches.append((a + u, a + v, first))
                 translations.append((x + l, x + r, second))
+                if not counted:
+                    taken.append((a + u, a + v, "manual"))
+            if len(written) > len(source):
+                taken.append((a, b, "mismatch"))
             continue
         at = max(lo, t.rfind("\n", 0, hi) + 1, t.rfind("\r", 0, hi) + 1) if nxt else hi
         if not t[lo:hi].strip() and nxt and _break(s[b:nxt.start]):
@@ -1599,12 +1609,10 @@ def _plan(doc, exact, missing, request):
             return Plan(doc, [], notices, done, short)
         paired = replace(doc, src=_bind(doc.src, patches), tgt=_bind(doc.tgt, translations))
         notices = []
-        for a, b, _ in patches:
-            warn(a, b, "manual")
-            if a in lumps:
-                warn(a, b, "mismatch")
+        for said in taken:
+            warn(*said)
         result = _sound(paired, exact, missing, request)
-        return result._replace(notices=notices + result.notices, lumped=bool(lumps) or result.lumped)
+        return result._replace(notices=notices + result.notices, lumped=lumped or result.lumped)
     # Translation no source here is waiting for, or whose source went, still stands in the box.
     owned = [block for block in blocks if block.keys]
     rights = [block.right for block in owned]
