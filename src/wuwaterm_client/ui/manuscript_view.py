@@ -24,7 +24,7 @@ from typing import Any
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu,
     QMessageBox, QPushButton,
     QSizePolicy, QSplitter, QVBoxLayout, QWidget,
 )
@@ -43,7 +43,7 @@ from ..config import MAX_PANEL_WIDTH, MIN_PANEL_WIDTH
 from ..errors import ClientError
 from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
-from ..document.ownership import Document, partial_correspondence, translations_of
+from ..document.ownership import Document, numbered, partial_correspondence, translations_of
 from ..document.state import decode, encode
 from ..document_controller import (
     DOCUMENT_REVIEW_LIMIT as _DOCUMENT_REVIEW_LIMIT, Translation as _Translation,
@@ -340,6 +340,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._derived_timer.setSingleShot(True)
         self._derived_timer.setInterval(300)
         self._derived_timer.timeout.connect(self._refresh_derived)
+        # So does reading which paragraphs go together; the next edit reads it again for nothing.
+        self._missing_timer = QTimer(self)
+        self._missing_timer.setSingleShot(True)
+        self._missing_timer.setInterval(300)
+        self._missing_timer.timeout.connect(self._ask_missing)
+        self._asked_of: Document | None = None
         # The selected segment: written to progress.current only on save, so
         # navigating never makes the manuscript look edited.
         self._segment_cursor: int | None = None
@@ -702,6 +708,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._page_layout.addWidget(self.recovery_banner)
         self.llm_hint_banner = Banner(self)
         self._page_layout.addWidget(self.llm_hint_banner)
+        self.missing_banner = Banner(self)
+        self._page_layout.addWidget(self.missing_banner)
 
         self.editor_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.editor_splitter.setChildrenCollapsible(False)
@@ -3281,6 +3289,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if hasattr(self, "knowledge_panel") and self.knowledge_panel._task is None:
             self.knowledge_panel._sync_controls()
         self._render_translate_offer()
+        if self._controller.edits.ownership is not self._asked_of or busy:
+            self._missing_timer.start()
+            if busy:
+                self.missing_banner.clear()
         self.auto_align_button.setEnabled(self._payload["alignments"] is not None)
         self.findings.setEnabled(not composing)
         self.term_groups.setEnabled(not composing)
@@ -4028,8 +4040,63 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 self._show_dictionary_hint()
             return
         if self._translate_ready():
+            asked = self.missing_banner.is_showing()
+            if self._ask_missing():
+                # The first press only shows what is asked; seen, the next is its first answer.
+                if asked:
+                    self._answer_missing("last")
+                return
             self.preview.display(None)
             self._controller.start_translation()
+
+    def _ask_missing(self) -> bool:
+        """Ask which paragraphs the translation lacks, while that is not known.
+        Nothing is sent before the person answers."""
+        self._missing_timer.stop()
+        self._asked_of = self._controller.edits.ownership
+        short = self._controller.translator.question()
+        if short is None:
+            self.missing_banner.clear()
+            return False
+        source = self._payload["source"]
+        kind, numbers = numbered(source, short)
+        unit = strings.MANUSCRIPT_MISSING_UNIT[kind]
+
+        def others() -> None:
+            menu = QMenu(self)
+            menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            menu.addSection(strings.MANUSCRIPT_MISSING_START.format(unit=unit))
+            every = len(short.paragraphs) - short.translated
+            for (a, b), number in zip(short.paragraphs[:short.translated], numbers):
+                label = f"{number} {source[a:b][:16]}".replace("&", "&&")
+                if every == 1:
+                    menu.addAction(label, lambda start=a: self._answer_missing((start, 1)))
+                    continue
+                counts = menu.addMenu(label)
+                for count in range(1, every + 1):
+                    counts.addAction(strings.MANUSCRIPT_MISSING_COUNT.format(count=count, unit=unit),
+                                     lambda start=a, count=count: self._answer_missing((start, count)))
+            menu.addSeparator()
+            menu.addAction(strings.MANUSCRIPT_MISSING_WHOLE.format(count=len(numbers), unit=unit)).setEnabled(False)
+            menu.popup(self.missing_banner.mapToGlobal(self.missing_banner.rect().bottomRight()))
+
+        self.missing_banner.show_message(
+            strings.MANUSCRIPT_MISSING_ASK.format(first=numbers[0], last=numbers[-1], unit=unit, count=short.translated),
+            SEVERITY_INFO, primary=True, actions=(
+                (strings.MANUSCRIPT_MISSING_LAST.format(number=numbers[short.translated], unit=unit), lambda: self._answer_missing("last")),
+                (strings.MANUSCRIPT_MISSING_OTHER.format(unit=unit), others),
+            ))
+        return True
+
+    def _answer_missing(self, missing: str | tuple[int, int]) -> None:
+        if not self._input_ready() or not self._translate_ready():
+            return
+        if self._controller.edits.ownership is not self._asked_of:
+            self._ask_missing()  # edited since: what was asked may no longer hold
+            return
+        self.missing_banner.clear()
+        self.preview.display(None)
+        self._controller.translator.answer(missing)
 
     def _translate_range(self, whole: bool) -> None:
         if not self._translate_ready():

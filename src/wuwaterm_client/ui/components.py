@@ -256,8 +256,11 @@ class Banner(QFrame):
         request_id: str | None = NO_REQUEST,
         *,
         dismissal_key: object = None,
+        primary: bool = False,
     ) -> None:
         """Replace whatever the banner was showing with this message.
+
+        ``primary``: the first action is what most people want.
 
         ``request_id`` has three states, not two, and the third is why the
         default is a sentinel rather than ``None``. A request that failed
@@ -277,9 +280,9 @@ class Banner(QFrame):
             set_dynamic_property(widget, "severity", value)
 
         _clear_layout(self._actions_layout)
-        for label, callback in actions:
+        for index, (label, callback) in enumerate(actions):
             button = QPushButton(label, self._actions_host)
-            button.setObjectName("secondaryButton")
+            button.setObjectName("primaryButton" if primary and not index else "secondaryButton")
             button.clicked.connect(lambda _checked=False, cb=callback: cb())
             self._actions_layout.addWidget(button)
         self._actions_host.setVisible(bool(actions))

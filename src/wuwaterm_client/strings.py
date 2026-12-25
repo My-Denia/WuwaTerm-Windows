@@ -820,6 +820,15 @@ RECOVERY_OTHER_DRAFTS_COUNT_NOTE = "（另有 {count} 份草稿）"
 RECOVERY_ANOTHER_DRAFT_NOTE = "（这是另一份，开头是「{start}」）"
 RECOVERY_RESTORED_STATUS = "已恢复上次未保存的草稿。请检查后再保存或继续处理。"
 MANUSCRIPT_TRANSLATE_ONLY_BLANK = "只翻译空白的译文或尚未翻译的段落，不会覆盖已有译文。"
+# Fewer paragraphs of translation than of source: only the person knows which
+# are missing. {unit} is a paragraph, or a line where they are lines of one.
+MANUSCRIPT_MISSING_UNIT = {"paragraph": "段", "line": "行"}
+MANUSCRIPT_MISSING_ASK = "原文第 {first}–{last} {unit}，译文只有 {count} {unit}。"
+MANUSCRIPT_MISSING_LAST = "从第 {number} {unit}继续翻译"
+MANUSCRIPT_MISSING_OTHER = "缺的不是最后几{unit}"
+MANUSCRIPT_MISSING_START = "从哪{unit}起缺"
+MANUSCRIPT_MISSING_COUNT = "缺 {count} {unit}"
+MANUSCRIPT_MISSING_WHOLE = "如果已经译完，请把译文也分成 {count} {unit}。"
 MANUSCRIPT_TRANSLATE_WHOLE_PARAGRAPHS = (
     "请在原文里选中对应的完整段落再右键「翻译选区」。译文里另外补写过段落时，先删掉补写的文字，或右键「重新翻译整篇」。"
 )
