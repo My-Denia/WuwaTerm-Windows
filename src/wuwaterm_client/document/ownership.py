@@ -70,6 +70,7 @@ class Piece(NamedTuple):
 
 
 _NEWLINE = re.compile(r"\r\n|\r|\n")
+_INK = re.compile(r"\S")
 
 
 def _rows(text):
@@ -525,7 +526,10 @@ def edit(doc, side, start=None, end=None, text=None):
     Paragraphs that pair one to one before an edit moves them are paired first:
     afterwards their numbers say something else."""
     splices = [dict(side=side, start=start, end=end, text=text)] if isinstance(side, str) else list(side)
-    first = doc = _settled(doc) if any(q["side"] == "source" or _moves_lines(doc, q) for q in splices) else doc
+    if (_stays(doc.source, [q for q in splices if q["side"] == "source"])
+            or any(q["side"] == "target" and _moves_lines(doc, q) for q in splices)):
+        doc = _settled(doc)
+    first = doc
     gained = dict(source=0, target=0)
     for name, group in groupby(splices, itemgetter("side")):
         cuts = None
@@ -552,6 +556,17 @@ def _gain(text, start, end, inserted):
     """How many lines with words a replacement adds."""
     a, b = _line_at(text, start, end)
     return len(_rows(text[a:start] + inserted + text[end:b])) - len(_rows(text[a:b]))
+
+
+def _stays(source, splices):
+    """Whether ``splices`` leave some of the source they edit. What comes in place
+    of all of it is another text: nothing moves."""
+    before = len(source)
+    for q in splices:
+        if q["end"] > before or _INK.search(source, q["end"], before):
+            return True
+        before = q["start"]
+    return bool(splices) and bool(_INK.search(source, 0, before))
 
 
 def _moves_lines(doc, splice):
