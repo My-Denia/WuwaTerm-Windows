@@ -895,7 +895,8 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         view.translate_segment_button.click()
         assert asked == [] and len(launched) == 1
 
-        # 6. Counts equal only after an insertion: real-editor keystrokes surface `counted` once on translate.
+        # 6. Counts equal only after an insertion: cancelling retranslate preserves `counted`;
+        #    and pressing translate surfaces `counted` once.
         wf_cnt = manuscript.empty_workfile()
         wf_cnt.update(source="甲。\n\n乙。\n\n丙。", target="", direction="en")
         view._replace_document(wf_cnt, None)
@@ -905,12 +906,59 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         tcur.setPosition(4)
         tcur.insertText("B.\n\n")
         qapp.processEvents()
+        asked.clear()
         launched.clear()
-        view._translate()
-        assert not launched
+        view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
+        view._controller.translator.translate_range(0, 2)
+        assert asked == [0] and not launched
+        assert strings.MANUSCRIPT_RETRANSLATE_PROTECTED_CANCELLED in view.status_label.text()
         assert "段落增删过后，两边段数才一样。" in view.status_label.text()
         view._translate()
         assert "段落增删过后" not in view.status_label.text()
+
+        # 7. Failed single-segment retranslate -> confirm segment -> retry prompts before overwriting.
+        wf_retry = manuscript.empty_workfile()
+        wf_retry.update(source=doc.source, target=doc.target, direction="en")
+        view._replace_document(wf_retry, None)
+        view._controller.edits.ownership = doc
+        view._controller.edits.inferred = False
+        view._show_track(TRACK_SEGMENTS)
+        view._refresh_segments()
+        view.segment_list.setCurrentRow(1)
+        asked.clear()
+        launched.clear()
+        view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
+        view.translate_segment_button.click()
+        assert asked == [] and len(launched) == 1
+        failed_run = launched.pop()
+        view._controller.translator.translate_run = failed_run
+        view._controller.translator.translate_state = "failed"
+        p1 = view._current_pairs()[1]
+        view._controller.edits.ownership = pr.confirm_protection(
+            view._controller.edits.ownership,
+            False,
+            [(p1.target.core_start, p1.target.core_end, view._payload["source"][p1.source.core_start:p1.source.core_end])],
+            "en",
+        )
+        view._translate()
+        assert asked == [1] and not launched
+        assert view.status_label.text() == strings.MANUSCRIPT_RETRANSLATE_PROTECTED_CANCELLED
+
+        # 8. Pasted translation with no protected lines yet still prompts for selection and whole-doc retranslate.
+        wf_paste = manuscript.empty_workfile()
+        wf_paste.update(source="甲。\n\n乙。", target="", direction="en")
+        view._replace_document(wf_paste, None)
+        assert view._replace_side("target", "A.\n\nB.", pasted=True)
+        asked.clear()
+        launched.clear()
+        view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
+        scur = view.source_edit.textCursor()
+        scur.setPosition(0)
+        scur.setPosition(2, QTextCursor.MoveMode.KeepAnchor)
+        view.source_edit.setTextCursor(scur)
+        view._translate_range(False)
+        view._translate_range(True)
+        assert asked == [0, 0] and not launched
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()

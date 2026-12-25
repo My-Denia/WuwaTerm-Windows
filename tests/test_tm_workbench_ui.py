@@ -4059,6 +4059,7 @@ def test_realign_over_interleaved_translation_and_auto_align_preserve_ownership(
         before_plan = ow.plan(view._controller.edits.ownership)
         view.auto_align_button.click()
         assert view._payload["alignments"] is None
+        assert view.status_label.text() == strings.MANUSCRIPT_AUTO_ALIGN_KEPT
         after_plan = ow.plan(view._controller.edits.ownership)
         assert after_plan.notices == before_plan.notices
         assert [(s.start, s.end, s.replace) for s in after_plan.pending] == [
@@ -4067,16 +4068,23 @@ def test_realign_over_interleaved_translation_and_auto_align_preserve_ownership(
         t_now = view._payload["target"]
         assert ow.translation_of(view._controller.edits.ownership, 0, s0_end) == (t_now.index("A1."), len(t_now))
 
-        # File-opened crossed explicit alignments with no edits still reset to 1:1.
-        s_short, t_short = "甲。\n\n乙。", "A.\n\nB."
+        # Untouched valid non-1:1 file alignments (甲+乙 -> A, 丙 -> B+C) reset to 1:1.
+        s_three, t_three = "甲。\n\n乙。\n\n丙。", "A.\n\nB.\n\nC."
         wf3 = empty_workfile()
-        wf3.update(source=s_short, target=t_short, direction="en", alignments=[
-            {"source": {"start": 0, "end": 2, "text": "甲。"}, "target": {"start": 4, "end": 6, "text": "B."}},
-            {"source": {"start": 4, "end": 6, "text": "乙。"}, "target": {"start": 0, "end": 2, "text": "A."}},
+        wf3.update(source=s_three, target=t_three, direction="en", alignments=[
+            {"source": {"start": 0, "end": 6, "text": "甲。\n\n乙。"}, "target": {"start": 0, "end": 2, "text": "A."}},
+            {"source": {"start": 8, "end": 10, "text": "丙。"}, "target": {"start": 4, "end": 10, "text": "B.\n\nC."}},
         ])
-        view._set_payload(wf3)
+        view._replace_document(wf3, None)
+        view._update_controls()
+        assert ow.translation_of(view._controller.edits.ownership, 0, 2) is None
+        assert ow.translation_of(view._controller.edits.ownership, 8, 10) == (4, 10)
+        assert view.auto_align_button.isEnabled()
         view.auto_align_button.click()
+        assert view._payload["alignments"] is None
+        assert view.status_label.text() == strings.MANUSCRIPT_AUTO_ALIGN_SET
         assert ow.translation_of(view._controller.edits.ownership, 0, 2) == (0, 2)
         assert ow.translation_of(view._controller.edits.ownership, 4, 6) == (4, 6)
+        assert ow.translation_of(view._controller.edits.ownership, 8, 10) == (8, 10)
     finally:
         view.close()

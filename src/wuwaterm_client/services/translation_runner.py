@@ -737,6 +737,9 @@ class TranslationRunner:
         cursor, _pair, _wanted = self._resume_for_press()
         if cursor is not None:
             retry = self.translate_state == "failed"
+            if cursor.replacement is not None:  # nothing written over yet: ask as the first press did
+                self._retranslate(*cursor.scope[0], segment=cursor.segment, retry=retry)
+                return
             self.stop_translation()
             self._launch(replace(cursor, generation=self.translate_generation, retry=retry, undo_serial=None,
                                  serials=set(cursor.serials),
@@ -881,7 +884,7 @@ class TranslationRunner:
             return
         self._retranslate(pair.source.core_start, pair.source.core_end, segment=pair.source.core_start)
 
-    def _retranslate(self, start: int, end: int, *, segment: int | None = None) -> None:
+    def _retranslate(self, start: int, end: int, *, segment: int | None = None, retry: bool = False) -> None:
         """Translate source ``[start, end)`` again, over exactly its own translation."""
         payload = self._edits.payload
         source, target = payload["source"], payload["target"]
@@ -907,16 +910,17 @@ class TranslationRunner:
             hit = [ln for ln in protected_lines(planned.document, self._edits.protecting())
                    if ln.start < y and x < ln.end]
             touched = len({p["index"] for p in holding(_paragraphs(target), hit) if p is not None}) if hit else 0
-            needs_ask = touched > 0 or (
-                segment is not None and _human_written_in(planned.document, planned.done, (start, end), (x, y))
-            )
+            needs_ask = touched > 0 or _human_written_in(planned.document, planned.done, (start, end), (x, y))
             if needs_ask:
                 snap_rev = self._edits.document_revision
                 snap_doc = planned.document
                 snap_state = (source, target, payload["direction"], payload.get("alignments"))
                 confirm = getattr(self.host, "confirm_retranslate_protected", None)
                 if confirm is None or not confirm(touched):
-                    self.host.report_status(strings.MANUSCRIPT_RETRANSLATE_PROTECTED_CANCELLED)
+                    self.host.report_status(
+                        strings.MANUSCRIPT_RETRANSLATE_PROTECTED_CANCELLED
+                        + _note([n for n in planned.notices if n.kind == "counted"])
+                    )
                     return
                 cur = self._edits.payload
                 if (
@@ -929,7 +933,7 @@ class TranslationRunner:
         self.stop_translation()
         self._launch(Translation(
             self.translate_generation, source, payload["direction"], target, segment=segment,
-            scope=scope, retranslate=replacement is not None, replacement=replacement,
+            scope=scope, retry=retry, retranslate=replacement is not None, replacement=replacement,
             notices=list(planned.notices),
         ))
 
