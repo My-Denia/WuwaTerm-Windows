@@ -1096,9 +1096,37 @@ _PARA_BREAK_RE = re.compile(
 )
 
 
+_CUTS_CACHE: list[tuple[str, list[int]]] = []
+
+
 def _paragraph_cuts(text: str) -> list[int]:
+    for cached_text, cached_cuts in _CUTS_CACHE:
+        if cached_text is text:
+            return cached_cuts
     length = len(text)
-    return [m.end() for m in _PARA_BREAK_RE.finditer(text) if m.start() > 0 and m.end() < length]
+    cuts = [m.end() for m in _PARA_BREAK_RE.finditer(text) if m.start() > 0 and m.end() < length]
+    _CUTS_CACHE.append((text, cuts))
+    if len(_CUTS_CACHE) > 4:
+        _CUTS_CACHE.pop(0)
+    return cuts
+
+
+def _paragraph_at(text: str, offset: int) -> dict[str, Any] | None:
+    """Single paragraph dict containing ``offset`` (same fields as ``_paragraphs``)."""
+    length = len(text)
+    if not length or not text.strip(_WS_STR):
+        return None
+    cuts = _paragraph_cuts(text)
+    index = bisect_right(cuts, offset)
+    start = cuts[index - 1] if index > 0 else 0
+    end = cuts[index] if index < len(cuts) else length
+    raw = text[start:end]
+    left = raw.lstrip(_WS_STR)
+    core = left.rstrip(_WS_STR)
+    core_start = start + len(raw) - len(left)
+    return {"index": index, "start": start, "end": end,
+            "core_start": core_start, "core_end": core_start + len(core),
+            "text": core}
 
 
 def _paragraphs(text: str) -> list[dict[str, Any]]:

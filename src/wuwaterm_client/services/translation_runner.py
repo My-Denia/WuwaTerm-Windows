@@ -33,6 +33,7 @@ from ..document.ownership import (
     mark,
     plan,
     replace_pair,
+    target_lines,
     translation_of,
     unpaired,
     untranslated,
@@ -42,6 +43,7 @@ from ..document.ownership import (
 from ..document_edits import (
     MAX_SPAN_SCALARS,
     AlignmentRemap,
+    paragraph_separator,
     remap_for_target_fill,
     remap_splice,
 )
@@ -106,6 +108,30 @@ def _landing_text(raw: str, added: str) -> str:
     source's own indentation: the module decides where it is written."""
     core = added.strip()
     return " " + core if added.removeprefix(raw[:len(raw) - len(raw.lstrip())]).startswith(" ") else core
+
+
+def _human_written_in(
+    doc: Document,
+    done_rows: Sequence[Mapping[str, Any]],
+    source_span: tuple[int, int],
+    target_span: tuple[int, int],
+) -> bool:
+    """Whether ``target_span`` (for ``source_span``) holds user-written, pasted,
+    or TM-filled text rather than pure machine output or an untouched paired
+    translation from an older file (matches Web ``editedByHand``)."""
+    sx, sy = source_span
+    tx, ty = target_span
+    if all(ln.by == "machine" or not (ln.start < ty and tx < ln.end) for ln in target_lines(doc)):
+        return False
+    if any(row.get("origin") == "human" and row["start"] < sy and sx < row["end"] for row in done_rows):
+        return True
+    pos = 0
+    for part in doc.tgt:
+        end = pos + len(part.text)
+        if pos < ty and tx < end and (not part.original or not part.owners) and part.text.strip():
+            return True
+        pos = end
+    return False
 
 
 def _within(slots: Sequence[Any], source: str, start: int, end: int) -> list[tuple[int, int]]:
@@ -532,11 +558,8 @@ class TranslationRunner:
             if not planned.pending:
                 return False, 0
             explicit = payload["alignments"] is not None
-            if explicit:
-                cores = [(p.source.core_start, p.source.core_end)
-                         for p in self._alignment.memory_pairs(payload)]
-            else:
-                cores = [seg_core(source, ps, pe) for ps, pe in seg_paragraph_ranges(source)]
+            cores = [(p.source.core_start, p.source.core_end)
+                     for p in self._edits.memory_pairs()]
             # Over 64 paragraphs, more than alignments name, reuse only into an empty translation.
             whole = not explicit and len(cores) > 64
             if whole and not blank(target):
@@ -571,11 +594,12 @@ class TranslationRunner:
             if len(matches) != len(cores):
                 return False, 0
             texts = [text for _, _, text in matches]
-            changed = "\n\n".join(texts)
+            sep = paragraph_separator(source)
+            changed = sep.join(texts)
             units, left = [], 0
             for (cs, ce), text in zip(cores, texts):
                 units.append(dict(start=cs, end=ce, left=left, right=left + len(text), human=True))
-                left += len(text) + 2
+                left += len(text) + len(sep)
             self._edits.landing = Document.seed(source, changed, units)
             try:
                 ok = self.host.apply_target_write(
@@ -875,11 +899,23 @@ class TranslationRunner:
             x, y = replacement
             hit = [ln for ln in protected_lines(planned.document, self._edits.protecting())
                    if ln.start < y and x < ln.end]
-            if hit:
-                touched = len({p["index"] for p in holding(_paragraphs(target), hit) if p is not None})
+            touched = len({p["index"] for p in holding(_paragraphs(target), hit) if p is not None}) if hit else 0
+            needs_ask = touched > 0 or (
+                segment is not None and _human_written_in(planned.document, planned.done, (start, end), (x, y))
+            )
+            if needs_ask:
+                snap_rev = self._edits.document_revision
+                snap_state = (source, target, payload["direction"], payload.get("alignments"))
                 confirm = getattr(self.host, "confirm_retranslate_protected", None)
-                if touched and (confirm is None or not confirm(touched)):
+                if confirm is None or not confirm(touched):
                     self.host.report_status(strings.MANUSCRIPT_RETRANSLATE_PROTECTED_CANCELLED)
+                    return
+                cur = self._edits.payload
+                if (
+                    self._edits.document_revision != snap_rev
+                    or (cur["source"], cur["target"], cur["direction"], cur.get("alignments")) != snap_state
+                ):
+                    self.host.report_status(strings.MANUSCRIPT_TRANSLATE_CHANGED)
                     return
         self.stop_translation()
         self._launch(Translation(
@@ -1083,8 +1119,8 @@ class TranslationRunner:
                 pending.append((pos, span["end"]))
         hits, examples = set(), []
         payload = self._edits.payload
-        if payload.get("alignments") and payload["source"] == run.source:
-            source_spans = [(p.source.core_start, p.source.core_end) for p in self._alignment.memory_pairs(payload)]
+        if payload["source"] == run.source:
+            source_spans = [(p.source.core_start, p.source.core_end) for p in self._edits.memory_pairs()]
         else:
             source_spans = [seg_core(run.source, start, end) for start, end in seg_paragraph_ranges(run.source)]
         for a, b in source_spans:

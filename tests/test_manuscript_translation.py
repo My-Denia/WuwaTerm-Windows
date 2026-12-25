@@ -803,6 +803,70 @@ def test_failed_segment_retranslation_reveals_original_without_undo(qapp) -> Non
         view.close()
 
 
+def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(qapp) -> None:
+    """Single-segment retranslation prompts on human/edited/confirmed/pasted text,
+    skips prompts on pure machine or untouched legacy pairs, and aborts if the
+    manuscript changes while the confirmation dialog is open."""
+    from wuwaterm_client import manuscript
+    from wuwaterm_client.document import ownership as ow
+
+    src = "甲段\n\n乙段"
+    tgt = "Alpha\n\nBeta"
+    doc = ow.mark(ow.plan(ow.Document.reopen(src, "", None)), 1)
+    for (sa, sb), (ta, tb) in zip(ow._paragraphs(src), ow._paragraphs(tgt)):
+        doc = ow.land(doc, 1, src, sa, sb, tgt[ta:tb])
+
+    view = make_view(Transport())
+    try:
+        # Edit para 0 by hand; para 1 stays pure machine.
+        doc_edited = ow.edit(doc, "target", 0, 5, "Hand Alpha")
+        wf_e = manuscript.empty_workfile()
+        wf_e.update(source=doc_edited.source, target=doc_edited.target, direction="en")
+        view._replace_document(wf_e, None)
+        view._controller.edits.ownership = doc_edited
+        view._controller.edits.inferred = False
+
+        asked: list[int] = []
+        launched: list[object] = []
+        view._controller.translator._launch = lambda run: launched.append(run)
+
+        # 1. Edited para 0 prompts and respects cancel.
+        view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
+        view._controller.translator._retranslate(0, 2, segment=0)
+        assert asked == [1] and not launched
+
+        # 2. Mutating the manuscript while the dialog is open aborts without sending.
+        def mutate_while_open(n: int) -> bool:
+            asked.append(n)
+            view._controller.apply_edit(
+                {**view._payload, "target": "Changed\n\nBeta"},
+                edits=[("target", 0, 10, 7)],
+            )
+            return True
+
+        view._confirm_retranslate_protected = mutate_while_open
+        view._controller.translator._retranslate(0, 2, segment=0)
+        assert asked == [1, 1] and not launched
+        assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_CHANGED
+
+        # 3. Pure machine para 1 launches without prompting.
+        view._controller.translator._retranslate(4, 6, segment=4)
+        assert asked == [1, 1] and len(launched) == 1
+
+        # 4. Untouched paired old file (no state) launches without prompting.
+        wf_old = manuscript.empty_workfile()
+        wf_old.update(source=src, target=tgt, direction="en")
+        view._replace_document(wf_old, None)
+        asked.clear()
+        launched.clear()
+        view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
+        view._controller.translator._retranslate(0, 2, segment=0)
+        assert asked == [] and len(launched) == 1
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
 def test_reading_earlier_draft_lines_keeps_the_first_visible_text_across_pieces(qapp) -> None:
     from PySide6.QtCore import QPoint
 
