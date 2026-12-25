@@ -1451,6 +1451,142 @@ def translations_of(doc: Document, spans):
     return result
 
 
+def memory_groups(doc: Document, spans: Sequence[tuple[int, int]]):
+    """Minimal connected components of ``spans`` joined by live owners.
+
+    Returns ``(first_i, src_spans, tgt_spans, ready, cut)`` per component in
+    ascending ``first_i`` order. ``ready`` holds iff both sides are contiguous,
+    every non-blank source piece has a live translation, no foreign or unowned
+    target text lies inside, and no multi-line ``mixed`` rewrite spans a
+    newline. ``cut`` is True when a live owner of the component also appears in
+    source outside ``spans`` or shares a target piece with an outside owner.
+    """
+    if not spans:
+        return []
+    starts, ends = [a for a, _ in spans], [b for _, b in spans]
+    s_lo, s_hi = starts[0], ends[-1]
+    src_keys, tgt_keys = _keys(doc.src), _keys(doc.tgt)
+    span_keys: list[list] = [[] for _ in spans]
+    incomplete = [False] * len(spans)
+    wanted, escaped, outside_runs = set(), set(), []
+    pos = 0
+    for run in doc.src.runs:
+        run_end = pos + run.size
+        if run_end <= s_lo or pos >= s_hi:
+            if run.keys:
+                outside_runs.append(run.keys)
+            pos = run_end
+            continue
+        p_pos = pos
+        for p in run.items:
+            p_end = p_pos + len(p.text)
+            if p.text.strip():
+                first, last = bisect_right(ends, p_pos), bisect_left(starts, p_end)
+                live_p = [k for k in p.owners if k in tgt_keys] if p.owners else ()
+                if first < last:
+                    if not live_p:
+                        for i in range(first, last):
+                            if p.text[max(0, starts[i] - p_pos):ends[i] - p_pos].strip():
+                                incomplete[i] = True
+                    else:
+                        outside = (
+                            (p_pos < starts[first] and bool(p.text[:starts[first] - p_pos].strip()))
+                            or (p_end > ends[last - 1] and bool(p.text[ends[last - 1] - p_pos:].strip()))
+                        )
+                        for i in range(first, last):
+                            if p.text[max(0, starts[i] - p_pos):ends[i] - p_pos].strip():
+                                span_keys[i].extend(live_p)
+                            if i + 1 < last and p.text[ends[i] - p_pos:starts[i + 1] - p_pos].strip():
+                                outside = True
+                        wanted.update(live_p)
+                        if outside:
+                            escaped.update(live_p)
+                elif live_p:
+                    escaped.update(live_p)
+            p_pos = p_end
+        pos = run_end
+    for rk in outside_runs:
+        if not wanted.isdisjoint(rk):
+            escaped.update(wanted & rk)
+
+    parent: dict = {}
+
+    def find(k):
+        while parent.get(k, k) != k:
+            parent[k] = parent.get(parent[k], parent[k])
+            k = parent[k]
+        return k
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for ks in span_keys:
+        for k in ks[1:]:
+            union(ks[0], k)
+
+    tgt_hits: dict = {}
+    mixed_keys, heads = set(), {}
+    if wanted:
+        count, pos = 0, 0
+        for run in doc.tgt.runs:
+            if wanted.isdisjoint(run.keys):
+                count += bool(run.ranges[0])
+                pos += run.size
+                continue
+            for p in run.items:
+                end = pos + len(p.text)
+                if p.text.strip():
+                    if p.owners:
+                        p_in = [k for k in p.owners if k in wanted]
+                        if p_in:
+                            k0 = p_in[0]
+                            for k in p_in[1:]:
+                                union(k0, k)
+                            if len(p_in) < len(p.owners) and any(k in src_keys and k not in wanted for k in p.owners):
+                                escaped.add(k0)
+                            tgt_hits.setdefault(k0, []).append((count, pos, end))
+                            if p.mixed and len(units := {k.unit for k in p.owners}) == 1:
+                                unit = next(iter(units))
+                                if _NEWLINE.search(doc.target, heads.setdefault(unit, pos), end):
+                                    mixed_keys.add(k0)
+                    count += 1
+                pos = end
+
+    def merge_runs(items):
+        runs, (c0, a0, b0) = [], items[0]
+        for c, a, b in items[1:]:
+            if c == c0 + 1:
+                c0, b0 = c, b
+            else:
+                runs.append((a0, b0))
+                c0, a0, b0 = c, a, b
+        return (*runs, (a0, b0))
+
+    comp_spans: dict = {}
+    groups = []
+    for i, ks in enumerate(span_keys):
+        if ks:
+            comp_spans.setdefault(find(ks[0]), []).append(i)
+        else:
+            groups.append((i, ((starts[i], ends[i]),), (), False, False))
+    comp_tgt: dict = {}
+    for k, hits in tgt_hits.items():
+        comp_tgt.setdefault(find(k), []).extend(hits)
+    cut_roots = {find(k) for k in escaped if k in wanted}
+    mixed_roots = {find(k) for k in mixed_keys}
+    for root, idxs in comp_spans.items():
+        s_runs = merge_runs([(i, starts[i], ends[i]) for i in idxs])
+        hits = sorted(comp_tgt.get(root, ()))
+        t_runs = merge_runs(hits) if hits else ()
+        cut = root in cut_roots
+        ready = (len(s_runs) == 1 and len(t_runs) == 1 and not cut
+                 and root not in mixed_roots and not any(incomplete[i] for i in idxs))
+        groups.append((idxs[0], s_runs, t_runs, ready, cut))
+    return sorted(groups, key=lambda g: g[0])
+
+
 def _seam(before, after):
     """What a space at the seam of two translations on one line becomes: one
     where a character beside it is ASCII, nothing between two that are not. A

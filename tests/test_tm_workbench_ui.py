@@ -3759,3 +3759,115 @@ def test_large_document_adopt_lands_in_place_and_context_matches_before_and_afte
         assert before[0].index == after[0].index
     finally:
         view.close()
+
+
+@pytest.mark.parametrize("case", ["1a", "1b", "2a", "2b", "3a", "3b", "4"])
+def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qapp, memory) -> None:
+    """Live-ownership grouping, READY criteria, positional locate, and window parity."""
+    from wuwaterm_client import manuscript
+    from wuwaterm_client.document import edit_store as es, ownership as ow
+
+    def store_for(doc: ow.Document) -> es.DocumentEditStore:
+        wf = manuscript.empty_workfile()
+        wf.update(source=doc.source, target=doc.target, direction="en")
+        st = es.DocumentEditStore(
+            wf, None, editor_state_provider=lambda: None, on_direction_changed=lambda _d: None
+        )
+        st.ownership = doc
+        st.inferred = False
+        return st
+
+    if case == "1a":
+        src, tgt = "A1\n\nA2\n\nB1\n\nB2\n\nC1", "TA\n\nTB\n\nTC"
+        doc = ow.Document.seed(src, tgt, [
+            {"start": 0, "end": 6, "left": 0, "right": 2},
+            {"start": 8, "end": 14, "left": 4, "right": 6},
+            {"start": 16, "end": 18, "left": 8, "right": 10},
+        ])
+        got = [(p.index, p.status, src[p.source.start:p.source.end], tgt[p.target.start:p.target.end])
+               for p in es._memory_pairs(doc, None)]
+        assert got == [(0, "ready", "A1\n\nA2", "TA"), (2, "ready", "B1\n\nB2", "TB"), (4, "ready", "C1", "TC")]
+    elif case == "1b":
+        src = "\n\n".join(f"P{i}" for i in range(9))
+        sp = ow._paragraphs(src)
+        tgt = "\n\n".join(["T0", "T1", "T2a\nT2b", "T34", "T7", "T8"])
+        tspan = lambda s: (tgt.index(s), tgt.index(s) + len(s))
+        doc = ow.Document.seed(src, tgt, [
+            {"start": sp[0][0], "end": sp[0][1], "left": tspan("T0")[0], "right": tspan("T0")[1]},
+            {"start": sp[1][0], "end": sp[1][1], "left": tspan("T1")[0], "right": tspan("T1")[1]},
+            {"start": sp[2][0], "end": sp[2][1], "left": tspan("T2a\nT2b")[0], "right": tspan("T2a\nT2b")[1]},
+            {"start": sp[3][0], "end": sp[4][1], "left": tspan("T34")[0], "right": tspan("T34")[1]},
+            {"start": sp[7][0], "end": sp[7][1], "left": tspan("T7")[0], "right": tspan("T7")[1]},
+            {"start": sp[8][0], "end": sp[8][1], "left": tspan("T8")[0], "right": tspan("T8")[1]},
+        ])
+        a2, b2 = tspan("T2a\nT2b")
+        doc = ow.edit(doc, [{"side": "target", "start": a2, "end": b2, "text": "X1\nX2\nX3", "rewrite": "run"}])
+        st = store_for(doc)
+        cold = st.active_memory_context("source", sp[6][0])
+        pairs = st.memory_pairs()
+        hot = st.active_memory_context("source", sp[6][0])
+        assert cold == hot
+        assert (cold[0].index, cold[0].status, cold[0].target.start, cold[0].target.end) == (6, "untranslated", 21, 21)
+        assert any(p.index == 3 and p.status == "ready" for p in pairs)
+        assert any(p.index == 2 and p.status == "needs_manual_split" for p in pairs)
+    elif case == "2a":
+        doc = ow.edit(ow.Document.reopen("P0\n\nP1\n\nP2", "T0\n\nT1\n\nT2\n"), "source", 0, 4, "")
+        st = store_for(doc)
+        unp = st.active_memory_context("target", 1)
+        mid = st.active_memory_context("target", 7)
+        eof = st.active_memory_context("target", 11)
+        assert unp[0].status == "unpaired_target" and unp[1] is None and unp[2] is None
+        assert (mid[0].index, mid[0].target.start, mid[0].target.end) == (0, 4, 6)
+        assert (eof[0].index, eof[0].target.start, eof[0].target.end) == (1, 8, 10)
+    elif case == "2b":
+        doc = ow.Document.reopen("P0\n\nP1", "T0\n\nT1")
+        doc = ow.edit(doc, "target", 0, 4, "")
+        doc = ow.edit(doc, "target", len(doc.target), len(doc.target), "\n\nT0\n")
+        st = store_for(doc)
+        eof = st.active_memory_context("target", len(doc.target))
+        assert eof[0].index == 0 and doc.target[eof[0].target.start:eof[0].target.end] == "T0"
+    elif case in ("3a", "3b"):
+        if case == "3a":
+            doc = ow.edit(ow.Document.reopen("Hello.\n\nBye.", "你好。\n\n再见。"), "source", 6, 6, "\nWorld.")
+        else:
+            doc = ow.edit(ow.Document.reopen("Hello.\nWorld.\n\nBye.", "你好。\n世界。\n\n再见。"), "target", 3, 7, "")
+        assert [(p.index, p.status) for p in es._memory_pairs(doc, None)] == [
+            (0, "needs_manual_split"), (1, "ready")
+        ]
+        view = ManuscriptView(ApiClient(None), translation_memory=memory)
+        try:
+            wf = manuscript.empty_workfile()
+            wf.update(source=doc.source, target=doc.target, direction="en")
+            view._replace_document(wf, None)
+            view._controller.edits.ownership = doc
+            view._controller.edits.inferred = False
+            view.source_edit.set_raw_cursor_offset(1)
+            view._caret_side = "source"
+            view._follow_caret()
+            assert view.tm_panel.confirm_button.isEnabled() is False
+            view._confirm_segment_to_memory()
+            assert len(memory) == 0
+            assert view.status_label.text() == strings.TM_PANEL_CONFIRM_NOT_READY
+        finally:
+            view.close()
+    elif case == "4":
+        src = "\n\n".join(f"S{i}" for i in range(140))
+        sp = ow._paragraphs(src)
+        t_head = " " + "\n\n".join(f"甲{i}" for i in range(128))
+        tgt = t_head + "\n\n".join(f"甲{i}" for i in range(133, 140))
+        units, pos = [], 1
+        for i in range(128):
+            t = f"甲{i}"
+            units.append({"start": sp[i][0], "end": sp[i][1], "left": pos, "right": pos + len(t)})
+            pos += len(t) + (2 if i < 127 else 0)
+        for i in range(133, 140):
+            t = f"甲{i}"
+            units.append({"start": sp[i][0], "end": sp[i][1], "left": pos, "right": pos + len(t)})
+            pos += len(t) + 2
+        doc = ow.Document.seed(src, tgt, units)
+        st = store_for(doc)
+        run0_end = doc.tgt.runs[0].size
+        cold = st.active_memory_context("target", run0_end)
+        st.memory_pairs()
+        hot = st.active_memory_context("target", run0_end)
+        assert cold == hot and cold[0].index == 133

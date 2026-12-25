@@ -5727,6 +5727,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             next_unhashable=next_unhashable,
             terms_db_revision=self._terms_db_revision(),
             game_version=self._game_version(),
+            confirmable=pair.status == STATUS_READY,
         )
 
     def _refresh_tm_panel(self) -> None:
@@ -5842,11 +5843,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if not active.source.strip() or not active.target.strip():
             self.status_label.setText(strings.TM_PANEL_CONFIRM_EMPTY)
             return
-        exact = pair.status == STATUS_READY
+        if pair.status != STATUS_READY:
+            self.status_label.setText(strings.TM_PANEL_CONFIRM_NOT_READY)
+            return
 
         def apply_confirmed_protection() -> None:
-            if not exact:
-                return
             if self._controller.confirm_protection(
                 [(pair.target.core_start, pair.target.core_end, active.source)],
                 active.direction,
@@ -5867,11 +5868,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if too_long:
             apply_confirmed_protection()
             self._refresh_tm_panel()
-            if exact:
-                self.status_label.setText(strings.TM_PANEL_CONFIRMED_PROTECTED_ONLY.format(max=tm.SOURCE_SCALARS[1]))
-            else:
-                self.status_label.setText(strings.TM_PANEL_CONFIRM_TOO_LONG.format(
-                    length=max(len(active.source), len(active.target)), max=tm.SOURCE_SCALARS[1]))
+            self.status_label.setText(strings.TM_PANEL_CONFIRMED_PROTECTED_ONLY.format(max=tm.SOURCE_SCALARS[1]))
             return
         prev_source = None if (active.prev_unhashable or active.next_unhashable) else active.prev_source
         next_source = None if (active.prev_unhashable or active.next_unhashable) else active.next_source
@@ -5892,8 +5889,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return
         apply_confirmed_protection()
         self._refresh_tm_panel()
-        self.status_label.setText(strings.TM_PANEL_CONFIRMED.format(count=entry.use_count)
-                                  + ("" if exact else strings.TM_PANEL_CONFIRMED_UNPROTECTED))
+        self.status_label.setText(strings.TM_PANEL_CONFIRMED.format(count=entry.use_count))
         self._offer_term_promotion(active)
 
     # -- one-click promotion of a confirmed edit into the personal termbase ----
