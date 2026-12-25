@@ -131,7 +131,7 @@ jobs:
           ### 已知限制
 
           - 约 1 万段的极长稿停下打字后约 0.3 秒，界面偶尔仍会有一次超过 50 ms 的短暂停顿（实测最长约 100 ms，0.27.0 为 212 ms），主要是停键后自动运行的一致性检查，稿件段数越多耗时越长；整篇 1 万段全选粘贴约 0.25–0.44 秒。
-          - 把现成译文直接粘进译文栏后，如果在原文开头或中间插入、删除、拆分或调换段落，再点翻译时，译文可能对错段，个别新段落可能没翻译也不提示（0.27.0 也有此问题，下一版修复）。如果要改原文，请先确保两边段数一致，再用「编辑 → 粘贴为译文」放入译文，这会当场记下段落对应，再改原文就不会错位。
+          - 把现成译文直接粘进译文栏后，如果在原文开头或中间插入、删除、拆分或调换段落，再点翻译时，译文可能对错段，个别新段落可能没翻译也不提示（0.27.0 也有此问题，计划下一版修复）。要避免，请在改原文之前先确认两边段数一致，再用「编辑 → 粘贴为译文」放入译文，段落对应会当场记下。译文已经直接粘进去的，请先在译文栏全选并剪切，再点「编辑 → 粘贴为译文」；不清空就再粘一次相同内容，对应不会记下。之后如果删掉或调换原文段落，译文里对应的段落需要自己删掉或移动。
           - 选中一整行译文并一次性替换成「空行＋新文字」时，新文字仍可能归到相邻的原段落里（下一段仍会被当作未译）。如果要写给下一段，请先删掉该行，再换行留空后输入新文字。
           - 同时开着 0.26.0 及更早版本的窗口时，它的草稿也会列在恢复提示里，请先关闭旧版窗口再恢复或丢弃。退回 0.26.0 时看不到 0.27.0 及之后版本留下的恢复草稿；草稿文件仍在，换回新版能恢复。
           - `.wuwaterm` v8 稿件在 Windows 0.26.0 及更早、网页 0.22.0 及更早打不开（网页 0.23.0／0.24.0 能打开正文但读不出翻译进度）。需要给旧版打开时，请点「文件 → 另存兼容副本」。
@@ -157,7 +157,7 @@ jobs:
           ### Known Limitations (English)
 
           - On a ~10,000-paragraph manuscript, a brief UI pause over 50 ms (up to ~100 ms in testing, vs 212 ms in 0.27.0) can still occur ~0.3 s after typing stops, mainly from the automatic consistency check (scales with paragraph count). Pasting all 10,000 paragraphs takes ~0.25–0.44 s.
-          - If you paste an existing translation directly into the target pane, then insert, delete, split, or reorder paragraphs at the start or middle of the source before clicking translate, translations may shift to the wrong paragraphs and some new paragraphs may be skipped without notice (also in 0.27.0; planned for the next release). To avoid this, make sure both sides have the same number of paragraphs and put the translation in via 「编辑 → 粘贴为译文」 (Edit → Paste as translation) before editing the source—that records the paragraph pairing right away.
+          - If you paste an existing translation directly into the target pane, then insert, delete, split, or reorder paragraphs at the start or middle of the source before clicking translate, translations may shift to the wrong paragraphs and some new paragraphs may be skipped without notice (also in 0.27.0; planned for the next release). To avoid this, before editing the source, make sure both sides have the same number of paragraphs and put the translation in via 「编辑 → 粘贴为译文」 (Edit → Paste as translation), which records the paragraph pairing right away. If you already pasted it directly, select all and cut it from the target pane first, then use 「编辑 → 粘贴为译文」; pasting the same text again without clearing it records nothing. If you later delete or reorder source paragraphs, delete or move the matching translations yourself.
           - Replacing a whole translated line in one step with a blank line plus new text may attach the new text to the adjacent paragraph; delete the line first, then add a blank line and type.
           - While a 0.26.0 or older window is open, its recovery draft also appears in the recovery prompt; close the older window first. Rolling back to 0.26.0 hides 0.27.0+ recovery drafts (files stay on disk and return when switching back).
           - `.wuwaterm` v8 manuscripts cannot be opened by Windows 0.26.0 or earlier, or Web 0.22.0 or earlier (Web 0.23.0/0.24.0 open the text without translation progress). Use 「文件 → 另存兼容副本」 (File → Save compatible copy) for older clients.
