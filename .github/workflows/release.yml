@@ -127,6 +127,7 @@ jobs:
           - 段数异常提醒更清楚：删减或合并段落后两边段数才一样时，会提示「段落减少后，两边段数才一样。译文按顺序对应，请核对。」；删掉原文后留下的多余译文会标出「原文和译文段数不一样」，不再顶替后面的段落。
           - 极长稿「编辑 → 粘贴为译文」更快：在 1 万段稿件上，粘入空译文栏的耗时从 918 ms 降到 304 ms，覆盖已有机器译文从 805 ms 降到 476 ms（开发机 WSL 实测，非 Windows 真机数据，真机验收后替换）。
           - 长稿停下打字后的刷新变快：右侧栏关着时不再在每次编辑后检查全文；打开右侧栏时会补算一次，稿件很长时那一下会稍慢（【待补：Windows 真机实测数据】）。
+          - 修复术语检查定位与替换框不同步：在默认筛选（隐藏已确认条目）下跳转到官方术语结果不再选错行或选空，目标被筛选隐藏时会自动展开全部列表并选中；替换一条后重新检查、静默刷新切到另一条结果，或同位置换成了不同多候选词时，替换框会同步更新为当前条目的译法，不再残留上一条的文字；仅修改同一条所在段落后重检会保留你已输入的替换内容，切换或重开稿件时会清空。
           - 内置 Core 升级到 0.42.0、内置本地网页升级到 0.26.0：
             - 更多官方游戏术语能稳定进入双向译文（如「集谐」／Tune Strain、「偏谐值」／Off-Tune Level、「失谐」／Mistune、「变奏」／Intro、「爆裂模式」／Annihilation Mode、「数据坞」／Data Bank、「厄里斯」／Eris，以及词典未收的角色、地名和任务名），移除了「Intro → 放变奏技」「Crit DMG → 暴击伤害提升」等误配短语，繁体攻略后续段落也能保持官方术语。
             - 中译英不再把「士兵」「众人」「雕像」等普通英文词在句中过度大写（改为 a soldier 这类自然写法），术语检查也不再误报正确的小写形式。
@@ -159,6 +160,7 @@ jobs:
           - **Clearer mismatch notices:** When paragraph counts only match after deletions or merges, a notice asks you to verify the order; leftover translations whose source was deleted are flagged as paragraph-count mismatches instead of standing in for later paragraphs.
           - **Faster "Paste as translation" on 10,000-paragraph manuscripts:** Pasting into an empty target dropped from 918 ms to 304 ms, and overwriting existing machine translations dropped from 805 ms to 476 ms (measured on WSL, not Windows hardware; to be updated after Windows testing).
           - **Faster refresh after stopping typing on long manuscripts:** When the right sidebar is closed, the editor no longer scans the whole document after every edit; opening the sidebar runs one catch-up check, which can pause briefly on very long manuscripts ([TBD: Windows hardware measurement]).
+          - **Fixed term-check jump and replacement box sync:** Jumping to an official term finding under the filtered list (such as the default unhandled-only filter) no longer selects the wrong row or nothing, and expands to show all findings if the match is hidden; after replacing a finding and re-checking, switching findings on a quiet refresh, or swapping a multi-candidate term at the same span, the replacement box now updates to the selected finding instead of keeping stale text, while editing the same finding's paragraph and re-checking preserves your typed replacement and switching or reopening documents clears it.
           - **Bundled Core 0.42.0 and local Web 0.26.0:**
             - More official game terms reach translations cleanly in both directions (such as 集谐 / Tune Strain, 偏谐值 / Off-Tune Level, 失谐 / Mistune, 变奏 / Intro, 爆裂模式 / Annihilation Mode, 数据坞 / Data Bank, 厄里斯 / Eris, plus character, place, and quest names outside the dictionary); broken phrase pairs like Intro / 放变奏技 and Crit DMG / 暴击伤害提升 are removed, and Traditional Chinese guides keep official terms in later paragraphs.
             - CN→EN translations no longer over-capitalize ordinary English words mid-sentence (such as 士兵, 众人, 雕像 as "a soldier" rather than "a Soldier"), and term checking accepts their lowercase form.
