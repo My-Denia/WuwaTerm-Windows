@@ -11,7 +11,6 @@ import copy
 import difflib
 import re
 import time
-from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
 from itertools import accumulate
 from typing import Any
@@ -46,16 +45,18 @@ from ..manuscript import (
     MAX_V4_CHOICES,
     WorkfileError,
     empty_workfile,
-    minimal_splice,
     protected_paragraph_ranges,
     recover_span,
-    remap_paragraph_protection,
+    restore_paragraph_protection,
     sanitize_duplicate_choices,
 )
 from ..segmentation import SEGMENTATION_VERSION
 from .alignment_state import AlignmentState
-from .ownership import Document, _paired, plan, realign, replace_pair, translations_of, untranslated_spans
+from .ownership import (
+    MANUAL, Document, _paired, plan, realign, replace_pair, translations_of, untranslated_spans,
+)
 from .ownership import edit as edit_ownership
+from .protection import carried_protection, needs_protection, open_protection, same_protection
 
 
 def _approved_translation(value: Mapping[str, Any]) -> list[tuple[int, int]]:
@@ -74,9 +75,11 @@ def ownership_of(value: Mapping[str, Any]) -> Document:
     session history: the alignment field when it fits, else paragraph inference."""
     confirmed = _approved_translation(value)
     try:
-        return Document.reopen(value["source"], value["target"], value.get("alignments"), confirmed)
+        doc = Document.reopen(value["source"], value["target"], value.get("alignments"), confirmed)
     except ValueError:
-        return Document.reopen(value["source"], value["target"], None, confirmed)
+        doc = Document.reopen(value["source"], value["target"], None, confirmed)
+    entries = restore_paragraph_protection(value.get("paragraph_protection"), value["target"])
+    return open_protection(doc, entries)
 
 
 def _waiting(document: Document) -> set[int]:
@@ -253,6 +256,8 @@ class DocumentEditStore:
         self.clock: Callable[[], float] = clock or (lambda: time.monotonic() * 1000.0)
 
         self._payload: dict[str, Any] = empty_workfile()
+        self.protecting: Callable[[], bool] = lambda: False
+        self._preloaded: tuple[Document, bool] | None = None
         self.ownership: Document = ownership_of(self._payload)
         self._foreign = False
         # The pairing was inferred from paragraphs and no press has said so yet.
@@ -277,20 +282,22 @@ class DocumentEditStore:
     @payload.setter
     def payload(self, value: dict[str, Any]) -> None:
         self._payload = value
+        preloaded, self._preloaded = self._preloaded, None
+        if preloaded is not None and (preloaded[0].source, preloaded[0].target) == (value["source"], value["target"]):
+            self.ownership, self.inferred, self._foreign = preloaded[0], preloaded[1], False
+            return
         held = self.ownership
         if self._foreign or (held.source, held.target) != (value["source"], value["target"]):
             self.ownership, self._foreign = ownership_of(value), False
             self.inferred = value["alignments"] is None and not value["target"].isspace() and bool(value["target"])
 
+    def preload_ownership(self, document: Document, inferred: bool) -> None:
+        """Supply decoded ownership for the next payload install, skipping ``ownership_of``."""
+        self._preloaded = (document, inferred)
+
     def forget_ownership(self) -> None:
         """The next payload is another document, even if its texts look the same."""
-        self._foreign = True
-
-    def read_ownership(self, document: Document, inferred: bool) -> None:
-        """Hold what an opened file or draft says of who translated what, in place
-        of what its texts suggest. ``inferred``: pairs not yet told to the person."""
-        if (document.source, document.target) == (self.ownership.source, self.ownership.target):
-            self.ownership, self.inferred = document, inferred
+        self._foreign, self._preloaded = True, None
 
     def adoption(
         self, raw_target: str, current: str, edits: Sequence[tuple[Any, ...]],
@@ -314,27 +321,27 @@ class DocumentEditStore:
             landing = replace_pair(landing, a, b, start, end, inserted, human=True)
         return landing
 
+    def imported(self, text: str) -> Document:
+        """Ownership for a whole translation read from a file: paired by
+        paragraphs as on reopening."""
+        opened = open_protection(Document.reopen(self.ownership.source, text), [])
+        return carried_protection(self.ownership, opened, self.protecting(), False)
+
     def pasted(self, text: str) -> Document | None:
         """Ownership for a whole translation the person pasted: paired by
-        paragraphs as on reopening, theirs, and changed from whatever it covers.
-        None when it does not pair that way: then it is an ordinary edit."""
+        paragraphs as on reopening, and theirs. None when it does not pair
+        that way: then it is an ordinary edit."""
         held = self.ownership
         src, tgt = _paired(held.source, text)
         if not src or len(src) != len(tgt):
             return None
-        covered = plan(held).done if held.target.strip() else ()  # in source order, apart
-        starts = [old["start"] for old in covered]
         units = []
         for (a, b), (x, y) in zip(src, tgt):
             seg = text[x:y]
             left = x + len(seg) - len(seg.lstrip())
             right = x + len(seg.rstrip())
-            # What the machine had there, so only what differs stays claimed.
-            before = (old.get("baseline") if old["origin"] == "human" else old.get("target")
-                      for old in covered[bisect_left(starts, a):bisect_left(starts, b)] if old["end"] <= b)
-            units.append(dict(start=a, end=b, left=left, right=right, human=True, drafted=True,
-                              baseline="\n".join(v for v in before if v) or None))
-        return Document.seed(held.source, text, units)
+            units.append(dict(start=a, end=b, left=left, right=right, human=True))
+        return carried_protection(held, Document.seed(held.source, text, units), self.protecting(), MANUAL)
 
     def automatic(self) -> Document:
         """Ownership once the person drops a hand alignment for paragraph
@@ -351,7 +358,8 @@ class DocumentEditStore:
         # Pairing paragraphs must not call a line translated that was waiting.
         if not held.uncertain and _waiting(held) - _waiting(result):
             return held
-        return result
+        protecting = self.protecting()
+        return same_protection(held, result, protecting) if needs_protection(held, protecting) else result
 
     def _land(self, draft: Mapping[str, Any]) -> bool:
         """Take the pending ownership when it is over exactly these texts."""
@@ -363,15 +371,14 @@ class DocumentEditStore:
 
     def _follow_edit(
         self, before: Mapping[str, Any], after: Mapping[str, Any], edits: list[tuple[Any, ...]] | None,
+        *, preserve_origin: bool = False,
     ) -> None:
         if self._land(after):
-            return
-        if before["direction"] != after["direction"]:
-            self.ownership = ownership_of(after)
             return
         held = self.ownership
         if (held.source, held.target) != (before["source"], before["target"]):
             held = ownership_of(before)
+        prev = held
         for side in ("source", "target"):
             old, new = before[side], after[side]
             if old == new:
@@ -380,6 +387,8 @@ class DocumentEditStore:
                 dict(side=side, start=start, end=end, text=text, rewrite="".join(rewrite))
                 for current, following, splice in _text_steps(side, old, new, edits) or [(old, new, None)]
                 for start, end, text, *rewrite in _splices(side, current, following, splice)])
+        if preserve_origin and before["source"] == after["source"] and before["target"] != after["target"]:
+            held = same_protection(prev, held, self.protecting())
         self.ownership = held
 
     # -- snapshots & normalization ------------------------------------------
@@ -485,47 +494,6 @@ class DocumentEditStore:
         if parts is not None:
             self.put_parts(parts)
 
-    def _remap_protection(
-        self,
-        before_target: str,
-        after_target: str,
-        edits: list[tuple[Any, ...]] | None,
-        entries: list[dict[str, Any]],
-        *,
-        protect_touched: bool,
-        clear_protection: bool,
-    ) -> None:
-        """Carry v6 paragraph protection across a target edit.
-
-        ``clear_protection`` is set only by a whole-document machine
-        retranslation, which replaces the target: the v6 SPEC clears the list
-        then. Every other edit remaps each entry by paragraph content, never by
-        a bare index. ``protect_touched`` is set only by a person's edit, so a
-        touched paragraph becomes a manual protection; an automatic write
-        keeps only entries that were already protected.
-        """
-        if clear_protection:
-            self.payload.pop("paragraph_protection", None)
-            return
-        envelope = self.payload.get("format_envelope")
-        if not entries and envelope is None:
-            self.payload.pop("paragraph_protection", None)
-            return
-        steps = _text_steps("target", before_target, after_target, edits)
-        if steps is None:
-            splice = minimal_splice(before_target, after_target)
-            if splice is None:
-                return
-            steps = [(before_target, after_target, splice)]
-        protection = entries
-        for current, following, splice in steps:
-            protection = remap_paragraph_protection(
-                current, following, protection, splice=splice, protect_touched=protect_touched)
-        if protection:
-            self.payload["paragraph_protection"] = protection
-        else:
-            self.payload.pop("paragraph_protection", None)
-
     def _commit_edit(
         self,
         before: dict[str, Any],
@@ -536,11 +504,8 @@ class DocumentEditStore:
         reset: bool,
         base_invalidations: list[dict[str, Any]],
         *,
-        protect_touched: bool = False,
-        clear_protection: bool = False,
+        preserve_origin: bool = False,
     ) -> EditOutcome:
-        protection_before = list(before.get("paragraph_protection") or ())
-        target_changed = before["target"] != merged["target"]
         self.restore_draft(merged)
         self.document_revision += 1
         cleared = False
@@ -548,10 +513,7 @@ class DocumentEditStore:
             cleared = bool(self._on_direction_changed())
         elif edits is not None or before["source"] != merged["source"] or before["target"] != merged["target"]:
             self._apply_text_edits(before, merged, edits, exempt)
-        self._follow_edit(before, merged, edits)
-        if target_changed:
-            self._remap_protection(before["target"], merged["target"], edits, protection_before,
-                                   protect_touched=protect_touched, clear_protection=clear_protection)
+        self._follow_edit(before, merged, edits, preserve_origin=preserve_origin)
         if reset:
             self.alignment_invalidations = []
         else:
@@ -581,8 +543,7 @@ class DocumentEditStore:
         exempt: sessions.LiveIssue | None = None,
         remap: AlignmentRemap | None = None,
         alignment_reset: bool = False,
-        protect_touched: bool = False,
-        clear_protection: bool = False,
+        preserve_origin: bool = False,
     ) -> EditOutcome:
         before = self.draft_snapshot()
         merged = merge_draft(before, value)
@@ -603,8 +564,7 @@ class DocumentEditStore:
             remap,
             alignment_reset or before["direction"] != merged["direction"],
             self.alignment_invalidations,
-            protect_touched=protect_touched,
-            clear_protection=clear_protection,
+            preserve_origin=preserve_origin,
         )
 
     def edit_text(
@@ -686,8 +646,7 @@ class DocumentEditStore:
             self._composition = (side, origin, list(base_invalidations), owned, span) if composing else None
         edits = [(side, *edit)] if edit is not None else [(side, start, old_end, new_length)]
         merged = merge_draft(before, value)
-        return self._commit_edit(before, merged, edits, exempt, remap, False, base_invalidations,
-                                 protect_touched=True)
+        return self._commit_edit(before, merged, edits, exempt, remap, False, base_invalidations)
 
     def end_composition(self) -> None:
         """The input method closed; what comes next is a new step."""

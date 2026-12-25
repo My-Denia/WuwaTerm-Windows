@@ -242,6 +242,35 @@ def _count(value, limit=None):
     return value
 
 
+def written_by_hand(state: dict, lines) -> dict:
+    """Return ``state`` with owners covering ``lines`` (ascending) marked as
+    having no machine baseline (``None``), so they reopen as hand-written."""
+    if not lines:
+        return state
+    mine: set[int] = set()
+    at = i = 0
+    target, attrs = state["target"], state["attrs"]
+    for r in range(0, len(target), 2):
+        while i < len(lines) and lines[i].end <= at:
+            i += 1
+        at += target[r]
+        if i < len(lines) and lines[i].start < at:
+            mine.update(attrs[target[r + 1]][1:])
+    if not mine:
+        return state
+    units = state["units"]
+    owners = []
+    for oid, owner in enumerate(state["owners"]):
+        if oid not in mine:
+            owners.append(owner)
+        elif type(owner) is int:
+            u = units[owner]
+            owners.append([owner, u[0], u[1], None])
+        else:
+            owners.append([owner[0], owner[1], owner[2], None])
+    return {**state, "owners": owners}
+
+
 def _string(value):
     if type(value) is not str:
         raise ValueError("invalid translation state")
