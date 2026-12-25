@@ -3565,6 +3565,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def cancel_background_work(self, *, clear_recovery_draft: bool = False) -> None:
         """Stop every request this view started (window close)."""
         self._clear_transient_views()
+        self._missing_timer.blockSignals(True)  # a run stopped here still refreshes the controls, which start it again
         self._recovery_timer.stop()
         if clear_recovery_draft:
             self._clear_recovery_draft()

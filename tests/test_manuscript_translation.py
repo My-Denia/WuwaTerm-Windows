@@ -1199,6 +1199,22 @@ def test_a_question_goes_with_the_manuscript_it_is_about(qapp, leave, asks_again
     asyncio.run(scenario())
 
 
+def test_a_translation_stopped_by_closing_asks_nothing_afterwards(qapp) -> None:
+    async def scenario():
+        view = make_view(Transport(), source=THREE)
+        view._missing_timer.setInterval(0)
+        view._translate()
+        await asyncio.sleep(0)
+        view.cancel_background_work()
+        for _ in range(20):
+            await asyncio.sleep(0.001)
+            qapp.processEvents()
+        assert view._asked_of is None
+        view.close()
+
+    asyncio.run(scenario())
+
+
 def test_a_pasted_source_translates_the_changed_line_again_and_the_added_one(qapp) -> None:
     async def scenario():
         transport, view = await translated_view(THREE)
