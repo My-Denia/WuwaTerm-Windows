@@ -1003,3 +1003,42 @@ def test_few_shot_cache_invalidates_on_own_and_other_connection_writes(tmp_path)
     store.add("又一句确认译文", "Another confirmed line", "en")
     refs = store.select_tm_few_shot_references("又一句确认译文", "en")
     assert refs and refs[0]["target"] == "Another confirmed line"
+
+
+def test_legacy_multi_paragraph_entries_match_per_paragraph_without_mutating_db(store):
+    """Legacy multi-paragraph / multi-line TM rows remain queryable per paragraph
+    (including cross-chunk boundary context) without splitting or inflating SQLite rows."""
+    chunk1_s = "第一段。\n\n第二段。"
+    chunk1_t = "Para 1.\n\nPara 2."
+    chunk2_s = "第三段。\n\n第四段。"
+    chunk2_t = "Para 3.\n\nPara 4."
+    store.add(chunk1_s, chunk1_t, "en", prev_source=None, next_source=chunk2_s,
+              origin="human_confirmed", terms_db_revision="r14")
+    store.add(chunk2_s, chunk2_t, "en", prev_source=chunk1_s, next_source=None,
+              origin="human_confirmed", terms_db_revision="r14")
+    store.add("甲行\n乙行", "Line A\nLine B", "en",
+              origin="human_confirmed", terms_db_revision="r14")
+    assert len(store) == 3
+
+    # Individual paragraphs match with exact context across the legacy chunk boundary.
+    classified = store.classify_segments_for_tm(
+        ["第一段。", "第二段。", "第三段。", "第四段。"],
+        "en",
+        current_terms_db_revision="r14",
+    )
+    assert [c.status for c in classified] == [tm.TM_STATUS_CONTEXT_EXACT_FRESH] * 4
+    assert [c.match.entry.target_text for c in classified] == [
+        "Para 1.", "Para 2.", "Para 3.", "Para 4.",
+    ]
+
+    # Single-newline legacy entries also split cleanly by line.
+    line_hits = store.lookup_segment("乙行", "en", prev_source="甲行", next_source=None)
+    assert line_hits and line_hits[0].entry.target_text == "Line B"
+
+    # SQLite row count was never mutated; a real single-paragraph row ranks first on ties.
+    assert len(store) == 3
+    store.add("第二段。", "Para 2 fresh.", "en", prev_source="第一段。", next_source="第三段。",
+              origin="human_confirmed", terms_db_revision="r14")
+    hits = store.lookup_segment("第二段。", "en", prev_source="第一段。", next_source="第三段。")
+    assert hits[0].entry.target_text == "Para 2 fresh."
+    assert len(store) == 4

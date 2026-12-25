@@ -271,6 +271,204 @@ def test_a_confirmed_pair_stays_out_of_the_saved_manuscript(qapp, memory, tmp_pa
         view.close()
 
 
+def test_confirm_button_stores_and_protects_only_caret_paragraph_in_short_and_aligned_drafts(
+    qapp, memory, tmp_path
+) -> None:
+    """Short unaligned draft (1 review chunk): confirming at paragraph 3 stores
+    only paragraph 3, protects only paragraph 3 with undo/redo/recovery/save
+    round-trip, skips it in unify, and prompts only when retranslating it.
+    In a 1-to-2 alignment, confirming follows the aligned pair."""
+    from wuwaterm_client import consistency_lqa as clqa, manuscript as ms, recovery as rc
+    from wuwaterm_client.document.ownership import Document
+    from wuwaterm_client.document.protection import paragraph_protection_of
+    from wuwaterm_client.document.state import encode
+
+    s_paras = [f"秧秧：第{i}句，请看这里。" for i in range(1, 6)]
+    t_paras = [
+        "Yanyang: line 1, look.", "Yangyang: line 2, look.", "Yanyang: line 3, look.",
+        "Yanyang: line 4, look.", "Yanyang: line 5, look.",
+    ]
+    source, target = "\n\n".join(s_paras), "\n\n".join(t_paras)
+    units, a, x = [], 0, 0
+    for sp, tp in zip(s_paras, t_paras):
+        units.append(dict(start=a, end=a + len(sp), left=x, right=x + len(tp), drafted=True))
+        a += len(sp) + 2
+        x += len(tp) + 2
+    path = tmp_path / "short.v8.json"
+    payload = {
+        **empty_workfile(), "source": source, "target": target, "direction": "en",
+        "translation_state": encode(Document.seed(source, target, units), False, draft=False),
+    }
+    path.write_text(ms.serialize_workfile(payload), encoding="utf-8")
+
+    view = ManuscriptView(ApiClient(None), translation_memory=memory)
+    try:
+        view._record_live_review_dictionary({"revision": REVISION})
+        assert view.open_path(path)
+        assert len(view._current_pairs()) == 1
+        caret = ms._paragraphs(target)[2]["core_start"] + 1
+        view._caret_side = "target"
+        view.target_edit.set_raw_cursor_offset(caret)
+        view._follow_caret()
+        view.tm_panel.confirm_button.click()
+
+        assert [e.source_text for e in memory.entries()] == [s_paras[2]]
+        assert memory.entries()[0].target_text == t_paras[2]
+        assert view._current_protected_segments() == {2}
+        assert view.document_dirty is True
+        entries = paragraph_protection_of(view._controller.edits.ownership, view._protecting())
+        assert len(entries) == 1 and entries[0]["origin"] == "confirmed"
+        assert entries[0]["source_hash"] == ms.paragraph_hash(s_paras[2])
+
+        # Undo reverts confirmed protection and dirty state; redo restores both.
+        view._undo_replace()
+        assert view._current_protected_segments() == set() and view.document_dirty is False
+        view._redo_edit()
+        assert view._current_protected_segments() == {2} and view.document_dirty is True
+
+        # Crash recovery and save/reopen preserve confirmed protection.
+        draft_path = tmp_path / "crash.json"
+        view._recovery_path = draft_path
+        assert view._save_recovery_snapshot() and view._drafts.wait()
+        rec_view = ManuscriptView(ApiClient(None))
+        try:
+            rec_view._restore_recovery_draft(rc.load_recovery(draft_path))
+            assert rec_view._current_protected_segments() == {2}
+            assert paragraph_protection_of(rec_view._controller.edits.ownership, False)[0]["origin"] == "confirmed"
+        finally:
+            rec_view.cancel_background_work(clear_recovery_draft=True)
+            rec_view.close()
+
+        saved_path = tmp_path / "saved.v8.json"
+        view._path = saved_path
+        assert view.save_document()
+        reopened = ManuscriptView(ApiClient(None))
+        try:
+            assert reopened.open_path(saved_path)
+            assert reopened._current_protected_segments() == {2}
+            assert paragraph_protection_of(reopened._controller.edits.ownership, False)[0]["origin"] == "confirmed"
+        finally:
+            reopened.cancel_background_work(clear_recovery_draft=True)
+            reopened.close()
+
+        # Retranslate prompts on confirmed paragraph 3, not on unprotected paragraph 2.
+        prompts: list[int] = []
+        launched: list[tuple] = []
+        view._confirm_retranslate_protected = lambda n: (prompts.append(n), False)[1]
+        view._controller.translator._launch = lambda run: launched.append((run.scope, run.replacement))
+        s_spans = ms._paragraphs(source)
+        view._controller.translator.translate_range(s_spans[2]["core_start"], s_spans[2]["core_end"])
+        assert prompts == [1] and not launched
+        prompts.clear()
+        view._controller.translator.translate_range(s_spans[1]["core_start"], s_spans[1]["core_end"])
+        assert prompts == [] and len(launched) == 1
+
+        # Consistency unify skips paragraph 3 and updates paragraphs 1, 4, 5.
+        req = clqa.ConsistencyPropagationRequest(
+            kind="source_rendering_inconsistency", source="秧秧", chosen_target="Yangyang",
+        )
+        view._open_consistency_preview(req, "秧秧", "Yangyang")
+        preview = view._active_consistency_preview
+        assert preview is not None
+        assert [i.patch.segment_index for i in preview.items] == [0, 3, 4]
+        assert (2, "protected") in {(s.segment_index, s.reason) for s in preview.skipped_segments}
+        view._apply_active_consistency_preview(tuple(i.patch.segment_index for i in preview.items))
+        assert ms._paragraph_cores(view._payload["target"])[2] == t_paras[2]
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+    # 1-to-2 explicit alignment: confirming protects both target paragraphs of that pair only.
+    s3 = "秧秧：甲。\n\n秧秧：乙。\n\n秧秧：丙。"
+    t4 = "Yangyang: A.\n\nYanyang: B1.\n\nYanyang: B2.\n\nYanyang: C."
+    al = alignments_for(s3, t4, [
+        ("秧秧：甲。", "Yangyang: A."),
+        ("秧秧：乙。", "Yanyang: B1.\n\nYanyang: B2."),
+        ("秧秧：丙。", "Yanyang: C."),
+    ])
+    al_view = ManuscriptView(ApiClient(None), translation_memory=memory)
+    try:
+        install(al_view, s3, t4, alignments=al)
+        al_view._caret_side = "target"
+        al_view.target_edit.set_raw_cursor_offset(t4.index("B1."))
+        al_view._follow_caret()
+        al_view.tm_panel.confirm_button.click()
+        assert al_view._current_protected_segments() == {1, 2}
+        assert any(e.source_text == "秧秧：乙。" and e.target_text == "Yanyang: B1.\n\nYanyang: B2."
+                   for e in memory.entries())
+    finally:
+        al_view.cancel_background_work(clear_recovery_draft=True)
+        al_view.close()
+
+
+def test_confirm_button_protects_single_paragraph_in_long_draft_and_hits_tm_reuse(
+    qapp, memory, tmp_path
+) -> None:
+    """Long draft crossing the 1,800-char review boundary: confirming paragraph 21
+    stores and protects only paragraph 21, and another unaligned draft hits it
+    in both the TM panel and batch reuse check."""
+    from wuwaterm_client import consistency_lqa as clqa, manuscript as ms
+    from wuwaterm_client.document.ownership import Document
+    from wuwaterm_client.document.state import encode
+
+    s40 = [
+        f"秧秧：第{i:02d}段说明文字，用于构造超过一千八百字的跨分段长稿，请确认这一段的译名与上下文保持一致。补充内容甲乙丙丁戊己庚辛壬癸。"
+        for i in range(1, 41)
+    ]
+    t40 = ["Yangyang: para 01 detail text."] + [f"Yanyang: para {i:02d} detail text." for i in range(2, 41)]
+    source, target = "\n\n".join(s40), "\n\n".join(t40)
+    units, a, x = [], 0, 0
+    for sp, tp in zip(s40, t40):
+        units.append(dict(start=a, end=a + len(sp), left=x, right=x + len(tp), drafted=True))
+        a += len(sp) + 2
+        x += len(tp) + 2
+    path = tmp_path / "long.v8.json"
+    path.write_text(ms.serialize_workfile({
+        **empty_workfile(), "source": source, "target": target, "direction": "en",
+        "translation_state": encode(Document.seed(source, target, units), False, draft=False),
+    }), encoding="utf-8")
+
+    view = ManuscriptView(ApiClient(None), translation_memory=memory)
+    try:
+        view._record_live_review_dictionary({"revision": REVISION})
+        assert view.open_path(path)
+        assert len(view._current_pairs()) >= 2
+        view._caret_side = "target"
+        view.target_edit.set_raw_cursor_offset(ms._paragraphs(target)[20]["core_start"] + 1)
+        view._follow_caret()
+        view.tm_panel.confirm_button.click()
+
+        assert [e.source_text for e in memory.entries()] == [s40[20]]
+        assert view._current_protected_segments() == {20}
+        req = clqa.ConsistencyPropagationRequest(
+            kind="source_rendering_inconsistency", source="秧秧", chosen_target="Yangyang",
+        )
+        view._open_consistency_preview(req, "秧秧", "Yangyang")
+        preview = view._active_consistency_preview
+        assert preview is not None
+        assert len(preview.items) == 38
+        assert (20, "protected") in {(s.segment_index, s.reason) for s in preview.skipped_segments}
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+    # Another unaligned draft hits the per-paragraph entry in both panel lookup and reuse check.
+    view2 = ManuscriptView(ApiClient(None), translation_memory=memory)
+    try:
+        view2._record_live_review_dictionary({"revision": REVISION})
+        install(view2, source, "", list_segments=False)
+        view2._caret_side = "source"
+        view2.source_edit.set_raw_cursor_offset(ms._paragraphs(source)[20]["core_start"] + 1)
+        view2._follow_caret()
+        assert [m.entry.target_text for m in view2.tm_panel.matches] == [t40[20]]
+        view2._check_memory_reuse()
+        assert view2.tm_panel.summary is not None
+        assert view2.tm_panel.summary.fresh == 1 and view2.tm_panel.summary.fillable == 1
+    finally:
+        view2.cancel_background_work(clear_recovery_draft=True)
+        view2.close()
+
+
 def test_a_segment_with_only_a_translation_is_not_read_as_a_broken_memory(qapp, memory) -> None:
     source = "First line."
     target = "甲句。Extra target text."
@@ -437,7 +635,8 @@ def test_the_panel_follows_the_caret_while_the_terms_track_is_showing(qapp, memo
         view._caret_side = "target"
         view._follow_caret()
         assert view.tm_panel.matches[0].entry.target_text == "首句。"
-        view.target_edit.set_raw_cursor_offset(len("甲句。"))
+        view._caret_side = "source"
+        view.source_edit.set_raw_cursor_offset(source.index("Second"))
         view._follow_caret()
         assert view.tm_panel.matches[0].entry.target_text == "乙句。"
     finally:
@@ -461,17 +660,20 @@ def test_a_segment_longer_than_the_memory_holds_is_not_a_broken_file(qapp, memor
         assert view.tm_panel.notice_label.text() == strings.TM_PANEL_SOURCE_TOO_LONG.format(
             length=limit + 1, max=limit)
         assert strings.TM_PANEL_UNUSABLE.split("{")[0] not in view.tm_panel.notice_label.text()
-        assert view.tm_panel.confirm_button.isEnabled() is False
+        assert view.tm_panel.confirm_button.isEnabled() is True
         # The check still runs: it skips this segment and says so.
         assert view.tm_panel.check_button.isEnabled() is True
         view._check_memory_reuse()
         assert view.tm_panel.summary.skipped == 1
         assert strings.TM_PANEL_UNUSABLE.split("{")[0] not in view.status_label.text()
-        # Confirming is refused in the workbench's words, not the file's.
+        # Confirming still protects a recognized long paragraph, without writing to TM.
+        from wuwaterm_client.document.protection import paragraph_protection_of
+
         view._confirm_segment_to_memory()
-        assert view.status_label.text() == strings.TM_PANEL_CONFIRM_TOO_LONG.format(
-            length=limit + 1, max=limit)
+        assert view.status_label.text() == strings.TM_PANEL_CONFIRMED_PROTECTED_ONLY.format(max=limit)
         assert len(memory) == 1
+        prot = paragraph_protection_of(view._controller.edits.ownership, view._controller.edits.protecting())
+        assert [(p["target_index"], p["origin"]) for p in prot] == [(0, "confirmed")]
     finally:
         view.close()
 
@@ -3416,3 +3618,331 @@ def test_foreground_waiting_on_capabilities_gets_fresh_seq_for_dictionary_and_wi
             window.close()
 
     asyncio.run(scenario())
+
+
+def test_confirm_uses_ownership_pairing_across_splits_mismatches_and_single_newline_docs(qapp, memory) -> None:
+    """Confirming follows ownership rather than review-chunk indexes or blank-line-only cuts."""
+    from wuwaterm_client import manuscript
+    from wuwaterm_client.document import ownership as ow
+    from wuwaterm_client.document.protection import paragraph_protection_of, protected_lines
+    from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS
+
+    def translated_doc(src: str, tgt: str) -> ow.Document:
+        doc = ow.mark(ow.plan(ow.Document.reopen(src, "", None)), 1)
+        for (sa, sb), (ta, tb) in zip(ow._paragraphs(src), ow._paragraphs(tgt)):
+            doc = ow.land(doc, 1, src, sa, sb, tgt[ta:tb])
+        return doc
+
+    def load_with_doc(view: ManuscriptView, doc: ow.Document) -> None:
+        wf = manuscript.empty_workfile()
+        wf.update(source=doc.source, target=doc.target, direction="en")
+        view._replace_document(wf, None)
+        view._controller.edits.ownership = doc
+        view._controller.edits.inferred = False
+
+    def prot_indices(view: ManuscriptView) -> list[int]:
+        return [
+            p["target_index"]
+            for p in paragraph_protection_of(
+                view._controller.edits.ownership,
+                view._controller.edits.protecting(),
+            )
+        ]
+
+    # 1. Long first paragraph (>1800 chars) + short second paragraph with Segments tab open:
+    #    caret at end of para 1 must confirm & protect para 1, never drift to para 2.
+    long_p1 = "鸣潮" * 951  # 1,902 chars
+    short_p2 = "短句二。"
+    src_long = f"{long_p1}\n\n{short_p2}"
+    tgt_long = f"{'Wuwa ' * 380}end\n\nShort two."
+    view = ManuscriptView(ApiClient(None), translation_memory=memory)
+    try:
+        load_with_doc(view, translated_doc(src_long, tgt_long))
+        view._show_track(TRACK_SEGMENTS)
+        view.target_edit.setFocus()
+        view.target_edit.set_raw_cursor_offset(len(tgt_long.split("\n\n")[0]))
+        view._caret_side = "target"
+        view._follow_caret()
+        view._confirm_segment_to_memory()
+        assert prot_indices(view) == [0]
+        assert any(e.source_text == long_p1 for e in memory.entries())
+        assert not any(e.source_text == short_p2 for e in memory.entries())
+
+        # 2. Delete para 2 + split para 4 so source/target counts coincide (4 vs 4):
+        #    confirming para 4 must store its own ownership pair and lock both halves, not para 3.
+        src4 = "甲一\n\n甲二\n\n甲三\n\n甲四"
+        tgt4 = "T1\n\nT2\n\nT3\n\nT4a, T4b"
+        doc4 = translated_doc(src4, tgt4)
+        # Delete target para 2 ("T2\n\n") and split target para 4 ("T4a, T4b" -> "T4a,\n\nT4b").
+        doc4 = ow.edit(doc4, "target", 4, 8, "")
+        split_at = doc4.target.index(" T4b")
+        doc4 = ow.edit(doc4, "target", split_at, split_at + 1, "\n\n")
+        load_with_doc(view, doc4)
+        view.target_edit.set_raw_cursor_offset(len(doc4.target) - 1)
+        view._caret_side = "target"
+        view._follow_caret()
+        view._confirm_segment_to_memory()
+        assert prot_indices(view) == [2, 3]
+        assert any(e.source_text == "甲四" and e.target_text == "T4a,\n\nT4b" for e in memory.entries())
+
+        # 3. Single-newline document (>2000 chars total, short lines): Confirm works per line.
+        src_lines = "\n".join(f"第{i}行文本内容" for i in range(300))
+        tgt_lines = "\n".join(f"Line {i} content" for i in range(300))
+        load_with_doc(view, translated_doc(src_lines, tgt_lines))
+        line50_off = sum(len(f"Line {i} content\n") for i in range(50)) + 2
+        view.target_edit.set_raw_cursor_offset(line50_off)
+        view._caret_side = "target"
+        view._follow_caret()
+        assert view.tm_panel.confirm_button.isEnabled() is True
+        view._confirm_segment_to_memory()
+        held = protected_lines(view._controller.edits.ownership, view._controller.edits.protecting())
+        assert [view._payload["target"][ln.start:ln.end] for ln in held] == ["Line 50 content"]
+    finally:
+        view.close()
+
+
+def test_large_document_adopt_lands_in_place_and_context_matches_before_and_after_check(qapp, memory) -> None:
+    """Large unaligned manuscripts share one pairing rule across caret lookup and full-document check."""
+    from wuwaterm_client import manuscript
+    from wuwaterm_client.document import ownership as ow
+
+    # 1. 120 paragraphs (>50k chars), paras 56-60 untranslated: adopting TM for 60 lands right after para 55.
+    paras = [f"第{i:03d}段：" + ("声骸共鸣测试文本" * 58) for i in range(120)]
+    src = "\n\n".join(paras)
+    sp = ow._paragraphs(src)
+    doc = ow.mark(ow.plan(ow.Document.reopen(src, "", None)), 1)
+    for i, (sa, sb) in enumerate(sp):
+        if not 56 <= i <= 60:
+            doc = ow.land(doc, 1, src, sa, sb, f"Para {i:03d}: translation text.")
+    memory.add(paras[60], "Adopted para 60.", "en", origin="human_confirmed")
+    view = ManuscriptView(ApiClient(None), translation_memory=memory)
+    try:
+        wf = manuscript.empty_workfile()
+        wf.update(source=doc.source, target=doc.target, direction="en")
+        view._replace_document(wf, None)
+        view._controller.edits.ownership = doc
+        view._controller.edits.inferred = False
+        view.source_edit.set_raw_cursor_offset(src.index(paras[60]) + 5)
+        view._caret_side = "source"
+        view._follow_caret()
+        view._apply_tm_match(view.tm_panel.matches[0])
+        target_paras = view._payload["target"].split("\n\n")
+        assert target_paras[0] == "Para 000: translation text."
+        assert target_paras[55] == "Para 055: translation text."
+        assert target_paras[56] == "Adopted para 60."
+
+        # 2. Same caret yields identical neighbours before and after Check Memory,
+        #    and an earlier 2-in-1 merged paragraph keeps term-promotion baselines aligned.
+        paras2 = [f"第{i:04d}段声骸测试" + ("内容" * 10) for i in range(1400)]
+        src2 = "\n\n".join(paras2)
+        sp2 = ow._paragraphs(src2)
+        units2 = [(sp2[0][0], sp2[1][1], "Merged zero and one")] + [
+            (sp2[i][0], sp2[i][1], f"Echo {i:04d} draft") for i in range(2, 1400)
+        ]
+        tgt2 = "\n\n".join(u[2] for u in units2)
+        pos, seed_units = 0, []
+        for a, b, t in units2:
+            seed_units.append(dict(start=a, end=b, left=pos, right=pos + len(t), human=False))
+            pos += len(t) + 2
+        doc2 = ow.Document.seed(src2, tgt2, seed_units)
+        wf2 = manuscript.empty_workfile()
+        wf2.update(source=doc2.source, target=doc2.target, direction="en")
+        view._replace_document(wf2, None)
+        view._controller.edits.ownership = doc2
+        view._controller.edits.inferred = False
+        off501 = src2.index(paras2[501]) + 2
+        before = view._controller.active_memory_context("source", off501)
+        view._check_memory_reuse()
+        after = view._controller.active_memory_context("source", off501)
+        assert before == after
+        assert before[1] == paras2[500] and before[2] == paras2[502]
+        assert before[0].index == after[0].index
+    finally:
+        view.close()
+
+
+@pytest.mark.parametrize("case", ["1a", "1b", "2a", "2b", "3a", "3b", "4", "5", "5b", "5c", "5d", "5e", "6"])
+def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qapp, memory) -> None:
+    """Live-ownership grouping, READY criteria, positional locate, and window parity."""
+    from wuwaterm_client import manuscript
+    from wuwaterm_client.document import edit_store as es, ownership as ow
+
+    def store_for(doc: ow.Document) -> es.DocumentEditStore:
+        wf = manuscript.empty_workfile()
+        wf.update(source=doc.source, target=doc.target, direction="en")
+        st = es.DocumentEditStore(
+            wf, None, editor_state_provider=lambda: None, on_direction_changed=lambda _d: None
+        )
+        st.ownership = doc
+        st.inferred = False
+        return st
+
+    if case == "1a":
+        src, tgt = "A1\n\nA2\n\nB1\n\nB2\n\nC1", "TA\n\nTB\n\nTC"
+        doc = ow.Document.seed(src, tgt, [
+            {"start": 0, "end": 6, "left": 0, "right": 2},
+            {"start": 8, "end": 14, "left": 4, "right": 6},
+            {"start": 16, "end": 18, "left": 8, "right": 10},
+        ])
+        got = [(p.index, p.status, src[p.source.start:p.source.end], tgt[p.target.start:p.target.end])
+               for p in store_for(doc).memory_pairs()]
+        assert got == [(0, "ready", "A1\n\nA2", "TA"), (2, "ready", "B1\n\nB2", "TB"), (4, "ready", "C1", "TC")]
+    elif case == "1b":
+        src = "\n\n".join(f"P{i}" for i in range(9))
+        sp = ow._paragraphs(src)
+        tgt = "\n\n".join(["T0", "T1", "T2a\nT2b", "T34", "T7", "T8"])
+        tspan = lambda s: (tgt.index(s), tgt.index(s) + len(s))
+        doc = ow.Document.seed(src, tgt, [
+            {"start": sp[0][0], "end": sp[0][1], "left": tspan("T0")[0], "right": tspan("T0")[1]},
+            {"start": sp[1][0], "end": sp[1][1], "left": tspan("T1")[0], "right": tspan("T1")[1]},
+            {"start": sp[2][0], "end": sp[2][1], "left": tspan("T2a\nT2b")[0], "right": tspan("T2a\nT2b")[1]},
+            {"start": sp[3][0], "end": sp[4][1], "left": tspan("T34")[0], "right": tspan("T34")[1]},
+            {"start": sp[7][0], "end": sp[7][1], "left": tspan("T7")[0], "right": tspan("T7")[1]},
+            {"start": sp[8][0], "end": sp[8][1], "left": tspan("T8")[0], "right": tspan("T8")[1]},
+        ])
+        a2, b2 = tspan("T2a\nT2b")
+        doc = ow.edit(doc, [{"side": "target", "start": a2, "end": b2, "text": "X1\nX2\nX3", "rewrite": "run"}])
+        st = store_for(doc)
+        cold = st.active_memory_context("source", sp[6][0])
+        pairs = st.memory_pairs()
+        hot = st.active_memory_context("source", sp[6][0])
+        assert cold == hot
+        assert (cold[0].index, cold[0].status, cold[0].target.start, cold[0].target.end) == (6, "untranslated", 21, 21)
+        assert any(p.index == 3 and p.status == "ready" for p in pairs)
+        assert any(p.index == 2 and p.status == "needs_manual_split" for p in pairs)
+    elif case == "2a":
+        doc = ow.edit(ow.Document.reopen("P0\n\nP1\n\nP2", "T0\n\nT1\n\nT2\n"), "source", 0, 4, "")
+        st = store_for(doc)
+        unp = st.active_memory_context("target", 1)
+        mid = st.active_memory_context("target", 7)
+        eof = st.active_memory_context("target", 11)
+        assert unp[0].status == "unpaired_target" and unp[1] is None and unp[2] is None
+        assert (mid[0].index, mid[0].target.start, mid[0].target.end) == (0, 4, 6)
+        assert (eof[0].index, eof[0].target.start, eof[0].target.end) == (1, 8, 10)
+    elif case == "2b":
+        doc = ow.Document.reopen("P0\n\nP1", "T0\n\nT1")
+        doc = ow.edit(doc, "target", 0, 4, "")
+        doc = ow.edit(doc, "target", len(doc.target), len(doc.target), "\n\nT0\n")
+        st = store_for(doc)
+        eof = st.active_memory_context("target", len(doc.target))
+        assert eof[0].index == 0 and doc.target[eof[0].target.start:eof[0].target.end] == "T0"
+    elif case in ("3a", "3b"):
+        if case == "3a":
+            doc = ow.edit(ow.Document.reopen("Hello.\n\nBye.", "你好。\n\n再见。"), "source", 6, 6, "\nWorld.")
+        else:
+            doc = ow.edit(ow.Document.reopen("Hello.\nWorld.\n\nBye.", "你好。\n世界。\n\n再见。"), "target", 3, 7, "")
+        assert [(p.index, p.status) for p in store_for(doc).memory_pairs()] == [
+            (0, "needs_manual_split"), (1, "ready")
+        ]
+        view = ManuscriptView(ApiClient(None), translation_memory=memory)
+        try:
+            wf = manuscript.empty_workfile()
+            wf.update(source=doc.source, target=doc.target, direction="en")
+            view._replace_document(wf, None)
+            view._controller.edits.ownership = doc
+            view._controller.edits.inferred = False
+            view.source_edit.set_raw_cursor_offset(1)
+            view._caret_side = "source"
+            view._follow_caret()
+            assert view.tm_panel.confirm_button.isEnabled() is False
+            view._confirm_segment_to_memory()
+            assert len(memory) == 0
+            assert view.status_label.text() == strings.TM_PANEL_CONFIRM_NOT_READY
+        finally:
+            view.close()
+    elif case == "4":
+        src = "\n\n".join(f"S{i}" for i in range(140))
+        sp = ow._paragraphs(src)
+        t_head = " " + "\n\n".join(f"甲{i}" for i in range(128))
+        tgt = t_head + "\n\n".join(f"甲{i}" for i in range(133, 140))
+        units, pos = [], 1
+        for i in range(128):
+            t = f"甲{i}"
+            units.append({"start": sp[i][0], "end": sp[i][1], "left": pos, "right": pos + len(t)})
+            pos += len(t) + (2 if i < 127 else 0)
+        for i in range(133, 140):
+            t = f"甲{i}"
+            units.append({"start": sp[i][0], "end": sp[i][1], "left": pos, "right": pos + len(t)})
+            pos += len(t) + 2
+        doc = ow.Document.seed(src, tgt, units)
+        st = store_for(doc)
+        run0_end = doc.tgt.runs[0].size
+        cold = st.active_memory_context("target", run0_end)
+        st.memory_pairs()
+        hot = st.active_memory_context("target", run0_end)
+        assert cold == hot and cold[0].index == 133
+    elif case in ("5", "5b", "5c", "5d"):
+        # Non-contiguous target or source spans around another paragraph: adopting and single-segment retranslate must refuse.
+        if case == "5":
+            src, tgt = "P0\n\nP1\n\nP2", "T0a\nT0b\n\nT1\n\nT2"
+            doc = ow.Document.seed(src, tgt, [
+                {"start": 0, "end": 2, "left": 0, "right": 7},
+                {"start": 4, "end": 6, "left": 9, "right": 11},
+                {"start": 8, "end": 10, "left": 13, "right": 15},
+            ])
+            doc = ow.edit(doc, "target", 4, 8, "")
+            doc = ow.edit(doc, "target", doc.target.index("T2"), doc.target.index("T2"), "T0b\n")
+            memory.add("P0", "MEM0", "en", origin="human_confirmed")
+        elif case == "5b":
+            # S0 / S1 / S2 with T02a / T1 / T02b / T02c: S0 and S2 share translation while S1 -> T1 sits between.
+            doc = ow.Document.seed("S0\n\nS2", "T02a\n\nT02b\n\nT02c", [{"start": 0, "end": 6, "left": 0, "right": 16}])
+            doc = ow.edit(doc, "source", 3, 3, "\nS1\n")
+            doc = ow.replace_pair(doc, 4, 6, 5, 5, "\nT1\n")
+            memory.add(doc.source, "MEM0", "en", origin="human_confirmed")
+        elif case == "5c":
+            # S0 / S_MID / S2 with T02 / T_MID: S0 and S2 share T02 while S_MID -> T_MID sits between in source.
+            doc = ow.Document.seed("S0\n\nS2", "T02", [{"start": 0, "end": 6, "left": 0, "right": 3}])
+            doc = ow.edit(doc, "source", 3, 3, "\nS_MID\n")
+            doc = ow.replace_pair(doc, 4, 9, len(doc.target), len(doc.target), "\n\nT_MID")
+            memory.add(doc.source, "MEM0", "en", origin="human_confirmed")
+        else:
+            # S0 / NEW / S2 with T02: untranslated NEW sits between S0 and S2.
+            doc = ow.Document.seed("S0\n\nS2", "T02", [{"start": 0, "end": 6, "left": 0, "right": 3}])
+            doc = ow.edit(doc, "source", 3, 3, "\nNEW\n")
+            memory.add(doc.source, "MEM0", "en", origin="human_confirmed")
+        view = ManuscriptView(ApiClient(None), translation_memory=memory)
+        try:
+            wf = manuscript.empty_workfile()
+            wf.update(source=doc.source, target=doc.target, direction="en")
+            view._replace_document(wf, None)
+            view._controller.edits.ownership = doc
+            view._controller.edits.inferred = False
+            view.source_edit.set_raw_cursor_offset(1)
+            view._caret_side = "source"
+            view._follow_caret()
+            view._refresh_tm_panel()
+            pair = view._active_segment_pair()
+            assert view._controller.edits.replaceable_target(pair) is None
+            assert view._controller.edits.replaceable_target(span=(pair.source.core_start, pair.source.core_end)) is None
+            view._apply_tm_match(view.tm_panel.matches[0])
+            assert view._payload["target"] == doc.target
+            assert view._controller.edits.ownership == doc
+            assert view.status_label.text() == strings.TM_PANEL_APPLY_NO_SEGMENT
+            if case == "5d":
+                assert any(
+                    p.status == "untranslated" and doc.source[p.source.start:p.source.end] == "NEW"
+                    for p in view._controller.memory_pairs()
+                )
+        finally:
+            view.close()
+    elif case == "5e":
+        # Manual alignments with unaligned GAP between P0 and P1 must not merge into a ready/replaceable group.
+        doc = ow.Document.seed("P0\n\nGAP\n\nP1", "T01", [{"start": 0, "end": 11, "left": 0, "right": 3}])
+        st = store_for(doc)
+        st.payload["alignments"] = [
+            {"source": {"start": 0, "end": 2, "text": "P0"}, "target": {"start": 0, "end": 3, "text": "T01"}},
+            {"source": {"start": 9, "end": 11, "text": "P1"}, "target": {"start": 0, "end": 3, "text": "T01"}},
+        ]
+        pairs = st.memory_pairs()
+        assert len(pairs) == 1 and pairs[0].status == "needs_manual_split"
+        assert st.replaceable_target(pairs[0]) is None
+        assert st.replaceable_target(span=(0, 11)) is None
+    elif case == "6":
+        # P2 and what was typed for it are not paired yet: P0 and P1 stay confirmable, P2 is not filled over it.
+        doc = ow.edit(ow.Document.reopen("P0\n\nP1", "T0\n\nT1"), "source", 6, 6, "\n\nP2")
+        doc = ow.edit(doc, "target", 6, 6, "\n\nT2")
+        assert ow.unpaired(doc)
+        st = store_for(doc)
+        cold = st.active_memory_context("source", 1)
+        assert [p.status for p in st.memory_pairs()] == ["ready", "ready", "needs_manual_split", "unpaired_target"]
+        assert cold == st.active_memory_context("source", 1)

@@ -33,6 +33,7 @@ it changes which goes with which, never where the words came from.
 """
 from __future__ import annotations
 import re
+from functools import lru_cache
 from bisect import bisect_left, bisect_right
 from collections import deque
 from collections.abc import Sequence
@@ -212,12 +213,19 @@ _NEAR = 64  # pieces on either side of a splice that reach the next line
 
 class _Run:
     """An immutable block of pieces, caching what whole-document passes ask of it."""
-    __slots__ = ("items", "size", "_keys", "_loose", "_ranges", "_encoded", "_suspect", "_guarded")
+    __slots__ = ("items", "size", "_keys", "_loose", "_ranges", "_encoded", "_suspect", "_guarded", "_all_stood")
 
     def __init__(self, items):
         self.items = items
         self.size = sum(len(p.text) for p in items)
-        self._keys = self._loose = self._ranges = self._encoded = self._suspect = self._guarded = None
+        self._keys = self._loose = self._ranges = self._encoded = self._suspect = self._guarded = self._all_stood = None
+
+    @property
+    def all_stood(self) -> bool:
+        """Whether every non-blank piece here already carries a ``Stood`` mark."""
+        if self._all_stood is None:
+            self._all_stood = all(p.stood is not None or not p.text.strip() for p in self.items)
+        return self._all_stood
 
     @property
     def guarded(self) -> bool:
@@ -838,6 +846,7 @@ _BLANK = re.compile(r"(?:\r\n|\r(?!\n)|\n)[^\S\r\n]*(?:\r\n|\r|\n)")
 _PARAGRAPH = re.compile(r"{0}(?:(?:{1}){0})*".format(r"[^\S\r\n]*\S[^\r\n]*", _NEWLINE.pattern))
 
 
+@lru_cache(maxsize=4)
 def _paragraphs(text):
     if not _BLANK.search(text):
         return _rows(text)
@@ -1405,6 +1414,144 @@ def translations_of(doc: Document, spans):
     return result
 
 
+def memory_groups(doc: Document, spans: Sequence[tuple[int, int]]):
+    """Minimal connected components of ``spans`` joined by live owners.
+
+    Returns ``(first_i, src_spans, tgt_spans, ready, clean, cut)`` per component
+    in ascending ``first_i`` order. ``clean`` holds iff both sides are single
+    contiguous runs (with only whitespace between merged source spans), no
+    foreign or unowned target text lies inside, no live owner escapes or shares
+    a target piece outside ``spans``, and no multi-line ``mixed`` rewrite spans
+    a newline. ``ready`` additionally requires every non-blank source piece to
+    have a live translation.
+    """
+    if not spans:
+        return []
+    starts, ends = [a for a, _ in spans], [b for _, b in spans]
+    s_lo, s_hi = starts[0], ends[-1]
+    src_keys, tgt_keys = _keys(doc.src), _keys(doc.tgt)
+    span_keys: list[list] = [[] for _ in spans]
+    incomplete = [False] * len(spans)
+    wanted, escaped, outside_runs = set(), set(), []
+    pos = 0
+    for run in doc.src.runs:
+        run_end = pos + run.size
+        if run_end <= s_lo or pos >= s_hi:
+            if run.keys:
+                outside_runs.append(run.keys)
+            pos = run_end
+            continue
+        p_pos = pos
+        for p in run.items:
+            p_end = p_pos + len(p.text)
+            if p.text.strip():
+                first, last = bisect_right(ends, p_pos), bisect_left(starts, p_end)
+                live_p = [k for k in p.owners if k in tgt_keys] if p.owners else ()
+                if first < last:
+                    if not live_p:
+                        for i in range(first, last):
+                            if p.text[max(0, starts[i] - p_pos):ends[i] - p_pos].strip():
+                                incomplete[i] = True
+                    else:
+                        outside = (
+                            (p_pos < starts[first] and bool(p.text[:starts[first] - p_pos].strip()))
+                            or (p_end > ends[last - 1] and bool(p.text[ends[last - 1] - p_pos:].strip()))
+                        )
+                        for i in range(first, last):
+                            if p.text[max(0, starts[i] - p_pos):ends[i] - p_pos].strip():
+                                span_keys[i].extend(live_p)
+                            if i + 1 < last and p.text[ends[i] - p_pos:starts[i + 1] - p_pos].strip():
+                                outside = True
+                        wanted.update(live_p)
+                        if outside:
+                            escaped.update(live_p)
+                elif live_p:
+                    escaped.update(live_p)
+            p_pos = p_end
+        pos = run_end
+    for rk in outside_runs:
+        if not wanted.isdisjoint(rk):
+            escaped.update(wanted & rk)
+
+    parent: dict = {}
+
+    def find(k):
+        while parent.get(k, k) != k:
+            parent[k] = parent.get(parent[k], parent[k])
+            k = parent[k]
+        return k
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for ks in span_keys:
+        for k in ks[1:]:
+            union(ks[0], k)
+
+    tgt_hits: dict = {}
+    mixed_keys, heads = set(), {}
+    if wanted:
+        count, pos = 0, 0
+        for run in doc.tgt.runs:
+            if wanted.isdisjoint(run.keys):
+                count += bool(run.ranges[0])
+                pos += run.size
+                continue
+            for p in run.items:
+                end = pos + len(p.text)
+                if p.text.strip():
+                    if p.owners:
+                        p_in = [k for k in p.owners if k in wanted]
+                        if p_in:
+                            k0 = p_in[0]
+                            for k in p_in[1:]:
+                                union(k0, k)
+                            if len(p_in) < len(p.owners) and any(k in src_keys and k not in wanted for k in p.owners):
+                                escaped.add(k0)
+                            tgt_hits.setdefault(k0, []).append((count, pos, end))
+                            if p.mixed and len(units := {k.unit for k in p.owners}) == 1:
+                                unit = next(iter(units))
+                                if _NEWLINE.search(doc.target, heads.setdefault(unit, pos), end):
+                                    mixed_keys.add(k0)
+                    count += 1
+                pos = end
+
+    def merge_runs(items, text=None):
+        runs, (c0, a0, b0) = [], items[0]
+        for c, a, b in items[1:]:
+            if c == c0 + 1 and (text is None or not text[b0:a].strip()):
+                c0, b0 = c, b
+            else:
+                runs.append((a0, b0))
+                c0, a0, b0 = c, a, b
+        return (*runs, (a0, b0))
+
+    comp_spans: dict = {}
+    groups = []
+    for i, ks in enumerate(span_keys):
+        if ks:
+            comp_spans.setdefault(find(ks[0]), []).append(i)
+        else:
+            groups.append((i, ((starts[i], ends[i]),), (), False, False, False))
+    comp_tgt: dict = {}
+    for k, hits in tgt_hits.items():
+        comp_tgt.setdefault(find(k), []).extend(hits)
+    cut_roots = {find(k) for k in escaped if k in wanted}
+    mixed_roots = {find(k) for k in mixed_keys}
+    for root, idxs in comp_spans.items():
+        s_runs = merge_runs([(i, starts[i], ends[i]) for i in idxs], doc.source)
+        hits = sorted(comp_tgt.get(root, ()))
+        t_runs = merge_runs(hits) if hits else ()
+        cut = root in cut_roots
+        clean = (len(s_runs) == 1 and len(t_runs) == 1 and not cut
+                 and root not in mixed_roots)
+        ready = clean and not any(incomplete[i] for i in idxs)
+        groups.append((idxs[0], s_runs, t_runs, ready, clean, cut))
+    return sorted(groups, key=lambda g: g[0])
+
+
 def _seam(before, after):
     """What a space at the seam of two translations on one line becomes: one
     where a character beside it is ASCII, nothing between two that are not. A
@@ -1521,6 +1668,7 @@ def release() -> None:
     global _pressed
     _pressed = None
     _lines_cache.clear()
+    _paragraphs.cache_clear()
 
 
 def _sound(doc, exact, missing, request):
@@ -1922,16 +2070,12 @@ def target_lines(doc: Document) -> tuple[Line, ...]:
     return result
 
 
-def stand(doc: Document, kept) -> Document:
-    """Stamp ``Stood(line_text, kept(line, index))`` onto target lines where ``kept`` is not ``KEEP``."""
-    marks = []
-    for idx, line in enumerate(target_lines(doc)):
-        said = kept(line, idx)
-        if said is not KEEP:
-            marks.append((line.start, line.end, Stood(doc.target[line.start:line.end], said)))
+def apply_stood(doc: Document, marks: Sequence[tuple[int, int, Stood]]) -> Document:
+    """Stamp ``marks`` (ascending ``(start, end, Stood)`` spans) onto ``doc.tgt``,
+    cloning only the ``_Run`` blocks whose pieces actually change."""
     if not marks:
         return doc
-    runs, i, pos = [], 0, 0
+    runs, i, pos, changed = [], 0, 0, False
     for run in doc.tgt.runs:
         end = pos + run.size
         while i < len(marks) and marks[i][1] <= pos:
@@ -1941,15 +2085,40 @@ def stand(doc: Document, kept) -> Document:
             pos = end
             continue
         items = []
+        run_changed = False
         for p in run.items:
             at, pos = pos, pos + len(p.text)
             while i < len(marks) and marks[i][1] <= at:
                 i += 1
             if i < len(marks) and marks[i][0] <= at and p.text.strip():
-                p = p._replace(stood=marks[i][2])
+                want = marks[i][2]
+                if p.stood != want:
+                    p = p._replace(stood=want)
+                    run_changed = True
             items.append(p)
-        runs.append(_Run(tuple(items)))
-    return replace(doc, tgt=Parts(tuple(runs)))
+        if run_changed:
+            runs.append(_Run(tuple(items)))
+            changed = True
+        else:
+            runs.append(run)
+    return replace(doc, tgt=Parts(tuple(runs))) if changed else doc
+
+
+def stand(doc: Document, kept) -> Document:
+    """Stamp ``Stood(line_text, kept(line, index))`` onto target lines where ``kept`` is not ``KEEP``."""
+    marks = []
+    for idx, line in enumerate(target_lines(doc)):
+        said = kept(line, idx)
+        if said is not KEEP:
+            want = Stood(doc.target[line.start:line.end], said)
+            if line.stood != want:
+                marks.append((line.start, line.end, want))
+    return apply_stood(doc, marks)
+
+
+def all_stood(doc: Document) -> bool:
+    """Whether every non-blank piece in ``doc.tgt`` already carries a ``Stood`` mark."""
+    return all(run.all_stood for run in doc.tgt.runs)
 
 
 MANUAL = {"origin": "manual", "source_hash": None, "direction": None}
