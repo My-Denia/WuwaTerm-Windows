@@ -192,7 +192,7 @@ ENTITY_PROFILES_DUPLICATE_NAME = "第 {index} 张与前面的人物同名（按�
 ENTITY_PROFILES_OVER_BUDGET = "人物档案合计 {used} 字符，超过上限 {limit}；请精简后再保存。"
 ENTITY_PROFILES_BACKEND_LEGACY = ("当前后端未启用人物档案背景（long-doc-ledger-v1）：档案仍随稿保存与恢复，"
                                  "但不会加入翻译提示。")
-ENTITY_PROFILES_BACKEND_READY = "当前后端支持人物档案背景（long-doc-ledger-v1），开启「沿用先例」翻译时会随稿件发送。"
+ENTITY_PROFILES_BACKEND_READY = "当前后端支持人物档案背景（long-doc-ledger-v1），开启「翻译和检查时沿用前面段落的译名和你的处理」翻译时会随稿件发送。"
 ENTITY_PROFILES_SAVED = "已更新人物档案（{count} 张）；可撤销，保存稿件后写入文件。"
 ENTITY_PROFILES_CLEARED = "已清空人物档案；可撤销。"
 MANUSCRIPT_SAVE_COMPATIBLE_COPY = "另存兼容副本"

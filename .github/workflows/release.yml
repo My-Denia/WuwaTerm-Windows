@@ -122,25 +122,25 @@ jobs:
             cat <<'NOTES'
           ### 这一版的变化
 
-          - 极长稿打字与自动保存明显更顺手：在 1 万段稿件上与 0.27.0 同机交替实测，自动保存正在写盘时，打字停顿中位从 47.7 ms 降到 3.0 ms（90% 不超过 31.6 ms，0.27.0 为 166.3 ms；66 次里有 1 次停了 277 ms，其次 71 ms），退格中位从 38.5 ms 降到 2.0 ms（90% 不超过 13.2 ms，0.27.0 为 207.5 ms；最长从 302 ms 降到 75 ms）。写盘途中程序被强制关闭时，上一份完整恢复草稿保持完好，重开即可恢复。
-          - 内置 Core 从 0.39.0 升级到 0.41.0（含 0.40.0 与 0.41.0 改进）：长文相邻自然段合为单次流式批译（每批最多约 11,000 字），流式预览草稿不再在段落边界停顿、会提前连续出现，准备长文也更快。草稿仍为只读预览、绝不写入稿件，暂停或断线时丢弃未确认草稿、保留已确认段落，点「继续翻译」接着译。
-          - 词库与知识库更完整、误报更少：新版 Core 补齐了本机知识库缺失的角色代词、配音过滤和更多繁体词名（约多下载 2.2 MB），去掉了 12 条误收的游戏内部标签（如「同行」不再误提示为 `Same Row`），新增常驻玩法词条，并支持繁体文本匹配简体官方短语、减少普通词误报。本地词库需要补充更新时，顶部会出现「官方词库有补充内容。更新期间仍可查词。」提示条，点「更新本地词库」即可更新。
-          - 整篇翻译进行中修改原文，或撤销、重做自己的修改，不再打断整篇翻译：未受影响的段落继续写入，机器译的段落改了原文会按最新原文自动重译。你手改过的、直接用翻译记忆填的，以及旧版稿件和网页 0.23.0／0.24.0 存的译文不会被覆盖，改原文后只提示；要重译请在原文里选中后右键「翻译选区」，或删掉译文再点「继续翻译」。改译向、撤回授权、关闭「翻译和检查时沿用前面段落的译名和你的处理」、撤销刚译出的段落，单段/选区重译时改原文，或连续两次请求都因改动没能写入时，翻译仍会停下，已写入的译文保留。中途清空原文不再误报「已填入译文」。
-          - 短译完整译完且未手改时，点「转入稿件」也会保留机器译文标记，之后改原文点「继续翻译」可自动重译。
+          - 粘贴现成译文后再改原文不再错位：把译好的译文粘进译文栏（直接粘贴或用「编辑 → 粘贴为译文」均可），只要两边段数一致，之后在原文里插入、删除、拆分或调换段落再点翻译，已有译文会保持与原段落的对应，新加的段落会正常待译，不再把下面各段顺次配错。
+          - 译文比原文少段时先问再译：粘贴的译文或打开的旧稿件里译文比原文少几段时，顶部会弹出提示条，先问你缺的是哪几段（默认「从第 N 段继续翻译」，点「缺的不是最后几段」可指定从哪一段开始缺、缺几段）。在你点提示条上的按钮确认之前，按「翻译」只会定位到提示条，不会擅自配对或发请求；确认操作和随后译出的段落可一次撤销。
+          - 段数异常提醒更清楚：删减或合并段落后两边段数才一样时，会提示「段落减少后，两边段数才一样。译文按顺序对应，请核对。」；删掉原文后留下的多余译文会标出「原文和译文段数不一样」，不再顶替后面的段落。
+          - 内置 Core 升级到 0.42.0、内置本地网页升级到 0.26.0：【待补：Core 0.42.0 与网页 0.26.0 用户可见变化，待 `v0.42.0` 与 `web-v0.26.0` 标签发布后按实情填写，不猜测提交号与改动】。
+          - 人物档案对话框里关于沿用开关的提示文字已与界面实际名称「翻译和检查时沿用前面段落的译名和你的处理」保持一致。
 
           ### 已知限制
 
-          - 约 1 万段的极长稿停下打字后约 0.3 秒，界面偶尔仍会有一次超过 50 ms 的短暂停顿（实测最长约 100 ms，0.27.0 为 212 ms），主要是停键后自动运行的一致性检查，稿件段数越多耗时越长；整篇 1 万段全选粘贴约 0.25–0.44 秒。
-          - 把现成译文直接粘进译文栏后，如果在原文开头或中间插入、删除、拆分或调换段落，再点翻译时，译文可能对错段，个别新段落可能没翻译也不提示（0.27.0 也有此问题，计划下一版修复）。要避免，请在改原文之前先确认两边段数一致，再用「编辑 → 粘贴为译文」放入译文，段落对应会当场记下。译文已经直接粘进去的，请先在译文栏全选并剪切，再点「编辑 → 粘贴为译文」；不清空就再粘一次相同内容，对应不会记下。之后如果删掉或调换原文段落，译文里对应的段落需要自己删掉或移动。
+          - 以下 4 类情况程序仍无法仅凭段数判断，请粘贴或打开后先核对：打开前单侧已调换段落顺序；译文多出独立标题的同时又少了一段导致两边段数巧合一致；先拆分或合并了译文段落，又增删其他段落使段数重新一致；同一缺口两侧同时各做了增删或拆分。
+          - 约 1 万段的极长稿停下打字后约 0.3 秒，界面偶尔仍会有一次超过 50 ms 的短暂停顿，主要是停键后自动运行的一致性检查，稿件段数越多耗时越长。【待补：Windows 真机实测万段粘贴首次配对与打字数字，待测完后据实填写或删去】。
           - 选中一整行译文并一次性替换成「空行＋新文字」时，新文字仍可能归到相邻的原段落里（下一段仍会被当作未译）。如果要写给下一段，请先删掉该行，再换行留空后输入新文字。
           - 同时开着 0.26.0 及更早版本的窗口时，它的草稿也会列在恢复提示里，请先关闭旧版窗口再恢复或丢弃。退回 0.26.0 时看不到 0.27.0 及之后版本留下的恢复草稿；草稿文件仍在，换回新版能恢复。
           - `.wuwaterm` v8 稿件在 Windows 0.26.0 及更早、网页 0.22.0 及更早打不开（网页 0.23.0／0.24.0 能打开正文但读不出翻译进度）。需要给旧版打开时，请点「文件 → 另存兼容副本」。
 
           ### 升级
 
-          保存稿件并退出，解压到新目录后运行 `WuwaTerm.exe`（应用内「设置 → 本地词库与 Core → 检查更新」只用于单独更新 Core，不更新桌面端整包）。原有设置、稿件、个人术语、翻译记忆和本地词库会保留；0.27.0 保存的 v8 稿件、恢复草稿以及 v1–v7 旧稿件均可直接打开。
+          **重要提醒（未回答缺段提问的稿件）**：在本版（0.29.0）或网页 0.26.0 中保存的 `.wuwaterm` v8 稿件，如果里面有尚未回答的缺段提问，拿到旧版 Windows（0.28.0 及更早）打开会按旧逻辑直接从头按顺序配对，可能把译文配错段。跨端互通这类稿件前，请先升级到 Windows 0.29.0 与网页 0.26.0，或在保存前先回答顶部提示条。
 
-          首次启动时，已有 4.0 词库会提示「官方词库有补充内容」，仍用 3.8 词库会提示「官方词库 4.0.0 可用」。两种都点「更新本地词库」更新一次即可，更新期间原有词库照常查词。曾在 0.27.0 里单独安装过 Core 0.41.0 的用户会自动直接使用内置 0.41.0；若仍选着更旧的独立 Core，请在「设置 → 本地词库与 Core」点「恢复内置」并重启。匹配规则升到 v19，以前保存过术语检查结果的长稿会显示「已保存，待确认」，点「检查译文」后会重新检查并保留完成标记。远程模式连接与查词需要 Core 0.32.0 或更高版本，翻译需要 Core 0.39.0 或更高版本。
+          保存稿件并退出，解压到新目录后运行 `WuwaTerm.exe`（应用内「设置 → 本地词库与 Core → 检查更新」只用于单独更新 Core，不更新桌面端整包）。原有设置、稿件（`.wuwaterm` v1–v8）、恢复草稿、个人术语、翻译记忆和本地词库会保留。曾在旧版里单独安装过更旧独立 Core 的用户，请在「设置 → 本地词库与 Core」点「恢复内置」并重启。【待补：核对 Core 0.42.0 是否涉及词库更新、匹配规则版本变化及远程模式最低版本要求】。
 
           首次使用可在「查词」页点击「下载并准备词库」，无需模型密钥。支持 `.wuwaterm` v1–v8。
 
@@ -148,23 +148,25 @@ jobs:
 
           ### What's Changed (English)
 
-          - **Faster typing and autosave on very long manuscripts:** Tested on a 10,000-paragraph manuscript side-by-side with 0.27.0 on the same Windows PC while autosave was writing: typing pause dropped from 47.7 ms to 3.0 ms median (90% within 31.6 ms vs 166.3 ms in 0.27.0; 1 of 66 writes paused 277 ms, next highest 71 ms), and backspace dropped from 38.5 ms to 2.0 ms median (90% within 13.2 ms vs 207.5 ms; max 302 ms down to 75 ms). Killing the app mid-write keeps the previous complete recovery draft intact for the next start.
-          - **Bundled Core upgraded from 0.39.0 to 0.41.0 (includes 0.40.0 + 0.41.0):** Contiguous natural paragraphs in long documents are translated in a single streaming batch (up to ~11,000 source characters per batch), streaming draft previews continue smoothly across segment boundaries without pausing, and document preparation is faster. Drafts stay read-only and are never saved; pausing or disconnecting keeps verified segments so clicking 「继续翻译」 (Continue) resumes the rest.
-          - **Complete local knowledge base and cleaner matching:** The new Core downloads all tables needed by the local knowledge base (adding character pronouns, voice-actor filtering, and more Traditional Chinese names, ~2.2 MB extra), drops 12 internal game-editor labels mistakenly treated as official names, adds permanent endgame mode terms, and matches Traditional Chinese text against Simplified official phrases with fewer false positives. When local data needs this supplement, a top banner offers a one-click update while lookup stays usable.
-          - **Keep translating across live source edits:** Editing source text (or undoing/redoing your own edit) during a whole-manuscript translation no longer stops the run: unaffected segments keep landing, and machine-translated paragraphs whose source changed are retranslated automatically. Translations you edited, filled from translation memory, or opened from older files (including those saved by Web 0.23.0/0.24.0) are never overwritten; you only get a notice. To retranslate them, select the source text and choose 「翻译选区」 (Translate selection) from the right-click menu, or delete the translation and click 「继续翻译」 (Continue). The run still stops, keeping what has landed, if you change direction, revoke consent, turn off 「翻译和检查时沿用前面段落的译名和你的处理」 (Reuse earlier renderings and your decisions), undo a landed segment, edit source during a single-segment/selection retranslation, or if two requests in a row land nothing because of edits. Clearing the source mid-run no longer reports a false completion status.
-          - **Quick-transfer ownership:** Transferring an untouched completed quick translation to a manuscript now keeps machine ownership so later source edits can auto-retranslate on 「继续翻译」 (Continue).
+          - **Editing source after pasting a translation no longer shifts paragraphs:** After pasting a translation into the target pane (directly or via 「编辑 → 粘贴为译文」 (Edit → Paste as translation)), if both sides have the same number of paragraphs, inserting, deleting, splitting, or reordering source paragraphs keeps existing translations paired with their original paragraphs so newly added paragraphs wait to be translated instead of shifting every paragraph below.
+          - **Ask before translating when a translation has fewer paragraphs:** When a pasted translation or an older file has fewer paragraphs than the source, a top banner asks which paragraphs are missing before anything is paired or sent (default action: 「从第 N 段继续翻译」 (Continue from paragraph N); choose 「缺的不是最后几段」 (Missing paragraphs are not at the end) to pick where the gap starts and how many paragraphs it spans). Until you answer from the banner, clicking 「翻译」 (Translate) only focuses the banner and sends no request; your answer and the resulting translation undo together.
+          - **Clearer mismatch notices:** When paragraph counts only match after deletions or merges, a notice asks you to verify the order; leftover translations whose source was deleted are flagged as paragraph-count mismatches instead of standing in for later paragraphs.
+          - **Bundled Core 0.42.0 and local Web 0.26.0:** [TODO: fill in user-visible changes once `v0.42.0` and `web-v0.26.0` are tagged—do not guess SHAs or changes].
+          - **Consistent option name:** The entity-profiles dialog now refers to 「翻译和检查时沿用前面段落的译名和你的处理」 (Reuse earlier renderings and your decisions) by its current label.
 
           ### Known Limitations (English)
 
-          - On a ~10,000-paragraph manuscript, a brief UI pause over 50 ms (up to ~100 ms in testing, vs 212 ms in 0.27.0) can still occur ~0.3 s after typing stops, mainly from the automatic consistency check (scales with paragraph count). Pasting all 10,000 paragraphs takes ~0.25–0.44 s.
-          - If you paste an existing translation directly into the target pane, then insert, delete, split, or reorder paragraphs at the start or middle of the source before clicking translate, translations may shift to the wrong paragraphs and some new paragraphs may be skipped without notice (also in 0.27.0; planned for the next release). To avoid this, before editing the source, make sure both sides have the same number of paragraphs and put the translation in via 「编辑 → 粘贴为译文」 (Edit → Paste as translation), which records the paragraph pairing right away. If you already pasted it directly, select all and cut it from the target pane first, then use 「编辑 → 粘贴为译文」; pasting the same text again without clearing it records nothing. If you later delete or reorder source paragraphs, delete or move the matching translations yourself.
+          - Four edge cases still cannot be distinguished from paragraph counts alone—please review after opening or pasting: paragraphs reordered on one side before opening; a translation with an extra heading and a missing paragraph whose counts match by chance; translation paragraphs split/joined and then others added/removed until counts match; edits on both sides of the same gap.
+          - On a ~10,000-paragraph manuscript, a brief UI pause over 50 ms can still occur ~0.3 s after typing stops, mainly from the automatic consistency check (scales with paragraph count). [TODO: add real-Windows 10k first-pairing / typing figures once measured, or remove].
           - Replacing a whole translated line in one step with a blank line plus new text may attach the new text to the adjacent paragraph; delete the line first, then add a blank line and type.
           - While a 0.26.0 or older window is open, its recovery draft also appears in the recovery prompt; close the older window first. Rolling back to 0.26.0 hides 0.27.0+ recovery drafts (files stay on disk and return when switching back).
           - `.wuwaterm` v8 manuscripts cannot be opened by Windows 0.26.0 or earlier, or Web 0.22.0 or earlier (Web 0.23.0/0.24.0 open the text without translation progress). Use 「文件 → 另存兼容副本」 (File → Save compatible copy) for older clients.
 
           ### Upgrade (English)
 
-          Save open manuscripts, quit, extract to a new directory, and run `WuwaTerm.exe` (in-app 「检查更新」 (Check for updates) under 「设置 → 本地词库与 Core」 (Settings → Local Dictionary & Core) updates standalone Core only, not the desktop bundle). Existing settings, manuscripts (`.wuwaterm` v1–v8), recovery drafts, personal terms, translation memory, and local data are preserved. On first start, a 4.0 dictionary shows a supplemental-data banner and a 3.8 dictionary shows that 4.0.0 is available; click 「更新本地词库」 (Update local dictionary) once in either case. Lookup stays available during the update. If you installed an older standalone Core in 0.27.0, click 「恢复内置」 (Restore built-in) and restart (standalone 0.41.0 switches automatically to built-in 0.41.0). Matching rules advanced to v19, so saved term checks re-check on the next 「检查译文」 (Check translation) while keeping completion marks. Remote mode requires Core 0.32.0+ for lookup and 0.39.0+ for translation.
+          **Important (unanswered missing-paragraph questions):** A `.wuwaterm` v8 manuscript saved in Windows 0.29.0 or Web 0.26.0 with an unanswered missing-paragraph question will be paired sequentially from the top if opened in Windows 0.28.0 or earlier, which can misalign translations. Upgrade both clients to Windows 0.29.0 / Web 0.26.0 before exchanging such files, or answer the banner before saving.
+
+          Save open manuscripts, quit, extract to a new directory, and run `WuwaTerm.exe` (in-app 「检查更新」 (Check for updates) under 「设置 → 本地词库与 Core」 (Settings → Local Dictionary & Core) updates standalone Core only, not the desktop bundle). Existing settings, manuscripts (`.wuwaterm` v1–v8), recovery drafts, personal terms, translation memory, and local data are preserved. If you installed an older standalone Core, click 「恢复内置」 (Restore built-in) and restart. [TODO: check Core 0.42.0 dictionary update, matching-rule version, and remote-mode requirements once released].
           NOTES
             printf '\n源码提交 `%s`\n' "$SOURCE"
           } > ../notes.md
