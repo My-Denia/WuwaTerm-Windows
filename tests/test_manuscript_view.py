@@ -3150,3 +3150,180 @@ def test_a_multi_edit_machine_write_keeps_the_untouched_confirmed_paragraph(qapp
              ("target", 0, len("Yanyang: A"), len("Yangyang: A"))]
     view._apply_edit({**view._draft_snapshot(), "target": after}, edits=edits)
     assert view._payload["paragraph_protection"] == [entry]
+
+
+def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(qapp) -> None:
+    """Jumping to an official term finding under the default 'unhandled' filter
+    maps business finding indices through the filter proxy, expands the filter
+    to 'all' for hidden confirmed findings, and refreshes the offered
+    replacement when a quiet re-check advances selection to another finding."""
+    client, view = _make_d2_multi_status_scenario(qapp)
+    try:
+        # Findings in source order: 0=今汐 (confirmed, hidden under unhandled),
+        # 1=红椿蕊 (needs_review), 2=椿 (confirmed_conflict), 3=椿 (verified), 4=声骸 (not_evaluated).
+        assert view.term_filter_combo.currentData() == "unhandled"
+        assert view.findings.count() == 4
+        assert not view.is_finding_visible(0)
+
+        # Visible findings under 'unhandled' must select the exact business finding, not offset by hidden row 0.
+        for term, expected_idx, expected_replacement in (
+            ("红椿蕊", 1, "Red Camellia"),
+            ("椿", 2, "Camellya"),
+            ("声骸", 4, ""),
+        ):
+            view._goto_official_term_finding(term)
+            qapp.processEvents()
+            assert view.term_filter_combo.currentData() == "unhandled"
+            assert view.current_finding_index() == expected_idx
+            assert view.finding_title.text() == term
+            assert view.replacement_edit.text() == expected_replacement
+            group_row = view.term_groups.row_at_proxy(view.term_groups.currentRow())
+            assert view._finding_index_for_group_row(group_row) == expected_idx
+
+        # Hidden confirmed finding ('今汐', index 0) must expand the filter to 'all' instead of landing on '红椿蕊'.
+        view._goto_official_term_finding("今汐")
+        qapp.processEvents()
+        assert view.term_filter_combo.currentData() == "all"
+        assert view.current_finding_index() == 0
+        assert view.finding_title.text() == "今汐"
+        assert view.replacement_edit.text() == "Jinhsi"
+        assert view.source_edit.selected_raw_text() == "今汐"
+        assert view.target_edit.selected_raw_text() == "Jinhsi"
+        group_row = view.term_groups.row_at_proxy(view.term_groups.currentRow())
+        assert view._finding_index_for_group_row(group_row) == 0
+
+        # Replacing the first unhandled finding and re-checking quietly advances
+        # selection to the next finding ('椿'); both direct Replace and F7 -> Replace
+        # must write '椿's own candidate ('Camellya'), never the previous 'Red Camellia'.
+        async def recheck(target_view: ManuscriptView) -> None:
+            target_view._start_review()
+            for _ in range(400):
+                tasks = [t for t in (target_view._task, target_view._semantic_task) if t is not None and not t.done()]
+                if not tasks:
+                    await asyncio.sleep(0)
+                    break
+                await asyncio.wait(tasks)
+            target_view._refresh_derived()
+            qapp.processEvents()
+
+        for press_f7 in (False, True):
+            c2, v2 = _make_d2_multi_status_scenario(qapp)
+            try:
+                v2._goto_official_term_finding("红椿蕊")
+                qapp.processEvents()
+                assert v2.replacement_edit.text() == "Red Camellia"
+                v2._replace_one()
+                assert "Red Camellia" in v2.target_edit.raw_text()
+                assert "Red Petal" not in v2.target_edit.raw_text()
+
+                asyncio.run(recheck(v2))
+                assert v2.finding_title.text() == "椿"
+                assert v2.replacement_edit.text() == "Camellya"
+                if press_f7:
+                    v2._step_term_problem(1)
+                    qapp.processEvents()
+                    assert v2.finding_title.text() == "椿"
+                    assert v2.replacement_edit.text() == "Camellya"
+
+                v2._replace_one()
+                raw = v2.target_edit.raw_text()
+                assert "Camelia" not in raw
+                assert raw.count("Red Camellia") == 1
+                assert raw.count("Camellya") == 2
+            finally:
+                v2.close()
+                asyncio.run(c2.aclose())
+
+        # Repro 1: when only '椿' remains unhandled, editing its paragraph and re-checking
+        # must preserve a manual replacement for the same finding instead of clearing/resetting it.
+        c3, v3 = _make_d2_multi_status_scenario(qapp)
+        try:
+            clean_src = v3._payload["source"].replace("，声骸微鸣", "")
+            clean_tgt = v3._payload["target"].replace("Red Petal", "Red Camellia")
+            v3._apply_edit({**v3._draft_snapshot(), "source": clean_src, "target": clean_tgt})
+            asyncio.run(recheck(v3))
+            assert v3.finding_title.text() == "椿"
+            assert v3.replacement_edit.text() == "Camellya"
+            v3.replacement_edit.setText("Manual Camellya")
+            edited_tgt = v3._payload["target"].replace("walked through the hall.", "walked through the quiet hall.")
+            v3._apply_edit({**v3._draft_snapshot(), "target": edited_tgt})
+            asyncio.run(recheck(v3))
+            assert v3.finding_title.text() == "椿"
+            assert v3.replacement_edit.text() == "Manual Camellya"
+        finally:
+            v3.close()
+            asyncio.run(c3.aclose())
+
+        # Repro 2: edit + recheck on '红椿蕊', switch to '椿', then recheck without editing ->
+        # list jumps back to '红椿蕊' and replacement_edit must switch back to 'Red Camellia'.
+        c4, v4 = _make_d2_multi_status_scenario(qapp)
+        try:
+            v4._goto_official_term_finding("红椿蕊")
+            qapp.processEvents()
+            assert v4.replacement_edit.text() == "Red Camellia"
+            edited_p0 = v4._payload["target"].replace("Prologue opens,", "Prologue now opens,")
+            v4._apply_edit({**v4._draft_snapshot(), "target": edited_p0})
+            asyncio.run(recheck(v4))
+            assert v4.finding_title.text() == "红椿蕊"
+            v4._goto_official_term_finding("椿")
+            qapp.processEvents()
+            assert v4.finding_title.text() == "椿"
+            assert v4.replacement_edit.text() == "Camellya"
+            asyncio.run(recheck(v4))
+            assert v4.finding_title.text() == "红椿蕊"
+            assert v4.replacement_edit.text() == "Red Camellia"
+            v4._replace_one()
+            raw4 = v4.target_edit.raw_text()
+            assert "Red Camellia" in raw4
+            assert "Red Petal" not in raw4
+            assert raw4.count("Camellya") == 1
+        finally:
+            v4.close()
+            asyncio.run(c4.aclose())
+
+        # Repro 3 (short doc): replacing a multi-candidate term ('今汐') with an equal-length
+        # multi-candidate term ('秧秧') at the same span must clear the manual replacement.
+        def short_report(src: str, tgt: str) -> dict:
+            term = "今汐" if src.startswith("今汐") else "秧秧"
+            cands = (
+                [
+                    {"candidate_id": "a" * 64, "zh": term, "en": "Jinhsi" if term == "今汐" else "Yangyang", "category": "resonator", "sources": []},
+                    {"candidate_id": "b" * 64, "zh": term, "en": "Jinxi" if term == "今汐" else "Yanyang", "category": "resonator", "sources": []},
+                ]
+            )
+            return {
+                "request_id": f"short-{term}",
+                "source_revision": "1" * 64,
+                "target_revision": "2" * 64,
+                "rule_version": "review-v2",
+                "matcher_revision": "a" * 64,
+                "dictionary": {"schema_version": "1", "source_commit": "b" * 40, "term_count": 2, "revision": "a" * 64},
+                "coverage": {"evaluated": 1, "not_evaluated": 0, "rules": ["term"]},
+                "findings": [{
+                    "id": f"0:2:{term}",
+                    "rule_id": "review.term_pair",
+                    "verdict": "needs_review",
+                    "source_span": {"start": 0, "end": 2, "text": term},
+                    "target_span": {"start": 0, "end": 6, "text": "Person"},
+                    "candidates": cands,
+                    "candidates_truncated": False,
+                }],
+                "truncated": False,
+            }
+
+        v5 = ManuscriptView(ApiClient(None))
+        try:
+            install(v5, "今汐走过。", "Person walked by.")
+            v5._show_term_report(short_report("今汐走过。", "Person walked by."))
+            assert v5.finding_title.text() == "今汐"
+            assert v5.replacement_edit.text() == ""
+            v5.replacement_edit.setText("My Jinhsi")
+            v5._apply_edit({**v5._draft_snapshot(), "source": "秧秧走过。"})
+            v5._show_term_report(short_report("秧秧走过。", "Person walked by."))
+            assert v5.finding_title.text() == "秧秧"
+            assert v5.replacement_edit.text() == ""
+        finally:
+            v5.close()
+    finally:
+        view.close()
+        asyncio.run(client.aclose())
