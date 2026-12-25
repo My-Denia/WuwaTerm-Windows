@@ -11,7 +11,9 @@ import copy
 import difflib
 import re
 import time
+from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from itertools import accumulate
 from typing import Any
 
@@ -44,19 +46,233 @@ from ..document_edits import (
 from ..manuscript import (
     MAX_V4_CHOICES,
     WorkfileError,
+    _paragraph_cuts,
     empty_workfile,
     protected_paragraph_ranges,
     recover_span,
     restore_paragraph_protection,
     sanitize_duplicate_choices,
 )
-from ..segmentation import SEGMENTATION_VERSION
+from ..segmentation import (
+    SEGMENTATION_VERSION,
+    STATUS_NEEDS_MANUAL_SPLIT,
+    STATUS_READY,
+    STATUS_UNPAIRED_TARGET,
+    STATUS_UNTRANSLATED,
+    Region,
+    SegmentPair,
+    _core,
+    pair_segments_with_gaps,
+)
 from .alignment_state import AlignmentState
 from .ownership import (
-    MANUAL, Document, _paired, plan, realign, replace_pair, translations_of, untranslated_spans,
+    _BLANK,
+    MANUAL,
+    Document,
+    _paired,
+    _paragraphs as ow_paragraphs,
+    plan,
+    realign,
+    replace_pair,
+    translations_of,
+    unpaired,
+    untranslated_spans,
 )
 from .ownership import edit as edit_ownership
 from .protection import carried_protection, confirm_protection, needs_protection, open_protection, same_protection
+
+
+_MEMORY_DIRECT_SCALAR_LIMIT = 30_000
+
+
+def _memory_pairs(doc: Document, alignments: Sequence[Mapping[str, Any]] | None) -> list[SegmentPair]:
+    """Each source paragraph (or line in single-newline text), or explicit alignment,
+    paired with the exact target text owned by it."""
+    source, target = doc.source, doc.target
+    if unpaired(doc):
+        cut = pair_segments_with_gaps(source, target, alignments=alignments)[0]
+        return [replace(p, status=STATUS_NEEDS_MANUAL_SPLIT) for p in cut]
+    spans = (
+        [(e["source"]["start"], e["source"]["end"]) for e in alignments if e.get("source")]
+        if alignments
+        else ow_paragraphs(source)
+    )
+    units = [_core(source, a, b) for a, b in spans]
+    held = translations_of(doc, units)
+    if None in held:  # paragraphs whose translation is one: together
+        joined: list[tuple[int, int]] = []
+        for i, unit in enumerate(units):
+            if i and held[i] is None and held[i - 1] is None:
+                joined[-1] = (joined[-1][0], unit[1])
+            else:
+                joined.append(unit)
+        units, held = joined, translations_of(doc, joined)
+    out: list[SegmentPair] = []
+    last = 0
+
+    def extra(at: int, end: int) -> None:  # translation of nothing here
+        x, y = _core(target, last, end)
+        if target[x:y].strip():
+            out.append(SegmentPair(len(out), STATUS_UNPAIRED_TARGET, False, Region(at, at, at, at), Region(x, y, x, y)))
+
+    for (a, b), found in zip(units, held):
+        if found:
+            extra(a, found[0])
+        x, y = found or (last, last)
+        status = STATUS_READY if found else STATUS_NEEDS_MANUAL_SPLIT if found is None else STATUS_UNTRANSLATED
+        out.append(SegmentPair(len(out), status, False, Region(a, b, a, b), Region(x, y, x, y)))
+        last = y
+    extra(len(source), len(target))
+    return out
+
+
+def _line_bounds(text: str, pos: int) -> tuple[int, int]:
+    """``[start, end)`` of the single line containing ``pos`` (without line breaks)."""
+    pos = max(0, min(pos, len(text)))
+    lo = max(text.rfind("\n", 0, pos), text.rfind("\r", 0, pos)) + 1
+    n = text.find("\n", pos)
+    r = text.find("\r", pos)
+    hi = min(i for i in (n, r, len(text)) if i >= 0)
+    return lo, hi
+
+
+def _local_unit_at(text: str, offset: int, has_blank: bool) -> tuple[int, int] | None:
+    """The non-blank paragraph (when ``has_blank``) or single line containing ``offset``
+    (or nearest non-blank neighbor if ``offset`` stands in blank space), in O(1)."""
+    length = len(text)
+    if not length:
+        return None
+    pos = max(0, min(offset, length))
+    if has_blank:
+        cuts = _paragraph_cuts(text)
+        idx = bisect_right(cuts, pos)
+        # If offset landed in trailing whitespace after the last paragraph, step back.
+        for candidate in (idx, idx - 1, idx + 1):
+            if 0 <= candidate <= len(cuts):
+                start = cuts[candidate - 1] if candidate > 0 else 0
+                end = cuts[candidate] if candidate < len(cuts) else length
+                cs, ce = _core(text, start, end)
+                if cs < ce:
+                    return cs, ce
+        return None
+    lo, hi = _line_bounds(text, pos)
+    cs, ce = _core(text, lo, hi)
+    if cs < ce:
+        return cs, ce
+    # Step backward then forward for nearest non-blank line.
+    scan = lo - 1
+    while scan >= 0:
+        a, b = _line_bounds(text, scan)
+        cs, ce = _core(text, a, b)
+        if cs < ce:
+            return cs, ce
+        scan = a - 1
+    scan = hi + 1
+    while scan < length:
+        a, b = _line_bounds(text, scan)
+        cs, ce = _core(text, a, b)
+        if cs < ce:
+            return cs, ce
+        scan = b + 1
+    return None
+
+
+def _neighbor_unit(text: str, edge: int, step: int, has_blank: bool) -> tuple[int, int] | None:
+    """Immediately preceding (``step=-1``) or following (``step=+1``) non-blank unit."""
+    length = len(text)
+    if has_blank:
+        cuts = _paragraph_cuts(text)
+        idx = bisect_right(cuts, edge) + step
+        if step < 0 and edge > 0 and idx == bisect_right(cuts, edge - 1):
+            idx -= 1
+        while 0 <= idx <= len(cuts):
+            start = cuts[idx - 1] if idx > 0 else 0
+            end = cuts[idx] if idx < len(cuts) else length
+            cs, ce = _core(text, start, end)
+            if cs < ce and (ce <= edge if step < 0 else cs >= edge):
+                return cs, ce
+            idx += step
+        return None
+    if step < 0:
+        scan = _line_bounds(text, edge)[0] - 1
+        while scan >= 0:
+            a, b = _line_bounds(text, scan)
+            cs, ce = _core(text, a, b)
+            if cs < ce:
+                return cs, ce
+            scan = a - 1
+        return None
+    scan = _line_bounds(text, edge)[1] + 1
+    while scan < length:
+        a, b = _line_bounds(text, scan)
+        cs, ce = _core(text, a, b)
+        if cs < ce:
+            return cs, ce
+        scan = b + 1
+    return None
+
+
+def _owners_at_target(doc: Document, offset: int) -> tuple | None:
+    """Owners of the non-blank target piece at (or adjacent to) ``offset``."""
+    pos = max(0, min(offset, len(doc.target)))
+    at = 0
+    best: tuple | None = None
+    for run in doc.tgt.runs:
+        end = at + run.size
+        if end < pos:
+            if run.keys:
+                for p in reversed(run.items):
+                    if p.text.strip():
+                        best = p.owners
+                        break
+            at = end
+            continue
+        p_pos = at
+        for p in run.items:
+            p_end = p_pos + len(p.text)
+            if p_pos <= pos <= p_end and p.text.strip():
+                return p.owners
+            if p_pos < pos and p.text.strip():
+                best = p.owners
+            elif p_pos >= pos and p.text.strip():
+                return best if best is not None else p.owners
+            p_pos = p_end
+        at = end
+    return best
+
+
+def _source_span_for_owners(doc: Document, owners: tuple) -> tuple[int, int] | None:
+    """Min..max source offsets holding any owner in ``owners``."""
+    wanted = frozenset(owners)
+    lo: int | None = None
+    hi = 0
+    at = 0
+    for run in doc.src.runs:
+        end = at + run.size
+        if not run.keys.isdisjoint(wanted):
+            p_pos = at
+            for p in run.items:
+                p_end = p_pos + len(p.text)
+                if p.owners and not wanted.isdisjoint(p.owners) and p.text.strip():
+                    if lo is None:
+                        lo = p_pos
+                    hi = p_end
+                p_pos = p_end
+        at = end
+    return None if lo is None else (lo, hi)
+
+
+def _pair_at_offset(pairs: Sequence[SegmentPair], side: str, offset: int) -> int:
+    """Index of the pair containing ``offset`` on ``side``, or nearest neighbor."""
+    pos = max(0, offset)
+    for i, pair in enumerate(pairs):
+        region = getattr(pair, side)
+        if region.start <= pos <= region.end:
+            return i
+    for i, pair in enumerate(pairs):
+        if getattr(pair, side).end >= pos:
+            return i
+    return len(pairs) - 1
 
 
 def _approved_translation(value: Mapping[str, Any]) -> list[tuple[int, int]]:
@@ -256,6 +472,7 @@ class DocumentEditStore:
         self.clock: Callable[[], float] = clock or (lambda: time.monotonic() * 1000.0)
 
         self._payload: dict[str, Any] = empty_workfile()
+        self._memory: tuple[Document, Any, list[SegmentPair]] | None = None
         self.protecting: Callable[[], bool] = lambda: False
         self._preloaded: tuple[Document, bool] | None = None
         self.ownership: Document = ownership_of(self._payload)
@@ -472,6 +689,98 @@ class DocumentEditStore:
         serial = self._record_step(self.draft_snapshot(), None)
         self.ownership, self._typing, self._composition = paired, None, None
         return serial
+
+    def memory_pairs(self) -> list[SegmentPair]:
+        """Each source paragraph (or line), or explicit alignment, with the text
+        that translates it. ``ready`` only where the pair is exact."""
+        doc, alignments = self.ownership, self.payload.get("alignments") or None
+        if self._memory is None or self._memory[0] is not doc or self._memory[1] != alignments:
+            self._memory = doc, alignments, _memory_pairs(doc, alignments)
+        return self._memory[2]
+
+    def active_memory_context(
+        self, side: str, offset: int,
+    ) -> tuple[SegmentPair, str | None, str | None] | None:
+        """The active memory pair at ``(side, offset)`` and its source neighbours
+        ``(prev_source, next_source)``. On large unaligned manuscripts, resolves
+        only the unit at the caret via ``translations_of`` instead of scanning
+        every paragraph."""
+        doc, alignments = self.ownership, self.payload.get("alignments") or None
+        source, target = doc.source, doc.target
+        if not source.strip() and not target.strip():
+            return None
+        cached = self._memory is not None and self._memory[0] is doc and self._memory[1] == alignments
+        if cached or alignments or unpaired(doc) or len(source) <= _MEMORY_DIRECT_SCALAR_LIMIT:
+            pairs = self.memory_pairs()
+            if not pairs:
+                return None
+            idx = _pair_at_offset(pairs, side, offset)
+            pair = pairs[idx]
+            prev_s = source[pairs[idx - 1].source.core_start:pairs[idx - 1].source.core_end] if idx > 0 else None
+            next_s = (source[pairs[idx + 1].source.core_start:pairs[idx + 1].source.core_end]
+                      if idx + 1 < len(pairs) else None)
+            return pair, prev_s, next_s
+
+        has_blank = bool(_BLANK.search(source))
+        if side == "source":
+            unit = _local_unit_at(source, offset, has_blank)
+            if unit is None:
+                return None
+            a, b = unit
+        else:
+            owners = _owners_at_target(doc, offset)
+            if not owners:
+                t_unit = _local_unit_at(target, offset, bool(_BLANK.search(target)))
+                if t_unit is None:
+                    return None
+                tx, ty = t_unit
+                pair = SegmentPair(0, STATUS_UNPAIRED_TARGET, False, Region(0, 0, 0, 0), Region(tx, ty, tx, ty))
+                return pair, None, None
+            src_span = _source_span_for_owners(doc, owners)
+            if src_span is None:
+                t_unit = _local_unit_at(target, offset, bool(_BLANK.search(target)))
+                if t_unit is None:
+                    return None
+                tx, ty = t_unit
+                pair = SegmentPair(0, STATUS_UNPAIRED_TARGET, False, Region(0, 0, 0, 0), Region(tx, ty, tx, ty))
+                return pair, None, None
+            first = _local_unit_at(source, src_span[0], has_blank)
+            last = _local_unit_at(source, max(src_span[0], src_span[1] - 1), has_blank)
+            if first is None or last is None:
+                return None
+            a, b = first[0], last[1]
+
+        found = translations_of(doc, [(a, b)])[0]
+        if found is None:
+            # Join contiguous paragraphs sharing one translation, matching _memory_pairs.
+            while True:
+                prev_u = _neighbor_unit(source, a, -1, has_blank)
+                if prev_u is None or translations_of(doc, [prev_u])[0] is not None:
+                    break
+                a = prev_u[0]
+            while True:
+                next_u = _neighbor_unit(source, b, 1, has_blank)
+                if next_u is None or translations_of(doc, [next_u])[0] is not None:
+                    break
+                b = next_u[1]
+            found = translations_of(doc, [(a, b)])[0]
+
+        idx = bisect_right(_paragraph_cuts(source), a) if has_blank else source.count("\n", 0, a)
+        if found:
+            x, y = found
+            status = STATUS_READY
+        elif found is None:
+            x, y = 0, 0
+            status = STATUS_NEEDS_MANUAL_SPLIT
+        else:
+            x, y = 0, 0
+            status = STATUS_UNTRANSLATED
+        pair = SegmentPair(idx, status, False, Region(a, b, a, b), Region(x, y, x, y))
+        prev_u = _neighbor_unit(source, a, -1, has_blank)
+        next_u = _neighbor_unit(source, b, 1, has_blank)
+        prev_s = source[prev_u[0]:prev_u[1]] if prev_u is not None else None
+        next_s = source[next_u[0]:next_u[1]] if next_u is not None else None
+        return pair, prev_s, next_s
 
     def confirm(
         self,

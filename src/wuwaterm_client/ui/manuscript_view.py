@@ -4073,7 +4073,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _confirm_retranslate_protected(self, count: int) -> bool:
         box = QMessageBox(self)
         box.setWindowTitle(strings.MANUSCRIPT_RETRANSLATE_PROTECTED_TITLE)
-        box.setText(strings.MANUSCRIPT_RETRANSLATE_PROTECTED_QUESTION.format(count=count))
+        box.setText(
+            strings.MANUSCRIPT_RETRANSLATE_PROTECTED_QUESTION.format(count=count)
+            if count > 0
+            else strings.MANUSCRIPT_RETRANSLATE_HAND_QUESTION
+        )
         box.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
         box.button(QMessageBox.StandardButton.Ok).setText(strings.MANUSCRIPT_RETRANSLATE_PROTECTED_YES)
         box.button(QMessageBox.StandardButton.Cancel).setText(strings.CANCEL_BUTTON)
@@ -5648,17 +5652,28 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """Paragraph/alignment-granularity pairs for TM lookup, reuse and confirmation."""
         return self._controller.memory_pairs()
 
-    def _active_segment_pair(self):
-        """The segment the memory is read for: the selected row when aligned 1:1
-        with the segment list, else the paragraph/alignment pair at the caret."""
-        pairs = self._memory_pairs()
-        if not pairs:
-            return None
-        pair = self._current_segment()
-        if pair is not None and len(pairs) == len(self._current_pairs()):
-            return pairs[pair.index]
+    def _active_memory_triple(self):
+        """``(pair, prev_source, next_source)`` for the selected row when it
+        matches a memory pair exactly, else the pair at the caret."""
+        row = self._current_segment()
+        if row is not None:
+            found = self._controller.active_memory_context("source", row.source.core_start)
+            if found is not None:
+                pair = found[0]
+                if all(
+                    (getattr(pair, side).core_start, getattr(pair, side).core_end)
+                    == (getattr(row, side).core_start, getattr(row, side).core_end)
+                    for side in ("source", "target")
+                ):
+                    return found
         side = self._caret_side
-        return pairs[self._pair_index_at(pairs, side, self._caret_offset(side))]
+        return self._controller.active_memory_context(side, self._caret_offset(side))
+
+    def _active_segment_pair(self):
+        """The segment the memory is read for: the selected row where it is one
+        of these pairs, else the pair at the caret."""
+        found = self._active_memory_triple()
+        return None if found is None else found[0]
 
     @staticmethod
     def _memory_text(text: str) -> str | None:
@@ -5671,34 +5686,41 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """
         return text if text.strip() and len(text) <= tm.SOURCE_SCALARS[1] else None
 
-    def _active_segment_context(self, pair=None) -> ActiveSegment | None:
+    def _active_segment_context(self, pair=None, *, neighbours: tuple[str | None, str | None] | None = None) -> ActiveSegment | None:
         """The active segment's texts and neighbours, as the memory wants them."""
         if pair is None:
-            pair = self._active_segment_pair()
-        if pair is None:
-            return None
-        pairs = self._memory_pairs()
+            triple = self._active_memory_triple()
+            if triple is None:
+                return None
+            pair, prev_raw, next_raw = triple
+        elif neighbours is not None:
+            prev_raw, next_raw = neighbours
+        else:
+            pairs = self._memory_pairs()
+            index = pair.index
+            source_all = self._payload["source"]
+            prev_raw = (
+                source_all[pairs[index - 1].source.core_start:pairs[index - 1].source.core_end]
+                if 0 <= index - 1 < len(pairs) else None
+            )
+            next_raw = (
+                source_all[pairs[index + 1].source.core_start:pairs[index + 1].source.core_end]
+                if 0 <= index + 1 < len(pairs) else None
+            )
         source, target = self._payload["source"], self._payload["target"]
-        index = pair.index
 
-        def core(text: str, region) -> str:
-            return text[region.core_start:region.core_end]
-
-        def neighbour(position: int) -> tuple[str | None, bool]:
-            if not 0 <= position < len(pairs):
-                return None, False
-            text = core(source, pairs[position].source)
-            if not text.strip():
+        def neighbour(text: str | None) -> tuple[str | None, bool]:
+            if not text or not text.strip():
                 return None, False
             if len(text) > tm.SOURCE_SCALARS[1]:
                 return None, True
             return text, False
 
-        prev_text, prev_unhashable = neighbour(index - 1)
-        next_text, next_unhashable = neighbour(index + 1)
+        prev_text, prev_unhashable = neighbour(prev_raw)
+        next_text, next_unhashable = neighbour(next_raw)
         return ActiveSegment(
-            source=core(source, pair.source),
-            target=core(target, pair.target),
+            source=source[pair.source.core_start:pair.source.core_end],
+            target=target[pair.target.core_start:pair.target.core_end],
             direction=self._payload["direction"],
             prev_source=prev_text,
             next_source=next_text,
@@ -5746,7 +5768,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(problem)
             return
         pair = self._active_segment_pair()
-        if pair is None:
+        if pair is None or pair.status == STATUS_NEEDS_MANUAL_SPLIT and pair.target.core_start == pair.target.core_end:
             self.status_label.setText(strings.TM_PANEL_APPLY_NO_SEGMENT)
             return
         text = match.entry.target_text
@@ -5779,8 +5801,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         value["alignments"] = remap.alignments
         self._controller.edits.landing = self._controller.edits.adoption(
             raw, changed, [edit], [(start, edit[2], text, pair.source.core_start, pair.source.core_end)])
+        src_core = self._payload["source"][pair.source.core_start:pair.source.core_end]
         self._apply_edit(value, edits=[edit], remap=remap)
-        self._capture_tm_promote_baselines({pair.index})
+        if src_core.strip():
+            self._tm_promote_baselines = {
+                key: val for key, val in self._tm_promote_baselines.items() if key[0] != pair.index
+            }
+            self._tm_promote_baselines[(pair.index, src_core)] = text
         if match.needs_recheck:
             self.status_label.setText(strings.TM_PANEL_APPLIED_RECHECK.format(
                 reasons="、".join(stale_labels(match.stale_reasons))))
@@ -5807,17 +5834,45 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self._caret_timer.isActive():
             self._caret_timer.stop()
             self._follow_caret()
-        pair = self._active_segment_pair()
-        active = self._active_segment_context(pair)
+        triple = self._active_memory_triple()
+        pair = None if triple is None else triple[0]
+        active = None if triple is None else self._active_segment_context(pair, neighbours=(triple[1], triple[2]))
         if pair is None or active is None:
             self.status_label.setText(strings.TM_PANEL_CONFIRM_NO_SEGMENT)
             return
         if not active.source.strip() or not active.target.strip():
             self.status_label.setText(strings.TM_PANEL_CONFIRM_EMPTY)
             return
-        if len(active.source) > tm.SOURCE_SCALARS[1]:
-            self.status_label.setText(strings.TM_PANEL_CONFIRM_TOO_LONG.format(
-                length=len(active.source), max=tm.SOURCE_SCALARS[1]))
+        exact = pair.status == STATUS_READY
+
+        def apply_confirmed_protection() -> None:
+            if not exact:
+                return
+            if self._controller.confirm_protection(
+                [(pair.target.core_start, pair.target.core_end, active.source)],
+                active.direction,
+                view_state=self._editor_state(),
+            ):
+                if self._consistency_scan.issues or self._active_consistency_preview is not None:
+                    self._refresh_consistency_lqa(schedule_lookup=False)
+                else:
+                    self._consistency_lqa_dirty = True
+                self._schedule_recovery_save()
+                self._update_controls()
+                self.workbenchStatusChanged.emit()
+
+        too_long = (
+            len(active.source) > tm.SOURCE_SCALARS[1]
+            or len(active.target) > tm.TARGET_SCALARS[1]
+        )
+        if too_long:
+            apply_confirmed_protection()
+            self._refresh_tm_panel()
+            if exact:
+                self.status_label.setText(strings.TM_PANEL_CONFIRMED_PROTECTED_ONLY.format(max=tm.SOURCE_SCALARS[1]))
+            else:
+                self.status_label.setText(strings.TM_PANEL_CONFIRM_TOO_LONG.format(
+                    length=max(len(active.source), len(active.target)), max=tm.SOURCE_SCALARS[1]))
             return
         prev_source = None if (active.prev_unhashable or active.next_unhashable) else active.prev_source
         next_source = None if (active.prev_unhashable or active.next_unhashable) else active.next_source
@@ -5836,17 +5891,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(strings.TM_PANEL_CONFIRM_FAILED.format(reason=tm_refusal_text(error)))
             self._refresh_tm_panel()
             return
-        if self._controller.confirm_protection(
-            [(pair.target.core_start, pair.target.core_end, active.source)],
-            active.direction,
-            view_state=self._editor_state(),
-        ):
-            self._refresh_consistency_lqa(schedule_lookup=False)
-            self._schedule_recovery_save()
-            self._update_controls()
-            self.workbenchStatusChanged.emit()
+        apply_confirmed_protection()
         self._refresh_tm_panel()
-        self.status_label.setText(strings.TM_PANEL_CONFIRMED.format(count=entry.use_count))
+        self.status_label.setText(strings.TM_PANEL_CONFIRMED.format(count=entry.use_count)
+                                  + ("" if exact else strings.TM_PANEL_CONFIRMED_UNPROTECTED))
         self._offer_term_promotion(active)
 
     # -- one-click promotion of a confirmed edit into the personal termbase ----
