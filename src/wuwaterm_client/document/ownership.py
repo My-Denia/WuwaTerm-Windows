@@ -1530,6 +1530,7 @@ def release() -> None:
     global _pressed
     _pressed = None
     _lines_cache.clear()
+    _paragraphs.cache_clear()
 
 
 def _sound(doc, exact, missing, request):
