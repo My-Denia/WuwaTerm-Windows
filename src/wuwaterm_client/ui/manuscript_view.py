@@ -334,7 +334,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._segment_status_cache: dict[int, tuple[Any, str]] = {}
         self._segment_status_refs: tuple | None = None
         self._segment_status_vals: tuple | None = None
-        self._char_counts_cache: tuple[str, str, int, int] | None = None
+        self._side_char_counts: dict[str, tuple[str, int] | None] = {"source": None, "target": None}
+        self._consistency_lqa_dirty: bool = False
+        self._structure_dirty: bool = False
         # Pairing a long manuscript is not free; typing never waits for it.
         self._derived_timer = QTimer(self)
         self._derived_timer.setSingleShot(True)
@@ -1078,6 +1080,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 self.l1_list.clear()
                 self.l1_list.hide()
             return
+        if (
+            hasattr(self, "inspector")
+            and self.inspector.isHidden()
+            and not self._covered_count
+            and not state.results
+        ):
+            self._structure_dirty = True
+            return
+        self._structure_dirty = False
         unavailable = controller.structure_known_unavailable()
         lines: list[str] = []
         items, batches, skipped = controller.structure_plan()
@@ -1498,24 +1509,46 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             "dictionary": dictionary,
         }
 
+    @staticmethod
+    def _non_ws_count(text: str) -> int:
+        return sum(len(word) for word in text.split())
+
+    def _update_char_count_for_edit(
+        self,
+        side: str,
+        old_text: str,
+        new_text: str,
+        edit: tuple[int, int, int] | None,
+    ) -> None:
+        if edit is None:
+            return
+        cached = self._side_char_counts.get(side)
+        if cached is None or cached[0] is not old_text:
+            return
+        start, old_end, added = edit
+        if not (0 <= start <= old_end <= len(old_text) and start + added <= len(new_text)):
+            return
+        delta = self._non_ws_count(new_text[start:start + added]) - self._non_ws_count(old_text[start:old_end])
+        self._side_char_counts[side] = (new_text, cached[1] + delta)
+
     def _char_counts(self) -> tuple[int, int]:
         """Non-whitespace scalar counts of both sides.
 
-        Both the status bar and its dictionary label ask for the summary, so this
-        ran several times per keystroke, and each time it copied the whole
-        document to delete the whitespace and measure what was left. ``str.split``
-        runs the same Unicode whitespace split as the ``\\s+`` pattern and is an
-        order of magnitude cheaper on a megabyte. The counts are kept while the
-        two side texts are the same objects, which is what the payload holds
-        between edits.
+        Each side is cached independently by string object identity and updated
+        in O(|edit|) on keystrokes via the exact splice delta; any full text
+        replacement falls back to ``str.split`` on that side only.
         """
-        source, target = self._payload["source"], self._payload["target"]
-        cached = self._char_counts_cache
-        if cached is not None and cached[0] is source and cached[1] is target:
-            return cached[2], cached[3]
-        counts = (sum(len(word) for word in source.split()), sum(len(word) for word in target.split()))
-        self._char_counts_cache = (source, target, counts[0], counts[1])
-        return counts
+        counts = []
+        for side in ("source", "target"):
+            text = self._payload[side]
+            cached = self._side_char_counts.get(side)
+            if cached is not None and cached[0] is text:
+                counts.append(cached[1])
+            else:
+                count = self._non_ws_count(text)
+                self._side_char_counts[side] = (text, count)
+                counts.append(count)
+        return counts[0], counts[1]
 
     # -- semantic review: derived state --------------------------------------
     def _decisions(self) -> list[dict]:
@@ -2548,6 +2581,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.inspector.setVisible(False if compact else self._inspector_requested)
             self.inspector_button.setText("" if compact else strings.MANUSCRIPT_RESOURCES)
             self._update_inspector_button()
+            if not self.inspector.isHidden():
+                self._flush_deferred_inspector_refresh()
 
     def _toggle_inspector(self) -> None:
         self.set_inspector_visible(self.inspector.isHidden())
@@ -2557,7 +2592,19 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.inspector.setVisible(self._inspector_requested)
         if self._inspector_requested:
             self.work_splitter.setSizes([max(1, self.width() - 300), 300])
+            self._flush_deferred_inspector_refresh()
         self._update_inspector_button()
+
+    def _flush_deferred_inspector_refresh(self) -> None:
+        """Compute deferred inspector-only cards once the sidebar becomes visible."""
+        if not hasattr(self, "inspector") or self.inspector.isHidden():
+            return
+        if self._structure_dirty:
+            if self._cached_pairs() is None:
+                self._current_pairs()
+            self._render_structure()
+        if self._consistency_lqa_dirty:
+            self._refresh_consistency_lqa()
 
     def _update_inspector_button(self) -> None:
         showing = not self.inspector.isHidden()
@@ -3752,9 +3799,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 self._update_controls()
             return
         for side, editor in (("source", self.source_edit), ("target", self.target_edit)):
-            if texts[side] == self._payload[side]:
+            old_text = self._payload[side]
+            if texts[side] == old_text:
                 continue
             reported = tuple(edit[1:]) if edit is not None and edit[0] == side else None
+            self._update_char_count_for_edit(side, old_text, texts[side], reported)
             view_state = self._editor_state()
             if reported is not None and editor.last_edit_view is not None:
                 view_state[side] = editor.last_edit_view
@@ -4622,9 +4671,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         *,
         official: clqa.OfficialTermIndex | None = None,
         schedule_lookup: bool = True,
+        force: bool = False,
     ) -> None:
         if not hasattr(self, "consistency_card"):
             return
+        if not force and hasattr(self, "inspector") and self.inspector.isHidden():
+            self._consistency_scan = clqa.EMPTY_CONSISTENCY_SCAN
+            self._consistency_lqa_dirty = True
+            return
+        self._consistency_lqa_dirty = False
         personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
         if official is None:
             official = self._collect_official_terms(personal_entries, schedule=schedule_lookup)
@@ -4802,7 +4857,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if text not in bucket:
                 bucket.append(text)
 
-        self._refresh_consistency_lqa(schedule_lookup=False)
+        self._refresh_consistency_lqa(schedule_lookup=False, force=True)
         scan = self._consistency_scan
         for issue in scan.issues:
             if isinstance(issue, clqa.SourceInconsistencyIssue):
@@ -4995,7 +5050,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if request.expected_snapshot is not None and request.expected_snapshot != current_snapshot:
             feedback = strings.MANUSCRIPT_CONSISTENCY_STALE
             self._consistency_feedback = feedback
-            self._refresh_consistency_lqa(schedule_lookup=False)
+            self._refresh_consistency_lqa(schedule_lookup=False, force=True)
             self.status_label.setText(feedback)
             return None
         personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
@@ -5055,7 +5110,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if entry.get("direction") != direction or direction not in ("en", "zh"):
             feedback = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_DIRECTION_MISMATCH
             self._consistency_feedback = feedback
-            self._refresh_consistency_lqa(schedule_lookup=False)
+            self._refresh_consistency_lqa(schedule_lookup=False, force=True)
             self.status_label.setText(feedback)
             return None
         source = str(entry.get("source") or "").strip()
@@ -5185,7 +5240,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                     skipped=result.skipped,
                 )
             self._consistency_feedback = feedback
-            self._refresh_consistency_lqa(official=official, schedule_lookup=False)
+            self._refresh_consistency_lqa(official=official, schedule_lookup=False, force=True)
             self.status_label.setText(feedback)
             return
 
