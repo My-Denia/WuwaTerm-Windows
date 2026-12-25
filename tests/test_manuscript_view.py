@@ -3399,37 +3399,42 @@ def test_unify_find_replace_and_direction_toggle_preserve_protection_semantics(q
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
 
-    # Whole-target paste_as over a machine-translated draft keeps untouched lines
-    # unprotected and protects only newly edited lines; old v6 files keep listed
-    # protection across both paste_as and import_files without locking imported new lines.
+
+def test_whole_target_paste_and_import_carry_line_protection(qapp, tmp_path: Path) -> None:
+    """Whole-target paste_as over a machine-translated draft keeps untouched lines
+    unprotected and protects only newly edited lines; old v6 files keep listed
+    protection across both paste_as and import_files without locking imported new lines."""
     from wuwaterm_client.document.protection import paragraph_protection_of
-    view2 = ManuscriptView(ApiClient(None))
+
+    src = "秧秧：第一句。\n\n秧秧：第二句。\n\n秧秧：第三句。"
+    tgt = "Yangyang: First.\n\nYanyang: Second.\n\nYanyang: Third."
+    view = ManuscriptView(ApiClient(None))
     try:
-        _open_seeded(view2, tmp_path, src, tgt, [
+        _open_seeded(view, tmp_path, src, tgt, [
             dict(start=0, end=9, left=0, right=18, drafted=True),
             dict(start=9, end=18, left=18, right=36, drafted=True),
             dict(start=18, end=25, left=36, right=51, drafted=True),
         ])
         QApplication.clipboard().setText("Yangyang: First.\n\nYanyang: Second EDITED.\n\nYanyang: Third.")
-        assert view2.paste_as("target")
-        assert view2._current_protected_segments() == {1}
+        assert view.paste_as("target")
+        assert view._current_protected_segments() == {1}
 
         confirmed = _protection(1, "P1", origin="confirmed", source_hash="c" * 64, direction="en-zh")
-        install(view2, "S0\n\nS1\n\nS2", "P0\n\nP1\n\nP2", paragraph_protection=[confirmed])
+        install(view, "S0\n\nS1\n\nS2", "P0\n\nP1\n\nP2", paragraph_protection=[confirmed])
         QApplication.clipboard().setText("P0\n\nP1\n\nP2 pasted")
-        assert view2.paste_as("target")
-        assert view2._current_protected_segments() == {1, 2}
-        assert [e["origin"] for e in paragraph_protection_of(view2._controller.edits.ownership, False)] == [
+        assert view.paste_as("target")
+        assert view._current_protected_segments() == {1, 2}
+        assert [e["origin"] for e in paragraph_protection_of(view._controller.edits.ownership, False)] == [
             "confirmed", "manual"
         ]
         txt_path = tmp_path / "target.txt"
         txt_path.write_text("P0\n\nP1\n\nP2 imported", encoding="utf-8")
-        assert view2.import_files([str(txt_path)], "target")
-        assert view2._current_protected_segments() == {1}
-        assert paragraph_protection_of(view2._controller.edits.ownership, False) == [confirmed]
+        assert view.import_files([str(txt_path)], "target")
+        assert view._current_protected_segments() == {1}
+        assert paragraph_protection_of(view._controller.edits.ownership, False) == [confirmed]
     finally:
-        view2.cancel_background_work(clear_recovery_draft=True)
-        view2.close()
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
 
 
 def test_retranslate_prompts_only_when_target_range_overlaps_protected_paragraphs(qapp, tmp_path: Path) -> None:
