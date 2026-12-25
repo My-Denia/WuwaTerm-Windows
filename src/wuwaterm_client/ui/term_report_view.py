@@ -197,6 +197,8 @@ class TermReportMixin:
 
         preferred = row if 0 <= row < len(report["findings"]) and (quiet or self._term_mode == "segments") else -1
         self._refresh_term_lists(quiet=quiet, preferred_index=preferred)
+        if quiet and self.current_finding_index() >= 0:
+            self._offer_replacement(self.current_finding_index())
         self._render_ambiguous()
 
     def _build_document_term_groups(self, report: dict) -> list[dict]:
