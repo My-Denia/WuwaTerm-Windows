@@ -939,7 +939,7 @@ class TranslateView(QWidget):
         # second copy button, on screen twice for one failed request - which
         # invites the reader to wonder whether they are two different ids.
         self.banner.show_message(
-            presentation.message,
+            exc.message,
             presentation.severity,
             actions=self._banner_actions(presentation),
         )

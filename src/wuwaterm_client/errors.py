@@ -91,15 +91,43 @@ MESSAGE_BY_CODE: dict[str, str] = {
 }
 
 
-def message_for(code: str) -> str:
+LLM_DETAIL_MESSAGE_BY_CODE: dict[str, str] = {
+    "not_configured": strings.ERROR_MSG_LLM_DETAIL_NOT_CONFIGURED,
+    "auth_failed": strings.ERROR_MSG_LLM_DETAIL_AUTH_FAILED,
+    "insufficient_balance": strings.ERROR_MSG_LLM_DETAIL_INSUFFICIENT_BALANCE,
+    "model_not_found": strings.ERROR_MSG_LLM_DETAIL_MODEL_NOT_FOUND,
+    "invalid_parameters": strings.ERROR_MSG_LLM_DETAIL_INVALID_PARAMETERS,
+    "timeout": strings.ERROR_MSG_LLM_DETAIL_TIMEOUT,
+    "truncated_output": strings.ERROR_MSG_LLM_DETAIL_TRUNCATED_OUTPUT,
+    "upstream_error": strings.ERROR_MSG_LLM_DETAIL_UPSTREAM_ERROR,
+    "invalid_response": strings.ERROR_MSG_LLM_DETAIL_INVALID_RESPONSE,
+    "connection_failed": strings.ERROR_MSG_LLM_DETAIL_CONNECTION_FAILED,
+}
+
+
+def known_llm_detail(code: str, detail: str | None) -> str | None:
+    if (
+        code == ERROR_LLM_UNAVAILABLE
+        and isinstance(detail, str)
+        and detail in LLM_DETAIL_MESSAGE_BY_CODE
+    ):
+        return detail
+    return None
+
+
+def message_for(code: str, detail: str | None = None) -> str:
+    resolved = known_llm_detail(code, detail)
+    if resolved is not None:
+        return LLM_DETAIL_MESSAGE_BY_CODE[resolved]
     return MESSAGE_BY_CODE.get(code, strings.ERROR_MSG_UNKNOWN)
 
 
 class ClientError(Exception):
     """Raised for any non-2xx API response or transport failure.
 
-    ``code`` is a stable string a caller can branch on; ``message`` is the
-    mapped user-facing text from strings.py. ``request_id`` and
+    ``code`` is a stable string a caller can branch on; ``detail`` is an
+    optional allowlisted failure reason for ``llm_unavailable``; ``message``
+    is the mapped user-facing text from strings.py. ``request_id`` and
     ``status_code`` are populated when the server produced them (never set
     for the client-only transport/cancellation codes).
     """
@@ -108,13 +136,15 @@ class ClientError(Exception):
         self,
         code: str,
         *,
+        detail: str | None = None,
         request_id: str | None = None,
         status_code: int | None = None,
     ) -> None:
         self.code = code
+        self.detail = known_llm_detail(code, detail)
         self.request_id = request_id
         self.status_code = status_code
-        self.message = message_for(code)
+        self.message = message_for(code, self.detail)
         super().__init__(f"{code}: {self.message}")
 
 
@@ -125,7 +155,7 @@ def error_status(exc: "ClientError") -> str:
     The id is the only handle the owner has when asking what happened on the
     other side; dropping it turns a traceable failure into an anecdote.
     """
-    message = message_for(exc.code)
+    message = message_for(exc.code, exc.detail)
     if exc.request_id:
         return f"{message} | {strings.REQUEST_ID_LABEL.format(request_id=exc.request_id)}"
     return message

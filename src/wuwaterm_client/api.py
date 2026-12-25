@@ -482,7 +482,13 @@ async def _read_events(lines, body, receive):
             if not isinstance(item, dict):
                 raise ValueError
             if event == "error":
-                raise ClientError(_as_str(item["code"], "code"), request_id=item.get("request_id"))
+                detail = item.get("detail")
+                request_id = item.get("request_id")
+                raise ClientError(
+                    _as_str(item["code"], "code"),
+                    detail=detail if isinstance(detail, str) else None,
+                    request_id=request_id if isinstance(request_id, str) else None,
+                )
             if event == "start":
                 if remaining is not None or item["direction"] not in ("en", "zh"):
                     raise ValueError
@@ -847,7 +853,9 @@ class ApiClient:
     def _error_from_response(self, response: httpx.Response) -> ClientError:
         try:
             payload = response.json()
-            code = payload["error"]["code"]
+            error_obj = payload["error"]
+            code = error_obj["code"]
+            detail = error_obj.get("detail") if isinstance(error_obj, dict) else None
             request_id = payload.get("request_id")
         except (ValueError, KeyError, TypeError):
             return ClientError(
@@ -861,6 +869,7 @@ class ApiClient:
             )
         return ClientError(
             self._code_for_status(response.status_code, code),
+            detail=detail if isinstance(detail, str) else None,
             request_id=request_id if isinstance(request_id, str) else None,
             status_code=response.status_code,
         )
