@@ -1362,6 +1362,11 @@ def untranslated_spans(doc: Document) -> list[tuple[int, int]]:
     return [(block.start, block.end) for block in _blocks(doc, lambda *_: None)[0] if not block.keys]
 
 
+def changed_spans(doc: Document) -> list[tuple[int, int]]:
+    """Source ranges whose words no longer match what their translation was written from."""
+    return [(a, b) for a, b, _ in _changed(doc, _keys(doc.tgt))]
+
+
 def untranslated(doc: Document) -> bool:
     """Cheap enough for every keystroke: some source text has no translation
     left, or says something else than the model's translation was written from."""
@@ -1665,7 +1670,9 @@ def realign(doc: Document, alignments) -> Document:
     quiet = lambda *_: None
     blocks, targets, *_ = _blocks(doc, quiet)
     old = [(k, _done(k, targets, doc.source, doc.target, quiet, 0)) for k in blocks if k.keys]
-    pairs = [(k.start, k.end, k.left, k.right) for k, _ in old]
+    clean = translations_of(doc, [(k.start, k.end) for k, _ in old]) if old else []
+    pairs = [(k.start, k.end, k.left, k.right)
+             for (k, _), span in zip(old, clean) if span == (k.left, k.right)]
 
     def trimmed(a, b, x, y):
         return (*trim(doc.source, a, b), *trim(doc.target, x, y))
@@ -1707,6 +1714,41 @@ def realign(doc: Document, alignments) -> Document:
         doc = replace(doc, src=_bind(doc.src, [(a, b, first)]), tgt=_bind(doc.tgt, [(x, y, second)]))
     # The user has said what belongs to what: stop re-inferring it on every press.
     return replace(doc, uncertain=False) if alignments else doc
+
+
+def release_alignments(doc: Document, alignments) -> Document:
+    """Strip ownership from ``alignments`` without touching owners still live outside them."""
+    rows = list(_spans(doc.source, doc.target, alignments or ()))
+    if not rows:
+        return doc
+
+    def strip_parts(parts, ranges, keep=None):
+        spans = sorted(ranges)
+        out, pos, i = [], 0, 0
+        for p in parts:
+            end = pos + len(p.text)
+            at = pos
+            while at < end:
+                while i < len(spans) and spans[i][1] <= at:
+                    i += 1
+                inside = i < len(spans) and spans[i][0] <= at
+                to = min(end, spans[i][1] if inside else spans[i][0]) if i < len(spans) else end
+                if not inside and at == pos and to == end:
+                    out.append(p)
+                    break
+                seg = p.text[at - pos:to - pos]
+                if inside and p.owners:
+                    kept = tuple(k for k in p.owners if k in keep) if keep else ()
+                    out.append(p._replace(text=seg, owners=kept, mixed=p.mixed and bool(kept), offset=0))
+                else:
+                    out.append(p._replace(text=seg, offset=p.offset + at - pos))
+                at = to
+            pos = end
+        return Parts.of(tuple(out))
+
+    src = strip_parts(doc.src, ((a, b) for a, b, _, _ in rows))
+    tgt = strip_parts(doc.tgt, ((x, y) for _, _, x, y in rows), keep=_keys(src))
+    return replace(doc, src=src, tgt=tgt)
 
 
 def _break(text, default=""):

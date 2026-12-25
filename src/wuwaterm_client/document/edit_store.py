@@ -69,9 +69,11 @@ from .ownership import (
     _paired,
     _paragraphs as ow_paragraphs,
     _whole,
+    changed_spans,
     memory_groups,
     plan,
     realign,
+    release_alignments,
     replace_pair,
     translations_of,
     unpaired,
@@ -191,6 +193,11 @@ def ownership_of(value: Mapping[str, Any]) -> Document:
 def _waiting(document: Document) -> set[int]:
     """The source characters that have no translation."""
     return {i for a, b in untranslated_spans(document) for i in range(a, b) if not document.source[i].isspace()}
+
+
+def _changed_chars(document: Document) -> set[int]:
+    """The source characters whose words no longer match what their translation was written from."""
+    return {i for a, b in changed_spans(document) for i in range(a, b) if not document.source[i].isspace()}
 
 
 def _paragraph_pairs(paired: Document) -> list[tuple[int, int, int, int]] | None:
@@ -462,10 +469,16 @@ class DocumentEditStore:
         pairs = None if paired.uncertain else _paragraph_pairs(paired)
         if pairs is None or any(block.strip() for block in (held.source[pairs[-1][1]:] if pairs else held.source,)):
             return held
+        if not held.uncertain:
+            free = release_alignments(held, self.payload.get("alignments"))
+            spans = translations_of(free, [(a, b) for a, b, _, _ in pairs])
+            if any(span is None or (span and span != (x, y)) for span, (_, _, x, y) in zip(spans, pairs)):
+                return held
         result = realign(held, [dict(source=dict(start=a, end=b), target=dict(start=x, end=y))
                                 for a, b, x, y in pairs])
-        # Pairing paragraphs must not call a line translated that was waiting.
-        if not held.uncertain and _waiting(held) - _waiting(result):
+        # Pairing paragraphs must not call a line translated that was waiting,
+        # or drop a source rewrite that still asks to be translated again.
+        if not held.uncertain and (_waiting(held) - _waiting(result) or _changed_chars(held) - _changed_chars(result)):
             return held
         protecting = self.protecting()
         return same_protection(held, result, protecting) if needs_protection(held, protecting) else result
