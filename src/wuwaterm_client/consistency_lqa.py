@@ -788,7 +788,11 @@ def scan_consistency_lqa(
                 segments, direction, personal_terms, official_terms, texts_clean=texts_clean
             )
             scanned_count = len(segments)
-        resp = json.loads(_native_kernel().lqa_scan_v1_json(json.dumps(snapshot, ensure_ascii=False)))
+        resp = json.loads(
+            _native_kernel().lqa_scan_v1_json(
+                json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+            )
+        )
     if not resp.get("ok"):
         return ConsistencyScanResult((), (), (), (), scanned_count, truncated=True)
     data = resp["data"]
