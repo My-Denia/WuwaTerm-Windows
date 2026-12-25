@@ -1485,13 +1485,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             row = next((i for i in problems if i > current), problems[0])
         else:
             row = next((i for i in reversed(problems) if i < current), problems[-1])
-        if not self.is_finding_visible(row):
-            # A filter hides it: show every state rather than skip a problem.
-            self.term_filter_combo.setCurrentIndex(max(0, self.term_filter_combo.findData("all")))
-        if self.current_finding_index() == row:
-            self._select_finding(row)
-        elif not self.select_finding_index(row):
-            self._select_finding(row)
+        self._reveal_finding(row)
         located = self.status_label.text()
         self.status_label.setText(strings.MANUSCRIPT_TERM_PROBLEM_AT.format(
             current=problems.index(row) + 1, count=len(problems)) + " · " + located)
@@ -4210,9 +4204,18 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.segment_list.setCurrentRow(target_pair.index)
         self.status_label.setText(strings.MANUSCRIPT_MISMATCH_JUMPED.format(number=target_pair.index + 1))
 
-    def _select_finding(self, index: int) -> None:
-        self._sync_group_row_to_finding(index)
-        self._render_finding(index)
+    def _reveal_finding(self, index: int) -> None:
+        if not self.is_finding_visible(index):
+            self.term_filter_combo.setCurrentIndex(max(0, self.term_filter_combo.findData("all")))
+        if self.current_finding_index() == index:
+            self._select_finding(index, keep_replacement=True)
+        elif not self.select_finding_index(index):
+            self._select_finding(index)
+
+    def _select_finding(self, index: int, *, keep_replacement: bool = False) -> None:
+        if not keep_replacement:
+            self._sync_group_row_to_finding(index)
+            self._render_finding(index)
         if self._report is None or not 0 <= index < len(self._report["findings"]):
             self._update_controls()
             return
@@ -4222,10 +4225,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             target_ok = self.target_edit.select_raw_span(finding.get("target_span"))
         self.status_label.setText(strings.MANUSCRIPT_LOCATED if source_ok and target_ok else strings.MANUSCRIPT_PARTIAL_LOCATION)
         candidates = finding["candidates"]
-        if len(candidates) == 1:
-            self.replacement_edit.setText(candidates[0][self._payload["direction"]])
-        else:
-            self.replacement_edit.clear()
+        if not (keep_replacement and self.replacement_edit.text()):
+            if len(candidates) == 1:
+                self.replacement_edit.setText(candidates[0][self._payload["direction"]])
+            else:
+                self.replacement_edit.clear()
         self._update_controls()
 
     def _replace_one(self) -> None:
@@ -5295,27 +5299,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         target_key = clqa._collision_key(source_term)
         if not target_key or self._report is None:
             return
-        first_match: int | None = None
-        target_row: int | None = None
-        for row_idx, finding in enumerate(self._report.get("findings") or ()):
-            span = finding.get("source_span") if isinstance(finding, Mapping) else None
-            text = str(span.get("text") or "") if isinstance(span, Mapping) else ""
-            if text and clqa._collision_key(text) == target_key:
-                if first_match is None:
-                    first_match = row_idx
-                if self.is_finding_visible(row_idx):
-                    target_row = row_idx
-                    break
-        if target_row is None:
-            target_row = first_match
-        if target_row is None:
-            return
-        if not self.is_finding_visible(target_row):
-            self.term_filter_combo.setCurrentIndex(max(0, self.term_filter_combo.findData("all")))
-        if self.current_finding_index() == target_row:
-            self._select_finding(target_row)
-        elif not self.select_finding_index(target_row):
-            self._select_finding(target_row)
+        matches = [
+            row_idx for row_idx, finding in enumerate(self._report.get("findings") or ())
+            if isinstance(finding, Mapping) and isinstance(span := finding.get("source_span"), Mapping)
+            and clqa._collision_key(str(span.get("text") or "")) == target_key
+        ]
+        if matches:
+            self._reveal_finding(next(filter(self.is_finding_visible, matches), matches[0]))
 
     def _apply_active_consistency_preview(self, selected_segments: tuple[int, ...]) -> None:
         preview = self._active_consistency_preview

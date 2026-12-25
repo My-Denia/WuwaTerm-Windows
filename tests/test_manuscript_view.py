@@ -3192,15 +3192,23 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
         group_row = view.term_groups.row_at_proxy(view.term_groups.currentRow())
         assert view._finding_index_for_group_row(group_row) == 0
 
-        # Jumping again while finding 0 is already selected must still re-select its spans in both editors.
+        # Jumping again while a finding is already selected must re-select its spans
+        # without overwriting a hand-edited replacement or collapsing the editor.
+        view._goto_official_term_finding("红椿蕊")
+        qapp.processEvents()
+        assert view.current_finding_index() == 1
+        view.replace_toggle.setChecked(True)
+        view.replacement_edit.setText("Manual Camellia")
         view.source_edit.set_raw_cursor_offset(0)
         view.target_edit.set_raw_cursor_offset(0)
         assert view.source_edit.selected_raw_text() == ""
-        view._goto_official_term_finding("今汐")
+        view._goto_official_term_finding("红椿蕊")
         qapp.processEvents()
-        assert view.current_finding_index() == 0
-        assert view.source_edit.selected_raw_text() == "今汐"
-        assert view.target_edit.selected_raw_text() == "Jinhsi"
+        assert view.current_finding_index() == 1
+        assert view.source_edit.selected_raw_text() == "红椿蕊"
+        assert view.target_edit.selected_raw_text() == "Red Petal"
+        assert view.replacement_edit.text() == "Manual Camellia"
+        assert view.replace_toggle.isChecked()
     finally:
         view.close()
         asyncio.run(client.aclose())
