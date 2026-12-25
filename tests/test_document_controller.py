@@ -1204,12 +1204,16 @@ def test_batch_resume_reopened_untranslated_partial_prefix_and_retranslate_undo(
             {"source": {"start": s3_start, "end": s3_end, "text": p3}, "target": {"start": t3_start, "end": t3_end, "text": t3}},
         ]
 
-        # 2. Multi-segment unaligned partial-prefix manuscript resumes tail with exact separator & before context
-        # (including replacing trailing whitespace cleanly); a short document continues paragraph by paragraph too.
+        # 2. Multi-segment unaligned partial-prefix manuscript sends nothing until the last paragraphs are said to be the
+        # missing ones, then translates them with exact separator & before context (including replacing trailing whitespace
+        # cleanly), however short the document.
         short_existing = copy_payload_for_alignment_test("  First paragraph.\n\nSecond paragraph.\n", "已有译文", None)
         c_short, cl_short, _ = make(FakeClient(), short_existing)
         assert c_short.has_resumable_remainder() is True
         c_short.start_translation()
+        await settle(c_short)
+        assert not cl_short.translation_calls and c_short.translator.question().translated == 1
+        c_short.translator.answer((c_short.payload["source"].index("Second"), 1))
         await settle(c_short)
         assert [c["text"] for c in cl_short.translation_calls] == ["Second paragraph."]
         assert c_short.payload["target"] == "已有译文\n\n[Second paragraph.]\n"
@@ -1218,7 +1222,7 @@ def test_batch_resume_reopened_untranslated_partial_prefix_and_retranslate_undo(
         partial = copy_payload_for_alignment_test(partial_src, "Prefix one.\n", None)
         c2, cl2, _h2 = make(FakeClient(capabilities=(dc.semantic.CAPABILITY_TRANSLATION_CONTEXT,)), partial)
         assert c2.has_resumable_remainder() is True
-        c2.start_translation()
+        c2.translator.answer((len(p1) + 2, 2))
         await settle(c2)
         assert [c["text"] for c in cl2.translation_calls] == [p2, p3]
         assert c2.payload["target"] == f"Prefix one.\n\n[{p2}]\n\n[{p3}]"

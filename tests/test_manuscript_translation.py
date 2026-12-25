@@ -12,16 +12,18 @@ import qasync
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QPushButton
 
 from wuwaterm_client import consistency_lqa, strings
 from wuwaterm_client.api import ApiClient
+from wuwaterm_client.document import ownership
 from wuwaterm_client.document.edit_store import ownership_of
 from wuwaterm_client.document.ownership import plan, untranslated_spans
 from wuwaterm_client.manuscript import empty_workfile
 from wuwaterm_client.recovery import load_recovery
 from wuwaterm_client.segmentation import SEGMENT_LIMIT
 from segment_fixture import segment_text
+from wuwaterm_client.ui.components import ChevronSpinBox
 from wuwaterm_client.ui.editor_widget import scroll_to_position
 from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, ManuscriptView
 
@@ -1139,6 +1141,75 @@ def test_a_recovered_draft_knows_which_line_translates_which(qapp, tmp_path, rea
         assert (strings.MANUSCRIPT_STATE_UNREADABLE in view.status_label.text()) is not readable
         assert ((restored.pending, restored.done, restored.notices) == (live.pending, live.done, live.notices)) is readable
         assert view._payload["source"] == "乙段。\n丙段。\n甲段。\n"  # the text comes back either way
+        view.close()
+
+    asyncio.run(scenario())
+
+
+def test_which_paragraphs_a_translation_lacks_is_asked_before_anything_is_sent(qapp) -> None:
+    async def scenario():
+        transport = Transport()
+        view = make_view(transport, source=THREE, target="Kept.")
+        for last, sent, target in (
+            (True, "乙段。\n\n丙段。", "Kept.\n\n[乙段。\n\n丙段。]"),
+            (False, "甲段。\n\n乙段。", "[甲段。\n\n乙段。]\n\nKept."),
+        ):
+            transport.sent.clear()
+            view._ask_missing()
+            assert view.missing_banner.message_text == "原文第 1–3 段，译文只有 1 段。"
+            assert not transport.requests
+            if not last:  # not the last ones: from which paragraph and how many are chosen apart
+                view.missing_banner.findChildren(QPushButton, "secondaryButton")[0].click()
+                assert not transport.requests
+                view.missing_banner.findChild(ChevronSpinBox).setValue(2)
+            view.missing_banner.findChild(QPushButton, "primaryButton").click()
+            await settle(view)
+            assert [item["text"] for item in transport.sent] == [sent]
+            assert view._payload["target"] == target and not view.missing_banner.is_showing()
+            view._undo_replace()  # the answer goes with what it translated
+            assert view._payload["target"] == "Kept."
+            transport.requests.clear()
+        # Pressing translate is not an answer, however often; the first button is.
+        for _ in range(2):
+            view._translate()
+            await settle(view)
+            assert view.missing_banner.is_showing() and not transport.requests
+        view.missing_banner.findChild(QPushButton, "primaryButton").click()
+        await settle(view)
+        assert view._payload["target"] == "Kept.\n\n[乙段。\n\n丙段。]"
+        view.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("leave, asks_again", [
+    (lambda view: view.new_document(), True), (lambda view: view.cancel_background_work(), False),
+], ids=["new", "closed"])
+def test_a_question_goes_with_the_manuscript_it_is_about(qapp, leave, asks_again) -> None:
+    async def scenario():
+        view = make_view(Transport(), source=THREE, target="Kept.")
+        view._ask_missing()
+        view._missing_timer.start()
+        leave(view)
+        assert not view.missing_banner.is_showing() and view._asked_of is None
+        assert view._missing_timer.isActive() is asks_again  # of what is open now, if anything is
+        assert ownership._pressed is None or ownership._pressed[0] is view._controller.edits.ownership
+        view.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_translation_stopped_by_closing_asks_nothing_afterwards(qapp) -> None:
+    async def scenario():
+        view = make_view(Transport(), source=THREE)
+        view._missing_timer.setInterval(0)
+        view._translate()
+        await asyncio.sleep(0)
+        view.cancel_background_work()
+        for _ in range(20):
+            await asyncio.sleep(0.001)
+            qapp.processEvents()
+        assert view._asked_of is None
         view.close()
 
     asyncio.run(scenario())

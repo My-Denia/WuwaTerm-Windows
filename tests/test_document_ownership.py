@@ -7,7 +7,7 @@ import pytest
 
 from wuwaterm_client.document.edit_store import _splices
 from wuwaterm_client.document.ownership import (
-    Document, edit, land, mark, plan, realign, replace_pair, translation_of, untranslated)
+    Document, edit, land, mark, numbered, plan, realign, replace_pair, translation_of, untranslated)
 
 FIXTURE = json.loads((Path(__file__).parents[1] / "contracts/document-ownership.json").read_text("utf-8"))
 
@@ -60,7 +60,8 @@ def played(case):
                 break
             d = result
         elif op == "plan":
-            d = plan(d).document
+            missing = e.get("missing")
+            d = plan(d, missing=missing and (missing["start"], missing["count"])).document
         elif op == "edit":
             d = edit(d, e["changes"])
         elif op == "replace":
@@ -85,6 +86,9 @@ def test_editor_plan(case):
     for a, b, span in expected.pop("translation_of", ()):
         found = translation_of(d, a, b)
         assert (None if found is None else list(found)) == span
+    short = [dict(paragraphs=[list(span) for span in q.paragraphs], translated=q.translated,
+                  **dict(zip(("unit", "numbers"), numbered(d.source, q)))) for q in p.short]
+    assert short == expected.pop("short", [])
     assert all(q.end <= row["start"] or q.start >= row["end"] for q in p.pending for row in p.done)
     assert (
         dict(
