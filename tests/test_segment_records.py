@@ -939,3 +939,74 @@ def test_shared_operation_traces_match_web_contract(contract_source) -> None:
                 assert manuscript.serialize_workfile(manuscript.parse_workfile(serialized)) == serialized, (trace_id, step_idx)
             else:
                 raise AssertionError(f"Unknown trace step op {op}")
+
+
+def test_parts_for_file_keeps_at_most_512_stateful_records_and_roundtrips() -> None:
+    """v3 SPEC Writing/Records (>512 segments): write only stateful records up to
+    512 in priority order (current > choices > finished > other results), move
+    omitted choices to history, and remap progress back identically on reopen."""
+    src = "\n\n".join(f"示例地{i}" + "甲" * 1000 for i in range(520))
+    tgt = "\n\n".join(f"Sample Place {i}" + "a" * 1000 for i in range(520))
+    base = {**manuscript.empty_workfile(), "source": src, "target": tgt, "direction": "en"}
+    pairs = pairs_of(base)
+    assert len(pairs) == 520
+
+    parts = sr.normalize(base, pairs, check_limits=False)
+    empty_file, left_out = sr.parts_for_file(parts)
+    assert empty_file.segments == [] and not left_out
+
+    # One checked + chosen + finished record at 517, current cursor at 3.
+    at = 517
+    p_at = pairs[at]
+    s_core = src[p_at.source.core_start:p_at.source.core_end]
+    cand = _candidate("示例地", "Sample Place")
+    checked = {
+        **parts.segments[at],
+        "status": "done", "direction": "en",
+        "alignment_input": sr.alignment_input(None, src, tgt,
+                                              (p_at.source.core_start, p_at.source.core_end),
+                                              (p_at.target.core_start, p_at.target.core_end)),
+        "basis": B1,
+        "result": {"truncated": False, "evaluated": 1, "not_evaluated": 0, "findings": [{
+            "verdict": "verified_constraint", "source": [0, 3], "target": [0, 12],
+            "candidates": [cand], "candidates_truncated": False,
+        }]},
+        "choices": [{
+            "source_span": {"start": 0, "end": 3, "text": s_core[:3]},
+            "choice": "official_pair", "candidate": cand, "offered": [], "confirmed": True,
+        }],
+    }
+    segs = list(parts.segments)
+    segs[at] = checked
+    marked = sr.Parts(segs, [], {"current": 3, "completed": [at]})
+    sparse, left_out = sr.parts_for_file(marked)
+    assert not left_out
+    assert [(r["index"], r["status"], len(r["choices"])) for r in sparse.segments] == [(0, "pending", 0), (1, "done", 1)]
+    assert sparse.progress == {"current": 0, "completed": [1]}
+    raw = manuscript.serialize_workfile(sr.with_parts(base, sparse))
+    reopened = sr.normalize(manuscript.parse_workfile(raw), pairs, check_limits=False)
+    assert reopened.progress == {"current": 3, "completed": [at]}
+    assert reopened.segments[at]["status"] == "done" and len(reopened.segments[at]["choices"]) == 1
+    assert manuscript.serialize_workfile(sr.with_parts(base, sr.parts_for_file(reopened)[0])) == raw
+
+    # Over 512 checked results: current (519) > choices (518) > finished (517) > others.
+    all_done = [
+        {**r, "status": "done", "direction": "en",
+         "alignment_input": sr.alignment_input(None, src, tgt, (r["source_start"], r["source_end"]),
+                                               (r["target_start"], r["target_end"])),
+         "basis": B1, "result": {"truncated": False, "evaluated": 0, "not_evaluated": 0, "findings": []}}
+        for r in parts.segments
+    ]
+    all_done[518] = {**all_done[518], "choices": [{
+        "source_span": {"start": 0, "end": 3, "text": "示例地"},
+        "choice": "not_a_term", "candidate": None, "offered": [], "confirmed": False,
+    }]}
+    over, left_out = sr.parts_for_file(sr.Parts(all_done, [], {"current": 519, "completed": [517]}))
+    assert left_out and len(over.segments) == 512
+    assert over.progress == {"current": 511, "completed": [509]}
+    assert over.segments[510]["choices"] == all_done[518]["choices"]
+    # When >512 records carry choices, dropped records' choices move to history.
+    all_chosen = [{**r, "choices": all_done[518]["choices"]} for r in all_done]
+    trimmed, left_out = sr.parts_for_file(sr.Parts(all_chosen, [], {"current": 519, "completed": []}))
+    assert left_out and len(trimmed.segments) == 512 and trimmed.progress["current"] == 511
+    assert [e["source_hash"] for e in trimmed.history] == [r["source_hash"] for r in all_chosen[511:519]]

@@ -3691,8 +3691,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             # serializes and syncs. The ownership document is never altered.
             low = self._controller.translator.alignments_for_file(stateless=True)
             try:
-                snapshot = prepare_recovery_snapshot({**self._payload, "alignments": low},
-                                                     self._controller.semantic_texts)
+                snapshot = prepare_recovery_snapshot(
+                    {**self._payload, "alignments": low},
+                    self._controller.semantic_texts,
+                    segment_cursor=self._segment_cursor,
+                )
             except WorkfileError:
                 return False
             write = partial(
@@ -3823,8 +3826,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             view_state = self._editor_state()
             if reported is not None and editor.last_edit_view is not None:
                 view_state[side] = editor.last_edit_view
-            outcome = self._controller.edit_text(side, texts[side], edit=reported, view_state=view_state,
-                                                 composing=editor.composition_continues)
+            outcome = self._controller.edit_text(
+                side,
+                texts[side],
+                edit=reported,
+                view_state=view_state,
+                composing=editor.composition_continues,
+                hand=editor.last_edit_hand if reported is not None else False,
+            )
             self._finish(outcome, editors=False)
 
     def _start_review(self) -> None:
@@ -6480,7 +6489,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self._path is not None and destination.resolve() == self._path.resolve():
             self.status_label.setText(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_OVER_MANUSCRIPT)
             return False
+        self._records()
         copy = compatible_copy_payload(self._payload, target)
+        copy, checks_left_out = sr.with_file_parts(copy, segment_cursor=self._segment_cursor)
         copy["alignments"] = self._controller.translator.alignments_for_file(stateless=True)
         # The copy follows the saved text: its semantic texts and, for the v6
         # target, its protection are the ones the open document would write.
@@ -6504,8 +6515,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         except (WorkfileError, OSError) as exc:
             self.status_label.setText(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_FAILED.format(reason=str(exc)))
             return False
-        self.status_label.setText(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_DONE.format(
-            format=written_format, path=destination.name))
+        done_text = strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_DONE.format(
+            format=written_format, path=destination.name)
+        if checks_left_out:
+            done_text = f"{done_text} {strings.MANUSCRIPT_SAVE_CHECKS_LEFT_OUT}"
+        self.status_label.setText(done_text)
         return True
 
     def confirm_discard(self) -> bool:
@@ -6563,7 +6577,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self._workspace.structured is not None:
             to_write["format_envelope"] = format_envelope_payload(self._workspace.structured)
         try:
-            written, adopted_parts, features = save_manuscript_file(
+            written, adopted_parts, features, checks_left_out = save_manuscript_file(
                 path, to_write, segment_cursor=cursor, writer=save_workfile
             )
         except WorkfileError as exc:
@@ -6602,7 +6616,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._saved_ownership = self._controller.edits.ownership
         self._recovery_timer.stop()
         self._clear_recovery_draft()
-        self.status_label.setText(strings.MANUSCRIPT_SAVE_DONE)
+        self.status_label.setText(
+            f"{strings.MANUSCRIPT_SAVE_DONE} {strings.MANUSCRIPT_SAVE_CHECKS_LEFT_OUT}"
+            if checks_left_out else strings.MANUSCRIPT_SAVE_DONE
+        )
         self._update_controls()
         self.documentSaved.emit()
         return True
@@ -6773,7 +6790,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # (or None) is not overwritten by caret offset 0, and update counts now.
         self._caret_timer.stop()
         self._caret_side = "source"
-        self._reset_term_session(cursor)
+        self._reset_term_session(None)
+        if cursor is not None:
+            # Map a sparse file's progress.current to its segment index before
+            # the list builds, so a >512-segment file selects the saved row.
+            self._records()
+            restored = (self._payload.get("progress") or {}).get("current")
+            self._segment_cursor = restored if isinstance(restored, int) else None
         self._l1_views = []
         self._session_snapshots = []
         # Clearing the runs above listed the outgoing manuscript's segments,

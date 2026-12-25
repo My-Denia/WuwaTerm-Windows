@@ -23,11 +23,11 @@ def consistent(d):
     assert "".join(p.text for p in d.tgt) == d.target
 
 
-def replaced(d, side, start, end, text):
+def replaced(d, side, start, end, text, *, hand=False):
     """The document after an editor writes ``text`` over ``[start, end)``."""
     before = getattr(d, side)
     splice = dict(start=start, old_end=end, new_end=start + len(text))
-    return edit(d, [dict(side=side, start=a, end=b, text=t, rewrite="".join(rewrite))
+    return edit(d, [dict(side=side, start=a, end=b, text=t, rewrite="".join(rewrite), hand=hand)
                     for a, b, t, *rewrite in _splices(side, before, before[:start] + text + before[end:], splice)])
 
 
@@ -67,16 +67,18 @@ def played(case):
         elif op == "plan":
             missing = e.get("missing")
             d = plan(d, missing=missing and (missing["start"], missing["count"])).document
+        elif op == "save":
+            d = decode(encode(d, True, draft=False), d.source, d.target)[0]
         elif op == "edit":
             d = edit(d, e["changes"])
         elif op == "replace":
-            d = replaced(d, e["side"], e["start"], e["end"], e["text"])
+            d = replaced(d, e["side"], e["start"], e["end"], e["text"], hand=bool(e.get("hand")))
         elif op == "replace_pair":
             d = replace_pair(d, e["a"], e["b"], e["x"], e["y"], e["text"])
         elif op == "realign":
             d = realign(d, e["alignments"])
         else:
-            d = edit(d, **e)
+            d = edit(d, [e])
         assert d is not None
         consistent(d)
     return d
@@ -163,8 +165,6 @@ def _confirm_for_test(doc: Document, step: dict, direction: str) -> Document:
 
 @pytest.mark.parametrize("case", FIXTURE["lines"]["cases"], ids=lambda case: case["name"])
 def test_target_lines_contract(case):
-    if case["name"] == "pasted-then-completed":
-        pytest.skip("depends on Core #804 pairing (not yet ported to Windows)")
     units = [dict(drafted=True) | unit for unit in case.get("units") or ()]
     doc = (
         Document.seed(case["source"], case["target"], units)
@@ -217,7 +217,7 @@ def test_target_lines_contract(case):
             for side in ("source", "target"):
                 sc = sorted((c for c in changes if c["side"] == side), key=lambda c: c["start"], reverse=True)
                 for c in sc:
-                    doc = replaced(doc, side, c["start"], c["end"], c["text"])
+                    doc = replaced(doc, side, c["start"], c["end"], c["text"], hand=bool(c.get("hand")))
             if op == "unify":
                 doc = same_protection(prev, doc, False)
         consistent(doc)

@@ -104,8 +104,11 @@ def has_recovery_content(payload: Mapping[str, Any]) -> bool:
 def prepare_recovery_snapshot(
     payload: Mapping[str, Any],
     semantic_texts_fn: Callable[[dict[str, Any]], list[dict[str, Any]]],
+    *,
+    segment_cursor: int | None = None,
 ) -> dict[str, Any]:
     snapshot = copy_payload(dict(payload))
+    snapshot, _ = sr.with_file_parts(snapshot, segment_cursor=segment_cursor)
     if snapshot.get("semantic_decisions") or snapshot.get("semantic_history"):
         snapshot.setdefault("semantic_history", [])
         snapshot["semantic_texts"] = semantic_texts_fn(snapshot)
@@ -414,19 +417,22 @@ def save_manuscript_file(
     *,
     segment_cursor: int | None,
     writer: Callable[[Path, dict[str, Any]], Any] = save_workfile,
-) -> tuple[dict[str, Any], sr.Parts, tuple[str, ...]]:
+) -> tuple[dict[str, Any], sr.Parts, tuple[str, ...], bool]:
     """Save ``payload`` to ``path`` and return normalized post-save metadata.
 
     Raises ``WorkfileError`` or ``OSError`` on failure without mutating ``payload``.
     """
     parts = sr.parts_of(payload)
-    to_write = payload
+    in_memory = payload
     if parts.segments and segment_cursor is not None and 0 <= segment_cursor < len(parts.segments):
-        to_write = sr.with_parts(payload, sr.set_current(parts, segment_cursor))
+        parts = sr.set_current(parts, segment_cursor)
+        in_memory = sr.with_parts(payload, parts)
+    file_parts, checks_left_out = sr.parts_for_file(parts)
+    to_write = in_memory if file_parts is parts else sr.with_parts(payload, file_parts)
     writer(path, to_write)
     written = parse_workfile(serialize_workfile(to_write))
-    adopted_parts, features = sr.adopt_file_features(to_write, written.get("review_features") or ())
-    return written, adopted_parts, features
+    adopted_parts, features = sr.adopt_file_features(in_memory, written.get("review_features") or ())
+    return written, adopted_parts, features, checks_left_out
 
 
 def build_report_input(

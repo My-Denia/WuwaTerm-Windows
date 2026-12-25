@@ -25,6 +25,7 @@ from ..document.ownership import (
     Document,
     Notice,
     Short,
+    asked,
     edit as edit_ownership,
     kept_notices,
     land,
@@ -254,9 +255,6 @@ class TranslationRunner:
         self._remainder: tuple[Any, bool] = (None, False)  # the last document asked about
         # The step in which the person last said what is missing, and what was paired for it.
         self._answered: tuple[int | None, list[Notice]] = (None, [])
-        # The mark of a run that stopped partway, once an edit has withdrawn it: what is
-        # typed where it would have gone on still answers its first paragraphs.
-        self._stopped: int | None = None
         self.translate_task: asyncio.Task | None = None
         self.provenance_task: asyncio.Task | None = None
         self.translate_state = TRANSLATION_IDLE
@@ -310,9 +308,7 @@ class TranslationRunner:
 
     def withdraw_translation_offer(self) -> str | None:
         if self.translate_state in TRANSLATION_RESUMABLE and self.resumable() is None:
-            previous, run = self.translate_status, self.translate_run
-            if run is not None and run.segment is None and run.replacement is None:
-                self._stopped = run.mark
+            previous = self.translate_status
             self.translate_run, self.translate_state = None, TRANSLATION_IDLE
             return previous
         return None
@@ -323,22 +319,21 @@ class TranslationRunner:
         for every keystroke."""
         if self.translating() or self.resumable() is not None or not unpaired(self._edits.ownership):
             return None
-        return next(iter(plan(self._edits.ownership, request=self._stopped).short), None)
+        return next(iter(plan(self._edits.ownership).short), None)
 
     def answer(self, missing: tuple[int, int]) -> None:
         """Which paragraphs the translation lacks (``plan``): the rest of that stretch
         are paired and these translated, as one step that undo takes back whole."""
         self.sync_edits()
-        planned = plan(self._edits.ownership, missing=missing, request=self._stopped)
+        planned = plan(self._edits.ownership, missing=missing)
         if planned.document is self._edits.ownership:
             return
         self._answered = self._edits.answer(planned.document), [n for n in planned.notices if n.kind in ("manual", "counted")]
         self.start_translation()
 
-    def _plan(self, run: Translation | None = None):
-        """What still needs a model, adopting what the module decided on the way.
-        While ``run`` fills a stretch, what is typed there answers its first paragraphs."""
-        planned = plan(self._edits.ownership, request=run.mark if run else self._stopped)
+    def _plan(self, _run: Translation | None = None):
+        """What still needs a model, adopting what the module decided on the way."""
+        planned = plan(self._edits.ownership)
         self._edits.ownership = planned.document
         return planned
 
@@ -753,7 +748,7 @@ class TranslationRunner:
 
         # A look before anything below adopts: what it says once (a hand
         # translation taken as is, a pairing kept) would not be said again.
-        look = plan(self._edits.ownership, request=self._stopped)
+        look = plan(self._edits.ownership)
         answered, paired = self._answered if self._answered[0] == self._edits.history.top_serial() else (None, [])
         once = [*paired, *(n for n in look.notices if n.kind in ("manual", "counted", "kept"))]
         if self._edits.inferred and look.pending:
@@ -783,7 +778,7 @@ class TranslationRunner:
             return
         self.stop_translation()
         if not planned.pending:
-            self._report_reused(tm_reused, tm_revision, tm_game_version, notices)
+            self._report_reused(tm_reused, tm_revision, tm_game_version, notices, complete=not planned.short)
             return
         self._launch(Translation(
             self.translate_generation, source, direction, target,
@@ -793,10 +788,11 @@ class TranslationRunner:
         ))
 
     def _report_reused(self, reused: int, revision: str | None, game_version: str | None,
-                       notices: Sequence[Notice]) -> None:
+                       notices: Sequence[Notice], *, complete: bool = True) -> None:
         """Memory alone finished the manuscript."""
         pairs = self._alignment.current_pairs(self._edits.payload)
-        self._report_complete(sum(1 for p in pairs if p.status == STATUS_NEEDS_MANUAL_SPLIT), notices)
+        if complete:
+            self._report_complete(sum(1 for p in pairs if p.status == STATUS_NEEDS_MANUAL_SPLIT), notices)
         l1_started = self._start_structure_check(restart=True)
         summary_text = self._record_tm_summary(
             reused=reused,
@@ -861,7 +857,7 @@ class TranslationRunner:
 
     def _launch(self, run: Translation) -> None:
         self._edits.ownership = standing(self._edits.ownership, self._edits.protecting())
-        run.mark, self._stopped = next(self._marks), None
+        run.mark = next(self._marks)
         self.translate_run = run
         self.translate_state = "retrying" if run.retry else "waiting"
         self.translate_task = asyncio.ensure_future(self.run_translation(run))
@@ -1007,6 +1003,8 @@ class TranslationRunner:
                 return doc, body
 
     def _check_destination(self, run: Translation) -> None:
+        if run.segment is None and run.replacement is None and asked(self._edits.ownership, run.mark):
+            raise ClientError("destination_changed")
         target = self._edits.payload["target"]
         if target != run.target:
             # A replacement was aimed at text that has since changed.
@@ -1318,6 +1316,7 @@ class TranslationRunner:
             if item.get("reason") == "rate_limited" and item.get("retry_after", 0) > 0:
                 self.host.report_status(strings.TRANSLATE_RETRY_AFTER.format(seconds=ceil(item["retry_after"])))
         elif event == "unit":
+            self._check_destination(run)
             run.units[item["start"]] = item
             if (
                 run.segment is None
@@ -1419,6 +1418,7 @@ class TranslationRunner:
             if not req_active:
                 return
             req_active = False
+            self._check_destination(run)
             if req_landed > 0:
                 empty_skips = 0
             elif req_skipped:
@@ -1489,7 +1489,9 @@ class TranslationRunner:
                 self.stop_translation()
                 self.host.report_status(strings.MANUSCRIPT_EDIT_REJECTED)
                 return
-            if exc.code == "destination_changed":
+            if exc.code == "destination_changed" or (
+                run.segment is None and run.replacement is None and asked(self._edits.ownership, run.mark)
+            ):
                 self.translate_task = None
                 self._stop_changed()
                 return
@@ -1548,7 +1550,7 @@ class TranslationRunner:
             self.host.report_status(
                 strings.MANUSCRIPT_TRANSLATE_LEFT.format(line=_line(live_source, first)) + _note(notices))
             self._translation_ui()
-        elif blank(live_source) or (not run.done and not run.tm_reused):
+        elif blank(live_source) or planned.short or (not run.done and not run.tm_reused):
             self.host.report_status(_note(notices))
             self._translation_ui()
         else:
