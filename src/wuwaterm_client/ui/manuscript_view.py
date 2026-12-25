@@ -337,6 +337,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._side_char_counts: dict[str, tuple[str, int] | None] = {"source": None, "target": None}
         self._consistency_lqa_dirty: bool = False
         self._structure_dirty: bool = False
+        self._inspector_flush_timer = QTimer(self)
+        self._inspector_flush_timer.setSingleShot(True)
+        self._inspector_flush_timer.setInterval(0)
+        self._inspector_flush_timer.timeout.connect(self._flush_deferred_inspector_refresh)
         # Pairing a long manuscript is not free; typing never waits for it.
         self._derived_timer = QTimer(self)
         self._derived_timer.setSingleShot(True)
@@ -2630,7 +2634,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.inspector_button.setText("" if compact else strings.MANUSCRIPT_RESOURCES)
             self._update_inspector_button()
             if not self.inspector.isHidden():
-                self._flush_deferred_inspector_refresh()
+                self._schedule_inspector_refresh()
 
     def _toggle_inspector(self) -> None:
         self.set_inspector_visible(self.inspector.isHidden())
@@ -2640,11 +2644,23 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.inspector.setVisible(self._inspector_requested)
         if self._inspector_requested:
             self.work_splitter.setSizes([max(1, self.width() - 300), 300])
-            self._flush_deferred_inspector_refresh()
+            self._schedule_inspector_refresh()
         self._update_inspector_button()
 
+    def _schedule_inspector_refresh(self) -> None:
+        """Let Qt paint the opened sidebar first, then run deferred scans on the next tick."""
+        if (
+            not (self._structure_dirty or self._consistency_lqa_dirty)
+            or not hasattr(self, "inspector")
+            or self.inspector.isHidden()
+        ):
+            return
+        if not self._inspector_flush_timer.isActive():
+            self._inspector_flush_timer.start()
+
     def _flush_deferred_inspector_refresh(self) -> None:
-        """Compute deferred inspector-only cards once the sidebar becomes visible."""
+        """Compute deferred inspector-only cards once the sidebar has been shown."""
+        self._inspector_flush_timer.stop()
         if not hasattr(self, "inspector") or self.inspector.isHidden():
             return
         if self._structure_dirty:
@@ -3613,6 +3629,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """Stop every request this view started (window close)."""
         self._clear_transient_views()
         self._missing_timer.blockSignals(True)  # a run stopped here still refreshes the controls, which start it again
+        self._inspector_flush_timer.stop()
         self._recovery_timer.stop()
         if clear_recovery_draft:
             self._clear_recovery_draft()
@@ -4807,6 +4824,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if not force and hasattr(self, "inspector") and self.inspector.isHidden():
             self._consistency_scan = clqa.EMPTY_CONSISTENCY_SCAN
             self._consistency_lqa_dirty = True
+            if hasattr(self, "consistency_overview"):
+                self.consistency_overview.setText("")
+            self.consistency_card.hide()
             return
         self._consistency_lqa_dirty = False
         personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
@@ -6974,7 +6994,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
         if watched is getattr(self, "inspector", None):
             if event.type() == QEvent.Type.Show:
-                self._flush_deferred_inspector_refresh()
+                self._schedule_inspector_refresh()
             return super().eventFilter(watched, event)
         if event.type() == QEvent.Type.KeyPress:
             if (
