@@ -1257,6 +1257,11 @@ def test_one_edit_scans_the_terms_once(qapp, monkeypatch, derived, terms) -> Non
         view.target_edit.textCursor().insertText("x")
         QTest.qWait(700)
         assert len(scans) == 1
+        for step in (view._undo_replace, view._redo_edit):
+            scans.clear()
+            step()
+            QTest.qWait(700)
+            assert len(scans) == 1
         view.close()
 
     asyncio.run(scenario())
