@@ -25,7 +25,7 @@ import time
 from itertools import islice
 
 from ..segmentation import WHITESPACE
-from .ownership import Document, Owner, Parts, Unit, _changed, _keys, _pieces, _recover
+from .ownership import Document, Owner, Parts, Unit, _changed, _keys, _pieces, _recover, _settled
 
 VERSION = 2
 _INK = re.compile(f"[^{''.join(map(re.escape, sorted(WHITESPACE)))}]")
@@ -76,6 +76,8 @@ def _run_encoded(run):
 
 
 def encode(doc: Document, inferred: bool = False, *, draft: bool = True) -> dict:
+    if doc.typed:
+        doc = _settled(doc)  # only this session knows how it was written
     changed = set()
     if not draft:
         # What planning would recognise again must not be lost with its text.

@@ -371,7 +371,7 @@ class DocumentEditStore:
 
     def _follow_edit(
         self, before: Mapping[str, Any], after: Mapping[str, Any], edits: list[tuple[Any, ...]] | None,
-        *, preserve_origin: bool = False,
+        *, preserve_origin: bool = False, hand: bool = False,
     ) -> None:
         if self._land(after):
             return
@@ -384,7 +384,7 @@ class DocumentEditStore:
             if old == new:
                 continue
             held = edit_ownership(held, [
-                dict(side=side, start=start, end=end, text=text, rewrite="".join(rewrite))
+                dict(side=side, start=start, end=end, text=text, rewrite="".join(rewrite), hand=hand)
                 for current, following, splice in _text_steps(side, old, new, edits) or [(old, new, None)]
                 for start, end, text, *rewrite in _splices(side, current, following, splice)])
         if preserve_origin and before["source"] == after["source"] and before["target"] != after["target"]:
@@ -520,6 +520,7 @@ class DocumentEditStore:
         base_invalidations: list[dict[str, Any]],
         *,
         preserve_origin: bool = False,
+        hand: bool = False,
     ) -> EditOutcome:
         self.restore_draft(merged)
         self.document_revision += 1
@@ -528,7 +529,7 @@ class DocumentEditStore:
             cleared = bool(self._on_direction_changed())
         elif edits is not None or before["source"] != merged["source"] or before["target"] != merged["target"]:
             self._apply_text_edits(before, merged, edits, exempt)
-        self._follow_edit(before, merged, edits, preserve_origin=preserve_origin)
+        self._follow_edit(before, merged, edits, preserve_origin=preserve_origin, hand=hand)
         if reset:
             self.alignment_invalidations = []
         else:
@@ -589,6 +590,7 @@ class DocumentEditStore:
         *,
         edit: tuple[int, int, int] | None = None,
         composing: bool = False,
+        hand: bool = False,
         view_state: dict[str, Any] | None = None,
         exempt: sessions.LiveIssue | None = None,
     ) -> EditOutcome:
@@ -657,11 +659,11 @@ class DocumentEditStore:
             first, base_end, length = span
             added = text[first:first + length]
             self.landing = (owned if origin[side][first:base_end] == added
-                            else edit_ownership(owned, side, first, base_end, added))
+                            else edit_ownership(owned, side, first, base_end, added, hand=True))
             self._composition = (side, origin, list(base_invalidations), owned, span) if composing else None
         edits = [(side, *edit)] if edit is not None else [(side, start, old_end, new_length)]
         merged = merge_draft(before, value)
-        return self._commit_edit(before, merged, edits, exempt, remap, False, base_invalidations)
+        return self._commit_edit(before, merged, edits, exempt, remap, False, base_invalidations, hand=hand)
 
     def end_composition(self) -> None:
         """The input method closed; what comes next is a new step."""

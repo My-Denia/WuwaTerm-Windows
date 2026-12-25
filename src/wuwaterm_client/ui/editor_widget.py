@@ -193,6 +193,8 @@ class LosslessEditor(QPlainTextEdit):
         self._rejected_view: dict | None = None
         self.last_edit_view: dict | None = None
         self.last_edit: tuple[int, int, int] | None = None
+        self.last_edit_hand: bool = False
+        self._pending_hand: bool = False
         # Reused lightweight probe document for edge-case can_display() checks.
         self._probe_doc: QTextDocument | None = None
         # Brief subtle highlight pulse when jumping to a finding; owned by self.
@@ -375,6 +377,7 @@ class LosslessEditor(QPlainTextEdit):
         self._pending = None
         self._pending_range = None
         self._pending_view = None
+        self._pending_hand = False
         self._rejected_view = None
         if rejected is not None:
             if self.toPlainText() != self._shown:
@@ -387,6 +390,7 @@ class LosslessEditor(QPlainTextEdit):
             self.filesDropped.emit(files, self.side)
             return
         self._pending = source.text() if source.hasText() else None
+        self._pending_hand = False
         self._remember_cursor()
         try:
             super().insertFromMimeData(source)
@@ -491,6 +495,7 @@ class LosslessEditor(QPlainTextEdit):
         elif text == "\r":
             text = "\n"
         self._pending = text or None
+        self._pending_hand = not event.matches(QKeySequence.StandardKey.Paste)
         self._remember_cursor()
         try:
             super().keyPressEvent(event)
@@ -538,6 +543,7 @@ class LosslessEditor(QPlainTextEdit):
                 self.compositionChanged.emit()
             return
         self._pending = event.commitString()
+        self._pending_hand = True
         self._remember_cursor()
         if self._ime_active and self._ime_origin is not None:
             self._pending_view = self._ime_view
@@ -598,20 +604,24 @@ class LosslessEditor(QPlainTextEdit):
                         raw = old[:p_start] + pending + old[p_end:]
                         self.last_edit = (p_start, p_end, added)
                         self.last_edit_view = self._pending_view
+                        self.last_edit_hand = self._pending_hand
                         self._raw = self._shown = raw
                         self._bounds = range(len(raw) + 1)
                         self._pending = None
                         self._pending_range = None
+                        self._pending_hand = False
                         self.rawChanged.emit()
                         return
                     if pending in ("\x08", "\x7f") and added == 0 and removed > 0:
                         raw = old[:position] + old[position + removed :]
                         self.last_edit = (position, position + removed, 0)
                         self.last_edit_view = self._pending_view
+                        self.last_edit_hand = self._pending_hand
                         self._raw = self._shown = raw
                         self._bounds = range(len(raw) + 1)
                         self._pending = None
                         self._pending_range = None
+                        self._pending_hand = False
                         self.rawChanged.emit()
                         return
                 elif pending is None and added <= 4096:
@@ -624,8 +634,10 @@ class LosslessEditor(QPlainTextEdit):
                         raw = old[:position] + actual + old[position + removed :]
                         self.last_edit = (position, position + removed, added)
                         self.last_edit_view = self._pending_view
+                        self.last_edit_hand = self._pending_hand
                         self._raw = self._shown = raw
                         self._bounds = range(len(raw) + 1)
+                        self._pending_hand = False
                         self.rawChanged.emit()
                         return
         new = self.toPlainText()
@@ -648,10 +660,12 @@ class LosslessEditor(QPlainTextEdit):
                 if shown == new:
                     self.last_edit = (raw_left, raw_right, len(raw) - len(self._raw) + raw_right - raw_left)
                     self.last_edit_view = self._pending_view
+                    self.last_edit_hand = self._pending_hand
                     self._raw, self._shown, self._bounds = raw, shown, bounds
                     self._safe_bmp = isinstance(bounds, range) and _is_safe_bmp(raw)
                     self._pending = None
                     self._pending_range = None
+                    self._pending_hand = False
                     self.rawChanged.emit()
                     return
         if old == new:
@@ -706,8 +720,10 @@ class LosslessEditor(QPlainTextEdit):
                 old_start, old_end = self._bounds[start], self._bounds[end]
                 self.last_edit = (old_start, old_end, len(raw) - len(self._raw) + old_end - old_start)
                 self.last_edit_view = self._pending_view
+                self.last_edit_hand = self._pending_hand
                 self._raw, self._shown, self._bounds = raw, shown, bounds
                 self._safe_bmp = isinstance(bounds, range) and _is_safe_bmp(raw)
+                self._pending_hand = False
                 self.rawChanged.emit()
                 return
         saved_view = dict(self._pending_view) if self._pending_view is not None else None

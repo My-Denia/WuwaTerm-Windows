@@ -342,6 +342,10 @@ class Document:
     # differ, or agree only since some were taken out, as between a cut and its
     # paste. This session's own knowledge, never stored.
     held: bool = False
+    # The translation nobody has given a source was all typed by hand, each
+    # paragraph below the last: it answers the first paragraphs waiting there.
+    # Never stored either: a file holds the pairs.
+    typed: bool = False
 
     def __post_init__(self):
         for name in ("src", "tgt"):
@@ -557,13 +561,13 @@ def _recover(doc, side):
     return replace(doc, **{name: _bind(parts, patches), cuts.name: saved})
 
 
-def edit(doc, side, start=None, end=None, text=None):
+def edit(doc, side, start=None, end=None, text=None, *, hand=False):
     """A list of dicts is one history step; coordinates follow the preceding
     splice. One replacement is a list of one.
 
     Paragraphs that pair one to one before an edit moves them are paired first:
     afterwards their numbers say something else."""
-    splices = [dict(side=side, start=start, end=end, text=text)] if isinstance(side, str) else list(side)
+    splices = [dict(side=side, start=start, end=end, text=text, hand=hand)] if isinstance(side, str) else list(side)
     return keeping(doc, _edit(doc, splices))
 
 
@@ -577,11 +581,35 @@ def _edit(doc, splices):
             if cuts is None and name in ("source", "target"):
                 cuts = _Cuts(doc, name)
             before = doc
-            doc = _splice(doc, cuts, **splice)
+            doc = _splice(doc, cuts, splice["side"], splice["start"], splice["end"], splice["text"],
+                          splice.get("rewrite", ""))
             gained[name] += _gain(getattr(before, name), splice["start"], splice["end"], splice["text"])
         doc = replace(doc, **{cuts.name: tuple(cuts.held.values())})
     grown = any(n > 0 for n in gained.values())
-    return replace(doc, held=not grown) if any(gained.values()) else doc
+    if any(gained.values()):
+        doc = replace(doc, held=not grown)
+    if all(q["side"] == "source" for q in splices):
+        return doc
+    typed = len(splices) == 1 and _typed(doc, splices[0], gained["target"])
+    return doc if typed == doc.typed else replace(doc, typed=typed)
+
+
+def _typed(doc, splice, gained):
+    """``typed`` of ``doc`` after its one splice, which added ``gained`` paragraphs."""
+    text, hand = splice["text"], bool(splice.get("hand"))
+    if gained < 0 or (text.strip() and not hand):
+        return False
+    if not gained or not text.strip():
+        return doc.typed
+    above, rest = _cut(doc.tgt, splice["start"])
+    if _loose_parts(_cut(rest, len(text))[1]):
+        return False
+    # Below what was typed it goes on with it; below translation that has its
+    # source it starts anew, when nothing else has none.
+    for p in reversed(above):
+        if p.text.strip():
+            return not _loose_parts(above) if p.owners else doc.typed
+    return True
 
 
 def _line_at(text, start, end):
@@ -600,25 +628,30 @@ def _gain(text, start, end, inserted):
 
 
 def _moves_lines(doc, splice):
-    """Whether a splice takes whole lines of translation out, brings some, or cuts
-    one in two. Joining lines and typing a new one do not count: that is how
-    translation is written, and the paragraphs of an unfinished one can agree by
-    chance."""
-    a, b, text, t = splice["start"], splice["end"], splice["text"], doc.target
+    """Whether a splice takes whole lines of translation out, brings some, cuts
+    one in two or starts one above others. Joining lines and typing on below do
+    not count: that is how translation is written, and the paragraphs of an
+    unfinished one can agree by chance."""
+    a, b, text, hand, t = splice["start"], splice["end"], splice["text"], bool(splice.get("hand")), doc.target
     if b > len(t):
         return False  # placed in what a splice before it left, which has been asked already
     taken = t[a:b]
     if taken.strip():
         return not text.strip() and any(_alone(t, a + x, a + y) for x, y in _rows(taken))
-    if not _break(text):
-        return False
     first, last = _line_at(t, a, b)
-    return bool(text.strip() or t[first:a].strip() and t[b:last].strip())
+    below = _loose_parts(_cut(doc.tgt, b)[1])
+    if not _break(text):
+        return bool(text.strip()) and (below or not hand) and not t[first:last].strip()
+    return (below or not hand) if text.strip() else bool(t[first:a].strip() and t[b:last].strip())
+
+
+def _loose_parts(parts):
+    return any(run.loose for run in parts.runs)
 
 
 def _loose(doc):
     """Whether source and translation both have text nobody has given a pair."""
-    return all(any(run.loose for run in parts.runs) for parts in (doc.src, doc.tgt))
+    return _loose_parts(doc.src) and _loose_parts(doc.tgt)
 
 
 def unpaired(doc: Document) -> bool:
@@ -838,20 +871,24 @@ _BLANK = re.compile(r"(?:\r\n|\r(?!\n)|\n)[^\S\r\n]*(?:\r\n|\r|\n)")
 _PARAGRAPH = re.compile(r"{0}(?:(?:{1}){0})*".format(r"[^\S\r\n]*\S[^\r\n]*", _NEWLINE.pattern))
 
 
-def _paragraphs(text):
-    if not _BLANK.search(text):
+def _paragraphs(text, blank=None):
+    if blank is None:
+        blank = bool(_BLANK.search(text))
+    if not blank:
         return _rows(text)
     return [m.span() for m in _PARAGRAPH.finditer(text)]
 
 
-def _paired(gap, written):
-    """Cut a gap of the source and its hand-written translation the same way."""
+def _paired(gap, written, blank=None):
+    """Cut a gap of the source and its hand-written translation the same way.
+    ``blank``: blank lines part that translation."""
     if not _BLANK.search(gap):
         return _rows(gap), _rows(written)
-    source = _paragraphs(gap)
-    if (_BLANK.search(written)
-            or all(not re.search(r"[\r\n]", gap[a:b]) for a, b in source)):
-        return source, _paragraphs(written)
+    source = _paragraphs(gap, True)
+    if blank is None:
+        blank = bool(_BLANK.search(written))
+    if blank or all(not re.search(r"[\r\n]", gap[a:b]) for a, b in source):
+        return source, _paragraphs(written, blank)
     # Paragraphs of several lines: a translation without a blank line is one of them.
     rows = _rows(written)
     return source, [(rows[0][0], rows[-1][1])] if rows else []
@@ -1496,23 +1533,23 @@ _pressed: tuple[Document, Plan] | None = None
 _lines_cache: list[tuple[Document, tuple[Line, ...]]] = []
 
 
-def plan(doc: Document, *, exact: bool = False, missing=None, request=None) -> Plan:
+def plan(doc: Document, *, exact: bool = False, missing=None) -> Plan:
     """What a press would do.
 
     Translation nobody has given a source is paired with the paragraphs waiting
     beside it. As many as those: in order. More: all of it with all of them, or
-    with ``exact`` not at all. Fewer: not at all, unless the person said which are
-    ``missing`` (``(start, count)``: ``count`` of them from the paragraph starting
-    at ``start``, in the stretch that has it), or the run ``request`` is filling
-    the stretch: what is typed there meanwhile answers its first paragraphs."""
+    with ``exact`` not at all. Fewer: not at all, unless it was ``typed``
+    (``Document``) or the person said which are ``missing`` (``(start, count)``:
+    ``count`` of them from the paragraph starting at ``start``, in the stretch
+    that has it)."""
     global _pressed
     held = _pressed
     with gc_pause.paused():  # what it reads dies with it, yet would start a full collection
         if held is None or held[0] is not doc:
-            held = _pressed = doc, _sound(doc, False, None, None)
+            held = _pressed = doc, _sound(doc, False, None)
         result = held[1]
-        if result.lumped if exact else result.short and (missing or request is not None):
-            return _sound(doc, exact, missing, request)
+        if result.lumped if exact else result.short and missing:
+            return _sound(doc, exact, missing)
         return result
 
 
@@ -1523,8 +1560,8 @@ def release() -> None:
     _lines_cache.clear()
 
 
-def _sound(doc, exact, missing, request):
-    result = _plan(doc, exact, missing, request)
+def _sound(doc, exact, missing):
+    result = _plan(doc, exact, missing)
     ranges = [(r["start"], r["end"]) for r in result.done] + [(q.start, q.end) for q in result.pending]
     end = 0
     for a, b in sorted(ranges):
@@ -1535,7 +1572,7 @@ def _sound(doc, exact, missing, request):
     return result
 
 
-def _plan(doc, exact, missing, request):
+def _plan(doc, exact, missing):
     s, t = doc.source, doc.target
     if doc.uncertain:
         given = doc
@@ -1566,6 +1603,7 @@ def _plan(doc, exact, missing, request):
         warn(a, b, "changed" if a in redone else "rewrite")
     used = set()
     patches, translations = [], []
+    blank = bool(manual) and bool(_BLANK.search(t))
     for i, block in enumerate(blocks):
         a, b = block.start, block.end
         prev = blocks[i - 1] if i else None
@@ -1598,7 +1636,7 @@ def _plan(doc, exact, missing, request):
         if fills:
             told.update(l for l, _, _ in fills)
             x, y = fills[0][0], fills[-1][1]
-            source, written = _paired(s[a:b], t[x:y])
+            source, written = _paired(s[a:b], t[x:y], blank)
             if any(t[r:l].strip() for (_, r, _), (l, _, _) in zip(fills, fills[1:])):
                 warn(a, b, "ambiguous")
                 continue
@@ -1614,7 +1652,7 @@ def _plan(doc, exact, missing, request):
                 rows = [((0, b - a), (0, y - x))]
             else:
                 start, count = missing or (None, 0)
-                if request is not None and any(p.request == request for p in _cut(_cut(doc.src, a)[1], b - a)[0]):
+                if doc.typed and not doc.held and not _skipped(doc, a, b, prev, x):
                     first = len(written)
                 else:
                     first = next((i for i, (u, _) in enumerate(source) if a + u == start), None)
@@ -1657,11 +1695,11 @@ def _plan(doc, exact, missing, request):
         if any(b > c for (_, b), (c, _) in zip(spans, spans[1:])):
             warn(0, len(s), "ambiguous")
             return Plan(doc, [], notices, done, short)
-        paired = replace(doc, src=_bind(doc.src, patches), tgt=_bind(doc.tgt, translations))
+        paired = replace(doc, src=_bind(doc.src, patches), tgt=_bind(doc.tgt, translations), typed=False)
         notices = []
         for said in taken:
             warn(*said)
-        result = _sound(paired, exact, missing, request)
+        result = _sound(paired, exact, missing)
         return result._replace(notices=notices + result.notices, lumped=lumped or result.lumped)
     # Translation no source here is waiting for, or whose source went, still stands in the box.
     owned = [block for block in blocks if block.keys]
@@ -1678,6 +1716,26 @@ def _plan(doc, exact, missing, request):
         result = Plan(replace(doc, by_line=False), pending, notices, done, short)
         return result._replace(notices=notices + kept_notices(s, result))
     return Plan(doc, pending, notices, done, short)
+
+
+def _skipped(doc, a, b, prev, x):
+    """Whether translation written at ``x`` for ``a:b`` leaves lines above it
+    empty whose translation was taken out: it may be for any of them."""
+    return (
+        len(_NEWLINE.findall(doc.target[prev.right if prev else 0:x]))
+        > len(_NEWLINE.findall(doc.source[prev.end if prev else 0:a]))
+        and any(p.owners for p in _cut(_cut(doc.src, a)[1], b - a)[0])
+    )
+
+
+def asked(doc: Document, request) -> bool:
+    """Whether some of the source sent with ``request`` now stands in a stretch
+    that is asked about: its translation has no place."""
+    for stretch in plan(doc).short:
+        from_, to = stretch.paragraphs[0][0], stretch.paragraphs[-1][1]
+        if any(p.request == request for p in _cut(_cut(doc.src, from_)[1], to - from_)[0]):
+            return True
+    return False
 
 
 def kept_notices(source, planned: Plan):
@@ -1753,7 +1811,7 @@ def land_over(doc: Document, request, sent: str, start: int, end: int, text: str
     b = a + end - start
     if doc.source[a:b] != sent[start:end] or not doc.source[a:b].strip():
         return None
-    result = plan(doc, request=request)
+    result = plan(doc)
     for slot in result.pending:
         if slot.start <= a < b <= slot.end and text.strip():
             if slot.replace:
