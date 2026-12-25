@@ -74,9 +74,6 @@ class _WorkbenchHostAdapter(WorkbenchHost):
 
     def clear_report(self) -> None:
         self._view._report = None
-        self._view._finding_row_ids = []
-        self._view._finding_index_by_id = {}
-        self._view._group_row_id_by_finding = {}
         self._view.findings.clear()
 
     def show_translation_preview(self, text: str | None, start: int = 0, end: int = 0, *, prefix="", suffix="") -> None:
