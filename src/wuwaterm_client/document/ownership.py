@@ -178,12 +178,12 @@ _NEAR = 64  # pieces on either side of a splice that reach the next line
 
 class _Run:
     """An immutable block of pieces, caching what whole-document passes ask of it."""
-    __slots__ = ("items", "size", "_keys", "_loose", "_ranges")
+    __slots__ = ("items", "size", "_keys", "_loose", "_ranges", "_encoded")
 
     def __init__(self, items):
         self.items = items
         self.size = sum(len(p.text) for p in items)
-        self._keys = self._loose = self._ranges = None
+        self._keys = self._loose = self._ranges = self._encoded = None
 
     @property
     def keys(self):

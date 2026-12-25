@@ -5561,7 +5561,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _render_prompt_references(self) -> None:
         if not hasattr(self, "prompt_references_panel"):
             return
-        active_seg_idx = self._active_segment_index()
+        active_seg_idx = self._active_segment_index() if self._segment_prompt_refs else None
         seg_record = (
             self._segment_prompt_refs.get(active_seg_idx)
             if active_seg_idx is not None
