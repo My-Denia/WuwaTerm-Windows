@@ -46,7 +46,7 @@ from .. import semantic_session as sessions
 from ..document.ownership import Document, numbered, partial_correspondence, release, translations_of
 from ..document.state import decode, encode
 from ..document_controller import (
-    DOCUMENT_REVIEW_LIMIT as _DOCUMENT_REVIEW_LIMIT, Translation as _Translation,
+    DOCUMENT_REVIEW_LIMIT as _DOCUMENT_REVIEW_LIMIT,
     DocumentRunController, blank as _blank,
 )
 from ..document_edits import (
@@ -358,9 +358,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._finding_refs: list[tuple[int, int, int]] = []
         self._finding_recheck: list[bool] = []
         self._finding_saved: list[bool] = []
-        self._finding_row_ids: list[Hashable] = []
-        self._finding_index_by_id: dict[Hashable, int] = {}
-        self._group_row_id_by_finding: dict[Hashable, Hashable] = {}
         self._quiet_row_id: Hashable | None = None
         self._quiet_fallback_index = -1
         self._quiet_ref: tuple[int, int, int] | None = None
@@ -369,7 +366,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._term_view_override: str | None = None
         self._term_filter: str = _DEFAULT_TERM_FILTER
         self._term_groups_data: list[dict] = []
-        self._finding_group_status: list[frozenset[str]] = []
         self._syncing_term_selection = False
         self._mismatch_prompt_active = False
         # The save-failure list shows history choices instead of conflicts.
@@ -835,10 +831,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         return self._controller.session
 
     @property
-    def _record_views(self) -> sr.RecordViews:
-        return self._controller.record_views
-
-    @property
     def _term_basis(self) -> dict | None:
         return self._controller.term_basis
 
@@ -849,14 +841,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     @property
     def _segment_failures(self) -> dict[tuple[str, str], str]:
         return self._controller.segment_failures
-
-    @property
-    def _segment_notes(self) -> dict[tuple[str, str], list[str]]:
-        return self._controller.segment_notes
-
-    @property
-    def _known_texts(self) -> dict[str, str]:
-        return self._controller.known_texts
 
     @property
     def _capabilities(self) -> frozenset[str] | None:
@@ -874,10 +858,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     @property
     def _review_state(self) -> str:
         return self._controller.review_state
-
-    @property
-    def _review_detail(self) -> str:
-        return self._controller.review_detail
 
     @property
     def _request_id(self) -> str | None:
@@ -903,15 +883,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _document_revision(self, value: int) -> None:
         self._controller.document_revision = value
 
-    # The undo and redo steps are the controller's (document_edits.EditHistory);
+    # The undo steps are the controller's (document_edits.EditHistory);
     # the view reads them for its buttons and its tests, and never edits them.
     @property
     def _undo_history(self) -> list:
         return self._controller.history.undo
-
-    @property
-    def _redo_history(self) -> list:
-        return self._controller.history.redo
 
     # The runs' handles: read by the workbench's tests to await a run, and by
     # nothing in the view (it waits for the controller's callback instead).
@@ -952,41 +928,21 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _service_meta(self) -> MetaResult | None:
         return self._controller.provenance.service_meta
 
-    @_service_meta.setter
-    def _service_meta(self, value: MetaResult | None) -> None:
-        self._controller.provenance.service_meta = value
-
     @property
     def _service_dictionary(self) -> DictionaryIdentityResult | None:
         return self._controller.provenance.service_dictionary
-
-    @_service_dictionary.setter
-    def _service_dictionary(self, value: DictionaryIdentityResult | None) -> None:
-        self._controller.provenance.service_dictionary = value
 
     @property
     def _dictionary_request_seq(self) -> int:
         return self._controller.provenance.dictionary_request_seq
 
-    @_dictionary_request_seq.setter
-    def _dictionary_request_seq(self, value: int) -> None:
-        self._controller.provenance.dictionary_request_seq = value
-
     @property
     def _applied_dictionary_seq(self) -> int:
         return self._controller.provenance.applied_dictionary_seq
 
-    @_applied_dictionary_seq.setter
-    def _applied_dictionary_seq(self, value: int) -> None:
-        self._controller.provenance.applied_dictionary_seq = value
-
     @property
     def _live_review_dictionary(self) -> dict | None:
         return self._controller.provenance.live_review_dictionary
-
-    @_live_review_dictionary.setter
-    def _live_review_dictionary(self, value: dict | None) -> None:
-        self._controller.provenance.live_review_dictionary = value
 
     def _on_provenance_changed(self) -> None:
         if hasattr(self, "tm_panel"):
@@ -1381,13 +1337,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.findings.blockSignals(True)
         self.select_finding_index(index)
         self.findings.blockSignals(False)
-        row_id = self._finding_row_id_at(index)
-        if row_id is not None:
-            self.findings.scroll_to_row_id(row_id)
-        else:
-            proxy_row = self._proxy_row_for_finding_index(index)
-            if proxy_row >= 0:
-                self.findings.scrollToItem(self.findings.item(proxy_row))
+        proxy_row = self.findings.proxy_row_for_source(index)
+        if proxy_row >= 0:
+            self.findings.scrollToItem(self.findings.item(proxy_row))
         self._sync_group_row_to_finding(index)
         self._render_finding(index)
         # What _select_finding does besides locating: the replacement offered
@@ -1624,8 +1576,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         return self._controller.records()
 
     def _term_state(self, record: dict) -> str:
-        return self._record_views.get(record, self._payload, self._term_basis,
-                                      self._controller.review_features()).state
+        return self._controller.record_views.get(record, self._payload, self._term_basis,
+                                                 self._controller.review_features()).state
 
     def _has_results(self) -> bool:
         return bool(self._session.results) or any(r["status"] != "pending" for r in self._payload.get("segments") or ())
@@ -2349,7 +2301,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 hints.append(strings.MANUSCRIPT_SEGMENT_HINT[status])
             if pair.hard_cut:
                 hints.append(strings.MANUSCRIPT_SEGMENT_HINT["hard_cut"])
-            hints.extend(self._segment_notes.get(self._segment_key(pair), []))
+            hints.extend(self._controller.segment_notes.get(self._segment_key(pair), []))
             if record is not None and status != "reviewed" and pair.index in sr.parts_of(self._payload).progress["completed"]:
                 hints.append(strings.MANUSCRIPT_SEGMENT_HINT["finished_recheck"])
             if record is not None and record["result"] is not None and record["result"]["truncated"]:
@@ -2626,64 +2578,27 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     # -- finding & group identity helpers ---------------------------------------
 
-    def _finding_row_id_at(self, index: int) -> Hashable | None:
-        if 0 <= index < len(self._finding_row_ids):
-            return self._finding_row_ids[index]
-        return None
-
     def _finding_index_for_row_id(self, row_id: Hashable | None) -> int:
-        if row_id is None:
-            return -1
-        return self._finding_index_by_id.get(row_id, -1)
-
-    def _finding_index_for_proxy_row(self, proxy_row: int) -> int:
-        row = self.findings.row_at_proxy(proxy_row)
-        if row is None:
-            return -1
-        # By stable row id first: the row payload carries no position, so a
-        # finding inserted or removed ahead of this one does not rewrite every
-        # row after it (which made one add/remove touch ~100% of the list).
-        if row.row_id is not None:
-            resolved = self._finding_index_by_id.get(row.row_id, -1)
-            if resolved >= 0:
-                return resolved
-        if isinstance(row.user_data, int):
-            return row.user_data
-        src_row = self.findings.source_row_for_proxy(proxy_row)
-        return src_row if self._report is not None and 0 <= src_row < len(self._report["findings"]) else -1
-
-    def _proxy_row_for_finding_index(self, index: int) -> int:
-        row_id = self._finding_row_id_at(index)
-        if row_id is not None:
-            return self.findings.proxy_row_for_id(row_id)
-        if self._report is not None and 0 <= index < len(self._report["findings"]):
-            return self.findings.proxy_row_for_source(index)
-        return -1
+        return self.findings.source_model.row_for_id(row_id)
 
     def current_finding_index(self) -> int:
         """Business finding index of the currently selected findings row, or -1."""
-        return self._finding_index_for_proxy_row(self.findings.currentRow())
+        return self.findings.current_source_row()
 
     def select_finding_index(self, index: int) -> bool:
         """Select the findings row for business finding ``index`` (or clear when < 0)."""
-        if index < 0:
-            self.findings.setCurrentRow(-1)
-            return False
-        proxy_row = self._proxy_row_for_finding_index(index)
-        if proxy_row < 0:
-            self.findings.setCurrentRow(-1)
-            return False
+        proxy_row = self.findings.proxy_row_for_source(index) if index >= 0 else -1
         self.findings.setCurrentRow(proxy_row)
-        return True
+        return proxy_row >= 0
 
     def is_finding_visible(self, index: int) -> bool:
         """Whether business finding ``index`` is currently visible in the findings view."""
         if self._report is None or not 0 <= index < len(self._report["findings"]):
             return False
-        return self._proxy_row_for_finding_index(index) >= 0
+        return self.findings.proxy_row_for_source(index) >= 0
 
     def _on_finding_row_changed(self, proxy_row: int) -> None:
-        self._select_finding(self._finding_index_for_proxy_row(proxy_row))
+        self._select_finding(self.findings.source_row_for_proxy(proxy_row))
 
     def _build_finding_row_ids(
         self,
@@ -2762,11 +2677,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _finding_index_for_group_row(self, row: ReviewRow | None) -> int:
         if row is None or row.user_data is None:
             return -1
-        if isinstance(row.row_id, tuple) and len(row.row_id) >= 3 and row.row_id[0] == "group_occ":
-            resolved = self._finding_index_for_row_id(row.row_id[2])
-            if resolved >= 0:
-                return resolved
-        return row.user_data if isinstance(row.user_data, int) else -1
+        if isinstance(row.user_data, int):
+            return row.user_data
+        return self.findings.source_model.row_for_id(row.user_data)
 
     def _effective_term_view(self) -> str:
         if self._term_view_override is not None:
@@ -2845,11 +2758,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _sync_group_row_to_finding(self, finding_index: int) -> None:
         target_row = -1
-        finding_id = self._finding_row_id_at(finding_index)
-        if finding_id is not None:
-            occ_row_id = self._group_row_id_by_finding.get(finding_id)
-            if occ_row_id is not None:
-                target_row = self.term_groups.proxy_row_for_id(occ_row_id)
+        row = self.findings.source_model.row_at(finding_index)
+        if row is not None and row.row_id is not None and row.group_id is not None:
+            target_row = self.term_groups.proxy_row_for_id(("group_occ", row.group_id, row.row_id))
         if target_row < 0 and finding_index >= 0:
             for r in range(self.term_groups.count()):
                 if self._finding_index_for_group_row(self.term_groups.row_at_proxy(r)) == finding_index:
@@ -2872,7 +2783,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if not self.findings.isHidden() or not self.term_groups.isHidden():
                 prompt = strings.MANUSCRIPT_FINDING_PROMPT
             elif total and self._term_filter == "unhandled":
-                hidden = sum("confirmed" in keys for keys in self._finding_group_status)
+                hidden = sum("confirmed" in row.filter_keys for row in self.findings.source_model._rows)
                 prompt = (strings.MANUSCRIPT_TERM_FILTER_UNHANDLED_EMPTY.format(count=hidden)
                           if hidden else strings.MANUSCRIPT_TERM_FILTER_EMPTY)
             elif total:
@@ -3354,7 +3265,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             "stale": strings.MANUSCRIPT_REPORT_STALE,
             "stopped": strings.MANUSCRIPT_REVIEW_STOPPED,
             "cancelled": strings.STATUS_CANCELLED_NOTE,
-            "error": self._review_detail,
+            "error": self._controller.review_detail,
         }
         tooltip = strings.MANUSCRIPT_REPORT_NOTE
         if self._review_state == "saved" and self._report is not None:
@@ -3748,14 +3659,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         previous = self._review_state
         self._cancel_pending()
         current_index = self.current_finding_index()
-        self._quiet_row_id = self._finding_row_id_at(current_index)
+        self._quiet_row_id = self.findings.current_row_id()
         self._quiet_fallback_index = current_index
         self._quiet_ref = self._finding_record(current_index)
         self._report = None
         self._finding_refs, self._finding_recheck, self._finding_saved = [], [], []
-        self._finding_row_ids, self._finding_index_by_id = [], {}
-        self._term_groups_data, self._finding_group_status = [], []
-        self._group_row_id_by_finding = {}
+        self._term_groups_data = []
         self._ambiguous = []
         self._render_ambiguous()
         # Hold on to nothing of the report that just went away.
@@ -3899,7 +3808,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         features = self._controller.review_features()
         report_scope = self._controller.reviews.report_scope_indices
         for index, record in enumerate(records):
-            view = self._record_views.get(record, payload, basis, features)
+            view = self._controller.record_views.get(record, payload, basis, features)
             state = view.state
             if not view.content_current:
                 continue
@@ -3961,10 +3870,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._controller.cancel_review()
 
     # -- segmented term and semantic run --------------------------------------
-    def _start_semantic_run(self) -> None:
-        """Start the serial segmented run (see the controller)."""
-        self._controller.start_semantic_run()
-
     def _stop_semantic(self, state: str | None = None) -> None:
         """Hard stop of the segmented run; results already stored stay."""
         self._controller.stop_semantic(state)
@@ -3996,10 +3901,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """Hard stop: nothing is written and nothing is offered afterwards."""
         self.preview.display(None)
         self._controller.stop_translation()
-
-    def _resumable(self) -> _Translation | None:
-        """The stopped run, while the text is exactly what it left."""
-        return self._controller.resumable()
 
     def _sync_translation(self) -> None:
         """An edit, an undo or a redo withdraws the offer to continue."""
@@ -5482,9 +5383,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if outcome.reset_capabilities:
             self._capabilities = None
 
-    def _retire_dictionary_requests(self) -> None:
-        self._controller.provenance.retire_requests()
-
     def begin_dictionary_identity_request(self) -> int:
         return self._controller.provenance.begin_identity_request()
 
@@ -5493,20 +5391,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     ) -> bool:
         return self._controller.provenance.apply_identity(identity, seq=seq)
 
-    def _forget_service_dictionary(self) -> bool:
-        return self._controller.provenance.forget_service_dictionary()
-
     def set_service_dictionary(self, identity: "DictionaryIdentityResult | None") -> None:
         self._controller.provenance.set_service_dictionary(identity)
 
-    def _write_service_dictionary(self, identity: "DictionaryIdentityResult | None") -> None:
-        self._controller.provenance._write_service_dictionary(identity)
-
     def clear_live_provenance(self, *, seq: int | None = None) -> bool:
         return self._controller.provenance.clear_live_provenance(seq=seq)
-
-    def _drop_conflicting_review_dictionary(self, revision: str | None) -> bool:
-        return self._controller.provenance._drop_conflicting_review_dictionary(revision)
 
     def _record_live_review_dictionary(self, dictionary: Mapping[str, Any] | None) -> None:
         self._controller.provenance.record_live_review_dictionary(dictionary)
@@ -6859,9 +6748,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.find_replace_one_button = bar.find_replace_one_button
         self.find_replace_segment_button = bar.find_replace_segment_button
 
-    def _set_find_replace_visible(self, visible: bool) -> None:
-        self.find_bar.set_replace_visible(visible)
-
     def _find_segment_context(self, side: str, *, offset: int | None = None) -> tuple[list[tuple[int, int]], int | None]:
         pairs = self._current_pairs()
         ranges = [
@@ -6882,9 +6768,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _refresh_find_matches(self, *, preserve_current: bool = True, cursor_offset: int | None = None) -> None:
         self.find_bar.refresh_matches(preserve_current=preserve_current, cursor_offset=cursor_offset)
 
-    def _highlight_find_match(self) -> None:
-        self.find_bar.highlight_match()
-
     def _update_find_controls(self, *, seg_idx: int | None = None) -> None:
         self.find_bar.update_controls(seg_idx=seg_idx)
 
@@ -6893,12 +6776,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _find_prev(self) -> None:
         self.find_bar.find_prev()
-
-    def _find_replace_current(self) -> None:
-        self.find_bar.replace_current()
-
-    def _find_replace_in_segment(self) -> None:
-        self.find_bar.replace_in_segment()
 
     # -- file continuity: import, clipboard, work position -------------------
     def _guard_text_inputs(self) -> None:
