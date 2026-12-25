@@ -147,6 +147,9 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         view = self._view
         return view._current_segment() if view._showing_segments() else None
 
+    def confirm_retranslate_protected(self, count: int) -> bool:
+        return self._view._confirm_retranslate_protected(count)
+
     def apply_target_write(
         self,
         changed: str,

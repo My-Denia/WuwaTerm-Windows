@@ -7,7 +7,12 @@ import pytest
 
 from wuwaterm_client.document.edit_store import _splices
 from wuwaterm_client.document.ownership import (
-    Document, edit, land, mark, numbered, plan, realign, replace_pair, translation_of, untranslated)
+    KEEP, Document, edit, land, mark, numbered, plan, realign, replace_pair,
+    stand, target_lines, translation_of, untranslated)
+from wuwaterm_client.document.protection import (
+    holding, open_protection, paragraph_protection_of, protected_lines, same_protection, standing)
+from wuwaterm_client.document.state import decode, encode
+from wuwaterm_client.manuscript import _paragraphs, language_direction_of, paragraph_hash
 
 FIXTURE = json.loads((Path(__file__).parents[1] / "contracts/document-ownership.json").read_text("utf-8"))
 
@@ -132,4 +137,91 @@ def test_nothing_is_offered_for_a_rewritten_line_whose_translation_was_added_to_
     doc = replaced(doc, "target", 5, 5, " mine")
     doc = replaced(doc, "source", 5, 5, "新")
     assert not untranslated(doc) and not plan(doc).pending
+
+
+def _confirm_for_test(doc: Document, step: dict, direction: str) -> Document:
+    doc = standing(doc, None)
+    lines = target_lines(doc)
+    paras = holding(_paragraphs(doc.target), lines)
+    confirmed = holding([step], lines)
+    lang_dir = language_direction_of(direction)
+    return stand(
+        doc,
+        lambda _line, idx: (
+            {
+                "target_index": paras[idx]["index"],
+                "target_hash": paragraph_hash(paras[idx]["text"]),
+                "origin": "confirmed",
+                "source_hash": paragraph_hash(step["source"]),
+                "direction": lang_dir,
+            }
+            if confirmed[idx] is not None and paras[idx] is not None
+            else KEEP
+        ),
+    )
+
+
+@pytest.mark.parametrize("case", FIXTURE["lines"]["cases"], ids=lambda case: case["name"])
+def test_target_lines_contract(case):
+    if case["name"] == "pasted-then-completed":
+        pytest.skip("depends on Core #804 pairing (not yet ported to Windows)")
+    units = [dict(drafted=True) | unit for unit in case.get("units") or ()]
+    doc = (
+        Document.seed(case["source"], case["target"], units)
+        if units
+        else open_protection(Document.reopen(case["source"], case["target"]), [])
+    )
+    direction = "en"
+    undo: list[tuple[Document, str]] = []
+    sent = ""
+    for step in case["edits"]:
+        op = step.get("op")
+        if op == "undo":
+            doc, direction = undo.pop()
+        elif op == "machine":
+            undo.append((doc, direction))
+            sent = doc.source
+            doc = mark(plan(standing(doc, None)), sent)
+        elif op == "land":
+            undo.append((doc, direction))
+            doc = land(doc, sent, sent, step["start"], step["end"], step["text"])
+            assert doc is not None
+        elif op == "retranslate":
+            undo.append((doc, direction))
+            doc = replace_pair(standing(doc, None), step["a"], step["b"], step["x"], step["y"], step["text"])
+        elif op == "realign":
+            undo.append((doc, direction))
+            doc = realign(doc, step["alignments"])
+        elif op == "confirm":
+            undo.append((doc, direction))
+            doc = _confirm_for_test(doc, step, direction)
+        elif op == "turn":
+            undo.append((doc, direction))
+            direction = "zh" if direction == "en" else "en"
+        elif op == "open":
+            entries = paragraph_protection_of(doc, None)
+            if step.get("without_state"):
+                doc = Document.reopen(doc.source, doc.target)
+            else:
+                reloaded = decode(encode(doc, True, draft=False), doc.source, doc.target)
+                assert reloaded is not None
+                doc = reloaded[0]
+            doc = open_protection(doc, entries)
+        else:
+            undo.append((doc, direction))
+            prev = doc
+            changes = step.get("changes") or [step]
+            for side in ("source", "target"):
+                sc = sorted((c for c in changes if c["side"] == side), key=lambda c: c["start"], reverse=True)
+                for c in sc:
+                    doc = replaced(doc, side, c["start"], c["end"], c["text"])
+            if op == "unify":
+                doc = same_protection(prev, doc, None)
+        consistent(doc)
+    held = {
+        ln: (ln.stood.kept["origin"] if ln.stood and isinstance(ln.stood.kept, dict) else "manual")
+        for ln in protected_lines(doc, None)
+    }
+    got = [[doc.target[ln.start:ln.end], ln.by, held.get(ln)] for ln in target_lines(doc)]
+    assert got == case["expected"]
 
