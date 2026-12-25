@@ -4097,7 +4097,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         finally:
             self._suppress_find_refresh = False
         self._consistency_feedback = ""
-        self._refresh_consistency_lqa()
+        if not self._my_terms_timer.isActive():  # else the refresh now due ends in this scan
+            self._refresh_consistency_lqa()
         if hasattr(self, "find_bar") and self.find_bar.isVisible():
             self._refresh_find_matches(preserve_current=True)
 
