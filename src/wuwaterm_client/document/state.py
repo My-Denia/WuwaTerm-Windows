@@ -26,7 +26,7 @@ from itertools import islice
 from ..segmentation import WHITESPACE
 from .ownership import Document, Owner, Parts, Unit, _changed, _keys, _pieces, _recover
 
-VERSION = 1
+VERSION = 2
 _INK = re.compile(f"[^{''.join(map(re.escape, sorted(WHITESPACE)))}]")
 _UNCERTAIN, _BY_LINE, _INFERRED = 1, 2, 4
 _ORIGINAL, _MIXED = 1, 2
@@ -183,8 +183,13 @@ def _list(value):
 def decode(state, source: str, target: str) -> tuple[Document, bool] | None:
     """The Document and whether its pairing was still unsaid, or None."""
     try:
-        if _count(state["version"]) != VERSION:
+        version = _count(state["version"])
+        if version not in (1, VERSION):
             return None
+        # Version 1 wrote a non-null owner baseline even for translations of unknown
+        # origin; ignore v1 owner baselines so nothing from v1 is written over,
+        # while keeping unit.baseline for hand-edit diffs.
+        trusted = version == VERSION
         flags = _count(state["flags"], 8)
 
         def text(value, body):
@@ -214,13 +219,14 @@ def decode(state, source: str, target: str) -> tuple[Document, bool] | None:
             if type(entry) is int:
                 unit = units[_count(entry, len(units))]
                 # An owner's texts are stripped; its unit keeps the indent.
-                owners.append(Owner(unit, unit.source.strip(), unit.target.strip(), unit.baseline))
+                owners.append(Owner(unit, unit.source.strip(), unit.target.strip(),
+                                    unit.baseline if trusted else None))
             else:
                 i, *rest = entry
                 unit = units[_count(i, len(units))]
                 x, y, base = texts(rest)
                 y = y or ("" if unit.human else (base or "").strip())
-                owners.append(Owner(unit, x, y, base))
+                owners.append(Owner(unit, x, y, base if trusted else None))
         attrs = []
         for bits, *ids in _list(state["attrs"]):
             bits = _count(bits, 4)

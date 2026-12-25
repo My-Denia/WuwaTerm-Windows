@@ -7,8 +7,8 @@ import pytest
 
 from test_document_ownership import FIXTURE as OWNERSHIP
 from test_document_ownership import consistent, played
-from wuwaterm_client.document.ownership import plan
-from wuwaterm_client.document.state import decode, encode
+from wuwaterm_client.document.ownership import Document, edit, plan
+from wuwaterm_client.document.state import VERSION, decode, encode
 
 CONTRACT = json.loads(
     (Path(__file__).parents[1] / "contracts/translation-state.json").read_text(encoding="utf-8")
@@ -56,3 +56,31 @@ def test_state_is_written_and_read_back(case):
 def test_state_that_does_not_fit_is_not_read(case):
     d = played(SCENARIOS[case["of"]])
     assert decode(json.loads(case["state"]), d.source, d.target) is None
+
+
+def test_v1_state_clears_owner_baselines_and_never_auto_replaces():
+    """Version 1 wrote owner baselines for unknown-origin pairs; reading v1 keeps
+    progress and unit baselines, clears owner baselines, and never auto-replaces."""
+    source, target = "甲。\n\n乙。", "a.\n\nb."
+    v2 = encode(Document.seed(source, target, [
+        dict(start=0, end=2, left=0, right=2, drafted=True),
+        dict(start=4, end=6, left=4, right=6, drafted=True),
+    ]), False, draft=False)
+    assert v2["version"] == VERSION == 2
+    v1 = {**v2, "version": 1}
+    back, inferred = decode(v1, source, target)
+    assert not inferred
+    consistent(back)
+    assert all(owner.baseline is None for part in back.src for owner in part.owners)
+    assert all(owner.unit.baseline is not None for part in back.src for owner in part.owners)
+    # Editing source raises rewrite (not changed) and schedules no replaceable slot.
+    edited = edit(back, "source", 1, 1, "新")
+    found = plan(edited)
+    assert found.pending == []
+    assert [n.kind for n in found.notices] == ["rewrite"]
+    # Saving upgrades to version 2 with null owner baselines, so reopening stays safe.
+    upgraded = encode(back, False, draft=False)
+    assert upgraded["version"] == 2
+    again, _ = decode(upgraded, source, target)
+    assert all(owner.baseline is None for part in again.src for owner in part.owners)
+    assert plan(edit(again, "source", 1, 1, "新")).pending == []
