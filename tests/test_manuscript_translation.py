@@ -312,8 +312,9 @@ def test_editing_after_a_failure_recomputes_remaining_paragraphs(qapp, side) -> 
     asyncio.run(scenario())
 
 
-def test_text_changed_while_a_request_is_in_flight_keeps_todays_refusal(qapp) -> None:
+def test_failure_or_pause_after_source_edit_keeps_real_reason_and_continues_on_edited_text(qapp) -> None:
     async def scenario():
+        # 1. Server error after an in-flight source edit preserves the real failure state & message, and Retry finishes.
         gate = asyncio.Event()
         transport = Transport(fail={3: failure()}, gate={3: gate})
         view = make_view(transport)
@@ -324,8 +325,33 @@ def test_text_changed_while_a_request_is_in_flight_keeps_todays_refusal(qapp) ->
         gate.set()
         await settle(view)
         assert view._payload["target"] == written(2) and len(view._undo_history) == 2
+        assert view._translate_state == "failed"
+        assert view.status_label.text() == failed_text(3, 2)
+        view.translate_button.click()
+        await settle(view)
         assert view._translate_state == "idle"
-        assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_CHANGED
+        assert view._payload["target"] == written(4)[:-1] + "丁]"
+        await view._api_client.aclose()
+        view.close()
+
+        # 2. Pausing after an in-flight source edit preserves the paused state and Continue finishes on edited text.
+        gate2 = asyncio.Event()
+        transport2 = Transport(gate={3: gate2})
+        view2 = make_view(transport2)
+        view2._translate()
+        await transport2.reached(3)
+        view2.source_edit.moveCursor(QTextCursor.MoveOperation.End)
+        view2.source_edit.insertPlainText("戊")
+        view2.cancel_button.click()
+        assert view2._translate_state == "paused"
+        assert view2.status_label.text() == strings.MANUSCRIPT_TRANSLATE_PAUSED.format(done=2, total=4)
+        gate2.set()
+        view2.translate_button.click()
+        await settle(view2)
+        assert view2._translate_state == "idle"
+        assert view2._payload["target"] == written(4)[:-1] + "戊]"
+        await view2._api_client.aclose()
+        view2.close()
     asyncio.run(scenario())
 
 
@@ -1459,8 +1485,9 @@ def test_source_edits_and_undo_while_translating_keep_unchanged_and_protect_huma
                     ))
         return out
 
-    async def run_case(hook):
+    async def run_case(hook, *, source_text: str = three):
         calls, reqs = 0, 0
+        req_segments: list[int] = []
         view_ref: list[ManuscriptView] = []
 
         async def handler(request: httpx.Request) -> httpx.Response:
@@ -1470,6 +1497,7 @@ def test_source_edits_and_undo_while_translating_keep_unchanged_and_protect_huma
             body = json.loads(request.content)
             reqs += 1
             req_num = reqs
+            req_segments.append(0)
             units = cut_units(body)
             src = body["source"]
 
@@ -1482,24 +1510,25 @@ def test_source_edits_and_undo_while_translating_keep_unchanged_and_protect_huma
                         text = src[u["core_start"]:u["core_end"]]
                         yield ds.frame("unit", **u)
                         hook(view_ref[0], calls, req_num, text)
+                        req_segments[-1] += 1
                         yield ds.frame("segment", **u, text=f"EN-{text.strip()[:6]}.", kind="llm", dictionary_miss=False)
                     yield ds.complete(len(units))
 
             return httpx.Response(200, stream=Stream())
 
-        view = make_view(handler, source=three)
+        view = make_view(handler, source=source_text)
         view_ref.append(view)
         try:
             view._translate()
             await settle(view)
-            return view._payload["target"], view._translate_state, view.status_label.text(), reqs
+            return view._payload["target"], view._translate_state, view.status_label.text(), reqs, req_segments
         finally:
             await view._api_client.aclose()
             view.close()
 
     async def scenario():
         # 1a. Edit already-translated machine paragraph -> retranslates with new source.
-        tgt, state, _, reqs = await run_case(
+        tgt, state, _, reqs, _ = await run_case(
             lambda v, c, _r, _t: replace_text(v.source_edit, p0[:6], "改后首段今汐") if c == 2 else None
         )
         assert state == "idle" and reqs == 2 and tgt == "EN-改后首段今汐.\n\nEN-第二段椿静静.\n\nEN-第三段忌炎在."
@@ -1509,48 +1538,71 @@ def test_source_edits_and_undo_while_translating_keep_unchanged_and_protect_huma
             if c == 2:
                 replace_text(v.target_edit, "EN-第一段今汐在.", "MY_HAND_T0.")
                 replace_text(v.source_edit, p0[:6], "改后首段今汐")
-        tgt, state, status, _ = await run_case(edit_human_and_source)
+        tgt, state, status, _, _ = await run_case(edit_human_and_source)
         assert state == "idle" and tgt == "MY_HAND_T0.\n\nEN-第二段椿静静.\n\nEN-第三段忌炎在."
         assert "原文已改写" in status
 
         # 2a. Edit in-flight paragraph once -> stale answer skipped, new text translated.
-        tgt, state, _, reqs = await run_case(
+        tgt, state, _, reqs, _ = await run_case(
             lambda v, c, _r, _t: replace_text(v.source_edit, p0[:6], "在译改首段今") if c == 1 else None
         )
         assert state == "idle" and reqs == 2 and tgt == "EN-在译改首段今.\n\nEN-第二段椿静静.\n\nEN-第三段忌炎在."
 
         # 2b. Continuous typing on paragraph 1 -> untouched paragraphs land and requests stay bounded.
-        tgt, state, status, reqs = await run_case(
+        tgt, state, status, reqs, _ = await run_case(
             lambda v, _c, r, t: replace_text(v.source_edit, t[:6], f"连打{r}次首段")
             if t.startswith(("第一", "连打")) else None
         )
         assert state == "idle" and reqs <= 3 and status == strings.MANUSCRIPT_TRANSLATE_CHANGED
         assert "EN-第二段椿静静." in tgt and "EN-第三段忌炎在." in tgt
 
+        # 2c. Earlier request skipped P0 AND landed P1-P2 (resetting empty_skips); editing the last remaining
+        # paragraph once on a later request must still finish instead of stopping prematurely.
+        def skip_early_then_edit_last_once(v, c, r, t):
+            if c == 1:
+                replace_text(v.source_edit, p0[:6], "先改首段今汐")
+            elif r == 2 and t.startswith("先改首段今汐"):
+                replace_text(v.source_edit, "先改首段今汐", "再改首段今汐")
+        tgt, state, status, reqs, _ = await run_case(skip_early_then_edit_last_once)
+        assert state == "idle" and reqs == 3 and status != strings.MANUSCRIPT_TRANSLATE_CHANGED
+        assert tgt == "EN-再改首段今汐.\n\nEN-第二段椿静静.\n\nEN-第三段忌炎在."
+
         # 3. Edit untranslated paragraph -> translates with updated text.
-        tgt, _, _, reqs = await run_case(
+        tgt, _, _, reqs, _ = await run_case(
             lambda v, c, _r, _t: replace_text(v.source_edit, p2[:6], "未译改三段忌") if c == 1 else None
         )
         assert reqs == 2 and tgt == "EN-第一段今汐在.\n\nEN-第二段椿静静.\n\nEN-未译改三段忌."
 
+        # 3b. Editing paragraph 5 while paragraph 1 is in flight keeps receiving paragraphs 1-4 on the
+        # first stream and only replans at unit 5 (no wasted model calls on paragraphs 2-4 or stale 5).
+        p3 = "第四段散华守在城门前。" + "雪花无声飘落。" * 140
+        p4 = "第五段秧秧整理完情报。" + "微风拂过山坡。" * 140
+        five = "\n\n".join((p0, p1, p2, p3, p4))
+        tgt, state, _, reqs, segs = await run_case(
+            lambda v, c, _r, _t: replace_text(v.source_edit, p4[:6], "末段改后秧秧") if c == 1 else None,
+            source_text=five,
+        )
+        assert state == "idle" and reqs == 2 and segs == [4, 1]
+        assert tgt == "EN-第一段今汐在.\n\nEN-第二段椿静静.\n\nEN-第三段忌炎在.\n\nEN-第四段散华守.\n\nEN-末段改后秧秧."
+
         # 4. Delete untranslated paragraph and delete in-flight paragraph.
-        tgt, _, _, _ = await run_case(
+        tgt, _, _, _, _ = await run_case(
             lambda v, c, _r, _t: replace_text(v.source_edit, "\n\n" + p2, "") if c == 1 else None
         )
         assert tgt == "EN-第一段今汐在.\n\nEN-第二段椿静静."
-        tgt, _, _, _ = await run_case(
+        tgt, _, _, _, _ = await run_case(
             lambda v, c, _r, _t: replace_text(v.source_edit, "\n\n" + p1, "") if c == 2 else None
         )
         assert tgt == "EN-第一段今汐在.\n\nEN-第三段忌炎在."
 
         # 5. Insert a new paragraph between P0 and P1 while P1 is in flight.
-        tgt, _, _, _ = await run_case(
+        tgt, _, _, _, _ = await run_case(
             lambda v, c, _r, _t: replace_text(v.source_edit, "\n\n" + p1[:6], "\n\n" + p_new + "\n\n" + p1[:6]) if c == 2 else None
         )
         assert tgt == "EN-第一段今汐在.\n\nEN-新增段漂泊者.\n\nEN-第二段椿静静.\n\nEN-第三段忌炎在."
 
         # 6. Merge already-translated P0 with in-flight P1 -> lands on the same line, P2 stays separate.
-        tgt, _, _, _ = await run_case(
+        tgt, _, _, _, _ = await run_case(
             lambda v, c, _r, _t: replace_text(v.source_edit, p0[-6:] + "\n\n" + p1[:6], p0[-6:] + p1[:6]) if c == 2 else None
         )
         assert tgt.startswith("EN-第一段今汐在.") and "\n\nEN-第三段忌炎在." in tgt and "EN-第一段今汐在.\n\n" not in tgt
@@ -1561,7 +1613,7 @@ def test_source_edits_and_undo_while_translating_keep_unchanged_and_protect_huma
                 replace_text(v.source_edit, p0[:6], "手滑首段今汐")
             elif c == 2:
                 v._undo_replace()
-        tgt, _, _, _ = await run_case(edit_then_undo)
+        tgt, _, _, _, _ = await run_case(edit_then_undo)
         assert tgt == "EN-第一段今汐在.\n\nEN-第二段椿静静.\n\nEN-第三段忌炎在."
 
         # 7b. Undo then redo user's own edit -> run continues with redone text.
@@ -1570,11 +1622,33 @@ def test_source_edits_and_undo_while_translating_keep_unchanged_and_protect_huma
                 replace_text(v.source_edit, p2[:6], "重做改三段忌")
                 v._undo_replace()
                 v._redo_edit()
-        tgt, _, _, _ = await run_case(edit_undo_redo)
+        tgt, _, _, _, _ = await run_case(edit_undo_redo)
         assert tgt == "EN-第一段今汐在.\n\nEN-第二段椿静静.\n\nEN-重做改三段忌."
 
         # 7c. Undo a step written by the run itself -> run stops instead of rewriting it.
-        tgt, state, _, reqs = await run_case(lambda v, c, _r, _t: v._undo_replace() if c == 2 else None)
+        tgt, state, _, reqs, _ = await run_case(lambda v, c, _r, _t: v._undo_replace() if c == 2 else None)
         assert state == "idle" and reqs == 1 and tgt == ""
+
+        # 7d. Pause after P0 lands, resume, then undo P0 -> stops immediately without waiting or rewriting P0.
+        gate_pause = asyncio.Event()
+        gate_resume = asyncio.Event()
+        tr_pause = Transport(gate={2: gate_pause, 3: gate_resume})
+        view_p = make_view(tr_pause)
+        try:
+            view_p._translate()
+            await tr_pause.reached(2)
+            view_p.cancel_button.click()
+            assert view_p._translate_state == "paused" and view_p._payload["target"] == written(1)
+            gate_pause.set()
+            view_p.translate_button.click()
+            await tr_pause.reached(3)
+            view_p._undo_replace()
+            assert not view_p._translating() and view_p._payload["target"] == ""
+            gate_resume.set()
+            await settle(view_p)
+            assert view_p._payload["target"] == "" and view_p._translate_state == "idle"
+        finally:
+            await view_p._api_client.aclose()
+            view_p.close()
 
     asyncio.run(scenario())

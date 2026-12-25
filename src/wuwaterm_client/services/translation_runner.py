@@ -686,7 +686,7 @@ class TranslationRunner:
             retry = self.translate_state == "failed"
             self.stop_translation()
             self._launch(replace(cursor, generation=self.translate_generation, retry=retry, undo_serial=None,
-                                 serials=set(), history_stepped=False,
+                                 serials=set(cursor.serials), history_stepped=False,
                                  probed=False, examples={}, example_basis=None, spot=None))
             return
         if single_segment:
@@ -946,6 +946,7 @@ class TranslationRunner:
                 run.scope = [(slot.start, slot.end) for slot in planned.pending]
                 run.landed = set()
                 run.mark = next(self._marks)
+                run.rescoped = False
             elif any((row["start"], row["end"]) not in run.landed
                      and any(row["start"] < b and a < row["end"] for a, b in run.scope) for row in rows):
                 # Anything translated in scope that this run did not land (typed by
@@ -1202,6 +1203,19 @@ class TranslationRunner:
             self._edits.join_translation = None
         return target, live_a, live_b
 
+    @staticmethod
+    def _unit_span(run: Translation, doc: DocumentText, unit: dict) -> tuple[int, int]:
+        a, b = doc.original(unit["start"]), doc.original(unit["end"])
+        # A tag exactly on an editor boundary belongs to that scope,
+        # even when the adjoining visible string is outside it.
+        if doc.tags:
+            lo, hi = next(
+                (x, y) for x, y in run.scope if doc.offset(x) <= unit["start"] and unit["end"] <= doc.offset(y)
+            )
+            a = lo if doc.offset(lo) == unit["start"] else a
+            b = hi if doc.offset(hi) == unit["end"] else b
+        return a, b
+
     def _receive(self, run: Translation, doc: DocumentText, event: str, item: dict) -> bool | str | None:
         if run.generation != self.translate_generation:
             raise ClientError(ERROR_CANCELLED)
@@ -1219,19 +1233,21 @@ class TranslationRunner:
                 self.host.report_status(strings.TRANSLATE_RETRY_AFTER.format(seconds=ceil(item["retry_after"])))
         elif event == "unit":
             run.units[item["start"]] = item
+            if (
+                run.segment is None
+                and run.replacement is None
+                and (p["source"] != run.source or run.history_stepped)
+            ):
+                a, b = self._unit_span(run, doc, item)
+                if not land_over(_landing_base(self._edits.ownership), run.mark, run.source, a, b, "x"):
+                    getattr(self.host, "show_translation_preview", lambda _: None)(None)
+                    return "replan"
             template = strings.MANUSCRIPT_TRANSLATE_RETRYING if run.retry else strings.MANUSCRIPT_TRANSLATING
             self.host.report_status(template.format(index=run.done + 1, total=run.count))
         elif event in ("draft", "segment"):
             unit = run.units[item["start"]]
-            a, b = doc.original(unit["start"]), doc.original(unit["end"])
-            # A tag exactly on an editor boundary belongs to that scope,
-            # even when the adjoining visible string is outside it.
-            if doc.tags:
-                lo, hi = next(
-                    (x, y) for x, y in run.scope if doc.offset(x) <= unit["start"] and unit["end"] <= doc.offset(y)
-                )
-                a = lo if doc.offset(lo) == unit["start"] else a
-                b = hi if doc.offset(hi) == unit["end"] else b
+            a, b = self._unit_span(run, doc, unit)
+            target_edited = p["target"] != run.target
             changed = self._edits.document_revision != run.revision or run.history_stepped
             self._check_destination(run)
             if event == "draft":
@@ -1294,8 +1310,8 @@ class TranslationRunner:
                         )
             run.kind = item["kind"]
             return (
-                changed
-                or p["source"] != run.source
+                target_edited
+                or (changed and p["source"] == run.source)
                 or run.authorized != self._memory_authorized()
                 or run.memory != self.host.precedents_selected()
             )
@@ -1307,17 +1323,30 @@ class TranslationRunner:
 
     async def run_translation(self, run: Translation) -> None:
         sent_doc: DocumentText | None = None
+        req_active = False
         req_landed = 0
         req_skipped = False
-        prior_skip = False
+        empty_skips = 0
+
+        def settle_request() -> None:
+            nonlocal req_active, empty_skips
+            if not req_active:
+                return
+            req_active = False
+            if req_landed > 0:
+                empty_skips = 0
+            elif req_skipped:
+                empty_skips += 1
+                if empty_skips >= 2:
+                    raise ClientError("destination_changed")
 
         async def prepare() -> dict:
-            nonlocal sent_doc, req_landed, req_skipped, prior_skip
-            if req_skipped:
-                prior_skip = True
+            nonlocal sent_doc, req_active, req_landed, req_skipped
+            settle_request()
             req_landed = 0
             req_skipped = False
             sent_doc, body = await self._prepare(run)
+            req_active = True
             return body
 
         async def receive(event, item):
@@ -1326,6 +1355,9 @@ class TranslationRunner:
                 await self._wait_for_composition()
             assert sent_doc is not None
             outcome = self._receive(run, sent_doc, event, item)
+            if outcome == "replan":
+                req_skipped = True
+                return "replan"
             if outcome == "skipped":
                 req_skipped = True
                 return False
@@ -1353,14 +1385,11 @@ class TranslationRunner:
                 await self._wait_for_composition()
                 if run.generation != self.translate_generation:
                     return
+                settle_request()
                 if not self._plan().pending:
                     break
-                if not req_landed:
-                    if not req_skipped:
-                        break
-                    if prior_skip:
-                        raise ClientError("destination_changed")
-                prior_skip = req_skipped
+                if not req_landed and not req_skipped:
+                    break
         except _NothingLeft:
             pass
         except ClientError as exc:
@@ -1487,7 +1516,16 @@ class TranslationRunner:
             return
         self.translate_task = None
         show = getattr(self.host, "show_translation_preview", None) or (lambda _draft: None)
-        if not self.translation_basis_unchanged(run):
+        payload = self._edits.payload
+        if run.segment is not None or run.replacement is not None:
+            invalidated = not self.translation_basis_unchanged(run)
+        else:
+            invalidated = payload["direction"] != run.direction
+            if not invalidated and (payload["source"] != run.source or payload["target"] != run.target):
+                run.source = payload["source"]
+                run.target = payload["target"]
+                run.rescoped = True
+        if invalidated:
             show(None)
             self.translate_run, self.translate_state = None, TRANSLATION_IDLE
             self.host.report_status(strings.MANUSCRIPT_TRANSLATE_CHANGED)

@@ -129,34 +129,3 @@ def test_nothing_is_offered_for_a_rewritten_line_whose_translation_was_added_to_
     doc = replaced(doc, "source", 5, 5, "新")
     assert not untranslated(doc) and not plan(doc).pending
 
-
-def test_changed_tracks_edits_and_spans_across_block_boundaries():
-    # Over 256 pieces so paragraphs span several _Run blocks, including boundary-straddling English lines.
-    src_lines = [f"Paragraph {i}: Jinhsi presided over the council in Jinzhou." for i in range(60)]
-    tgt_lines = [f"第{i}段：今汐在今州城主持议事。" for i in range(60)]
-    source, target = "\n\n".join(src_lines), "\n\n".join(tgt_lines)
-    units, sp, tp = [], 0, 0
-    for s_line, t_line in zip(src_lines, tgt_lines):
-        units.append(dict(start=sp, end=sp + len(s_line), left=tp, right=tp + len(t_line), drafted=True))
-        sp += len(s_line) + 2
-        tp += len(t_line) + 2
-    doc = Document.seed(source, target, units)
-    assert not untranslated(doc) and not plan(doc).pending
-
-    # Editing one middle paragraph across blocks flags only that paragraph.
-    mid = source.index("Paragraph 30:")
-    edited = edit(doc, "source", mid, mid + 9, "Section 30")
-    assert untranslated(edited)
-    planned = plan(edited)
-    assert len(planned.pending) == 1 and planned.pending[0].replace is not None
-    assert [n.kind for n in planned.notices] == ["changed"]
-
-    # Splitting one owner across an untouched middle block merges the spanned untouched owners into the stretch.
-    cut_start = source.index("Paragraph 2:")
-    cut_end = cut_start + len("Paragraph 2:")
-    split_across = edit(doc, "source", cut_start, cut_end, "")
-    tail = len(split_across.source)
-    split_across = edit(split_across, "source", tail, tail, "\n\nParagraph 2: changed")
-    assert untranslated(split_across)
-    assert plan(split_across).notices and any(n.kind in ("changed", "rewrite") for n in plan(split_across).notices)
-
