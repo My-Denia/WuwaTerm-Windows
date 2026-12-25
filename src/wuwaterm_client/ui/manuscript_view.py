@@ -364,7 +364,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._finding_index_by_id: dict[Hashable, int] = {}
         self._group_row_id_by_finding: dict[Hashable, Hashable] = {}
         self._quiet_row_id: Hashable | None = None
-        self._replacement_owner: tuple[Hashable | None, str] | None = None
+        self._replacement_owner: tuple[Hashable | None, str, str] | None = None
         self._quiet_fallback_index = -1
         self._quiet_ref: tuple[int, int, int] | None = None
         # Term inspector view mode ("grouped" default in long mode, "order" in short)
@@ -4202,15 +4202,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.status_label.setText(strings.MANUSCRIPT_MISMATCH_JUMPED.format(number=target_pair.index + 1))
 
     def _offer_replacement(self, index: int) -> None:
-        findings = self._report["findings"] if self._report is not None else ()
-        if not 0 <= index < len(findings):
-            self._replacement_owner = None
-            self.replacement_edit.clear()
-            return
-        candidates = findings[index]["candidates"]
+        finding = self._report["findings"][index] if self._report is not None and 0 <= index < len(self._report["findings"]) else None
+        candidates = finding["candidates"] if finding is not None else ()
         offer = candidates[0][self._payload["direction"]] if len(candidates) == 1 else ""
-        owner = (self.findings.current_row_id(), offer)
-        if owner != self._replacement_owner:
+        owner = (self.findings.current_row_id(), str((finding.get("source_span") or {}).get("text") or ""), offer) if finding is not None else None
+        if owner != self._replacement_owner or owner is None:
             self._replacement_owner = owner
             self.replacement_edit.setText(offer)
 

@@ -3280,6 +3280,50 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
         finally:
             v4.close()
             asyncio.run(c4.aclose())
+
+        # Repro 3 (short doc): replacing a multi-candidate term ('今汐') with an equal-length
+        # multi-candidate term ('秧秧') at the same span must clear the manual replacement.
+        def short_report(src: str, tgt: str) -> dict:
+            term = "今汐" if src.startswith("今汐") else "秧秧"
+            cands = (
+                [
+                    {"candidate_id": "a" * 64, "zh": term, "en": "Jinhsi" if term == "今汐" else "Yangyang", "category": "resonator", "sources": []},
+                    {"candidate_id": "b" * 64, "zh": term, "en": "Jinxi" if term == "今汐" else "Yanyang", "category": "resonator", "sources": []},
+                ]
+            )
+            return {
+                "request_id": f"short-{term}",
+                "source_revision": "1" * 64,
+                "target_revision": "2" * 64,
+                "rule_version": "review-v2",
+                "matcher_revision": "a" * 64,
+                "dictionary": {"schema_version": "1", "source_commit": "b" * 40, "term_count": 2, "revision": "a" * 64},
+                "coverage": {"evaluated": 1, "not_evaluated": 0, "rules": ["term"]},
+                "findings": [{
+                    "id": f"0:2:{term}",
+                    "rule_id": "review.term_pair",
+                    "verdict": "needs_review",
+                    "source_span": {"start": 0, "end": 2, "text": term},
+                    "target_span": {"start": 0, "end": 6, "text": "Person"},
+                    "candidates": cands,
+                    "candidates_truncated": False,
+                }],
+                "truncated": False,
+            }
+
+        v5 = ManuscriptView(ApiClient(None))
+        try:
+            install(v5, "今汐走过。", "Person walked by.")
+            v5._show_term_report(short_report("今汐走过。", "Person walked by."))
+            assert v5.finding_title.text() == "今汐"
+            assert v5.replacement_edit.text() == ""
+            v5.replacement_edit.setText("My Jinhsi")
+            v5._apply_edit({**v5._draft_snapshot(), "source": "秧秧走过。"})
+            v5._show_term_report(short_report("秧秧走过。", "Person walked by."))
+            assert v5.finding_title.text() == "秧秧"
+            assert v5.replacement_edit.text() == ""
+        finally:
+            v5.close()
     finally:
         view.close()
         asyncio.run(client.aclose())
