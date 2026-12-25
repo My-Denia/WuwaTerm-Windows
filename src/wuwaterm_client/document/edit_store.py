@@ -68,6 +68,7 @@ from .ownership import (
     Document,
     _paired,
     _paragraphs as ow_paragraphs,
+    _whole,
     memory_groups,
     plan,
     realign,
@@ -491,9 +492,11 @@ class DocumentEditStore:
             old, new = before[side], after[side]
             if old == new:
                 continue
+            steps = _text_steps(side, old, new, edits) or [(old, new, None)]
             held = edit_ownership(held, [
-                dict(side=side, start=start, end=end, text=text, rewrite="".join(rewrite), hand=hand)
-                for current, following, splice in _text_steps(side, old, new, edits) or [(old, new, None)]
+                dict(side=side, start=start, end=end, text=text, rewrite="".join(rewrite), hand=hand, whole=whole)
+                for current, following, splice in steps
+                for whole in (len(steps) == 1 and (splice is None or _whole(current, splice["start"], splice["old_end"])),)
                 for start, end, text, *rewrite in _splices(side, current, following, splice)])
         if preserve_origin and before["source"] == after["source"] and before["target"] != after["target"]:
             held = same_protection(prev, held, self.protecting())
@@ -594,41 +597,13 @@ class DocumentEditStore:
         self._cached_memory_entries()
         return self._memory[2]
 
-    def replaceable_target(
-        self,
-        pair: SegmentPair | None = None,
-        *,
-        span: tuple[int, int] | None = None,
-    ) -> tuple[int, int] | tuple[()] | None:
-        """Exact target range replaceable for ``pair`` or source ``span``; ``()`` if untranslated, else ``None``."""
-        entries = self._cached_memory_entries()
-        if pair is not None:
-            if pair.status == STATUS_UNPAIRED_TARGET:
-                return None
-            entry = self._memory[4].get(pair)
-            if entry is None or not entry.replaceable:
-                return None
-            return entry.tgt_spans[0] if entry.tgt_spans else ()
-        assert span is not None
-        start, end = span
-        doc = self.ownership
-        source, target = doc.source, doc.target
-        matched = [e for e in entries if any(a < end and start < b for a, b in e.src_spans)]
-        if not matched or not all(e.replaceable for e in matched):
+    def replaceable_target(self, pair: SegmentPair) -> tuple[int, int] | tuple[()] | None:
+        """Exact target range replaceable for ``pair``; ``()`` if untranslated, else ``None``."""
+        self._cached_memory_entries()
+        entry = self._memory[4].get(pair)
+        if entry is None or not entry.replaceable:
             return None
-        covered = sorted(s for e in matched for s in e.src_spans)
-        if covered[0][0] < start or covered[-1][1] > end:
-            return None
-        if source[start:covered[0][0]].strip() or source[covered[-1][1]:end].strip():
-            return None
-        if any(source[a[1]:b[0]].strip() for a, b in zip(covered, covered[1:])):
-            return None
-        targets = sorted(e.tgt_spans[0] for e in matched if e.tgt_spans)
-        if not targets:
-            return ()
-        if any(target[a[1]:b[0]].strip() for a, b in zip(targets, targets[1:])):
-            return None
-        return (targets[0][0], targets[-1][1])
+        return entry.tgt_spans[0] if entry.tgt_spans else ()
 
     def active_memory_context(self, side: str, offset: int) -> tuple[SegmentPair, str | None, str | None] | None:
         """The memory pair at ``(side, offset)`` and the source before and after it.

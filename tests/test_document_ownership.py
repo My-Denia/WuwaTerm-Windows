@@ -7,7 +7,7 @@ import pytest
 
 from wuwaterm_client.document.edit_store import _splices
 from wuwaterm_client.document.ownership import (
-    KEEP, Document, edit, land, mark, numbered, plan, realign, replace_pair,
+    KEEP, Document, _whole, edit, land, mark, numbered, plan, realign, replace_pair,
     stand, target_lines, translation_of, untranslated)
 from wuwaterm_client.document.protection import (
     holding, open_protection, paragraph_protection_of, protected_lines, same_protection, standing)
@@ -27,7 +27,8 @@ def replaced(d, side, start, end, text, *, hand=False):
     """The document after an editor writes ``text`` over ``[start, end)``."""
     before = getattr(d, side)
     splice = dict(start=start, old_end=end, new_end=start + len(text))
-    return edit(d, [dict(side=side, start=a, end=b, text=t, rewrite="".join(rewrite), hand=hand)
+    whole = _whole(before, start, end)
+    return edit(d, [dict(side=side, start=a, end=b, text=t, rewrite="".join(rewrite), hand=hand, whole=whole)
                     for a, b, t, *rewrite in _splices(side, before, before[:start] + text + before[end:], splice)])
 
 

@@ -3872,7 +3872,7 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
         hot = st.active_memory_context("target", run0_end)
         assert cold == hot and cold[0].index == 133
     elif case in ("5", "5b", "5c", "5d"):
-        # Non-contiguous target or source spans around another paragraph: adopting and single-segment retranslate must refuse.
+        # Non-contiguous target or source spans around another paragraph: adopting must refuse.
         if case == "5":
             src, tgt = "P0\n\nP1\n\nP2", "T0a\nT0b\n\nT1\n\nT2"
             doc = ow.Document.seed(src, tgt, [
@@ -3913,11 +3913,10 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
             view._refresh_tm_panel()
             pair = view._active_segment_pair()
             assert view._controller.edits.replaceable_target(pair) is None
-            assert view._controller.edits.replaceable_target(span=(pair.source.core_start, pair.source.core_end)) is None
             view._apply_tm_match(view.tm_panel.matches[0])
             assert view._payload["target"] == doc.target
             assert view._controller.edits.ownership == doc
-            assert view.status_label.text() == strings.TM_PANEL_APPLY_NO_SEGMENT
+            assert view.status_label.text() == strings.TM_PANEL_APPLY_NOT_PAIRED
             if case == "5d":
                 assert any(
                     p.status == "untranslated" and doc.source[p.source.start:p.source.end] == "NEW"
@@ -3936,7 +3935,6 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
         pairs = st.memory_pairs()
         assert len(pairs) == 1 and pairs[0].status == "needs_manual_split"
         assert st.replaceable_target(pairs[0]) is None
-        assert st.replaceable_target(span=(0, 11)) is None
     elif case == "6":
         # P2 and what was typed for it are not paired yet: P0 and P1 stay confirmable, P2 is not filled over it.
         doc = ow.edit(ow.Document.reopen("P0\n\nP1", "T0\n\nT1"), "source", 6, 6, "\n\nP2")

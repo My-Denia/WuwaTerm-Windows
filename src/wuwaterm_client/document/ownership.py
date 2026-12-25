@@ -354,6 +354,14 @@ class Document:
     # paragraph below the last: it answers the first paragraphs waiting there.
     # Never stored either: a file holds the pairs.
     typed: bool = False
+    # Paragraphs came or went while the two sides did not agree: that they agree
+    # since says nothing. Never stored.
+    chance: bool = False
+    # The units paired in order all the same, until a press has said so. Never stored.
+    counted: frozenset = frozenset()
+    # Another translation was written over all of the last one, and the source is
+    # the same since. Never stored.
+    renewed: bool = False
 
     def __post_init__(self):
         for name in ("src", "tgt"):
@@ -569,37 +577,69 @@ def _recover(doc, side):
     return replace(doc, **{name: _bind(parts, patches), cuts.name: saved})
 
 
-def edit(doc, side, start=None, end=None, text=None, *, hand=False):
+def edit(doc, side, start=None, end=None, text=None, *, hand=False, whole=False):
     """A list of dicts is one history step; coordinates follow the preceding
     splice. One replacement is a list of one.
 
     Paragraphs that pair one to one before an edit moves them are paired first:
     afterwards their numbers say something else."""
-    splices = [dict(side=side, start=start, end=end, text=text, hand=hand)] if isinstance(side, str) else list(side)
+    splices = (
+        [dict(side=side, start=start, end=end, text=text, hand=hand, whole=whole)]
+        if isinstance(side, str)
+        else list(side)
+    )
     return keeping(doc, _edit(doc, splices))
 
 
+def _whole(text: str, start: int, end: int) -> bool:
+    """Whether nothing of ``text`` is written outside ``[start, end)``."""
+    return not text[:start].strip() and not text[end:].strip()
+
+
+def _below(doc: Document, splice) -> bool:
+    """Whether the one splice that left ``doc`` only added, below all else on that side."""
+    return (
+        splice["start"] == splice["end"]
+        and not getattr(doc, splice["side"])[splice["start"] + len(splice["text"]):].strip()
+    )
+
+
 def _edit(doc, splices):
-    if any(q["side"] == "source" or _moves_lines(doc, q) for q in splices):
-        doc = _settled(doc)
+    now = _settled(doc) if any(q["side"] == "source" or _moves_lines(doc, q) for q in splices) else doc
+    before = now
     gained = dict(source=0, target=0)
+    one = splices[0] if len(splices) == 1 else None
+    whole = any(q.get("whole") for q in splices)
     for name, group in groupby(splices, itemgetter("side")):
         cuts = None
         for splice in group:
             if cuts is None and name in ("source", "target"):
-                cuts = _Cuts(doc, name)
-            before = doc
-            doc = _splice(doc, cuts, splice["side"], splice["start"], splice["end"], splice["text"],
+                cuts = _Cuts(now, name)
+            prev = now
+            if one is not None:
+                whole = whole or _whole(getattr(now, name), splice["start"], splice["end"])
+            now = _splice(now, cuts, splice["side"], splice["start"], splice["end"], splice["text"],
                           splice.get("rewrite", ""))
-            gained[name] += _gain(getattr(before, name), splice["start"], splice["end"], splice["text"])
-        doc = replace(doc, **{cuts.name: tuple(cuts.held.values())})
+            gained[name] += _gain(getattr(prev, name), splice["start"], splice["end"], splice["text"])
+        now = replace(now, **{cuts.name: tuple(cuts.held.values())})
     grown = any(n > 0 for n in gained.values())
     if any(gained.values()):
-        doc = replace(doc, held=not grown)
+        chance = (
+            not grown
+            or (not whole and _loose(before) and (before.chance or one is None or not _below(now, one)))
+        )
+        now = replace(now, held=not grown, chance=chance)
+    # A whole new translation is written for the source, or for one still to come; one older than a new source is not.
+    translation = all(q["side"] == "target" for q in splices)
+    if whole and (translation or doc.renewed):
+        now = replace(now, chance=False, counted=frozenset())
+    renewed = translation and (doc.renewed or (whole and bool(doc.target.strip())))
+    if renewed != now.renewed:
+        now = replace(now, renewed=renewed)
     if all(q["side"] == "source" for q in splices):
-        return doc
-    typed = len(splices) == 1 and _typed(doc, splices[0], gained["target"])
-    return doc if typed == doc.typed else replace(doc, typed=typed)
+        return now
+    typed = len(splices) == 1 and _typed(now, splices[0], gained["target"])
+    return now if typed == now.typed else replace(now, typed=typed)
 
 
 def _typed(doc, splice, gained):
@@ -675,7 +715,7 @@ def _settled(doc):
     paragraphs answer the waiting ones one to one."""
     if doc.held or not _loose(doc):
         return doc
-    paired = plan(doc, exact=True).document
+    paired = _sound(doc, True, None).document
     return replace(paired, by_line=doc.by_line, held=_loose(paired))
 
 
@@ -825,7 +865,7 @@ class Notice(NamedTuple):
             "align": "认不出哪段对哪段，请让译文段数不多于原文（用空行分段）后再按“翻译”。",
             "kept": "按现有译文处理，请核对。", "mixed": "混有未译内容，请在原文里选中后右键「翻译选区」。",
             "manual": "按你写的译文处理，请核对。",
-            "counted": "段落减少后，两边段数才一样。译文按顺序对应，请核对。", "order": "请按原文顺序移动译文。",
+            "counted": "段落增删过后，两边段数才一样。译文按顺序对应，请核对。", "order": "请按原文顺序移动译文。",
             "rewrite": "原文已改写，译文还是旧的，要重译请在原文里选中后右键「翻译选区」。",
             "changed": "原文改过了，继续翻译会重译。",
             "short": "译文比原文少，不知道缺的是哪些。",
@@ -1696,8 +1736,12 @@ def plan(doc: Document, *, exact: bool = False, missing=None) -> Plan:
             held = _pressed = doc, _sound(doc, False, None)
         result = held[1]
         if result.lumped if exact else result.short and missing:
-            return _sound(doc, exact, missing)
-        return result
+            result = _sound(doc, exact, missing)
+        return (
+            result._replace(document=replace(result.document, counted=frozenset()))
+            if result.document.counted
+            else result
+        )
 
 
 def release() -> None:
@@ -1728,9 +1772,12 @@ def _plan(doc, exact, missing):
         doc = replace(doc, tgt=Parts.of(_standing(given.tgt, doc.tgt)))
         if doc.uncertain:
             return Plan(doc, [], [Notice("align", 1, s.count("\n") + 1)], [])
+        # Edits brought the numbers here.
+        doc = replace(doc, chance=True, counted=frozenset(k.unit for k in _keys(doc.src)))
     notices, pending, done, short = [], [], [], []
     lumped, told = False, set()
     taken = []  # what is said of the translation paired here
+    counted = set(doc.counted)
     breaks = None
     def warn(a, b, kind):
         nonlocal breaks
@@ -1773,6 +1820,8 @@ def _plan(doc, exact, missing):
             if used.isdisjoint(block.keys):
                 done.append(_done(block, targets, s, t, warn, max(done[-1]["end"] if done else 0, pending[-1].end if pending else 0)))
                 used.update(block.keys)
+                if counted and any(k.unit in counted for k in block.keys):
+                    warn(a, b, "counted")
             else:
                 done.append(dict(start=a, end=b, origin="machine"))
             continue
@@ -1788,9 +1837,6 @@ def _plan(doc, exact, missing):
             if any(t[r:l].strip() for (_, r, _), (l, _, _) in zip(fills, fills[1:])):
                 warn(a, b, "ambiguous")
                 continue
-            counted = doc.held and len(written) == len(source)
-            if counted:
-                taken.append((a, b, "counted"))
             if len(written) == len(source):
                 rows = zip(source, written)
             elif len(written) > len(source):
@@ -1818,7 +1864,9 @@ def _plan(doc, exact, missing):
                 first, second = _pair(s[a + u:a + v], t[x + l:x + r], human=typed, typed=typed)
                 patches.append((a + u, a + v, first))
                 translations.append((x + l, x + r, second))
-                if not counted:
+                if doc.chance and len(written) == len(source):
+                    counted.update(k.unit for owners in _owner_lists(first) for k in owners)
+                else:
                     taken.append((a + u, a + v, "manual"))
             if len(written) > len(source):
                 taken.append((a, b, "mismatch"))
@@ -1843,7 +1891,9 @@ def _plan(doc, exact, missing):
         if any(b > c for (_, b), (c, _) in zip(spans, spans[1:])):
             warn(0, len(s), "ambiguous")
             return Plan(doc, [], notices, done, short)
-        paired = replace(doc, src=_bind(doc.src, patches), tgt=_bind(doc.tgt, translations), typed=False)
+        paired = replace(
+            doc, src=_bind(doc.src, patches), tgt=_bind(doc.tgt, translations), typed=False, counted=frozenset(counted)
+        )
         notices = []
         for said in taken:
             warn(*said)

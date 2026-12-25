@@ -5770,7 +5770,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         pair = self._active_segment_pair()
         target_span = None if pair is None else self._controller.edits.replaceable_target(pair)
         if target_span is None:
-            self.status_label.setText(strings.TM_PANEL_APPLY_NO_SEGMENT)
+            self.status_label.setText(strings.TM_PANEL_APPLY_NO_SEGMENT if pair is None else strings.TM_PANEL_APPLY_NOT_PAIRED)
             return
         text = match.entry.target_text
         raw = self._payload["target"]

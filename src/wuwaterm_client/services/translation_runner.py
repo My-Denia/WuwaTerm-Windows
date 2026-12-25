@@ -890,11 +890,7 @@ class TranslationRunner:
         if segment is None and (start, end) == (0, len(source)):
             replacement = (0, len(target))
         else:
-            replacement = (
-                self._edits.replaceable_target(span=(start, end))
-                if segment is not None
-                else translation_of(planned.document, start, end)
-            )
+            replacement = translation_of(planned.document, start, end)
             if replacement is None:
                 self.host.report_status(strings.MANUSCRIPT_TRANSLATE_WHOLE_PARAGRAPHS)
                 return
@@ -916,6 +912,7 @@ class TranslationRunner:
             )
             if needs_ask:
                 snap_rev = self._edits.document_revision
+                snap_doc = planned.document
                 snap_state = (source, target, payload["direction"], payload.get("alignments"))
                 confirm = getattr(self.host, "confirm_retranslate_protected", None)
                 if confirm is None or not confirm(touched):
@@ -924,6 +921,7 @@ class TranslationRunner:
                 cur = self._edits.payload
                 if (
                     self._edits.document_revision != snap_rev
+                    or self._edits.ownership is not snap_doc
                     or (cur["source"], cur["target"], cur["direction"], cur.get("alignments")) != snap_state
                 ):
                     self.host.report_status(strings.MANUSCRIPT_TRANSLATE_CHANGED)
