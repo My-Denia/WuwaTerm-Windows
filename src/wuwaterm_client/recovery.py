@@ -38,6 +38,8 @@ RECOVERY_FORMAT = "wuwaterm-recovery-v1"
 RECOVERY_DIR_NAME = "recovery"
 LEGACY_DRAFT_NAME = "draft.json"
 _MAX_ENVELOPE_BYTES = manuscript.MAX_V3_BYTES * 2 + 65536
+# A draft with nothing in it is a few hundred bytes, so a bigger file holds something.
+_MAY_HOLD_NOTHING_BYTES = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,15 +63,20 @@ def default_recovery_path(base_dir: Path | None = None) -> Path:
     return root / RECOVERY_DIR_NAME / f"draft-{uuid4().hex[:12]}.json"
 
 
+def _lock_of(path: Path) -> Any:
+    from PySide6.QtCore import QLockFile  # drafts are read without Qt too
+
+    lock = QLockFile(str(path.with_name(f"{path.name}.lock")))
+    lock.setStaleLockTime(0)  # held as long as the window is open
+    return lock
+
+
 def claim_draft(path: Path) -> Any:
     """Hold the draft at ``path``: its lock, or None while a live window holds
     it. Unlocking, or the process ending, lets it go."""
-    from PySide6.QtCore import QLockFile  # drafts are read without Qt too
-
     with contextlib.suppress(OSError):
         path.parent.mkdir(parents=True, exist_ok=True)
-    lock = QLockFile(str(path.with_name(f"{path.name}.lock")))
-    lock.setStaleLockTime(0)  # held as long as the window is open
+    lock = _lock_of(path)
     if lock.tryLock(0):
         return lock
     # Left by a window that is gone although its process id is in use again, or
@@ -77,6 +84,12 @@ def claim_draft(path: Path) -> Any:
     if lock.removeStaleLockFile() and lock.tryLock(0):
         return lock
     return None
+
+
+def _held(path: Path) -> bool:
+    """Whether a live window holds the draft, asked without locking it, which
+    writes a file. A lock that can be removed was left behind, and now is gone."""
+    return path.with_name(f"{path.name}.lock").exists() and not _lock_of(path).removeStaleLockFile()
 
 
 def _sweep(folder: Path) -> None:
@@ -155,18 +168,29 @@ def offer_draft(own: Path, worth: Callable[[dict[str, Any]], bool],
     if after in found:
         at = found.index(after) + 1
         found = found[at:] + found[:at]
+
+    def offerable(state: RecoveryState) -> bool:
+        return state.status == "corrupt" or (state.payload is not None and worth(state.payload))
+
     offer, others = None, 0
     for path in found:
-        lock = claim_draft(path)
+        # With one to offer the rest are only counted: no lock is taken and a big
+        # file is not read, or a long list of large drafts would freeze the window.
+        if offer is not None:
+            if _held(path):
+                continue
+            with contextlib.suppress(OSError):
+                if path.stat().st_size > _MAY_HOLD_NOTHING_BYTES or offerable(load_recovery(path)):
+                    others += 1
+                    continue
+        lock = claim_draft(path)  # to offer it, or to remove it as empty
         if lock is None:
             continue
         state = load_recovery(path)
-        if state.status == "corrupt" or (state.payload is not None and worth(state.payload)):
-            if offer is None:
-                offer = DraftOffer(path, state, lock)
-                continue
-            others += 1
-        elif state.status == "valid":
+        if offer is None and offerable(state):
+            offer = DraftOffer(path, state, lock)
+            continue
+        if state.status == "valid" and not offerable(state):
             clear_recovery(path)
         lock.unlock()
     if offer is not None:

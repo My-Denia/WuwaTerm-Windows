@@ -316,11 +316,13 @@ def test_only_a_draft_with_nothing_in_it_is_removed(tmp_path) -> None:
                            manuscript.empty_workfile() | {"entity_profiles": [
                                {"name": "今汐", "rendering": "Jinhsi", "pronoun": "she", "address": ""}]})
     os.utime(folder / "draft-profiles.json", (1_000_000, 1_000_000))
+    _left_behind(folder / "draft-long.json", "长" * 5000, 500_000)  # counted by its size
 
     offer = recovery.offer_draft(folder / "draft-own.json", has_recovery_content)
 
-    assert offer.path == folder / "draft-real.json" and offer.others == 1
-    assert sorted(path.name for path in folder.glob("*.json")) == ["draft-profiles.json", "draft-real.json"]
+    assert offer.path == folder / "draft-real.json" and offer.others == 2
+    kept = ["draft-long.json", "draft-profiles.json", "draft-real.json"]
+    assert sorted(path.name for path in folder.glob("*.json")) == kept
     offer.release()
 
 
