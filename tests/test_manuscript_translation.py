@@ -10,7 +10,7 @@ import document_stream as ds
 import pytest
 import qasync
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QTextCursor
+from PySide6.QtGui import QInputMethodEvent, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
@@ -302,7 +302,9 @@ def test_editing_after_a_failure_recomputes_remaining_paragraphs(qapp, side) -> 
         assert view._translate_state == "failed"
         editor = view.source_edit if side == "source" else view.target_edit
         editor.moveCursor(QTextCursor.MoveOperation.End)
-        editor.insertPlainText("丁")
+        ime = QInputMethodEvent()
+        ime.setCommitString("丁")
+        QApplication.sendEvent(editor, ime)
         assert view._translate_state == "idle" and view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RESUME
         assert view.status_label.text() != failed_text(3, 2)
         view._translate()

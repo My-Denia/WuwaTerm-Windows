@@ -2566,7 +2566,7 @@ def test_handwritten_next_paragraph_wins_over_inflight_translation():
         controller.start_translation()
         await until(lambda: len(client.translation_calls) == 3)
         manual = written(2) + "My third paragraph."
-        controller.edit_text("target", manual)
+        controller.edit_text("target", manual, hand=True)
         gate.set()
         await settle(controller)
         # The third paragraph is the person's; the run goes on to the fourth.
