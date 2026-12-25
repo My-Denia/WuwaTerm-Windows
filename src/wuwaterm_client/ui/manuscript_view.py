@@ -61,8 +61,8 @@ from ..manuscript import (
     restore_paragraph_protection, sanitize_duplicate_choices, save_workfile, serialize_workfile,
     _paragraphs as _manuscript_paragraphs,
 )
-from ..recovery import (DraftOffer, DraftWriter, RecoveryState, claim_draft, clear_recovery,
-                        offer_draft, save_recovery)
+from ..recovery import (LEGACY_DRAFT_NAME, DraftOffer, DraftWriter, RecoveryState, claim_draft,
+                        offer_draft, remove_draft, save_recovery)
 from ..search_replace import SearchReplaceController
 from ..segmentation import (
     SEGMENT_LIMIT, STATUS_NEEDS_MANUAL_SPLIT, STATUS_READY, STATUS_UNTRANSLATED, WHITESPACE,
@@ -169,6 +169,8 @@ _RECHECK_STATES = ("stale", "pending", "failed", "not_reviewed", "needs_manual_s
                    "unpaired_target")
 # Pairing verdicts a translation in flight has not settled yet.
 _TRANSLATION_PENDING_STATES = (STATUS_NEEDS_MANUAL_SPLIT,)
+# Tries in a row without the draft's lock before the person is told.
+_DRAFT_MISSES_TOLD = 3
 
 
 class _ManuscriptNotice(QLabel):
@@ -283,6 +285,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._tm_timer.timeout.connect(self._refresh_tm_panel)
         self._drafts = DraftWriter()
         self._draft_lock = None  # held while this window's draft is on disk
+        self._draft_misses = 0  # times in a row that lock was not to be had
         self._offer: DraftOffer | None = None  # another window's, on the banner
         self._recovery_timer = QTimer(self)
         self._recovery_timer.setSingleShot(True)
@@ -3640,14 +3643,22 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                                   + (strings.MANUSCRIPT_STATE_UNREADABLE if unreadable else ""))
         self._update_controls()
         if offered:
-            # The draft becomes this window's by moving the file, so there is no
-            # moment without one on disk.
-            self._drafts.cancel()
-            self._hold_draft()
-            self._offer.move_to(self._recovery_path)
-            self._offer = None
-        self._save_recovery_snapshot()
+            self._take_draft()
+        else:
+            self._save_recovery_snapshot()
         self._offer_recovery_draft(again=True)  # the next one, if there is one
+
+    def _take_draft(self) -> None:
+        """Make the restored draft this window's, with no moment without one on
+        disk. One of this version stays where it is: its file and its lock become
+        ours. The single draft of 0.26.0 is written anew before it is removed."""
+        offer, self._offer = self._offer, None
+        if offer.path.name == LEGACY_DRAFT_NAME:
+            offer.copied(self._save_recovery_snapshot() and self._drafts.wait())
+            return
+        self._clear_recovery_draft()  # what this window had has just been given up
+        self._recovery_path, self._draft_lock = offer.path, offer.lock
+        self._save_recovery_snapshot()
 
     def _discard_recovery_draft(self) -> None:
         if self._offer is not None:
@@ -3655,17 +3666,33 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._offer = None
         self._offer_recovery_draft(again=True)
 
-    def _hold_draft(self) -> None:
+    def _hold_draft(self) -> bool:
+        """Lock this window's draft. Nothing is written without the lock: another
+        window would take the draft for one left behind."""
         if self._draft_lock is None:
             self._draft_lock = claim_draft(self._recovery_path)
+        return self._draft_lock is not None
+
+    def _draft_missed(self) -> None:
+        self._draft_misses += 1
+        if self._draft_misses == _DRAFT_MISSES_TOLD:
+            self.status_label.setText(strings.RECOVERY_SAVE_FAILED)
+        self._recovery_timer.start()  # try again without waiting for another edit
+
+    def _draft_settled(self) -> None:
+        """The draft is held again, or none is needed."""
+        self._draft_misses = 0
+        if self.status_label.text() == strings.RECOVERY_SAVE_FAILED:
+            self.status_label.setText("")
 
     def _clear_recovery_draft(self) -> None:
         if self._recovery_path is not None:
             self._drafts.cancel()
-            clear_recovery(self._recovery_path)
+            remove_draft(self._recovery_path)
         if self._draft_lock is not None:
             self._draft_lock.unlock()
             self._draft_lock = None
+        self._draft_settled()
 
     def _schedule_recovery_save(self) -> None:
         if self._recovery_path is None:
@@ -3676,11 +3703,16 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._recovery_timer.stop()
             self._clear_recovery_draft()
 
-    def _save_recovery_snapshot(self) -> None:
+    def _save_recovery_snapshot(self) -> bool:
+        """Whether a write of the draft was handed to the writer."""
         if self._recovery_path is None:
-            return
+            return False
         self._recovery_timer.stop()
         if self.document_dirty and self._has_recovery_content(self._payload):
+            if not self._hold_draft():
+                self._draft_missed()
+                return False
+            self._draft_settled()
             # Take what may change while this thread goes on; the writer encodes,
             # serializes and syncs. The ownership document is never altered.
             low = self._controller.translator.alignments_for_file(stateless=True)
@@ -3688,15 +3720,16 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 snapshot = prepare_recovery_snapshot({**self._payload, "alignments": low},
                                                      self._controller.semantic_texts)
             except WorkfileError:
-                return
+                return False
             write = partial(
                 save_recovery, self._recovery_path, snapshot, source_path=self._path,
                 alignment_invalidations=copy.deepcopy(list(self._controller.alignment_invalidations)),
                 alignments=copy.deepcopy(self._payload["alignments"]))
             edits = self._controller.edits
             ownership, inferred = edits.ownership, edits.inferred
-            self._hold_draft()
             self._drafts.submit(lambda: write(translation_state=encode(ownership, inferred)))
+            return True
+        return False
 
     def _invalidate_report(self) -> None:
         previous = self._review_state

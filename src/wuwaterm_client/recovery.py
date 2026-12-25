@@ -6,7 +6,8 @@ JSON representation wrapped in a ``wuwaterm-recovery-v1`` envelope under
 
 Each window writes a ``draft-<id>.json`` of its own and holds
 ``<draft>.lock`` while that file is there, so a draft nobody holds was left by a
-window that is gone. ``draft.json`` is the single draft of 0.26.0 and older.
+window that is gone. A window that restores one takes over its file and lock.
+``draft.json`` is the single draft of 0.26.0 and older.
 
 The workfile inside is in a format without translation state, so that an older
 version can still restore the texts. Beside it the envelope carries
@@ -36,7 +37,6 @@ from wuwaterm_client.document_edits import MAX_SESSION_INVALIDATIONS, valid_inva
 RECOVERY_FORMAT = "wuwaterm-recovery-v1"
 RECOVERY_DIR_NAME = "recovery"
 LEGACY_DRAFT_NAME = "draft.json"
-MAX_LEFT_DRAFTS = 20  # left-behind drafts kept; older ones go so they cannot pile up
 _MAX_ENVELOPE_BYTES = manuscript.MAX_V3_BYTES * 2 + 65536
 
 
@@ -96,29 +96,27 @@ def _sweep(folder: Path) -> None:
         lock.unlock()  # which removes the lock file
 
 
+# Drafts restored or discarded in this run whose file would not go.
+_DONE_WITH: set[Path] = set()
+
+
+def remove_draft(path: Path) -> None:
+    """Remove a draft that has been dealt with. One that cannot be removed now is
+    not offered again in this run."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        _DONE_WITH.add(path)
+
+
 def _other_drafts(own: Path) -> list[Path]:
     """The drafts beside ``own`` that are not it, the newest first."""
     found = []
     for path in (own.parent / LEGACY_DRAFT_NAME, *own.parent.glob("draft-*.json")):
         with contextlib.suppress(OSError):
-            if path != own:
+            if path != own and path not in _DONE_WITH:
                 found.append((path.stat().st_mtime_ns, path.name, path))
     return [item[-1] for item in sorted(found, reverse=True)]
-
-
-def _drop_oldest(drafts: list[Path]) -> None:
-    """Of ``drafts``, newest first, keep ``MAX_LEFT_DRAFTS`` that no window holds."""
-    if len(drafts) <= MAX_LEFT_DRAFTS:
-        return
-    free = 0
-    for path in drafts:
-        lock = claim_draft(path)
-        if lock is None:
-            continue
-        free += 1
-        if free > MAX_LEFT_DRAFTS:
-            clear_recovery(path)
-        lock.unlock()
 
 
 @dataclass(slots=True)
@@ -134,22 +132,25 @@ class DraftOffer:
         self.lock.unlock()
 
     def discard(self) -> None:
-        clear_recovery(self.path)
+        remove_draft(self.path)
         self.release()
 
-    def move_to(self, path: Path) -> None:
-        """Make the file ``path``'s; left where it is if it cannot be moved."""
-        with contextlib.suppress(OSError):
-            os.replace(self.path, path)
+    def copied(self, written: bool) -> None:
+        """Its text went into another draft. Remove it, or keep it for a later
+        run if that one did not reach the disk."""
+        if written:
+            remove_draft(self.path)
+        else:
+            _DONE_WITH.add(self.path)
         self.release()
 
 
 def offer_draft(own: Path, worth: Callable[[dict[str, Any]], bool],
                 after: Path | None = None) -> DraftOffer | None:
     """The newest draft beside ``own`` that no window holds, or the one
-    following ``after``; one that reads but is not ``worth`` offering is passed."""
+    following ``after``. One that reads but holds nothing ``worth`` having back
+    is removed."""
     _sweep(own.parent)
-    _drop_oldest(_other_drafts(own))
     found = _other_drafts(own)
     if after in found:
         at = found.index(after) + 1
@@ -159,13 +160,14 @@ def offer_draft(own: Path, worth: Callable[[dict[str, Any]], bool],
         lock = claim_draft(path)
         if lock is None:
             continue
-        if offer is not None:
-            others += 1
-        else:
-            state = load_recovery(path)
-            if state.status == "corrupt" or (state.payload is not None and worth(state.payload)):
+        state = load_recovery(path)
+        if state.status == "corrupt" or (state.payload is not None and worth(state.payload)):
+            if offer is None:
                 offer = DraftOffer(path, state, lock)
                 continue
+            others += 1
+        elif state.status == "valid":
+            clear_recovery(path)
         lock.unlock()
     if offer is not None:
         offer.others = others
@@ -269,14 +271,16 @@ def load_recovery(path: Path) -> RecoveryState:
 _WRITER = futures.ThreadPoolExecutor(1, "recovery-draft")
 
 
-def _write_quietly(write: Callable[[], None]) -> None:
+def _write_quietly(write: Callable[[], None]) -> bool:
     with gc_pause.paused():
         try:
             write()
+            return True
         except (OSError, manuscript.WorkfileError):
             pass  # A draft that cannot be written is skipped; the next one may be.
         except Exception:
             sys.excepthook(*sys.exc_info())
+    return False
 
 
 class DraftWriter:
@@ -290,9 +294,10 @@ class DraftWriter:
         self._drop_waiting()
         self._queued.append(_WRITER.submit(_write_quietly, write))
 
-    def wait(self) -> None:
-        """Until every draft still to be written is on disk."""
+    def wait(self) -> bool:
+        """Until every draft still to be written is on disk; whether the last got there."""
         futures.wait(self._queued)
+        return bool(self._queued) and self._queued[-1].result()
 
     def cancel(self) -> None:
         """Drop what has not started and wait for what has, so that a draft

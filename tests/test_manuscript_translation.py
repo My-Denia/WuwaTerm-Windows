@@ -600,7 +600,9 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
             assert restarted._payload["target"] == "Recovered target."
             assert restarted.document_dirty
             restarted._drafts.wait()
-            assert not left.exists() and load_recovery(own).status == "valid"
+            # The restored draft is now this window's: same file.
+            assert restarted._recovery_path == left and load_recovery(left).status == "valid"
+            assert not own.exists()
         finally:
             restarted.cancel_background_work(clear_recovery_draft=True)
             restarted.close()
