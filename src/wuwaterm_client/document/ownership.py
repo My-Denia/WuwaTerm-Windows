@@ -339,9 +339,9 @@ class Document:
         else:
             src, tgt = _paired(source, target)
             if len(tgt) > len(src):
-                return replace(cls.seed(source, target), uncertain=True)
+                return _mark_confirmed(replace(cls.seed(source, target), uncertain=True), confirmed)
             if len(tgt) < len(src):
-                return cls.seed(source, target)
+                return _mark_confirmed(cls.seed(source, target), confirmed)
             pairs = [(a, b, x, y) for (a, b), (x, y) in zip(src, tgt)]
             # Blank lines cut the source and none the translation: line by line.
             by_line = bool(target.strip() and _BLANK.search(source) and not _BLANK.search(target)
@@ -352,7 +352,7 @@ class Document:
             if any(l < y and x < r for l, r in confirmed):
                 unit.update(human=True, baseline=target[x:y])
             units.append(unit)
-        return replace(cls.seed(source, target, units), by_line=by_line)
+        return _mark_confirmed(replace(cls.seed(source, target, units), by_line=by_line), confirmed)
 
     @classmethod
     def seed(cls, source, target="", units=()):
@@ -1757,3 +1757,61 @@ def land_over(doc: Document, request, sent: str, start: int, end: int, text: str
                            target=doc.target[:x] + prefix + text + suffix + doc.target[x:],
                            tgt=_bind(doc.tgt, [(x, x, new)])), None
     return None
+
+
+def _mark_confirmed(doc: Document, confirmed: Sequence[tuple[int, int]]) -> Document:
+    """Mark unowned target pieces inside ``confirmed`` ranges as hand-written."""
+    if not confirmed:
+        return doc
+    pos, pieces = 0, []
+    for p in doc.tgt:
+        end = pos + len(p.text)
+        pieces.append(p._replace(original=False) if not p.owners and p.original and p.text.strip()
+                      and any(l < end and pos < r for l, r in confirmed) else p)
+        pos = end
+    return replace(doc, tgt=Parts.of(pieces))
+
+
+def _lines(text: str) -> str:
+    return "\n".join(part for line in _NEWLINE.split(text) if (part := line.strip()))
+
+
+def _rows_of(parts: Parts, standing: dict[Owner, list[str]] | None = None):
+    rows: list[list] = [[False, False, {}]]
+    last: tuple[Owner, ...] = ()
+    for p in parts:
+        for i, text in enumerate(_NEWLINE.split(p.text)):
+            if i:
+                rows.append([False, False, {}])
+                if standing is not None:
+                    for k in last:
+                        standing[k].append("\n")
+            row, ink = rows[-1], bool(text.strip())
+            if ink:
+                row[0], row[1], last = True, row[1] or not p.original or p.mixed, p.owners
+            for k in last:
+                if standing is not None:
+                    standing.setdefault(k, []).append(text)
+                if ink:
+                    row[2][k] = None
+    return rows
+
+
+def wrote(doc: Document) -> list[str | None]:
+    """Who wrote each line of the target: 'machine', 'hand', 'unknown', or None."""
+    standing: dict[Owner, list[str]] = {}
+    home: dict[Owner, int] = {}
+    for i, (_, _, owners) in enumerate(_rows_of(doc.src)):
+        for k in owners:
+            home.setdefault(k, i)
+    tgt_rows = _rows_of(doc.tgt, standing)
+    joined = {k: _lines("".join(chunks)) for k, chunks in standing.items()}
+    return [
+        None if not ink else (
+            "hand" if hand or any(k.unit.human or joined[k] != k.target or home.get(k) != home.get(own[0]) for k in own)
+            else "machine" if own and all(k.baseline is not None and _lines(k.baseline) == k.target for k in own)
+            else "unknown"
+        )
+        for ink, hand, owners in tgt_rows
+        for own in (tuple(owners),)
+    ]
