@@ -1494,7 +1494,6 @@ TM_PANEL_UNUSABLE = "本机的翻译记忆文件无法使用：{reason} 文件�
 TM_PANEL_NO_SEGMENT = "把光标放到一段上，这里列出这一段已确认的译文。"
 TM_PANEL_NO_SOURCE = "这一段没有原文（只有译文），没有可以查询的原文。"
 TM_PANEL_SOURCE_TOO_LONG = "这一段原文有 {length} 字，超过翻译记忆的上限 {max} 字，没有可查询的匹配。"
-TM_PANEL_CONFIRM_TOO_LONG = "当前段原文有 {length} 字，超过翻译记忆的上限 {max} 字，没有存入。"
 TM_PANEL_NO_MATCH = "这一段还没有已确认的译文。确认这一段之后就会出现在这里。"
 TM_MATCH_CONTEXT_EXACT = "上下文匹配"
 TM_MATCH_EXACT = "精确匹配"
