@@ -24,7 +24,7 @@ from typing import Any
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu,
+    QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QPushButton,
     QSizePolicy, QSplitter, QVBoxLayout, QWidget,
 )
@@ -43,7 +43,7 @@ from ..config import MAX_PANEL_WIDTH, MIN_PANEL_WIDTH
 from ..errors import ClientError
 from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
-from ..document.ownership import Document, numbered, partial_correspondence, translations_of
+from ..document.ownership import Document, numbered, partial_correspondence, release, translations_of
 from ..document.state import decode, encode
 from ..document_controller import (
     DOCUMENT_REVIEW_LIMIT as _DOCUMENT_REVIEW_LIMIT, Translation as _Translation,
@@ -111,7 +111,7 @@ from ..termbase import (
     extract_term_promotion_candidate,
 )
 from . import review_states
-from .components import Banner, ChevronComboBox, TranslationPreview
+from .components import Banner, ChevronComboBox, ChevronSpinBox, TranslationPreview
 from .entity_profiles_dialog import EntityProfilesDialog
 from .editor_widget import (
     LosslessEditor,
@@ -3783,6 +3783,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._update_controls()
 
     def _clear_transient_views(self):
+        self._missing_timer.stop()
+        self._asked_of = None
+        self.missing_banner.clear()
+        release()
         self.preview.display(None)
         if self.context_dialog is not None:
             self.context_dialog.reject()
@@ -4059,33 +4063,37 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         kind, numbers = numbered(source, short)
         unit = strings.MANUSCRIPT_MISSING_UNIT[kind]
 
+        every = len(short.paragraphs) - short.translated
+        ask = strings.MANUSCRIPT_MISSING_ASK.format(first=numbers[0], last=numbers[-1], unit=unit, count=short.translated)
+
         def others() -> None:
-            menu = QMenu(self)
-            menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-            menu.addSection(strings.MANUSCRIPT_MISSING_START.format(unit=unit))
-            every = len(short.paragraphs) - short.translated
-            for (a, b), number in zip(short.paragraphs[:short.translated], numbers):
-                label = f"{number} {source[a:b][:16]}".replace("&", "&&")
-                if every == 1:
-                    menu.addAction(label, lambda start=a: self._answer_missing((start, 1)))
-                    continue
-                counts = menu.addMenu(label)
-                for count in range(1, every + 1):
-                    counts.addAction(strings.MANUSCRIPT_MISSING_COUNT.format(count=count, unit=unit),
-                                     lambda start=a, count=count: self._answer_missing((start, count)))
-            menu.addSeparator()
-            menu.addAction(strings.MANUSCRIPT_MISSING_WHOLE.format(count=len(numbers), unit=unit)).setEnabled(False)
-            menu.popup(self.missing_banner.mapToGlobal(self.missing_banner.rect().bottomRight()))
+            start, count = ChevronComboBox(self), ChevronSpinBox(self)
+            start.setAccessibleName(strings.MANUSCRIPT_MISSING_START.format(unit=unit))
+            start.setSizeAdjustPolicy(start.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            start.setMinimumContentsLength(12)
+            start.addItems([f"{number} {' '.join(source[a:min(b, a + 16)].split())}"
+                            for (a, b), number in zip(short.paragraphs[:short.translated], numbers)])
+            count.setAccessibleName(strings.MANUSCRIPT_MISSING_COUNT.format(unit=unit))
+            count.setRange(1, every)
+            words = [QLabel(text, self) for text in strings.MANUSCRIPT_MISSING_CHOOSE.format(
+                start="\n", count="\n", unit=unit).split("\n")]
+            self.missing_banner.show_message(
+                ask + strings.MANUSCRIPT_MISSING_WHOLE.format(count=len(numbers), unit=unit), SEVERITY_INFO,
+                primary=True, fields=(words[0], start, words[1], count, words[2]), actions=(
+                    (strings.MANUSCRIPT_TRANSLATE_CONTINUE, lambda: self._answer_missing(
+                        (short.paragraphs[start.currentIndex()][0], count.value()))),
+                ))
+            start.setFocus()
 
         self.missing_banner.show_message(
-            strings.MANUSCRIPT_MISSING_ASK.format(first=numbers[0], last=numbers[-1], unit=unit, count=short.translated),
-            SEVERITY_INFO, primary=True, actions=(
-                (strings.MANUSCRIPT_MISSING_LAST.format(number=numbers[short.translated], unit=unit), lambda: self._answer_missing("last")),
-                (strings.MANUSCRIPT_MISSING_OTHER.format(unit=unit), others),
+            ask, SEVERITY_INFO, primary=True, actions=(
+                (strings.MANUSCRIPT_MISSING_LAST.format(number=numbers[short.translated], unit=unit),
+                 lambda: self._answer_missing((short.paragraphs[short.translated][0], every))),
+                (strings.MANUSCRIPT_MISSING_OTHER.format(some=strings.MANUSCRIPT_MISSING_SOME[every > 1], unit=unit), others),
             ))
         return True
 
-    def _answer_missing(self, missing: str | tuple[int, int]) -> None:
+    def _answer_missing(self, missing: tuple[int, int]) -> None:
         if not self._input_ready() or not self._translate_ready():
             return
         if self._controller.edits.ownership is not self._asked_of:

@@ -61,7 +61,7 @@ def played(case):
             d = result
         elif op == "plan":
             missing = e.get("missing")
-            d = plan(d, missing=(missing["start"], missing["count"]) if isinstance(missing, dict) else missing).document
+            d = plan(d, missing=missing and (missing["start"], missing["count"])).document
         elif op == "edit":
             d = edit(d, e["changes"])
         elif op == "replace":

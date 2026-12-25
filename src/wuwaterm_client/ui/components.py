@@ -257,10 +257,12 @@ class Banner(QFrame):
         *,
         dismissal_key: object = None,
         primary: bool = False,
+        fields: Sequence[QWidget] = (),
     ) -> None:
         """Replace whatever the banner was showing with this message.
 
         ``primary``: the first action is what most people want.
+        ``fields``: what the actions read, shown before them and gone with them.
 
         ``request_id`` has three states, not two, and the third is why the
         default is a sentinel rather than ``None``. A request that failed
@@ -280,6 +282,8 @@ class Banner(QFrame):
             set_dynamic_property(widget, "severity", value)
 
         _clear_layout(self._actions_layout)
+        for field in fields:
+            self._actions_layout.addWidget(field)
         for index, (label, callback) in enumerate(actions):
             button = QPushButton(label, self._actions_host)
             button.setObjectName("primaryButton" if primary and not index else "secondaryButton")

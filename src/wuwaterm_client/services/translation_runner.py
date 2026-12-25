@@ -296,12 +296,11 @@ class TranslationRunner:
         for every keystroke."""
         if self.translating() or self.resumable() is not None or not unpaired(self._edits.ownership):
             return None
-        with gc_pause.paused():
-            return next(iter(plan(self._edits.ownership, request=self._stopped).short), None)
+        return next(iter(plan(self._edits.ownership, request=self._stopped).short), None)
 
-    def answer(self, missing: str | tuple[int, int]) -> None:
-        """Which paragraphs the translation lacks (``plan``): the rest are paired and
-        these translated, as one step that undo takes back whole."""
+    def answer(self, missing: tuple[int, int]) -> None:
+        """Which paragraphs the translation lacks (``plan``): the rest of that stretch
+        are paired and these translated, as one step that undo takes back whole."""
         self.sync_edits()
         planned = plan(self._edits.ownership, missing=missing, request=self._stopped)
         if planned.document is self._edits.ownership:
