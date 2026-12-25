@@ -635,7 +635,8 @@ def test_the_panel_follows_the_caret_while_the_terms_track_is_showing(qapp, memo
         view._caret_side = "target"
         view._follow_caret()
         assert view.tm_panel.matches[0].entry.target_text == "首句。"
-        view.target_edit.set_raw_cursor_offset(len("甲句。"))
+        view._caret_side = "source"
+        view.source_edit.set_raw_cursor_offset(source.index("Second"))
         view._follow_caret()
         assert view.tm_panel.matches[0].entry.target_text == "乙句。"
     finally:
@@ -3696,5 +3697,69 @@ def test_confirm_uses_ownership_pairing_across_splits_mismatches_and_single_newl
         view._confirm_segment_to_memory()
         held = protected_lines(view._controller.edits.ownership, view._controller.edits.protecting())
         assert [view._payload["target"][ln.start:ln.end] for ln in held] == ["Line 50 content"]
+    finally:
+        view.close()
+
+
+def test_large_document_adopt_lands_in_place_and_context_matches_before_and_after_check(qapp, memory, tmp_path) -> None:
+    """Large unaligned manuscripts share one pairing rule across caret lookup and full-document check."""
+    from wuwaterm_client import manuscript
+    from wuwaterm_client.document import ownership as ow
+    from wuwaterm_client.termbase import TermbaseStore
+
+    # 1. 120 paragraphs (>50k chars), para 60 untranslated: adopting TM lands right after para 59.
+    paras = [f"第{i:03d}段：" + ("声骸共鸣测试文本" * 58) for i in range(120)]
+    src = "\n\n".join(paras)
+    sp = ow._paragraphs(src)
+    doc = ow.mark(ow.plan(ow.Document.reopen(src, "", None)), 1)
+    for i, (sa, sb) in enumerate(sp):
+        if i != 60:
+            doc = ow.land(doc, 1, src, sa, sb, f"Para {i:03d}: translation text.")
+    memory.add(paras[60], "Adopted para 60.", "en", origin="human_confirmed")
+    view = ManuscriptView(ApiClient(None), translation_memory=memory)
+    try:
+        wf = manuscript.empty_workfile()
+        wf.update(source=doc.source, target=doc.target, direction="en")
+        view._replace_document(wf, None)
+        view._controller.edits.ownership = doc
+        view._controller.edits.inferred = False
+        view.source_edit.set_raw_cursor_offset(src.index(paras[60]) + 5)
+        view._caret_side = "source"
+        view._follow_caret()
+        view._apply_tm_match(view.tm_panel.matches[0])
+        target_paras = view._payload["target"].split("\n\n")
+        assert target_paras[0] == "Para 000: translation text."
+        assert target_paras[59] == "Para 059: translation text."
+        assert target_paras[60] == "Adopted para 60."
+
+        # 2. Same caret yields identical neighbours before and after Check Memory,
+        #    and an earlier 2-in-1 merged paragraph keeps term-promotion baselines aligned.
+        paras2 = [f"第{i:04d}段声骸测试" + ("内容" * 10) for i in range(1400)]
+        src2 = "\n\n".join(paras2)
+        sp2 = ow._paragraphs(src2)
+        units2 = [(sp2[0][0], sp2[1][1], "Merged zero and one")] + [
+            (sp2[i][0], sp2[i][1], f"Echo {i:04d} draft") for i in range(2, 1400)
+        ]
+        tgt2 = "\n\n".join(u[2] for u in units2)
+        pos, seed_units = 0, []
+        for a, b, t in units2:
+            seed_units.append(dict(start=a, end=b, left=pos, right=pos + len(t), human=False))
+            pos += len(t) + 2
+        doc2 = ow.Document.seed(src2, tgt2, seed_units)
+        store = TermbaseStore(tmp_path / "tb.json", clock=lambda: "2026-12-26T00:00:00Z")
+        view._termbase_store = store
+        wf2 = manuscript.empty_workfile()
+        wf2.update(source=doc2.source, target=doc2.target, direction="en")
+        view._replace_document(wf2, None)
+        view._controller.edits.ownership = doc2
+        view._controller.edits.inferred = False
+        view._capture_tm_promote_baselines()
+        off501 = src2.index(paras2[501]) + 2
+        before = view._controller.active_memory_context("source", off501)
+        view._check_memory_reuse()
+        after = view._controller.active_memory_context("source", off501)
+        assert before == after
+        assert before[1] == paras2[500] and before[2] == paras2[502]
+        assert before[0].index == after[0].index
     finally:
         view.close()

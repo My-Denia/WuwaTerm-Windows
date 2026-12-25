@@ -556,7 +556,7 @@ def remap_for_target_fill(alignments: list | None, source: str, next_target: str
                         fill=fill, ambiguous=matching if len(matching) > 1 else ())
 
 
-_BLANK_LINE_RE = re.compile(r"\r?\n[ \t]*\r?\n")
+_BLANK_LINE_RE = re.compile(r"(?:\r\n|\r(?!\n)|\n)[^\S\r\n]*(?:\r\n|\r|\n)")  # as ownership._BLANK
 
 
 def paragraph_separator(source: str) -> str:
