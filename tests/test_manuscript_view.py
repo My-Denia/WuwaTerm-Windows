@@ -3656,3 +3656,87 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
     finally:
         view.close()
         asyncio.run(client.aclose())
+
+
+def test_opening_sparse_long_manuscript_remaps_selected_segment_and_roundtrips(qapp, tmp_path: Path, monkeypatch) -> None:
+    """Opening a >512-segment sparse Web workfile remaps progress.current before
+    selecting the segment row, preserves results/protection across save/reopen,
+    and notices when >512 checked results exceed the file cap."""
+    from wuwaterm_client import manuscript, segment_records as sr, segmentation as seg, strings
+
+    src = "\n\n".join(f"第{i+1}段。" + "甲" * 1000 for i in range(520))
+    tgt = "\n\n".join(f"Para {i+1}. " + "a" * 1000 for i in range(520))
+    pairs = seg.pair_segments(src, tgt)
+    assert len(pairs) == 520
+    cur_idx, done_idx = 510, 517
+    p_cur, p_done = pairs[cur_idx], pairs[done_idx]
+    basis = {
+        "rule_version": "review-v2",
+        "dictionary": {"schema_version": "1", "source_commit": "a" * 40, "term_count": 1, "revision": "b" * 64},
+        "matcher_revision": "c" * 64,
+    }
+    web_payload = {
+        **manuscript.empty_workfile(),
+        "source": src, "target": tgt, "direction": "en",
+        "segments": [
+            {
+                "index": 0, "segmentation_version": "segmentation-v1",
+                "source_start": p_cur.source.core_start, "source_end": p_cur.source.core_end,
+                "target_start": p_cur.target.core_start, "target_end": p_cur.target.core_end,
+                "source_hash": sr.content_hash(src[p_cur.source.core_start:p_cur.source.core_end]),
+                "target_hash": sr.content_hash(tgt[p_cur.target.core_start:p_cur.target.core_end]),
+                "status": "pending", "direction": None, "alignment_input": None,
+                "basis": None, "result": None, "choices": [],
+            },
+            {
+                "index": 1, "segmentation_version": "segmentation-v1",
+                "source_start": p_done.source.core_start, "source_end": p_done.source.core_end,
+                "target_start": p_done.target.core_start, "target_end": p_done.target.core_end,
+                "source_hash": sr.content_hash(src[p_done.source.core_start:p_done.source.core_end]),
+                "target_hash": sr.content_hash(tgt[p_done.target.core_start:p_done.target.core_end]),
+                "status": "done", "direction": "en",
+                "alignment_input": sr.alignment_input(
+                    None, src, tgt,
+                    (p_done.source.core_start, p_done.source.core_end),
+                    (p_done.target.core_start, p_done.target.core_end),
+                ),
+                "basis": basis,
+                "result": {"truncated": False, "evaluated": 0, "not_evaluated": 0, "findings": []},
+                "choices": [],
+            },
+        ],
+        "segment_choice_history": [],
+        "progress": {"current": 0, "completed": [1]},
+    }
+    path = tmp_path / "web-sparse.json"
+    path.write_text(manuscript.serialize_workfile(web_payload), encoding="utf-8")
+    view = ManuscriptView(ApiClient(None))
+    try:
+        assert view.open_path(path)
+        assert not view.document_dirty
+        assert view._segment_cursor == cur_idx
+        assert view.segment_list.currentRow() == cur_idx
+        assert view._payload["progress"] == {"current": cur_idx, "completed": [done_idx]}
+        assert view._payload["segments"][done_idx]["status"] == "done"
+        assert view.save_document()
+        assert view.status_label.text() == strings.MANUSCRIPT_SAVE_DONE
+        saved_disk = json.loads(path.read_text(encoding="utf-8"))
+        assert len(saved_disk["segments"]) == 2 and saved_disk["progress"] == {"current": 0, "completed": [1]}
+
+        # >512 checked segments: save and compatible copy both report left-out checks.
+        done_template = {k: view._payload["segments"][done_idx][k] for k in ("status", "direction", "basis", "result")}
+        view._payload["segments"] = [
+            {**r, **done_template,
+             "alignment_input": sr.alignment_input(None, src, tgt, (r["source_start"], r["source_end"]),
+                                                   (r["target_start"], r["target_end"]))}
+            for r in view._payload["segments"]
+        ]
+        assert view.save_document()
+        assert strings.MANUSCRIPT_SAVE_CHECKS_LEFT_OUT in view.status_label.text()
+        copy_path = tmp_path / "copy-v5.json"
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a, **_kw: (str(copy_path), ""))
+        assert view.write_compatible_copy("v5")
+        assert strings.MANUSCRIPT_SAVE_CHECKS_LEFT_OUT in view.status_label.text()
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()

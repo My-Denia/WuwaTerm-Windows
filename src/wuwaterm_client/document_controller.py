@@ -749,11 +749,12 @@ class DocumentRunController:
         *,
         edit: tuple[int, int, int] | None = None,
         composing: bool = False,
+        hand: bool = False,
         view_state: dict[str, Any] | None = None,
         exempt: sessions.LiveIssue | None = None,
     ) -> EditOutcome:
         return self.edits.edit_text(
-            side, text, edit=edit, composing=composing, view_state=view_state, exempt=exempt
+            side, text, edit=edit, composing=composing, hand=hand, view_state=view_state, exempt=exempt
         )
 
     def set_direction(self, direction: str, *, view_state: dict[str, Any] | None = None) -> EditOutcome:

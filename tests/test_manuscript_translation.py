@@ -10,7 +10,7 @@ import document_stream as ds
 import pytest
 import qasync
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QTextCursor
+from PySide6.QtGui import QInputMethodEvent, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
@@ -302,7 +302,9 @@ def test_editing_after_a_failure_recomputes_remaining_paragraphs(qapp, side) -> 
         assert view._translate_state == "failed"
         editor = view.source_edit if side == "source" else view.target_edit
         editor.moveCursor(QTextCursor.MoveOperation.End)
-        editor.insertPlainText("丁")
+        ime = QInputMethodEvent()
+        ime.setCommitString("丁")
+        QApplication.sendEvent(editor, ime)
         assert view._translate_state == "idle" and view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RESUME
         assert view.status_label.text() != failed_text(3, 2)
         view._translate()
@@ -1330,7 +1332,7 @@ def test_typing_where_a_unit_is_about_to_be_written_keeps_the_rest_of_its_answer
         view = make_view(transport, source=THREE)  # one unit of three paragraphs
         view._translate()
         await transport.reached(1)
-        view.target_edit.textCursor().insertText("mine")
+        QTest.keyClicks(view.target_edit, "mine")
         gate.set()
         await settle(view)
         target = view._payload["target"]
@@ -1349,7 +1351,7 @@ def test_a_unit_typed_over_while_on_its_way_does_not_stop_the_run(qapp) -> None:
         view = make_view(transport)
         view._translate()
         await transport.reached(1)
-        view.target_edit.textCursor().insertText("mine")  # all of the first unit
+        QTest.keyClicks(view.target_edit, "mine")  # all of the first unit
         gate.set()
         await settle(view)
         target = view._payload["target"]
@@ -1368,7 +1370,7 @@ def test_a_paragraph_left_by_typing_keeps_its_indentation(qapp) -> None:
         view = make_view(transport, source="  甲一。\n\n\u3000\u3000乙二。")
         view._translate()
         await transport.reached(1)
-        view.target_edit.textCursor().insertText("mine")
+        QTest.keyClicks(view.target_edit, "mine")
         gate.set()
         await settle(view)
         assert view._payload["target"] == "mine\n\n\u3000\u3000乙二。]"
@@ -1828,6 +1830,45 @@ def test_source_edits_and_undo_while_translating_keep_unchanged_and_protect_huma
             gate_resume.set()
             await settle(view_p)
             assert view_p._payload["target"] == "" and view_p._translate_state == "idle"
+        finally:
+            await view_p._api_client.aclose()
+            view_p.close()
+
+    asyncio.run(scenario())
+
+
+def test_pasted_short_translation_during_run_stops_to_ask_while_typed_pairs(qapp) -> None:
+    """#804: typing paragraph by paragraph answers the first waiting paragraphs
+    without asking, whereas pasting a short translation during an active run
+    stops the run to ask instead of silently misaligning."""
+    async def scenario():
+        # 1. Typed one paragraph by hand before translating -> pairs with para 1 without asking.
+        transport = Transport()
+        view = make_view(transport, source=THREE)
+        try:
+            QTest.keyClicks(view.target_edit, "Typed first.")
+            assert view._controller.translator.question() is None
+            view._translate()
+            await settle(view)
+            assert [item["text"] for item in transport.sent] == ["乙段。\n\n丙段。"]
+            assert view._payload["target"].startswith("Typed first.\n\n")
+        finally:
+            await view._api_client.aclose()
+            view.close()
+
+        # 2. Pasting one paragraph via Ctrl+V during an active run -> stops to ask, no silent pair.
+        gate = asyncio.Event()
+        tr_paste = Transport(gate={1: gate})
+        view_p = make_view(tr_paste, source=THREE)
+        try:
+            view_p._translate()
+            await tr_paste.reached(1)
+            QApplication.clipboard().setText("Pasted one.")
+            QTest.keyClick(view_p.target_edit, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+            gate.set()
+            await settle(view_p)
+            assert view_p._payload["target"] == "Pasted one."
+            assert view_p._controller.translator.question() is not None
         finally:
             await view_p._api_client.aclose()
             view_p.close()
