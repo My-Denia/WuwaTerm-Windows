@@ -71,7 +71,7 @@ pair, in order.
 from __future__ import annotations
 
 import bisect
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
@@ -879,14 +879,15 @@ def normalize(payload: Mapping[str, Any], pairs: Sequence, basis: Mapping | None
         old_cores = [_cores(record) for record in old]
         used: set[int] = set()
         # Pass 1: exact source occurrence (source_start, source_end, source_hash).
+        by_exact: dict[tuple[tuple[int, int], str], deque[int]] = {}
+        for i, (rc, rk) in enumerate(zip(old_cores, old_keys, strict=True)):
+            by_exact.setdefault((rc[0], rk[0]), deque()).append(i)
         for j in range(count):
-            sa, sb = cores[j][0]
-            sh = hashes[j][0]
-            for i, (rc, rk) in enumerate(zip(old_cores, old_keys, strict=True)):
-                if i not in used and rc[0] == (sa, sb) and rk[0] == sh:
-                    match[j] = i
-                    used.add(i)
-                    break
+            bucket = by_exact.get((cores[j][0], hashes[j][0]))
+            if bucket:
+                i = bucket.popleft()
+                match[j] = i
+                used.add(i)
 
         def rank(i: int, j: int) -> tuple[int, int, int, int, int]:
             """How well record ``i`` explains pair ``j`` (highest 5-tuple wins).
@@ -902,17 +903,20 @@ def normalize(payload: Mapping[str, Any], pairs: Sequence, basis: Mapping | None
             return _overlap(a, b, pa, pb), _overlap(c, d, pc, pd), -abs(a - pa), -j, -i
 
         # Pass 2: both hashes equal (global best pair); Pass 3: source hash equal only.
-        for pred in (lambda i, j: old_keys[i] == hashes[j], lambda i, j: old_keys[i][0] == hashes[j][0]):
-            candidates = [
-                (rank(i, j), j, i)
-                for j in range(count) if match[j] is None
-                for i in range(len(old)) if i not in used and pred(i, j)
-            ]
-            candidates.sort(key=lambda item: item[0], reverse=True)
-            for _, j, i in candidates:
-                if match[j] is None and i not in used:
-                    match[j] = i
-                    used.add(i)
+        if len(used) < len(old):
+            for pred in (lambda i, j: old_keys[i] == hashes[j], lambda i, j: old_keys[i][0] == hashes[j][0]):
+                if len(used) == len(old):
+                    break
+                candidates = [
+                    (rank(i, j), j, i)
+                    for j in range(count) if match[j] is None
+                    for i in range(len(old)) if i not in used and pred(i, j)
+                ]
+                candidates.sort(key=lambda item: item[0], reverse=True)
+                for _, j, i in candidates:
+                    if match[j] is None and i not in used:
+                        match[j] = i
+                        used.add(i)
 
     pool: list[tuple[Mapping, dict]] = []   # (record it was in, choice), placed by absolute position below
     records: list[dict] = []
@@ -1578,6 +1582,60 @@ def group_term_occurrences(
     for g in groups:
         g.pop("_order", None)
     return groups
+
+
+def parts_for_file(parts: Parts) -> tuple[Parts, bool]:
+    """Segment parts bounded to ``MAX_SEGMENTS`` for writing to disk (v3 SPEC "Writing", "Records").
+
+    When there are at most 512 records, returns ``(parts, False)`` unchanged.
+    Otherwise keeps up to 512 records that carry state—current segment first,
+    then those with choices, finished non-pending records, and other non-pending
+    records—in segment order, moving any omitted record's choices to
+    ``segment_choice_history``, renumbering ``index`` to ``0..len(kept)-1``, and
+    remapping ``progress``. The second value is True when more than 512 records
+    carried state so some check results were left out of the file."""
+    written = parts.segments
+    if len(written) <= MAX_SEGMENTS:
+        return parts, False
+    current = parts.progress["current"]
+    finished = set(parts.progress["completed"])
+
+    def worth(record: Mapping[str, Any]) -> int:
+        idx = record["index"]
+        if idx == current:
+            return 4
+        if record["choices"]:
+            return 3
+        if record["status"] == "pending":
+            return 0
+        return 2 if idx in finished else 1
+
+    said = [r for r in written if worth(r)]
+    left_out = len(said) > MAX_SEGMENTS
+    said.sort(key=worth, reverse=True)
+    kept_ids = {id(r) for r in said[:MAX_SEGMENTS]}
+    kept = [r for r in written if id(r) in kept_ids]
+    moved = [
+        _history_entry(choice, r["source_hash"])
+        for r in written if id(r) not in kept_ids
+        for choice in r["choices"]
+    ]
+    history = [*parts.history, *moved] if moved else parts.history
+    at = next((i for i, r in enumerate(kept) if r["index"] == current), None)
+    completed = [i for i, r in enumerate(kept) if r["status"] != "pending" and r["index"] in finished]
+    segments = [{**r, "index": i} for i, r in enumerate(kept)]
+    return Parts(segments, history, {"current": at, "completed": completed}), left_out
+
+
+def with_file_parts(payload: Mapping[str, Any], *, segment_cursor: int | None = None) -> tuple[dict[str, Any], bool]:
+    """A copy of ``payload`` whose segment records fit ``MAX_SEGMENTS`` for disk."""
+    parts = parts_of(payload)
+    if parts.segments and segment_cursor is not None and 0 <= segment_cursor < len(parts.segments):
+        parts = set_current(parts, segment_cursor)
+    file_parts, left_out = parts_for_file(parts)
+    if file_parts is parts_of(payload):
+        return dict(payload), left_out
+    return with_parts(payload, file_parts), left_out
 
 
 def adopt_file_features(payload: Mapping[str, Any], features: Sequence[str]) -> tuple[Parts, tuple[str, ...]]:

@@ -145,7 +145,7 @@ _VERDICTS = {"verified_constraint", "confirmed_conflict", "needs_review", "not_e
 
 _MSG_NOT_JSON = "无法读取 JSON 稿件文件。"
 _MSG_TOO_LARGE = "稿件文件超过大小上限（v1/v2 为 1 MiB，v3 为 44 MiB）；请把稿件拆成较小的几份。"
-_MSG_TOO_MANY_ENTRIES = "稿件文件条目过多；超过 512 段的稿件请拆成几份保存，选择历史过多时请先移除部分记录。"
+_MSG_TOO_MANY_ENTRIES = "稿件文件条目过多；v6 兼容副本最多保存 512 个受保护的段落，超过时请拆成几份另存；选择历史过多时请先移除部分记录。"
 _MSG_SEGMENT_INVALID = "稿件的分段记录无效；当前稿件未被替换。"
 _MSG_SEGMENT_ORDER = "稿件的分段顺序或位置无效；当前稿件未被替换。"
 _MSG_SEGMENT_ANCHOR = "稿件的逐段术语选择位置无效；当前稿件未被替换。"
