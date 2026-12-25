@@ -2636,7 +2636,7 @@ def test_group_header_aux_data_stores_first_row_id_and_jumps_to_first_occurrence
         assert view.term_groups.current_row_id() == o1.row_id
         # The row's payload is its position by identity (its finding row id), not an
         # index: an added or removed finding ahead of it must not rewrite it.
-        assert view.current_finding_index() == view._finding_index_for_row_id(o1.row_id[2])
+        assert view.current_finding_index() == view.findings.source_model.row_for_id(o1.row_id[2])
     finally:
         view.close()
         asyncio.run(client.aclose())

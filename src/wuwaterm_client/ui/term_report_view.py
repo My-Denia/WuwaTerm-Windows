@@ -61,7 +61,7 @@ class TermReportMixin:
         else:
             self._ambiguous = list(ambiguous or [])
         prev_index = self.current_finding_index()
-        prev_row_id = self._finding_row_id_at(prev_index) if prev_index >= 0 else self._quiet_row_id
+        prev_row_id = self.findings.current_row_id() if prev_index >= 0 else self._quiet_row_id
         prev_ref = self._finding_record(prev_index) if prev_index >= 0 else self._quiet_ref
         fallback_index = prev_index if prev_index >= 0 else self._quiet_fallback_index
         # Rebuilt from the records (after an edit, an action or a segment of a
@@ -79,8 +79,6 @@ class TermReportMixin:
 
         records = (self._records() or []) if refs is not None else None
         finding_row_ids = self._build_finding_row_ids(report["findings"], refs, records)
-        self._finding_row_ids = finding_row_ids
-        self._finding_index_by_id = {row_id: idx for idx, row_id in enumerate(finding_row_ids)}
 
         if refs is not None:
             groups = sr.group_term_occurrences(
@@ -127,7 +125,6 @@ class TermReportMixin:
                     if status == "confirmed"
                     else frozenset({"all", "unhandled", status})
                 )
-        self._finding_group_status = matched_by_index
 
         finding_rows: list[ReviewRow] = []
         for index, finding in enumerate(report["findings"]):
@@ -165,13 +162,11 @@ class TermReportMixin:
                     group_id=group_id_by_finding.get(index),
                 )
             )
-        if report["findings"]:
-            group_rows, group_row_id_by_finding = self._build_term_group_rows(
-                groups, group_identities, group_filter_keys
-            )
-        else:
-            group_rows, group_row_id_by_finding = [], {}
-        self._group_row_id_by_finding = group_row_id_by_finding
+        group_rows = (
+            self._build_term_group_rows(groups, group_identities, group_filter_keys, finding_row_ids)
+            if report["findings"]
+            else []
+        )
 
         self.findings.blockSignals(True)
         self.findings.set_filter_key(self._term_filter)
@@ -184,16 +179,16 @@ class TermReportMixin:
         self.term_groups.blockSignals(False)
 
         row = prev_index
+        resolved_prev = self.findings.source_model.row_for_id(prev_row_id)
         if quiet:
-            if prev_row_id is not None and prev_row_id in self._finding_index_by_id:
-                row = self._finding_index_by_id[prev_row_id]
+            if resolved_prev >= 0:
+                row = resolved_prev
             elif prev_ref is not None and refs and prev_ref in refs:
                 row = refs.index(prev_ref)
             elif row < 0:
                 row = fallback_index
-        elif self._term_mode == "segments":
-            if prev_row_id is not None and prev_row_id in self._finding_index_by_id:
-                row = self._finding_index_by_id[prev_row_id]
+        elif self._term_mode == "segments" and resolved_prev >= 0:
+            row = resolved_prev
 
         preferred = row if 0 <= row < len(report["findings"]) and (quiet or self._term_mode == "segments") else -1
         self._refresh_term_lists(quiet=quiet, preferred_index=preferred)
@@ -218,10 +213,10 @@ class TermReportMixin:
         groups: Sequence[dict],
         group_identities: Sequence[tuple[Any, ...]],
         group_filter_keys: Sequence[frozenset[str]],
-    ) -> tuple[list[ReviewRow], dict[Hashable, Hashable]]:
+        finding_row_ids: Sequence[Hashable],
+    ) -> list[ReviewRow]:
         """Build all term-group header and occurrence rows with complete ``filter_keys``."""
         group_rows: list[ReviewRow] = []
-        group_row_id_by_finding: dict[Hashable, Hashable] = {}
         seen_occ_ids: dict[tuple[Hashable, Hashable], int] = {}
         for group, group_id, filter_keys in zip(groups, group_identities, group_filter_keys):
             header_text = strings.MANUSCRIPT_TERM_GROUP_HEADER.format(
@@ -240,7 +235,7 @@ class TermReportMixin:
             occ_rows: list[ReviewRow] = []
             for occ in group["occurrences"]:
                 f_idx = occ["finding_index"]
-                f_id = self._finding_row_id_at(f_idx)
+                f_id = finding_row_ids[f_idx] if 0 <= f_idx < len(finding_row_ids) else None
                 occ_row_id = self._group_occ_identity(
                     group_id,
                     f_id if f_id is not None else ("finding_index", f_idx),
@@ -276,8 +271,6 @@ class TermReportMixin:
                     source_context=occ["source_context"],
                     target_context=occ["target_context"],
                 )
-                if f_id is not None:
-                    group_row_id_by_finding.setdefault(f_id, occ_row_id)
                 occ_rows.append(
                     ReviewRow(
                         text=row_text,
@@ -314,7 +307,7 @@ class TermReportMixin:
                 )
             )
             group_rows.extend(occ_rows)
-        return group_rows, group_row_id_by_finding
+        return group_rows
 
     def _refresh_term_lists(self, *, quiet: bool = False, preferred_index: int = -1) -> None:
         report = self._report
@@ -351,7 +344,7 @@ class TermReportMixin:
                             selected = f_idx
                             break
                 elif self.findings.count() > 0:
-                    selected = self._finding_index_for_proxy_row(0)
+                    selected = self.findings.source_row_for_proxy(0)
 
             self.findings.blockSignals(True)
             self.select_finding_index(selected)
