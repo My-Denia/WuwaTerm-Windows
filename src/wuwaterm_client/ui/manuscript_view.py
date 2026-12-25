@@ -2625,9 +2625,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     # -- finding & group identity helpers ---------------------------------------
 
-    def _finding_index_for_row_id(self, row_id: Hashable | None) -> int:
-        return self.findings.source_model.row_for_id(row_id)
-
     def current_finding_index(self) -> int:
         """Business finding index of the currently selected findings row, or -1."""
         return self.findings.current_source_row()
