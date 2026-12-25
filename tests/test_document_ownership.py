@@ -7,7 +7,7 @@ import pytest
 
 from wuwaterm_client.document.edit_store import _splices
 from wuwaterm_client.document.ownership import (
-    Document, edit, land, mark, plan, realign, replace_pair, translation_of)
+    Document, edit, land, mark, plan, realign, replace_pair, translation_of, untranslated)
 
 FIXTURE = json.loads((Path(__file__).parents[1] / "contracts/document-ownership.json").read_text("utf-8"))
 
@@ -31,7 +31,8 @@ def played(case):
     d = (
         Document.reopen(case["source"], case["target"], case.get("alignments"), case.get("confirmed", ()))
         if case.get("reopen")
-        else Document.seed(case["source"], case["target"], case["units"])
+        # A seeded unit of the contract was written by a model.
+        else Document.seed(case["source"], case["target"], [dict(drafted=True) | unit for unit in case["units"]])
     )
     undo = []
     redo = []
@@ -89,7 +90,8 @@ def test_editor_plan(case):
         dict(
             source=d.source,
             target=d.target,
-            pending=[dict(start=x.start, end=x.end, at=x.at) for x in p.pending],
+            pending=[dict(start=x.start, end=x.end, at=x.at, **({"replace": list(x.replace)} if x.replace else {}))
+                     for x in p.pending],
             notices=[n._asdict() for n in p.notices],
             done=p.done,
         )
@@ -118,3 +120,12 @@ def test_continuation_preserves_checked_ranges_and_references():
     restarted = land(resumed, 2, doc.source, 3, 5, "bc")
     assert continuous.target == restarted.target == "a\n\nbc"
     assert plan(continuous).done == plan(restarted).done
+
+
+def test_nothing_is_offered_for_a_rewritten_line_whose_translation_was_added_to_by_hand():
+    doc = Document.seed("甲。\n乙。", "a.\nb.", [dict(start=0, end=2, left=0, right=2),
+                                               dict(start=3, end=5, left=3, right=5)])
+    doc = replaced(doc, "target", 5, 5, " mine")
+    doc = replaced(doc, "source", 5, 5, "新")
+    assert not untranslated(doc) and not plan(doc).pending
+

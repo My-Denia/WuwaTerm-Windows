@@ -43,7 +43,7 @@ from ..config import MAX_PANEL_WIDTH, MIN_PANEL_WIDTH
 from ..errors import ClientError
 from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
-from ..document.ownership import Document, translations_of
+from ..document.ownership import Document, partial_correspondence, translations_of
 from ..document.state import decode, encode
 from ..document_controller import (
     DOCUMENT_REVIEW_LIMIT as _DOCUMENT_REVIEW_LIMIT, Translation as _Translation,
@@ -443,6 +443,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             editor.setMinimumHeight(36)
             editor.setMinimumWidth(80)
         # The two editors scroll together, by segment anchors (on by default).
+        self._scrolled: tuple = (None, None)  # the last document scrolled
         self.scroll_sync = ScrollSync(
             self.source_edit, self.target_edit, self._scroll_anchors, self,
             paused=lambda: self.source_edit._ime_active or self.target_edit._ime_active)
@@ -1271,7 +1272,16 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _scroll_anchors(self) -> list[tuple[int, int]] | None:
         """Where the two texts correspond: the start of every paired segment
         and both ends. None until the pairing of the current text exists
-        (pairing is never forced from a scroll)."""
+        (pairing is never forced from a scroll).
+
+        While source is left untranslated, the translated lines themselves say
+        where they are, and nothing is guessed past the last of them."""
+        ownership = self._controller.edits.ownership
+        if self._scrolled[0] is not ownership:  # asked at every scroll step
+            self._scrolled = (ownership, partial_correspondence(ownership))
+        points = self._scrolled[1]
+        if points and (ownership.source, ownership.target) == (self._payload["source"], self._payload["target"]):
+            return points
         pairs = self._cached_pairs()
         if not pairs:
             return None
@@ -1554,6 +1564,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         return self._controller.cached_pairs()
 
     def _refresh_derived(self) -> None:
+        self._derived_timer.stop()  # this is that refresh, however it was reached
         self._current_pairs()
         self._records()
         # An edit cleared the list; what is still current comes straight back.
@@ -1563,7 +1574,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._refresh_segments()
         self._render_mismatch_prompt()
         self._render_structure()
-        self._refresh_consistency_lqa()
+        # After an edit the terms refresh is due too and ends in this same scan:
+        # run that one now rather than scan twice.
+        if self._my_terms_timer.isActive():
+            self._refresh_my_terms()
+        else:
+            self._refresh_consistency_lqa()
         self._refresh_subtitle_qa()
         self._update_tracks()
         self._render_semantic_progress()
@@ -5253,7 +5269,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             official,
             self._cached_official_collision,
         )
-        self._refresh_consistency_lqa(official=official, schedule_lookup=False)
+        # A derived refresh still to come ends in this same scan. Windows may
+        # fire the two timers in either order.
+        if not self._derived_timer.isActive():
+            self._refresh_consistency_lqa(official=official, schedule_lookup=False)
 
     def show_termbase_dialog(
         self,
@@ -7096,6 +7115,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     @staticmethod
     def _is_report_file(path: Path) -> bool:
         return is_report_file(path)
+
+    def take_translation(self, segments) -> None:
+        """Parts of this source already translated on another page."""
+        self._controller.translator.take_translation(segments)
 
     def _replace_side(self, side: str, text: str, *, pasted: bool = False) -> bool:
         """Replace one whole side as a single undoable edit. A translation that

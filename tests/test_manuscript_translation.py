@@ -3,16 +3,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 
 import httpx
 import document_stream as ds
 import pytest
+import qasync
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from wuwaterm_client import strings
+from wuwaterm_client import consistency_lqa, strings
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.document.edit_store import ownership_of
 from wuwaterm_client.document.ownership import plan, untranslated_spans
@@ -42,8 +44,8 @@ class Transport:
     """Answers capabilities and translations. ``fail`` maps the nth translation
     request (1-based) to an error; ``gate`` to an event it waits on first."""
 
-    def __init__(self, fail=None, gate=None, spaced=False) -> None:
-        self.fail, self.gate = fail or {}, gate or {}
+    def __init__(self, fail=None, gate=None, spaced=False, answers=None) -> None:
+        self.fail, self.gate, self.answers = fail or {}, gate or {}, answers or {}
         self.spaced = spaced  # as Core does before a continuation on one line
         self.sent: list[dict] = []
         self.requests = []
@@ -80,7 +82,8 @@ class Transport:
                     space = " " if self.spaced and body["source"][:unit["core_start"]].strip(" \n") else ""
                     if space and body["source"][unit["core_start"] - 1] == "\n":
                         space = ""
-                    yield ds.frame("segment", **unit, text=f"{space}[{text}]", kind="llm", dictionary_miss=False)
+                    said = self.answers.get(number, f"{space}[{text}]")
+                    yield ds.frame("segment", **unit, text=said, kind="llm", dictionary_miss=False)
                 yield ds.complete(len(units))
         return httpx.Response(200, stream=Stream())
 
@@ -1114,7 +1117,7 @@ def test_a_recovered_draft_knows_which_line_translates_which(qapp, tmp_path, rea
     asyncio.run(scenario())
 
 
-def test_a_pasted_source_flags_the_changed_line_and_translates_only_the_added_one(qapp) -> None:
+def test_a_pasted_source_translates_the_changed_line_again_and_the_added_one(qapp) -> None:
     async def scenario():
         transport, view = await translated_view(THREE)
         before = len(transport.sent)
@@ -1122,16 +1125,145 @@ def test_a_pasted_source_flags_the_changed_line_and_translates_only_the_added_on
         view.paste_as("source")
         view._translate()
         await settle(view)
-        assert [item["text"] for item in transport.sent[before:]] == ["丁段。"]
-        assert "第 3 行：原文已改写" in view.status_label.text()
-        assert "第 1 行" not in view.status_label.text() and "第 5 行" not in view.status_label.text()
+        assert [item["text"] for item in transport.sent[before:]] == ["改过的段。", "丁段。"]
+        assert "[改过的段。]" in view._payload["target"] and "[乙段。]" not in view._payload["target"]
+        assert "原文" not in view.status_label.text()  # it was translated again: nothing left to say
+        view.close()
+
+    asyncio.run(scenario())
+
+
+def test_nothing_is_said_of_a_rewritten_line_once_its_selection_is_translated_again(qapp) -> None:
+    async def scenario():
+        _, view = await translated_view(THREE)
+        cursor = view.target_edit.textCursor()
+        cursor.setPosition(view._payload["target"].index("乙段。") + len("乙段。"))
+        cursor.insertText(" mine")  # a person's translation: only the notice may answer
+        cursor = view.source_edit.textCursor()
+        cursor.setPosition(THREE.index("乙段") + 1)
+        cursor.insertText("改")
+        view._translate()
+        await settle(view)
+        assert "原文已改写" in view.status_label.text()
+        cursor = view.source_edit.textCursor()
+        cursor.setPosition(view._payload["source"].index("乙改段"))
+        cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
+        view.source_edit.setTextCursor(cursor)
+        view._translate_range(False)
+        await settle(view)
+        assert "[乙改段。]" in view._payload["target"] and "mine" not in view._payload["target"]
+        assert "原文" not in view.status_label.text()
+        view.close()
+
+    asyncio.run(scenario())
+
+
+def test_typing_where_a_unit_is_about_to_be_written_keeps_the_rest_of_its_answer(qapp) -> None:
+    async def scenario():
+        gate = asyncio.Event()
+        transport = Transport(gate={1: gate})
+        view = make_view(transport, source=THREE)  # one unit of three paragraphs
+        view._translate()
+        await transport.reached(1)
+        view.target_edit.textCursor().insertText("mine")
+        gate.set()
+        await settle(view)
+        target = view._payload["target"]
+        assert "mine" in target and "乙段。" in target and "丙段。" in target and "甲段。" not in target
+        assert len(transport.sent) == 1 and view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
+        assert "按你写的译文处理" in view.status_label.text()
+        view.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_unit_typed_over_while_on_its_way_does_not_stop_the_run(qapp) -> None:
+    async def scenario():
+        gate = asyncio.Event()
+        transport = Transport(gate={1: gate}, answers={1: "one\ntwo"})  # a line more than the source has
+        view = make_view(transport)
+        view._translate()
+        await transport.reached(1)
+        view.target_edit.textCursor().insertText("mine")  # all of the first unit
+        gate.set()
+        await settle(view)
+        target = view._payload["target"]
+        assert target.startswith("mine") and "two" not in target
+        assert [f"[{core}]" in target for core in CORES] == [False, True, True, True]
+        assert view._translate_state == "idle" and view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
+        view.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_paragraph_left_by_typing_keeps_its_indentation(qapp) -> None:
+    async def scenario():
+        gate = asyncio.Event()
+        transport = Transport(gate={1: gate})
+        view = make_view(transport, source="  甲一。\n\n\u3000\u3000乙二。")
+        view._translate()
+        await transport.reached(1)
+        view.target_edit.textCursor().insertText("mine")
+        gate.set()
+        await settle(view)
+        assert view._payload["target"] == "mine\n\n\u3000\u3000乙二。]"
+        view.close()
+
+    asyncio.run(scenario())
+
+
+def test_scrolling_a_half_translated_manuscript_keeps_the_two_sides_on_the_same_paragraph(qapp) -> None:
+    async def scenario():
+        source = "\n\n".join(f"第{i}段。" + "风从山谷吹来。" * 28 for i in range(1, 37))  # several units
+        transport = Transport(fail={2: failure()})
+        view = make_view(transport, source=source)
+        view.resize(1000, 400)
+        view.show()
+        view._translate()
+        await settle(view)
+        done = view._payload["target"].count("段。")
+        assert 3 < done < 30
+
+        def top(editor) -> int:  # the paragraph at the top of an editor
+            return editor.toPlainText()[: editor.raw_offset_at_top() + 1].count("第")
+
+        def show(editor, paragraph: int) -> None:
+            editor.scroll_to_raw_offset(editor.toPlainText().index(f"第{paragraph}段"))
+            QApplication.processEvents()
+
+        bar = view.target_edit.verticalScrollBar()
+        for value in (bar.maximum(), bar.maximum() - 1, bar.maximum() // 2, 1):  # scrolling back up
+            bar.setValue(value)
+            QApplication.processEvents()
+            assert top(view.source_edit) == top(view.target_edit) <= done
+        show(view.source_edit, 2)
+        assert top(view.target_edit) == 2
+        view.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("derived, terms", [(300, 360), (360, 300)])
+def test_one_edit_scans_the_terms_once(qapp, monkeypatch, derived, terms) -> None:
+    async def scenario():
+        _, view = await translated_view("Alpha one.\nBeta one.")
+        QTest.qWait(700)  # past what the translation itself left to do
+        # Windows may fire two timers of one length in either order.
+        view._derived_timer.setInterval(derived)
+        view._my_terms_timer.setInterval(terms)
+        scans, scan = [], consistency_lqa.scan_consistency_lqa
+        monkeypatch.setattr(consistency_lqa, "scan_consistency_lqa",
+                            lambda *args, **kwargs: scans.append(1) or scan(*args, **kwargs))
+        view.target_edit.textCursor().insertText("x")
+        QTest.qWait(700)
+        assert len(scans) == 1
         view.close()
 
     asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("pasted", ["New one.\nNew two. ", "New one. New two. "])
-def test_sentences_pasted_across_two_lines_are_not_passed_over_in_silence(qapp, pasted) -> None:
+def test_sentences_pasted_across_two_lines_are_translated_again(qapp, pasted) -> None:
     async def scenario():
         source = "Alpha one. Alpha two.\nBeta one. Beta two."
         _, view = await translated_view(source)
@@ -1141,7 +1273,8 @@ def test_sentences_pasted_across_two_lines_are_not_passed_over_in_silence(qapp, 
         cursor.insertText(pasted)
         view._translate()
         await settle(view)
-        assert "原文已改写" in view.status_label.text()
+        target = view._payload["target"]
+        assert "New two." in target and "Alpha two." not in target and "Beta one." not in target
         view.close()
 
     asyncio.run(scenario())
@@ -1215,3 +1348,78 @@ def test_a_draft_is_previewed_with_the_seam_it_will_be_written_with(qapp, first,
     assert previewed == [shown]
     assert view._payload["target"] == shown
     view.close()
+
+
+def test_a_request_left_early_is_closed_before_the_next_is_sent(qapp) -> None:
+    """On the app's own loop, over a real socket: a connection that stays open
+    leaves Core translating the rest of the manuscript a second time."""
+    source = "甲。\n\n乙。"
+    units = [dict(start=0, end=4, core_start=0, core_end=2), dict(start=4, end=6, core_start=4, core_end=6)]
+    done: list[dict] = []
+
+    async def scenario() -> list[bool]:
+        gone, closed_in_time = asyncio.Event(), []
+        requests = 0
+
+        async def core(reader, writer) -> None:
+            nonlocal requests
+
+            def send(data: bytes) -> None:
+                writer.write(b"%x\r\n%s\r\n" % (len(data), data))
+
+            try:
+                while True:
+                    head = await reader.readuntil(b"\r\n\r\n")
+                    size = re.search(rb"(?i)content-length: *(\d+)", head)
+                    await reader.readexactly(int(size[1]) if size else 0)
+                    if head.startswith(b"GET"):
+                        body = json.dumps({"api_version": "v1", "capabilities": ["document-translation-v1"],
+                                           "request_id": "c"}).encode()
+                        writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: %d\r\n\r\n%s" % (len(body), body))
+                        continue
+                    requests += 1
+                    if requests == 2:
+                        try:
+                            await asyncio.wait_for(gone.wait(), 2)
+                            closed_in_time.append(True)
+                        except TimeoutError:
+                            closed_in_time.append(False)
+                    writer.write(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n"
+                                 b"transfer-encoding: chunked\r\n\r\n")
+                    unit = units[requests - 1]
+                    send(ds.begin(3 - requests) + ds.frame("unit", **unit)
+                         + ds.frame("segment", **unit, text="A.", kind="llm", dictionary_miss=False))
+                    if requests == 1:  # still translating: only the client can end this
+                        await reader.read()
+                        gone.set()
+                        return
+                    send(ds.complete(1))
+                    send(b"")
+            except (asyncio.IncompleteReadError, ConnectionError):
+                pass
+            finally:
+                writer.close()
+
+        async def prepare() -> dict:
+            return dict(source=source, to="en", done=list(done))
+
+        async def receive(event, item) -> bool:
+            if event == "segment":
+                done.append(dict(start=item["start"], end=item["end"], origin="machine"))
+            return len(done) == 1  # as after an edit: ask again for what is left
+
+        server = await asyncio.start_server(core, "127.0.0.1", 0)
+        client = ApiClient(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", token_provider=lambda: "t")
+        try:
+            await asyncio.wait_for(client.translate_document(prepare, receive), 15)
+        finally:
+            await client.aclose()
+            server.close()
+        return closed_in_time
+
+    loop = qasync.QEventLoop(qapp)
+    try:
+        assert loop.run_until_complete(scenario()) == [True]
+    finally:
+        loop.close()
+        asyncio.set_event_loop(None)

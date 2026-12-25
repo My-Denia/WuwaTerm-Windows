@@ -12,15 +12,19 @@ leaves out the records of cut lines, and every source or translation text that
 no longer stands in the document is null there (read as empty, which never
 equals the document). The only old text it keeps is the machine's draft of a
 translation that has changed, while its pair is still whole; where a machine's
-translation is null, reading takes that draft for it.
+translation is null, reading takes that draft for it. A text whose words all
+still stand at its place, only blanks or line breaks different, is in the
+document and is written as the string: a line split in two must not read back as
+changed.
 """
 
 from __future__ import annotations
 
 import re
+from itertools import islice
 
 from ..segmentation import WHITESPACE
-from .ownership import Document, Owner, Parts, Unit, _pieces, _recover
+from .ownership import Document, Owner, Parts, Unit, _changed, _keys, _pieces, _recover
 
 VERSION = 1
 _INK = re.compile(f"[^{''.join(map(re.escape, sorted(WHITESPACE)))}]")
@@ -35,9 +39,11 @@ def _lead(text):
 
 
 def encode(doc: Document, inferred: bool = False, *, draft: bool = True) -> dict:
+    changed = set()
     if not draft:
         # What planning would recognise again must not be lost with its text.
         doc = _recover(_recover(doc, "source"), "target")
+        changed = {k for _, _, keys in _changed(doc, _keys(doc.tgt)) for k in keys}
     attrs, attr_ids = [[0]], {((), False, False): 0}
     owners, owner_ids = [], {}
 
@@ -114,11 +120,16 @@ def encode(doc: Document, inferred: bool = False, *, draft: bool = True) -> dict
             pos -= len(text) - len(text.lstrip())
             if pos >= 0 and body.startswith(text, pos):
                 return [pos, len(text)]
+            if not keep:  # every word of it is still here, only spaced otherwise
+                words = _INK.findall(text)
+                keep = words == [m[0] for m in islice(_INK.finditer(body, max(pos, 0)), len(words))]
         return (text or None) if keep else None
 
-    def texts(item, at, whole):
+    def texts(item, at, whole, says):
+        """``says``: the source standing still says what it was written from, so
+        it is quoted also out of place."""
         x, y = at
-        return [held(item.source, doc.source, x, draft), held(item.target, doc.target, y, draft),
+        return [held(item.source, doc.source, x, draft or says), held(item.target, doc.target, y, draft),
                 None if item.baseline is None else held(item.baseline, doc.target, y, draft or whole)]
 
     # A pair is whole while each of its owners still has both sides.
@@ -126,13 +137,14 @@ def encode(doc: Document, inferred: bool = False, *, draft: bool = True) -> dict
     standing = [0] * len(units)
     for owner, two in zip(owners, both):
         standing[unit_ids[owner.unit]] += two
-    written = [texts(unit, at, n >= (unit.lines[0] if unit.lines[0] == unit.lines[1] else 1))
-               for unit, at, n in zip(units, unit_at, standing)]
+    stale = {owner.unit for owner in changed}
+    whole = [n >= (unit.lines[0] if unit.lines[0] == unit.lines[1] else 1) for unit, n in zip(units, standing)]
+    written = [texts(unit, at, full, full and unit not in stale) for unit, at, full in zip(units, unit_at, whole)]
 
     listed = []
     for owner, two in zip(owners, both):
         i = unit_ids[owner.unit]
-        mine = texts(owner, (at_source.get(owner), at_target.get(owner)), two)
+        mine = texts(owner, (at_source.get(owner), at_target.get(owner)), two, two and owner not in changed)
         listed.append(i if mine == written[i] else [i, *mine])
     return {
         "version": VERSION,
