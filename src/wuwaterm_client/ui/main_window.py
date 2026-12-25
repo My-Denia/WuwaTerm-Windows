@@ -937,7 +937,7 @@ class MainWindow(QMainWindow):
         self.scroll_sync_button.setText(
             strings.STATUS_BAR_SCROLL_SYNC_ON if enabled else strings.STATUS_BAR_SCROLL_SYNC_OFF)
 
-    def _dictionary_facts(self) -> tuple[str, str]:
+    def _dictionary_facts(self, summary: dict | None = None) -> tuple[str, str]:
         """The dictionary this window last heard of, per active mode."""
         if self.config.is_direct_mode:
             snap = self.dictionary_bootstrap.snapshot()
@@ -971,8 +971,9 @@ class MainWindow(QMainWindow):
         if self._meta is not None:
             count = self._meta.term_count
         else:
-            dictionary = self.manuscript_view.status_summary().get("dictionary") if hasattr(
-                self, "manuscript_view") else None
+            dictionary = summary.get("dictionary") if summary is not None else (
+                self.manuscript_view.status_summary().get("dictionary") if hasattr(self, "manuscript_view") else None
+            )
             if not dictionary:
                 return strings.STATUS_BAR_DICTIONARY_UNKNOWN, strings.STATUS_BAR_DICTIONARY_UNKNOWN_TOOLTIP
             count = dictionary.get("term_count")
@@ -987,17 +988,17 @@ class MainWindow(QMainWindow):
         self.status_button.setText(
             strings.STATUS_CONNECTED if self._meta is not None else strings.STATUS_TAB_TITLE
         )
-        text, tooltip = self._dictionary_facts()
+        on_manuscript = self.stack.currentIndex() == PAGE_MANUSCRIPT
+        summary = self.manuscript_view.status_summary() if on_manuscript else None
+        text, tooltip = self._dictionary_facts(summary)
         self.dictionary_label.set_full_text(text, tooltip)
         self.dictionary_label.setVisible(
             not self.config.is_direct_mode or self.dictionary_bootstrap.snapshot().terms_ready
         )
-        on_manuscript = self.stack.currentIndex() == PAGE_MANUSCRIPT
         self.document_stats_label.setVisible(on_manuscript)
         self.scroll_sync_button.setVisible(on_manuscript)
-        if not on_manuscript:
+        if not on_manuscript or summary is None:
             return
-        summary = self.manuscript_view.status_summary()
         parts = [strings.STATUS_BAR_CHARS.format(source=f"{summary['source_chars']:,}",
                                                  target=f"{summary['target_chars']:,}")]
         segments = summary["segments"]

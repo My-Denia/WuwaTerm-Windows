@@ -211,11 +211,15 @@ def test_proofsheet_export_csv_tsv_notes_and_overwrite_guard(
 
         tsv_path = tmp_path / "out.tsv"
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (str(tsv_path), ""))
+        # A hidden sidebar defers the consistency scan; the export still needs it.
+        view.set_inspector_visible(False)
+        view._refresh_derived()
         assert view.export_proofsheet()
         assert tsv_path.exists()
         tsv_bytes = tsv_path.read_bytes()
         assert not tsv_bytes.startswith(b"\xef\xbb\xbf")
         assert tsv_bytes.decode("utf-8").splitlines()[0].startswith("序号\t开始\t结束\t")
+        assert "跨段异译" in tsv_bytes.decode("utf-8")
 
         # Cancelling writes nothing.
         cancelled = tmp_path / "cancelled.csv"
