@@ -188,7 +188,10 @@ def test_target_lines_contract(case):
             assert doc is not None
         elif op == "retranslate":
             undo.append((doc, direction))
-            doc = replace_pair(standing(doc, False), step["a"], step["b"], step["x"], step["y"], step["text"])
+            doc = replace_pair(
+                standing(doc, False), step["a"], step["b"], step["x"], step["y"],
+                step["text"], human=bool(step.get("human")),
+            )
         elif op == "realign":
             undo.append((doc, direction))
             doc = realign(doc, step["alignments"])

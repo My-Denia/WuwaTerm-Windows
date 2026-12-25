@@ -54,7 +54,7 @@ from ..manuscript import (
 from ..segmentation import SEGMENTATION_VERSION
 from .alignment_state import AlignmentState
 from .ownership import (
-    Document, plan, realign, replace_pair, translations_of, untranslated_spans,
+    Document, keeping, plan, realign, replace_pair, translations_of, untranslated_spans,
 )
 from .ownership import edit as edit_ownership
 from .protection import needs_protection, open_protection, same_protection
@@ -298,13 +298,7 @@ class DocumentEditStore:
 
     def forget_ownership(self) -> None:
         """The next payload is another document, even if its texts look the same."""
-        self._foreign = True
-
-    def read_ownership(self, document: Document, inferred: bool) -> None:
-        """Hold what an opened file or draft says of who translated what, in place
-        of what its texts suggest. ``inferred``: pairs not yet told to the person."""
-        if (document.source, document.target) == (self.ownership.source, self.ownership.target):
-            self.ownership, self.inferred = document, inferred
+        self._foreign, self._preloaded = True, None
 
     def adoption(
         self, raw_target: str, current: str, edits: Sequence[tuple[Any, ...]],
@@ -346,7 +340,7 @@ class DocumentEditStore:
                       for old in covered[bisect_left(starts, a):bisect_left(starts, b)] if old["end"] <= b)
             units.append(dict(start=a, end=b, left=x, right=y, human=True, drafted=True,
                               baseline="\n".join(v for v in before if v) or None))
-        return Document.seed(held.source, text, units)
+        return keeping(held, Document.seed(held.source, text, units))
 
     def automatic(self) -> Document:
         """Ownership once the person drops a hand alignment for paragraph
