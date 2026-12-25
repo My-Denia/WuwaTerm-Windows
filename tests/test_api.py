@@ -16,7 +16,6 @@ from wuwaterm_client import errors, strings
 from wuwaterm_client.api import ApiClient, MetaResult, QuickDraft
 from wuwaterm_client.errors import ERROR_TIMEOUT, ERROR_UNKNOWN, ClientError
 from wuwaterm_client.services.streaming import DocumentText
-from wuwaterm_client.ui import error_presentation
 
 
 def _client(handler, **kwargs) -> ApiClient:
@@ -199,7 +198,6 @@ def test_llm_unavailable_detail_maps_across_sync_stream_and_review(
         assert exc.detail == expected_detail
         assert exc.message == expected_message
         assert exc.request_id == req_id
-        assert error_presentation.presentation_for(exc.code, exc.detail).message == expected_message
         status = errors.error_status(exc)
         assert status.startswith(expected_message) and req_id in status
         assert raw_server_text not in exc.message and raw_server_text not in status

@@ -159,12 +159,11 @@ class ErrorPresentation:
     severity: str
     surface: str
     action: str | None
-    detail: str | None = None
 
     @property
     def message(self) -> str:
         """The user-facing text for this code, from strings.py."""
-        return errors.message_for(self.code, self.detail)
+        return errors.message_for(self.code)
 
     @property
     def action_label(self) -> str | None:
@@ -174,7 +173,7 @@ class ErrorPresentation:
         return ACTION_LABEL_BY_ACTION[self.action]
 
 
-def presentation_for(code: str, detail: str | None = None) -> ErrorPresentation:
+def presentation_for(code: str) -> ErrorPresentation:
     """How to show `code`.
 
     A code with no row falls back to the row for `unknown` - the same
@@ -190,5 +189,4 @@ def presentation_for(code: str, detail: str | None = None) -> ErrorPresentation:
         severity=SEVERITY_BY_CODE[resolved],
         surface=SURFACE_BY_CODE[resolved],
         action=ACTION_BY_CODE[resolved],
-        detail=errors.known_llm_detail(code, detail),
     )

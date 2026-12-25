@@ -478,7 +478,7 @@ class StatusView(QWidget):
         perform, and a button that cannot do what it says is worse than the
         message alone, which already names where to go.
         """
-        presentation = error_presentation.presentation_for(exc.code, exc.detail)
+        presentation = error_presentation.presentation_for(exc.code)
         if presentation.surface == error_presentation.SURFACE_STATUS:
             self.status_label.set_text(presentation.message)
             return

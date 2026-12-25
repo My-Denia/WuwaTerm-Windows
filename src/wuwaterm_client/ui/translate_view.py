@@ -874,7 +874,7 @@ class TranslateView(QWidget):
 
     def _show_error(self, exc: ClientError) -> None:
         self._show_preview(None)
-        presentation = presentation_for(exc.code, exc.detail)
+        presentation = presentation_for(exc.code)
         self.result_edit.setPlainText(self._partial.text())
         self.kind_badge.setVisible(False)
         self.miss_badge.setVisible(False)
@@ -939,7 +939,7 @@ class TranslateView(QWidget):
         # second copy button, on screen twice for one failed request - which
         # invites the reader to wonder whether they are two different ids.
         self.banner.show_message(
-            presentation.message,
+            exc.message,
             presentation.severity,
             actions=self._banner_actions(presentation),
         )
