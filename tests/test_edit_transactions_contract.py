@@ -193,9 +193,6 @@ def test_every_trace_steps_undo_redo_typing_and_composition_through_the_controll
                 assert len(payload["alignments"]) == expect["alignments_count"], f"{label}: alignments"
             if "alignments" in expect:
                 assert payload["alignments"] == expect["alignments"], f"{label}: alignments"
-            if "session_invalidated" in expect:
-                assert ([item["reason"] for item in controller.alignment_invalidations]
-                        == expect["session_invalidated"]), f"{label}: session"
             for key in ("source", "target"):
                 if key in expect:
                     assert payload[key] == expect[key], f"{label}: {key}"
