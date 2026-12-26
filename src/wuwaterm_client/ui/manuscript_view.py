@@ -3851,10 +3851,16 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         value = self._draft_snapshot()
         value["alignments"] = None
         edits = self._controller.edits
-        edits.landing, edits.inferred = edits.automatic(), bool(value["target"].strip())
+        landing = edits.automatic()
+        kept = bool(value["source"].strip() and value["target"].strip()) and landing is edits.ownership
+        edits.landing, edits.inferred = landing, bool(value["target"].strip())
         self._apply_edit(value, editors_already_updated=True, alignment_reset=True)
-        self.status_label.setText(strings.MANUSCRIPT_AUTO_ALIGN_RECHECK.format(count=recheck) if recheck
-                                  else strings.MANUSCRIPT_AUTO_ALIGN_SET)
+        if kept:
+            self.status_label.setText(strings.MANUSCRIPT_AUTO_ALIGN_KEPT)
+        elif recheck:
+            self.status_label.setText(strings.MANUSCRIPT_AUTO_ALIGN_RECHECK.format(count=recheck))
+        else:
+            self.status_label.setText(strings.MANUSCRIPT_AUTO_ALIGN_SET)
         self._update_controls()
 
     def _records_with_input_change(self, alignments: list | None) -> int:
@@ -5770,7 +5776,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         pair = self._active_segment_pair()
         target_span = None if pair is None else self._controller.edits.replaceable_target(pair)
         if target_span is None:
-            self.status_label.setText(strings.TM_PANEL_APPLY_NO_SEGMENT)
+            self.status_label.setText(strings.TM_PANEL_APPLY_NO_SEGMENT if pair is None else strings.TM_PANEL_APPLY_NOT_PAIRED)
             return
         text = match.entry.target_text
         raw = self._payload["target"]

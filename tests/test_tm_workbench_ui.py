@@ -3872,7 +3872,7 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
         hot = st.active_memory_context("target", run0_end)
         assert cold == hot and cold[0].index == 133
     elif case in ("5", "5b", "5c", "5d"):
-        # Non-contiguous target or source spans around another paragraph: adopting and single-segment retranslate must refuse.
+        # Non-contiguous target or source spans around another paragraph: adopting must refuse.
         if case == "5":
             src, tgt = "P0\n\nP1\n\nP2", "T0a\nT0b\n\nT1\n\nT2"
             doc = ow.Document.seed(src, tgt, [
@@ -3913,11 +3913,10 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
             view._refresh_tm_panel()
             pair = view._active_segment_pair()
             assert view._controller.edits.replaceable_target(pair) is None
-            assert view._controller.edits.replaceable_target(span=(pair.source.core_start, pair.source.core_end)) is None
             view._apply_tm_match(view.tm_panel.matches[0])
             assert view._payload["target"] == doc.target
             assert view._controller.edits.ownership == doc
-            assert view.status_label.text() == strings.TM_PANEL_APPLY_NO_SEGMENT
+            assert view.status_label.text() == strings.TM_PANEL_APPLY_NOT_PAIRED
             if case == "5d":
                 assert any(
                     p.status == "untranslated" and doc.source[p.source.start:p.source.end] == "NEW"
@@ -3936,7 +3935,6 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
         pairs = st.memory_pairs()
         assert len(pairs) == 1 and pairs[0].status == "needs_manual_split"
         assert st.replaceable_target(pairs[0]) is None
-        assert st.replaceable_target(span=(0, 11)) is None
     elif case == "6":
         # P2 and what was typed for it are not paired yet: P0 and P1 stay confirmable, P2 is not filled over it.
         doc = ow.edit(ow.Document.reopen("P0\n\nP1", "T0\n\nT1"), "source", 6, 6, "\n\nP2")
@@ -3946,3 +3944,156 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
         cold = st.active_memory_context("source", 1)
         assert [p.status for p in st.memory_pairs()] == ["ready", "ready", "needs_manual_split", "unpaired_target"]
         assert cold == st.active_memory_context("source", 1)
+
+
+def test_realign_over_interleaved_translation_and_auto_align_preserve_ownership(qapp, tmp_path) -> None:
+    """Realigning a paragraph whose target contains another paragraph's line makes it
+    confirmable without touching other locks; dropping explicit alignments keeps
+    shifted ownership and source rewrites while still resetting crossed file pairs."""
+    from PySide6.QtGui import QTextCursor
+
+    from wuwaterm_client.document import ownership as ow
+
+    source = "甲一。\n甲二。\n甲三。\n\n乙。\n\n丙。\n\n丁。"
+    target = "A1.\nA2.\nA3.\n\nB.\n\nC.\n\nD. Dee."
+
+    def machine_doc() -> ow.Document:
+        doc = ow.mark(ow.plan(ow.Document.reopen(source, "")), "r1")
+        pos = 0
+        for sp, tp in zip(source.split("\n\n"), target.split("\n\n")):
+            a = source.index(sp, pos)
+            b = a + len(sp)
+            pos = b
+            doc = ow.land(doc, "r1", source, a, b, tp)
+        assert doc is not None and doc.target == target
+        return doc
+
+    memory = tm.TranslationMemory(tmp_path / "tm.sqlite")
+    view = ManuscriptView(ApiClient(None), translation_memory=memory)
+    try:
+        wf = empty_workfile()
+        wf.update(source=source, target=target, direction="en")
+        view._controller.edits.preload_ownership(machine_doc(), False)
+        view._set_payload(wf)
+
+        # Confirm paragraph 1 (乙 -> B.) first so its lock must stay untouched.
+        sc = view.source_edit.textCursor()
+        sc.setPosition(source.index("乙。"))
+        view.source_edit.setTextCursor(sc)
+        view._caret_side = "source"
+        view._refresh_segments()
+        view._refresh_tm_panel()
+        view.tm_panel.confirm_button.click()
+        assert len(memory.entries()) == 1
+
+        # Move D. Dee. into the middle of paragraph 0's translation.
+        t_raw = view.target_edit.raw_text()
+        i_d = t_raw.index("\n\nD. Dee.")
+        tc = view.target_edit.textCursor()
+        tc.setPosition(i_d)
+        tc.setPosition(i_d + len("\n\nD. Dee."), QTextCursor.MoveMode.KeepAnchor)
+        tc.removeSelectedText()
+        i_a2 = view.target_edit.raw_text().index("A2.") + len("A2.")
+        tc = view.target_edit.textCursor()
+        tc.setPosition(i_a2)
+        tc.insertText("\nD. Dee.")
+        assert view._payload["target"] == "A1.\nA2.\nD. Dee.\nA3.\n\nB.\n\nC."
+
+        # Paragraph 0 is refused for both confirm and apply.
+        sc = view.source_edit.textCursor()
+        sc.setPosition(0)
+        view.source_edit.setTextCursor(sc)
+        view._caret_side = "source"
+        view._refresh_segments()
+        view._refresh_tm_panel()
+        assert not view.tm_panel.confirm_button.isEnabled()
+        view._confirm_segment_to_memory()
+        assert view.status_label.text() == strings.TM_PANEL_CONFIRM_NOT_READY
+        assert len(memory.entries()) == 1
+
+        # Realign paragraph 0 over the interleaved line: now confirmable, lockable, and isolated.
+        s0_end = source.index("\n\n")
+        t0_end = view._payload["target"].index("\n\n")
+        view._controller.edits.ownership = ow.realign(
+            view._controller.edits.ownership,
+            [{"source": {"start": 0, "end": s0_end}, "target": {"start": 0, "end": t0_end}}],
+        )
+        view._refresh_segments()
+        view._refresh_tm_panel()
+        assert view.tm_panel.confirm_button.isEnabled()
+        view.tm_panel.confirm_button.click()
+        assert len(memory.entries()) == 2
+        confirmed = {
+            view._payload["target"][ln.start:ln.end]
+            for ln in ow.target_lines(view._controller.edits.ownership)
+            if ln.stood and isinstance(ln.stood.kept, dict) and ln.stood.kept.get("origin") == "confirmed"
+        }
+        assert confirmed == {"A1.", "A2.", "D. Dee.", "A3.", "B."}
+        assert ow.translation_of(view._controller.edits.ownership, source.index("丙。"), source.index("丙。") + 2) == (
+            view._payload["target"].index("C."), view._payload["target"].index("C.") + 2,
+        )
+        assert ow.translation_of(view._controller.edits.ownership, source.index("丁。"), source.index("丁。") + 2) == ()
+
+        # Dropping alignments via auto_align_button keeps shifted pairs and rewritten source.
+        aligns = [
+            {"source": {"start": source.index(s), "end": source.index(s) + len(s), "text": s},
+             "target": {"start": target.index(t), "end": target.index(t) + len(t), "text": t}}
+            for s, t in zip(source.split("\n\n"), target.split("\n\n"))
+        ]
+        wf2 = empty_workfile()
+        wf2.update(source=source, target=target, direction="en", alignments=aligns)
+        view._controller.edits.preload_ownership(machine_doc(), False)
+        view._set_payload(wf2)
+        tc = view.target_edit.textCursor()
+        tc.setPosition(0)
+        tc.setPosition(len("A1.\nA2.\nA3.\n\n"), QTextCursor.MoveMode.KeepAnchor)
+        tc.removeSelectedText()
+        tc = view.target_edit.textCursor()
+        tc.movePosition(QTextCursor.MoveOperation.End)
+        tc.insertText("\n\nA1.\nA2.\nA3.")
+        sc = view.source_edit.textCursor()
+        i_yi = view.source_edit.raw_text().index("乙。")
+        sc.setPosition(i_yi)
+        sc.setPosition(i_yi + 2, QTextCursor.MoveMode.KeepAnchor)
+        sc.insertText("新乙。")
+        before_plan = ow.plan(view._controller.edits.ownership)
+        view.auto_align_button.click()
+        assert view._payload["alignments"] is None
+        assert view.status_label.text() == strings.MANUSCRIPT_AUTO_ALIGN_KEPT
+        after_plan = ow.plan(view._controller.edits.ownership)
+        assert after_plan.notices == before_plan.notices
+        assert [(s.start, s.end, s.replace) for s in after_plan.pending] == [
+            (s.start, s.end, s.replace) for s in before_plan.pending
+        ]
+        t_now = view._payload["target"]
+        assert ow.translation_of(view._controller.edits.ownership, 0, s0_end) == (t_now.index("A1."), len(t_now))
+
+        # Untouched valid non-1:1 file alignments (甲+乙 -> A, 丙 -> B+C) reset to 1:1.
+        s_three, t_three = "甲。\n\n乙。\n\n丙。", "A.\n\nB.\n\nC."
+        wf3 = empty_workfile()
+        wf3.update(source=s_three, target=t_three, direction="en", alignments=[
+            {"source": {"start": 0, "end": 6, "text": "甲。\n\n乙。"}, "target": {"start": 0, "end": 2, "text": "A."}},
+            {"source": {"start": 8, "end": 10, "text": "丙。"}, "target": {"start": 4, "end": 10, "text": "B.\n\nC."}},
+        ])
+        view._replace_document(wf3, None)
+        view._update_controls()
+        assert ow.translation_of(view._controller.edits.ownership, 0, 2) is None
+        assert ow.translation_of(view._controller.edits.ownership, 8, 10) == (4, 10)
+        assert view.auto_align_button.isEnabled()
+        view.auto_align_button.click()
+        assert view._payload["alignments"] is None
+        assert view.status_label.text() == strings.MANUSCRIPT_AUTO_ALIGN_SET
+        assert ow.translation_of(view._controller.edits.ownership, 0, 2) == (0, 2)
+        assert ow.translation_of(view._controller.edits.ownership, 4, 6) == (4, 6)
+        assert ow.translation_of(view._controller.edits.ownership, 8, 10) == (8, 10)
+
+        # Emptying target and clicking auto_align_button must not show MANUSCRIPT_AUTO_ALIGN_KEPT.
+        wf4 = empty_workfile()
+        wf4.update(source="甲。", target="", direction="en", alignments=[])
+        view._replace_document(wf4, None)
+        view._update_controls()
+        view.auto_align_button.click()
+        assert view._payload["alignments"] is None
+        assert view.status_label.text() == strings.MANUSCRIPT_AUTO_ALIGN_SET
+    finally:
+        view.close()

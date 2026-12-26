@@ -804,64 +804,243 @@ def test_failed_segment_retranslation_reveals_original_without_undo(qapp) -> Non
 
 
 def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(qapp) -> None:
-    """Single-segment retranslation prompts on human/edited/confirmed/pasted text,
-    skips prompts on pure machine or untouched legacy pairs, and aborts if the
-    manuscript changes while the confirmation dialog is open."""
-    from wuwaterm_client import manuscript
-    from wuwaterm_client.document import ownership as ow
+    """Single-segment retranslation via the button prompts on edited/confirmed text,
+    skips prompts on pure machine or untouched legacy pairs, aborts if the manuscript
+    changes while the dialog is open, and real-editor edits that make paragraph counts
+    equal surface the ``counted`` notice once on translate."""
+    from PySide6.QtGui import QTextCursor
 
-    src = "甲段\n\n乙段"
-    tgt = "Alpha\n\nBeta"
+    from wuwaterm_client import manuscript
+    from wuwaterm_client.document import ownership as ow, protection as pr
+
+    src = "\n\n".join(CORES[:2])
+    t0, t1 = "Alpha " * 160, "Beta " * 160
+    tgt = f"{t0.strip()}\n\n{t1.strip()}"
     doc = ow.mark(ow.plan(ow.Document.reopen(src, "", None)), 1)
     for (sa, sb), (ta, tb) in zip(ow._paragraphs(src), ow._paragraphs(tgt)):
         doc = ow.land(doc, 1, src, sa, sb, tgt[ta:tb])
 
     view = make_view(Transport())
+    view.show()
     try:
-        # Edit para 0 by hand; para 1 stays pure machine.
-        doc_edited = ow.edit(doc, "target", 0, 5, "Hand Alpha")
-        wf_e = manuscript.empty_workfile()
-        wf_e.update(source=doc_edited.source, target=doc_edited.target, direction="en")
-        view._replace_document(wf_e, None)
-        view._controller.edits.ownership = doc_edited
+        wf = manuscript.empty_workfile()
+        wf.update(source=doc.source, target=doc.target, direction="en")
+        view._replace_document(wf, None)
+        view._controller.edits.ownership = doc
         view._controller.edits.inferred = False
+
+        # Edit segment 0 through the real target editor; segment 1 stays pure machine.
+        cur = view.target_edit.textCursor()
+        cur.setPosition(0)
+        cur.insertText("Hand ")
+        view.target_edit.setTextCursor(cur)
+        qapp.processEvents()
+        edited_target = view.target_edit.toPlainText()
 
         asked: list[int] = []
         launched: list[object] = []
         view._controller.translator._launch = lambda run: launched.append(run)
+        view._show_track(TRACK_SEGMENTS)
+        qapp.processEvents()
 
-        # 1. Edited para 0 prompts and respects cancel.
+        # 1. Edited segment 0 via button click prompts and respects cancel (text untouched).
+        view.segment_list.setCurrentRow(0)
         view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
-        view._controller.translator._retranslate(0, 2, segment=0)
+        view.translate_segment_button.click()
         assert asked == [1] and not launched
+        assert view.target_edit.toPlainText() == edited_target
+        assert view.status_label.text() == strings.MANUSCRIPT_RETRANSLATE_PROTECTED_CANCELLED
 
         # 2. Mutating the manuscript while the dialog is open aborts without sending.
         def mutate_while_open(n: int) -> bool:
             asked.append(n)
-            view._controller.apply_edit(
-                {**view._payload, "target": "Changed\n\nBeta"},
-                edits=[("target", 0, 10, 7)],
-            )
+            mcur = view.target_edit.textCursor()
+            mcur.setPosition(0)
+            mcur.insertText("Changed ")
+            qapp.processEvents()
             return True
 
         view._confirm_retranslate_protected = mutate_while_open
-        view._controller.translator._retranslate(0, 2, segment=0)
+        view.translate_segment_button.click()
         assert asked == [1, 1] and not launched
         assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_CHANGED
 
-        # 3. Pure machine para 1 launches without prompting.
-        view._controller.translator._retranslate(4, 6, segment=4)
+        # 3. Pure machine segment 1 via button click launches without prompting.
+        view._refresh_segments()
+        view.segment_list.setCurrentRow(1)
+        view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
+        view.translate_segment_button.click()
         assert asked == [1, 1] and len(launched) == 1
 
-        # 4. Untouched paired old file (no state) launches without prompting.
+        # 4. Confirming segment 1 makes the same button click prompt and respect cancel.
+        p1 = view._current_pairs()[1]
+        view._controller.edits.ownership = pr.confirm_protection(
+            view._controller.edits.ownership,
+            True,
+            [(p1.target.core_start, p1.target.core_end, view._payload["source"][p1.source.core_start:p1.source.core_end])],
+            "en",
+        )
+        view.translate_segment_button.click()
+        assert asked == [1, 1, 1] and len(launched) == 1
+
+        # 5. Untouched paired old file (no state) launches without prompting.
         wf_old = manuscript.empty_workfile()
         wf_old.update(source=src, target=tgt, direction="en")
         view._replace_document(wf_old, None)
         asked.clear()
         launched.clear()
+        view._show_track(TRACK_SEGMENTS)
+        view.segment_list.setCurrentRow(0)
         view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
-        view._controller.translator._retranslate(0, 2, segment=0)
+        view.translate_segment_button.click()
         assert asked == [] and len(launched) == 1
+
+        # 6. Counts equal only after an insertion: pressing translate surfaces `counted` once,
+        #    and cancelling a retranslate preserves `counted`.
+        def load_counted_doc() -> None:
+            wf_cnt = manuscript.empty_workfile()
+            wf_cnt.update(source="甲。\n\n乙。\n\n丙。", target="", direction="en")
+            view._replace_document(wf_cnt, None)
+            tcur = view.target_edit.textCursor()
+            tcur.select(QTextCursor.SelectionType.Document)
+            tcur.insertText("A.\n\nC.")
+            tcur.setPosition(4)
+            tcur.insertText("B.\n\n")
+            qapp.processEvents()
+
+        load_counted_doc()
+        launched.clear()
+        view._translate()
+        assert not launched
+        assert "段落增删过后，两边段数才一样。" in view.status_label.text()
+        view._translate()
+        assert "段落增删过后" not in view.status_label.text()
+
+        load_counted_doc()
+        asked.clear()
+        launched.clear()
+        view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
+        view._controller.translator.translate_range(0, 2)
+        assert asked == [0] and not launched
+        assert strings.MANUSCRIPT_RETRANSLATE_PROTECTED_CANCELLED in view.status_label.text()
+        assert "段落增删过后，两边段数才一样。" in view.status_label.text()
+
+        # 7. Failed single-segment retranslate -> confirm segment -> retry prompts, cancels, and clears cursor.
+        wf_retry = manuscript.empty_workfile()
+        wf_retry.update(source=doc.source, target=doc.target, direction="en")
+        view._replace_document(wf_retry, None)
+        view._controller.edits.ownership = doc
+        view._controller.edits.inferred = False
+        view._show_track(TRACK_SEGMENTS)
+        view._refresh_segments()
+        view.segment_list.setCurrentRow(1)
+        asked.clear()
+        launched.clear()
+        view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
+        view.translate_segment_button.click()
+        assert asked == [] and len(launched) == 1
+        failed_run = launched.pop()
+        view._controller.translator.translation_stopped(failed_run, "failed", "boom")
+        assert view._controller.translator.resumable() is failed_run
+        p1 = view._current_pairs()[1]
+        view._controller.edits.ownership = pr.confirm_protection(
+            view._controller.edits.ownership,
+            False,
+            [(p1.target.core_start, p1.target.core_end, view._payload["source"][p1.source.core_start:p1.source.core_end])],
+            "en",
+        )
+        view._translate()
+        assert asked == [1] and not launched
+        assert view.status_label.text() == strings.MANUSCRIPT_RETRANSLATE_PROTECTED_CANCELLED
+        assert view._controller.translator.resumable() is None
+        assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
+
+        # 8. Pasted translation with no protected lines yet still prompts for selection and whole-doc retranslate.
+        wf_paste = manuscript.empty_workfile()
+        wf_paste.update(source="甲。\n\n乙。", target="", direction="en")
+        view._replace_document(wf_paste, None)
+        assert view._replace_side("target", "A.\n\nB.", pasted=True)
+        asked.clear()
+        launched.clear()
+        view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
+        scur = view.source_edit.textCursor()
+        scur.setPosition(0)
+        scur.setPosition(2, QTextCursor.MoveMode.KeepAnchor)
+        view.source_edit.setTextCursor(scur)
+        view._translate_range(False)
+        view._translate_range(True)
+        assert asked == [0, 0] and not launched
+
+        # 9. Repro B & undo after auto-align: failed selection/segment retranslate clears cursor on next press.
+        s_three = "\n\n".join(ch * 1200 + "。" for ch in "甲乙丙")
+        t_three = "A.\n\nB.\n\nC."
+        al_three = [
+            {"source": {"start": 0, "end": 2404, "text": s_three[0:2404]}, "target": {"start": 0, "end": 2, "text": "A."}},
+            {"source": {"start": 2406, "end": 3607, "text": s_three[2406:3607]}, "target": {"start": 4, "end": 10, "text": "B.\n\nC."}},
+        ]
+        for mode in ("selection", "segment"):
+            wf_undo = manuscript.empty_workfile()
+            wf_undo.update(source=s_three, target=t_three, direction="en", alignments=al_three)
+            view._replace_document(wf_undo, None)
+            view._update_controls()
+            view.auto_align_button.click()
+            assert view._payload["alignments"] is None
+            launched.clear()
+            if mode == "selection":
+                scur = view.source_edit.textCursor()
+                scur.setPosition(0)
+                scur.setPosition(1201, QTextCursor.MoveMode.KeepAnchor)
+                view.source_edit.setTextCursor(scur)
+                view._translate_range(False)
+            else:
+                view._show_track(TRACK_SEGMENTS)
+                view._refresh_segments()
+                view.segment_list.setCurrentRow(0)
+                view.translate_segment_button.click()
+            assert len(launched) == 1
+            run = launched.pop()
+            view._controller.translator.translation_stopped(run, "failed", "boom")
+            assert view._controller.translator.resumable() is run
+            assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RETRY
+            view._undo_replace()
+            assert view._payload["alignments"] == al_three
+            launched.clear()
+            view._translate()
+            assert not launched
+            assert view._controller.translator.resumable() is None
+            assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
+
+        # 10. Single-segment run with explicit alignments pausing after unit 1 keeps the resume offer.
+        async def check_single_segment_pause_with_alignments() -> None:
+            s_a, s_mid, s_c = "甲。", "乙" * 1200 + "。\n\n" + "丙" * 1200 + "。", "丁。"
+            s_all = f"{s_a}\n\n{s_mid}\n\n{s_c}"
+            t_all = "A.\n\nD."
+            i_mid = s_all.index(s_mid)
+            i_c = s_all.index(s_c)
+            al_pause = [
+                {"source": {"start": 0, "end": len(s_a), "text": s_a}, "target": {"start": 0, "end": 2, "text": "A."}},
+                {"source": {"start": i_mid, "end": i_mid + len(s_mid), "text": s_mid}, "target": None},
+                {"source": {"start": i_c, "end": i_c + len(s_c), "text": s_c}, "target": {"start": 4, "end": 6, "text": "D."}},
+            ]
+            gate = asyncio.Event()
+            transport = Transport(gate={2: gate})
+            pview = make_view(transport, source=s_all, target=t_all, alignments=al_pause)
+            try:
+                pview._show_track(TRACK_SEGMENTS)
+                pview._refresh_segments()
+                pview.segment_list.setCurrentRow(1)
+                pview.translate_segment_button.click()
+                await transport.reached(2)
+                pview._cancel_review()
+                gate.set()
+                await settle(pview)
+                assert pview.status_label.text() == "翻译已暂停，这一段已译好 1/2 部分，可以继续。"
+                assert pview.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_CONTINUE
+            finally:
+                pview.cancel_background_work(clear_recovery_draft=True)
+                pview.close()
+
+        asyncio.run(check_single_segment_pause_with_alignments())
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
