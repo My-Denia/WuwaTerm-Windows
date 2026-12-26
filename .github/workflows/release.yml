@@ -132,7 +132,7 @@ jobs:
           - 段数增删后重新一致的核对提醒与「使用自动对应」保护：两边段数原本不一样，经增删、拆分或合并后才变得一样时，点「翻译」会提示一次「段落增删过后，两边段数才一样。译文按顺序对应，请核对。」；全选重贴整份新译文则按新译文重新算，不再误报。点「使用自动对应」去掉手动对应时，若稿件里还有未译、原文改过未重译或错位段落，不会冲掉原有的译文对应，并在状态栏说明（可撤销）。
           - 支持超过 512 个检查分段的超长稿件：打开网页或桌面保存的超过 512 个检查分段的长稿时，选中行、检查结果、术语选择和段落确认都会正确对上；保存、另存兼容副本和恢复草稿不再因超过 512 段报错失败。文件最多保存 512 段有状态的检查结果（优先保留当前段、有选择与已完成标记的段，溢出的术语选择转入历史选择），超出时会提示「文件最多存 512 段的检查结果，多出的段重新打开后要再检查。」。受保护段落超过 512 段时，若选择另存 v6 兼容副本，会明确提示改选 v5 兼容副本或直接保存为当前 v8 稿件。
           - 模型接口报错直接显示具体原因（待 Core 1.0.0 确认）：翻译或 AI 检查因模型接口失败时，直接显示具体原因和该检查什么（未配置模型、密钥鉴权失败、余额不足 402、模型不存在 404、参数被拒 400、响应超时、输出被截断、模型服务端报错、返回格式异常、无法连接），流式翻译中途报错时已写出的段落照常保留；搭配 Core 0.43.x 及更早版本时自动退回原有通用提示，不影响其他功能。
-          - 超过 512 段稿件的跨段一致性检查与统一译名不再在 512 段截断（待 Core 1.0.0 确认）。
+          - 超过 512 段也能做跨段一致性检查和统一译名：长稿不再在 512 段处截断，预览、批量统一和单步撤销也更流畅。
           - 内置 Core 升级到 1.0.0、内置本地网页升级到 1.0.0（待 Core 1.0.0 确认，含 Core 0.43.0 与网页 0.27.0／1.0.0 的长稿分段续译、词库检索与本地工作台改进）。
 
           ### 已知限制
@@ -172,7 +172,7 @@ jobs:
           - **Counted-parity verification notice and safer automatic alignment:** When unequal paragraph counts become equal only after edits, splits, deletes, or merges, pressing Translate shows a one-time notice asking you to verify the order (replacing the whole translation recalculates cleanly without triggering the notice). Clicking 「使用自动对应」 (Use automatic alignment) on a manuscript with untranslated, source-changed, or shifted paragraphs keeps existing translation/retranslation/TM pairings intact and explains this in the status bar (undoable).
           - **Long manuscripts with over 512 review segments:** Opening Web- or desktop-saved manuscripts with more than 512 review segments now aligns the selected row, review results, term choices, and confirmation target properly. Saving, compatible copies, and recovery drafts no longer fail with `workfile_too_many_entries`: up to 512 stateful segment records are written (overflow choices move to choice history) with a notice that remaining segments will re-check on reopen. Saving a v6 compatible copy with over 512 protected paragraphs now clearly directs you to v5 or v8.
           - **Specific model error messages [Pending Core 1.0.0 confirmation]:** Model failures during translation or AI review now show the specific cause and what to check (unconfigured model, authentication failure, insufficient balance 402, model not found 404, invalid parameters 400, timeout, truncated output, upstream server error, invalid response format, or connection failure), while keeping landed paragraphs on mid-stream errors. Older Core 0.43.x and earlier fall back to the generic message.
-          - **Consistency checks and term unification past 512 segments [Pending Core 1.0.0 confirmation]:** Long manuscripts no longer truncate consistency scanning and term unification at 512 segments.
+          - **Consistency checks and term unification past 512 segments:** Long manuscripts no longer stop consistency scanning or term unification at 512 segments, and previewing, applying, and undoing large unification batches stay responsive.
           - **Bundled Core 1.0.0 and local Web 1.0.0 [Pending Core 1.0.0 confirmation]:** Includes Core 0.43.0 and Web 0.27.0 / 1.0.0 improvements for long-document continuation, knowledge lookup, and the local workbench.
 
           ### Known Limitations (English)
