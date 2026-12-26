@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import copy
+import weakref
 from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
@@ -194,6 +195,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     (``workbench_host_adapter``) is the Qt boundary a run sees.
     """
 
+    _draft_finished = Signal(object)
     documentChanged = Signal()
     lookup_requested = Signal(str)
     manuscript_lookup_requested = Signal(object)
@@ -288,7 +290,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._tm_timer.timeout.connect(self._refresh_tm_panel)
         self._drafts = DraftWriter()
         self._draft_lock = None  # held while this window's draft is on disk
-        self._draft_misses = 0  # times in a row that lock was not to be had
+        self._draft_misses = 0
+        self._draft_job = None
+        self._draft_finished.connect(self._draft_result, Qt.ConnectionType.QueuedConnection)
         self._offer: DraftOffer | None = None  # another window's, on the banner
         self._recovery_timer = QTimer(self)
         self._recovery_timer.setSingleShot(True)
@@ -3527,6 +3531,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._clear_transient_views()
         self._missing_timer.blockSignals(True)  # a run stopped here still refreshes the controls, which start it again
         self._recovery_timer.stop()
+        self._draft_job = None
         if clear_recovery_draft:
             self._clear_recovery_draft()
         self._release_offer()
@@ -3647,6 +3652,16 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._draft_lock = claim_draft(self._recovery_path)
         return self._draft_lock is not None
 
+    def _draft_result(self, job) -> None:
+        # A newer write, manual save, document switch or close supersedes this result.
+        if job is not self._draft_job:
+            return
+        self._draft_job = None
+        if job.result():
+            self._draft_settled()
+        else:
+            self._draft_missed()
+
     def _draft_missed(self) -> None:
         self._draft_misses += 1
         if self._draft_misses == _DRAFT_MISSES_TOLD:
@@ -3654,12 +3669,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._recovery_timer.start()  # try again without waiting for another edit
 
     def _draft_settled(self) -> None:
-        """The draft is held again, or none is needed."""
+        """The draft reached disk, or none is needed."""
         self._draft_misses = 0
         if self.status_label.text() == strings.RECOVERY_SAVE_FAILED:
             self.status_label.setText("")
 
     def _clear_recovery_draft(self) -> None:
+        self._draft_job = None
         if self._recovery_path is not None:
             self._drafts.cancel()
             remove_draft(self._recovery_path)
@@ -3683,10 +3699,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return False
         self._recovery_timer.stop()
         if self.document_dirty and self._has_recovery_content(self._payload):
+            self._draft_job = None
             if not self._hold_draft():
                 self._draft_missed()
                 return False
-            self._draft_settled()
             # Take what may change while this thread goes on; the writer encodes,
             # serializes and syncs. The ownership document is never altered.
             low = self._controller.translator.alignments_for_file(stateless=True)
@@ -3697,6 +3713,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                     segment_cursor=self._segment_cursor,
                 )
             except WorkfileError:
+                self._draft_missed()
                 return False
             write = partial(
                 save_recovery, self._recovery_path, snapshot, source_path=self._path,
@@ -3717,7 +3734,18 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                     snapshot.pop("paragraph_protection", None)
                 write(translation_state=state)
 
-            self._drafts.submit(write_draft)
+            owner = weakref.ref(self)
+
+            def finished(job):
+                view = owner()
+                if view is not None and not job.cancelled():
+                    try:
+                        view._draft_finished.emit(job)
+                    except RuntimeError:  # Qt already destroyed this window
+                        pass
+
+            self._draft_job = self._drafts.submit(write_draft)
+            self._draft_job.add_done_callback(finished)
             return True
         return False
 
