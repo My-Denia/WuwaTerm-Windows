@@ -1310,55 +1310,88 @@ def test_lazy_preview_batches_preserve_selection_select_all_none_and_apply_undo(
     store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-26T00:00:00Z")
     view = ManuscriptView(_dummy_client(), termbase_store=store)
     try:
-        n = 91
-        src = "\n\n".join(f"秧秧：第{i}段测试。" for i in range(n))
-        tgt_lines = ["Yangyang: Segment 0."] + [f"Yanyang: Segment {i}." for i in range(1, n)]
+        n_a = 131
+        n_b = 51
+        src_lines = ["秧秧：第0段。"] + [f"秧秧：第{i}段。" for i in range(1, n_a)]
+        tgt_lines = ["Yangyang: Segment 0."] + [f"Yanyang: Segment {i}." for i in range(1, n_a)]
+        src_lines += ["炽霞：同行0。"] + [f"炽霞：同行{i}。" for i in range(1, n_b)]
+        tgt_lines += ["Chixia: Along 0."] + [f"Chixya: Along {i}." for i in range(1, n_b)]
+        src = "\n\n".join(src_lines)
         tgt = "\n\n".join(tgt_lines)
         payload = empty_workfile()
         payload.update(source=src, target=tgt, direction="en")
         view._replace_document(payload, None)
 
-        req = clqa.ConsistencyPropagationRequest(
+        req_a = clqa.ConsistencyPropagationRequest(
             kind="source_rendering_inconsistency",
             source="秧秧",
             chosen_target="Yangyang",
         )
-        preview = view._open_consistency_preview(req, "秧秧", "Yangyang")
-        assert preview is not None and len(preview.items) == 90
+        preview = view._open_consistency_preview(req_a, "秧秧", "Yangyang")
+        assert preview is not None and len(preview.items) == 130
 
         card = view.consistency_card
-        # Initial batch renders only the first 40 checkboxes, while all 90 stay selected.
+        # Initial batch renders 40 rows while all 130 stay selected.
         assert len(card._preview_checkboxes) == 40
-        assert card.selected_preview_segments() == tuple(range(1, n))
+        assert card._preview_items_layout.count() == 40
+        assert card.selected_preview_segments() == tuple(range(1, n_a))
 
-        # Select None / Select All apply to unrendered items as well.
+        # Select None then scroll to load batch 2: newly built checkboxes must be unchecked.
         card.preview_select_none_button.click()
         assert card.selected_preview_segments() == ()
         assert not card.preview_apply_button.isEnabled()
-
-        card.preview_select_all_button.click()
-        assert card.selected_preview_segments() == tuple(range(1, n))
-        assert card.preview_apply_button.isEnabled()
-
-        # Uncheck one rendered row, then trigger next batch on scroll; new checkboxes honor state.
-        card._preview_checkboxes[1].setChecked(False)
-        assert 1 not in card.selected_preview_segments()
-        assert len(card.selected_preview_segments()) == 89
         card._append_preview_batch()
         assert len(card._preview_checkboxes) == 80
-        assert card._preview_checkboxes[41].isChecked()
-        assert not card._preview_checkboxes[1].isChecked()
+        assert not card._preview_checkboxes[41].isChecked()
+        assert not card._preview_checkboxes[80].isChecked()
 
-        # Apply updates all 89 selected segments (including unrendered 81..90) and leaves segment 1 untouched.
+        # Select All then uncheck a single rendered item, then load batch 3:
+        # unchecked item stays unchecked while newly loaded batch 3 items are checked.
+        card.preview_select_all_button.click()
+        assert card.selected_preview_segments() == tuple(range(1, n_a))
+        assert card._preview_checkboxes[41].isChecked()
+        card._preview_checkboxes[1].setChecked(False)
+        card._append_preview_batch()
+        assert len(card._preview_checkboxes) == 120
+        assert not card._preview_checkboxes[1].isChecked()
+        assert card._preview_checkboxes[81].isChecked()
+        assert card._preview_checkboxes[120].isChecked()
+        assert len(card.selected_preview_segments()) == 129
+
+        # Switching to another term clears all previous cards with zero leftovers.
+        req_b = clqa.ConsistencyPropagationRequest(
+            kind="source_rendering_inconsistency",
+            source="炽霞",
+            chosen_target="Chixia",
+        )
+        preview_b = view._open_consistency_preview(req_b, "炽霞", "Chixia")
+        assert preview_b is not None and len(preview_b.items) == 50
+        assert len(card._preview_checkboxes) == 40
+        assert card._preview_items_layout.count() == 40
+        assert card.preview_scroll.verticalScrollBar().value() == 0
+        assert set(card._preview_checkboxes.keys()).isdisjoint(range(1, n_a))
+        assert all(box.isChecked() for box in card._preview_checkboxes.values())
+
+        # Switch back to term A, uncheck segment 1, and apply (covers unrendered 41..130 too).
+        view._open_consistency_preview(req_a, "秧秧", "Yangyang")
+        card._preview_checkboxes[1].setChecked(False)
         card.preview_apply_button.click()
+        qapp.processEvents()
+        assert card.preview_host.isHidden()
+        assert len(card._preview_checkboxes) == 0
+        assert card._preview_items_layout.count() == 0
         updated = view.target_edit.raw_text()
         assert "Yanyang: Segment 1." in updated
-        assert "Yangyang: Segment 90." in updated
+        assert "Yangyang: Segment 130." in updated
         assert updated.count("Yanyang:") == 1
 
-        # Single-step undo restores the original manuscript.
+        # Single-step undo restores original text with no leftover preview cards.
         view.undo_button.click()
+        qapp.processEvents()
         assert view.target_edit.raw_text() == tgt
+        assert card.preview_host.isHidden()
+        assert len(card._preview_checkboxes) == 0
+        assert card._preview_items_layout.count() == 0
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()

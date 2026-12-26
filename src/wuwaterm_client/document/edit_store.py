@@ -209,51 +209,6 @@ def _paragraph_pairs(paired: Document) -> list[tuple[int, int, int, int]] | None
     return [(a, b, *span) for (a, b), span in zip(rows, spans)]
 
 
-def _descending_single_line_splices(
-    side: str, before: str, after: str, edits: list[tuple[Any, ...]] | None,
-) -> list[dict[str, Any]] | None:
-    """Fast O(N) splice extraction for descending, non-overlapping, single-line edit batches.
-
-    Returns ``None`` if any edit is out of order, overlaps, spans a line break, or fails
-    to reproduce ``after`` identically; the caller then uses ``_text_steps`` + ``_splices``.
-    """
-    spans = [(int(item[1]), int(item[2]), int(item[3])) for item in edits or () if item[0] == side]
-    if len(spans) <= 1:
-        return None
-    remaining = sum(new - (old_end - start) for start, old_end, new in spans)
-    if len(before) + remaining != len(after):
-        return None
-    prev_start = len(before)
-    extracted: list[tuple[int, int, str]] = []
-    for start, old_end, new_length in spans:
-        if not (0 <= start <= old_end <= prev_start) or new_length < 0:
-            return None
-        remaining -= new_length - (old_end - start)
-        ins_start = start + remaining
-        if ins_start < 0 or ins_start + new_length > len(after):
-            return None
-        removed = before[start:old_end]
-        inserted = after[ins_start:ins_start + new_length]
-        spanned = removed + inserted if side == "source" else removed
-        if removed and inserted and _BREAK.search(spanned):
-            return None
-        extracted.append((start, old_end, inserted))
-        prev_start = start
-    pieces: list[str] = []
-    cursor = 0
-    for start, old_end, inserted in reversed(extracted):
-        pieces.append(before[cursor:start])
-        pieces.append(inserted)
-        cursor = old_end
-    pieces.append(before[cursor:])
-    if "".join(pieces) != after:
-        return None
-    return [
-        dict(side=side, start=start, end=old_end, text=inserted, rewrite="", whole=False)
-        for start, old_end, inserted in extracted
-    ]
-
-
 def _text_steps(
     side: str, before: str, after: str, edits: list[tuple[Any, ...]] | None,
 ) -> list[tuple[str, str, dict[str, int]]] | None:
@@ -549,12 +504,6 @@ class DocumentEditStore:
         for side in ("source", "target"):
             old, new = before[side], after[side]
             if old == new:
-                continue
-            batch = _descending_single_line_splices(side, old, new, edits)
-            if batch is not None:
-                for item in batch:
-                    item["hand"] = hand
-                held = edit_ownership(held, batch)
                 continue
             steps = _text_steps(side, old, new, edits) or [(old, new, None)]
             held = edit_ownership(held, [

@@ -40,7 +40,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from itertools import chain, groupby, islice, takewhile
 from operator import itemgetter
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 from .. import gc_pause
 
@@ -611,15 +611,8 @@ def _edit(doc, splices):
     one = splices[0] if len(splices) == 1 else None
     whole = any(q.get("whole") for q in splices)
     for name, group in groupby(splices, itemgetter("side")):
-        group_list = list(group)
-        if name in ("source", "target") and len(group_list) > 1:
-            cuts = _Cuts(now, name)
-            batched = _batch_splice(now, cuts, name, group_list)
-            if batched is not None:
-                now = batched
-                continue
         cuts = None
-        for splice in group_list:
+        for splice in group:
             if cuts is None and name in ("source", "target"):
                 cuts = _Cuts(now, name)
             prev = now
@@ -724,179 +717,6 @@ def _settled(doc):
         return doc
     paired = _sound(doc, True, None).document
     return replace(paired, by_line=doc.by_line, held=_loose(paired))
-
-
-def _slice_runs(parts: Parts, cuts: list[int]) -> list[tuple[Piece, ...]]:
-    """Split ``parts`` at sorted non-decreasing scalar offsets in a single O(N) pass.
-
-    Returns ``len(cuts) + 1`` tuples of pieces corresponding to the intervals between
-    adjacent offsets ``0, cuts[0], cuts[1], ..., parts.size``.
-    """
-    out: list[list[Piece]] = [[] for _ in range(len(cuts) + 1)]
-    seg_idx = 0
-    n_cuts = len(cuts)
-    pos = 0
-    for run in parts.runs:
-        run_end = pos + run.size
-        while seg_idx < n_cuts and cuts[seg_idx] <= pos:
-            seg_idx += 1
-        if seg_idx >= n_cuts or run_end <= cuts[seg_idx]:
-            out[seg_idx].extend(run.items)
-            pos = run_end
-            continue
-        for p in run.items:
-            p_text = p.text
-            p_off = p.offset
-            p_end = pos + len(p_text)
-            while seg_idx < n_cuts and cuts[seg_idx] <= p_end:
-                split_at = cuts[seg_idx] - pos
-                if split_at > 0:
-                    out[seg_idx].append(p._replace(text=p_text[:split_at], offset=p_off))
-                    p_text = p_text[split_at:]
-                    p_off += split_at
-                    pos += split_at
-                seg_idx += 1
-            if p_text:
-                out[seg_idx].append(p._replace(text=p_text, offset=p_off) if p_off != p.offset else p)
-                pos = p_end
-    return [tuple(bucket) for bucket in out]
-
-
-def _batch_splice(doc: Document, cuts: _Cuts, side: str, group: list[dict[str, Any]]) -> Document | None:
-    """Single-pass O(N) equivalent of sequential ``_splice`` for non-overlapping,
-    distinct-line, single-line replacements with non-empty text.
-
-    Returns ``None`` whenever any precondition is not met, letting ``_edit`` run
-    the sequential ``_splice`` loop untouched.
-    """
-    if cuts.held or cuts.numbers:
-        return None
-    old = getattr(doc, side)
-    old_len = len(old)
-    # Normalize descending or ascending sequential coordinates to original offsets.
-    normalized: list[tuple[int, int, str, int]] = []  # (orig_start, orig_end, text, app_order)
-    desc_ok = True
-    prev_start = old_len
-    for idx, sp in enumerate(group):
-        if sp.get("rewrite", ""):
-            return None
-        s, e, text = sp["start"], sp["end"], sp["text"]
-        if not (0 <= s <= e <= prev_start) or not text.strip() or _NEWLINE.search(text):
-            desc_ok = False
-            break
-        normalized.append((s, e, text, idx))
-        prev_start = s
-    if not desc_ok:
-        normalized.clear()
-        delta = 0
-        prev_orig_end = 0
-        for idx, sp in enumerate(group):
-            if sp.get("rewrite", ""):
-                return None
-            s, e, text = sp["start"], sp["end"], sp["text"]
-            orig_s, orig_e = s - delta, e - delta
-            if not (prev_orig_end <= orig_s <= orig_e <= old_len) or not text.strip() or _NEWLINE.search(text):
-                return None
-            normalized.append((orig_s, orig_e, text, idx))
-            delta += len(text) - (orig_e - orig_s)
-            prev_orig_end = orig_e
-    ordered = sorted(normalized, key=lambda item: item[0])
-    # Require every splice to sit on a distinct non-blank line without line breaks.
-    line_bounds: list[tuple[int, int]] = []
-    prev_line_b = -1
-    for orig_s, orig_e, _text, _idx in ordered:
-        if _NEWLINE.search(old[orig_s:orig_e]):
-            return None
-        a = max(old.rfind("\n", 0, orig_s), old.rfind("\r", 0, orig_s)) + 1
-        found = _NEWLINE.search(old, orig_e)
-        b = found.start() if found else old_len
-        if a <= prev_line_b or not old[a:b].strip():
-            return None
-        line_bounds.append((a, b))
-        prev_line_b = b
-
-    name = "src" if side == "source" else "tgt"
-    parts = getattr(doc, name)
-
-    # Slice the entire Parts once at every (line_a, orig_s, orig_e, line_b).
-    cut_offsets: list[int] = []
-    for (a, b), (orig_s, orig_e, _text, _idx) in zip(line_bounds, ordered, strict=True):
-        cut_offsets.extend((a, orig_s, orig_e, b))
-    buckets = _slice_runs(parts, cut_offsets)
-
-    # Count post-slice pieces per owner key once across the whole document so a
-    # piece split across a splice boundary is counted in both its kept and deleted
-    # halves, matching sequential `_cut` + `_splice`.
-    owner_counts: dict[Any, int] = {}
-    for bucket in buckets:
-        for p in bucket:
-            for k in p.owners:
-                owner_counts[k] = owner_counts.get(k, 0) + 1
-    # For splice j (in ascending order):
-    #   buckets[4*j]     = untouched before line j
-    #   buckets[4*j + 1] = lhs of line j
-    #   buckets[4*j + 2] = deleted of splice j
-    #   buckets[4*j + 3] = rhs of line j
-    #   buckets[4*m]     = untouched after last line
-    m = len(ordered)
-    combined_by_pos: list[tuple[Piece, ...]] = [() for _ in range(m)]
-
-    # Apply piece/owner logic in exact original application order so cross-line
-    # shared owners produce identical `lost` sets to sequential `_splice`.
-    app_order = sorted(range(m), key=lambda j: ordered[j][3])
-    for j in app_order:
-        _orig_s, _orig_e, text, _app_idx = ordered[j]
-        lhs = buckets[4 * j + 1]
-        deleted = buckets[4 * j + 2]
-        rhs = buckets[4 * j + 3]
-        lists = _owner_lists(deleted)
-        del_counts: dict[Any, int] = {}
-        for p in deleted:
-            for k in p.owners:
-                del_counts[k] = del_counts.get(k, 0) + 1
-        lost = dict.fromkeys(
-            k for owners in lists for k in owners if owner_counts.get(k, 0) == del_counts.get(k, 0)
-        )
-        if side == "source":
-            mixed = bool(lost) and any((not p.owners or p.mixed) and p.text.strip() for p in deleted)
-        else:
-            mixed = bool(lost) and any(p.mixed and p.text.strip() for p in deleted)
-        l = next((p for p in reversed(lhs) if p.text.strip()), None)
-        r = next((p for p in rhs if p.text.strip()), None)
-        everything = tuple(lost)
-        if side == "target" and not everything and l is None and r is None and lists:
-            everything = tuple(dict.fromkeys(k for owners in lists for k in owners))
-            mixed = mixed or any(p.mixed and p.text.strip() for p in deleted)
-        choices = [p for p in (l, r) if p]
-        donor = next((p for p in choices if not p.owners), choices[0] if choices else None)
-        keys = everything
-        if donor and donor.owners:
-            keys += tuple(k for k in donor.owners if k not in lost)
-        added = _pieces(text, keys, False, mixed or bool(donor and donor.mixed))
-        for k, cnt in del_counts.items():
-            owner_counts[k] = owner_counts.get(k, 0) - cnt
-        for p in added:
-            for k in p.owners:
-                owner_counts[k] = owner_counts.get(k, 0) + 1
-        combined_by_pos[j] = lhs + added + rhs
-
-    # Rebuild full text and Parts in a single linear pass.
-    text_pieces: list[str] = []
-    cursor = 0
-    for orig_s, orig_e, text, _idx in ordered:
-        text_pieces.append(old[cursor:orig_s])
-        text_pieces.append(text)
-        cursor = orig_e
-    text_pieces.append(old[cursor:])
-    new_text = "".join(text_pieces)
-
-    all_pieces: list[Piece] = []
-    for j in range(m):
-        all_pieces.extend(buckets[4 * j])
-        all_pieces.extend(combined_by_pos[j])
-    all_pieces.extend(buckets[4 * m])
-    new_parts = Parts.of(all_pieces)
-    return replace(doc, **{side: new_text, name: new_parts, cuts.name: tuple(cuts.held.values())})
 
 
 def _splice(doc, cuts, side, start, end, text, rewrite=""):

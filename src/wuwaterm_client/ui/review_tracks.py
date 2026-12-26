@@ -938,6 +938,7 @@ class ConsistencyLqaCard(QFrame):
         self._preview_items_layout.setSpacing(6)
         self._preview_items_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.preview_scroll.setWidget(self.preview_items_host)
+        self.preview_scroll.verticalScrollBar().setValue(0)
 
     def _on_preview_item_toggled(self, seg_idx: int, checked: bool) -> None:
         if checked:
@@ -1024,7 +1025,7 @@ class ConsistencyLqaCard(QFrame):
         if self._preview_rendered_count >= len(self._preview_items):
             return
         bar = self.preview_scroll.verticalScrollBar()
-        if bar.maximum() - value <= 120:
+        if bar.maximum() > 0 and bar.maximum() - value <= 120:
             self._append_preview_batch()
 
     @staticmethod
