@@ -1241,22 +1241,45 @@ def apply_consistency_patches_to_draft(
     applied_patches: list[ConsistencySegmentPatch] = []
     edits: list[tuple[str, int, int, int]] = []
     prev_start = len(target) + 1
-    for patch in ordered:
-        start, end = patch.doc_span.start, patch.doc_span.end
-        if end > prev_start or start < 0 or end > len(current_target) or start > end:
-            continue
-        if current_target[start:end] != patch.doc_span.text:
-            continue
-        next_target = current_target[:start] + patch.replacement + current_target[end:]
-        step_remap = remap_splice(current_alignments, "target", source, next_target, start, end, len(patch.replacement))
-        current_target, current_alignments = next_target, step_remap.alignments
-        invalidated.extend(step_remap.invalidated)
-        emptied.extend(step_remap.emptied_targets)
-        edits.append(("target", start, end, len(patch.replacement)))
-        applied_patches.append(patch)
-        prev_start = start
-    if not applied_patches:
-        return ConsistencyAppliedDraft(target, alignments, [], AlignmentRemap(alignments), 0, (), ())
+    if not current_alignments:
+        for patch in ordered:
+            start, end = patch.doc_span.start, patch.doc_span.end
+            if end > prev_start or start < 0 or end > len(target) or start > end:
+                continue
+            if target[start:end] != patch.doc_span.text:
+                continue
+            edits.append(("target", start, end, len(patch.replacement)))
+            applied_patches.append(patch)
+            prev_start = start
+        if not applied_patches:
+            return ConsistencyAppliedDraft(target, alignments, [], AlignmentRemap(alignments), 0, (), ())
+        pieces: list[str] = []
+        cursor = 0
+        for patch in reversed(applied_patches):
+            pieces.append(target[cursor:patch.doc_span.start])
+            pieces.append(patch.replacement)
+            cursor = patch.doc_span.end
+        pieces.append(target[cursor:])
+        current_target = "".join(pieces)
+    else:
+        for patch in ordered:
+            start, end = patch.doc_span.start, patch.doc_span.end
+            if end > prev_start or start < 0 or end > len(current_target) or start > end:
+                continue
+            if current_target[start:end] != patch.doc_span.text:
+                continue
+            next_target = current_target[:start] + patch.replacement + current_target[end:]
+            step_remap = remap_splice(
+                current_alignments, "target", source, next_target, start, end, len(patch.replacement)
+            )
+            current_target, current_alignments = next_target, step_remap.alignments
+            invalidated.extend(step_remap.invalidated)
+            emptied.extend(step_remap.emptied_targets)
+            edits.append(("target", start, end, len(patch.replacement)))
+            applied_patches.append(patch)
+            prev_start = start
+        if not applied_patches:
+            return ConsistencyAppliedDraft(target, alignments, [], AlignmentRemap(alignments), 0, (), ())
     applied_segments = sorted(p.segment_index for p in applied_patches)
     return ConsistencyAppliedDraft(
         target=current_target,

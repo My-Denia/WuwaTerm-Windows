@@ -1304,3 +1304,61 @@ def test_hidden_inspector_defers_its_cards_until_opened(
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
+
+
+def test_lazy_preview_batches_preserve_selection_select_all_none_and_apply_undo(qapp, tmp_path) -> None:
+    store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-26T00:00:00Z")
+    view = ManuscriptView(_dummy_client(), termbase_store=store)
+    try:
+        n = 91
+        src = "\n\n".join(f"秧秧：第{i}段测试。" for i in range(n))
+        tgt_lines = ["Yangyang: Segment 0."] + [f"Yanyang: Segment {i}." for i in range(1, n)]
+        tgt = "\n\n".join(tgt_lines)
+        payload = empty_workfile()
+        payload.update(source=src, target=tgt, direction="en")
+        view._replace_document(payload, None)
+
+        req = clqa.ConsistencyPropagationRequest(
+            kind="source_rendering_inconsistency",
+            source="秧秧",
+            chosen_target="Yangyang",
+        )
+        preview = view._open_consistency_preview(req, "秧秧", "Yangyang")
+        assert preview is not None and len(preview.items) == 90
+
+        card = view.consistency_card
+        # Initial batch renders only the first 40 checkboxes, while all 90 stay selected.
+        assert len(card._preview_checkboxes) == 40
+        assert card.selected_preview_segments() == tuple(range(1, n))
+
+        # Select None / Select All apply to unrendered items as well.
+        card.preview_select_none_button.click()
+        assert card.selected_preview_segments() == ()
+        assert not card.preview_apply_button.isEnabled()
+
+        card.preview_select_all_button.click()
+        assert card.selected_preview_segments() == tuple(range(1, n))
+        assert card.preview_apply_button.isEnabled()
+
+        # Uncheck one rendered row, then trigger next batch on scroll; new checkboxes honor state.
+        card._preview_checkboxes[1].setChecked(False)
+        assert 1 not in card.selected_preview_segments()
+        assert len(card.selected_preview_segments()) == 89
+        card._append_preview_batch()
+        assert len(card._preview_checkboxes) == 80
+        assert card._preview_checkboxes[41].isChecked()
+        assert not card._preview_checkboxes[1].isChecked()
+
+        # Apply updates all 89 selected segments (including unrendered 81..90) and leaves segment 1 untouched.
+        card.preview_apply_button.click()
+        updated = view.target_edit.raw_text()
+        assert "Yanyang: Segment 1." in updated
+        assert "Yangyang: Segment 90." in updated
+        assert updated.count("Yanyang:") == 1
+
+        # Single-step undo restores the original manuscript.
+        view.undo_button.click()
+        assert view.target_edit.raw_text() == tgt
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()

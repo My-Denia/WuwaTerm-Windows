@@ -739,6 +739,7 @@ class ConsistencyLqaCard(QFrame):
         self._preview_items_layout.setSpacing(6)
         self._preview_items_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.preview_scroll.setWidget(self.preview_items_host)
+        self.preview_scroll.verticalScrollBar().valueChanged.connect(self._on_preview_scrolled)
         self.preview_scroll.hide()
         preview_layout.addWidget(self.preview_scroll)
 
@@ -808,6 +809,11 @@ class ConsistencyLqaCard(QFrame):
         layout.addWidget(self.more_label)
         self._action_buttons: list[QPushButton] = []
         self._preview_checkboxes: dict[int, QCheckBox] = {}
+        self._preview_items: tuple[clqa.ConsistencyPreviewItem, ...] = ()
+        self._preview_unchecked: set[int] = set()
+        self._preview_rendered_count: int = 0
+        self._preview_interactive: bool = False
+        self._on_preview_jump: Callable[[clqa.DocSpan | None, clqa.DocSpan | None], None] | None = None
         self._active_preview: clqa.ConsistencyPropagationPreview | None = None
         self._preview_enabled: bool = True
         self._on_preview_apply: Callable[[tuple[int, ...]], None] | None = None
@@ -912,14 +918,114 @@ class ConsistencyLqaCard(QFrame):
         if self._on_review_changed is not None:
             self._on_review_changed()
 
+    _PREVIEW_BATCH_SIZE = 40
+
     def _clear_preview_items(self) -> None:
         self._preview_checkboxes.clear()
-        while self._preview_items_layout.count():
-            item = self._preview_items_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.deleteLater()
+        self._preview_items = ()
+        self._preview_unchecked.clear()
+        self._preview_rendered_count = 0
+        self._preview_interactive = False
+        self._on_preview_jump = None
+        old_host = self.preview_scroll.takeWidget()
+        if old_host is not None:
+            old_host.hide()
+            old_host.deleteLater()
+        self.preview_items_host = QWidget()
+        self.preview_items_host.setObjectName("inspectorBody")
+        self._preview_items_layout = QVBoxLayout(self.preview_items_host)
+        self._preview_items_layout.setContentsMargins(0, 0, 0, 0)
+        self._preview_items_layout.setSpacing(6)
+        self._preview_items_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.preview_scroll.setWidget(self.preview_items_host)
+
+    def _on_preview_item_toggled(self, seg_idx: int, checked: bool) -> None:
+        if checked:
+            self._preview_unchecked.discard(seg_idx)
+        else:
+            self._preview_unchecked.add(seg_idx)
+        self._update_preview_selection_state()
+
+    def _append_preview_batch(self, limit: int | None = None) -> None:
+        if self._preview_rendered_count >= len(self._preview_items) or self._on_preview_jump is None:
+            return
+        end = min(
+            len(self._preview_items),
+            self._preview_rendered_count + (limit or self._PREVIEW_BATCH_SIZE),
+        )
+        on_jump = self._on_preview_jump
+        interactive = self._preview_interactive
+        self.preview_items_host.setUpdatesEnabled(False)
+        try:
+            for item in self._preview_items[self._preview_rendered_count:end]:
+                seg_idx = item.patch.segment_index
+                row_card = QFrame(self.preview_items_host)
+                row_card.setObjectName("consistencyPreviewItem")
+                row_layout = QVBoxLayout(row_card)
+                row_layout.setContentsMargins(8, 6, 8, 6)
+                row_layout.setSpacing(3)
+
+                top_row = QHBoxLayout()
+                top_row.setContentsMargins(0, 0, 0, 0)
+                top_row.setSpacing(6)
+                checkbox = QCheckBox(
+                    strings.MANUSCRIPT_CONSISTENCY_PREVIEW_ITEM_SEGMENT.format(n=seg_idx + 1),
+                    row_card,
+                )
+                checkbox.setChecked(seg_idx not in self._preview_unchecked)
+                checkbox.setEnabled(interactive)
+                checkbox.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+                checkbox.toggled.connect(
+                    lambda checked, idx=seg_idx: self._on_preview_item_toggled(idx, checked)
+                )
+                self._preview_checkboxes[seg_idx] = checkbox
+
+                locate_btn = _ElidingButton(strings.MANUSCRIPT_CONSISTENCY_PREVIEW_LOCATE, row_card)
+                locate_btn.setObjectName("commandButton")
+                locate_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+                locate_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+                locate_btn.clicked.connect(
+                    lambda _checked=False, s=item.source_span, t=item.patch.doc_span: on_jump(s, t)
+                )
+                top_row.addWidget(checkbox)
+                top_row.addStretch(1)
+                top_row.addWidget(locate_btn)
+                row_layout.addLayout(top_row)
+
+                change_label = QLabel(
+                    strings.MANUSCRIPT_CONSISTENCY_PREVIEW_ITEM_CHANGE.format(
+                        old=item.patch.old_surface,
+                        new=item.patch.replacement,
+                    ),
+                    row_card,
+                )
+                change_label.setTextFormat(Qt.TextFormat.PlainText)
+                change_label.setWordWrap(True)
+                change_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+                row_layout.addWidget(change_label)
+
+                if item.target_context:
+                    ctx_label = QLabel(
+                        strings.MANUSCRIPT_CONSISTENCY_PREVIEW_ITEM_CONTEXT.format(context=item.target_context),
+                        row_card,
+                    )
+                    ctx_label.setObjectName("secondaryText")
+                    ctx_label.setTextFormat(Qt.TextFormat.PlainText)
+                    ctx_label.setWordWrap(True)
+                    ctx_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+                    row_layout.addWidget(ctx_label)
+
+                self._preview_items_layout.addWidget(row_card)
+            self._preview_rendered_count = end
+        finally:
+            self.preview_items_host.setUpdatesEnabled(True)
+
+    def _on_preview_scrolled(self, value: int) -> None:
+        if self._preview_rendered_count >= len(self._preview_items):
+            return
+        bar = self.preview_scroll.verticalScrollBar()
+        if bar.maximum() - value <= 120:
+            self._append_preview_batch()
 
     @staticmethod
     def _skip_reason_label(reason: str) -> str:
@@ -951,15 +1057,21 @@ class ConsistencyLqaCard(QFrame):
 
     def selected_preview_segments(self) -> tuple[int, ...]:
         return tuple(
-            sorted(seg_idx for seg_idx, box in self._preview_checkboxes.items() if box.isChecked())
+            sorted(
+                item.patch.segment_index
+                for item in self._preview_items
+                if item.patch.segment_index not in self._preview_unchecked
+            )
         )
 
     def unchecked_preview_segments(self) -> frozenset[int]:
-        return frozenset(
-            seg_idx for seg_idx, box in self._preview_checkboxes.items() if not box.isChecked()
-        )
+        return frozenset(self._preview_unchecked)
 
     def _set_all_preview_checked(self, checked: bool) -> None:
+        if checked:
+            self._preview_unchecked.clear()
+        else:
+            self._preview_unchecked = {item.patch.segment_index for item in self._preview_items}
         for box in self._preview_checkboxes.values():
             box.blockSignals(True)
             box.setChecked(checked)
@@ -1017,6 +1129,7 @@ class ConsistencyLqaCard(QFrame):
         )
         self.preview_notice.setText(message or strings.MANUSCRIPT_CONSISTENCY_PREVIEW_STALE)
         self.preview_notice.show()
+        self._preview_interactive = False
         self.preview_apply_button.setEnabled(False)
         for box in self._preview_checkboxes.values():
             box.setEnabled(False)
@@ -1117,76 +1230,24 @@ class ConsistencyLqaCard(QFrame):
         self.preview_official_guide_button.setVisible(show_official_guide)
         self.preview_official_guide_button.setEnabled(show_official_guide)
 
-        unchecked = set(unchecked_segments)
-        interactive = (
+        valid_indices = {item.patch.segment_index for item in preview.items}
+        self._preview_items = preview.items
+        self._preview_unchecked = set(unchecked_segments) & valid_indices
+        self._preview_interactive = (
             enabled
             and not preview.stale
             and not preview.truncated
             and preview.official_collision is None
             and preview.collision_state == "checked"
         )
-        for item in preview.items:
-            row_card = QFrame(self.preview_items_host)
-            row_card.setObjectName("consistencyPreviewItem")
-            row_layout = QVBoxLayout(row_card)
-            row_layout.setContentsMargins(8, 6, 8, 6)
-            row_layout.setSpacing(3)
-
-            top_row = QHBoxLayout()
-            top_row.setContentsMargins(0, 0, 0, 0)
-            top_row.setSpacing(6)
-            checkbox = QCheckBox(
-                strings.MANUSCRIPT_CONSISTENCY_PREVIEW_ITEM_SEGMENT.format(n=item.patch.segment_index + 1),
-                row_card,
-            )
-            checkbox.setChecked(item.patch.segment_index not in unchecked)
-            checkbox.setEnabled(interactive)
-            checkbox.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-            checkbox.toggled.connect(lambda _checked: self._update_preview_selection_state())
-            self._preview_checkboxes[item.patch.segment_index] = checkbox
-
-            locate_btn = _ElidingButton(strings.MANUSCRIPT_CONSISTENCY_PREVIEW_LOCATE, row_card)
-            locate_btn.setObjectName("commandButton")
-            locate_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-            locate_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-            locate_btn.clicked.connect(
-                lambda _checked=False, s=item.source_span, t=item.patch.doc_span: on_jump(s, t)
-            )
-            top_row.addWidget(checkbox)
-            top_row.addStretch(1)
-            top_row.addWidget(locate_btn)
-            row_layout.addLayout(top_row)
-
-            change_label = QLabel(
-                strings.MANUSCRIPT_CONSISTENCY_PREVIEW_ITEM_CHANGE.format(
-                    old=item.patch.old_surface,
-                    new=item.patch.replacement,
-                ),
-                row_card,
-            )
-            change_label.setTextFormat(Qt.TextFormat.PlainText)
-            change_label.setWordWrap(True)
-            change_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-            row_layout.addWidget(change_label)
-
-            if item.target_context:
-                ctx_label = QLabel(
-                    strings.MANUSCRIPT_CONSISTENCY_PREVIEW_ITEM_CONTEXT.format(context=item.target_context),
-                    row_card,
-                )
-                ctx_label.setObjectName("secondaryText")
-                ctx_label.setTextFormat(Qt.TextFormat.PlainText)
-                ctx_label.setWordWrap(True)
-                ctx_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-                row_layout.addWidget(ctx_label)
-
-            self._preview_items_layout.addWidget(row_card)
+        self._on_preview_jump = on_jump
+        self._append_preview_batch()
 
         has_items = bool(preview.items)
         self.preview_scroll.setVisible(has_items)
         self.preview_select_row.setVisible(len(preview.items) >= 2)
-        self.preview_select_all_button.setEnabled(interactive and len(preview.items) >= 2)
-        self.preview_select_none_button.setEnabled(interactive and len(preview.items) >= 2)
+        self.preview_select_all_button.setEnabled(self._preview_interactive and len(preview.items) >= 2)
+        self.preview_select_none_button.setEnabled(self._preview_interactive and len(preview.items) >= 2)
 
         skipped_text = self._format_skipped_details(preview.skipped_segments)
         if skipped_text:

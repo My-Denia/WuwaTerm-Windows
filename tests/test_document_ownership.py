@@ -229,3 +229,36 @@ def test_target_lines_contract(case):
     got = [[doc.target[ln.start:ln.end], ln.by, held.get(ln)] for ln in target_lines(doc)]
     assert got == case["expected"]
 
+
+def test_batch_splice_matches_sequential_splice(monkeypatch) -> None:
+    from wuwaterm_client.document import ownership as ow
+
+    src = "\n\n".join(f"秧秧：第{i}段。" for i in range(12))
+    tgt = "\n\n".join(f"Yanyang: Line {i} text." for i in range(12))
+    doc = Document.reopen(src, tgt, confirmed=[(0, 22)])
+    # Mix a hand edit, a stood line, and a moved paragraph before batch patching.
+    doc = edit(doc, "target", 40, 44, "Edit", hand=True)
+    doc = stand(doc, kept=lambda _line, idx: "approved" if idx % 3 == 0 else None)
+
+    lines = doc.target.splitlines(keepends=True)
+    splices: list[dict] = []
+    pos = 0
+    for idx, raw in enumerate(lines):
+        body = raw.rstrip("\r\n")
+        if body.strip() and idx % 2 == 0:
+            # Split inside the first word ("Yanyang" -> "Yangyang") and replace a full line.
+            if idx == 4:
+                splices.append({"side": "target", "start": pos, "end": pos + len(body), "text": "Yangyang: Replaced."})
+            else:
+                splices.append({"side": "target", "start": pos, "end": pos + 7, "text": "Yangyang"})
+        pos += len(raw)
+    splices.reverse()
+    assert len(splices) >= 4
+
+    batched = edit(doc, splices)
+    monkeypatch.setattr(ow, "_batch_splice", lambda *_args, **_kwargs: None)
+    sequential = edit(doc, splices)
+    assert batched == sequential
+    assert protected_lines(batched, True) == protected_lines(sequential, True)
+    consistent(batched)
+
