@@ -1,0 +1,35 @@
+name: Windows 1.0 public download acceptance
+on:
+  push:
+    branches: ['release/publish-windows-1.0.0']
+    paths: ['.github/workflows/windows-public-smoke.yml']
+permissions: {}
+jobs:
+  release-test:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify public ZIP and launch the published desktop client
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          Invoke-WebRequest 'https://github.com/My-Denia/WuwaTerm-Windows/releases/download/v1.0.0/WuwaTerm-1.0.0-windows-x64.zip' -OutFile win.zip
+          if ((Get-FileHash win.zip).Hash -ne 'cf2f7587d660348e55f480311e6606ba47ceb8ac7ae174d6b3f146a6eef959d5') { throw 'Digest mismatch' }
+          Expand-Archive win.zip -DestinationPath 'public build'
+          $exe=(Resolve-Path 'public build/WuwaTerm/WuwaTerm.exe').Path
+          $check=Start-Process -FilePath $exe -ArgumentList '--self-check' -Wait -PassThru
+          if ($check.ExitCode -ne 0) { throw "Self-check failed: $($check.ExitCode)" }
+          Write-Host 'Published ZIP self-check passed'
+          $app=Start-Process -FilePath $exe -PassThru
+          for ($i=0;$i -lt 45;$i++) {
+            Start-Sleep 1
+            $app.Refresh()
+            if ($app.HasExited) { throw "Unexpected exit $($app.ExitCode)" }
+            if ($app.MainWindowHandle -ne 0 -and $app.Responding -and $app.MainWindowTitle -match 'WuwaTerm') { break }
+          }
+          Write-Host "Window $($app.MainWindowTitle); responsive=$($app.Responding)"
+          if (!$app.Responding -or $app.MainWindowHandle -eq 0 -or $app.MainWindowTitle -notmatch 'WuwaTerm') { throw 'No responsive WuwaTerm window' }
+          Start-Sleep 3
+          if (!$app.CloseMainWindow() -or !$app.WaitForExit(15000)) { throw 'Clean close failed' }
+          if ($app.ExitCode -ne 0) { throw 'Unexpected close status' }
+          Write-Host 'Launch and clean close passed'
