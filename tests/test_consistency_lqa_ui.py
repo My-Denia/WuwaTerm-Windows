@@ -1304,3 +1304,146 @@ def test_hidden_inspector_defers_its_cards_until_opened(
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
+
+
+def test_lazy_preview_batches_preserve_selection_select_all_none_and_apply_undo(qapp, tmp_path) -> None:
+    store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-26T00:00:00Z")
+    view = ManuscriptView(_dummy_client(), termbase_store=store)
+    try:
+        n_a = 131
+        n_b = 51
+        src_lines = ["秧秧：第0段。"] + [f"秧秧：第{i}段。" for i in range(1, n_a)]
+        tgt_lines = ["Yangyang: Segment 0."] + [f"Yanyang: Segment {i}." for i in range(1, n_a)]
+        src_lines += ["炽霞：同行0。"] + [f"炽霞：同行{i}。" for i in range(1, n_b)]
+        tgt_lines += ["Chixia: Along 0."] + [f"Chixya: Along {i}." for i in range(1, n_b)]
+        src = "\n\n".join(src_lines)
+        tgt = "\n\n".join(tgt_lines)
+        payload = empty_workfile()
+        payload.update(source=src, target=tgt, direction="en")
+        view._replace_document(payload, None)
+        view.resize(1100, 800)
+        view.show()
+        qapp.processEvents()
+
+        req_a = clqa.ConsistencyPropagationRequest(
+            kind="source_rendering_inconsistency",
+            source="秧秧",
+            chosen_target="Yangyang",
+        )
+        preview = view._open_consistency_preview(req_a, "秧秧", "Yangyang")
+        assert preview is not None and len(preview.items) == 130
+        qapp.processEvents()
+        qapp.processEvents()
+
+        card = view.consistency_card
+        bar = card.preview_scroll.verticalScrollBar()
+        # Initial batch renders 40 rows while all 130 stay selected.
+        assert len(card._preview_checkboxes) == 40
+        assert card._preview_items_layout.count() == 40
+        assert bar.maximum() > 0
+        assert card.selected_preview_segments() == tuple(range(1, n_a))
+
+        # Select None then scroll via real scrollbar to load batch 2: newly built checkboxes must be unchecked.
+        card.preview_select_none_button.click()
+        assert card.selected_preview_segments() == ()
+        assert not card.preview_apply_button.isEnabled()
+        bar.setValue(bar.maximum())
+        qapp.processEvents()
+        qapp.processEvents()
+        assert len(card._preview_checkboxes) == 80
+        assert not card._preview_checkboxes[41].isChecked()
+        assert not card._preview_checkboxes[80].isChecked()
+
+        # Select All then uncheck a single rendered item, then scroll via real scrollbar to load batch 3.
+        card.preview_select_all_button.click()
+        assert card.selected_preview_segments() == tuple(range(1, n_a))
+        assert card._preview_checkboxes[41].isChecked()
+        card._preview_checkboxes[1].setChecked(False)
+        bar.setValue(bar.maximum())
+        qapp.processEvents()
+        qapp.processEvents()
+        assert len(card._preview_checkboxes) == 120
+        assert not card._preview_checkboxes[1].isChecked()
+        assert card._preview_checkboxes[81].isChecked()
+        assert card._preview_checkboxes[120].isChecked()
+        assert len(card.selected_preview_segments()) == 129
+
+        # Background refresh with unchanged items must not rebuild cards or jump scroll back to top.
+        scrolled_pos = bar.value()
+        assert scrolled_pos > 0
+        host_before = card.preview_items_host
+        view._refresh_consistency_lqa(schedule_lookup=False, force=True)
+        qapp.processEvents()
+        assert card.preview_items_host is host_before
+        assert len(card._preview_checkboxes) == 120
+        assert bar.value() == scrolled_pos
+        assert not card._preview_checkboxes[1].isChecked()
+
+        # Genuine rebuild of the same preview target (changed items) keeps rendered count and scroll position.
+        trimmed_preview = clqa.ConsistencyPropagationPreview(
+            request=preview.request,
+            source_label=preview.source_label,
+            target_label=preview.target_label,
+            snapshot=preview.snapshot,
+            items=preview.items[:-1],
+            skipped_segments=preview.skipped_segments,
+            already_matching_count=preview.already_matching_count,
+            truncated=preview.truncated,
+            official_collision=preview.official_collision,
+            collision_state=preview.collision_state,
+            stale=preview.stale,
+            entry_id=preview.entry_id,
+        )
+        card.render_preview(
+            trimmed_preview,
+            enabled=True,
+            on_apply=view._apply_active_consistency_preview,
+            on_recheck=view._recheck_active_consistency_preview,
+            on_cancel=view._cancel_active_consistency_preview,
+            on_jump=view._jump_to_span,
+            unchecked_segments=card.unchecked_preview_segments(),
+        )
+        qapp.processEvents()
+        qapp.processEvents()
+        assert len(card._preview_checkboxes) == 120
+        assert bar.value() > 0
+        assert not card._preview_checkboxes[1].isChecked()
+
+        # Switching to another term clears all previous cards with zero leftovers and resets scroll to top.
+        req_b = clqa.ConsistencyPropagationRequest(
+            kind="source_rendering_inconsistency",
+            source="炽霞",
+            chosen_target="Chixia",
+        )
+        preview_b = view._open_consistency_preview(req_b, "炽霞", "Chixia")
+        qapp.processEvents()
+        assert preview_b is not None and len(preview_b.items) == 50
+        assert len(card._preview_checkboxes) == 40
+        assert card._preview_items_layout.count() == 40
+        assert bar.value() == 0
+        assert set(card._preview_checkboxes.keys()).isdisjoint(range(1, n_a))
+        assert all(box.isChecked() for box in card._preview_checkboxes.values())
+
+        # Switch back to term A, uncheck segment 1, and apply (covers unrendered 41..130 too).
+        view._open_consistency_preview(req_a, "秧秧", "Yangyang")
+        card._preview_checkboxes[1].setChecked(False)
+        card.preview_apply_button.click()
+        qapp.processEvents()
+        assert card.preview_host.isHidden()
+        assert len(card._preview_checkboxes) == 0
+        assert card._preview_items_layout.count() == 0
+        updated = view.target_edit.raw_text()
+        assert "Yanyang: Segment 1." in updated
+        assert "Yangyang: Segment 130." in updated
+        assert updated.count("Yanyang:") == 1
+
+        # Single-step undo restores original text with no leftover preview cards.
+        view.undo_button.click()
+        qapp.processEvents()
+        assert view.target_edit.raw_text() == tgt
+        assert card.preview_host.isHidden()
+        assert len(card._preview_checkboxes) == 0
+        assert card._preview_items_layout.count() == 0
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()

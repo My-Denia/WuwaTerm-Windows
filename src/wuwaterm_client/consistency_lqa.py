@@ -807,17 +807,21 @@ def scan_consistency_lqa(
             source, target, alignments=alignments, protected_segments=protected_segments
         )
     per_seg_pairs = _extract_segment_pairs(segments) if conflicting_keys and segments is not None else []
+    pairs_by_skey: dict[str, list[tuple[int, str, str]]] = {}
+    for pos, pairs in enumerate(per_seg_pairs):
+        for s_surf, t_surf in pairs:
+            skey = _source_key(s_surf)
+            if skey in conflicting_keys:
+                pairs_by_skey.setdefault(skey, []).append((pos, s_surf, t_surf))
 
     inconsistencies: list[SourceInconsistencyIssue] = []
     for skey, vmap in sorted(conflicting_keys.items()):
         display_source = skey
         occ_by_target: dict[str, list[tuple[int, str, str]]] = {}
-        for pos, pairs in enumerate(per_seg_pairs):
-            for s_surf, t_surf in pairs:
-                if _source_key(s_surf) == skey:
-                    if display_source == skey:
-                        display_source = s_surf
-                    occ_by_target.setdefault(_target_key(t_surf), []).append((pos, s_surf, t_surf))
+        for pos, s_surf, t_surf in pairs_by_skey.get(skey, ()):
+            if display_source == skey:
+                display_source = s_surf
+            occ_by_target.setdefault(_target_key(t_surf), []).append((pos, s_surf, t_surf))
         variants: list[RenderingVariant] = []
         issue_segs: set[int] = set()
         for tkey, info in sorted(vmap.items(), key=lambda kv: (-int(kv[1]["count"]), int(kv[1]["first_segment"]), kv[0])):
@@ -963,13 +967,6 @@ def plan_consistency_propagation(
         positions = list(range(len(segments)))
     if not positions:
         return ConsistencyPropagationPlan((), (), ())
-    if len(segments) > 512:
-        return ConsistencyPropagationPlan(
-            (),
-            (),
-            tuple(ConsistencySkippedSegment(segments[p].index, "truncated") for p in positions),
-            truncated=True,
-        )
 
     payload = {
         "snapshot": snapshot,
@@ -1250,20 +1247,34 @@ def apply_consistency_patches_to_draft(
     prev_start = len(target) + 1
     for patch in ordered:
         start, end = patch.doc_span.start, patch.doc_span.end
-        if end > prev_start or start < 0 or end > len(current_target) or start > end:
+        if end > prev_start or start < 0 or end > len(target) or start > end:
             continue
-        if current_target[start:end] != patch.doc_span.text:
+        if target[start:end] != patch.doc_span.text:
             continue
-        next_target = current_target[:start] + patch.replacement + current_target[end:]
-        step_remap = remap_splice(current_alignments, "target", source, next_target, start, end, len(patch.replacement))
-        current_target, current_alignments = next_target, step_remap.alignments
-        invalidated.extend(step_remap.invalidated)
-        emptied.extend(step_remap.emptied_targets)
         edits.append(("target", start, end, len(patch.replacement)))
         applied_patches.append(patch)
         prev_start = start
     if not applied_patches:
         return ConsistencyAppliedDraft(target, alignments, [], AlignmentRemap(alignments), 0, (), ())
+    if not current_alignments:
+        pieces: list[str] = []
+        cursor = 0
+        for patch in reversed(applied_patches):
+            pieces.append(target[cursor:patch.doc_span.start])
+            pieces.append(patch.replacement)
+            cursor = patch.doc_span.end
+        pieces.append(target[cursor:])
+        current_target = "".join(pieces)
+    else:
+        for patch in applied_patches:
+            start, end = patch.doc_span.start, patch.doc_span.end
+            next_target = current_target[:start] + patch.replacement + current_target[end:]
+            step_remap = remap_splice(
+                current_alignments, "target", source, next_target, start, end, len(patch.replacement)
+            )
+            current_target, current_alignments = next_target, step_remap.alignments
+            invalidated.extend(step_remap.invalidated)
+            emptied.extend(step_remap.emptied_targets)
     applied_segments = sorted(p.segment_index for p in applied_patches)
     return ConsistencyAppliedDraft(
         target=current_target,
