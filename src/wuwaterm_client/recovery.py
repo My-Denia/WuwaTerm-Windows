@@ -375,9 +375,11 @@ class DraftWriter:
     def __init__(self) -> None:
         self._queued: list[futures.Future] = []
 
-    def submit(self, write: Callable[[], None]) -> None:
+    def submit(self, write: Callable[[], None]) -> futures.Future[bool]:
         self._drop_waiting()
-        self._queued.append(_WRITER.submit(_write_quietly, write))
+        job = _WRITER.submit(_write_quietly, write)
+        self._queued.append(job)
+        return job
 
     def wait(self) -> bool:
         """Until every draft still to be written is on disk; whether the last got there."""
