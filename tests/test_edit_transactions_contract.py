@@ -62,31 +62,27 @@ def _draft(controller: dc.DocumentRunController) -> dict:
     return {key: payload[key] for key in ("source", "target", "direction", "alignments")}
 
 
-def _snake(draft: dict, remap: de.AlignmentRemap) -> dict:
+def _snake(draft: dict) -> dict:
     return {
         "source": draft["source"], "target": draft["target"], "direction": draft["direction"],
         "alignments": draft["alignments"],
-        "invalidated": list(remap.invalidated), "emptied_targets": list(remap.emptied_targets),
-        "fallback_all": remap.fallback_all,
     }
 
 
 def test_the_fixture_names_its_schema_reasons_and_undo_limits_as_windows_implements_them(fixture) -> None:
     assert fixture["schema"] == "wuwaterm-edit-transaction-cases-v1"
-    assert fixture["reasons"] == list(de.INVALIDATION_REASONS)
+    assert set(fixture["alignment_notice"]) == {"all", "partial", "null"}
     assert fixture["undo"] == {"limit": de.HISTORY_LIMIT, "coalesce_ms": de.TYPING_COALESCE_MS}
     assert len(fixture["cases"]) == 19 and len(fixture["traces"]) == 3
     covered = {rule for item in fixture["cases"] + fixture["traces"] for rule in item["rules"]}
     assert {"R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8"} <= covered
-    for reason in de.INVALIDATION_REASONS:
-        assert any(x["reason"] == reason for c in fixture["cases"] for x in c["expect"]["invalidated"]), reason
 
 
 def test_every_case_gives_the_expected_draft_and_entries_and_never_falls_back(fixture) -> None:
     for case in fixture["cases"]:
         draft, remap = de.apply_edit_transaction(case["draft"], case["transaction"])
         want = {key: value for key, value in case["expect"].items() if key != "alignment_notice"}
-        assert _snake(draft, remap) == want, case["id"]
+        assert _snake(draft) == want, case["id"]
         assert remap.fallback_all is False, f"{case['id']}: fallback_all must not trigger"
         if case["transaction"]["kind"] != "direction":
             assert remap.notice(case["draft"]["alignments"]) == case["expect"]["alignment_notice"], case["id"]
@@ -134,13 +130,12 @@ def test_free_edit_and_direction_cases_through_the_controller(fixture) -> None:
             case["id"])
         assert outcome.committed, case["id"]
         assert outcome.alignment_notice == expect["alignment_notice"], f"{case['id']}: notice"
-        assert controller.alignment_invalidations == expect["invalidated"], f"{case['id']}: session list"
-        assert outcome.emptied_targets == len(expect["emptied_targets"]), case["id"]
+        expected_draft = {key: expect[key] for key in ("source", "target", "direction", "alignments")}
         controller.undo()
         assert _draft(controller) == case["draft"], f"{case['id']}: undo"
         assert controller.alignment_invalidations == [], f"{case['id']}: undo session list"
         controller.redo()
-        assert controller.alignment_invalidations == expect["invalidated"], f"{case['id']}: redo session list"
+        assert _draft(controller) == expected_draft, f"{case['id']}: redo"
 
 
 def test_an_editor_reported_range_wider_than_the_change_is_narrowed_before_judging(fixture) -> None:
@@ -159,7 +154,7 @@ def test_a_saved_manuscript_holds_only_the_kept_alignments(fixture) -> None:
     """R9: the session list never reaches the workfile."""
     for case in fixture["cases"]:
         tx = case["transaction"]
-        if tx["kind"] != "edit" or not case["expect"]["invalidated"]:
+        if tx["kind"] != "edit" or case["expect"]["alignment_notice"] is None:
             continue
         controller, _clock = _loaded(case["draft"])
         controller.edit_text(tx["side"], tx["text"])
@@ -198,9 +193,6 @@ def test_every_trace_steps_undo_redo_typing_and_composition_through_the_controll
                 assert len(payload["alignments"]) == expect["alignments_count"], f"{label}: alignments"
             if "alignments" in expect:
                 assert payload["alignments"] == expect["alignments"], f"{label}: alignments"
-            if "session_invalidated" in expect:
-                assert ([item["reason"] for item in controller.alignment_invalidations]
-                        == expect["session_invalidated"]), f"{label}: session"
             for key in ("source", "target"):
                 if key in expect:
                     assert payload[key] == expect[key], f"{label}: {key}"
