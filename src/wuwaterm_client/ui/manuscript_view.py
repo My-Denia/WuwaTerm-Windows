@@ -5947,15 +5947,33 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _tm_promote_segment_indexes_for_edits(self, edits) -> set[int]:
         """Segment indexes a set of target edits touches, read before they land."""
-        indexes: set[int] = set()
-        pairs = self._memory_pairs()
+        spans: list[tuple[int, int]] = []
         for edit in edits or []:
             if not edit or edit[0] != "target":
                 continue
-            start, end = int(edit[1]), int(edit[2])
-            for pair in pairs:
-                if start <= pair.target.core_end and pair.target.core_start <= end:
-                    indexes.add(pair.index)
+            spans.append((int(edit[1]), int(edit[2])))
+        if not spans:
+            return set()
+        spans.sort()
+        starts: list[int] = []
+        ends: list[int] = []
+        cur_start, cur_end = spans[0]
+        for start, end in spans[1:]:
+            if start <= cur_end:
+                if end > cur_end:
+                    cur_end = end
+            else:
+                starts.append(cur_start)
+                ends.append(cur_end)
+                cur_start, cur_end = start, end
+        starts.append(cur_start)
+        ends.append(cur_end)
+
+        indexes: set[int] = set()
+        for pair in self._memory_pairs():
+            idx = bisect.bisect_left(ends, pair.target.core_start)
+            if idx < len(starts) and starts[idx] <= pair.target.core_end:
+                indexes.add(pair.index)
         return indexes
 
     def _tm_promote_term_references(self, active: ActiveSegment) -> list[tuple[str, str]]:
