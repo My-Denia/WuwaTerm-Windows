@@ -963,13 +963,6 @@ def plan_consistency_propagation(
         positions = list(range(len(segments)))
     if not positions:
         return ConsistencyPropagationPlan((), (), ())
-    if len(segments) > 512:
-        return ConsistencyPropagationPlan(
-            (),
-            (),
-            tuple(ConsistencySkippedSegment(segments[p].index, "truncated") for p in positions),
-            truncated=True,
-        )
 
     payload = {
         "snapshot": snapshot,
