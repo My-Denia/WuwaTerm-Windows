@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -75,7 +76,7 @@ def test_parse_version_non_string_rejected(non_string: object) -> None:
 
 def test_get_package_version_agrees_with_repo() -> None:
     version = get_package_version(REPO_ROOT)
-    assert version == "1.0.0"
+    assert version == tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 
 
 def test_get_package_version_mismatch_raises(tmp_path: Path) -> None:
@@ -185,9 +186,10 @@ def test_render_version_info_structure() -> None:
 
 def test_render_version_info_default_resolves_package() -> None:
     rendered = render_version_info(root=REPO_ROOT)
-    assert "'FileVersion', '1.0.0'" in rendered
-    assert "'ProductVersion', '1.0.0'" in rendered
-    assert "filevers=(1, 0, 0, 0)" in rendered
+    version = get_package_version(REPO_ROOT)
+    assert f"'FileVersion', '{version}'" in rendered
+    assert f"'ProductVersion', '{version}'" in rendered
+    assert f"filevers={parse_version(version)}" in rendered
 
 
 # == File generation =======================================================
