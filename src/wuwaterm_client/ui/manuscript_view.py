@@ -1282,8 +1282,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     @staticmethod
     def _pair_index_at(pairs: list, side: str, offset: int) -> int:
         """The index of the pair whose region on ``side`` holds ``offset``."""
-        starts = [getattr(pair, side).start for pair in pairs]
-        return max(0, min(len(pairs) - 1, bisect.bisect_right(starts, offset) - 1))
+        right = bisect.bisect_right(pairs, offset, key=lambda pair: getattr(pair, side).start)
+        return max(0, right - 1)
 
     def _editor(self, side: str) -> LosslessEditor:
         return self.source_edit if side == "source" else self.target_edit

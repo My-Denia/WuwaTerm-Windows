@@ -268,9 +268,13 @@ class ReviewCoordinator:
         return self.capabilities is not None and tr.CAPABILITY_TARGETED_REPAIR in self.capabilities
 
     def target_info_for(self, pair: Any) -> tr.TargetedReviewTarget | None:
+        if not self.target_selection:
+            return None
         return self.target_selection.get(self._alignment.segment_key(pair, self._edits.payload))
 
     def segment_target_skipped(self, pair: Any) -> bool:
+        if not self.targeted_checked_keys:
+            return False
         key = self._alignment.segment_key(pair, self._edits.payload)
         return key in self.targeted_checked_keys and key not in self.target_selection
 
