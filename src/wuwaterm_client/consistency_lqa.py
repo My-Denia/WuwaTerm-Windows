@@ -807,17 +807,21 @@ def scan_consistency_lqa(
             source, target, alignments=alignments, protected_segments=protected_segments
         )
     per_seg_pairs = _extract_segment_pairs(segments) if conflicting_keys and segments is not None else []
+    pairs_by_skey: dict[str, list[tuple[int, str, str]]] = {}
+    for pos, pairs in enumerate(per_seg_pairs):
+        for s_surf, t_surf in pairs:
+            skey = _source_key(s_surf)
+            if skey in conflicting_keys:
+                pairs_by_skey.setdefault(skey, []).append((pos, s_surf, t_surf))
 
     inconsistencies: list[SourceInconsistencyIssue] = []
     for skey, vmap in sorted(conflicting_keys.items()):
         display_source = skey
         occ_by_target: dict[str, list[tuple[int, str, str]]] = {}
-        for pos, pairs in enumerate(per_seg_pairs):
-            for s_surf, t_surf in pairs:
-                if _source_key(s_surf) == skey:
-                    if display_source == skey:
-                        display_source = s_surf
-                    occ_by_target.setdefault(_target_key(t_surf), []).append((pos, s_surf, t_surf))
+        for pos, s_surf, t_surf in pairs_by_skey.get(skey, ()):
+            if display_source == skey:
+                display_source = s_surf
+            occ_by_target.setdefault(_target_key(t_surf), []).append((pos, s_surf, t_surf))
         variants: list[RenderingVariant] = []
         issue_segs: set[int] = set()
         for tkey, info in sorted(vmap.items(), key=lambda kv: (-int(kv[1]["count"]), int(kv[1]["first_segment"]), kv[0])):
