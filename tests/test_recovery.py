@@ -11,6 +11,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from wuwaterm_client import gc_pause, manuscript, recovery, strings
@@ -326,6 +327,14 @@ def test_only_a_draft_with_nothing_in_it_is_removed(tmp_path) -> None:
     offer.release()
 
 
+def _drain_result(view):
+    for _ in range(300):
+        if view._draft_job is None:
+            return
+        QTest.qWait(10)
+    pytest.fail("draft completion was not delivered")
+
+
 def test_no_draft_is_written_without_its_lock(tmp_path, monkeypatch, qapp) -> None:
     folder = tmp_path / "recovery"
     held, claim = [False], manuscript_view.claim_draft
@@ -338,6 +347,7 @@ def test_no_draft_is_written_without_its_lock(tmp_path, monkeypatch, qapp) -> No
             assert view._recovery_timer.isActive()  # it tries again with no further edit
             view._recovery_timer.timeout.emit()
         view._drafts.wait()
+        _drain_result(view)
 
     tries(2)
     assert not _on_disk(folder) and view.status_label.text() != strings.RECOVERY_SAVE_FAILED
@@ -470,3 +480,39 @@ def test_chunked_recovery_write_matches_plain_json_byte_for_byte(tmp_path: Path)
     assert loaded.payload["source"] == payload["source"]
     assert loaded.payload["target"] == payload["target"]
     assert loaded.translation_state == ts
+
+
+def test_failed_background_write_retries_until_on_disk(tmp_path, monkeypatch, qapp):
+    path = tmp_path / "draft-own.json"
+    view = _view(path)
+    save = manuscript_view.save_recovery
+
+    def fail(*args, **kwargs):
+        raise PermissionError("in use")
+
+    try:
+        view.source_edit.textCursor().insertText("未保存")
+        monkeypatch.setattr(manuscript_view, "save_recovery", fail)
+        for _ in range(3):
+            view._recovery_timer.timeout.emit()
+            assert not view._drafts.wait()
+            _drain_result(view)
+            assert view._recovery_timer.isActive()
+        assert view.status_label.text() == strings.RECOVERY_SAVE_FAILED
+        monkeypatch.setattr(manuscript_view, "save_recovery", save)
+        view._recovery_timer.timeout.emit()
+        assert view._drafts.wait()
+        _drain_result(view)
+        assert not view._recovery_timer.isActive()
+        assert view.status_label.text() != strings.RECOVERY_SAVE_FAILED
+        assert recovery.load_recovery(path).payload["source"] == "未保存"
+
+        # Discard before the queued failure reaches the UI. It must not restart the timer.
+        monkeypatch.setattr(manuscript_view, "save_recovery", fail)
+        assert view._save_recovery_snapshot()
+        assert not view._drafts.wait()
+        view._clear_recovery_draft()
+        qapp.processEvents()
+        assert not view._recovery_timer.isActive() and not path.exists()
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
