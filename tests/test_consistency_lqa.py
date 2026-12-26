@@ -297,8 +297,8 @@ def test_explicit_cross_paragraph_alignment_maps_protected_target_paragraphs_acc
     assert "main DPS: Line two." in ctrl.payload["target"]
 
 
-def test_map_lqa_segments_to_review_pairs_and_truncated_preview_blocks_apply() -> None:
-    """Short paragraphs that collapse into fewer segmentation pairs map accurately, and >512 segments truncate."""
+def test_map_lqa_segments_to_review_pairs_and_over_512_segments_apply_and_undo() -> None:
+    """Short paragraphs map accurately, >512 segments unify while keeping protected segments intact, and kernel limits still block apply."""
     # 12 short paragraphs fit into 1 segmentation pair in short mode.
     src_12 = "\n\n".join(f"主C：段落 {i}。" for i in range(12))
     tgt_12 = "\n\n".join(f"Carry: Para {i}." for i in range(12))
@@ -318,12 +318,19 @@ def test_map_lqa_segments_to_review_pairs_and_truncated_preview_blocks_apply() -
     assert len(long_mapped) == 2
     assert 0 not in long_mapped
 
-    # >512 segments triggers truncation and disables apply cleanly.
+    # >512 segments scan, preview, apply past segment 512, skip protected segments, and undo in one step.
     src_515 = "\n\n".join(f"主C：第{i}句。" for i in range(515))
     tgt_515 = "\n\n".join(f"Carry: Line {i}." for i in range(515))
     rule = clqa.PersonalTermRule(
         id="tb-1", source="主C", target="main DPS", direction="en", kind="preferred_term"
     )
+    protected = {513}
+    scan = clqa.scan_consistency_lqa(
+        src_515, tgt_515, "en", personal_terms=[rule], protected_segments=protected
+    )
+    assert not scan.truncated and scan.scanned_segments == 515
+    assert scan.glossary_drifts and 514 in scan.glossary_drifts[0].segment_indices
+
     ctrl = _controller(src_515, tgt_515, "en")
     req = clqa.ConsistencyPropagationRequest(
         kind="personal_glossary_drift",
@@ -333,10 +340,41 @@ def test_map_lqa_segments_to_review_pairs_and_truncated_preview_blocks_apply() -
         expected_target="main DPS",
         entry_kind="preferred_term",
     )
-    preview = ctrl.preview_consistency_fix(req, personal_terms=[rule], document_token=1)
-    assert preview is not None and preview.truncated is True and preview.items == ()
-    res, outcome = ctrl.apply_consistency_preview(preview, (0,), personal_terms=[rule], document_token=1)
-    assert res.applied == 0 and res.truncated is True and not outcome.committed and not ctrl.can_undo()
+    preview = ctrl.preview_consistency_fix(
+        req, personal_terms=[rule], protected_segments=protected, document_token=1
+    )
+    assert preview is not None and not preview.truncated and len(preview.items) == 514
+    assert any(s.segment_index == 513 and s.reason == "protected" for s in preview.skipped_segments)
+    selected = tuple(item.patch.segment_index for item in preview.items)
+    assert 512 in selected and 514 in selected and 513 not in selected
+
+    res, outcome = ctrl.apply_consistency_preview(
+        preview, selected, personal_terms=[rule], protected_segments=protected, document_token=1
+    )
+    assert res.applied == 514 and not res.truncated and outcome.committed and ctrl.can_undo()
+    lines = ctrl.payload["target"].split("\n\n")
+    assert lines[0] == "main DPS: Line 0."
+    assert lines[512] == "main DPS: Line 512."
+    assert lines[513] == "Carry: Line 513."
+    assert lines[514] == "main DPS: Line 514."
+
+    ctrl.undo()
+    assert ctrl.payload["target"] == tgt_515 and not ctrl.can_undo()
+
+    # A truncated preview (e.g. from kernel request_limit) still blocks apply cleanly.
+    truncated_preview = clqa.ConsistencyPropagationPreview(
+        request=preview.request,
+        source_label=preview.source_label,
+        target_label=preview.target_label,
+        snapshot=preview.snapshot,
+        items=preview.items[:1],
+        skipped_segments=(clqa.ConsistencySkippedSegment(0, "request_limit"),),
+        truncated=True,
+    )
+    res_t, out_t = ctrl.apply_consistency_preview(
+        truncated_preview, (0,), personal_terms=[rule], document_token=1
+    )
+    assert res_t.applied == 0 and res_t.truncated is True and not out_t.committed and not ctrl.can_undo()
 
 
 def test_explicit_alignment_batch_apply_and_single_undo_restores_text_and_alignments() -> None:
