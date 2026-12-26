@@ -971,11 +971,12 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         view._translate_range(True)
         assert asked == [0, 0] and not launched
 
-        # 9. Repro B & undo after auto-align: failed selection/segment retranslate clears cursor on undo or refusal.
-        s_three, t_three = "甲。\n\n乙。\n\n丙。", "A.\n\nB.\n\nC."
+        # 9. Repro B & undo after auto-align: failed selection/segment retranslate clears cursor on next press.
+        s_three = "\n\n".join(ch * 1200 + "。" for ch in "甲乙丙")
+        t_three = "A.\n\nB.\n\nC."
         al_three = [
-            {"source": {"start": 0, "end": 6, "text": "甲。\n\n乙。"}, "target": {"start": 0, "end": 2, "text": "A."}},
-            {"source": {"start": 8, "end": 10, "text": "丙。"}, "target": {"start": 4, "end": 10, "text": "B.\n\nC."}},
+            {"source": {"start": 0, "end": 2404, "text": s_three[0:2404]}, "target": {"start": 0, "end": 2, "text": "A."}},
+            {"source": {"start": 2406, "end": 3607, "text": s_three[2406:3607]}, "target": {"start": 4, "end": 10, "text": "B.\n\nC."}},
         ]
         for mode in ("selection", "segment"):
             wf_undo = manuscript.empty_workfile()
@@ -988,7 +989,7 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
             if mode == "selection":
                 scur = view.source_edit.textCursor()
                 scur.setPosition(0)
-                scur.setPosition(2, QTextCursor.MoveMode.KeepAnchor)
+                scur.setPosition(1201, QTextCursor.MoveMode.KeepAnchor)
                 view.source_edit.setTextCursor(scur)
                 view._translate_range(False)
             else:
@@ -1003,8 +1004,43 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
             assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RETRY
             view._undo_replace()
             assert view._payload["alignments"] == al_three
+            launched.clear()
+            view._translate()
+            assert not launched
             assert view._controller.translator.resumable() is None
             assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
+
+        # 10. Single-segment run with explicit alignments pausing after unit 1 keeps the resume offer.
+        async def check_single_segment_pause_with_alignments() -> None:
+            s_a, s_mid, s_c = "甲。", "乙" * 1200 + "。\n\n" + "丙" * 1200 + "。", "丁。"
+            s_all = f"{s_a}\n\n{s_mid}\n\n{s_c}"
+            t_all = "A.\n\nD."
+            i_mid = s_all.index(s_mid)
+            i_c = s_all.index(s_c)
+            al_pause = [
+                {"source": {"start": 0, "end": len(s_a), "text": s_a}, "target": {"start": 0, "end": 2, "text": "A."}},
+                {"source": {"start": i_mid, "end": i_mid + len(s_mid), "text": s_mid}, "target": None},
+                {"source": {"start": i_c, "end": i_c + len(s_c), "text": s_c}, "target": {"start": 4, "end": 6, "text": "D."}},
+            ]
+            gate = asyncio.Event()
+            transport = Transport(gate={2: gate})
+            pview = make_view(transport, source=s_all, target=t_all, alignments=al_pause)
+            try:
+                pview._show_track(TRACK_SEGMENTS)
+                pview._refresh_segments()
+                pview.segment_list.setCurrentRow(1)
+                pview.translate_segment_button.click()
+                await transport.reached(2)
+                pview._cancel_review()
+                gate.set()
+                await settle(pview)
+                assert pview.status_label.text() == "翻译已暂停，这一段已译好 1/2 部分，可以继续。"
+                assert pview.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_CONTINUE
+            finally:
+                pview.cancel_background_work(clear_recovery_draft=True)
+                pview.close()
+
+        asyncio.run(check_single_segment_pause_with_alignments())
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()

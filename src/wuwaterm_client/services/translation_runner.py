@@ -67,7 +67,6 @@ from .streaming import DocumentText, references, visible
 TRANSLATION_RESUMABLE = ("paused", "failed")
 TRANSLATION_IDLE = "idle"
 TRANSLATION_PROBING = "probing"
-_UNSET = object()
 
 
 def blank(text: str) -> bool:
@@ -219,7 +218,6 @@ class Translation:
     tm_revision: str | None = None
     tm_game_version: str | None = None
     tm_model_calls: int = 0
-    alignments: Any = _UNSET
 
 
 class TranslationRunner:
@@ -749,6 +747,9 @@ class TranslationRunner:
                                  serials=set(cursor.serials),
                                  probed=False, examples={}, example_basis=None, spot=None))
             return
+        if self.translate_state in TRANSLATION_RESUMABLE:  # a resume that cannot resume is a fresh press
+            self.stop_translation()
+            self._translation_ui()
         if single_segment:
             self._translate_selected(probed)
             return
@@ -860,13 +861,10 @@ class TranslationRunner:
         self._launch(Translation(
             self.translate_generation, payload["source"], payload["direction"], payload["target"],
             segment=start, scope=scope, notices=list(planned.notices), probed=probed,
-            alignments=copy.deepcopy(payload["alignments"]),
         ))
 
     def _launch(self, run: Translation) -> None:
         self._edits.ownership = standing(self._edits.ownership, self._edits.protecting())
-        if run.alignments is _UNSET:
-            run.alignments = copy.deepcopy(self._edits.payload["alignments"])
         run.mark = next(self._marks)
         self.translate_run = run
         self.translate_state = "retrying" if run.retry else "waiting"
@@ -941,7 +939,7 @@ class TranslationRunner:
         self._launch(Translation(
             self.translate_generation, source, payload["direction"], target, segment=segment,
             scope=scope, retry=retry, retranslate=replacement is not None, replacement=replacement,
-            notices=list(planned.notices), alignments=copy.deepcopy(payload["alignments"]),
+            notices=list(planned.notices),
         ))
 
     def _stop_changed(self) -> None:
@@ -1380,8 +1378,6 @@ class TranslationRunner:
                     # What Core has not sent yet lands like any other pending text.
                     run.replacement = None
                     self._edits.ownership = mark(self._plan(run), run.mark)
-                if run.segment is None and run.replacement is None:
-                    run.alignments = copy.deepcopy(self._edits.payload["alignments"])
             run.landed.add((live_a, live_b))
             run.revision = self._edits.document_revision
             run.units.pop(item["start"])
@@ -1605,7 +1601,6 @@ class TranslationRunner:
             payload["source"] == run.source
             and payload["direction"] == run.direction
             and payload["target"] == run.target
-            and (run.alignments is _UNSET or payload["alignments"] == run.alignments)
         )
 
     def translation_stopped(
@@ -1635,8 +1630,6 @@ class TranslationRunner:
                 run.source = payload["source"]
                 run.target = payload["target"]
                 run.rescoped = True
-            if not invalidated:
-                run.alignments = copy.deepcopy(payload["alignments"])
         if invalidated:
             show(None)
             self.translate_run, self.translate_state = None, TRANSLATION_IDLE
