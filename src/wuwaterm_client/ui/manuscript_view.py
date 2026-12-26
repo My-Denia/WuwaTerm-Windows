@@ -3852,7 +3852,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         value["alignments"] = None
         edits = self._controller.edits
         landing = edits.automatic()
-        kept = bool(value["source"].strip() or value["target"].strip()) and landing is edits.ownership
+        kept = bool(value["source"].strip() and value["target"].strip()) and landing is edits.ownership
         edits.landing, edits.inferred = landing, bool(value["target"].strip())
         self._apply_edit(value, editors_already_updated=True, alignment_reset=True)
         if kept:

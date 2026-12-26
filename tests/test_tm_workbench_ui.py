@@ -4086,5 +4086,14 @@ def test_realign_over_interleaved_translation_and_auto_align_preserve_ownership(
         assert ow.translation_of(view._controller.edits.ownership, 0, 2) == (0, 2)
         assert ow.translation_of(view._controller.edits.ownership, 4, 6) == (4, 6)
         assert ow.translation_of(view._controller.edits.ownership, 8, 10) == (8, 10)
+
+        # Emptying target and clicking auto_align_button must not show MANUSCRIPT_AUTO_ALIGN_KEPT.
+        wf4 = empty_workfile()
+        wf4.update(source="甲。", target="", direction="en", alignments=[])
+        view._replace_document(wf4, None)
+        view._update_controls()
+        view.auto_align_button.click()
+        assert view._payload["alignments"] is None
+        assert view.status_label.text() == strings.MANUSCRIPT_AUTO_ALIGN_SET
     finally:
         view.close()

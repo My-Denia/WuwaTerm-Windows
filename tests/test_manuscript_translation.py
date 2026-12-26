@@ -895,17 +895,28 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         view.translate_segment_button.click()
         assert asked == [] and len(launched) == 1
 
-        # 6. Counts equal only after an insertion: cancelling retranslate preserves `counted`;
-        #    and pressing translate surfaces `counted` once.
-        wf_cnt = manuscript.empty_workfile()
-        wf_cnt.update(source="甲。\n\n乙。\n\n丙。", target="", direction="en")
-        view._replace_document(wf_cnt, None)
-        tcur = view.target_edit.textCursor()
-        tcur.select(QTextCursor.SelectionType.Document)
-        tcur.insertText("A.\n\nC.")
-        tcur.setPosition(4)
-        tcur.insertText("B.\n\n")
-        qapp.processEvents()
+        # 6. Counts equal only after an insertion: pressing translate surfaces `counted` once,
+        #    and cancelling a retranslate preserves `counted`.
+        def load_counted_doc() -> None:
+            wf_cnt = manuscript.empty_workfile()
+            wf_cnt.update(source="甲。\n\n乙。\n\n丙。", target="", direction="en")
+            view._replace_document(wf_cnt, None)
+            tcur = view.target_edit.textCursor()
+            tcur.select(QTextCursor.SelectionType.Document)
+            tcur.insertText("A.\n\nC.")
+            tcur.setPosition(4)
+            tcur.insertText("B.\n\n")
+            qapp.processEvents()
+
+        load_counted_doc()
+        launched.clear()
+        view._translate()
+        assert not launched
+        assert "段落增删过后，两边段数才一样。" in view.status_label.text()
+        view._translate()
+        assert "段落增删过后" not in view.status_label.text()
+
+        load_counted_doc()
         asked.clear()
         launched.clear()
         view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
@@ -913,10 +924,8 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         assert asked == [0] and not launched
         assert strings.MANUSCRIPT_RETRANSLATE_PROTECTED_CANCELLED in view.status_label.text()
         assert "段落增删过后，两边段数才一样。" in view.status_label.text()
-        view._translate()
-        assert "段落增删过后" not in view.status_label.text()
 
-        # 7. Failed single-segment retranslate -> confirm segment -> retry prompts before overwriting.
+        # 7. Failed single-segment retranslate -> confirm segment -> retry prompts, cancels, and clears cursor.
         wf_retry = manuscript.empty_workfile()
         wf_retry.update(source=doc.source, target=doc.target, direction="en")
         view._replace_document(wf_retry, None)
@@ -931,8 +940,8 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         view.translate_segment_button.click()
         assert asked == [] and len(launched) == 1
         failed_run = launched.pop()
-        view._controller.translator.translate_run = failed_run
-        view._controller.translator.translate_state = "failed"
+        view._controller.translator.translation_stopped(failed_run, "failed", "boom")
+        assert view._controller.translator.resumable() is failed_run
         p1 = view._current_pairs()[1]
         view._controller.edits.ownership = pr.confirm_protection(
             view._controller.edits.ownership,
@@ -943,6 +952,8 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         view._translate()
         assert asked == [1] and not launched
         assert view.status_label.text() == strings.MANUSCRIPT_RETRANSLATE_PROTECTED_CANCELLED
+        assert view._controller.translator.resumable() is None
+        assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
 
         # 8. Pasted translation with no protected lines yet still prompts for selection and whole-doc retranslate.
         wf_paste = manuscript.empty_workfile()
@@ -959,6 +970,41 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         view._translate_range(False)
         view._translate_range(True)
         assert asked == [0, 0] and not launched
+
+        # 9. Repro B & undo after auto-align: failed selection/segment retranslate clears cursor on undo or refusal.
+        s_three, t_three = "甲。\n\n乙。\n\n丙。", "A.\n\nB.\n\nC."
+        al_three = [
+            {"source": {"start": 0, "end": 6, "text": "甲。\n\n乙。"}, "target": {"start": 0, "end": 2, "text": "A."}},
+            {"source": {"start": 8, "end": 10, "text": "丙。"}, "target": {"start": 4, "end": 10, "text": "B.\n\nC."}},
+        ]
+        for mode in ("selection", "segment"):
+            wf_undo = manuscript.empty_workfile()
+            wf_undo.update(source=s_three, target=t_three, direction="en", alignments=al_three)
+            view._replace_document(wf_undo, None)
+            view._update_controls()
+            view.auto_align_button.click()
+            assert view._payload["alignments"] is None
+            launched.clear()
+            if mode == "selection":
+                scur = view.source_edit.textCursor()
+                scur.setPosition(0)
+                scur.setPosition(2, QTextCursor.MoveMode.KeepAnchor)
+                view.source_edit.setTextCursor(scur)
+                view._translate_range(False)
+            else:
+                view._show_track(TRACK_SEGMENTS)
+                view._refresh_segments()
+                view.segment_list.setCurrentRow(0)
+                view.translate_segment_button.click()
+            assert len(launched) == 1
+            run = launched.pop()
+            view._controller.translator.translation_stopped(run, "failed", "boom")
+            assert view._controller.translator.resumable() is run
+            assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RETRY
+            view._undo_replace()
+            assert view._payload["alignments"] == al_three
+            assert view._controller.translator.resumable() is None
+            assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
