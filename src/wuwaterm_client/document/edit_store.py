@@ -153,6 +153,20 @@ def _source_near(doc: Document, offset: int) -> tuple[int, int] | None:
     return (found[0], found[-1]) if found else None
 
 
+def _ordered_spans(entries: Sequence[_MemoryEntry], attr: str) -> bool:
+    """Single disjoint spans in reading order need no separate caret index."""
+    end = 0
+    for entry in entries:
+        spans = getattr(entry, attr)
+        if len(spans) != 1:
+            return False
+        start, stop = spans[0]
+        if start < end or stop <= start:
+            return False
+        end = stop
+    return True
+
+
 def _locate(entries: Sequence[_MemoryEntry], side: str, offset: int) -> tuple[int | None, bool]:
     """The entry whose interval on ``side`` holds ``offset`` (exact interior),
     else the one ending at ``offset`` (``on_end=True``)."""
@@ -601,6 +615,8 @@ class DocumentEditStore:
         doc, alignments = self.ownership, self.payload.get("alignments") or None
         if self._memory is None or self._memory[0] is not doc or self._memory[1] != alignments:
             entries = _memory_entries(doc, alignments)
+            self._ordered_source = _ordered_spans(entries, "src_spans")
+            self._ordered_target = _ordered_spans(entries, "tgt_spans")
             self._memory = doc, alignments, [e.pair for e in entries], entries, {e.pair: e for e in entries}
         return self._memory[3]
 
@@ -627,8 +643,10 @@ class DocumentEditStore:
         entries: list[_MemoryEntry] = []
         at: int | None = None
         fresh = self._memory is not None and self._memory[0] is doc and self._memory[1] == alignments
-        near = (offset, offset) if side == "source" else _source_near(doc, offset)
-        if near and not (fresh or alignments):
+        near = None
+        if not (fresh or alignments):
+            near = (offset, offset) if side == "source" else _source_near(doc, offset)
+        if near:
             spans = ow_paragraphs(source)
             lo = max(0, bisect_right(spans, (near[0], len(source))) - 4)
             hi = bisect_right(spans, (near[1], len(source))) + 3
@@ -659,7 +677,13 @@ class DocumentEditStore:
             entries = self._cached_memory_entries()
             if not entries:
                 return None
-            at, _ = _locate(entries, side, offset)
+            # At a shared boundary prefer the next span. In whitespace use
+            # the preceding one, or the first before any text, as below.
+            ordered = self._ordered_source if side == "source" else self._ordered_target
+            if ordered:
+                at = max(0, bisect_right(entries, offset, key=lambda e: getattr(e.pair, side).start) - 1)
+            else:
+                at, _ = _locate(entries, side, offset)
         if at is None:
             attr = "src_spans" if side == "source" else "tgt_spans"
             before = [(e, i) for i, entry in enumerate(entries) for s, e in getattr(entry, attr) if s < e <= offset]
