@@ -223,33 +223,6 @@ def _paragraph_pairs(paired: Document) -> list[tuple[int, int, int, int]] | None
     return [(a, b, *span) for (a, b), span in zip(rows, spans)]
 
 
-def _text_steps(
-    side: str, before: str, after: str, edits: list[tuple[Any, ...]] | None,
-) -> list[tuple[str, str, dict[str, int]]] | None:
-    """Each edit of one side with the text before and after it, in applied order.
-
-    The edits are non-overlapping and in the order the editor applied them, so
-    each one's offsets are in the text the previous ones left. The inserted text
-    is read from the final text, shifted by the edits still to come (the ones
-    earlier in the document). ``None`` when there is no edit list, or when it
-    does not reproduce the final text exactly; the caller then falls back to one
-    minimal splice.
-    """
-    spans = [(item[1], item[2], item[3]) for item in edits or () if item[0] == side]
-    if not spans:
-        return None
-    remaining = sum(new - (old_end - start) for start, old_end, new in spans)
-    steps: list[tuple[str, str, dict[str, int]]] = []
-    current = before
-    for start, old_end, new_length in spans:
-        remaining -= new_length - (old_end - start)
-        inserted = after[start + remaining:start + remaining + new_length]
-        following = current[:start] + inserted + current[old_end:]
-        steps.append((current, following, {"start": start, "old_end": old_end, "new_end": start + new_length}))
-        current = following
-    return steps if current == after else None
-
-
 _BREAK = re.compile(r"(\r\n|\r|\n)")
 
 
@@ -318,34 +291,43 @@ def _line_splices(old: str, new: str, *, translation: bool = False) -> list[tupl
     return splices[::-1]
 
 
-def _splices(
-    side: str, before: str, after: str, splice: Mapping[str, int] | None,
-) -> list[tuple[Any, ...]]:
-    """One step of one side as ownership edits, last first; ``splice`` is None
-    when the whole side was written. Source written over a line break, or
-    bringing one, is compared line by line over the lines it touches: a shared
-    "。" must not pass a new sentence off as the old one, nor an untouched line
-    count as rewritten, and new sentences pasted across two lines are not
-    passed over in silence. Translation written over a line break is compared
-    the same way, so the paragraphs that stayed can still be translated one at a
-    time. A replacement inside one line stays as typed."""
-    if splice is None:
-        if side == "source":
-            return _line_splices(before, after)
-        start, end, length = compute_minimal_splice(before, after)
-        splice = dict(start=start, old_end=end, new_end=start + length)
-    start, end, new_end = splice["start"], splice["old_end"], splice["new_end"]
-    removed, inserted = before[start:end], after[start:new_end]
-    # A break typed into a line of the translation replaces no line of it.
-    spanned = removed + inserted if side == "source" else removed
-    if not (removed and inserted and _BREAK.search(spanned)):
+def _splices(side: str, before: str, after: str, edits: list[tuple[Any, ...]] | None):
+    """Read non-overlapping replacements from right to left, checking unchanged
+    gaps against the final text. Never build a manuscript per replacement."""
+    spans = [(a, b, n) for field, a, b, n, *_ in edits or () if field == side]
+    right, tail = len(before), len(after)
+    rows = []
+    for a, b, n in spans:
+        end = tail - (right - b)
+        if not (0 <= a <= b <= right and 0 <= n <= end and before[b:right] == after[end:tail]):
+            break
+        rows.extend(_step(side, before, a, b, after, end - n, end))
+        right, tail = a, end - n
+    else:
+        if spans and right == tail and before[:right] == after[:tail]:
+            return len(spans) == 1 and _whole(before, right, spans[0][1]), rows
+
+    # No trustworthy edit list. Infer changes from the two complete texts.
+    if side == "source":
+        return True, _line_splices(before, after)
+    a, b, n = compute_minimal_splice(before, after)
+    return True, _step(side, before, a, b, after, a, a + n)
+
+
+def _step(side, before, start, end, after, new_start, new_end):
+    """For a multiline rewrite the left context is still original, but later
+    edits on the same line have already been applied on the right. Preserve
+    unchanged lines and their owners even inside a larger replacement."""
+    removed, inserted = before[start:end], after[new_start:new_end]
+    if not (removed and inserted and (_BREAK.search(removed) or side == "source" and _BREAK.search(inserted))):
         return [(start, end, inserted)]
     first = max(before.rfind("\n", 0, start), before.rfind("\r", 0, start)) + 1
-    found = _BREAK.search(before, end)
-    last = found.start() if found else len(before)
-    lines = before[first:start] + inserted + before[end:last]
+    found = _BREAK.search(after, new_end)
+    suffix = after[new_end:found.start()] if found else after[new_end:]
+    old = before[first:end] + suffix
+    new = before[first:start] + inserted + suffix
     return [(first + a, first + b, *rest)
-            for a, b, *rest in _line_splices(before[first:last], lines, translation=side == "target")]
+            for a, b, *rest in _line_splices(old, new, translation=side == "target")]
 
 
 def _compose(span: tuple[int, int, int] | None, start: int, old_end: int, new_length: int) -> tuple[int, int, int]:
@@ -519,12 +501,10 @@ class DocumentEditStore:
             old, new = before[side], after[side]
             if old == new:
                 continue
-            steps = _text_steps(side, old, new, edits) or [(old, new, None)]
+            whole, rows = _splices(side, old, new, edits)
             held = edit_ownership(held, [
                 dict(side=side, start=start, end=end, text=text, rewrite="".join(rewrite), hand=hand, whole=whole)
-                for current, following, splice in steps
-                for whole in (len(steps) == 1 and (splice is None or _whole(current, splice["start"], splice["old_end"])),)
-                for start, end, text, *rewrite in _splices(side, current, following, splice)])
+                for start, end, text, *rewrite in rows])
         if preserve_origin and before["source"] == after["source"] and before["target"] != after["target"]:
             held = same_protection(prev, held, self.protecting())
         self.ownership = held

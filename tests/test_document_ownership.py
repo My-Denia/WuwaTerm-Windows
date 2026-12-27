@@ -7,7 +7,7 @@ import pytest
 
 from wuwaterm_client.document.edit_store import _splices
 from wuwaterm_client.document.ownership import (
-    KEEP, Document, _whole, edit, land, land_over, mark, numbered, plan, realign, replace_pair,
+    KEEP, Document, edit, land, land_over, mark, numbered, plan, realign, replace_pair,
     stand, target_lines, translation_of, untranslated)
 from wuwaterm_client.document.protection import (
     holding, open_protection, paragraph_protection_of, protected_lines, same_protection, standing)
@@ -26,10 +26,9 @@ def consistent(d):
 def replaced(d, side, start, end, text, *, hand=False):
     """The document after an editor writes ``text`` over ``[start, end)``."""
     before = getattr(d, side)
-    splice = dict(start=start, old_end=end, new_end=start + len(text))
-    whole = _whole(before, start, end)
+    whole, rows = _splices(side, before, before[:start] + text + before[end:], [(side, start, end, len(text))])
     return edit(d, [dict(side=side, start=a, end=b, text=t, rewrite="".join(rewrite), hand=hand, whole=whole)
-                    for a, b, t, *rewrite in _splices(side, before, before[:start] + text + before[end:], splice)])
+                    for a, b, t, *rewrite in rows])
 
 
 def played(case):
@@ -239,3 +238,20 @@ def test_identical_replies_report_their_own_insertion_point():
         assert result and result.at == index and result.source == (index, index + 1)
         doc = result.document
     assert doc.target == "🐋🐋"
+
+
+@pytest.mark.parametrize("side", ["source", "target"])
+def test_bulk_replace_uses_already_edited_suffix_and_rejects_stale_ranges(side):
+    before = "旧\r\n重复\r\n旧😀旧"
+    after = "改\r\n重复\r\n新😀末尾"
+    edits = [(side, 9, 10, 2), (side, 0, 8, 8)]
+    whole, rows = _splices(side, before, after, edits)
+    assert not whole
+    current = before
+    for start, end, text, *_ in rows:
+        assert "重复" not in current[start:end]
+        current = current[:start] + text + current[end:]
+    assert current == after
+    # A changed gap invalidates the entire list, even after a valid last edit.
+    stale = after.replace("😀", "!")
+    assert _splices(side, before, stale, edits) == _splices(side, before, stale, None)
