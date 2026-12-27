@@ -127,7 +127,8 @@ def verify_package(path: Path, lock: dict) -> None:
         web = json.loads(archive.read("WuwaTerm/core/web/workbench.json"))
         wasm = json.loads(archive.read("WuwaTerm/core/web/wasm/manifest.json"))
         if (core.get("platform") != "windows-x64" or core.get("entrypoint") != "wuwaterm-core.exe"
-                or any(manifest.get("version") != lock["version"] for manifest in (core, web, wasm))
+                or web.get("version") != lock["windows_bundle"]["web_version"]
+                or any(manifest.get("version") != lock["version"] for manifest in (core, wasm))
                 or any(manifest.get("source_commit") != lock["source_commit"] for manifest in (core, wasm))
                 or wasm.get("kernel_version") != lock["kernel_version"]):
             raise ValueError("bundled Core/Web identity differs from source lock")

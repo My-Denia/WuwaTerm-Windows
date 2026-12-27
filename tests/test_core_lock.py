@@ -65,6 +65,7 @@ def test_lock_check_pins_match_repository_references(tmp_path, capsys):
         mutated(kernel_wheel_version="9.9.9"),
         missing_wheel_version,
         mutated(windows_bundle={**lock["windows_bundle"], "size": True}),
+        mutated(windows_bundle={**lock["windows_bundle"], "web_version": ""}),
         mutated(sha256="0" * 63),
         mutated(url=lock["url"].replace(lock["tag"], "v0.0.0")),
         mutated(native_kernels={"win_amd64": lock["native_kernels"]["win_amd64"]}),

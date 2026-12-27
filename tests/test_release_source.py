@@ -101,17 +101,18 @@ def test_package_receipt_requires_full_same_attempt_and_unique_artifact():
 
 
 def test_reused_package_rejects_wrong_bundled_component_identity(tmp_path):
-    lock = {"version": "1.0.2", "source_commit": SOURCE, "kernel_version": "0.4.0"}
+    lock = {"version": "1.0.2", "source_commit": SOURCE, "kernel_version": "0.4.0",
+            "windows_bundle": {"web_version": "1.0.4"}}
     package = tmp_path / "package.zip"
-    for source in (SOURCE, "b" * 40):
+    for source, web in ((SOURCE, "1.0.4"), ("b" * 40, "1.0.4"), (SOURCE, "1.0.2")):
         with ZipFile(package, "w") as archive:
             archive.writestr("WuwaTerm/WuwaTerm.exe", b"gui")
             archive.writestr("WuwaTerm/core/wuwaterm-core.exe", b"core")
             archive.writestr("WuwaTerm/core/core-manifest.json", json.dumps({**lock, "source_commit": source,
                              "platform": "windows-x64", "entrypoint": "wuwaterm-core.exe"}))
-            archive.writestr("WuwaTerm/core/web/workbench.json", json.dumps({"version": "1.0.2"}))
+            archive.writestr("WuwaTerm/core/web/workbench.json", json.dumps({"version": web}))
             archive.writestr("WuwaTerm/core/web/wasm/manifest.json", json.dumps(lock))
-        if source == SOURCE:
+        if source == SOURCE and web == "1.0.4":
             verify.verify_package(package, lock)
         else:
             with pytest.raises(ValueError):
