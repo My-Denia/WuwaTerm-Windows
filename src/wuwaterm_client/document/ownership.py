@@ -2027,11 +2027,20 @@ def mark(result: Plan, request) -> Document:
 def land(doc: Document, request, sent: str, start: int, end: int, text: str, refs=()) -> Document | None:
     """Check the live slot after composition ends. A stale answer returns None."""
     landed = land_over(doc, request, sent, start, end, text, refs)
-    return landed and landed[0]
+    return landed and landed.document
 
 
-def land_over(doc: Document, request, sent: str, start: int, end: int, text: str, refs=()):
-    """``land``: (the document, the translation range written over or None)."""
+class Landing(NamedTuple):
+    """One accepted reply, in live source and pre-write target coordinates."""
+    document: Document
+    source: tuple[int, int]
+    at: int
+    over: tuple[int, int] | None = None
+    prefix: str = ""
+    suffix: str = ""
+
+
+def land_over(doc: Document, request, sent: str, start: int, end: int, text: str, refs=()) -> Landing | None:
     if request is None or not 0 <= start < end <= len(sent):
         return None
     pos, offset = 0, start
@@ -2055,7 +2064,8 @@ def land_over(doc: Document, request, sent: str, start: int, end: int, text: str
     for slot in result.pending:
         if slot.start <= a < b <= slot.end and text.strip():
             if slot.replace:
-                return replace_pair(doc, a, b, *slot.replace, text, refs), slot.replace
+                changed = replace_pair(doc, a, b, *slot.replace, text, refs)
+                return Landing(changed, (a, b), slot.replace[0], slot.replace)
             raw = doc.source[a:b]
             x = slot.at
             before = doc.source[slot.before[0]:a] if slot.before else ""
@@ -2101,9 +2111,12 @@ def land_over(doc: Document, request, sent: str, start: int, end: int, text: str
                 suffix = _seam(text, right) if spaced and not right[:1].isspace() else ""
             first, second = _pair(raw, text, refs=refs, drafted=True)
             new = _pieces(prefix) + second + _pieces(suffix)
-            return replace(doc, src=_bind(doc.src, [(a, b, first)]),
-                           target=doc.target[:x] + prefix + text + suffix + doc.target[x:],
-                           tgt=_bind(doc.tgt, [(x, x, new)])), None
+            changed = replace(
+                doc, src=_bind(doc.src, [(a, b, first)]),
+                target=doc.target[:x] + prefix + text + suffix + doc.target[x:],
+                tgt=_bind(doc.tgt, [(x, x, new)]),
+            )
+            return Landing(changed, (a, b), x, None, prefix, suffix)
     return None
 
 
