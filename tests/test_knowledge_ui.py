@@ -412,8 +412,8 @@ def test_manuscript_view_prompt_references_stale_and_never_persisted_in_workfile
     assert "knowledge" not in json.dumps(view._payload, ensure_ascii=False)
 
     # Editing target flips prompt references to stale immediately
-    view.target_edit.set_raw_text("Jinhsi is the Magistrate of Jinzhou (edited).")
-    view._on_edit(edit=("target", 0, 0, 1))
+    view.target_edit.selectAll()
+    view.target_edit.insertPlainText("Jinhsi is the Magistrate of Jinzhou (edited).")
     assert view.prompt_references_panel.is_stale
     view.close()
 
@@ -484,8 +484,8 @@ def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp
         "The Midnight Rangers hold the frontier.",
         "The Midnight Rangers defend the frontier.",
     )
-    view.target_edit.set_raw_text(edited_other)
-    view._on_edit(edit=("target", 0, 0, 1))
+    view.target_edit.selectAll()
+    view.target_edit.insertPlainText(edited_other)
     assert not view.prompt_references_panel.is_stale
 
     # Editing segment 0's target marks segment 0 stale immediately
@@ -493,8 +493,8 @@ def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp
         "Jinhsi is the Magistrate of Jinzhou.",
         "Jinhsi is the Magistrate of Jinzhou City.",
     )
-    view.target_edit.set_raw_text(edited_seg0)
-    view._on_edit(edit=("target", 0, 0, 1))
+    view.target_edit.selectAll()
+    view.target_edit.insertPlainText(edited_seg0)
     assert view.prompt_references_panel.is_stale
 
     # Cancelling background work on KnowledgePanel stops an in-flight task cleanly

@@ -16,7 +16,6 @@ from .. import semantic
 from ..document_edits import (
     AlignmentRemap,
     build_target_fill_transaction,
-    remap_for_edit,
     remap_for_free_edit,
     remap_for_target_fill,
     remap_splice,
@@ -33,7 +32,6 @@ __all__ = [
     "AlignmentState",
     "PairingSnapshot",
     "build_target_fill_transaction",
-    "remap_for_edit",
     "remap_for_free_edit",
     "remap_for_target_fill",
     "remap_splice",
