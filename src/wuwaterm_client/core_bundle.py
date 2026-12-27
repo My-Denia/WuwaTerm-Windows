@@ -146,6 +146,26 @@ def fetch_release(base_url: str, *, fetch: FetchBytes) -> CoreRelease:
     return release_from_manifest(fetch(f"{base_url}/{MANIFEST_NAME}"))
 
 
+def verify_runtime(root: Path, release: CoreRelease) -> None:
+    """Check both freshly extracted and previously installed release identities."""
+    bundle = release.bundle
+    if not (root / bundle.entrypoint).is_file():
+        raise CoreBundleError("the Windows Core bundle has no Core executable")
+    try:
+        inner = json.loads((root / INNER_MANIFEST_NAME).read_bytes())
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise CoreBundleError("the bundled Core manifest cannot be read") from exc
+    if not isinstance(inner, Mapping) or not (
+        inner.get("platform") == WINDOWS_PLATFORM
+        and inner.get("entrypoint") == bundle.entrypoint
+        and all(
+            inner.get(key) == getattr(release, key)
+            for key in ("version", "source_commit", "api_protocol", "data_contract")
+        )
+    ):
+        raise CoreBundleError("the bundled Core manifest differs from the release")
+
+
 def stage_release(release: CoreRelease, dest: Path, *, base_url: str, fetch: FetchBytes) -> None:
     """Download, verify and atomically publish the release's Windows bundle.
 
@@ -176,21 +196,7 @@ def stage_release(release: CoreRelease, dest: Path, *, base_url: str, fetch: Fet
         with tempfile.TemporaryDirectory(dir=dest.parent) as temp, ZipFile(BytesIO(data)) as archive:
             archive.extractall(temp)
             root = Path(temp) / ARCHIVE_ROOT
-            if not (root / bundle.entrypoint).is_file():
-                raise CoreBundleError("the Windows Core bundle has no Core executable")
-            try:
-                inner = json.loads((root / INNER_MANIFEST_NAME).read_bytes())
-            except (OSError, UnicodeError, ValueError) as exc:
-                raise CoreBundleError("the bundled Core manifest cannot be read") from exc
-            if not isinstance(inner, Mapping) or not (
-                inner.get("platform") == WINDOWS_PLATFORM
-                and inner.get("entrypoint") == bundle.entrypoint
-                and all(
-                    inner.get(key) == getattr(release, key)
-                    for key in ("version", "source_commit", "api_protocol", "data_contract")
-                )
-            ):
-                raise CoreBundleError("the bundled Core manifest differs from the release")
+            verify_runtime(root, release)
             root.rename(dest)
     except CoreBundleError:
         raise

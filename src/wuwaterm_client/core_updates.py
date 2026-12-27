@@ -66,6 +66,7 @@ from .core_bundle import (
     CoreRelease,
     fetch_release,
     stage_release,
+    verify_runtime,
 )
 from .core_manager import CORE_EXECUTABLE_ENV, LOCAL_CONTROL_VERSION
 from .services.dictionary_bootstrap import DictionarySnapshot, read_active_snapshot
@@ -978,13 +979,12 @@ class CoreUpdateService:
             raise CoreUpdateError(
                 "the Core's dictionary or knowledge schema is not compatible with this installation"
             )
-        executable = runtime_executable(version, self._app_dir)
-        if not executable.is_file():
-            destination = self._versions_dir() / version
+        destination = self._versions_dir() / version
+        try:
             if destination.exists():
-                raise CoreUpdateError("the installed Core is incomplete; remove it and retry")
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            try:
+                verify_runtime(destination, release)
+            else:
+                destination.parent.mkdir(parents=True, exist_ok=True)
                 await asyncio.to_thread(
                     stage_release,
                     release,
@@ -992,15 +992,8 @@ class CoreUpdateService:
                     base_url=_release_base_url(version),
                     fetch=self._fetch,
                 )
-            except CoreBundleError as exc:
-                raise CoreUpdateError(str(exc)) from exc
-        identity = installed_identity(version, self._app_dir)
-        if identity is None or identity.version != version:
-            raise CoreUpdateError("the installed Core is not the requested version")
-        if not usable_with_builtin(identity, builtin):
-            raise CoreUpdateError(
-                "the Core's dictionary or knowledge schema is not compatible with this installation"
-            )
+        except CoreBundleError as exc:
+            raise CoreUpdateError(str(exc)) from exc
 
         def schedule(record: CoreSelection) -> CoreSelection:
             failed = tuple(item for item in record.failed if item.version != version)

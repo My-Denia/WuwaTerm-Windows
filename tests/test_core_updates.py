@@ -434,3 +434,31 @@ def test_failed_bundled_trial_never_restarts_itself_with_settings(tmp_path, monk
             asyncio.run(client._start_core(dict(FIELDS)))
     assert [call for call in manager.calls if call[0] == "start"] == [("start", {}, None)] * 2
     assert core_updates.read_selection().pending == "1.2.3"
+
+
+def test_reuse_compares_installed_manifest_to_release(tmp_path, make_windows_core_release):
+    release = make_windows_core_release()
+    install = tmp_path / "install"
+    app = tmp_path / "local"
+    _write_identity(install / "core", "1.0.0")
+    fetched = []
+
+    def fetch(url):
+        fetched.append(url.rsplit("/", 1)[-1])
+        return release.fetch(url)
+
+    service = core_updates.CoreUpdateService(app_dir=app, install_root=install, fetch=fetch)
+    asyncio.run(service.install("1.2.3"))
+    service.restore_builtin()
+    fetched.clear()
+    assert asyncio.run(service.install("1.2.3")).pending_version == "1.2.3"
+    assert fetched == ["release-manifest.json"]
+    before = service.restore_builtin()
+    manifest = core_updates.runtime_executable("1.2.3", app).parent / core_updates.INNER_MANIFEST_NAME
+    stale = json.loads(manifest.read_bytes())
+    stale["source_commit"] = "0" * 40
+    manifest.write_text(json.dumps(stale), encoding="utf-8")
+    with pytest.raises(core_updates.CoreUpdateError, match="manifest differs"):
+        asyncio.run(service.install("1.2.3"))
+    assert service.state() == before
+    assert fetched == ["release-manifest.json"] * 2
