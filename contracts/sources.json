@@ -1,10 +1,10 @@
 {
   "core": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "ebc17821689054b5bfc432330d9051eadaa5db1f",
+    "commit": "bddccf7cef21815a0fbdcb297f81e856cee550b1",
     "files": {
       "src/wuwaterm_api/__init__.py": "899c04b074cc81c315c5d97c951bc26046d23abd10d0fb0f7ebb3dfed0dc47c6",
-      "docs/api/openapi.json": "9772c12b3347636e0075140c621382b71f1575dd61180892c25e827eace3e8bc",
+      "docs/api/openapi.json": "0a68e6c2b18c2e6bdc56acc60a2d649f0a82aae5ba2c17f433eee53aebf9a36d",
       "contracts/established-renderings-v1.json": "0ad431f3fd22ea6171c8e3bba1a32c306f02368ee1654eb70772b1d22f6fd787",
       "contracts/segmentation-v1.json": "23886d22236e69ac44c2d824ac95d0c0d24a137596015fa3715b9567a425ab8a",
       "contracts/structured-formats-v1/cases.json": "632804d84fc340dd7162e618925d288c2ce993226d53862b29d2cc188f955d16",
@@ -34,12 +34,12 @@
   },
   "web": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "45fc59ca12f216e0e6d512895bdffa7cfab944a2",
+    "commit": "8df9efd759e7cc916dc1b42ed25190354146162d",
     "subdirectory": "web",
     "files": {
       "contracts/workbench-state/cases.json": "226368210e557d061f02fbb0fb1a48e215d050668a5cdb2fa42329c4af71e8c2",
       "contracts/workbench-state/duplicate-attribution.json": "9b8d6211a4bb9fc10c17b4ba0ee419397810a4410263e95f7d1e97fe9be1d2f4",
-      "package.json": "fdff42f864e3661dabef8dd4e4ec18ceab788befe547c8d2f1bf387965d264a2",
+      "package.json": "9f73113bc5869ac1e48f6d3526dc20631f1376a9a4d7f9b79878aa73cf6c2c92",
       "lib/manuscript.js": "ec6fb7e78af43590aed0698b24485832bd17e51c159e2ef3ce46eec440348a60",
       "lib/direction.js": "c21ce8a2b7d7516288dbdc3f6bad0c20b6424ede621e78ec390a909c83f71e58",
       "lib/review-report.js": "b8d24c8478e7f91df78e6e4bdda78b25bd8a758a03bfb3d6fc2ba941e74f802f",
@@ -304,8 +304,8 @@
       "contracts/manuscript-v8/valid-v8-state-unreadable.json": "df5be03cea45008aefcfb701729951dc7d38d2f8d6cc4b55e38891efbccc8d13",
       "contracts/manuscript-v8/valid-v8-wide-characters.json": "de0b721ff5f5e0054350d32ea99d2fdc2e45b10b96d509cebcdc84543d33eb98",
       "contracts/manuscript-v8/valid-v8-with-v6-v7-fields.json": "546fb77b934f3837118910f41a25d53cfc50dd3929b1428aebd68bb8bf139123",
-      "lib/ownership.ts": "39b6f3951be7f830ed80e1aade9dfc1f2bb81aaf6bc34c846703c7dbb5e39e30",
-      "lib/ownership-state.ts": "ef83841ccdf7ef250c054e1a26dff3cddb615ccf44a8148f5c56e09b75fe3f49",
+      "lib/ownership.ts": "025b69f4326ec668b0dedb8bcfdb1832755ee2b29e38e0d7aaf0544ad5a9e15e",
+      "lib/ownership-state.ts": "28bbdbebb67c6f96dac7ce6bf89569feb1186f71845281122b07a087ca24c91d",
       "lib/text-offsets.js": "09ae2762acc7eafd9e36e7f68d1fa9256b73a904149d35b407864cdb8c0898e7"
     }
   }
