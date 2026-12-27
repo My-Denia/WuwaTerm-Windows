@@ -1670,7 +1670,7 @@ def _spacing(before, text):
 
 def replace_pair(doc: Document, a, b, x, y, text, refs=(), human=False) -> Document:
     """Write ``text`` over the translation [x, y) as the new pair of source [a, b)."""
-    lead, text = _spacing(doc.target[max(x - 1, 0):x], text)
+    lead, text = ("", text) if human else _spacing(doc.target[max(x - 1, 0):x], text)
     first, second = _pair(doc.source[a:b], text, refs=refs, human=human, drafted=not human)
     return keeping(doc, replace(doc, src=_bind(doc.src, [(a, b, first)]),
                                 target=doc.target[:x] + lead + text + doc.target[y:],

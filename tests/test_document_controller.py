@@ -346,15 +346,16 @@ class StubHost:
     def selected_segment(self):
         return self.segment
 
-    def apply_target_write(self, changed: str, edit: tuple, *, remap=None) -> bool:
+    def apply_target_edits(self, document, edits, *, remap, join=None) -> bool:
         if self.refuse_write:
             return False
-        self.writes.append((changed, edit))
+        changed = document.target
+        self.writes.extend((changed, edit) for edit in edits)
         value = self.controller.edits.draft_snapshot()
         value["target"] = changed
         if remap is not None:
             value["alignments"] = remap.alignments
-        self.controller.edits.apply_edit(value, edits=[edit], remap=remap)
+        self.controller.edits.apply_edit(value, edits=edits, remap=remap, landing=document, join=join)
         return True
 
 
@@ -2615,3 +2616,21 @@ def test_restored_history_respects_current_personal_reference_consent(monkeypatc
         monkeypatch.setattr(host, "send_user_memory_references", lambda: allowed, raising=False)
         _, body = runner._document_body(run)
         assert body["done"][0]["refs"] == (refs if allowed else refs[2:])
+
+
+def test_same_words_can_change_ownership_without_leaking_into_the_next_edit() -> None:
+    from wuwaterm_client.document.ownership import Document
+
+    controller, _, _ = make(FakeClient(capabilities=()), document_draft("A", "甲"))
+    store = controller.edits
+    before = store.ownership
+    value = store.draft_snapshot()
+    assert not store.apply_edit(value, landing=Document.seed("B", "甲")).committed
+    assert store.ownership is before and not store.can_undo()
+    chosen = Document.seed("A", "甲", [dict(start=0, end=1, left=0, right=1, human=True)])
+    assert store.apply_edit(value, landing=chosen).committed
+    assert store.ownership is chosen
+    controller.undo()
+    assert store.ownership is before
+    controller.redo()
+    assert store.ownership is chosen
