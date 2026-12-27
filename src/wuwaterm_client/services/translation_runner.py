@@ -74,27 +74,6 @@ def blank(text: str) -> bool:
     return all(char in WHITESPACE for char in text)
 
 
-def _common(a: str, b: str, *, suffix: bool = False) -> int:
-    """How many characters two texts share at the start, or at the end."""
-    low, high = 0, min(len(a), len(b))
-    while low < high:
-        middle = (low + high + 1) // 2
-        same = (a[len(a) - middle:len(a) - low] == b[len(b) - middle:len(b) - low]) if suffix else (
-            a[low:middle] == b[low:middle])
-        if same:
-            low = middle
-        else:
-            high = middle - 1
-    return low
-
-
-def _insertion(before: str, after: str, text: str) -> tuple[int, str]:
-    """Where ``after`` is ``before`` with one run inserted, and that run."""
-    first = max(0, len(before) - _common(before, after, suffix=True))
-    at = min(_common(before, after), after.find(text, first))
-    return at, after[at:at + len(after) - len(before)]
-
-
 def _landing_base(ownership: Document) -> Document:
     """A translation of nothing but whitespace is no translation: the first unit replaces it."""
     if ownership.target and blank(ownership.target):
@@ -169,17 +148,6 @@ def _note(notices: Sequence[Notice]) -> str:
 
 class _NothingLeft(Exception):
     """The live manuscript no longer has anything pending for this run."""
-
-
-def _live_span(doc: Document, request: int | None, start: int, end: int) -> tuple[int, int]:
-    """Where sent range ``[start, end)`` marked with ``request`` stands in ``doc.source``."""
-    pos = 0
-    for part in doc.src:
-        if part.request == request and part.offset <= start < part.offset + len(part.text):
-            live_a = pos + start - part.offset
-            return live_a, live_a + (end - start)
-        pos += len(part.text)
-    return start, end
 
 
 @dataclass
@@ -510,17 +478,19 @@ class TranslationRunner:
             # Spaces before a sentence are part of its unit, as in Core's: they
             # are what separates the two translations on one line.
             a = len(source[:a].rstrip(" \t\u3000"))
-            landed = land(doc, key, source, a, b, text)
-            if landed is None:
+            result = land_over(doc, key, source, a, b, text)
+            # Prefill only inserts. A replacement needs the normal review path.
+            if result is None or result.over is not None:
                 continue
-            at, added = _insertion(doc.target, landed.target, text)
-            x = landed.target.find(text, at)
+            landed, at = result.document, result.at
+            x = at + len(result.prefix)
+            added = len(landed.target) - len(doc.target)
             rows = remap_for_target_fill(
-                rows, source, landed.target, a, b, at, x, x + len(text), len(added)
+                rows, source, landed.target, a, b, at, x, x + len(text), added
             ).alignments
             doc = replace_pair(landed, a, b, x, x + len(text), text, human=True)
-            written.append((at - grown, len(added)))
-            grown += len(added)
+            written.append((at - grown, added))
+            grown += added
         if not written:
             return 0
         # Last first, so every offset is in the text before it. A target of only
@@ -1196,14 +1166,14 @@ class TranslationRunner:
         if run.spot is None or run.spot[0] != key:
             ownership = self._edits.ownership
             base = _landing_base(ownership)
-            probe, over = land_over(base, run.mark, run.source, a, b, sent) or (None, None)
+            probe = land_over(base, run.mark, run.source, a, b, sent)
             spot = None
-            if over:
-                spot = (*over, "", "")
-            elif probe is not None:
-                at, inserted = _insertion(base.target, probe.target, stand_in)
-                prefix, _, suffix = inserted.partition(stand_in)
-                spot = (at, at + len(ownership.target) - len(base.target), prefix, suffix)
+            if probe is not None:
+                if probe.over:
+                    spot = (*probe.over, "", "")
+                else:
+                    end = probe.at + len(ownership.target) - len(base.target)
+                    spot = (probe.at, end, probe.prefix, probe.suffix)
             run.spot = (key, spot)
         return run.spot[1]
 
@@ -1280,17 +1250,17 @@ class TranslationRunner:
                 if p["source"] != run.source or run.rescoped:
                     return None
                 return self._write_waiting(run, a, b, added, evidence), a, b
-            landing, over = landed
-            live_a, live_b = _live_span(base, run.mark, a, b)
+            landing, over = landed.document, landed.over
+            live_a, live_b = landed.source
             target = landing.target
             if over:  # the source changed since this translation was written
                 x, y = over
                 length = len(target) - len(base.target) + (y - x)
                 remap = remap_splice(p["alignments"], "target", p["source"], target, x, y, length)
             else:
-                x, inserted = _insertion(base.target, target, core)
-                y, length = x + len(ownership.target) - len(base.target), len(inserted)
-                start = target.find(core, x)
+                x = landed.at
+                y, length = x + len(ownership.target) - len(base.target), len(target) - len(base.target)
+                start = x + len(landed.prefix)
                 remap = remap_for_target_fill(
                     p["alignments"], p["source"], target, live_a, live_b, x, start, start + len(core), length
                 )
