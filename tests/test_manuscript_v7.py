@@ -473,7 +473,7 @@ def test_v8_unanswered_missing_question_interchanges_with_web(contract_source) -
         source=source,
         target=target,
         direction="en",
-        translation_state=encode(doc, False, draft=False),
+        translation_state=encode(doc, draft=False),
     )
     win_file = manuscript.serialize_workfile(payload)
 
@@ -523,8 +523,8 @@ def test_v8_unanswered_missing_question_interchanges_with_web(contract_source) -
     assert reopened["format"] == V8
     decoded = decode(reopened["translation_state"], reopened["source"], reopened["target"])
     assert decoded is not None
-    back_doc, back_inferred = decoded
-    assert back_inferred is False
+    back_doc = decoded
+    assert back_doc.inferred is False
     win_after = plan(back_doc)
     assert win_after.done == [] and win_after.pending == []
     assert len(win_after.short) == 1

@@ -827,7 +827,6 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         wf.update(source=doc.source, target=doc.target, direction="en")
         view._replace_document(wf, None)
         view._controller.edits.ownership = doc
-        view._controller.edits.inferred = False
 
         # Edit segment 0 through the real target editor; segment 1 stays pure machine.
         cur = view.target_edit.textCursor()
@@ -930,7 +929,6 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         wf_retry.update(source=doc.source, target=doc.target, direction="en")
         view._replace_document(wf_retry, None)
         view._controller.edits.ownership = doc
-        view._controller.edits.inferred = False
         view._show_track(TRACK_SEGMENTS)
         view._refresh_segments()
         view.segment_list.setCurrentRow(1)

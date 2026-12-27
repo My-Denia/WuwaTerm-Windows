@@ -379,7 +379,7 @@ def test_reopen_preserves_protection_for_aligned_and_unaligned_old_files() -> No
     confirmed1 = _protection(1, "P1", origin="confirmed", source_hash=_sha("S1"), direction="zh-en")
     reloaded = decode(encode(v8_doc, draft=False), v8_doc.source, v8_doc.target)
     assert reloaded is not None
-    opened_v8 = open_protection(reloaded[0], [confirmed1])
+    opened_v8 = open_protection(reloaded, [confirmed1])
     assert protected_paragraphs(opened_v8, False) == {1}
     assert paragraph_protection_of(opened_v8, False) == [confirmed1]
 
@@ -423,7 +423,7 @@ def test_reopen_preserves_protection_for_aligned_and_unaligned_old_files() -> No
     assert len(trimmed) == manuscript.MAX_PROTECTED_PARAGRAPHS
     reopened_big = decode(next_state, big.source, big.target)
     assert reopened_big is not None
-    assert len(protected_paragraphs(open_protection(reopened_big[0], trimmed, stated=True), False)) == n
+    assert len(protected_paragraphs(open_protection(reopened_big, trimmed, stated=True), False)) == n
 
     # One machine paragraph followed by >512 pure-hand paragraphs must trim and restore too.
     hand_doc = Document.seed("原0", "m0", [dict(start=0, end=2, left=0, right=2, drafted=True)])
@@ -439,7 +439,7 @@ def test_reopen_preserves_protection_for_aligned_and_unaligned_old_files() -> No
     assert len(h_trimmed) == manuscript.MAX_PROTECTED_PARAGRAPHS
     h_reopened = decode(h_next_state, hand_doc.source, hand_doc.target)
     assert h_reopened is not None
-    assert protected_paragraphs(open_protection(h_reopened[0], h_trimmed, stated=True), False) == set(range(1, n + 1))
+    assert protected_paragraphs(open_protection(h_reopened, h_trimmed, stated=True), False) == set(range(1, n + 1))
 
     # Over 512 confirmed untouched-machine paragraphs: omitted entries clear baseline in state
     # so all 520 reopen protected and resave without losing any protection.
@@ -456,7 +456,7 @@ def test_reopen_preserves_protection_for_aligned_and_unaligned_old_files() -> No
     assert len(m_trimmed) == manuscript.MAX_PROTECTED_PARAGRAPHS
     m_reopened = decode(m_next_state, mach_doc.source, mach_doc.target)
     assert m_reopened is not None
-    m_restored = open_protection(m_reopened[0], m_trimmed, stated=True)
+    m_restored = open_protection(m_reopened, m_trimmed, stated=True)
     assert len(protected_paragraphs(m_restored, False)) == n
 
 
