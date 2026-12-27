@@ -117,14 +117,7 @@ from ..termbase import (
 from . import review_states
 from .components import Banner, ChevronComboBox, ChevronSpinBox, TranslationPreview
 from .entity_profiles_dialog import EntityProfilesDialog
-from .editor_widget import (
-    LosslessEditor,
-    _astral_indexes,
-    _display_map,
-    _scalar_boundary,
-    _splice_raw,
-    _utf16_position,
-)
+from .editor_widget import LosslessEditor
 from .find_bar import FindReplaceBar
 from .icons import icon
 from .context_popover import inspect_selection
@@ -404,7 +397,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # Every issue Layer 2 lists, folded low-confidence ones included.
         self._layer2_listed: list[sessions.LiveIssue] = []
         self._search_controller = SearchReplaceController()
-        self._suppress_find_refresh = False
         # Ephemeral in-memory prompt references (never written to manuscript files).
         self._document_prompt_ref: knowledge.PromptReferenceRecord | None = None
         self._segment_prompt_refs: dict[int, knowledge.PromptReferenceRecord] = {}
@@ -1238,8 +1230,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             ("Ctrl+Alt+1", lambda: self._shortcut_track(TRACK_TERMS)),
             ("Ctrl+Alt+2", lambda: self._shortcut_track(TRACK_SEMANTIC)),
             ("Ctrl+Alt+3", lambda: self._shortcut_track(TRACK_SEGMENTS)),
-            ("Ctrl+F", lambda: self._open_find_bar(replace=False)),
-            ("Ctrl+H", lambda: self._open_find_bar(replace=True)),
+            ("Ctrl+F", lambda: self.find_bar.open_bar(replace=False)),
+            ("Ctrl+H", lambda: self.find_bar.open_bar(replace=True)),
         ):
             shortcut = QShortcut(QKeySequence(sequence), self)
             shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -3271,8 +3263,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.promote_term_button.setEnabled(not composing)
         self.promote_editor_button.setEnabled(not composing)
         self.replace_toggle.setEnabled(not composing)
-        if hasattr(self, "find_bar") and self.find_bar.isVisible() and not self._suppress_find_refresh:
-            self._update_find_controls()
+        if hasattr(self, "find_bar") and self.find_bar.isVisible() and not self.find_bar.suppress_refresh:
+            self.find_bar.update_controls()
         index = self.current_finding_index()
         has_target = (self._report is not None and 0 <= index < len(self._report["findings"])
                       and self._target_span_reliable(self._report["findings"][index].get("target_span")))
@@ -3441,8 +3433,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self.track_stack.currentIndex() == TRACK_SEGMENTS or srt_draft:
             self._derived_timer.start()
         self._update_controls()
-        if hasattr(self, "find_bar") and self.find_bar.isVisible() and not self._suppress_find_refresh:
-            self._refresh_find_matches(preserve_current=True)
+        if hasattr(self, "find_bar") and self.find_bar.isVisible() and not self.find_bar.suppress_refresh:
+            self.find_bar.refresh_matches(preserve_current=True)
         # The status bar's counts follow on the next pause, not every keystroke.
         self._caret_timer.start()
         self._my_terms_timer.start()
@@ -4256,7 +4248,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                    else self._controller.redo(view_state=self._editor_state()))
         if outcome is None:
             return
-        self._suppress_find_refresh = True
+        self.find_bar.suppress_refresh = True
         try:
             self._finish(outcome.edit, editors=True)
             self.status_label.setText(strings.MANUSCRIPT_UNDONE if undo else strings.MANUSCRIPT_REDONE)
@@ -4264,12 +4256,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if outcome.entry.view is not None:
                 self._restore_editor_state(outcome.entry.view)
         finally:
-            self._suppress_find_refresh = False
+            self.find_bar.suppress_refresh = False
         self._consistency_feedback = ""
         if not self._my_terms_timer.isActive():  # else the refresh now due ends in this scan
             self._refresh_consistency_lqa()
         if hasattr(self, "find_bar") and self.find_bar.isVisible():
-            self._refresh_find_matches(preserve_current=True)
+            self.find_bar.refresh_matches(preserve_current=True)
 
     def _set_payload(self, value: dict, *, keep_view: bool = False) -> None:
         self._updating = True
@@ -6769,7 +6761,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.handled_toggle.setChecked(False)
         self.handled_toggle.blockSignals(False)
         if hasattr(self, "find_bar") and self.find_bar.isVisible():
-            self._close_find_bar(restore_focus=False)
+            self.find_bar.close_bar(restore_focus=False)
         else:
             self._search_controller.clear()
         self._refresh_conflicts()
@@ -6850,17 +6842,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.status_label.setText(strings.MANUSCRIPT_EXPORT_DONE)
         return True
 
-    @property
-    def _suppress_find_refresh(self) -> bool:
-        return self.find_bar.suppress_refresh if hasattr(self, "find_bar") else False
-
-    @_suppress_find_refresh.setter
-    def _suppress_find_refresh(self, value: bool) -> None:
-        if hasattr(self, "find_bar"):
-            self.find_bar.suppress_refresh = value
-
     def _build_find_bar(self) -> None:
-        bar = FindReplaceBar(
+        self.find_bar = FindReplaceBar(
             self,
             search_controller=self._search_controller,
             get_payload=lambda: self._payload,
@@ -6877,20 +6860,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             draft_snapshot=self._draft_snapshot,
             apply_edit=self._apply_edit,
         )
-        self.find_bar = bar
-        self.find_query_edit = bar.find_query_edit
-        self.find_side_combo = bar.find_side_combo
-        self.find_case_check = bar.find_case_check
-        self.find_scope_check = bar.find_scope_check
-        self.find_count_label = bar.find_count_label
-        self.find_prev_button = bar.find_prev_button
-        self.find_next_button = bar.find_next_button
-        self.find_replace_toggle = bar.find_replace_toggle
-        self.find_close_button = bar.find_close_button
-        self.find_replace_row = bar.find_replace_row
-        self.find_replace_edit = bar.find_replace_edit
-        self.find_replace_one_button = bar.find_replace_one_button
-        self.find_replace_segment_button = bar.find_replace_segment_button
 
     def _find_segment_context(self, side: str, *, offset: int | None = None) -> tuple[list[tuple[int, int]], int | None]:
         pairs = self._current_pairs()
@@ -6903,24 +6872,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         seg_idx = self._pair_index_at(pairs, side, caret)
         return ranges, seg_idx
 
-    def _open_find_bar(self, *, replace: bool = False) -> None:
-        self.find_bar.open_bar(replace=replace)
-
-    def _close_find_bar(self, *, restore_focus: bool = True) -> None:
-        self.find_bar.close_bar(restore_focus=restore_focus)
-
-    def _refresh_find_matches(self, *, preserve_current: bool = True, cursor_offset: int | None = None) -> None:
-        self.find_bar.refresh_matches(preserve_current=preserve_current, cursor_offset=cursor_offset)
-
-    def _update_find_controls(self, *, seg_idx: int | None = None) -> None:
-        self.find_bar.update_controls(seg_idx=seg_idx)
-
-    def _find_next(self) -> None:
-        self.find_bar.find_next()
-
-    def _find_prev(self) -> None:
-        self.find_bar.find_prev()
-
     # -- file continuity: import, clipboard, work position -------------------
     def _guard_text_inputs(self) -> None:
         """Inspector text fields take a dropped file as a file, not as typed text,
@@ -6930,10 +6881,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         the file's path into a field that can later be written into the draft.
         """
         for widget in (*self.findChildren(QLineEdit), self.adjust_edit,
-                       self.find_bar, self.find_side_combo, self.find_case_check,
-                       self.find_scope_check, self.find_prev_button, self.find_next_button,
-                       self.find_replace_toggle, self.find_close_button,
-                       self.find_replace_one_button, self.find_replace_segment_button,
+                       self.find_bar, *self.find_bar.findChildren(QWidget),
                        self.source_edit, self.target_edit):
             widget.installEventFilter(self)
 
@@ -6944,13 +6892,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 and self.find_bar.isVisible()
                 and not (self.source_edit._ime_active or self.target_edit._ime_active)
             ):
-                self._close_find_bar()
+                self.find_bar.close_bar()
                 return True
-            if watched is self.find_query_edit and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if watched is self.find_bar.find_query_edit and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-                    self._find_prev()
+                    self.find_bar.find_prev()
                 else:
-                    self._find_next()
+                    self.find_bar.find_next()
                 return True
         if watched in (self.source_edit, self.target_edit):
             return super().eventFilter(watched, event)
