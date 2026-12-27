@@ -3801,7 +3801,7 @@ def test_opening_sparse_long_manuscript_remaps_selected_segment_and_roundtrips(q
 
 
 def test_pasted_pairing_status_is_part_of_undo_and_redo(qapp, tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QPushButton
+    from PySide6.QtWidgets import QPushButton, QSpinBox
 
     view = ManuscriptView(ApiClient(None))
     try:
@@ -3814,12 +3814,16 @@ def test_pasted_pairing_status_is_part_of_undo_and_redo(qapp, tmp_path, monkeypa
         view._redo_edit()
         assert edits.ownership.inferred
         shown = edits.ownership
-        assert edits.proposed_count() == 2
+        assert len(edits.proposed_pairs()) == 2
         path = tmp_path / "pairing.json"
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(path), ""))
         assert view.save_document()
         assert not view.document_dirty
         view._ask_missing()
+        view.missing_banner.findChild(QSpinBox).setValue(2)
+        assert view.source_edit.textCursor().selectedText() == "B"
+        assert view.target_edit.textCursor().selectedText() == "甲"
+        assert not view.document_dirty and edits.ownership is shown
         view.missing_banner.findChild(QPushButton, "primaryButton").click()
         assert view.document_dirty
         assert not edits.ownership.inferred

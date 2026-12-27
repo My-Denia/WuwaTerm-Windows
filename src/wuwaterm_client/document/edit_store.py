@@ -462,19 +462,20 @@ class DocumentEditStore:
             units.append(dict(start=a, end=b, left=left, right=right, human=True))
         return replace(Document.seed(held.source, text, units), inferred=True)
 
-    def proposed_count(self) -> int:
-        """Only offer bulk confirmation for an intact, ordered set of existing pairs."""
+    def proposed_pairs(self) -> list[tuple[tuple[int, int], tuple[int, int]]]:
+        """Show only intact, ordered pairs. Equal counts alone do not establish a link."""
         doc = self.ownership
         if not doc.inferred or doc.uncertain or self.payload.get("alignments"):
-            return 0
+            return []
         src, tgt = _paired(doc.source, doc.target)
         if len(src) < 2 or len(src) != len(tgt):
-            return 0
-        actual = translations_of(doc, [_core(doc.source, *span) for span in src])
-        return len(src) if actual == [_core(doc.target, *span) for span in tgt] else 0
+            return []
+        source = [_core(doc.source, *span) for span in src]
+        target = [_core(doc.target, *span) for span in tgt]
+        return list(zip(source, target)) if translations_of(doc, source) == target else []
 
     def confirm_order(self, shown: Document) -> bool:
-        if shown is not self.ownership or not self.proposed_count():
+        if shown is not self.ownership or not self.proposed_pairs():
             return False
         self.answer(replace(shown, inferred=False))
         return True
