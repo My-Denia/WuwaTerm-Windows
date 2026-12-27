@@ -453,20 +453,7 @@ class TranslationRunner:
         edits = [("target", at + cleared, at + cleared, length) for at, length in reversed(written[1:])]
         edits.append(("target", written[0][0], written[0][0] + cleared, written[0][1]))
         remap = AlignmentRemap(rows)
-        self._edits.landing = doc
-        try:
-            multi = getattr(self.host, "apply_target_edits", None)
-            if callable(multi):
-                ok = multi(doc.target, edits, remap=remap)
-            elif len(edits) == 1:
-                ok = self.host.apply_target_write(doc.target, edits[0], remap=remap)
-            else:
-                value = self._edits.draft_snapshot()
-                value["target"] = doc.target
-                value["alignments"] = rows
-                ok = self._edits.apply_edit(value, edits=edits, remap=remap).committed
-        finally:
-            self._edits.landing = None
+        ok = self.host.apply_target_edits(doc, edits, remap=remap)
         return len(written) if ok else None
 
     def _prefill_from_translation_memory(self, terms_rev: str, game_ver: str | None) -> tuple[bool, int]:
@@ -532,13 +519,9 @@ class TranslationRunner:
             for (cs, ce), text in zip(cores, texts):
                 units.append(dict(start=cs, end=ce, left=left, right=left + len(text), human=True))
                 left += len(text) + len(sep)
-            self._edits.landing = Document.seed(source, changed, units)
-            try:
-                ok = self.host.apply_target_write(
-                    changed, ("target", 0, 0, len(changed)), remap=AlignmentRemap(None),
-                )
-            finally:
-                self._edits.landing = None
+            ok = self.host.apply_target_edits(
+                Document.seed(source, changed, units), [("target", 0, 0, len(changed))], remap=AlignmentRemap(None),
+            )
             return (not ok), (len(matches) if ok else 0)
         except (tm.TmError, OSError):
             return False, 0
@@ -1140,12 +1123,8 @@ class TranslationRunner:
             ownership = land(ownership, 0, source, a, b, _landing_text(source[a:b], added), evidence) or ownership
         if not ownership.target:
             return
-        self._edits.landing = ownership
-        try:
-            self.host.apply_target_write(
-                ownership.target, ("target", 0, 0, len(ownership.target)), remap=AlignmentRemap(None))
-        finally:
-            self._edits.landing = None
+        self.host.apply_target_edits(
+            ownership, [("target", 0, 0, len(ownership.target))], remap=AlignmentRemap(None))
 
     def _write_waiting(self, run: Translation, a: int, b: int, added: str, evidence: list[dict]) -> str:
         """Someone typed a translation for part of this unit while it was on its
@@ -1217,14 +1196,10 @@ class TranslationRunner:
                 remap = remap_for_target_fill(
                     p["alignments"], p["source"], target, live_a, live_b, x, start, start + len(core), length
                 )
-        self._edits.landing = landing
-        self._edits.join_translation = run.undo_serial if not changed else None
-        try:
-            if not self.host.apply_target_write(target, ("target", x, y, length), remap=remap):
-                raise ClientError("write_rejected")
-        finally:
-            self._edits.landing = None
-            self._edits.join_translation = None
+        if not self.host.apply_target_edits(
+            landing, [("target", x, y, length)], remap=remap, join=None if changed else run.undo_serial,
+        ):
+            raise ClientError("write_rejected")
         return target, live_a, live_b
 
     @staticmethod

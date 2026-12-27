@@ -920,8 +920,12 @@ def test_single_segment_machine_write_does_not_wash_another_segments_baseline(qa
         replacement = "Visit the Dark Coast."
         changed = raw[:start2] + replacement + raw[start2 + len(machine):]
         adapter = _WorkbenchHostAdapter(view)
+        from wuwaterm_client.document.ownership import edit
+        from wuwaterm_client.document_edits import AlignmentRemap
+        landed = edit(view._controller.edits.ownership, "target", start2, start2 + len(machine), replacement)
+        assert landed.target == changed
         assert adapter.apply_target_edits(
-            changed, [("target", start2, start2 + len(machine), len(replacement))])
+            landed, [("target", start2, start2 + len(machine), len(replacement))], remap=AlignmentRemap(None))
         # Segment 2's baseline refreshed; segment 0's manual edit baseline intact.
         assert view._tm_promote_baselines.get((2, seg_source)) == replacement
         assert view._tm_promote_baselines.get((0, seg_source)) == machine
