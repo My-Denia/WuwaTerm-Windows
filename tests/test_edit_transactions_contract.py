@@ -53,12 +53,12 @@ def _loaded(draft: dict) -> tuple[dc.DocumentRunController, _Clock]:
     payload = empty_workfile()
     payload.update(source=draft["source"], target=draft["target"], direction=draft["direction"],
                    alignments=copy.deepcopy(draft["alignments"]))
-    controller.payload = payload
+    controller.edits.payload = payload
     return controller, clock
 
 
 def _draft(controller: dc.DocumentRunController) -> dict:
-    payload = controller.payload
+    payload = controller.edits.payload
     return {key: payload[key] for key in ("source", "target", "direction", "alignments")}
 
 
@@ -122,9 +122,9 @@ def test_free_edit_and_direction_cases_through_the_controller(fixture) -> None:
             continue
         controller, _clock = _loaded(case["draft"])
         if tx["kind"] == "edit":
-            outcome = controller.edit_text(tx["side"], tx["text"])
+            outcome = controller.edits.edit_text(tx["side"], tx["text"])
         else:
-            outcome = controller.set_direction(tx["direction"])
+            outcome = controller.edits.set_direction(tx["direction"])
         expect = case["expect"]
         assert _draft(controller) == {key: expect[key] for key in ("source", "target", "direction", "alignments")}, (
             case["id"])
@@ -133,7 +133,7 @@ def test_free_edit_and_direction_cases_through_the_controller(fixture) -> None:
         expected_draft = {key: expect[key] for key in ("source", "target", "direction", "alignments")}
         controller.undo()
         assert _draft(controller) == case["draft"], f"{case['id']}: undo"
-        assert controller.alignment_invalidations == [], f"{case['id']}: undo session list"
+        assert controller.edits.alignment_invalidations == [], f"{case['id']}: undo session list"
         controller.redo()
         assert _draft(controller) == expected_draft, f"{case['id']}: redo"
 
@@ -145,9 +145,9 @@ def test_an_editor_reported_range_wider_than_the_change_is_narrowed_before_judgi
     controller, _clock = _loaded(case["draft"])
     before = case["draft"]["source"]
     after = case["transaction"]["text"]
-    controller.edit_text("source", after, edit=(0, len(before), len(after)))
-    assert controller.payload["alignments"] == case["expect"]["alignments"]
-    assert controller.alignment_invalidations == []
+    controller.edits.edit_text("source", after, edit=(0, len(before), len(after)))
+    assert controller.edits.payload["alignments"] == case["expect"]["alignments"]
+    assert controller.edits.alignment_invalidations == []
 
 
 def test_a_saved_manuscript_holds_only_the_kept_alignments(fixture) -> None:
@@ -157,9 +157,9 @@ def test_a_saved_manuscript_holds_only_the_kept_alignments(fixture) -> None:
         if tx["kind"] != "edit" or case["expect"]["alignment_notice"] is None:
             continue
         controller, _clock = _loaded(case["draft"])
-        controller.edit_text(tx["side"], tx["text"])
-        assert controller.alignment_invalidations
-        written = serialize_workfile(controller.payload)
+        controller.edits.edit_text(tx["side"], tx["text"])
+        assert controller.edits.alignment_invalidations
+        written = serialize_workfile(controller.edits.payload)
         assert parse_workfile(written)["alignments"] == case["expect"]["alignments"], case["id"]
         for word in ("invalidat", "original_index", "fallback", "emptied"):
             assert word not in written, case["id"]
@@ -173,7 +173,7 @@ def test_every_trace_steps_undo_redo_typing_and_composition_through_the_controll
             label = f"{trace['id']} step {index} ({step['op']})"
             if step["op"] == "edit":
                 clock.at(step["at_ms"])
-                outcome = controller.edit_text(step["side"], step["text"], composing=step.get("composing", False))
+                outcome = controller.edits.edit_text(step["side"], step["text"], composing=step.get("composing", False))
                 notice = outcome.alignment_notice
             elif step["op"] == "undo":
                 controller.undo()
@@ -184,11 +184,11 @@ def test_every_trace_steps_undo_redo_typing_and_composition_through_the_controll
             expect = step.get("expect")
             if not expect:
                 continue
-            payload = controller.payload
+            payload = controller.edits.payload
             if "undo_depth" in expect:
-                assert len(controller.history.undo) == expect["undo_depth"], f"{label}: undo depth"
+                assert len(controller.edits.history.undo) == expect["undo_depth"], f"{label}: undo depth"
             if "redo_depth" in expect:
-                assert len(controller.history.redo) == expect["redo_depth"], f"{label}: redo depth"
+                assert len(controller.edits.history.redo) == expect["redo_depth"], f"{label}: redo depth"
             if "alignments_count" in expect:
                 assert len(payload["alignments"]) == expect["alignments_count"], f"{label}: alignments"
             if "alignments" in expect:
@@ -210,16 +210,16 @@ def test_a_composition_judges_alignments_against_the_text_before_it() -> None:
     }
     controller, _clock = _loaded(draft)
     # An intermediate state crosses a boundary on its own...
-    controller.edit_text("source", "AlphaXeta", composing=True)
-    assert len(controller.payload["alignments"]) == 1
+    controller.edits.edit_text("source", "AlphaXeta", composing=True)
+    assert len(controller.edits.payload["alignments"]) == 1
     # ...but the committed text only inserts inside Alpha.
-    controller.edit_text("source", "AlpXha Beta", composing=True)
-    controller.edit_text("source", "AlpXha Beta")
-    assert controller.payload["alignments"] == [
+    controller.edits.edit_text("source", "AlpXha Beta", composing=True)
+    controller.edits.edit_text("source", "AlpXha Beta")
+    assert controller.edits.payload["alignments"] == [
         {"source": {"start": 0, "end": 6, "text": "AlpXha"}, "target": {"start": 0, "end": 1, "text": "甲"}},
         {"source": {"start": 7, "end": 11, "text": "Beta"}, "target": {"start": 2, "end": 3, "text": "乙"}},
     ]
-    assert controller.alignment_invalidations == []
-    assert len(controller.history.undo) == 1
+    assert controller.edits.alignment_invalidations == []
+    assert len(controller.edits.history.undo) == 1
     controller.undo()
     assert _draft(controller) == draft

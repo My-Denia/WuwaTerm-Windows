@@ -135,7 +135,7 @@ def make_view(server: Server, source: str, target: str, direction: str = "en") -
 
 async def settle(view: ManuscriptView) -> None:
     for _ in range(200):
-        tasks = [t for t in (view._controller.task, view._controller.semantic_task, view._controller.translate_task) if t is not None and not t.done()]
+        tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task, view._controller.translator.translate_task) if t is not None and not t.done()]
         if not tasks:
             await asyncio.sleep(0)
             return

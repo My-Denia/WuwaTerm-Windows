@@ -400,8 +400,8 @@ def test_manuscript_view_prompt_references_stale_and_never_persisted_in_workfile
 
     async def run() -> None:
         view._translate()
-        assert view._controller.translate_task is not None
-        await view._controller.translate_task
+        assert view._controller.translator.translate_task is not None
+        await view._controller.translator.translate_task
 
     asyncio.run(run())
 
@@ -457,8 +457,8 @@ def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp
 
     async def run() -> None:
         view._translate()
-        assert view._controller.translate_task is not None
-        await view._controller.translate_task
+        assert view._controller.translator.translate_task is not None
+        await view._controller.translator.translate_task
 
     asyncio.run(run())
 
@@ -574,7 +574,7 @@ def test_an_interrupted_short_translation_takes_what_was_translated_to_the_manus
         assert manuscript._payload["target"].strip() == "first half"
         assert manuscript.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RESUME
         manuscript._translate()
-        await manuscript._controller.translate_task
+        await manuscript._controller.translator.translate_task
         await client.aclose()
 
     asyncio.run(run())
@@ -631,7 +631,7 @@ def test_a_completed_short_translation_carries_machine_ownership_unless_edited(q
         assert len(planned.pending) == 1 and planned.pending[0].replace is not None
         assert manuscript.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RESUME
         manuscript._translate()
-        await manuscript._controller.translate_task
+        await manuscript._controller.translator.translate_task
         assert manuscript._payload["target"] == "Changli.\n\nJiyan."
 
         # 2. A result edited on the quick-translate page does NOT carry machine ownership -> rewrite only, never replaced.
@@ -662,7 +662,7 @@ def test_stream_preview_cannot_replace_manual_edit(qapp, tmp_path) -> None:
     def assert_preview(text):
         assert view.preview.toPlainText() == text
         assert view._payload["target"] == view.target_edit.raw_text() == ""
-        assert not view._controller.can_undo() and len(memory) == 0
+        assert not view._controller.edits.can_undo() and len(memory) == 0
 
     class Events(httpx.AsyncByteStream):
         async def __aiter__(self):
@@ -693,7 +693,7 @@ def test_stream_preview_cannot_replace_manual_edit(qapp, tmp_path) -> None:
 
     async def run():
         view._translate()
-        await view._controller.translate_task
+        await view._controller.translator.translate_task
         await client.aclose()
 
     asyncio.run(run())

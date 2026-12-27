@@ -456,7 +456,7 @@ def test_stale_button_in_debounce_window_cannot_modify_newly_added_segment(qapp,
         tgt_file.write_text(new_tgt, encoding="utf-8", newline="\n")
         assert view.import_files([str(src_file)], "source")
         assert view.import_files([str(tgt_file)], "target")
-        undo_depth_before = len(view._controller.history.undo)
+        undo_depth_before = len(view._controller.edits.history.undo)
 
         # Old button must be disabled immediately on edit.
         assert not old_btn.isEnabled()
@@ -465,7 +465,7 @@ def test_stale_button_in_debounce_window_cannot_modify_newly_added_segment(qapp,
         old_btn.clicked.emit()
         assert view.target_edit.raw_text() == new_tgt
         assert "Yanyang: Wait for me." in view.target_edit.raw_text()
-        assert len(view._controller.history.undo) == undo_depth_before
+        assert len(view._controller.edits.history.undo) == undo_depth_before
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
@@ -591,7 +591,7 @@ def test_preview_invalidates_on_draft_edit_and_rechecks_cleanly(qapp, tmp_path) 
 
         # Mutate draft while preview is open -> preview becomes stale and apply is rejected.
         edited = dict(view._draft_snapshot(), target="Carry: Look here!\n\nCarry: Follow me.")
-        outcome = view._controller.apply_edit(edited)
+        outcome = view._controller.edits.apply_edit(edited)
         view._finish(outcome, editors=True)
         assert not view.consistency_card.preview_apply_button.isEnabled()
         assert strings.MANUSCRIPT_CONSISTENCY_PREVIEW_STALE in view.consistency_card.preview_notice.text()
@@ -735,7 +735,7 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
             # Explicit click triggers scoped review ONLY for the changed segment 1.
             view.consistency_card.review_changed_button.click()
             for _ in range(100):
-                tasks = [t for t in (view._controller.task, view._controller.semantic_task) if t is not None and not t.done()]
+                tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
                 if not tasks:
                     await asyncio.sleep(0)
                     break
@@ -777,7 +777,7 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
             semantic_payloads.clear()
             view._start_review()
             for _ in range(100):
-                tasks = [t for t in (view._controller.task, view._controller.semantic_task) if t is not None and not t.done()]
+                tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
                 if not tasks:
                     await asyncio.sleep(0)
                     break
@@ -803,7 +803,7 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
             )
             view.consistency_card.review_changed_button.click()
             for _ in range(100):
-                tasks = [t for t in (view._controller.task, view._controller.semantic_task) if t is not None and not t.done()]
+                tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
                 if not tasks:
                     await asyncio.sleep(0)
                     break
@@ -823,7 +823,7 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
             # Triggering another full review afterwards clears partial scope back to full current report.
             view._start_review()
             for _ in range(100):
-                tasks = [t for t in (view._controller.task, view._controller.semantic_task) if t is not None and not t.done()]
+                tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
                 if not tasks:
                     await asyncio.sleep(0)
                     break
@@ -957,7 +957,7 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
             )
             view.consistency_card.review_changed_button.click()
             for _ in range(100):
-                tasks = [t for t in (view._controller.task, view._controller.semantic_task) if t is not None and not t.done()]
+                tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
                 if not tasks:
                     await asyncio.sleep(0)
                     break
@@ -1002,7 +1002,7 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
             )
             view.consistency_card.review_changed_button.click()
             for _ in range(100):
-                tasks = [t for t in (view._controller.task, view._controller.semantic_task) if t is not None and not t.done()]
+                tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
                 if not tasks:
                     await asyncio.sleep(0)
                     break
@@ -1037,7 +1037,7 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
             assert view.consistency_card.review_changed_button.text() == strings.MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE
             view.consistency_card.review_changed_button.click()
             for _ in range(100):
-                tasks = [t for t in (view._controller.task, view._controller.semantic_task) if t is not None and not t.done()]
+                tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
                 if not tasks:
                     await asyncio.sleep(0)
                     break

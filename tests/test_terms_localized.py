@@ -1447,7 +1447,7 @@ def test_manuscript_lookup_return_callback_invalidates_on_cancel_error_and_doc_s
         assert window.manuscript_view.matches_lookup_context(rev_ctx) is True
 
         edited = dict(window.manuscript_view._draft_snapshot(), target="Another draft edited.")
-        outcome = window.manuscript_view._controller.apply_edit(edited)
+        outcome = window.manuscript_view._controller.edits.apply_edit(edited)
         window.manuscript_view._finish(outcome, editors=True)
         assert window.manuscript_view.matches_lookup_context(rev_ctx) is False
         assert window.terms_view.manuscript_context is None
