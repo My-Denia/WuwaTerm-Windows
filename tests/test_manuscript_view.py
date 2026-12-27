@@ -3408,12 +3408,12 @@ def test_unify_find_replace_and_direction_toggle_preserve_protection_semantics(q
         view.close()
 
 
-@pytest.mark.parametrize("pasted", [True, False])
+@pytest.mark.parametrize("channel", ["paste", "lf", "crlf"])
 @pytest.mark.parametrize("replacement,expected", [
     ("乙\n\n甲\n\n丙", [(3, 4), (0, 1), (6, 7)]),
     ("新\n\n甲\n\n丙", [(3, 4), (), (6, 7)]),
 ])
-def test_whole_target_replacement_follows_existing_lines(qapp, tmp_path, pasted, replacement, expected):
+def test_whole_target_replacement_follows_existing_lines(qapp, tmp_path, channel, replacement, expected):
     from wuwaterm_client.document.ownership import plan, translations_of
 
     view = ManuscriptView(ApiClient(None))
@@ -3422,12 +3422,15 @@ def test_whole_target_replacement_follows_existing_lines(qapp, tmp_path, pasted,
         _open_seeded(view, tmp_path, "A\n\nB\n\nC", "甲\n\n乙\n\n丙", [
             dict(start=a, end=b, left=a, right=b, drafted=True) for a, b in spans
         ])
-        if pasted:
+        if channel == "paste":
             QApplication.clipboard().setText(replacement)
             assert view.paste_as("target")
         else:
             path = tmp_path / "translated.txt"
-            path.write_text(replacement, encoding="utf-8")
+            if channel == "crlf":
+                replacement = replacement.replace("\n", "\r\n")
+                expected = [(5, 6), expected[1], (10, 11)]
+            path.write_bytes(replacement.encode())
             assert view.import_files([str(path)], "target")
         edits = view._controller.edits
         assert translations_of(edits.ownership, spans) == expected
