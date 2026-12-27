@@ -1491,8 +1491,8 @@ def test_startup_silent_meta_and_live_review_end_to_end_tm_confirm_and_reuse(
             source, target, alignments = two_segments()
             install(view, source, target, alignments=alignments)
             view._start_review()
-            assert view._task is not None
-            await asyncio.wait_for(view._task, timeout=2.0)
+            assert view._controller.task is not None
+            await asyncio.wait_for(view._controller.task, timeout=2.0)
             await asyncio.sleep(0)
 
             assert view._controller._tm_provenance() == (REVISION, "3.7.0")
@@ -1757,8 +1757,8 @@ def test_late_old_review_after_newer_meta_and_503_refetch_preserves_meta_and_blo
             await asyncio.wait_for(review_started.wait(), timeout=2.0)
 
             release_review.set()
-            if view._task is not None:
-                await asyncio.wait_for(view._task, timeout=2.0)
+            if view._controller.task is not None:
+                await asyncio.wait_for(view._controller.task, timeout=2.0)
             await asyncio.sleep(0)
             if window.status_view._task is not None:
                 await asyncio.wait_for(window.status_view._task, timeout=2.0)
@@ -1848,7 +1848,7 @@ def test_same_origin_token_replacement_advances_review_generations_and_blocks_in
 
             # Start both an in-flight document review AND a segment-mode check_term under tok-A.
             view._start_review()
-            old_review_task = view._task
+            old_review_task = view._controller.task
             await asyncio.wait_for(review_started.wait(), timeout=2.0)
 
             long_seg0 = "Segment zero. " + ("x" * 1050)
@@ -2119,7 +2119,7 @@ def test_settings_dialog_credential_change_is_origin_scoped_and_immediate(
 
             # Start an in-flight review on active origin https://a.example.
             view._start_review()
-            task_a = view._task
+            task_a = view._controller.task
             await asyncio.wait_for(review_started.wait(), timeout=2.0)
             gen_before = view._controller.generation
 
@@ -2150,7 +2150,7 @@ def test_settings_dialog_credential_change_is_origin_scoped_and_immediate(
             review_started.clear()
             release_review.clear()
             view._start_review()
-            task_b = view._task
+            task_b = view._controller.task
             await asyncio.wait_for(review_started.wait(), timeout=2.0)
             gen_before_2 = view._controller.generation
             seen_inside_exec: dict[str, object] = {}
@@ -2380,8 +2380,8 @@ def test_a_server_without_the_capability_keeps_the_meta_and_review_path(qapp, me
             source, target, alignments = two_segments()
             install(view, source, target, alignments=alignments)
             view._start_review()
-            assert view._task is not None
-            await asyncio.wait_for(view._task, timeout=2.0)
+            assert view._controller.task is not None
+            await asyncio.wait_for(view._controller.task, timeout=2.0)
 
             assert view._terms_db_revision() == REVISION
             assert asked.count("/v1/dictionary") == 0
@@ -2411,7 +2411,7 @@ def test_the_live_identity_is_cleared_by_every_reset(qapp, memory) -> None:
             view.set_service_dictionary(identity)
             assert view._terms_db_revision() == REVISION
             reset()
-            assert view._service_dictionary is None, reset
+            assert view._controller.provenance.service_dictionary is None, reset
             assert view._terms_db_revision() is None, reset
     finally:
         view.close()
@@ -2438,7 +2438,7 @@ def test_a_review_dictionary_against_another_dictionary_is_dropped(qapp, memory)
         # the cached revision may be the superseded one: neither statement is
         # kept, and reuse stays off until a refresh settles it.
         assert view._live_review_dictionary is None, "a stale review basis was adopted"
-        assert view._service_dictionary is None, "a possibly superseded identity stayed authoritative"
+        assert view._controller.provenance.service_dictionary is None, "a possibly superseded identity stayed authoritative"
         assert requested, "nothing asked for a refresh"
         assert view._terms_db_revision() is None
         assert view._controller._tm_provenance() == (None, None), "a superseded revision was still reported"
@@ -2501,7 +2501,7 @@ def test_the_window_fetches_the_identity_with_the_meta_and_clears_it_on_failure(
 
             view = window.manuscript_view
             assert asked.count("/v1/dictionary") == 1
-            assert view._service_dictionary is not None
+            assert view._controller.provenance.service_dictionary is not None
             assert view._terms_db_revision() == REVISION
             assert view._game_version() == "3.7.0"
 
@@ -2513,7 +2513,7 @@ def test_the_window_fetches_the_identity_with_the_meta_and_clears_it_on_failure(
                 await asyncio.wait_for(window._dictionary_task, timeout=2.0)
 
             assert asked.count("/v1/dictionary") == 2
-            assert view._service_dictionary is None, "a failed refresh kept the previous identity"
+            assert view._controller.provenance.service_dictionary is None, "a failed refresh kept the previous identity"
             assert view._terms_db_revision() is None
         finally:
             await client.aclose()
@@ -2634,7 +2634,7 @@ def test_a_meta_refresh_that_names_another_dictionary_drops_the_identity(qapp, m
         view.set_service_meta(MetaResult.from_json(_meta_payload(
             schema_version="1", source_commit="b" * 40, term_count=43, source_game_version="3.8.0",
         )))
-        assert view._service_dictionary is None
+        assert view._controller.provenance.service_dictionary is None
         assert view._terms_db_revision() is None
     finally:
         view.close()
@@ -2705,15 +2705,15 @@ def test_a_newer_meta_drops_the_identity_answer_that_was_already_in_flight(
                 await asyncio.wait_for(window._dictionary_task, timeout=2.0)
 
             view = window.manuscript_view
-            assert view._service_dictionary is not None
-            assert view._service_dictionary.revision == OTHER_REVISION
+            assert view._controller.provenance.service_dictionary is not None
+            assert view._controller.provenance.service_dictionary.revision == OTHER_REVISION
 
             # The old answer arrives late; it must not replace the newer one.
             held.set()
             await asyncio.gather(first_request, return_exceptions=True)
             await asyncio.sleep(0)
-            assert view._service_dictionary is not None
-            assert view._service_dictionary.revision == OTHER_REVISION, "the superseded revision came back"
+            assert view._controller.provenance.service_dictionary is not None
+            assert view._controller.provenance.service_dictionary.revision == OTHER_REVISION, "the superseded revision came back"
         finally:
             held.set()
             await client.aclose()
@@ -2856,7 +2856,7 @@ def test_a_game_version_only_meta_change_drops_the_identity(qapp, memory) -> Non
             schema_version="1", source_commit="a" * 40, term_count=42, source_game_version="3.8.0",
         )))
 
-        assert view._service_dictionary is None, "the identity outlived a game version change"
+        assert view._controller.provenance.service_dictionary is None, "the identity outlived a game version change"
         assert view._terms_db_revision() is None
         assert view._game_version() == "3.8.0"
     finally:
@@ -2904,7 +2904,7 @@ def test_switching_to_an_endpoint_without_a_credential_asks_it_nothing(
                 await asyncio.wait_for(window.status_view._task, timeout=2.0)
             if window._dictionary_task is not None:
                 await asyncio.wait_for(window._dictionary_task, timeout=2.0)
-            assert window.manuscript_view._service_dictionary is not None
+            assert window.manuscript_view._controller.provenance.service_dictionary is not None
             asked.clear()
 
             # The new address has no token of its own.
@@ -2914,7 +2914,7 @@ def test_switching_to_an_endpoint_without_a_credential_asks_it_nothing(
 
             assert window._dictionary_task is None, "a probe was started for the new address"
             assert [entry for entry in asked if entry.startswith("b.example")] == [], asked
-            assert window.manuscript_view._service_dictionary is None
+            assert window.manuscript_view._controller.provenance.service_dictionary is None
         finally:
             await client.aclose()
             window.manuscript_view._saved_payload = dict(window.manuscript_view._payload)
@@ -2985,7 +2985,7 @@ def test_a_press_probe_outranks_a_background_identity_answer_already_in_flight(
             await asyncio.sleep(0)
 
             assert view._terms_db_revision() == newer, "the older background answer won"
-            assert view._service_dictionary.revision == newer
+            assert view._controller.provenance.service_dictionary.revision == newer
         finally:
             held.set()
             await client.aclose()
@@ -3021,7 +3021,7 @@ def test_a_review_contradicting_both_revision_and_metadata_clears_the_identity(q
         view._record_live_review_dictionary({"schema_version": "2", "source_commit": "b" * 40,
                                              "term_count": 43, "revision": OTHER_REVISION})
 
-        assert view._service_dictionary is None, "an identity the review contradicted stayed installed"
+        assert view._controller.provenance.service_dictionary is None, "an identity the review contradicted stayed installed"
         assert view._live_review_dictionary is None
         assert requested, "nothing asked for a refresh"
         assert view._terms_db_revision() is None
@@ -3046,12 +3046,12 @@ def test_every_identity_reset_moves_the_statement_epoch(qapp, memory) -> None:
     try:
         # Cold start: clear_live_provenance advances both sequences even when empty.
         cold_seq = view.begin_dictionary_identity_request()
-        assert view._service_dictionary is None and view._live_review_dictionary is None
+        assert view._controller.provenance.service_dictionary is None and view._live_review_dictionary is None
         assert view.clear_live_provenance() is True
-        assert view._dictionary_request_seq > cold_seq
-        assert view._applied_dictionary_seq == view._dictionary_request_seq
+        assert view._controller.provenance.dictionary_request_seq > cold_seq
+        assert view._controller.provenance.applied_dictionary_seq == view._controller.provenance.dictionary_request_seq
         assert view.apply_dictionary_identity(identity, seq=cold_seq) is False
-        assert view._service_dictionary is None
+        assert view._controller.provenance.service_dictionary is None
 
         for reset in (
             lambda: view.set_service_dictionary(None),
@@ -3067,13 +3067,13 @@ def test_every_identity_reset_moves_the_statement_epoch(qapp, memory) -> None:
         ):
             view.set_service_dictionary(identity)
             stale_seq = view.begin_dictionary_identity_request()
-            before_applied = view._applied_dictionary_seq
+            before_applied = view._controller.provenance.applied_dictionary_seq
             reset()
-            assert view._service_dictionary is None, reset
-            assert view._applied_dictionary_seq > before_applied, ("a reset left _applied_dictionary_seq behind", reset)
-            assert view._applied_dictionary_seq == view._dictionary_request_seq, reset
+            assert view._controller.provenance.service_dictionary is None, reset
+            assert view._controller.provenance.applied_dictionary_seq > before_applied, ("a reset left _applied_dictionary_seq behind", reset)
+            assert view._controller.provenance.applied_dictionary_seq == view._controller.provenance.dictionary_request_seq, reset
             assert view.apply_dictionary_identity(identity, seq=stale_seq) is False, reset
-            assert view._service_dictionary is None, reset
+            assert view._controller.provenance.service_dictionary is None, reset
     finally:
         view.close()
 
@@ -3128,7 +3128,7 @@ def test_a_background_answer_cannot_resurrect_what_a_failed_press_cleared(
             if window._dictionary_task is not None:
                 await asyncio.wait_for(window._dictionary_task, timeout=2.0)
             view = window.manuscript_view
-            assert view._service_dictionary is not None, "fixture failed: no identity installed"
+            assert view._controller.provenance.service_dictionary is not None, "fixture failed: no identity installed"
 
             # A second background refresh, whose answer will be held.
             state["holding"] = True
@@ -3142,7 +3142,7 @@ def test_a_background_answer_cannot_resurrect_what_a_failed_press_cleared(
             # The press's own probe cannot read the dictionary.
             state["fail_press"] = True
             assert await view._controller.refresh_live_dictionary_identity() is None
-            assert view._service_dictionary is None, "fixture failed: the failed probe kept the identity"
+            assert view._controller.provenance.service_dictionary is None, "fixture failed: the failed probe kept the identity"
 
             # The older background answer arrives now.
             release.set()
@@ -3150,7 +3150,7 @@ def test_a_background_answer_cannot_resurrect_what_a_failed_press_cleared(
                 await asyncio.gather(background, return_exceptions=True)
             await asyncio.sleep(0)
 
-            assert view._service_dictionary is None, "a superseded background answer restored the identity"
+            assert view._controller.provenance.service_dictionary is None, "a superseded background answer restored the identity"
             assert view._terms_db_revision() is None
         finally:
             release.set()
@@ -3230,16 +3230,16 @@ def test_foreground_started_first_is_rejected_when_newer_background_finishes_fir
                 await asyncio.wait_for(window.status_view._task, timeout=2.0)
             if window._dictionary_task is not None:
                 await asyncio.wait_for(window._dictionary_task, timeout=2.0)
-            assert view._service_dictionary is not None
-            assert view._service_dictionary.revision == OTHER_REVISION
+            assert view._controller.provenance.service_dictionary is not None
+            assert view._controller.provenance.service_dictionary.revision == OTHER_REVISION
 
             # 3. Foreground finishes late with A: must be rejected and not reused.
             fg_release.set()
             await _settle_translation(view)
 
             assert view._controller.identity_probe_state == IDENTITY_SUPERSEDED
-            assert view._service_dictionary is not None
-            assert view._service_dictionary.revision == OTHER_REVISION
+            assert view._controller.provenance.service_dictionary is not None
+            assert view._controller.provenance.service_dictionary.revision == OTHER_REVISION
             assert view._terms_db_revision() == OTHER_REVISION
             assert translate_calls, "superseded revision A was reused"
         finally:
@@ -3329,16 +3329,16 @@ def test_background_started_first_does_not_drop_newer_foreground(
             bg_release.set()
             if background is not None:
                 await asyncio.wait_for(background, timeout=2.0)
-            assert view._service_dictionary is not None
-            assert view._service_dictionary.revision == REVISION
+            assert view._controller.provenance.service_dictionary is not None
+            assert view._controller.provenance.service_dictionary.revision == REVISION
 
             # 4. Foreground finishes second with B: must install and win.
             fg_release.set()
             await _settle_translation(view)
 
             assert view._controller.identity_probe_state == IDENTITY_FRESH
-            assert view._service_dictionary is not None
-            assert view._service_dictionary.revision == OTHER_REVISION
+            assert view._controller.provenance.service_dictionary is not None
+            assert view._controller.provenance.service_dictionary.revision == OTHER_REVISION
             assert view._terms_db_revision() == OTHER_REVISION
             assert translate_calls == [], "newer revision B was dropped instead of reusing confirmed segment"
         finally:
@@ -3396,14 +3396,14 @@ def test_cold_start_foreground_503_rejects_late_background_identity(
             await asyncio.wait_for(bg_started.wait(), timeout=2.0)
             background = window._dictionary_task
             view = window.manuscript_view
-            assert view._service_dictionary is None
+            assert view._controller.provenance.service_dictionary is None
             assert view._live_review_dictionary is None
 
             # Foreground starts second (seq=2) and hits 503 on cold start.
             state["fail_fg"] = True
             assert await view._controller.refresh_live_dictionary_identity() is None
             assert view._controller.identity_probe_state == IDENTITY_FAILED
-            assert view._service_dictionary is None
+            assert view._controller.provenance.service_dictionary is None
             assert view._live_review_dictionary is None
             assert view._terms_db_revision() is None
 
@@ -3413,7 +3413,7 @@ def test_cold_start_foreground_503_rejects_late_background_identity(
                 await asyncio.gather(background, return_exceptions=True)
             await asyncio.sleep(0)
 
-            assert view._service_dictionary is None
+            assert view._controller.provenance.service_dictionary is None
             assert view._live_review_dictionary is None
             assert view._terms_db_revision() is None
         finally:
@@ -3504,15 +3504,15 @@ def test_earlier_background_503_does_not_retire_in_flight_newer_foreground(
             bg_release.set()
             if background is not None:
                 await asyncio.wait_for(background, timeout=2.0)
-            assert view._service_dictionary is None
+            assert view._controller.provenance.service_dictionary is None
 
             # 4. Newer foreground returns B and reuses B's TM with 0 model calls.
             fg_release.set()
             await _settle_translation(view)
 
             assert view._controller.identity_probe_state == IDENTITY_FRESH
-            assert view._service_dictionary is not None
-            assert view._service_dictionary.revision == OTHER_REVISION
+            assert view._controller.provenance.service_dictionary is not None
+            assert view._controller.provenance.service_dictionary.revision == OTHER_REVISION
             assert view._terms_db_revision() == OTHER_REVISION
             assert view._payload["target"] == "甲句。乙句。"
             assert translate_calls == [], "in-flight newer foreground was retired by earlier background 503"
@@ -3597,8 +3597,8 @@ def test_foreground_waiting_on_capabilities_gets_fresh_seq_for_dictionary_and_wi
                 await asyncio.wait_for(window.status_view._task, timeout=2.0)
             if window._dictionary_task is not None:
                 await asyncio.wait_for(window._dictionary_task, timeout=2.0)
-            assert view._service_dictionary is not None
-            assert view._service_dictionary.revision == REVISION
+            assert view._controller.provenance.service_dictionary is not None
+            assert view._controller.provenance.service_dictionary.revision == REVISION
 
             # 3. Foreground resumes, fetches /v1/dictionary with a fresh seq, installs B over A.
             state["mode"] = "fg"
@@ -3606,8 +3606,8 @@ def test_foreground_waiting_on_capabilities_gets_fresh_seq_for_dictionary_and_wi
             await _settle_translation(view)
 
             assert view._controller.identity_probe_state == IDENTITY_FRESH
-            assert view._service_dictionary is not None
-            assert view._service_dictionary.revision == OTHER_REVISION
+            assert view._controller.provenance.service_dictionary is not None
+            assert view._controller.provenance.service_dictionary.revision == OTHER_REVISION
             assert view._terms_db_revision() == OTHER_REVISION
             # Both sentences sit on one source line, so their translations do too.
             assert view._payload["target"] == "甲句。 [MT:Second line.]"

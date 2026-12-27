@@ -888,30 +888,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _document_revision(self, value: int) -> None:
         self._controller.document_revision = value
 
-    # The undo steps are the controller's (document_edits.EditHistory);
-    # the view reads them for its buttons and its tests, and never edits them.
-    @property
-    def _undo_history(self) -> list:
-        return self._controller.history.undo
-
-    # The runs' handles: read by the workbench's tests to await a run, and by
-    # nothing in the view (it waits for the controller's callback instead).
-    @property
-    def _generation(self) -> int:
-        return self._controller.generation
-
-    @property
-    def _task(self):
-        return self._controller.task
-
-    @property
-    def _semantic_task(self):
-        return self._controller.semantic_task
-
-    @property
-    def _translate_task(self):
-        return self._controller.translate_task
-
     # Workspace & provenance single-source-of-truth delegators (no duplicated fields).
     @property
     def _path(self) -> Path | None:
@@ -933,18 +909,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     @property
     def _service_meta(self) -> MetaResult | None:
         return self._controller.provenance.service_meta
-
-    @property
-    def _service_dictionary(self) -> DictionaryIdentityResult | None:
-        return self._controller.provenance.service_dictionary
-
-    @property
-    def _dictionary_request_seq(self) -> int:
-        return self._controller.provenance.dictionary_request_seq
-
-    @property
-    def _applied_dictionary_seq(self) -> int:
-        return self._controller.provenance.applied_dictionary_seq
 
     @property
     def _live_review_dictionary(self) -> dict | None:
@@ -1809,18 +1773,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             views,
             bool(self._controller.structure.results),
         )
-
-    @staticmethod
-    def _issue_pair(issue: sessions.LiveIssue, pairs: list) -> int | None:
-        """The current pair whose core holds the issue (its source span, else its target span)."""
-        span, side = (issue.source_span, "source") if issue.source_span is not None else (issue.target_span, "target")
-        if span is None:
-            return None
-        for pair in pairs:
-            region = getattr(pair, side)
-            if region.core_start <= span["start"] and span["end"] <= region.core_end:
-                return pair.index
-        return None
 
     def _low_toggled(self, _open: bool) -> None:
         self._refresh_semantic()
@@ -3982,12 +3934,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """The current basis of the semantic reuse rule (``sessions.Basis``)."""
         return self._controller.basis()
 
-    def _alignments_for(self, source_core: tuple[int, int], target_core: tuple[int, int]) -> list | None:
-        """The owner's correspondence for one segment's term request
-        (``segment_records.alignment_list``): automatic stays automatic, an
-        explicit list, even empty, never becomes automatic."""
-        return self._controller.alignments_for(source_core, target_core)
-
     def _semantic_texts(self, payload: dict) -> list[dict]:
         return self._controller.semantic_texts(payload)
 
@@ -5711,17 +5657,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         of these pairs, else the pair at the caret."""
         found = self._active_memory_triple()
         return None if found is None else found[0]
-
-    @staticmethod
-    def _memory_text(text: str) -> str | None:
-        """A text the store can hold, or None where it cannot.
-
-        The store refuses a blank value and one longer than ``SOURCE_SCALARS``;
-        such a neighbour is no context it can hash, which is what None means
-        here. Passing the text anyway would raise a refused-value error, and the
-        workbench would report the memory file as broken.
-        """
-        return text if text.strip() and len(text) <= tm.SOURCE_SCALARS[1] else None
 
     def _active_segment_context(self, pair=None, *, neighbours: tuple[str | None, str | None] = (None, None)) -> ActiveSegment | None:
         """The active segment's texts and neighbours, as the memory wants them."""
