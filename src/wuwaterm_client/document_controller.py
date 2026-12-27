@@ -2,7 +2,7 @@
 
 Composes five pure-Python boundaries (no desktop toolkit and no HTTP client):
 
-* ``document.alignment_state.AlignmentState`` — immutable ``PairingSnapshot`` and alignment queries
+* ``document.alignment_state.AlignmentState`` — current segmentation and alignment queries
 * ``document.edit_store.DocumentEditStore`` — payload, revision, edit transactions, history, choices
 * ``services.provenance_service.DictionaryProvenanceService`` — single live dictionary provenance source
 * ``services.review_coordinator.ReviewCoordinator`` — term review, structure check, semantic review
@@ -188,9 +188,6 @@ class DocumentRunController:
 
     # -- alignment & document queries ---------------------------------------
 
-    def pairs_key_now(self) -> tuple[str, str, str]:
-        return self.alignment.key_for(self.edits.payload)
-
     def current_pairs(self) -> list[Any]:
         return self.alignment.current_pairs(self.edits.payload)
 
@@ -205,12 +202,6 @@ class DocumentRunController:
 
     def records(self) -> list[dict[str, Any]] | None:
         return self.edits.records(self.reviews.term_basis)
-
-    def alignments_for(self, source_core: tuple[int, int], target_core: tuple[int, int]) -> list[dict[str, Any]] | None:
-        return self.alignment.alignments_for(self.edits.payload, source_core, target_core)
-
-    def context_for(self, pair: Any) -> dict[str, str] | None:
-        return self.alignment.context_for(self.edits.payload, pair)
 
     # -- provenance delegation (single DictionaryProvenanceService) ---------
 

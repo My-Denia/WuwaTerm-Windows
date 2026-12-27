@@ -1,4 +1,4 @@
-"""Immutable pairing snapshots and paragraph-alignment state (pure Python).
+"""Paragraph-alignment state (pure Python).
 
 Owns how manuscript source/target text and explicit alignments turn into cached
 ``segmentation-v1`` / ``segmentation-v1-gaps`` segment pairs, segment keys,
@@ -7,8 +7,7 @@ HTTP dependencies.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping
 from typing import Any
 
 from .. import segment_records as sr
@@ -16,126 +15,54 @@ from .. import semantic
 from ..segmentation import (
     SEGMENT_LIMIT,
     SEGMENTATION_VERSION,
-    pair_segments,
+    Region,
+    SegmentPair,
+    STATUS_NEEDS_MANUAL_SPLIT,
+    _core,
     pair_segments_with_gaps,
 )
 
 
-
-@dataclass(frozen=True)
-class PairingSnapshot:
-    """Immutable snapshot of a manuscript's computed segment pairing."""
-
-    key: tuple[str, str, str]
-    pairs: tuple[Any, ...]
-    version: str
-    long_mode: bool
-
-    def as_list(self) -> list[Any]:
-        return list(self.pairs)
-
-
 class AlignmentState:
-    """Cached paragraph pairing and alignment queries over the active payload."""
+    """Keep the kernel result for the current source, target and explicit rows."""
 
     def __init__(self) -> None:
-        self._snapshot: PairingSnapshot | None = None
-        self._pairs_list: list[Any] = []
-
-    @staticmethod
-    def key_for(payload: Mapping[str, Any]) -> tuple[str, str, str]:
-        return (
-            payload["source"],
-            payload["target"],
-            repr(payload.get("alignments") or None),
-        )
-
-    @property
-    def pairs_key(self) -> tuple[str, str, str] | None:
-        return None if self._snapshot is None else self._snapshot.key
-
-    @pairs_key.setter
-    def pairs_key(self, value: tuple[str, str, str] | None) -> None:
-        if value is None:
-            self._snapshot = None
-            self._pairs_list = []
-        elif self._snapshot is not None:
-            self._snapshot = PairingSnapshot(
-                key=value,
-                pairs=self._snapshot.pairs,
-                version=self._snapshot.version,
-                long_mode=self._snapshot.long_mode,
-            )
-
-    @property
-    def pairs(self) -> list[Any]:
-        return self._pairs_list
-
-    @pairs.setter
-    def pairs(self, value: Sequence[Any]) -> None:
-        items = list(value)
-        self._pairs_list = items
-        if self._snapshot is not None:
-            self._snapshot = PairingSnapshot(
-                key=self._snapshot.key,
-                pairs=tuple(items),
-                version=self._snapshot.version,
-                long_mode=self._snapshot.long_mode,
-            )
-
-    @property
-    def pairs_version(self) -> str:
-        return SEGMENTATION_VERSION if self._snapshot is None else self._snapshot.version
-
-    @pairs_version.setter
-    def pairs_version(self, value: str) -> None:
-        if self._snapshot is not None:
-            self._snapshot = PairingSnapshot(
-                key=self._snapshot.key,
-                pairs=self._snapshot.pairs,
-                version=value,
-                long_mode=self._snapshot.long_mode,
-            )
+        self._key: tuple[str, str, Any] | None = None
+        self._pairs: list[Any] = []
+        self.pairs_version = SEGMENTATION_VERSION
 
     def invalidate(self) -> None:
-        self._snapshot = None
-        self._pairs_list = []
+        self._key = None
+        self._pairs = []
+        self.pairs_version = SEGMENTATION_VERSION
 
-    def snapshot(self, payload: Mapping[str, Any]) -> PairingSnapshot:
-        """Compute (or return cached) immutable ``PairingSnapshot`` for ``payload``."""
-        key = self.key_for(payload)
-        if self._snapshot is not None and self._snapshot.key == key:
-            return self._snapshot
+    def cached_pairs(self, payload: Mapping[str, Any]) -> list[Any] | None:
+        # Editing replaces alignment rows together with the texts. Comparing
+        # the current rows directly avoids formatting their full text per lookup.
+        key = payload["source"], payload["target"], payload.get("alignments") or None
+        return self._pairs if self._key == key else None
+
+    def current_pairs(self, payload: Mapping[str, Any]) -> list[Any]:
+        cached = self.cached_pairs(payload)
+        if cached is not None:
+            return cached
         source, target = payload["source"], payload["target"]
         alignments = payload.get("alignments") or None
         try:
             # Explicit alignments that leave text uncovered keep every
             # aligned region; only the gap needs a manual split (MY-496).
             pairs, version = pair_segments_with_gaps(source, target, SEGMENT_LIMIT, alignments)
-        except (ValueError, TypeError, AssertionError):
-            # Alignments the rule cannot use fall back to automatic pairing.
-            pairs, version = pair_segments(source, target, SEGMENT_LIMIT, None), SEGMENTATION_VERSION
-        self._pairs_list = list(pairs)
-        self._snapshot = PairingSnapshot(
-            key=key,
-            pairs=tuple(self._pairs_list),
-            version=version,
-            long_mode=sr.long_mode(source, target),
-        )
-        return self._snapshot
-
-    def cached_snapshot(self, payload: Mapping[str, Any]) -> PairingSnapshot | None:
-        """Return cached snapshot if it matches ``payload``; never computes."""
-        if self._snapshot is not None and self._snapshot.key == self.key_for(payload):
-            return self._snapshot
-        return None
-
-    def current_pairs(self, payload: Mapping[str, Any]) -> list[Any]:
-        self.snapshot(payload)
-        return self._pairs_list
-
-    def cached_pairs(self, payload: Mapping[str, Any]) -> list[Any] | None:
-        return self._pairs_list if self.cached_snapshot(payload) is not None else None
+        except (ValueError, TypeError):
+            if not alignments:
+                raise
+            # Never replace rejected explicit links with positional guesses.
+            src = Region(0, len(source), *_core(source, 0, len(source)))
+            tgt = Region(0, len(target), *_core(target, 0, len(target)))
+            pairs = [SegmentPair(0, STATUS_NEEDS_MANUAL_SPLIT, False, src, tgt)]
+            version = SEGMENTATION_VERSION
+        self._key = source, target, alignments
+        self._pairs, self.pairs_version = pairs, version
+        return pairs
 
     @staticmethod
     def segment_key(pair: Any, payload: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -145,21 +72,6 @@ class AlignmentState:
     @staticmethod
     def long_now(payload: Mapping[str, Any]) -> bool:
         return sr.long_mode(payload["source"], payload["target"])
-
-    @staticmethod
-    def alignments_for(
-        payload: Mapping[str, Any],
-        source_core: tuple[int, int],
-        target_core: tuple[int, int],
-    ) -> list[dict[str, Any]] | None:
-        """The owner's correspondence for one segment's term request."""
-        return sr.alignment_list(
-            payload.get("alignments"),
-            payload["source"],
-            payload["target"],
-            source_core,
-            target_core,
-        )
 
     def context_for(self, payload: Mapping[str, Any], pair: Any) -> dict[str, str] | None:
         if pair.index == 0:
