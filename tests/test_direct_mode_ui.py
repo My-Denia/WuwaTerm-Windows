@@ -1741,15 +1741,15 @@ def test_core_install_survives_settings_close_without_switching_the_running_core
         nonlocal selected
         await release.wait()
         selected = version
-        return service.state()
+        return core_updates.CoreSelection(pending=selected)
 
     monkeypatch.setattr(service, "available", available)
     monkeypatch.setattr(service, "install", install)
     monkeypatch.setattr(
-        service, "state", lambda: core_updates.CoreUpdateState("1.0.0", selected, None, (selected,))
-    )
-    monkeypatch.setattr(
-        service, "next_runtime", lambda: core_updates.RuntimeChoice(None, selected, "selected")
+        service, "state", lambda *, list_installed: core_updates.CoreUpdateState(
+            "1.0.0", core_updates.CoreSelection(pending=selected),
+            core_updates.RuntimeChoice(None, selected, "selected"), (selected,) if list_installed else (),
+        )
     )
     feed.owner = SimpleNamespace(
         manager=SimpleNamespace(running=True, handshake=SimpleNamespace(core_version="1.1.0")),
