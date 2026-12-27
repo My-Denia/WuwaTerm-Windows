@@ -2199,34 +2199,34 @@ def test_find_and_replace_bar_shortcuts_navigation_scoped_replace_and_undo(qapp)
         view.target_edit.setFocus()
         QTest.keyClick(view.target_edit, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier)
         qapp.processEvents()
-        assert view.find_bar.isVisible() and not view.find_replace_row.isVisible()
-        assert view.find_side_combo.currentData() == "target"
+        assert view.find_bar.isVisible() and not view.find_bar.find_replace_row.isVisible()
+        assert view.find_bar.find_side_combo.currentData() == "target"
 
-        view.find_query_edit.setText("camelia")
+        view.find_bar.find_query_edit.setText("camelia")
         qapp.processEvents()
-        assert view.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=3)
+        assert view.find_bar.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=3)
         assert view.target_edit.textCursor().selectedText() == "Camelia"
 
         # Enter -> next match, Shift+Enter -> previous match
-        QTest.keyClick(view.find_query_edit, Qt.Key.Key_Return)
-        assert view.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=2, total=3)
-        QTest.keyClick(view.find_query_edit, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
-        assert view.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=3)
+        QTest.keyClick(view.find_bar.find_query_edit, Qt.Key.Key_Return)
+        assert view.find_bar.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=2, total=3)
+        QTest.keyClick(view.find_bar.find_query_edit, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+        assert view.find_bar.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=3)
 
         # Ctrl+H expands Replace row; single replace updates only match #1 and supports Undo
-        QTest.keyClick(view.find_query_edit, Qt.Key.Key_H, Qt.KeyboardModifier.ControlModifier)
+        QTest.keyClick(view.find_bar.find_query_edit, Qt.Key.Key_H, Qt.KeyboardModifier.ControlModifier)
         qapp.processEvents()
-        assert view.find_replace_row.isVisible()
-        view.find_replace_edit.setText("Camellya")
-        view.find_replace_one_button.click()
+        assert view.find_bar.find_replace_row.isVisible()
+        view.find_bar.find_replace_edit.setText("Camellya")
+        view.find_bar.find_replace_one_button.click()
         qapp.processEvents()
         assert view._payload["target"] == "Para 1: 😀 Camellya.\n\nPara 2: Camelia and Camelia."
-        assert view.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=2)
+        assert view.find_bar.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=2)
 
         # Scoped segment replace replaces only segment #2's occurrences (after moving caret to segment 2)
         view.target_edit.set_raw_cursor_offset(view._payload["target"].index("Para 2"))
-        view._refresh_find_matches(preserve_current=False)
-        view.find_replace_segment_button.click()
+        view.find_bar.refresh_matches(preserve_current=False)
+        view.find_bar.find_replace_segment_button.click()
         qapp.processEvents()
         assert view._payload["target"] == "Para 1: 😀 Camellya.\n\nPara 2: Camellya and Camellya."
 
@@ -2237,7 +2237,7 @@ def test_find_and_replace_bar_shortcuts_navigation_scoped_replace_and_undo(qapp)
         assert view._payload["target"] == target
 
         # Esc closes Find bar and clears extra selections
-        QTest.keyClick(view.find_query_edit, Qt.Key.Key_Escape)
+        QTest.keyClick(view.find_bar.find_query_edit, Qt.Key.Key_Escape)
         qapp.processEvents()
         assert not view.find_bar.isVisible()
         assert view.target_edit.extraSelections() == []
@@ -2269,16 +2269,16 @@ def test_find_and_replace_scoped_second_segment_keeps_segment_and_noop_replace_d
         view.target_edit.setFocus()
         QTest.keyClick(view.target_edit, Qt.Key.Key_H, Qt.KeyboardModifier.ControlModifier)
         qapp.processEvents()
-        view.find_query_edit.setText("Camelia")
-        view.find_scope_check.setChecked(True)
+        view.find_bar.find_query_edit.setText("Camelia")
+        view.find_bar.find_scope_check.setChecked(True)
         para2_offset = target.index("Para 2")
         view.target_edit.set_raw_cursor_offset(para2_offset)
-        view._refresh_find_matches(preserve_current=False)
-        assert view.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=3)
+        view.find_bar.refresh_matches(preserve_current=False)
+        assert view.find_bar.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=3)
 
         # Identical replacement produces no edit, pushes no undo history, and does not claim undo.
-        view.find_replace_edit.setText("Camelia")
-        view.find_replace_one_button.click()
+        view.find_bar.find_replace_edit.setText("Camelia")
+        view.find_bar.find_replace_one_button.click()
         qapp.processEvents()
         assert not view._controller.can_undo()
         assert view.status_label.text() != strings.FIND_BAR_REPLACED_ONE
@@ -2286,26 +2286,26 @@ def test_find_and_replace_scoped_second_segment_keeps_segment_and_noop_replace_d
 
         # Consecutive single replacements in segment #2 stay scoped to segment #2 without touching segment #1.
         view.target_edit.set_raw_cursor_offset(para2_offset)
-        view._refresh_find_matches(preserve_current=False)
-        view.find_replace_edit.setText("Camellya")
-        view.find_replace_one_button.click()
+        view.find_bar.refresh_matches(preserve_current=False)
+        view.find_bar.find_replace_edit.setText("Camellya")
+        view.find_bar.find_replace_one_button.click()
         qapp.processEvents()
         assert view._payload["target"] == seg1_prefix + f"Para 2: Camellya, Camelia, Camelia. {'x' * 1500}"
-        assert view.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=2)
+        assert view.find_bar.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=2)
         assert [m.segment_index for m in view._search_controller.matches] == [1, 1]
 
-        view.find_replace_one_button.click()
+        view.find_bar.find_replace_one_button.click()
         qapp.processEvents()
         assert view._payload["target"] == seg1_prefix + f"Para 2: Camellya, Camellya, Camelia. {'x' * 1500}"
-        assert view.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=1)
+        assert view.find_bar.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=1)
         assert [m.segment_index for m in view._search_controller.matches] == [1]
 
         # Scoped segment replace finishes only segment #2's last match, leaving segment #1 untouched.
-        view.find_replace_segment_button.click()
+        view.find_bar.find_replace_segment_button.click()
         qapp.processEvents()
         assert view._payload["target"] == seg1_prefix + f"Para 2: Camellya, Camellya, Camellya. {'x' * 1500}"
         assert view._search_controller.matches == ()
-        assert not view.find_replace_segment_button.isEnabled()
+        assert not view.find_bar.find_replace_segment_button.isEnabled()
 
         # Undo restores match in segment #2 without jumping scope back to segment #1.
         view._undo_replace()
@@ -3376,15 +3376,15 @@ def test_unify_find_replace_and_direction_toggle_preserve_protection_semantics(q
         assert view._current_protected_segments() == {1}
 
         # Find-bar replace on machine paragraph 3 keeps it unprotected; on hand paragraph 2 keeps it protected.
-        view.find_side_combo.setCurrentIndex(view.find_side_combo.findData("target"))
-        view.find_query_edit.setText("Third")
-        view.find_replace_edit.setText("3rd")
+        view.find_bar.find_side_combo.setCurrentIndex(view.find_bar.find_side_combo.findData("target"))
+        view.find_bar.find_query_edit.setText("Third")
+        view.find_bar.find_replace_edit.setText("3rd")
         view.find_bar.refresh_matches(preserve_current=False)
         view.find_bar.replace_current()
         assert view._current_protected_segments() == {1}
 
-        view.find_query_edit.setText("HAND")
-        view.find_replace_edit.setText("EDITED")
+        view.find_bar.find_query_edit.setText("HAND")
+        view.find_bar.find_replace_edit.setText("EDITED")
         view.find_bar.refresh_matches(preserve_current=False)
         view.find_bar.replace_current()
         assert view._current_protected_segments() == {1}
