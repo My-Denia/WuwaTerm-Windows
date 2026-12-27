@@ -232,6 +232,10 @@ class TranslationMemoryPanel(QFrame):
         return self._memory
 
     @property
+    def active(self) -> ActiveSegment | None:
+        return self._active
+
+    @property
     def matches(self) -> list[tm.TmMatch]:
         return list(self._matches)
 
