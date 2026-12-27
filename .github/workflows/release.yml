@@ -120,17 +120,17 @@ jobs:
             printf 'WuwaTerm Windows %s\n\n' "$VERSION"
             printf '**未签名（UNSIGNED）**。Windows SmartScreen 可能提示风险。解压前在 PowerShell 运行 `Get-FileHash .\\%s -Algorithm SHA256`，核对同次发布的 `SHA256SUMS`。\n\n' "$zip"
             cat <<'NOTES'
-          ### 1.0.1 的变化
+          ### 1.0.2 的变化
 
-          - 草稿写入失败后会自动重试，连续三次失败会提示手动保存。只有写入成功或不再需要草稿时才解除备份警告。
-          - 长稿移动光标时，段落列表和翻译记忆减少重复扫描。未使用定向审校时，跳过无用的段落内容复制。
-          - 从 1.0.0 升级时请先保存稿件并退出，再解压到新目录。稿件格式仍为 v8，内置 Core 与本地网页仍为 1.0.0，无需重建词库。
+          - 内置 Core 和本地网页更新到 1.0.1。声骸技能描述不再作为名称提供给模型。
+          - 升级整包后，如果待试用的 Core 与内置版本相同，将直接验证内置版本。验证失败时优先回退到可用的已确认版本。
+          - 请先保存稿件并退出，再解压到新目录。稿件格式仍为 v8，无需重建词库。
 
-          ### Windows 1.0.1
+          ### Windows 1.0.2
 
-          - Failed recovery writes retry automatically. After three consecutive failures, save the manuscript manually when prompted.
-          - Navigation through long manuscripts and translation memory skips redundant scans. Targeted review no longer copies paragraph text when there are no targets.
-          - Save your work, exit 1.0.0 and extract the ZIP to a new folder. The v8 manuscript format, bundled Core and local Web 1.0.0 are unchanged. No dictionary rebuild is needed.
+          - Includes Core and local Web 1.0.1. Echo skill descriptions are no longer supplied as names.
+          - When an upgrade bundles the pending Core, verify it before promotion and fall back to the last usable confirmed version on failure.
+          - Save your work, exit and extract to a new folder. No manuscript conversion or dictionary rebuild is needed.
           NOTES
             printf '\n源码提交 `%s`\n' "$SOURCE"
           } > ../notes.md

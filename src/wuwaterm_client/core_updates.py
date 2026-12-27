@@ -716,12 +716,14 @@ def _resolve_runtime(
     selection = record if record is not None else read_selection(selection_path(app_dir))
     failed = {item.version for item in selection.failed}
     for version in (selection.pending, selection.confirmed):
-        if (
-            version is not None
-            and version not in failed
-            and version != builtin_version
-            and _runtime_usable(version, builtin, app_dir)
-        ):
+        if version is None or version in failed:
+            continue
+        if version == builtin_version:
+            bundled = _bundled_executable(install_root)
+            if bundled is None:
+                continue
+            return RuntimeChoice(bundled, version, "builtin", fallback_from)
+        if _runtime_usable(version, builtin, app_dir):
             return RuntimeChoice(
                 runtime_executable(version, app_dir), version, "selected", fallback_from
             )
@@ -740,7 +742,12 @@ def session_runtime() -> RuntimeChoice:
     if _runtime_choice is None:
         record = read_selection()
         _runtime_choice = _resolve_runtime(record=record)
-        if _runtime_choice.origin == "selected" and record.pending == _runtime_choice.version:
+        if (
+            not _isolated
+            and record.pending == _runtime_choice.version
+            and _runtime_choice.executable is not None
+            and all(item.version != record.pending for item in record.failed)
+        ):
             _trial_version = _runtime_choice.version
     return _runtime_choice
 
@@ -781,7 +788,7 @@ def trial_succeeded() -> bool:
     return True
 
 
-def trial_failed(reason: str) -> RuntimeChoice:
+def trial_failed(reason: str) -> RuntimeChoice | None:
     """Drop the failed pending trial, record why, and restore a usable runtime.
 
     The record update only touches the pending version this session actually
@@ -793,9 +800,14 @@ def trial_failed(reason: str) -> RuntimeChoice:
     """
     global _trial_version, _runtime_choice
     version = _trial_version
-    _trial_version = None
     if version is None:
         return session_runtime()
+    if _runtime_choice is not None and _runtime_choice.origin == "builtin":
+        # With no distinct fallback, a reconnect must still verify the bundle.
+        fallback = _resolve_runtime(record=dataclasses.replace(read_selection(), pending=None))
+        if fallback.version == version:
+            return None
+    _trial_version = None
 
     def reject(record: CoreSelection) -> CoreSelection:
         if record.pending != version:
@@ -816,6 +828,10 @@ def trial_failed(reason: str) -> RuntimeChoice:
         ),
         recorded=recorded,
     )
+    if _runtime_choice.version == version:
+        # The confirmed installation disappeared during the record update.
+        _trial_version = version
+        return None
     return _runtime_choice
 
 
