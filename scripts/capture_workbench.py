@@ -882,8 +882,11 @@ def _core_settings(category=None, *, bottom=False):
 
     service = SimpleNamespace(
         available=available,
-        state=lambda: core_updates.CoreUpdateState("0.29.1", "0.31.0", "0.30.0", ("0.31.0", "0.30.0")),
-        next_runtime=lambda: core_updates.RuntimeChoice(None, "0.31.0", "selected"),
+        state=lambda *, list_installed: core_updates.CoreUpdateState(
+            "0.29.1", core_updates.CoreSelection(confirmed="0.31.0", previous="0.30.0"),
+            core_updates.RuntimeChoice(None, "0.31.0", "selected"),
+            ("0.31.0", "0.30.0") if list_installed else (),
+        ),
     )
     feed.owner = SimpleNamespace(
         updates=service, manager=SimpleNamespace(running=True, handshake=SimpleNamespace(core_version="0.30.0"))
