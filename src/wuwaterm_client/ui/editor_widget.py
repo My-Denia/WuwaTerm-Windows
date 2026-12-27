@@ -69,27 +69,23 @@ def _display_map(raw: str) -> tuple[str, Sequence[int]]:
     return "".join(out), bounds
 
 
-def _utf16_position(text: str, index: int) -> int:
-    if index <= 0:
-        return 0
-    if _ASTRAL.search(text, 0, index) is None:
-        return min(index, len(text))
-    return len(text[:index].encode("utf-16-le")) // 2
+def _scalar_at(astral: list[int], position: int) -> int:
+    # The i-th astral scalar starts at UTF-16 position astral[i] + i.
+    lo, hi = 0, len(astral)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if astral[mid] + mid < position:
+            lo = mid + 1
+        else:
+            hi = mid
+    return position - lo
 
 
-def _scalar_boundary(text: str, position: int) -> int | None:
-    if position < 0:
-        return None
-    if _ASTRAL.search(text) is None:
-        return position if position <= len(text) else None
-    units = 0
-    for index, char in enumerate(text):
-        if units == position:
-            return index
-        units += 2 if ord(char) > 0xFFFF else 1
-        if units > position:
-            return None
-    return len(text) if units == position else None
+def _boundary(astral: list[int], position: int, length: int) -> int | None:
+    index = _scalar_at(astral, position)
+    if 0 <= index <= length and index + bisect.bisect_left(astral, index) == position:
+        return index
+    return None
 
 
 def _is_safe_bmp(text: str) -> bool:
@@ -281,8 +277,10 @@ class LosslessEditor(QPlainTextEdit):
         top.setPosition(top_position(self) or 0)
         top.setKeepPositionOnInsert(True)
         cursor = QTextCursor(self.document())
-        cursor.setPosition(_utf16_position(old, start))
-        cursor.setPosition(_utf16_position(old, len(old) - kept), QTextCursor.MoveMode.KeepAnchor)
+        astral = self._astral() if old == self._shown else _astral_indexes(old)
+        cursor.setPosition(start + bisect.bisect_left(astral, start))
+        end = len(old) - kept
+        cursor.setPosition(end + bisect.bisect_left(astral, end), QTextCursor.MoveMode.KeepAnchor)
         cursor.insertText(shown[start:len(shown) - kept])
         scroll_to_position(self, top.position())
 
@@ -322,7 +320,7 @@ class LosslessEditor(QPlainTextEdit):
         super().focusInEvent(event)
 
     def raw_cursor_offset(self) -> int:
-        index = _scalar_boundary(self._shown, self.textCursor().position())
+        index = self._boundary_at(self.textCursor().position())
         return self._bounds[index] if index is not None else 0
 
     # -- positions for scroll sync and navigation (cheap on long texts) ------
@@ -334,17 +332,10 @@ class LosslessEditor(QPlainTextEdit):
         return cached[1]
 
     def _scalar_index_at(self, position: int) -> int:
-        astral = self._astral()
-        if not astral:
-            return max(0, min(position, len(self._shown)))
-        low, high = 0, len(self._shown)
-        while low < high:
-            middle = (low + high + 1) // 2
-            if middle + bisect.bisect_left(astral, middle) <= position:
-                low = middle
-            else:
-                high = middle - 1
-        return low
+        return max(0, min(len(self._shown), _scalar_at(self._astral(), position)))
+
+    def _boundary_at(self, position: int) -> int | None:
+        return _boundary(self._astral(), position, len(self._shown))
 
     def _position_of(self, index: int) -> int:
         index = max(0, min(index, len(self._shown)))
@@ -369,7 +360,7 @@ class LosslessEditor(QPlainTextEdit):
         offset = max(0, min(offset, len(self._raw)))
         index = max(0, bisect.bisect_right(self._bounds, offset) - 1)
         cursor = self.textCursor()
-        cursor.setPosition(_utf16_position(self._shown, index))
+        cursor.setPosition(self._position_of(index))
         self.setTextCursor(cursor)
 
     def _finalize_pending(self) -> None:
@@ -401,16 +392,16 @@ class LosslessEditor(QPlainTextEdit):
         cursor = self.textCursor()
         if not cursor.hasSelection():
             return ""
-        start = _scalar_boundary(self._shown, cursor.selectionStart())
-        end = _scalar_boundary(self._shown, cursor.selectionEnd())
+        start = self._boundary_at(cursor.selectionStart())
+        end = self._boundary_at(cursor.selectionEnd())
         if start is None or end is None:
             return cursor.selectedText()
         return self._raw[self._bounds[start]:self._bounds[end]]
 
     def createMimeDataFromSelection(self) -> QMimeData:  # noqa: N802
         cursor = self.textCursor()
-        start = _scalar_boundary(self._shown, cursor.selectionStart())
-        end = _scalar_boundary(self._shown, cursor.selectionEnd())
+        start = self._boundary_at(cursor.selectionStart())
+        end = self._boundary_at(cursor.selectionEnd())
         if start is None or end is None:
             return super().createMimeDataFromSelection()
         data = QMimeData()
@@ -642,8 +633,8 @@ class LosslessEditor(QPlainTextEdit):
                         return
         new = self.toPlainText()
         if self._pending is not None and self._pending_range is not None:
-            left = _scalar_boundary(old, self._pending_range[0])
-            right = _scalar_boundary(old, self._pending_range[1])
+            left = self._boundary_at(self._pending_range[0])
+            right = self._boundary_at(self._pending_range[1])
             inserted_shown, _ = _display_map(self._pending)
             preliminary = old == new and (
                 position > self._pending_range[1] or position + removed < self._pending_range[0]
@@ -670,10 +661,11 @@ class LosslessEditor(QPlainTextEdit):
                     return
         if old == new:
             return
-        start = _scalar_boundary(old, position)
-        end = _scalar_boundary(old, position + removed)
-        new_start = _scalar_boundary(new, position)
-        new_end = _scalar_boundary(new, position + added)
+        start = self._boundary_at(position)
+        end = self._boundary_at(position + removed)
+        astral = _astral_indexes(new)
+        new_start = _boundary(astral, position, len(new))
+        new_end = _boundary(astral, position + added, len(new))
         valid = (
             start is not None
             and end is not None
@@ -722,6 +714,7 @@ class LosslessEditor(QPlainTextEdit):
                 self.last_edit_view = self._pending_view
                 self.last_edit_hand = self._pending_hand
                 self._raw, self._shown, self._bounds = raw, shown, bounds
+                self._astral_cache = (shown, astral)
                 self._safe_bmp = isinstance(bounds, range) and _is_safe_bmp(raw)
                 self._pending_hand = False
                 self.rawChanged.emit()
@@ -729,7 +722,7 @@ class LosslessEditor(QPlainTextEdit):
         saved_view = dict(self._pending_view) if self._pending_view is not None else None
         if saved_view is None:
             cur = self.textCursor()
-            doc_limit = _utf16_position(old, len(old))
+            doc_limit = self._position_of(len(old))
             cur_pos = cur.position()
             if cur_pos >= position + added:
                 restored_pos = max(0, min(cur_pos - added + removed, doc_limit))
@@ -784,15 +777,15 @@ class LosslessEditor(QPlainTextEdit):
             or self._raw[start:end] != value
         ):
             return False
-        try:
-            left, right = self._bounds.index(start), self._bounds.index(end)
-        except ValueError:
+        left = bisect.bisect_left(self._bounds, start)
+        right = bisect.bisect_left(self._bounds, end)
+        if self._bounds[left] != start or self._bounds[right] != end:
             return False
         cursor = self.textCursor()
-        cursor.setPosition(_utf16_position(self._shown, right))
+        cursor.setPosition(self._position_of(right))
         if move_cursor:
             self.setTextCursor(cursor)
-        cursor.setPosition(_utf16_position(self._shown, left), QTextCursor.MoveMode.KeepAnchor)
+        cursor.setPosition(self._position_of(left), QTextCursor.MoveMode.KeepAnchor)
         if move_cursor:
             self.setTextCursor(cursor)
         selection = QTextEdit.ExtraSelection()

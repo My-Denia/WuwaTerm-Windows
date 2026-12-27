@@ -143,3 +143,19 @@ def test_fast_bmp_typing_backspace_and_fallback_stay_exact(qapp) -> None:
     assert fired == [] and editor.last_edit is None
     sel.insertText("hello")
     assert fired == [] and editor.last_edit is None
+
+
+def test_mixed_line_ends_and_adjacent_astral_characters_keep_exact_selection(qapp):
+    editor = LosslessEditor()
+    for raw in ("壹\r\n🐉🐉今汐", "🐉甲\r\n乙🐉今汐", "今汐"):
+        editor.set_raw_text(raw, keep_view=True)
+        shown = raw.replace("\r\n", "\n")
+        valid = {len(shown[:i].encode("utf-16-le")) // 2: i for i in range(len(shown) + 1)}
+        for pos in range(max(valid) + 2):
+            assert editor._boundary_at(pos) == valid.get(pos)
+        start = raw.index("今汐")
+        assert editor.select_raw_span({"start": start, "end": start + 2, "text": "今汐"})
+        assert editor.selected_raw_text() == editor.createMimeDataFromSelection().text() == "今汐"
+        if "\r" in raw:
+            split = raw.index("\n")
+            assert not editor.select_raw_span({"start": split, "end": split + 1, "text": "\n"})
