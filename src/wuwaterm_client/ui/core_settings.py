@@ -200,8 +200,8 @@ class CoreSettings(QFrame):
     def refresh(self) -> None:
         self._choice = choice = core_updates.session_runtime()
         self._show_live_version()
-        state = self.service.state()
-        upcoming = self.service.next_runtime()
+        state = self.service.state(list_installed=bool(self.actions.versions))
+        upcoming = state.upcoming
         self._next_version = upcoming.version
         self._builtin_version = state.builtin_version
         self.builtin.setText(state.builtin_version or strings.STATUS_UNKNOWN_VALUE)
@@ -250,15 +250,15 @@ class CoreSettings(QFrame):
             control.setVisible(managed and self.versions.count() > 0)
         self.versions.setEnabled(managed and not busy)
         self._enable_install()
-        self.rollback.setVisible(managed and state.previous_version is not None)
+        self.rollback.setVisible(managed and state.selection.previous is not None)
         self.rollback.setText(
-            strings.CORE_ROLLBACK.format(version=state.previous_version)
+            strings.CORE_ROLLBACK.format(version=state.selection.previous)
         )
         self.restore.setVisible(
             managed
             and (
-                state.selected_version is not None
-                or state.pending_version is not None
+                state.selection.confirmed is not None
+                or state.selection.pending is not None
             )
         )
         self.rollback.setEnabled(managed and not busy)

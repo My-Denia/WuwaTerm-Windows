@@ -257,9 +257,9 @@ def test_install_only_schedules_a_pending_version(tmp_path, make_windows_core_re
         fetch=lambda url: release.files[url.rsplit("/", 1)[-1]],
     )
     state = asyncio.run(service.install("1.2.3"))
-    assert state.selected_version is None
-    assert state.pending_version == "1.2.3"
-    assert state.installed_versions == ("1.2.3",)
+    assert state.confirmed is None
+    assert state.pending == "1.2.3"
+    assert service.state(list_installed=True).installed_versions == ("1.2.3",)
 
 
 def _broken_update(*args, **kwargs):
@@ -320,8 +320,8 @@ def test_rollback_requires_the_executable_and_its_identity(tmp_path):
 
     _write_identity(directory, "1.1.0")
     state = service.rollback()
-    assert state.pending_version == "1.1.0"
-    assert state.selected_version == "1.2.3"
+    assert state.pending == "1.1.0"
+    assert state.confirmed == "1.2.3"
     assert core_updates.read_selection(path).previous == "1.1.0"
 
 
@@ -451,7 +451,7 @@ def test_reuse_compares_installed_manifest_to_release(tmp_path, make_windows_cor
     asyncio.run(service.install("1.2.3"))
     service.restore_builtin()
     fetched.clear()
-    assert asyncio.run(service.install("1.2.3")).pending_version == "1.2.3"
+    assert asyncio.run(service.install("1.2.3")).pending == "1.2.3"
     assert fetched == ["release-manifest.json"]
     before = service.restore_builtin()
     manifest = core_updates.runtime_executable("1.2.3", app).parent / core_updates.INNER_MANIFEST_NAME
@@ -460,5 +460,18 @@ def test_reuse_compares_installed_manifest_to_release(tmp_path, make_windows_cor
     manifest.write_text(json.dumps(stale), encoding="utf-8")
     with pytest.raises(core_updates.CoreUpdateError, match="manifest differs"):
         asyncio.run(service.install("1.2.3"))
-    assert service.state() == before
+    assert service.selection() == before
     assert fetched == ["release-manifest.json"] * 2
+
+
+def test_settings_use_one_selection_even_when_another_instance_changes_it(tmp_path, monkeypatch):
+    _frozen(monkeypatch, tmp_path)
+    _runtime(tmp_path / "local", "1.2.3")
+    chosen = core_updates.CoreSelection(pending="1.2.3")
+    reads = iter((chosen, core_updates.CoreSelection()))
+    monkeypatch.setattr(core_updates, "read_selection", lambda path: next(reads))
+    monkeypatch.setattr(core_updates, "installed_versions", lambda path: pytest.fail("no release list open"))
+    state = core_updates.CoreUpdateService().state(list_installed=False)
+    assert state.selection == chosen
+    assert state.upcoming.version == chosen.pending
+    assert state.upcoming.origin == "selected"

@@ -223,10 +223,9 @@ class CoreUpdateState:
     """One read-only snapshot for the settings page."""
 
     builtin_version: str | None
-    selected_version: str | None
-    previous_version: str | None
+    selection: CoreSelection
+    upcoming: RuntimeChoice
     installed_versions: tuple[str, ...]
-    pending_version: str | None = None
 
 
 def _version_key(version: str) -> tuple[int, ...]:
@@ -698,9 +697,11 @@ def _runtime_usable(version: str, builtin: CoreIdentity, app_dir: Path | None) -
 
 
 def _resolve_runtime(
+    *,
+    record: CoreSelection,
+    builtin: CoreIdentity | None = None,
     app_dir: Path | None = None,
     install_root: Path | None = None,
-    record: CoreSelection | None = None,
     fallback_from: str | None = None,
 ) -> RuntimeChoice:
     override = os.environ.get(CORE_EXECUTABLE_ENV, "").strip()
@@ -708,15 +709,15 @@ def _resolve_runtime(
         return RuntimeChoice(Path(override), None, "external", fallback_from)
     if not getattr(sys, "frozen", False):
         return RuntimeChoice(None, None, "source", fallback_from)
-    builtin = read_identity(builtin_runtime_dir(install_root))
+    if builtin is None:
+        builtin = read_identity(builtin_runtime_dir(install_root))
     builtin_version = builtin.version if builtin is not None else None
     if _isolated or builtin is None:
         return RuntimeChoice(
             _bundled_executable(install_root), builtin_version, "builtin", fallback_from
         )
-    selection = record if record is not None else read_selection(selection_path(app_dir))
-    failed = {item.version for item in selection.failed}
-    for version in (selection.pending, selection.confirmed):
+    failed = {item.version for item in record.failed}
+    for version in (record.pending, record.confirmed):
         if version is None or version in failed:
             continue
         if version == builtin_version:
@@ -920,20 +921,17 @@ class CoreUpdateService:
     def selection(self) -> CoreSelection:
         return read_selection(self._selection_path())
 
-    def state(self) -> CoreUpdateState:
+    def state(self, *, list_installed: bool) -> CoreUpdateState:
+        """Display the next start and rollback controls from the same selection."""
         builtin = self._builtin_identity()
         selection = self.selection()
         return CoreUpdateState(
-            builtin_version=builtin.version if builtin is not None else None,
-            selected_version=selection.confirmed,
-            previous_version=selection.previous,
-            installed_versions=installed_versions(self._app_dir),
-            pending_version=selection.pending,
+            builtin_version=builtin.version if builtin else None,
+            selection=selection,
+            upcoming=_resolve_runtime(app_dir=self._app_dir, install_root=self._install_root,
+                                      record=selection, builtin=builtin),
+            installed_versions=installed_versions(self._app_dir) if list_installed else (),
         )
-
-    def next_runtime(self) -> RuntimeChoice:
-        """The runtime the NEXT start would use, without pinning this one."""
-        return _resolve_runtime(self._app_dir, self._install_root)
 
     async def available(self) -> tuple[CoreVersion, ...]:
         """Ask GitHub for stable Core releases; the caller starts this."""
@@ -959,7 +957,7 @@ class CoreUpdateService:
             raise CoreUpdateError("the Core does not speak this client's API")
         return release
 
-    async def install(self, version: str) -> CoreUpdateState:
+    async def install(self, version: str) -> CoreSelection:
         """Verify, stage and schedule ``version``; the running session keeps its choice.
 
         Only ``pending`` changes: the confirmed runtime stays until the next
@@ -1000,10 +998,9 @@ class CoreUpdateService:
             pending = None if version == record.confirmed else version
             return dataclasses.replace(record, pending=pending, failed=failed)
 
-        _update_selection(schedule, self._selection_path())
-        return self.state()
+        return _update_selection(schedule, self._selection_path())
 
-    def restore_builtin(self) -> CoreUpdateState:
+    def restore_builtin(self) -> CoreSelection:
         """Select the runtime shipped with the GUI; downloaded versions stay."""
 
         def restore(record: CoreSelection) -> CoreSelection:
@@ -1018,10 +1015,9 @@ class CoreUpdateService:
                 pending=None,
             )
 
-        _update_selection(restore, self._selection_path())
-        return self.state()
+        return _update_selection(restore, self._selection_path())
 
-    def rollback(self) -> CoreUpdateState:
+    def rollback(self) -> CoreSelection:
         """Schedule the previous version for a cold-start trial.
 
         The target is checked with the same rules a start uses - executable,
@@ -1052,4 +1048,4 @@ class CoreUpdateService:
             # Never claim a rollback that did not happen: a failed target
             # leaves the record exactly as it was.
             raise CoreUpdateError("the previous Core version is not usable any more")
-        return self.state()
+        return updated
