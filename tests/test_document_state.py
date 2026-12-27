@@ -1,6 +1,7 @@
 """The translation state both clients write, against their shared examples."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -37,18 +38,18 @@ def test_state_is_written_and_read_back(case):
     d = played(SCENARIOS[case["name"]])
     inferred = case.get("inferred", False)
     for draft, expected in ((True, case["state"]), (False, case.get("file", case["state"]))):
-        assert dumps(encode(d, inferred, draft=draft)) == expected
-        back, flag = decode(json.loads(expected), d.source, d.target)
+        assert dumps(encode(replace(d, inferred=inferred), draft=draft)) == expected
+        back = decode(json.loads(expected), d.source, d.target)
         consistent(back)
-        assert flag == inferred
-        assert dumps(encode(back, flag, draft=draft)) == expected
+        assert back.inferred == inferred
+        assert dumps(encode(back, draft=draft)) == expected
         was, now = plan(d), plan(back)
         assert (now.pending, now.done, now.notices) == (was.pending, was.done, was.notices)
         if not draft:
-            autosaved = encode(back, flag)
+            autosaved = encode(back)
             assert dumps(autosaved) == case.get("reopened", expected)
-            again = decode(autosaved, d.source, d.target)[0]
-            assert dumps(encode(again, flag, draft=False)) == expected
+            again = decode(autosaved, d.source, d.target)
+            assert dumps(encode(again, draft=False)) == expected
             assert_no_deleted_text(json.loads(expected), d)
 
 
@@ -65,11 +66,11 @@ def test_v1_state_clears_owner_baselines_and_never_auto_replaces():
     v2 = encode(Document.seed(source, target, [
         dict(start=0, end=2, left=0, right=2, drafted=True),
         dict(start=4, end=6, left=4, right=6, drafted=True),
-    ]), False, draft=False)
+    ]), draft=False)
     assert v2["version"] == VERSION == 2
     v1 = {**v2, "version": 1}
-    back, inferred = decode(v1, source, target)
-    assert not inferred
+    back = decode(v1, source, target)
+    assert not back.inferred
     consistent(back)
     assert all(owner.baseline is None for part in back.src for owner in part.owners)
     assert all(owner.unit.baseline is not None for part in back.src for owner in part.owners)
@@ -79,8 +80,8 @@ def test_v1_state_clears_owner_baselines_and_never_auto_replaces():
     assert found.pending == []
     assert [n.kind for n in found.notices] == ["rewrite"]
     # Saving upgrades to version 2 with null owner baselines, so reopening stays safe.
-    upgraded = encode(back, False, draft=False)
+    upgraded = encode(back, draft=False)
     assert upgraded["version"] == 2
-    again, _ = decode(upgraded, source, target)
+    again = decode(upgraded, source, target)
     assert all(owner.baseline is None for part in again.src for owner in part.owners)
     assert plan(edit(again, "source", 1, 1, "新")).pending == []

@@ -75,7 +75,7 @@ def _run_encoded(run):
     return cached
 
 
-def encode(doc: Document, inferred: bool = False, *, draft: bool = True) -> dict:
+def encode(doc: Document, *, draft: bool = True) -> dict:
     if doc.typed:
         doc = _settled(doc)  # only this session knows how it was written
     changed = set()
@@ -224,7 +224,7 @@ def encode(doc: Document, inferred: bool = False, *, draft: bool = True) -> dict
         listed.append(i if mine == w else [i, hs, ht, hb])
     return {
         "version": VERSION,
-        "flags": _UNCERTAIN * doc.uncertain | _BY_LINE * doc.by_line | _INFERRED * inferred,
+        "flags": _UNCERTAIN * doc.uncertain | _BY_LINE * doc.by_line | _INFERRED * doc.inferred,
         "source": source,
         "target": target,
         "attrs": attrs,
@@ -285,8 +285,8 @@ def _list(value):
     return value
 
 
-def decode(state, source: str, target: str) -> tuple[Document, bool] | None:
-    """The Document and whether its pairing was still unsaid, or None."""
+def decode(state, source: str, target: str) -> Document | None:
+    """Restore the document including its pairing status, or return None."""
     try:
         version = _count(state["version"])
         if version not in (1, VERSION):
@@ -356,7 +356,7 @@ def decode(state, source: str, target: str) -> tuple[Document, bool] | None:
                    for key in ("removed_source", "removed_target")]
         doc = Document(source, target, Parts.of(pieces(state["source"], source)),
                        Parts.of(pieces(state["target"], target)),
-                       bool(flags & _UNCERTAIN), bool(flags & _BY_LINE), *cut)
+                       bool(flags & _UNCERTAIN), bool(flags & _BY_LINE), *cut, inferred=bool(flags & _INFERRED))
     except (KeyError, TypeError, ValueError, IndexError):
         return None
-    return doc, bool(flags & _INFERRED)
+    return doc

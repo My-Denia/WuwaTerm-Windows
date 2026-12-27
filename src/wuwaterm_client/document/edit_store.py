@@ -13,7 +13,7 @@ import re
 import time
 from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import accumulate
 from typing import Any
 
@@ -201,7 +201,7 @@ def ownership_of(value: Mapping[str, Any], entries: list[dict] | None = None) ->
         doc = Document.reopen(value["source"], value["target"], value.get("alignments"), confirmed)
     except ValueError:
         doc = Document.reopen(value["source"], value["target"], None, confirmed)
-    return open_protection(doc, entries)
+    return open_protection(replace(doc, inferred=value.get("alignments") is None and bool(doc.target.strip())), entries)
 
 
 _BREAK = re.compile(r"(\r\n|\r|\n)")
@@ -358,8 +358,6 @@ class DocumentEditStore:
         ] | None = None
         self.protecting: Callable[[], bool] = lambda: False
         self.ownership: Document = ownership_of(self._payload)
-        # The pairing was inferred from paragraphs and no press has said so yet.
-        self.inferred = False
         self.history = EditHistory()
         self.document_revision = 0
         self.alignment_invalidations: list[dict[str, Any]] = []
@@ -381,23 +379,20 @@ class DocumentEditStore:
     def payload(self, value: dict[str, Any]) -> None:
         if (self.ownership.source, self.ownership.target) != (value["source"], value["target"]):
             self.ownership = ownership_of(value)
-            self.inferred = value["alignments"] is None and bool(value["target"].strip())
         self._payload = value
 
-    def open_document(self, value: dict[str, Any], read: tuple[Document, bool] | None = None) -> None:
+    def open_document(self, value: dict[str, Any], read: Document | None = None) -> None:
         """Install text, ownership and protection together, even for identical manuscripts."""
         entries = restore_paragraph_protection(value.get("paragraph_protection"), value["target"])
         if entries:
             value["paragraph_protection"] = entries
         else:
             value.pop("paragraph_protection", None)
-        if read is not None and (read[0].source, read[0].target) == (value["source"], value["target"]):
-            doc, inferred = read
-            self.ownership = open_protection(doc, entries, stated=True)
+        if read is not None and (read.source, read.target) == (value["source"], value["target"]):
+            self.ownership = open_protection(read, entries, stated=True)
         else:
             self.ownership = ownership_of(value, entries)
-            inferred = value["alignments"] is None and bool(value["target"].strip())
-        self._payload, self.inferred, self.landing = value, inferred, None
+        self._payload, self.landing = value, None
         self.document_revision += 1
         self._memory = None
 
@@ -423,7 +418,18 @@ class DocumentEditStore:
             landing = replace_pair(landing, a, b, start, end, inserted, human=True)
         return landing
 
-    def incoming_target(self, text: str, *, pasted: bool) -> Document | None:
+    def replace_side(self, side: str, text: str, *, pasted: bool = False) -> EditOutcome:
+        """File and clipboard replacements use the same transaction as typing, never join it."""
+        if text == self.payload[side]:
+            return EditOutcome()
+        self._typing = None
+        if side == "target":
+            self.landing = self._incoming_target(text, pasted=pasted)
+        outcome = self.edit_text(side, text)
+        self._typing = None
+        return outcome
+
+    def _incoming_target(self, text: str, *, pasted: bool) -> Document | None:
         """Only infer new pairs if there is no prior translation to follow."""
         held = self.ownership
         if held.target.strip():
@@ -436,7 +442,7 @@ class DocumentEditStore:
             changed = _edited(held, "target", text)
             return stand(changed, lambda line, _: KEEP if line.stood is not None else False)
         if not pasted:
-            return open_protection(Document.reopen(held.source, text), [])
+            return open_protection(replace(Document.reopen(held.source, text), inferred=bool(text.strip())), [])
         src, tgt = _paired(held.source, text)
         if not src or len(src) != len(tgt):
             return None
@@ -446,7 +452,24 @@ class DocumentEditStore:
             left = x + len(seg) - len(seg.lstrip())
             right = x + len(seg.rstrip())
             units.append(dict(start=a, end=b, left=left, right=right, human=True))
-        return Document.seed(held.source, text, units)
+        return replace(Document.seed(held.source, text, units), inferred=True)
+
+    def proposed_count(self) -> int:
+        """Only offer bulk confirmation for an intact, ordered set of existing pairs."""
+        doc = self.ownership
+        if not doc.inferred or doc.uncertain or self.payload.get("alignments"):
+            return 0
+        src, tgt = _paired(doc.source, doc.target)
+        if len(src) < 2 or len(src) != len(tgt):
+            return 0
+        actual = translations_of(doc, [_core(doc.source, *span) for span in src])
+        return len(src) if actual == [_core(doc.target, *span) for span in tgt] else 0
+
+    def confirm_order(self, shown: Document) -> bool:
+        if shown is not self.ownership or not self.proposed_count():
+            return False
+        self.answer(replace(shown, inferred=False))
+        return True
 
     def automatic(self) -> Document:
         """Ownership once the person drops a hand alignment for paragraph
@@ -470,6 +493,7 @@ class DocumentEditStore:
         if result is held:
             return held
         protecting = self.protecting()
+        result = replace(result, inferred=True)
         return same_protection(held, result, protecting) if needs_protection(held, protecting) else result
 
     def _land(self, draft: Mapping[str, Any]) -> bool:
@@ -577,6 +601,8 @@ class DocumentEditStore:
         """Take ``paired``, what the person said goes with what, as a step of its own."""
         serial = self._record_step(self.draft_snapshot(), None)
         self.ownership, self._typing, self._composition = paired, None, None
+        self.landing = None
+        self.document_revision += 1
         return serial
 
     def _cached_memory_entries(self) -> list[_MemoryEntry]:

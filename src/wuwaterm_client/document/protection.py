@@ -140,7 +140,7 @@ def listed_protection(
     ordered = sorted(entries, key=lambda e: e["origin"] == "confirmed")
     left_ids = {id(e) for e in ordered[:over]}
     left = [e for e in entries if id(e) in left_ids]
-    lines = target_lines(reopened[0])
+    lines = target_lines(reopened)
     held = _held_by(left, target, lines)
     machine_dropped = [line for line, entry in zip(lines, held) if entry is not None and line.by == "machine"]
     return [e for e in entries if id(e) not in left_ids], written_by_hand(state, machine_dropped)

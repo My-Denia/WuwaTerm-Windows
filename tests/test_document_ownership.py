@@ -68,7 +68,7 @@ def played(case):
             missing = e.get("missing")
             d = plan(d, missing=missing and (missing["start"], missing["count"])).document
         elif op == "save":
-            d = decode(encode(d, True, draft=False), d.source, d.target)[0]
+            d = decode(encode(d, draft=False), d.source, d.target)
         elif op == "edit":
             d = edit(d, e["changes"])
         elif op == "replace":
@@ -206,9 +206,9 @@ def test_target_lines_contract(case):
             if step.get("without_state"):
                 doc = Document.reopen(doc.source, doc.target)
             else:
-                reloaded = decode(encode(doc, True, draft=False), doc.source, doc.target)
+                reloaded = decode(encode(doc, draft=False), doc.source, doc.target)
                 assert reloaded is not None
-                doc = reloaded[0]
+                doc = reloaded
             doc = open_protection(doc, entries, stated=not step.get("without_state"))
         else:
             undo.append((doc, direction))
