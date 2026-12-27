@@ -297,7 +297,7 @@ class TranslationRunner:
         planned = plan(self._edits.ownership, missing=missing)
         if planned.document is self._edits.ownership:
             return
-        self._answered = self._edits.answer(planned.document), [n for n in planned.notices if n.kind in ("manual", "counted")]
+        self._answered = self._edits.answer(replace(planned.document, inferred=False)), [n for n in planned.notices if n.kind in ("manual", "counted")]
         self.start_translation()
 
     def _plan(self, _run: Translation | None = None):
@@ -684,10 +684,9 @@ class TranslationRunner:
         look = plan(self._edits.ownership)
         answered, paired = self._answered if self._answered[0] == self._edits.history.top_serial() else (None, [])
         once = [*paired, *(n for n in look.notices if n.kind in ("manual", "counted", "kept"))]
-        if self._edits.inferred and look.pending:
+        if self._edits.ownership.inferred and look.pending:
             # A reopened or imported translation: say which of it is taken as done.
             once = [n for n in once if n.kind != "kept"] + kept_notices(self._edits.payload["source"], look)
-            self._edits.inferred = False
         tm_reused = 0
         tm_revision: str | None = None
         tm_game_version: str | None = None

@@ -3045,7 +3045,7 @@ def _open_seeded(view: ManuscriptView, tmp_path: Path, source: str, target: str,
         "source": source,
         "target": target,
         "direction": "en",
-        "translation_state": encode(Document.seed(source, target, units), False, draft=False),
+        "translation_state": encode(Document.seed(source, target, units), draft=False),
     }
     path.write_text(serialize_workfile(payload), encoding="utf-8")
     assert view.open_path(path)
@@ -3299,7 +3299,7 @@ def test_v8_reopen_and_recovery_keep_confirmed_protection_and_resave(qapp, tmp_p
         "target": tgt,
         "direction": "en",
         "paragraph_protection": [entry],
-        "translation_state": encode(doc, False, draft=False),
+        "translation_state": encode(doc, draft=False),
     }
     path = tmp_path / "confirmed.v8.json"
     path.write_text(serialize_workfile(payload), encoding="utf-8")
@@ -3798,3 +3798,39 @@ def test_opening_sparse_long_manuscript_remaps_selected_segment_and_roundtrips(q
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
+
+
+def test_pasted_pairing_status_is_part_of_undo_and_redo(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QPushButton
+
+    view = ManuscriptView(ApiClient(None))
+    try:
+        view._replace_document(dict(empty_workfile(), source="A\n\nB", direction="en"), None)
+        edits = view._controller.edits
+        assert view._replace_side("target", "乙\n\n甲", pasted=True)
+        assert edits.ownership.inferred
+        view._undo_replace()
+        assert not edits.ownership.inferred
+        view._redo_edit()
+        assert edits.ownership.inferred
+        shown = edits.ownership
+        assert edits.proposed_count() == 2
+        path = tmp_path / "pairing.json"
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(path), ""))
+        assert view.save_document()
+        assert not view.document_dirty
+        view._ask_missing()
+        view.missing_banner.findChild(QPushButton, "primaryButton").click()
+        assert view.document_dirty
+        assert not edits.ownership.inferred
+        assert not edits.confirm_order(shown)
+        view._undo_replace()
+        assert edits.ownership.inferred
+        view._redo_edit()
+        assert not edits.ownership.inferred
+        assert view.save_document()
+        assert view.open_path(path)
+        assert not edits.ownership.inferred
+        assert not edits.confirm_order(shown)
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)

@@ -370,6 +370,8 @@ class Document:
     # Another translation was written over all of the last one, and the source is
     # the same since. Never stored.
     renewed: bool = False
+    # Whether paragraph correspondence is still a proposal. Travels with undo and v8.
+    inferred: bool = False
 
     def __post_init__(self):
         for name in ("src", "tgt"):

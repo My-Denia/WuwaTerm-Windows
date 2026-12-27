@@ -297,7 +297,7 @@ def test_confirm_button_stores_and_protects_only_caret_paragraph_in_short_and_al
     path = tmp_path / "short.v8.json"
     payload = {
         **empty_workfile(), "source": source, "target": target, "direction": "en",
-        "translation_state": encode(Document.seed(source, target, units), False, draft=False),
+        "translation_state": encode(Document.seed(source, target, units), draft=False),
     }
     path.write_text(ms.serialize_workfile(payload), encoding="utf-8")
 
@@ -425,7 +425,7 @@ def test_confirm_button_protects_single_paragraph_in_long_draft_and_hits_tm_reus
     path = tmp_path / "long.v8.json"
     path.write_text(ms.serialize_workfile({
         **empty_workfile(), "source": source, "target": target, "direction": "en",
-        "translation_state": encode(Document.seed(source, target, units), False, draft=False),
+        "translation_state": encode(Document.seed(source, target, units), draft=False),
     }), encoding="utf-8")
 
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
@@ -3641,7 +3641,6 @@ def test_confirm_uses_ownership_pairing_across_splits_mismatches_and_single_newl
         wf.update(source=doc.source, target=doc.target, direction="en")
         view._replace_document(wf, None)
         view._controller.edits.ownership = doc
-        view._controller.edits.inferred = False
 
     def prot_indices(view: ManuscriptView) -> list[int]:
         return [
@@ -3724,7 +3723,6 @@ def test_large_document_adopt_lands_in_place_and_context_matches_before_and_afte
         wf.update(source=doc.source, target=doc.target, direction="en")
         view._replace_document(wf, None)
         view._controller.edits.ownership = doc
-        view._controller.edits.inferred = False
         view.source_edit.set_raw_cursor_offset(src.index(paras[60]) + 5)
         view._caret_side = "source"
         view._follow_caret()
@@ -3752,7 +3750,6 @@ def test_large_document_adopt_lands_in_place_and_context_matches_before_and_afte
         wf2.update(source=doc2.source, target=doc2.target, direction="en")
         view._replace_document(wf2, None)
         view._controller.edits.ownership = doc2
-        view._controller.edits.inferred = False
         off501 = src2.index(paras2[501]) + 2
         before = view._controller.active_memory_context("source", off501)
         view._check_memory_reuse()
@@ -3777,7 +3774,6 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
             wf, None, editor_state_provider=lambda: None, on_direction_changed=lambda _d: None
         )
         st.ownership = doc
-        st.inferred = False
         return st
 
     if case == "1a":
@@ -3843,7 +3839,6 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
             wf.update(source=doc.source, target=doc.target, direction="en")
             view._replace_document(wf, None)
             view._controller.edits.ownership = doc
-            view._controller.edits.inferred = False
             view.source_edit.set_raw_cursor_offset(1)
             view._caret_side = "source"
             view._follow_caret()
@@ -3909,7 +3904,6 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
             wf.update(source=doc.source, target=doc.target, direction="en")
             view._replace_document(wf, None)
             view._controller.edits.ownership = doc
-            view._controller.edits.inferred = False
             view.source_edit.set_raw_cursor_offset(1)
             view._caret_side = "source"
             view._follow_caret()
@@ -3976,7 +3970,7 @@ def test_realign_over_interleaved_translation_and_auto_align_preserve_ownership(
     try:
         wf = empty_workfile()
         wf.update(source=source, target=target, direction="en")
-        view._set_payload(wf, read=(machine_doc(), False))
+        view._set_payload(wf, read=machine_doc())
 
         # Confirm paragraph 1 (乙 -> B.) first so its lock must stay untouched.
         sc = view.source_edit.textCursor()
@@ -4044,7 +4038,7 @@ def test_realign_over_interleaved_translation_and_auto_align_preserve_ownership(
         ]
         wf2 = empty_workfile()
         wf2.update(source=source, target=target, direction="en", alignments=aligns)
-        view._set_payload(wf2, read=(machine_doc(), False))
+        view._set_payload(wf2, read=machine_doc())
         tc = view.target_edit.textCursor()
         tc.setPosition(0)
         tc.setPosition(len("A1.\nA2.\nA3.\n\n"), QTextCursor.MoveMode.KeepAnchor)
