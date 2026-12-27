@@ -736,8 +736,8 @@ def test_the_termbase_module_imports_no_network_credential_or_manuscript_code() 
     assert not imported & _NETWORK_AND_SECRET_MODULES, imported & _NETWORK_AND_SECRET_MODULES
     local = {name.lstrip(".") for name in imported if name.startswith(".")}
     assert not local & _FORBIDDEN_LOCAL_MODULES, local
-    # The one local import is the path of the per-user folder, loaded only to name the default file.
-    assert local <= {"config"}
+    assert local <= {"config", "file_io"}
+    assert _imported_modules(SRC / "file_io.py") <= {"os", "pathlib", "tempfile", "contextlib"}
 
 
 def test_only_the_termbase_screens_import_the_termbase() -> None:

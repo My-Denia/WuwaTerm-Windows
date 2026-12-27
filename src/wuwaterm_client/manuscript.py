@@ -39,12 +39,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import re
-import tempfile
 from bisect import bisect_right
 from collections.abc import Mapping
 from pathlib import Path
+from .file_io import atomic_write_bytes
 from typing import Any, NotRequired, TypedDict
 
 from .segmentation import WHITESPACE, _paragraph_ranges
@@ -1714,17 +1713,4 @@ def load_workfile(path: str | Path) -> dict[str, Any]:
 def save_workfile(path: str | Path, payload: Mapping[str, Any]) -> None:
     """Flush a validated workfile, then replace the destination in one step."""
     content = serialize_workfile(payload).encode("utf-8")
-    destination = Path(path)
-    fd, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent)
-    try:
-        with os.fdopen(fd, "wb") as file:
-            file.write(content)
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(temporary, destination)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
-        raise
+    atomic_write_bytes(Path(path), content)
