@@ -2400,13 +2400,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _select_cores(self, pair) -> None:
         """Select the pair's source and target cores in the editors."""
-        source, target = self._payload["source"], self._payload["target"]
+        self._select_ranges((pair.source.core_start, pair.source.core_end), (pair.target.core_start, pair.target.core_end))
+
+    def _select_ranges(self, source: tuple[int, int], target: tuple[int, int]) -> None:
         with self.scroll_sync.suspended():
-            for editor, text, region in ((self.source_edit, source, pair.source),
-                                         (self.target_edit, target, pair.target)):
-                if region.core_end > region.core_start:
-                    editor.select_raw_span({"start": region.core_start, "end": region.core_end,
-                                            "text": text[region.core_start:region.core_end]})
+            for editor, (start, end) in ((self.source_edit, source), (self.target_edit, target)):
+                if end > start:
+                    editor.select_raw_span(dict(start=start, end=end, text=self._payload[editor.side][start:end]))
                 else:
                     editor.setExtraSelections([])
 
@@ -3947,14 +3947,25 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if short is None:
             shown = self._asked_of
             edits = self._controller.edits
-            if not self._busy() and (count := edits.proposed_count()):
+            if not self._busy() and (pairs := edits.proposed_pairs()):
+                def locate(number: int) -> None:
+                    if number and shown is edits.ownership and not self._busy() and self._input_ready():
+                        self._select_ranges(*pairs[number - 1])
+
+                position = ChevronSpinBox(self)
+                position.setAccessibleName(strings.MANUSCRIPT_COMPARE_ORDER)
+                position.setSpecialValueText(strings.MANUSCRIPT_COMPARE_ORDER)
+                position.setRange(0, len(pairs))
+                position.setKeyboardTracking(False)
+                position.valueChanged.connect(locate)
+
                 def confirm() -> None:
                     if self._input_ready() and not self._busy() and edits.confirm_order(shown):
                         self.missing_banner.clear()
                         self._finish(EditOutcome(committed=True), editors=False)
 
                 self.missing_banner.show_message(
-                    strings.MANUSCRIPT_CHECK_ORDER.format(count=count), SEVERITY_INFO,
+                    strings.MANUSCRIPT_CHECK_ORDER.format(count=len(pairs)), SEVERITY_INFO, fields=(position,),
                     primary=True, actions=((strings.MANUSCRIPT_CONFIRM_ORDER, confirm),))
                 return False
             self.missing_banner.clear()
