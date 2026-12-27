@@ -25,7 +25,7 @@ import time
 from itertools import islice
 
 from ..segmentation import WHITESPACE
-from .ownership import Document, Owner, Parts, Unit, _changed, _keys, _pieces, _recover, _settled
+from .ownership import Document, Owner, Parts, Unit, _changed, _keys, _pieces, _settled, restore_cuts
 
 VERSION = 2
 _INK = re.compile(f"[^{''.join(map(re.escape, sorted(WHITESPACE)))}]")
@@ -80,8 +80,6 @@ def encode(doc: Document, *, draft: bool = True) -> dict:
         doc = _settled(doc)  # only this session knows how it was written
     changed = set()
     if not draft:
-        # What planning would recognise again must not be lost with its text.
-        doc = _recover(_recover(doc, "source"), "target")
         changed = {k for _, _, keys in _changed(doc, _keys(doc.tgt)) for k in keys}
     attrs, attr_ids = [[0]], {((), False, False): 0}
     owners, owner_ids = [], {}
@@ -359,4 +357,4 @@ def decode(state, source: str, target: str) -> Document | None:
                        bool(flags & _UNCERTAIN), bool(flags & _BY_LINE), *cut, inferred=bool(flags & _INFERRED))
     except (KeyError, TypeError, ValueError, IndexError):
         return None
-    return doc
+    return restore_cuts(restore_cuts(doc, "source"), "target")
