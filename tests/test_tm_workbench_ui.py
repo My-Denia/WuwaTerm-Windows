@@ -691,6 +691,7 @@ def test_the_reuse_check_classifies_the_segments_it_can_read(qapp, memory) -> No
         assert classes[1] is None
         assert [item.status for item in (classes[0], classes[2])] == ["exact_fresh", "exact_fresh"]
         assert classes[2].match.entry.target_text == "丙句。"
+        assert classes[2].index == 2
     finally:
         view.close()
 

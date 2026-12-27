@@ -50,7 +50,7 @@ import re
 import sqlite3
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -1878,3 +1878,37 @@ def _sqlite_guard():
         yield
     except sqlite3.Error as exc:
         raise TmError("tm_store_error", type(exc).__name__) from None
+
+def memory_neighbour(text: str | None) -> tuple[str | None, bool]:
+    """Keep an unhashable neighbour distinct from a missing one."""
+    if not text or not text.strip():
+        return None, False
+    return (None, True) if len(text) > SOURCE_SCALARS[1] else (text, False)
+
+
+def classify_manuscript(
+    memory: TranslationMemory, sources: Sequence[str], direction: str,
+    terms_rev: str | None, game_ver: str | None,
+) -> list[TmSegmentClassification | None]:
+    """Batch readable segments with their original neighbours, even across skipped rows."""
+    context = [(None, False), *(memory_neighbour(text) for text in sources), (None, False)]
+    items = []
+    positions = []
+    for index, text in enumerate(sources):
+        if context[index + 1][0] is None:
+            continue
+        prev, prev_unknown = context[index]
+        following, next_unknown = context[index + 2]
+        items.append({
+            "source": text, "prev_source": prev, "next_source": following,
+            "prev_unhashable": prev_unknown, "next_unhashable": next_unknown,
+        })
+        positions.append(index)
+    result: list[TmSegmentClassification | None] = [None] * len(sources)
+    if items:
+        matches = memory.classify_segments_for_tm(
+            items, direction, current_terms_db_revision=terms_rev, current_game_version=game_ver,
+        )
+        for pos, item in zip(positions, matches, strict=True):
+            result[pos] = item if item.index == pos else replace(item, index=pos)
+    return result

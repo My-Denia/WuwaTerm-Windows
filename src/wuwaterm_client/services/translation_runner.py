@@ -407,53 +407,7 @@ class TranslationRunner:
         memory = self.translation_memory
         assert memory is not None
 
-        def readable(text: str) -> bool:
-            return bool(text.strip()) and len(text) <= tm.SOURCE_SCALARS[1]
-
-        def neighbour(index: int) -> tuple[str | None, bool]:
-            if not 0 <= index < len(sources):
-                return None, False
-            text = sources[index]
-            if not text.strip():
-                return None, False
-            if len(text) > tm.SOURCE_SCALARS[1]:
-                return None, True
-            return text, False
-
-        classes: list[tm.TmSegmentClassification | None] = [None] * len(sources)
-        run: list[int] = []
-
-        def flush() -> None:
-            if not run:
-                return
-            items = []
-            for index in run:
-                prev_src, prev_unhashable = neighbour(index - 1)
-                next_src, next_unhashable = neighbour(index + 1)
-                items.append({
-                    "source": sources[index],
-                    "prev_source": prev_src,
-                    "next_source": next_src,
-                    "prev_unhashable": prev_unhashable,
-                    "next_unhashable": next_unhashable,
-                })
-            found = memory.classify_segments_for_tm(
-                items,
-                direction,
-                current_terms_db_revision=terms_rev,
-                current_game_version=game_ver,
-            )
-            for index, item in zip(run, found):
-                classes[index] = item
-            run.clear()
-
-        for position, text in enumerate(sources):
-            if readable(text):
-                run.append(position)
-            else:
-                flush()
-        flush()
-        return classes
+        return tm.classify_manuscript(memory, sources, direction, terms_rev, game_ver)
 
     def _adopt_from_memory(
         self, matches: Sequence[tuple[int, int, str]], rows: list[dict[str, Any]] | None,
