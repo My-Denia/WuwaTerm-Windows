@@ -75,7 +75,6 @@ from ..services.translation_runner import blank as _blank
 from ..services.review_coordinator import (
     DOCUMENT_REVIEW_LIMIT as _DOCUMENT_REVIEW_LIMIT,
     offset_span as _offset,
-    project_layer2_rows as _project_layer2_rows,
 )
 from ..services.workspace_io import (
     COMPATIBLE_COPY_V5,
@@ -378,7 +377,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # whether the pairing last rendered had anything to send.
         self._l1_rows: list[tuple[int, dict]] = []
         self._l1_sendable = False
-        self._l1_views: list = []
         # Subtitle QA is session-only: the selected preset is never written to
         # the manuscript, and the last report is just this render's result.
         self._subtitle_qa_preset: str | None = None
@@ -1024,7 +1022,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             # may describe text that is gone, so the list empties now and the
             # results still valid come back with the pairing.
             self._derived_timer.start()
-            self._l1_views = []
             if self._l1_rows or self.l1_list.count():
                 self._l1_rows = []
                 self.l1_list.clear()
@@ -1043,7 +1040,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         lines: list[str] = []
         items, batches, skipped = controller.reviews.structure_plan()
         views = controller.reviews.structure_views(pairs)
-        self._l1_views = views
         summary = l1.summary(views)
         sendable = len(items) - len(skipped)
         if running:
@@ -1655,7 +1651,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self._refreshing_lists:
             return
         current = self._current_issue()
-        listed, covered = self._layer2_rows()
+        listed, covered = self._controller.reviews.visible_issues()
         open_low = self.low_toggle.isChecked()
         hide_handled = self.hide_handled
         handled = [
@@ -1735,25 +1731,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._render_semantic_progress()
         self._render_layer_overview()
         self._semantic_refresh_seq += 1
-
-    def _layer2_rows(self) -> tuple[list[sessions.LiveIssue], int]:
-        """The semantic issues Layer 2 lists, and how many it leaves out because
-        a Layer 1 finding of the same segment already describes the same break
-        (ADR 0022 "Layer 1 wins an overlap"). Only an unhandled issue is left
-        out; decisions and the saved manuscript are untouched."""
-        issues = self._session.issues()
-        if not issues or not self._controller.reviews.structure.results:
-            return list(issues), 0
-        pairs = self._cached_pairs()
-        views = self._controller.reviews.structure_views(pairs) if pairs is not None else self._l1_views
-        pairs = pairs if pairs is not None else self._controller.alignment.pairs
-        return _project_layer2_rows(
-            issues,
-            self._issue_state,
-            pairs,
-            views,
-            bool(self._controller.reviews.structure.results),
-        )
 
     def _review_filter_changed(self, _open: bool) -> None:
         self._refresh_semantic()
@@ -3399,7 +3376,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             parts.append(strings.MANUSCRIPT_ALIGNMENTS_TARGET_EMPTIED.format(count=outcome.emptied_targets))
         if not parts:
             return ""
-        recheck = self._records_with_input_change(self._payload["alignments"])
+        recheck = self._controller.alignment.records_with_input_change(self._payload, self._payload["alignments"])
         if recheck:
             parts.append(strings.MANUSCRIPT_TERM_RECHECK_COUNT.format(count=recheck))
         return "".join(parts)
@@ -3792,7 +3769,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _use_auto_alignment(self) -> None:
         if self._payload["alignments"] is None or not self._input_ready():
             return
-        recheck = self._records_with_input_change(None)
+        recheck = self._controller.alignment.records_with_input_change(self._payload, None)
         value = self._draft_snapshot()
         value["alignments"] = None
         edits = self._controller.edits
@@ -3806,15 +3783,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         else:
             self.status_label.setText(strings.MANUSCRIPT_AUTO_ALIGN_SET)
         self._update_controls()
-
-    def _records_with_input_change(self, alignments: list | None) -> int:
-        """How many segment term results a change to ``alignments`` sends back
-        for a re-check: their request's alignment input would differ."""
-        payload = {**self._payload, "alignments": alignments}
-        return sum(1 for record in self._payload.get("segments") or () if record["result"] is not None
-                   and sr.alignment_input(alignments, payload["source"], payload["target"],
-                                          (record["source_start"], record["source_end"]),
-                                          (record["target_start"], record["target_end"])) != record["alignment_input"])
 
     def _show_segment_term_report(self) -> None:
         """Long manuscripts: one display report from every segment record whose
@@ -6655,7 +6623,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._records()
             restored = (self._payload.get("progress") or {}).get("current")
             self._segment_cursor = restored if isinstance(restored, int) else None
-        self._l1_views = []
         self._session_snapshots = []
         # Clearing the runs above listed the outgoing manuscript's segments,
         # and an open caches the new pairing, so no refresh would follow: a

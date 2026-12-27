@@ -160,29 +160,6 @@ def issue_pair_index(issue: sessions.LiveIssue, pairs: Sequence[Any]) -> int | N
     return None
 
 
-def project_layer2_rows(
-    issues: Sequence[sessions.LiveIssue],
-    issue_state_fn: Callable[[sessions.LiveIssue], str],
-    pairs: Sequence[Any],
-    views: Sequence[structure.View],
-    has_structure_results: bool,
-) -> tuple[list[sessions.LiveIssue], int]:
-    """Filter semantic issues already covered by deterministic structure findings."""
-    if not issues or not has_structure_results:
-        return list(issues), 0
-    listed: list[sessions.LiveIssue] = []
-    covered = 0
-    for issue in issues:
-        if issue_state_fn(issue) in sessions.UNHANDLED:
-            index = issue_pair_index(issue, pairs)
-            view = views[index] if index is not None and index < len(views) else None
-            if structure.covered_by(issue.issue["category"], issue.source_span, issue.target_span, view):
-                covered += 1
-                continue
-        listed.append(issue)
-    return listed, covered
-
-
 class ReviewCoordinator:
     """Coordinates document term review, segmented term/semantic review, and Layer 1 checks."""
 
@@ -951,6 +928,23 @@ class ReviewCoordinator:
     def structure_plan(self) -> tuple[list[Any], list[dict[str, Any]], list[str]]:
         payload = self._edits.payload
         return structure.plan(self._alignment.current_pairs(payload), payload["source"], payload["target"])
+
+    def visible_issues(self) -> tuple[list[sessions.LiveIssue], int]:
+        """Only a structure result for the current pair can cover an open issue."""
+        issues = self.session.issues()
+        pairs = self._alignment.cached_pairs(self._edits.payload)
+        if not issues or not pairs or not self.structure.results:
+            return list(issues), 0
+        views = self.structure_views(pairs)
+        listed = []
+        for issue in issues:
+            if self.issue_state(issue) in sessions.UNHANDLED:
+                index = issue_pair_index(issue, pairs)
+                view = views[index] if index is not None and index < len(views) else None
+                if structure.covered_by(issue.issue["category"], issue.source_span, issue.target_span, view):
+                    continue
+            listed.append(issue)
+        return listed, len(issues) - len(listed)
 
     def structure_views(self, pairs: Sequence[Any] | None = None) -> list[structure.View]:
         payload = self._edits.payload
