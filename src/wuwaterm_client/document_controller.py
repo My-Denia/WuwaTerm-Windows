@@ -23,6 +23,7 @@ from . import structured_formats as sf
 from . import targeted_review as tr
 from . import translation_memory as tm
 from .document.alignment_state import AlignmentState
+from .document.ownership import Document
 from .document.edit_store import DocumentEditStore
 from .document_edits import AlignmentRemap, CommandOutcome, EditOutcome, HistoryOutcome
 from .errors import ERROR_CORE_START_FAILED, message_for
@@ -99,12 +100,13 @@ class WorkbenchHost(Protocol):
     def precedents_selected(self) -> bool: ...
     def selected_segment(self) -> Any: ...
     def render_structure(self) -> None: ...
-    def apply_target_write(
+    def apply_target_edits(
         self,
-        changed: str,
-        edit: tuple[Any, ...],
+        document: Document,
+        edits: list[tuple[Any, ...]],
         *,
-        remap: AlignmentRemap | None = None,
+        remap: AlignmentRemap,
+        join: int | None = None,
     ) -> bool: ...
 
 

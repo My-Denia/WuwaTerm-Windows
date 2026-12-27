@@ -38,6 +38,8 @@ from ..document_edits import (
     draft_of,
     merge_draft,
     narrow_splice,
+    paragraph_separator,
+    remap_for_target_fill,
     remap_splice,
     remap_for_free_edit,
     restore_draft_into,
@@ -58,6 +60,7 @@ from ..segmentation import (
     STATUS_READY,
     STATUS_UNPAIRED_TARGET,
     STATUS_UNTRANSLATED,
+    WHITESPACE,
     Region,
     SegmentPair,
     _core,
@@ -344,9 +347,6 @@ class DocumentEditStore:
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._alignment = alignment
-        self.join_translation: int | None = None
-        # The ownership a program write brings with it, taken by the next commit.
-        self.landing: Document | None = None
         self._session = session
         self._editor_state_provider = editor_state_provider
         self._on_direction_changed = on_direction_changed
@@ -392,40 +392,48 @@ class DocumentEditStore:
             self.ownership = open_protection(read, entries, stated=True)
         else:
             self.ownership = ownership_of(value, entries)
-        self._payload, self.landing = value, None
+        self._payload = value
         self.document_revision += 1
         self._memory = None
 
     def adoption(
-        self, raw_target: str, current: str, edits: Sequence[tuple[Any, ...]],
-        fills: Sequence[tuple[int, int, str, int, int]],
-    ) -> Document:
-        """Ownership once translations a person chose from memory are written.
-
-        ``fills`` are ``(start, end, text, source_start, source_end)`` over
-        ``raw_target`` and ``edits`` the writes made for them, last first;
-        ``current`` is the text they produce.
+        self, fills: Sequence[tuple[int, int, str, int, int]],
+    ) -> tuple[Document, list[tuple[str, int, int, int]], AlignmentRemap]:
+        """Use each chosen source range once for both ownership and alignment.
+        At a shared insertion point source order decides, never target spelling.
+        Return edits last first in the original coordinates for review records.
         """
-        landing = self.ownership
-        if landing.target != raw_target:
-            landing = Document.reopen(landing.source, raw_target)
-        ordered = sorted(fills, key=lambda item: (item[0], item[1], item[3], item[4]))
-        pieces, shift = [], 0
-        for fill, (_, start, end, length) in zip(ordered, reversed(list(edits))):
-            pieces.append((fill[3], fill[4], start, end, current[start + shift:start + shift + length]))
-            shift += length - (end - start)
-        for a, b, start, end, inserted in reversed(pieces):
-            landing = replace_pair(landing, a, b, start, end, inserted, human=True)
-        return landing
+        doc = self.ownership
+        rows = self.payload["alignments"]
+        separator = "" if rows else paragraph_separator(doc.source)
+        invalidated, emptied, edits = [], [], []
+        shift = 0
+        for start, end, text, a, b in sorted(fills, key=lambda item: (item[0], item[1], item[3], item[4])):
+            x, y = start + shift, end + shift
+            left = separator if x == y and x and doc.target[x - 1] not in WHITESPACE else ""
+            right = separator if x == y and x < len(doc.target) and doc.target[x] not in WHITESPACE else ""
+            inserted = left + text + right
+            doc = replace_pair(doc, *_core(doc.source, a, b), x, y, inserted, human=True)
+            if x == y:
+                first = x + len(left)
+                remap = remap_for_target_fill(rows, doc.source, doc.target, a, b, x, first, first + len(text), len(inserted))
+            else:
+                remap = remap_splice(rows, "target", doc.source, doc.target, x, y, len(inserted))
+            rows = remap.alignments
+            invalidated.extend(remap.invalidated)
+            emptied.extend(remap.emptied_targets)
+            edits.append(("target", start, end, len(inserted)))
+            shift += len(inserted) - (end - start)
+        edits.reverse()
+        return doc, edits, AlignmentRemap(rows, tuple(invalidated), tuple(emptied))
 
     def replace_side(self, side: str, text: str, *, pasted: bool = False) -> EditOutcome:
         """File and clipboard replacements use the same transaction as typing, never join it."""
         if text == self.payload[side]:
             return EditOutcome()
         self._typing = None
-        if side == "target":
-            self.landing = self._incoming_target(text, pasted=pasted)
-        outcome = self.edit_text(side, text)
+        landing = self._incoming_target(text, pasted=pasted) if side == "target" else None
+        outcome = self.edit_text(side, text, landing=landing)
         self._typing = None
         return outcome
 
@@ -496,20 +504,10 @@ class DocumentEditStore:
         result = replace(result, inferred=True)
         return same_protection(held, result, protecting) if needs_protection(held, protecting) else result
 
-    def _land(self, draft: Mapping[str, Any]) -> bool:
-        """Take the pending ownership when it is over exactly these texts."""
-        landing, self.landing = self.landing, None
-        if landing is None or (landing.source, landing.target) != (draft["source"], draft["target"]):
-            return False
-        self.ownership = landing
-        return True
-
     def _follow_edit(
         self, before: Mapping[str, Any], after: Mapping[str, Any], edits: list[tuple[Any, ...]] | None,
         *, preserve_origin: bool = False, hand: bool = False,
     ) -> None:
-        if self._land(after):
-            return
         held = self.ownership
         if (held.source, held.target) != (before["source"], before["target"]):
             held = ownership_of(before)
@@ -601,7 +599,6 @@ class DocumentEditStore:
         """Take ``paired``, what the person said goes with what, as a step of its own."""
         serial = self._record_step(self.draft_snapshot(), None)
         self.ownership, self._typing, self._composition = paired, None, None
-        self.landing = None
         self.document_revision += 1
         return serial
 
@@ -747,6 +744,7 @@ class DocumentEditStore:
         *,
         preserve_origin: bool = False,
         hand: bool = False,
+        landing: Document | None = None,
     ) -> EditOutcome:
         self.restore_draft(merged)
         self.document_revision += 1
@@ -755,7 +753,10 @@ class DocumentEditStore:
             cleared = bool(self._on_direction_changed())
         elif edits is not None or before["source"] != merged["source"] or before["target"] != merged["target"]:
             self._apply_text_edits(before, merged, edits, exempt)
-        self._follow_edit(before, merged, edits, preserve_origin=preserve_origin, hand=hand)
+        if landing is None:
+            self._follow_edit(before, merged, edits, preserve_origin=preserve_origin, hand=hand)
+        else:
+            self.ownership = landing
         if reset:
             self.alignment_invalidations = []
         else:
@@ -786,18 +787,25 @@ class DocumentEditStore:
         remap: AlignmentRemap | None = None,
         alignment_reset: bool = False,
         preserve_origin: bool = False,
+        landing: Document | None = None,
+        join: int | None = None,
     ) -> EditOutcome:
         before = self.draft_snapshot()
         merged = merge_draft(before, value)
-        if merged == before:
-            self._land(before)  # the same text written again can still change who owns it
+        if landing is not None and (landing.source, landing.target) != (merged["source"], merged["target"]):
+            return EditOutcome()
+        same_text = merged == before
+        if same_text and (landing is None or landing is self.ownership):
             return EditOutcome()
         self._typing = None
         self._composition = None
         # Consecutive checked segments form one undo step until a person edits.
-        serial = self.join_translation
-        if serial is None or serial != self.history.top_serial():
+        if join is None or join != self.history.top_serial():
             self._record_step(before, view_state)
+        if same_text and landing is not None:
+            self.ownership = landing
+            self.document_revision += 1
+            return EditOutcome(committed=True)
         return self._commit_edit(
             before,
             merged,
@@ -806,7 +814,7 @@ class DocumentEditStore:
             remap,
             alignment_reset or before["direction"] != merged["direction"],
             self.alignment_invalidations,
-            preserve_origin=preserve_origin,
+            preserve_origin=preserve_origin, landing=landing,
         )
 
     def edit_text(
@@ -816,6 +824,7 @@ class DocumentEditStore:
         *,
         edit: tuple[int, int, int] | None = None,
         composing: bool = False,
+        landing: Document | None = None,
         hand: bool = False,
         view_state: dict[str, Any] | None = None,
         exempt: sessions.LiveIssue | None = None,
@@ -882,12 +891,12 @@ class DocumentEditStore:
             span = _compose(span, *(edit if edit is not None else (start, old_end, new_length)))
             first, base_end, length = span
             added = text[first:first + length]
-            self.landing = (owned if origin[side][first:base_end] == added
+            landing = (owned if origin[side][first:base_end] == added
                             else edit_ownership(owned, side, first, base_end, added, hand=True))
             self._composition = (side, origin, list(base_invalidations), owned, span) if composing else None
         edits = [(side, *edit)] if edit is not None else [(side, start, old_end, new_length)]
         merged = merge_draft(before, value)
-        return self._commit_edit(before, merged, edits, exempt, remap, False, base_invalidations, hand=hand)
+        return self._commit_edit(before, merged, edits, exempt, remap, False, base_invalidations, hand=hand, landing=landing)
 
     def end_composition(self) -> None:
         """The input method closed; what comes next is a new step."""
@@ -944,7 +953,6 @@ class DocumentEditStore:
         later = sr.parts_of(self.payload)
         self.restore_draft(entry.value)
         self.document_revision += 1
-        self.landing = None
         self.ownership = entry.ownership or ownership_of(entry.value)
         self.alignment_invalidations = [copy.deepcopy(item) for item in entry.invalidations]
         if "segments" in self.payload:

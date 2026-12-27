@@ -35,7 +35,7 @@ from __future__ import annotations
 import re
 from functools import lru_cache
 from bisect import bisect_left, bisect_right
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from itertools import chain, groupby, islice, takewhile
@@ -537,7 +537,7 @@ def _beside(pieces, gap=""):
     return None
 
 
-def _match(text, parts, spans, cuts, insertions=()):
+def _match(text, parts, spans, cuts, insertions):
     """Give each of ``spans`` that reads as a cut line the owners that line had.
     Only a span without owners takes them, or one that has just arrived
     (``insertions``)."""
@@ -565,32 +565,37 @@ def _lines_reading(text, value):
         at = text.find(value, at + 1)
 
 
-def _recover(doc, side):
-    """Match whole lines in document order, retaining unowned runs inside a cut
-    line, and recover the originally written spelling after a
-    character-at-a-time cut: the pass a plan makes over a whole side."""
+def _cut_line(record, side, missing):
+    """Keep the identity of one intact unit deleted in stages, not its last character."""
+    value, parts = record
+    if parts and len(parts[0].owners) == 1:
+        key, = parts[0].owners
+        line = getattr(key, side)
+        if (key in missing and value != line and value in line and not _NEWLINE.search(line)
+                and all(p.original and not p.mixed and p.owners == (key,) for p in parts)):
+            return line, _pieces(line, (key,), True)
+    return record
+
+
+def restore_cuts(doc, side):
+    """Old local drafts could still hold a fragment after its line was retyped."""
     name = "src" if side == "source" else "tgt"
-    text, parts = getattr(doc, side), getattr(doc, name)
-    other = doc.tgt if name == "src" else doc.src
-    if not any(run.loose for run in parts.runs):
+    parts = getattr(doc, name)
+    records = doc.removed_src if name == "src" else doc.removed_tgt
+    if not records or not any(run.loose for run in parts.runs):
         return doc
-    cuts = _Cuts(doc, side)
-    kept = cuts.count  # what follows is rebuilt each time, never remembered
-    seen = set(_keys(parts))
-    known = {(value, key) for value, pieces in cuts.held.values()
-             for owners in _owner_lists(pieces) for key in owners}
-    spelled = []
-    for owners in _owner_lists(other):
-        for key in owners:
-            if key not in seen:
-                seen.add(key)
-                value = getattr(key, side)
-                if (value, key) not in known:
-                    spelled.append((value, _pieces(value, (key,), True)))
-    cuts.add(spelled)
-    patches = _match(text, parts, _rows(text), cuts)
-    saved = tuple(record for number, record in cuts.held.items() if number < kept)
-    return replace(doc, **{name: _bind(parts, patches), cuts.name: saved})
+    missing = _keys(doc.tgt if name == "src" else doc.src) - _keys(parts)
+    lines = [_cut_line(record, side, missing) for record in records]
+    if lines == list(records):
+        return doc
+    text = getattr(doc, side)
+    possible = {line[0] for line, old in zip(lines, records) if line is not old}
+    cuts = _Cuts(replace(doc, **{"removed_" + name: lines}), side)
+    spans = [span for span in _rows(text) if text[slice(*span)] in possible]
+    unique = Counter(text[slice(*span)] for span in spans)
+    spans = [(a, b) for a, b in spans if unique[text[a:b]] == len(cuts.numbers.get(text[a:b], ())) == 1]
+    patches = _match(text, parts, spans, cuts, ())
+    return replace(doc, **{name: _bind(parts, patches), cuts.name: tuple(cuts.held.values())}) if patches else doc
 
 
 def edit(doc, side, start=None, end=None, text=None, *, hand=False, whole=False):
@@ -845,7 +850,8 @@ def _splice(doc, cuts, side, start, end, text, rewrite=""):
         if whole or vanished:
             group = _cut(_cut(original, a + lo)[1], hi - lo)[0]
             if any(p.owners if whole else not vanished.isdisjoint(p.owners) for p in group):
-                records.append((old[a + lo:a + hi], tuple(group)))
+                record = old[a + lo:a + hi], tuple(group)
+                records.append(_cut_line(record, side, vanished) if whole else record)
     text, parts = old[:start] + text + old[end:], left + tuple(combined) + right
     new = replace(doc, **{side: text, name: parts})
     # Give cut lines back to lines that read as they did: those touched here,
@@ -1670,7 +1676,7 @@ def _spacing(before, text):
 
 def replace_pair(doc: Document, a, b, x, y, text, refs=(), human=False) -> Document:
     """Write ``text`` over the translation [x, y) as the new pair of source [a, b)."""
-    lead, text = _spacing(doc.target[max(x - 1, 0):x], text)
+    lead, text = ("", text) if human else _spacing(doc.target[max(x - 1, 0):x], text)
     first, second = _pair(doc.source[a:b], text, refs=refs, human=human, drafted=not human)
     return keeping(doc, replace(doc, src=_bind(doc.src, [(a, b, first)]),
                                 target=doc.target[:x] + lead + text + doc.target[y:],
@@ -1851,8 +1857,6 @@ def _plan(doc, exact, missing):
             start = notices.pop().first
         notices.append(Notice(kind, start, bisect_left(breaks, max(a, b - 1)) + 1))
 
-    for side in ("source", "target"):
-        doc = _recover(doc, side)
     changed = _changed(doc, _keys(doc.tgt))
     replaced = _replaceable(doc, changed)
     blocks, targets, manual, idle = _blocks(doc, warn, replaced)

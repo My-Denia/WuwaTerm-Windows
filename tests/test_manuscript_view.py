@@ -3169,10 +3169,10 @@ def test_only_an_explicit_whole_document_retranslation_clears_protection(qapp) -
     view = ManuscriptView(ApiClient(None))
     install(view, "S0", "P0\n\nP1", paragraph_protection=[_protection(0, "P0")])
     assert view._current_protected_segments() == {0}
-    view._controller.edits.landing = Document.seed(
+    landing = Document.seed(
         "S0", "Whole new text", [dict(start=0, end=2, left=0, right=len("Whole new text"), drafted=True)]
     )
-    view._apply_edit({**view._draft_snapshot(), "target": "Whole new text"})
+    view._apply_edit({**view._draft_snapshot(), "target": "Whole new text"}, landing=landing)
     assert view._current_protected_segments() == set()
     assert paragraph_protection_of(view._controller.edits.ownership, view._workspace.structured) == []
     view._undo_replace()
