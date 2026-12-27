@@ -7113,9 +7113,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._controller.translator.take_translation(segments)
 
     def _replace_side(self, side: str, text: str, *, pasted: bool = False) -> bool:
-        """Replace one whole side as a single undoable edit. A translation that
-        arrives whole pairs by paragraphs, as on reopening; a pasted one is the
-        person's."""
+        """Replace one whole side as a single undoable edit. Follow existing lines when replacing a translation."""
         editor = self.target_edit if side == "target" else self.source_edit
         if not editor.can_display(text):
             self.status_label.setText(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
@@ -7131,7 +7129,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         value["alignments"] = remap.alignments
         if side == "target":
             edits = self._controller.edits
-            edits.landing = edits.pasted(text) if pasted else edits.imported(text)
+            edits.landing = edits.incoming_target(text, pasted=pasted)
             edits.inferred = True
         self._apply_edit(value, remap=remap)
         self._capture_tm_promote_baselines()
