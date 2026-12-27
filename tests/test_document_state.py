@@ -37,6 +37,9 @@ def assert_no_deleted_text(state, document):
 def test_state_is_written_and_read_back(case):
     d = played(SCENARIOS[case["name"]])
     inferred = case.get("inferred", False)
+    if "legacy" in case:
+        old = decode(json.loads(case["legacy"]), d.source, d.target)
+        assert dumps(encode(old)) == case["state"]
     for draft, expected in ((True, case["state"]), (False, case.get("file", case["state"]))):
         assert dumps(encode(replace(d, inferred=inferred), draft=draft)) == expected
         back = decode(json.loads(expected), d.source, d.target)
