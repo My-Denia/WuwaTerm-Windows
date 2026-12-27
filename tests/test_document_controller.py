@@ -855,12 +855,14 @@ def test_an_edit_commits_as_one_step_and_undo_and_redo_restore_it_with_the_view(
 
     host.view = {"side": "source", "source": {"row": 9}, "target": {"row": 9}}
     undone = controller.undo()
+    assert controller.document_revision == 2
 
     assert undone.entry.view == {"side": "target", "source": {"row": 1}, "target": {"row": 2}}
     assert controller.payload["target"] == "今汐"
     assert controller.can_undo() is False and controller.can_redo()
     # Redo records where the owner is now, not where the undone step was.
     redone = controller.redo()
+    assert controller.document_revision == 3
     assert redone is not None and controller.payload["target"] == "今汐 "
     assert controller.history.undo[-1].view == {"side": "source", "source": {"row": 9}, "target": {"row": 9}}
 
