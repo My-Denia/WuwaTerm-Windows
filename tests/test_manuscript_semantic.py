@@ -172,7 +172,7 @@ def test_empty_capabilities_keep_the_term_review_only(qapp) -> None:
     asyncio.run(scenario())
 
 
-def test_long_manuscript_without_semantic_shows_neutral_segment_progress(qapp) -> None:
+def test_long_manuscript_without_semantic_shows_neutral_segment_progress(qapp, monkeypatch) -> None:
     """The usual production state: segments are reviewed for terms only, and
     the progress says so without naming a semantic review that never ran."""
     source = ("第一段。" * 100 + "\n\n" + "第二段。" * 100 + "\n\n" + "第三段。" * 100) * 2
@@ -184,8 +184,18 @@ def test_long_manuscript_without_semantic_shows_neutral_segment_progress(qapp) -
         view._start_review()
         await settle(view)
         assert "/v1/semantic-reviews" not in server.paths()
-        done, total = view._progress()
+        done, total, _ = view._progress()
         assert done == total >= 2
+        visited = []
+        status = view._segment_status
+
+        def counted(pair):
+            visited.append(pair.index)
+            return status(pair)
+
+        monkeypatch.setattr(view, "_segment_status", counted)
+        view._update_controls()
+        assert len(set(visited)) == len(visited) == total
         assert view.semantic_progress.text() == strings.MANUSCRIPT_SEGMENTS_PROGRESS.format(done=done, total=total)
         assert not view.review_status.isHidden() and view.semantic_track_button.isHidden()
     asyncio.run(scenario())
@@ -526,13 +536,13 @@ def test_quota_pauses_with_progress_and_continue_skips_done_segments(qapp) -> No
         view = make_view(server, source, target)
         view._start_review()
         await settle(view)
-        done, total = view._progress()
+        done, total, _ = view._progress()
         assert view._semantic_state == "quota" and done == 0 and total >= 2
         assert view.semantic_progress.text() == strings.MANUSCRIPT_SEMANTIC_QUOTA.format(done=0, total=total)
         assert view.review_button.text() == strings.MANUSCRIPT_REVIEW_CONTINUE
         view._start_review()
         await settle(view)
-        assert view._progress() == (total, total)
+        assert view._progress()[:2] == (total, total)
         first_run = len(server.sent("/v1/semantic-reviews"))
         view._start_review()
         await settle(view)
@@ -691,7 +701,7 @@ def test_identical_paragraphs_are_each_reviewed_once(qapp) -> None:
             assert len([p for p in view._current_pairs() if p.status == "ready"]) == 3
             view._start_review()
             await settle(view)
-            assert view._progress() == (3, 3)
+            assert view._progress()[:2] == (3, 3)
             path = "/v1/semantic-reviews" if capabilities else "/v1/reviews"
             assert len(server.sent(path)) == 3
     asyncio.run(scenario())
@@ -835,13 +845,13 @@ def test_a_failed_semantic_segment_keeps_its_term_results_and_retries_only_the_m
         terms = len(server.sent("/v1/reviews"))
         assert terms == len(ready), "every segment's term review was kept"
         assert view._review_state == "current"
-        assert view._progress() == (len(ready) - 1, len(ready))
+        assert view._progress()[:2] == (len(ready) - 1, len(ready))
         semantic_before = len(server.sent("/v1/semantic-reviews"))
         view._start_review()
         await settle(view)
         assert len(server.sent("/v1/reviews")) == terms, "the term track is not requested again"
         assert len(server.sent("/v1/semantic-reviews")) == semantic_before + 1
-        assert view._progress() == (len(ready), len(ready))
+        assert view._progress()[:2] == (len(ready), len(ready))
     asyncio.run(scenario())
 
 
@@ -904,7 +914,7 @@ def test_growing_into_segmented_review_requests_every_missing_term_report(qapp) 
         assert view._term_mode == "segments"
         assert len(server.sent("/v1/reviews")) == 1 + len(ready), "every segment gets a term report"
         assert len(server.sent("/v1/semantic-reviews")) == 2 + 1, "only the new segment goes to the model"
-        assert view._progress() == (len(ready), len(ready))
+        assert view._progress()[:2] == (len(ready), len(ready))
     asyncio.run(scenario())
 
 
@@ -966,13 +976,13 @@ def test_term_only_segments_get_a_semantic_request_once_the_server_offers_it(qap
         await settle(view)
         terms = len(server.sent("/v1/reviews"))
         ready = [p for p in view._current_pairs() if p.status == "ready"]
-        assert server.sent("/v1/semantic-reviews") == [] and view._progress() == (len(ready), len(ready))
+        assert server.sent("/v1/semantic-reviews") == [] and view._progress()[:2] == (len(ready), len(ready))
         server.capabilities = ("semantic-review-v1",)
         view._start_review()
         await settle(view)
         assert len(server.sent("/v1/semantic-reviews")) == len(ready)
         assert len(server.sent("/v1/reviews")) == terms, "valid term reports are reused"
-        assert view._progress() == (len(ready), len(ready))
+        assert view._progress()[:2] == (len(ready), len(ready))
     asyncio.run(scenario())
 
 
