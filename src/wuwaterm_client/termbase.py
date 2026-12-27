@@ -31,13 +31,12 @@ from __future__ import annotations
 import datetime
 import difflib
 import json
-import os
 import re
-import tempfile
 import unicodedata
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from .file_io import atomic_write_bytes
 from typing import Final, Literal, TypedDict
 
 TERMBASE_FORMAT: Final = "wuwaterm-termbase-v1"
@@ -465,24 +464,7 @@ def write_file_atomically(path: Path, data: bytes, *, make_parents: bool = False
     """
     if make_parents:
         path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        try:
-            handle = os.fdopen(descriptor, "wb")
-        except BaseException:
-            os.close(descriptor)
-            raise
-        with handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
+    atomic_write_bytes(path, data)
 
 
 class TermbaseUnavailable(RuntimeError):

@@ -803,8 +803,9 @@ def test_the_engine_imports_no_network_credential_manuscript_or_qt_code():
     absolute, relative = _imported_modules(SRC / "translation_memory.py")
     assert not absolute & _NETWORK_AND_SECRET_MODULES, absolute & _NETWORK_AND_SECRET_MODULES
     assert not absolute & _FORBIDDEN_LOCAL_MODULES, absolute & _FORBIDDEN_LOCAL_MODULES
-    # The one local import is the path of the per-user folder, loaded only inside the helper.
-    assert relative == {"config"}
+    assert relative == {"config", "file_io"}
+    imports, local = _imported_modules(SRC / "file_io.py")
+    assert not local and imports <= {"os", "pathlib", "tempfile", "contextlib"}
 
 
 def test_storing_matching_and_moving_a_memory_open_no_connection(tmp_path, monkeypatch):
