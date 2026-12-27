@@ -38,7 +38,7 @@ from ..document_edits import (
     draft_of,
     merge_draft,
     narrow_splice,
-    remap_for_edit,
+    remap_splice,
     remap_for_free_edit,
     restore_draft_into,
     valid_invalidation,
@@ -812,21 +812,19 @@ class DocumentEditStore:
         base_invalidations = open_[2] if open_ is not None else self.alignment_invalidations
         next_source = text if side == "source" else before["source"]
         next_target = text if side == "target" else before["target"]
+        splice = narrow_splice(current, text, *edit) if edit is not None else None
+        if splice is None:
+            splice = compute_minimal_splice(current, text) or (0, 0, 0)
+        start, old_end, new_length = splice
         if open_ is not None:
             remap = remap_for_free_edit(
                 base["alignments"], side, base["source"], base["target"], next_source, next_target
             )
         else:
-            remap = remap_for_edit(
-                base["alignments"], side, base["source"], base["target"], next_source, next_target, edit
-            )
+            remap = remap_splice(base["alignments"], side, next_source, next_target, *splice)
         value = dict(before)
         value[side] = text
         value["alignments"] = remap.alignments
-        splice = narrow_splice(current, text, *edit) if edit is not None else compute_minimal_splice(current, text)
-        if splice is None:
-            splice = compute_minimal_splice(current, text) or (0, 0, 0)
-        start, old_end, new_length = splice
         delta = max(old_end - start, new_length)
         line_break = "\n" in current[start:old_end] or "\n" in text[start:start + new_length]
         now = self.clock()
