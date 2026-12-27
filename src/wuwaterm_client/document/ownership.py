@@ -393,10 +393,16 @@ class Document:
             # Blank lines cut the source and none the translation: line by line.
             by_line = bool(target.strip() and _BLANK.search(source) and not _BLANK.search(target)
                            and not any(re.search(r"[\r\n]", source[a:b]) for a, b in src))
+        # File pairs are ordered and disjoint. A protected range may span
+        # several pairs, and completed records can overlap protected ranges.
+        approved = iter(sorted(confirmed))
+        active = next(approved, None)
         units = []
         for a, b, x, y in pairs:
             unit = dict(start=a, end=b, left=x, right=y)
-            if any(l < y and x < r for l, r in confirmed):
+            while active and active[1] <= x:
+                active = next(approved, None)
+            if active and active[0] < y:
                 unit.update(human=True, baseline=target[x:y])
             units.append(unit)
         return replace(cls.seed(source, target, units), by_line=by_line)
@@ -1370,11 +1376,6 @@ def untranslated_spans(doc: Document) -> list[tuple[int, int]]:
     return [(block.start, block.end) for block in _blocks(doc, lambda *_: None)[0] if not block.keys]
 
 
-def changed_spans(doc: Document) -> list[tuple[int, int]]:
-    """Source ranges whose words no longer match what their translation was written from."""
-    return [(a, b) for a, b, _ in _changed(doc, _keys(doc.tgt))]
-
-
 def untranslated(doc: Document) -> bool:
     """Cheap enough for every keystroke: some source text has no translation
     left, or says something else than the model's translation was written from."""
@@ -1668,7 +1669,7 @@ def replace_pair(doc: Document, a, b, x, y, text, refs=(), human=False) -> Docum
                                 tgt=_bind(doc.tgt, [(x, y, _pieces(lead) + second)], keep_stood=False)))
 
 
-def realign(doc: Document, alignments) -> Document:
+def realign(doc: Document, alignments, *, automatic=False) -> Document:
     """Apply a hand-made alignment: rebuild only the pairs that differ from what
     the document already holds. No text changes, and neither does its origin."""
     def trim(text, a, b):
@@ -1677,6 +1678,10 @@ def realign(doc: Document, alignments) -> Document:
 
     quiet = lambda *_: None
     blocks, targets, *_ = _blocks(doc, quiet)
+    # A positional reset would mark even missing or rewritten source complete.
+    # Only a person can confirm that the old translation still fits.
+    if automatic and not doc.uncertain and (any(not k.keys for k in blocks) or _changed(doc, _keys(doc.tgt))):
+        return doc
     old = [(k, _done(k, targets, doc.source, doc.target, quiet, 0)) for k in blocks if k.keys]
     clean = translations_of(doc, [(k.start, k.end) for k, _ in old]) if old else []
     pairs = [(k.start, k.end, k.left, k.right)
