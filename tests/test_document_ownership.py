@@ -7,7 +7,7 @@ import pytest
 
 from wuwaterm_client.document.edit_store import _splices
 from wuwaterm_client.document.ownership import (
-    KEEP, Document, _whole, edit, land, mark, numbered, plan, realign, replace_pair,
+    KEEP, Document, _whole, edit, land, land_over, mark, numbered, plan, realign, replace_pair,
     stand, target_lines, translation_of, untranslated)
 from wuwaterm_client.document.protection import (
     holding, open_protection, paragraph_protection_of, protected_lines, same_protection, standing)
@@ -229,3 +229,13 @@ def test_target_lines_contract(case):
     got = [[doc.target[ln.start:ln.end], ln.by, held.get(ln)] for ln in target_lines(doc)]
     assert got == case["expected"]
 
+
+
+def test_identical_replies_report_their_own_insertion_point():
+    source = "甲乙"
+    doc = mark(plan(Document.seed(source)), 1)
+    for index in range(2):
+        result = land_over(doc, 1, source, index, index + 1, "🐋")
+        assert result and result.at == index and result.source == (index, index + 1)
+        doc = result.document
+    assert doc.target == "🐋🐋"
