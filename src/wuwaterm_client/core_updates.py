@@ -716,12 +716,14 @@ def _resolve_runtime(
     selection = record if record is not None else read_selection(selection_path(app_dir))
     failed = {item.version for item in selection.failed}
     for version in (selection.pending, selection.confirmed):
-        if (
-            version is not None
-            and version not in failed
-            and version != builtin_version
-            and _runtime_usable(version, builtin, app_dir)
-        ):
+        if version is None or version in failed:
+            continue
+        if version == builtin_version:
+            bundled = _bundled_executable(install_root)
+            if bundled is None:
+                continue
+            return RuntimeChoice(bundled, version, "builtin", fallback_from)
+        if _runtime_usable(version, builtin, app_dir):
             return RuntimeChoice(
                 runtime_executable(version, app_dir), version, "selected", fallback_from
             )
@@ -740,7 +742,12 @@ def session_runtime() -> RuntimeChoice:
     if _runtime_choice is None:
         record = read_selection()
         _runtime_choice = _resolve_runtime(record=record)
-        if _runtime_choice.origin == "selected" and record.pending == _runtime_choice.version:
+        if (
+            not _isolated
+            and record.pending == _runtime_choice.version
+            and _runtime_choice.executable is not None
+            and all(item.version != record.pending for item in record.failed)
+        ):
             _trial_version = _runtime_choice.version
     return _runtime_choice
 

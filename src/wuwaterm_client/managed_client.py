@@ -393,7 +393,7 @@ class ManagedClient:
             else None
         )
         trial = core_updates.session_trial_version()
-        if trial is None or choice.origin != "selected" or choice.version != trial or override:
+        if trial is None or choice.version != trial or override:
             await self.manager.start(llm_config=fields, command=command)
             return bool(fields["api_key"])
         # Read the floor BEFORE the child can change active.json.
