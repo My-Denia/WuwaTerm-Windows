@@ -18,9 +18,15 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ## 版本与接口兼容
 
-本仓库的 Windows 客户端版本为 **1.0.1**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
+本仓库的 Windows 客户端版本为 **1.0.2**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
 
 1.0.0 是第一个正式稳定版，之后以维护为主：跟随游戏版本更新资料，修复实际使用中遇到的问题。
+
+### 1.0.2 的变化
+
+- 内置 Core 和本地网页更新到 1.0.1。声骸技能描述不再作为名称提供给模型。
+- 升级整包后，如果待试用的 Core 与内置版本相同，将直接验证内置版本。验证失败时优先回退到可用的已确认版本。
+- 请先保存稿件并退出，再解压到新目录。稿件格式仍为 v8，无需重建词库。
 
 ### 1.0.1 的变化
 
@@ -88,7 +94,7 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ### 接口与稿件格式
 
-`contracts/sources.json` 固定 Core `d3eeb2a5`（`v1.0.0`）与 Web `e1a12e05`（`web-v1.0.0` 下的 `web/`）。本地控制协议为 `local-v1`，共享文本内核为 `0.4.0`（原生 wheel `0.4.6`）。客户端仅在用户显式开启「发送个人参考」（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考。Core 根据当前稿件和「翻译和检查时沿用前面段落的译名和你的处理」设置选择上文、译名和人物档案。
+`contracts/sources.json` 固定 Core `be9af3c1`（`v1.0.1`）与 Web `72185699`（`web-v1.0.1` 下的 `web/`）。本地控制协议为 `local-v1`，共享文本内核为 `0.4.0`（原生 wheel `0.4.7`）。客户端仅在用户显式开启「发送个人参考」（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考。Core 根据当前稿件和「翻译和检查时沿用前面段落的译名和你的处理」设置选择上文、译名和人物档案。
 
 单机直连模式通过本机 HTTP 接口查词、翻译与检查，只有需要模型的步骤会请求你在引导或设置里填写的 LLM 端点。远程模式下，这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
 `GET /v1/meta` 回复里的 `api_version` 字段。稿件检查还需要服务端支持 `review-v2`。AI 检查和翻译
@@ -102,11 +108,11 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 可从 [WuwaTerm Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载便携压缩包及同次发布的 `SHA256SUMS`；也可按下文自行构建。
 
-1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.0.0-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
+1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.0.2-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
 2. 核对校验和，再解压：
 
 ```powershell
-Get-FileHash .\WuwaTerm-1.0.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\WuwaTerm-1.0.2-windows-x64.zip -Algorithm SHA256
 ```
 
    将输出与 `SHA256SUMS` 中该文件的哈希比对，不一致时不要解压。
@@ -150,13 +156,13 @@ Get-FileHash .\WuwaTerm-1.0.0-windows-x64.zip -Algorithm SHA256
 
 要手动切换，可点「恢复内置」，有上一版本时也可点「回退到 <版本号>」。选择会立即保存，下次启动客户端时生效。恢复内置会保留已下载的版本。版本文件和选择记录分别保存在 `%LOCALAPPDATA%\WuwaTerm\core-versions\` 和 `%LOCALAPPDATA%\WuwaTerm\core-selection.json`。
 
-整包升级保留独立 Core 的选择。启动时先试用待确认版本，再选已确认版本。与内置版本相同、曾启动失败、缺失或不兼容的候选会跳过。没有可用候选时运行内置 1.0.0。若已确认的独立版本就是 1.0.0 且没有其他待试用版本，会直接使用内置版本。若待试用版本是 1.0.0 而仍有兼容的旧版已确认，则继续使用该旧版。词库更新取决于正在运行的 Core。
+整包升级保留独立 Core 的选择。启动时先试用待确认版本，再选已确认版本。版本号与内置相同时优先用内置副本。曾启动失败、缺失或不兼容的独立候选会跳过。没有可用候选时运行内置版本。词库更新取决于正在运行的 Core。
 
 设置环境变量 `WUWATERM_CORE_EXECUTABLE` 指向兼容的 Core 可执行文件后，单机模式优先使用它，版本信息只读，需自行更新。直接运行源码且未指定该变量时，用当前 Python 解释器启动 `-m wuwaterm.core_cli`，同样是独立进程。远程模式下由服务器管理员更新 Core。
 
 ## 它能做什么
 
-以下介绍 Windows 1.0.0 的功能。旧版支持范围请查看对应的发布说明。
+以下介绍 Windows 1.0.2 的功能。旧版支持范围请查看对应的发布说明。
 
 - **两种运行模式**：单机直连模式（默认）用本地 Core 和 `%APPDATA%\WuwaTerm\data\` 下的本地词库在本机查词、翻译与检查，只把需要模型的步骤发往你自己填写的 LLM API；远程模式通过 HTTP API 连接自托管的 Core 服务器。两种模式可在工作台内热切换，本地稿件与本机数据不随切换丢失。单机模式可在「设置 → 本地词库与 Core」检查、安装与切换兼容的 Core 版本，失败时回退到上次确认版本或内置版本。
 
@@ -747,7 +753,7 @@ $env:PYTHONPATH = "src"
 python -m pytest tests/test_manuscript.py
 ```
 
-跨产品契约测试还需 Node 及 [固定的 Core 和 Web 源码](contracts/sources.json)，两者分别固定到 `My-Denia/WuwaTerm` 的对应发布提交（Core 为 `v1.0.0` 的 `d3eeb2a5`，Web 为 `web-v1.0.0` 的 `e1a12e05`）。`WUWATERM_CORE_ROOT` 指向固定 Core 提交的仓库根目录，`WUWATERM_WEB_ROOT` 指向固定 Web 提交下包含 `package.json`、`lib/` 和 `contracts/` 的 `web/` 目录。源码文件哈希与记录不符会失败；设置 `WUWATERM_CONTRACTS_REQUIRED=1` 后，缺少源码或 Node 也会失败。CI 强制执行 Core API 和 Web 双向稿件测试。
+跨产品契约测试还需 Node 及 [固定的 Core 和 Web 源码](contracts/sources.json)，两者分别固定到 `My-Denia/WuwaTerm` 的对应发布提交（Core 为 `v1.0.1` 的 `be9af3c1`，Web 为 `web-v1.0.1` 的 `72185699`）。`WUWATERM_CORE_ROOT` 指向固定 Core 提交的仓库根目录，`WUWATERM_WEB_ROOT` 指向固定 Web 提交下包含 `package.json`、`lib/` 和 `contracts/` 的 `web/` 目录。源码文件哈希与记录不符会失败；设置 `WUWATERM_CONTRACTS_REQUIRED=1` 后，缺少源码或 Node 也会失败。CI 强制执行 Core API 和 Web 双向稿件测试。
 
 重构前（`e6835f3`）与当前工作台架构（`bd239c7`）的 6 项量化性能对照结果见 [工作台性能对照基准报告](docs/benchmarks/workbench-before-after.md)；500 / 1000 / 2000 段大稿的后续两轮定向优化分别见 [D2 报告](docs/benchmarks/d2-before-after.md) 与 [D3 报告](docs/benchmarks/d3-before-after.md)（一次性性能对比脚本已退役，最后所在提交 `04a58c7`）。
 

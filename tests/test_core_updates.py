@@ -11,6 +11,7 @@ import pytest
 
 from wuwaterm_client import core_updates
 from wuwaterm_client.config import ClientConfig
+from wuwaterm_client.core_manager import CoreManagerError
 from wuwaterm_client.managed_client import ManagedClient, ManagedDictionary
 
 FIELDS = {
@@ -394,3 +395,42 @@ def test_start_core_falls_back_and_records_the_failure(tmp_path, monkeypatch):
     record = core_updates.read_selection()
     assert record.pending is None
     assert record.confirmed == "1.0.0"
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_gui_upgrade_includes_pending_core(tmp_path, monkeypatch, success):
+    install = _frozen(monkeypatch, tmp_path, "1.2.3")
+    bundled = install / "core" / core_updates.WINDOWS_ENTRYPOINT
+    bundled.write_bytes(b"MZ")
+    _runtime(tmp_path / "local", "1.0.0")
+    _runtime(tmp_path / "local", "1.2.3")
+    core_updates.write_selection(core_updates.CoreSelection(confirmed="1.0.0", pending="1.2.3"))
+
+    assert core_updates.session_runtime().executable == bundled
+    assert core_updates.session_trial_version() == "1.2.3"
+    client = _client(tmp_path)
+    manager = _FakeManager(core_version="1.2.3" if success else "9.9.9")
+    client.manager = manager
+    assert asyncio.run(client._start_core(dict(FIELDS))) is True
+    assert manager.calls[0] == ("start", {}, None)
+    if success:
+        assert core_updates.read_selection().previous == "1.0.0"
+    else:
+        assert manager.calls[-1] == ("start", FIELDS, (str(core_updates.runtime_executable("1.0.0")),))
+    record = core_updates.read_selection()
+    assert record.pending is None
+    assert record.confirmed == ("1.2.3" if success else "1.0.0")
+
+
+def test_failed_bundled_trial_never_restarts_itself_with_settings(tmp_path, monkeypatch):
+    install = _frozen(monkeypatch, tmp_path, "1.2.3")
+    (install / "core" / core_updates.WINDOWS_ENTRYPOINT).write_bytes(b"MZ")
+    core_updates.write_selection(core_updates.CoreSelection(pending="1.2.3"))
+    client = _client(tmp_path)
+    manager = _FakeManager(core_version="9.9.9")
+    client.manager = manager
+    for _ in range(2):
+        with pytest.raises(CoreManagerError, match="not the selected version"):
+            asyncio.run(client._start_core(dict(FIELDS)))
+    assert [call for call in manager.calls if call[0] == "start"] == [("start", {}, None)] * 2
+    assert core_updates.read_selection().pending == "1.2.3"
