@@ -47,6 +47,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict
 
+from .segmentation import WHITESPACE, _paragraph_ranges
 from .semantic import CATEGORIES, REVIEW_VERSION, valid_semantic_report
 
 WORKFILE_FORMAT = "wuwaterm-manuscript-v1"
@@ -125,12 +126,6 @@ _TOP_V8 = _TOP_V7 | {"translation_state"}
 _ENTITY_PROFILE_KEYS = {"name", "rendering", "pronoun", "address"}
 _ENVELOPE_KEYS = {"kind", "raw", "columns", "raw_sha256", "slot_count", "source_slots_sha256"}
 _PROTECTION_KEYS = {"target_index", "target_hash", "origin", "source_hash", "direction"}
-# The whitespace of the segmentation spec (not Python ``str.isspace``): a
-# paragraph starts after a whitespace run holding two or more line feeds.
-_WS_CHARS = frozenset(
-    "\t\n\x0b\x0c\r \xa0\u1680" + "".join(chr(c) for c in range(0x2000, 0x200B))
-    + "\u2028\u2029\u202f\u205f\u3000"
-)
 _RECORD_KEYS = {"index", "segmentation_version", "source_start", "source_end", "target_start", "target_end",
                 "source_hash", "target_hash", "status", "direction", "alignment_input", "basis", "result", "choices"}
 _RESULT_KEYS = {"truncated", "evaluated", "not_evaluated", "findings"}
@@ -1089,12 +1084,7 @@ def _parse_json(content: str) -> Any:
     return value
 
 
-_WS_STR = "".join(sorted(_WS_CHARS))
-_PARA_BREAK_RE = re.compile(
-    rf"(?<![{re.escape(_WS_STR)}])[{re.escape(_WS_STR)}]*\n[{re.escape(_WS_STR)}]*\n[{re.escape(_WS_STR)}]*"
-)
-
-
+_WS_STR = "".join(sorted(WHITESPACE))
 _CUTS_CACHE: list[tuple[str, list[int]]] = []
 
 
@@ -1102,8 +1092,8 @@ def _paragraph_cuts(text: str) -> list[int]:
     for cached_text, cached_cuts in _CUTS_CACHE:
         if cached_text is text:
             return cached_cuts
-    length = len(text)
-    cuts = [m.end() for m in _PARA_BREAK_RE.finditer(text) if m.start() > 0 and m.end() < length]
+    # Use the same scalar boundaries as Core and consistency review.
+    cuts = [start for start, _ in _paragraph_ranges(text) if start]
     _CUTS_CACHE.append((text, cuts))
     if len(_CUTS_CACHE) > 4:
         _CUTS_CACHE.pop(0)
