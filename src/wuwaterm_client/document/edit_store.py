@@ -11,11 +11,12 @@ import copy
 import difflib
 import re
 import time
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import accumulate
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from .. import markdown_report as mdr
 from .. import segment_records as sr
@@ -67,6 +68,7 @@ from ..segmentation import (
 )
 from .alignment_state import AlignmentState
 from .ownership import (
+    Owner,
     KEEP,
     MANUAL,
     stand,
@@ -92,6 +94,7 @@ class _MemoryEntry:
     tgt_spans: tuple[tuple[int, int], ...]
     replaceable: bool = False
     cut: bool = False
+    owner: Owner | None = None
 
 
 def _entries_of(doc: Document, spans: Sequence[tuple[int, int]], index: int = 0) -> list[_MemoryEntry]:
@@ -101,7 +104,7 @@ def _entries_of(doc: Document, spans: Sequence[tuple[int, int]], index: int = 0)
     loose = STATUS_NEEDS_MANUAL_SPLIT if unpaired(doc) else STATUS_UNTRANSLATED
     out: list[_MemoryEntry] = []
     last = 0
-    for first_i, src_spans, tgt_spans, ready, clean, cut in memory_groups(doc, cores):
+    for first_i, src_spans, tgt_spans, ready, clean, cut, owner in memory_groups(doc, cores):
         a, b = src_spans[0][0], src_spans[-1][1]
         if tgt_spans:
             x, last = tgt_spans[0][0], tgt_spans[-1][1]
@@ -112,7 +115,7 @@ def _entries_of(doc: Document, spans: Sequence[tuple[int, int]], index: int = 0)
             status = loose
             replaceable = status == STATUS_UNTRANSLATED
         pair = SegmentPair(index + first_i, status, False, Region(a, b, a, b), Region(x, last, x, last))
-        out.append(_MemoryEntry(pair, src_spans, tgt_spans, replaceable, cut))
+        out.append(_MemoryEntry(pair, src_spans, tgt_spans, replaceable, cut, owner))
     return out
 
 
@@ -358,6 +361,7 @@ class DocumentEditStore:
         ] | None = None
         self.protecting: Callable[[], bool] = lambda: False
         self.ownership: Document = ownership_of(self._payload)
+        self._corrections: WeakKeyDictionary[Owner, str] = WeakKeyDictionary()
         self.history = EditHistory()
         self.document_revision = 0
         self.alignment_invalidations: list[dict[str, Any]] = []
@@ -395,6 +399,7 @@ class DocumentEditStore:
         self._payload = value
         self.document_revision += 1
         self._memory = None
+        self._corrections.clear()
 
     def adoption(
         self, fills: Sequence[tuple[int, int, str, int, int]],
@@ -617,6 +622,45 @@ class DocumentEditStore:
         that translates it. ``ready`` only where the pair is exact."""
         self._cached_memory_entries()
         return self._memory[2]
+
+    def remember_rendering(self, edits=None) -> None:
+        """Keep only departures from the owner's initial wording. A program
+        write uses pre-edit coordinates, so compare in final target space."""
+        ends, starts, shift = [], [], 0
+        if edits is not None:
+            for side, a, b, n, *_ in sorted(edits):
+                if side == "target":
+                    starts.append(a + shift)
+                    ends.append(a + shift + n)
+                    shift += n - (b - a)
+            if not starts:
+                return
+        for entry in self._cached_memory_entries():
+            owner, span = entry.owner, entry.pair.target
+            if owner is None:
+                continue
+            if starts:
+                i = bisect_left(ends, span.core_start)
+                if i == len(starts) or starts[i] > span.core_end:
+                    continue
+            text = self.ownership.target[span.core_start:span.core_end]
+            if text != owner.target:
+                self._corrections[owner] = text
+            else:
+                self._corrections.pop(owner, None)
+
+    def confirmed_rendering(self, pair: SegmentPair) -> str | None:
+        """Compare only the exact owner confirmed by the user, never a row number."""
+        self._cached_memory_entries()
+        entry = self._memory[4].get(pair)
+        if entry is None or (owner := entry.owner) is None:
+            return None
+        source, target = pair.source, pair.target
+        if self.ownership.source[source.core_start:source.core_end] != owner.source:
+            return None
+        before = self._corrections.get(owner, owner.target)
+        self._corrections[owner] = self.ownership.target[target.core_start:target.core_end]
+        return before
 
     def replaceable_target(self, pair: SegmentPair) -> tuple[int, int] | tuple[()] | None:
         """Exact target range replaceable for ``pair``; ``()`` if untranslated, else ``None``."""
