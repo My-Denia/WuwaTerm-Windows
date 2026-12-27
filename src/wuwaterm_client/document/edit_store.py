@@ -64,7 +64,9 @@ from ..segmentation import (
 )
 from .alignment_state import AlignmentState
 from .ownership import (
+    KEEP,
     MANUAL,
+    stand,
     Document,
     _paired,
     _paragraphs as ow_paragraphs,
@@ -77,7 +79,7 @@ from .ownership import (
     unpaired,
 )
 from .ownership import edit as edit_ownership
-from .protection import carried_protection, confirm_protection, needs_protection, open_protection, same_protection
+from .protection import confirm_protection, needs_protection, open_protection, same_protection
 
 
 @dataclass(frozen=True)
@@ -293,6 +295,13 @@ def _splices(side: str, before: str, after: str, edits: list[tuple[Any, ...]] | 
     return True, _step(side, before, a, b, after, a, a + n)
 
 
+def _edited(doc: Document, side: str, text: str, edits=None, *, hand=False) -> Document:
+    whole, rows = _splices(side, getattr(doc, side), text, edits)
+    return edit_ownership(doc, [
+        dict(side=side, start=start, end=end, text=inserted, rewrite="".join(rewrite), hand=hand, whole=whole)
+        for start, end, inserted, *rewrite in rows])
+
+
 def _step(side, before, start, end, after, new_start, new_end):
     """For a multiline rewrite the left context is still original, but later
     edits on the same line have already been applied on the right. Preserve
@@ -414,17 +423,20 @@ class DocumentEditStore:
             landing = replace_pair(landing, a, b, start, end, inserted, human=True)
         return landing
 
-    def imported(self, text: str) -> Document:
-        """Ownership for a whole translation read from a file: paired by
-        paragraphs as on reopening."""
-        opened = open_protection(Document.reopen(self.ownership.source, text), [])
-        return carried_protection(self.ownership, opened, self.protecting(), False)
-
-    def pasted(self, text: str) -> Document | None:
-        """Ownership for a whole translation the person pasted: paired by
-        paragraphs as on reopening, and theirs. None when it does not pair
-        that way: then it is an ordinary edit."""
+    def incoming_target(self, text: str, *, pasted: bool) -> Document | None:
+        """Only infer new pairs if there is no prior translation to follow."""
         held = self.ownership
+        if held.target.strip():
+            if pasted:
+                return None  # ordinary edit, including moves and hand protection
+            # Carry protection with surviving pieces, never by matching every
+            # occurrence of the same text. New file contents are not hand edits.
+            if needs_protection(held, self.protecting()):
+                held = stand(held, lambda line, _: MANUAL if line.stood is None and line.by != "machine" else KEEP)
+            changed = _edited(held, "target", text)
+            return stand(changed, lambda line, _: KEEP if line.stood is not None else False)
+        if not pasted:
+            return open_protection(Document.reopen(held.source, text), [])
         src, tgt = _paired(held.source, text)
         if not src or len(src) != len(tgt):
             return None
@@ -434,7 +446,7 @@ class DocumentEditStore:
             left = x + len(seg) - len(seg.lstrip())
             right = x + len(seg.rstrip())
             units.append(dict(start=a, end=b, left=left, right=right, human=True))
-        return carried_protection(held, Document.seed(held.source, text, units), self.protecting(), MANUAL)
+        return Document.seed(held.source, text, units)
 
     def automatic(self) -> Document:
         """Ownership once the person drops a hand alignment for paragraph
@@ -479,13 +491,8 @@ class DocumentEditStore:
             held = ownership_of(before)
         prev = held
         for side in ("source", "target"):
-            old, new = before[side], after[side]
-            if old == new:
-                continue
-            whole, rows = _splices(side, old, new, edits)
-            held = edit_ownership(held, [
-                dict(side=side, start=start, end=end, text=text, rewrite="".join(rewrite), hand=hand, whole=whole)
-                for start, end, text, *rewrite in rows])
+            if before[side] != after[side]:
+                held = _edited(held, side, after[side], edits, hand=hand)
         if preserve_origin and before["source"] == after["source"] and before["target"] != after["target"]:
             held = same_protection(prev, held, self.protecting())
         self.ownership = held
