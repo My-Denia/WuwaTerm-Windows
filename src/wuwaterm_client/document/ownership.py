@@ -607,19 +607,21 @@ def edit(doc, side, start=None, end=None, text=None, *, hand=False, whole=False)
 
 def _whole(text: str, start: int, end: int) -> bool:
     """Whether nothing of ``text`` is written outside ``[start, end)``."""
-    return not text[:start].strip() and not text[end:].strip()
+    return not _INK.search(text, 0, start) and not _INK.search(text, end)
 
 
 def _below(doc: Document, splice) -> bool:
     """Whether the one splice that left ``doc`` only added, below all else on that side."""
     return (
         splice["start"] == splice["end"]
-        and not getattr(doc, splice["side"])[splice["start"] + len(splice["text"]):].strip()
+        and not _INK.search(getattr(doc, splice["side"]), splice["start"] + len(splice["text"]))
     )
 
 
 def _edit(doc, splices):
-    now = _settled(doc) if any(q["side"] == "source" or _moves_lines(doc, q) for q in splices) else doc
+    now = doc
+    if not doc.held and _loose(doc) and any(q["side"] == "source" or _moves_lines(doc, q) for q in splices):
+        now = _settled(doc)
     before = now
     gained = dict(source=0, target=0)
     one = splices[0] if len(splices) == 1 else None
@@ -683,6 +685,11 @@ def _line_at(text, start, end):
 def _gain(text, start, end, inserted):
     """How many paragraphs a replacement adds: the lines beside it say whether what
     it touches stands alone."""
+    # With no changed break, a neighbouring non-space keeps this line
+    # nonempty in both snapshots, regardless of the paragraph convention.
+    if (not _NEWLINE.search(inserted) and not _NEWLINE.search(text, start, end)
+            and ((start and not text[start - 1].isspace()) or (end < len(text) and not text[end].isspace()))):
+        return 0
     a, b = _line_at(text, start, end)
     a, b = _line_at(text, max(a - 1, 0), min(b + 1, len(text)))
     count = _PARAGRAPH.findall if _BLANK.search(text) else _rows
@@ -762,8 +769,6 @@ def _splice(doc, cuts, side, start, end, text, rewrite=""):
         if not run.keys.isdisjoint(lost):  # no set is made for the many blocks without them
             for key in lost.keys() & run.keys:
                 del lost[key]
-    a = max(old.rfind("\n", 0, start), old.rfind("\r", 0, start)) + 1
-    b = min((i for i in (old.find("\n", end), old.find("\r", end)) if i >= 0), default=len(old))
     taken = lists if rewrite else lost  # whose owners, and marks, the new text takes on
     if side == "source":
         mixed = bool(taken) and any((not p.owners or p.mixed) and p.text.strip() for p in deleted)
@@ -773,6 +778,7 @@ def _splice(doc, cuts, side, start, end, text, rewrite=""):
     # Separate the touched line from untouched pieces on both sides.
     left, lhs = _cut(left, left.size - _line_span(reversed(left)))
     rhs, right = _cut(right, _line_span(right))
+    a, b = left.size, end + rhs.size
     lhs, rhs = tuple(lhs), tuple(rhs)
     l = next((p for p in reversed(lhs) if p.text.strip()), None)
     r = next((p for p in rhs if p.text.strip()), None)
