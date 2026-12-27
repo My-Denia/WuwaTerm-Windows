@@ -112,7 +112,7 @@ def make_view(server: Server, source: str, target: str) -> ManuscriptView:
 async def settle(view: ManuscriptView) -> None:
     controller = view._controller
     for _ in range(200):
-        tasks = [t for t in (view._controller.task, view._controller.semantic_task, view._controller.translate_task, controller.structure_task)
+        tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task, view._controller.translator.translate_task, controller.reviews.structure_task)
                  if t is not None and not t.done()]
         if not tasks:
             await asyncio.sleep(0)
@@ -151,7 +151,7 @@ def test_layer_one_runs_when_pressed_locates_and_is_never_written(qapp, tmp_path
         view.l1_list.setCurrentRow(0)
         assert view.source_edit.textCursor().selectedText() == "100"
         # Never written: not dirty, nothing to undo, the same export, the same bytes on save.
-        assert not view.document_dirty and not view._controller.can_undo()
+        assert not view.document_dirty and not view._controller.edits.can_undo()
         assert view.report_markdown() == report_before
         assert serialize_workfile(view._payload) == in_memory
         assert view.save_document()
@@ -255,7 +255,7 @@ def test_one_edit_renders_the_layer_two_rows_once(qapp) -> None:
         view._show_track(TRACK_SEMANTIC)
         # Layer 1 holds a result and Layer 2 a list: the state where the card
         # refreshes the issue rows itself.
-        assert view._controller.structure.results and view._session.issues()
+        assert view._controller.reviews.structure.results and view._session.issues()
         assert [i.issue["confidence"] for i in view._issue_rows] == ["medium"]
         refreshed: list[int] = []
         rebuild = view._refresh_semantic
@@ -322,18 +322,18 @@ def test_closing_the_window_cancels_a_structure_check_in_flight(
         controller = view._controller
         view.l1_run_button.click()
         await asyncio.wait_for(started.wait(), timeout=2)
-        assert controller.structure_running()
+        assert controller.reviews.structure_running()
         renders: list[str] = []
         view._render_structure = lambda: renders.append("render")
         view.cancel_background_work()
-        assert not controller.structure_running()
+        assert not controller.reviews.structure_running()
         gate.set()
         for _ in range(20):
             await asyncio.sleep(0)
         # Nothing answers into the closed view, and nothing was kept.
         assert renders == []
-        assert controller.structure_task is None and controller.structure.results == {}
-        assert controller.structure.phase == "idle"
+        assert controller.reviews.structure_task is None and controller.reviews.structure.results == {}
+        assert controller.reviews.structure.phase == "idle"
     asyncio.run(scenario())
 
 
