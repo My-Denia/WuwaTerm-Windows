@@ -35,7 +35,7 @@ from __future__ import annotations
 import re
 from functools import lru_cache
 from bisect import bisect_left, bisect_right
-from collections import Counter, deque
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from itertools import chain, groupby, islice, takewhile
@@ -144,6 +144,7 @@ class _Cuts:
         self.alive = None
         self.held, self.numbers = {}, {}  # number -> record, in order; its text -> numbers
         self.count = 0
+        self.blocked = set()
         self.looked = False  # every unowned line has been held against every cut one
         self.add(getattr(doc, self.name))
 
@@ -157,16 +158,17 @@ class _Cuts:
         for record in records:
             if any(not self.alive.isdisjoint(p.owners) for p in record[1]):
                 self.held[self.count] = record
-                self.numbers.setdefault(record[0], deque()).append(self.count)
+                self.numbers.setdefault(record[0], []).append(self.count)
                 self.count += 1
 
     def take(self, value):
-        """The earliest record that reads as ``value``."""
+        """A repeated spelling is not an identity. Keep its other side for review."""
         numbers = self.numbers[value]
-        record = self.held.pop(numbers.popleft())
-        if not numbers:
-            del self.numbers[value]
-        return record
+        if len(numbers) != 1:
+            self.blocked.add(value)
+            return _pieces(value, mixed=True)
+        del self.numbers[value]
+        return tuple(p._replace(request=None, offset=0) for p in self.held.pop(numbers[0])[1])
 
 
 def _pieces(text, keys=(), original=False, mixed=False):
@@ -552,7 +554,7 @@ def _match(text, parts, spans, cuts, insertions):
         if (x, y) not in insertions and any(p.owners for p in _cut(_cut(parts, x)[1], y - x)[0]):
             continue
         starts.insert(i, x)
-        patches.insert(i, (x, y, tuple(p._replace(request=None, offset=0) for p in cuts.take(value)[1])))
+        patches.insert(i, (x, y, cuts.take(value)))
     return patches
 
 
@@ -644,6 +646,13 @@ def _edit(doc, splices):
             now = _splice(now, cuts, splice["side"], splice["start"], splice["end"], splice["text"],
                           splice.get("rewrite", ""))
             gained[name] += _gain(getattr(prev, name), splice["start"], splice["end"], splice["text"])
+        if cuts.blocked:
+            # Neither half of a disputed move is new text for automatic pairing.
+            own, other = ("src", "tgt") if name == "source" else ("tgt", "src")
+            missing = {k for value in cuts.blocked for i in cuts.numbers[value]
+                       for p in cuts.held[i][1] for k in p.owners} - _keys(getattr(now, own))
+            now = replace(now, **{other: Parts.of(
+                p._replace(mixed=True) if not missing.isdisjoint(p.owners) else p for p in getattr(now, other))})
         now = replace(now, **{cuts.name: tuple(cuts.held.values())})
     grown = any(n > 0 for n in gained.values())
     if any(gained.values()):
@@ -897,7 +906,7 @@ class Notice(NamedTuple):
             "rewrite": "原文已改写，译文还是旧的，要重译请在原文里选中后右键「翻译选区」。",
             "changed": "原文改过了，继续翻译会重译。",
             "short": "译文比原文少，不知道缺的是哪些。",
-            "ambiguous": "请补全或删去对应译文。", "mismatch": "原文和译文段数不一样，请核对；要重译请在原文里选中后右键「翻译选区」。",
+            "ambiguous": "请核对原文和译文，手动调整段落对应。", "mismatch": "原文和译文段数不一样，请核对；要重译请在原文里选中后右键「翻译选区」。",
             "blocked": "没有安全落点，请在原文里连相邻段一起选中后右键「翻译选区」。"}[self.kind]
 
 
@@ -1148,6 +1157,7 @@ def _blocks(doc, warn, replaced=()):
     layout = doc.source.replace("\r", "\n")
     live = _keys(doc.src)
     targets, manual, blocks = {}, [], []
+    disputed = False
     idle = []  # where translation without live source starts
     starts, ends, holders = [], [], []  # the owned ranges of the translation
     # Owners whose translation is read again after another's: part of it moved.
@@ -1157,6 +1167,9 @@ def _blocks(doc, warn, replaced=()):
         for k in held or ():
             targets[k][1], targets[k][2] = reach, targets[k][2] and kept
     for x, y, p in _ranges(doc.tgt):
+        if p.mixed and live.isdisjoint(p.owners):
+            disputed = True
+            continue
         if not p.owners:
             manual.append((x, y, not p.original))
             idle.append(x)
@@ -1185,7 +1198,7 @@ def _blocks(doc, warn, replaced=()):
                if not original and k not in live and (not live or _words(doc.target[x:y]) != _words(k.target))}
     if revised:
         manual.extend((x, y, not p.original) for x, y, p in _ranges(doc.tgt)
-                      if live.isdisjoint(p.owners) and not revised.isdisjoint(p.owners))
+                      if not p.mixed and live.isdisjoint(p.owners) and not revised.isdisjoint(p.owners))
         manual.sort()
     high, seen, before = -1, set(), {}
     upcoming = iter(replaced)
@@ -1214,10 +1227,12 @@ def _blocks(doc, warn, replaced=()):
         held = p.owners if keys else None  # a range without keys ends the stretch
         prev = blocks[-1] if blocks else None
         if not keys:
-            if not prev or prev.keys:
+            ambiguous = disputed and p.mixed
+            if not prev or prev.keys or (prev.changed != ambiguous and _break(doc.source[prev.end:a])):
                 prev = _Block(a, b, {})
                 blocks.append(prev)
             prev.end = b
+            prev.changed |= ambiguous
             continue
         changed = not p.original or p.mixed
         for k in () if again else keys:
@@ -1893,6 +1908,9 @@ def _plan(doc, exact, missing):
                     warn(a, b, "counted")
             else:
                 done.append(dict(start=a, end=b, origin="machine"))
+            continue
+        if block.changed:
+            warn(a, b, "ambiguous")
             continue
         lo, hi = prev.right if prev else 0, nxt.left if nxt else len(t)
         if lo > hi or (prev and nxt and _break(s[prev.end:nxt.start]) and not _break(t[lo:hi])):
