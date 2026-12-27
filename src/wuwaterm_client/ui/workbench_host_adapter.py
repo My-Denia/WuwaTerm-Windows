@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from .. import knowledge
 from .. import strings
 from ..api import DictionaryIdentityResult
+from ..document.ownership import Document
 from ..document_controller import WorkbenchHost
 from ..document_edits import AlignmentRemap
 
@@ -147,37 +148,23 @@ class _WorkbenchHostAdapter(WorkbenchHost):
     def confirm_retranslate_protected(self, count: int) -> bool:
         return self._view._confirm_retranslate_protected(count)
 
-    def apply_target_write(
-        self,
-        changed: str,
-        edit: tuple,
-        *,
-        remap: AlignmentRemap | None = None,
-    ) -> bool:
-        return self.apply_target_edits(changed, [edit], remap=remap)
-
     def apply_target_edits(
         self,
-        changed: str,
-        edits: list[tuple],
+        document: Document,
+        edits: list[tuple[Any, ...]],
         *,
-        remap: AlignmentRemap | None = None,
+        remap: AlignmentRemap,
+        join: int | None = None,
     ) -> bool:
         view = self._view
-        if not view.target_edit.can_display(changed):
+        if document.source != view._payload["source"] or not view.target_edit.can_display(document.target):
             view.preview.display(None)
             return False
-        value = view._draft_snapshot()
-        value["target"] = changed
-        if remap is not None:
-            value["alignments"] = remap.alignments
-        elif value["alignments"] is not None:
-            value["alignments"] = []
         # A run-written target becomes those segments' pre-edit baseline;
         # segments the run did not touch keep theirs (a manual edit there
         # is still unconfirmed and must stay comparable).
         written = view._tm_promote_segment_indexes_for_edits(edits)
-        view._apply_edit(value, edits=edits, remap=remap)
+        view._apply_target(document, edits, remap, join=join)
         view._capture_tm_promote_baselines(written)
         view._save_recovery_snapshot()
         return True

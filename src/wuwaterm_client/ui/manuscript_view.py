@@ -50,8 +50,8 @@ from ..document_controller import DocumentRunController
 from ..document_edits import (
     NOTICE_ALL, NOTICE_PARTIAL, REASON_FAILED, REASON_FULL, REASON_NOT_APPLICABLE, REASON_RECONFIRM,
     REASON_REJECTED, REASON_STALE, REASON_UNSAFE_REPAIR, AlignmentRemap, CommandOutcome, EditOutcome,
-    build_target_fill_transaction, copy_payload as _copy_payload, normalize_semantic as _normalize_semantic,
-    remap_for_target_fill, remap_splice,
+    copy_payload as _copy_payload, normalize_semantic as _normalize_semantic,
+    remap_splice,
 )
 from ..manuscript import (
     MAX_PROTECTED_PARAGRAPHS, MAX_SEGMENT_CHOICE_HISTORY, WorkfileError, choice_conflict_groups,
@@ -63,7 +63,7 @@ from ..recovery import (LEGACY_DRAFT_NAME, DraftOffer, DraftWriter, RecoveryStat
                         offer_draft, remove_draft, save_recovery)
 from ..search_replace import SearchReplaceController
 from ..segmentation import (
-    SEGMENT_LIMIT, STATUS_NEEDS_MANUAL_SPLIT, STATUS_READY, STATUS_UNTRANSLATED, WHITESPACE,
+    SEGMENT_LIMIT, STATUS_NEEDS_MANUAL_SPLIT, STATUS_READY, STATUS_UNTRANSLATED,
 )
 from ..services.dictionary_bootstrap import STATE_ERROR
 from ..services.provenance_service import (
@@ -3309,7 +3309,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """The host's side of a committed command: the editors, then the refresh.
 
         ``editors`` is False when the command's caller already put the text
-        into the editors (``apply_target_write``, typing, a parts-only edit),
+        into the editors (``apply_target_edits``, typing, a parts-only edit),
         which is what ``editors_already_updated`` used to say.
         """
         self._finish(outcome.edit, editors=editors)
@@ -3404,23 +3404,19 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             parts.append(strings.MANUSCRIPT_TERM_RECHECK_COUNT.format(count=recheck))
         return "".join(parts)
 
+    def _apply_target(self, document: Document, edits: list, remap: AlignmentRemap, *, join: int | None = None) -> None:
+        value = self._draft_snapshot()
+        value.update(target=document.target, alignments=remap.alignments)
+        self._apply_edit(value, edits=edits, remap=remap, landing=document, join=join)
+
     def _apply_edit(self, value: dict, *, editors_already_updated: bool = False, edits: list | None = None,
-                    exempt: sessions.LiveIssue | None = None, remap: AlignmentRemap | None = None,
-                    alignment_reset: bool = False, preserve_origin: bool = False) -> None:
-        editor_state = self._editor_state()
-        if editors_already_updated:
-            for side, *_range in edits or []:
-                editor = self.source_edit if side == "source" else self.target_edit
-                if editor.last_edit_view is not None:
-                    editor_state[side] = editor.last_edit_view
-        outcome = self._controller.edits.apply_edit(value, view_state=editor_state, edits=edits, exempt=exempt,
-                                              remap=remap, alignment_reset=alignment_reset,
-                                              preserve_origin=preserve_origin)
+                    remap: AlignmentRemap | None = None, alignment_reset: bool = False, preserve_origin: bool = False,
+                    landing: Document | None = None, join: int | None = None) -> None:
+        outcome = self._controller.edits.apply_edit(
+            value, view_state=self._editor_state(), edits=edits, remap=remap, alignment_reset=alignment_reset,
+            preserve_origin=preserve_origin, landing=landing, join=join,
+        )
         self._finish(outcome, editors=not editors_already_updated)
-        # No baseline recapture here: this path is shared with the person's
-        # own replacements (find/replace), whose edits must stay visible as
-        # the change a later confirmation compares. Machine/external writers
-        # recapture their own segments explicitly after landing.
 
     def _apply_endpoint_state(self) -> None:
         self._render_inspector_hint()
@@ -3802,8 +3798,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         edits = self._controller.edits
         landing = edits.automatic()
         kept = bool(value["source"].strip() and value["target"].strip()) and landing is edits.ownership
-        edits.landing = landing
-        self._apply_edit(value, editors_already_updated=True, alignment_reset=True)
+        self._apply_edit(value, editors_already_updated=True, alignment_reset=True, landing=landing)
         if kept:
             self.status_label.setText(strings.MANUSCRIPT_AUTO_ALIGN_KEPT)
         elif recheck:
@@ -5733,37 +5728,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(strings.TM_PANEL_APPLY_NO_SEGMENT if pair is None else strings.TM_PANEL_APPLY_NOT_PAIRED)
             return
         text = match.entry.target_text
-        raw = self._payload["target"]
         start, end = target_span if target_span else (pair.target.core_start, pair.target.core_start)
-        if start == end:
-            # An untranslated segment: this is a fill, and a fill is what tells
-            # the alignment which entry it completes (remap_for_target_fill). A
-            # plain splice here would leave that entry's target empty and the
-            # segment would come back as needing a manual split.
-            left = "\n\n" if start > 0 and raw[start - 1] not in WHITESPACE else ""
-            right = "\n\n" if start < len(raw) and raw[start] not in WHITESPACE else ""
-            inserted = left + text + right
-            changed = raw[:start] + inserted + raw[start:]
-            fill_start = start + len(left)
-            remap = remap_for_target_fill(self._payload["alignments"], self._payload["source"], changed,
-                                          pair.source.start, pair.source.end, start,
-                                          fill_start, fill_start + len(text), len(inserted))
-            edit = ("target", start, start, len(inserted))
-        else:
-            changed = raw[:start] + text + raw[end:]
-            remap = remap_splice(self._payload["alignments"], "target", self._payload["source"], changed,
-                                 start, end, len(text))
-            edit = ("target", start, end, len(text))
-        if not self.target_edit.can_display(changed):
+        landing, edits, remap = self._controller.edits.adoption([(start, end, text, pair.source.start, pair.source.end)])
+        if not self.target_edit.can_display(landing.target):
             self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
             return
-        value = self._draft_snapshot()
-        value["target"] = changed
-        value["alignments"] = remap.alignments
-        self._controller.edits.landing = self._controller.edits.adoption(
-            raw, changed, [edit], [(start, edit[2], text, pair.source.core_start, pair.source.core_end)])
-        src_core = self._payload["source"][pair.source.core_start:pair.source.core_end]
-        self._apply_edit(value, edits=[edit], remap=remap)
+        src_core = landing.source[pair.source.core_start:pair.source.core_end]
+        self._apply_target(landing, edits, remap)
         if src_core.strip():
             self._tm_promote_baselines = {
                 key: val for key, val in self._tm_promote_baselines.items() if key[0] != pair.index
@@ -6120,29 +6091,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if not self._tm_fill_plan:
             self.status_label.setText(strings.TM_PANEL_CHECK_NOTHING)
             return
-        # Target position, then the source position: several untranslated
-        # segments can share one target offset, and sorting on the translation
-        # text would write them in the wrong order (and fail the fill remap).
-        plan = sorted(self._tm_fill_plan, key=lambda item: (item[0], item[1], item[3], item[4]))
-        raw = self._payload["target"]
-        source = self._payload["source"]
-        changed, edits, combined_remap = build_target_fill_transaction(
-            source,
-            raw,
-            self._payload["alignments"],
-            plan,
-            whitespace=WHITESPACE,
-            separate_paragraphs=not self._payload.get("alignments"),
-        )
-        if not self.target_edit.can_display(changed):
+        plan = self._tm_fill_plan
+        landing, edits, remap = self._controller.edits.adoption(plan)
+        if not self.target_edit.can_display(landing.target):
             self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
             return
-        value = self._draft_snapshot()
-        value["target"] = changed
-        value["alignments"] = combined_remap.alignments
         written = self._tm_promote_segment_indexes_for_edits(edits)
-        self._controller.edits.landing = self._controller.edits.adoption(raw, changed, edits, plan)
-        self._apply_edit(value, edits=edits, remap=combined_remap)
+        self._apply_target(landing, edits, remap)
         self._capture_tm_promote_baselines(written)
         self._tm_fill_plan = []
         self.tm_panel.clear_reuse()

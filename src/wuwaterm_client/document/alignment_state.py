@@ -13,13 +13,6 @@ from typing import Any
 
 from .. import segment_records as sr
 from .. import semantic
-from ..document_edits import (
-    AlignmentRemap,
-    build_target_fill_transaction,
-    remap_for_free_edit,
-    remap_for_target_fill,
-    remap_splice,
-)
 from ..segmentation import (
     SEGMENT_LIMIT,
     SEGMENTATION_VERSION,
@@ -27,15 +20,6 @@ from ..segmentation import (
     pair_segments_with_gaps,
 )
 
-__all__ = [
-    "AlignmentRemap",
-    "AlignmentState",
-    "PairingSnapshot",
-    "build_target_fill_transaction",
-    "remap_for_free_edit",
-    "remap_for_target_fill",
-    "remap_splice",
-]
 
 
 @dataclass(frozen=True)
