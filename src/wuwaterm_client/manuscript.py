@@ -37,7 +37,6 @@ the same manuscript state is written to the same bytes with or without them.
 from __future__ import annotations
 
 import hashlib
-import itertools
 import json
 import math
 import os
@@ -1113,13 +1112,16 @@ def _paragraph_cuts(text: str) -> list[int]:
 
 def _paragraph_at(text: str, offset: int) -> dict[str, Any] | None:
     """Single paragraph dict containing ``offset`` (same fields as ``_paragraphs``)."""
-    length = len(text)
-    if not length or not text.strip(_WS_STR):
+    if not text:
         return None
     cuts = _paragraph_cuts(text)
-    index = bisect_right(cuts, offset)
-    start = cuts[index - 1] if index > 0 else 0
-    end = cuts[index] if index < len(cuts) else length
+    paragraph = _paragraph(text, cuts, bisect_right(cuts, offset))
+    return paragraph if paragraph["text"] else None
+
+
+def _paragraph(text: str, cuts: list[int], index: int) -> dict[str, Any]:
+    start = cuts[index - 1] if index else 0
+    end = cuts[index] if index < len(cuts) else len(text)
     raw = text[start:end]
     left = raw.lstrip(_WS_STR)
     core = left.rstrip(_WS_STR)
@@ -1137,20 +1139,11 @@ def _paragraphs(text: str) -> list[dict[str, Any]]:
     all-whitespace region has an empty core. A text with no non-whitespace
     scalar has no paragraph. This is ``segmentParagraphs`` of the Web.
     """
-    length = len(text)
-    if not length or not text.strip(_WS_STR):
-        return []
     cuts = _paragraph_cuts(text)
-    paragraphs: list[dict[str, Any]] = []
-    for index, (start, end) in enumerate(itertools.pairwise([0, *cuts, length])):
-        raw = text[start:end]
-        left = raw.lstrip(_WS_STR)
-        core = left.rstrip(_WS_STR)
-        core_start = start + len(raw) - len(left)
-        paragraphs.append({"index": index, "start": start, "end": end,
-                           "core_start": core_start, "core_end": core_start + len(core),
-                           "text": core})
-    return paragraphs
+    if not cuts:
+        single = _paragraph(text, cuts, 0)
+        return [single] if single["text"] else []
+    return [_paragraph(text, cuts, index) for index in range(len(cuts) + 1)]
 
 
 def _paragraph_cores(text: str) -> list[str]:
@@ -1189,6 +1182,7 @@ def restore_paragraph_protection(entries: Any, target: str) -> list[dict[str, An
     if not entries:
         return []
     hashes = [paragraph_hash(core) for core in _paragraph_cores(target)]
+    positions: dict[str, int] | None = None
     restored: list[dict[str, Any]] = []
     for entry in entries:
         index = entry["target_index"]
@@ -1196,9 +1190,13 @@ def restore_paragraph_protection(entries: Any, target: str) -> list[dict[str, An
         if in_range and hashes[index] == entry["target_hash"]:
             restored.append(dict(entry))
             continue
-        matches = [position for position, value in enumerate(hashes) if value == entry["target_hash"]]
-        if len(matches) == 1:
-            restored.append({**entry, "target_index": matches[0]})
+        if positions is None:
+            positions = {}
+            for position, value in enumerate(hashes):
+                positions[value] = -1 if value in positions else position
+        match = positions.get(entry["target_hash"], -1)
+        if match >= 0:
+            restored.append({**entry, "target_index": match})
             continue
         if not in_range:
             continue
