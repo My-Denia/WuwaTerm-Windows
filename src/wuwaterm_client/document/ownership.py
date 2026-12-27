@@ -35,7 +35,7 @@ from __future__ import annotations
 import re
 from functools import lru_cache
 from bisect import bisect_left, bisect_right
-from collections import Counter, deque
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from itertools import chain, groupby, islice, takewhile
@@ -134,7 +134,7 @@ def _multi(parts):
     return parts._multi
 
 
-class _Cuts:
+class _Cuts(dict):
     """The cut lines of one side while splices of that side are applied: kept so
     that a splice costs what it cuts, not all that was cut before it."""
 
@@ -142,13 +142,12 @@ class _Cuts:
         self.name = "removed_src" if side == "source" else "removed_tgt"
         self.other = doc.tgt if side == "source" else doc.src  # unchanged by these splices
         self.alive = None
-        self.held, self.numbers = {}, {}  # number -> record, in order; its text -> numbers
-        self.count = 0
+        self.blocked = set()
         self.looked = False  # every unowned line has been held against every cut one
         self.add(getattr(doc, self.name))
 
-    def __contains__(self, value):
-        return value in self.numbers
+    def remaining(self):
+        return chain.from_iterable(self.values())
 
     def add(self, records):
         """Keep those whose owner is still on the other side; the rest can never be given back."""
@@ -156,17 +155,18 @@ class _Cuts:
             self.alive = _keys(self.other)
         for record in records:
             if any(not self.alive.isdisjoint(p.owners) for p in record[1]):
-                self.held[self.count] = record
-                self.numbers.setdefault(record[0], deque()).append(self.count)
-                self.count += 1
+                self.setdefault(record[0], []).append(record)
 
     def take(self, value):
-        """The earliest record that reads as ``value``."""
-        numbers = self.numbers[value]
-        record = self.held.pop(numbers.popleft())
-        if not numbers:
-            del self.numbers[value]
-        return record
+        records = self[value]
+        if len(records) == 1:
+            del self[value]
+            return tuple(p._replace(request=None, offset=0) for p in records[0][1])
+        # A manual decision must not leave the other claim available to
+        # unrelated new text. An empty bucket lasts only through this edit.
+        self.blocked.update(k for _, pieces in records for p in pieces for k in p.owners)
+        records.clear()
+        return _pieces(value, mixed=True)
 
 
 def _pieces(text, keys=(), original=False, mixed=False):
@@ -383,14 +383,15 @@ class Document:
         one. With fewer in the translation nothing says which are missing: ``plan``
         asks. ``confirmed``: translation ranges a person approved before this session."""
         by_line = False
+        inferred = alignments is None and bool(target.strip())
         if alignments:
             pairs = _spans(source, target, alignments)
         else:
             src, tgt = _paired(source, target)
             if len(tgt) > len(src):
-                return replace(cls.seed(source, target), uncertain=True)
+                return replace(cls.seed(source, target), uncertain=True, inferred=inferred)
             if len(tgt) < len(src):
-                return cls.seed(source, target)
+                return replace(cls.seed(source, target), inferred=inferred)
             pairs = [(a, b, x, y) for (a, b), (x, y) in zip(src, tgt)]
             # Blank lines cut the source and none the translation: line by line.
             by_line = bool(target.strip() and _BLANK.search(source) and not _BLANK.search(target)
@@ -407,7 +408,7 @@ class Document:
             if active and active[0] < y:
                 unit.update(human=True, baseline=target[x:y])
             units.append(unit)
-        return replace(cls.seed(source, target, units), by_line=by_line)
+        return replace(cls.seed(source, target, units), by_line=by_line, inferred=inferred)
 
     @classmethod
     def seed(cls, source, target="", units=()):
@@ -552,7 +553,7 @@ def _match(text, parts, spans, cuts, insertions):
         if (x, y) not in insertions and any(p.owners for p in _cut(_cut(parts, x)[1], y - x)[0]):
             continue
         starts.insert(i, x)
-        patches.insert(i, (x, y, tuple(p._replace(request=None, offset=0) for p in cuts.take(value)[1])))
+        patches.insert(i, (x, y, cuts.take(value)))
     return patches
 
 
@@ -593,9 +594,9 @@ def restore_cuts(doc, side):
     cuts = _Cuts(replace(doc, **{"removed_" + name: lines}), side)
     spans = [span for span in _rows(text) if text[slice(*span)] in possible]
     unique = Counter(text[slice(*span)] for span in spans)
-    spans = [(a, b) for a, b in spans if unique[text[a:b]] == len(cuts.numbers.get(text[a:b], ())) == 1]
+    spans = [(a, b) for a, b in spans if unique[text[a:b]] == len(cuts.get(text[a:b], ())) == 1]
     patches = _match(text, parts, spans, cuts, ())
-    return replace(doc, **{name: _bind(parts, patches), cuts.name: tuple(cuts.held.values())}) if patches else doc
+    return replace(doc, **{name: _bind(parts, patches), cuts.name: tuple(cuts.remaining())}) if patches else doc
 
 
 def edit(doc, side, start=None, end=None, text=None, *, hand=False, whole=False):
@@ -644,7 +645,13 @@ def _edit(doc, splices):
             now = _splice(now, cuts, splice["side"], splice["start"], splice["end"], splice["text"],
                           splice.get("rewrite", ""))
             gained[name] += _gain(getattr(prev, name), splice["start"], splice["end"], splice["text"])
-        now = replace(now, **{cuts.name: tuple(cuts.held.values())})
+        if cuts.blocked:
+            # Neither half of a disputed move is new text for automatic pairing.
+            own, other = ("src", "tgt") if name == "source" else ("tgt", "src")
+            missing = cuts.blocked - _keys(getattr(now, own))
+            now = replace(now, **{other: Parts.of(
+                p._replace(mixed=True) if not missing.isdisjoint(p.owners) else p for p in getattr(now, other))})
+        now = replace(now, **{cuts.name: tuple(cuts.remaining())})
     grown = any(n > 0 for n in gained.values())
     if any(gained.values()):
         chance = (
@@ -754,10 +761,9 @@ def _splice(doc, cuts, side, start, end, text, rewrite=""):
     "run" lines that do not pair off. The new ones stay with every owner of the
     old, also one that stands on a neighbouring line too.
 
-    ``mixed`` on a translation piece only tells ``translations_of`` that which of
-    several lines are its owner's is unknown: a run writing more than one sets it,
-    and nothing else does. On the source it marks text that took in words with no
-    owner."""
+    ``mixed`` marks uncertain boundaries in a rewrite. On unlinked pieces on
+    both sides it also records a disputed return of identical lines. Only a
+    person can choose those pairs."""
     if side not in ("source", "target") or not 0 <= start <= end <= len(getattr(doc, side)):
         raise ValueError("invalid edit")
     name = "src" if side == "source" else "tgt"
@@ -806,7 +812,7 @@ def _splice(doc, cuts, side, start, end, text, rewrite=""):
                 and not _BLANK.search(text.strip())):
             # On a line emptied before: the records say whose line went. Several
             # paragraphs arriving there are more than that line was.
-            gone = {k for _, pieces in cuts.held.values() for p in pieces for k in p.owners}
+            gone = {k for _, pieces in cuts.remaining() for p in pieces for k in p.owners}
             lead, tail = text[:len(text) - len(text.lstrip())], text[len(text.rstrip()):]
             for near in (_beside(reversed(left), lead), _beside(right, tail)):
                 if near and not everything:
@@ -857,7 +863,7 @@ def _splice(doc, cuts, side, start, end, text, rewrite=""):
     # Give cut lines back to lines that read as they did: those touched here,
     # and, for a line just cut, any that was already standing elsewhere.
     cuts.add(records)
-    if not cuts.numbers:
+    if not cuts:
         return new
     lo, hi = a, b + len(text) - len(old)
     spans = [(lo + i, lo + j) for i, j in _rows(text[lo:hi])]
@@ -897,7 +903,7 @@ class Notice(NamedTuple):
             "rewrite": "原文已改写，译文还是旧的，要重译请在原文里选中后右键「翻译选区」。",
             "changed": "原文改过了，继续翻译会重译。",
             "short": "译文比原文少，不知道缺的是哪些。",
-            "ambiguous": "请补全或删去对应译文。", "mismatch": "原文和译文段数不一样，请核对；要重译请在原文里选中后右键「翻译选区」。",
+            "ambiguous": "请在两侧选中对应的完整段落，右键选择「将两侧选区配对」。", "mismatch": "原文和译文段数不一样，请核对；要重译请在原文里选中后右键「翻译选区」。",
             "blocked": "没有安全落点，请在原文里连相邻段一起选中后右键「翻译选区」。"}[self.kind]
 
 
@@ -1148,6 +1154,7 @@ def _blocks(doc, warn, replaced=()):
     layout = doc.source.replace("\r", "\n")
     live = _keys(doc.src)
     targets, manual, blocks = {}, [], []
+    disputed = False
     idle = []  # where translation without live source starts
     starts, ends, holders = [], [], []  # the owned ranges of the translation
     # Owners whose translation is read again after another's: part of it moved.
@@ -1157,6 +1164,9 @@ def _blocks(doc, warn, replaced=()):
         for k in held or ():
             targets[k][1], targets[k][2] = reach, targets[k][2] and kept
     for x, y, p in _ranges(doc.tgt):
+        if p.mixed and live.isdisjoint(p.owners):
+            disputed = True
+            continue
         if not p.owners:
             manual.append((x, y, not p.original))
             idle.append(x)
@@ -1185,7 +1195,7 @@ def _blocks(doc, warn, replaced=()):
                if not original and k not in live and (not live or _words(doc.target[x:y]) != _words(k.target))}
     if revised:
         manual.extend((x, y, not p.original) for x, y, p in _ranges(doc.tgt)
-                      if live.isdisjoint(p.owners) and not revised.isdisjoint(p.owners))
+                      if not p.mixed and live.isdisjoint(p.owners) and not revised.isdisjoint(p.owners))
         manual.sort()
     high, seen, before = -1, set(), {}
     upcoming = iter(replaced)
@@ -1214,10 +1224,12 @@ def _blocks(doc, warn, replaced=()):
         held = p.owners if keys else None  # a range without keys ends the stretch
         prev = blocks[-1] if blocks else None
         if not keys:
-            if not prev or prev.keys:
+            ambiguous = disputed and p.mixed
+            if not prev or prev.keys or (prev.changed != ambiguous and _break(doc.source[prev.end:a])):
                 prev = _Block(a, b, {})
                 blocks.append(prev)
             prev.end = b
+            prev.changed |= ambiguous
             continue
         changed = not p.original or p.mixed
         for k in () if again else keys:
@@ -1893,6 +1905,9 @@ def _plan(doc, exact, missing):
                     warn(a, b, "counted")
             else:
                 done.append(dict(start=a, end=b, origin="machine"))
+            continue
+        if block.changed:
+            warn(a, b, "ambiguous")
             continue
         lo, hi = prev.right if prev else 0, nxt.left if nxt else len(t)
         if lo > hi or (prev and nxt and _break(s[prev.end:nxt.start]) and not _break(t[lo:hi])):
