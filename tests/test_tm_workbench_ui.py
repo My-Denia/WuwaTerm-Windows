@@ -368,7 +368,7 @@ def test_confirm_button_stores_and_protects_only_caret_paragraph_in_short_and_al
             kind="source_rendering_inconsistency", source="秧秧", chosen_target="Yangyang",
         )
         view._open_consistency_preview(req, "秧秧", "Yangyang")
-        preview = view._active_consistency_preview
+        preview = view.consistency_card.active_preview
         assert preview is not None
         assert [i.patch.segment_index for i in preview.items] == [0, 3, 4]
         assert (2, "protected") in {(s.segment_index, s.reason) for s in preview.skipped_segments}
@@ -444,7 +444,7 @@ def test_confirm_button_protects_single_paragraph_in_long_draft_and_hits_tm_reus
             kind="source_rendering_inconsistency", source="秧秧", chosen_target="Yangyang",
         )
         view._open_consistency_preview(req, "秧秧", "Yangyang")
-        preview = view._active_consistency_preview
+        preview = view.consistency_card.active_preview
         assert preview is not None
         assert len(preview.items) == 38
         assert (20, "protected") in {(s.segment_index, s.reason) for s in preview.skipped_segments}
