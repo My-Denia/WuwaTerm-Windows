@@ -567,7 +567,9 @@ def _load(window, source: str, target: str, direction: str = "en") -> None:
 
 async def _settle(view) -> None:
     for _ in range(400):
-        tasks = [t for t in (view._controller.task, view._controller.semantic_task, view._controller.translate_task) if t is not None and not t.done()]
+        controller = view._controller
+        running = (controller.reviews.task, controller.reviews.semantic_task, controller.translator.translate_task)
+        tasks = [task for task in running if task is not None and not task.done()]
         if not tasks:
             await asyncio.sleep(0)
             return
