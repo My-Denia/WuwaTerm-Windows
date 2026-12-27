@@ -134,7 +134,7 @@ def _multi(parts):
     return parts._multi
 
 
-class _Cuts:
+class _Cuts(dict):
     """The cut lines of one side while splices of that side are applied: kept so
     that a splice costs what it cuts, not all that was cut before it."""
 
@@ -142,14 +142,12 @@ class _Cuts:
         self.name = "removed_src" if side == "source" else "removed_tgt"
         self.other = doc.tgt if side == "source" else doc.src  # unchanged by these splices
         self.alive = None
-        self.held, self.numbers = {}, {}  # number -> record, in order; its text -> numbers
-        self.count = 0
         self.blocked = set()
         self.looked = False  # every unowned line has been held against every cut one
         self.add(getattr(doc, self.name))
 
-    def __contains__(self, value):
-        return value in self.numbers
+    def remaining(self):
+        return chain.from_iterable(self.values())
 
     def add(self, records):
         """Keep those whose owner is still on the other side; the rest can never be given back."""
@@ -157,18 +155,18 @@ class _Cuts:
             self.alive = _keys(self.other)
         for record in records:
             if any(not self.alive.isdisjoint(p.owners) for p in record[1]):
-                self.held[self.count] = record
-                self.numbers.setdefault(record[0], []).append(self.count)
-                self.count += 1
+                self.setdefault(record[0], []).append(record)
 
     def take(self, value):
-        """A repeated spelling is not an identity. Keep its other side for review."""
-        numbers = self.numbers[value]
-        if len(numbers) != 1:
-            self.blocked.add(value)
-            return _pieces(value, mixed=True)
-        del self.numbers[value]
-        return tuple(p._replace(request=None, offset=0) for p in self.held.pop(numbers[0])[1])
+        records = self[value]
+        if len(records) == 1:
+            del self[value]
+            return tuple(p._replace(request=None, offset=0) for p in records[0][1])
+        # A manual decision must not leave the other claim available to
+        # unrelated new text. An empty bucket lasts only through this edit.
+        self.blocked.update(k for _, pieces in records for p in pieces for k in p.owners)
+        records.clear()
+        return _pieces(value, mixed=True)
 
 
 def _pieces(text, keys=(), original=False, mixed=False):
@@ -595,9 +593,9 @@ def restore_cuts(doc, side):
     cuts = _Cuts(replace(doc, **{"removed_" + name: lines}), side)
     spans = [span for span in _rows(text) if text[slice(*span)] in possible]
     unique = Counter(text[slice(*span)] for span in spans)
-    spans = [(a, b) for a, b in spans if unique[text[a:b]] == len(cuts.numbers.get(text[a:b], ())) == 1]
+    spans = [(a, b) for a, b in spans if unique[text[a:b]] == len(cuts.get(text[a:b], ())) == 1]
     patches = _match(text, parts, spans, cuts, ())
-    return replace(doc, **{name: _bind(parts, patches), cuts.name: tuple(cuts.held.values())}) if patches else doc
+    return replace(doc, **{name: _bind(parts, patches), cuts.name: tuple(cuts.remaining())}) if patches else doc
 
 
 def edit(doc, side, start=None, end=None, text=None, *, hand=False, whole=False):
@@ -649,11 +647,10 @@ def _edit(doc, splices):
         if cuts.blocked:
             # Neither half of a disputed move is new text for automatic pairing.
             own, other = ("src", "tgt") if name == "source" else ("tgt", "src")
-            missing = {k for value in cuts.blocked for i in cuts.numbers[value]
-                       for p in cuts.held[i][1] for k in p.owners} - _keys(getattr(now, own))
+            missing = cuts.blocked - _keys(getattr(now, own))
             now = replace(now, **{other: Parts.of(
                 p._replace(mixed=True) if not missing.isdisjoint(p.owners) else p for p in getattr(now, other))})
-        now = replace(now, **{cuts.name: tuple(cuts.held.values())})
+        now = replace(now, **{cuts.name: tuple(cuts.remaining())})
     grown = any(n > 0 for n in gained.values())
     if any(gained.values()):
         chance = (
@@ -763,10 +760,9 @@ def _splice(doc, cuts, side, start, end, text, rewrite=""):
     "run" lines that do not pair off. The new ones stay with every owner of the
     old, also one that stands on a neighbouring line too.
 
-    ``mixed`` on a translation piece only tells ``translations_of`` that which of
-    several lines are its owner's is unknown: a run writing more than one sets it,
-    and nothing else does. On the source it marks text that took in words with no
-    owner."""
+    ``mixed`` marks uncertain boundaries in a rewrite. On unlinked pieces on
+    both sides it also records a disputed return of identical lines. Only a
+    person can choose those pairs."""
     if side not in ("source", "target") or not 0 <= start <= end <= len(getattr(doc, side)):
         raise ValueError("invalid edit")
     name = "src" if side == "source" else "tgt"
@@ -815,7 +811,7 @@ def _splice(doc, cuts, side, start, end, text, rewrite=""):
                 and not _BLANK.search(text.strip())):
             # On a line emptied before: the records say whose line went. Several
             # paragraphs arriving there are more than that line was.
-            gone = {k for _, pieces in cuts.held.values() for p in pieces for k in p.owners}
+            gone = {k for _, pieces in cuts.remaining() for p in pieces for k in p.owners}
             lead, tail = text[:len(text) - len(text.lstrip())], text[len(text.rstrip()):]
             for near in (_beside(reversed(left), lead), _beside(right, tail)):
                 if near and not everything:
@@ -866,7 +862,7 @@ def _splice(doc, cuts, side, start, end, text, rewrite=""):
     # Give cut lines back to lines that read as they did: those touched here,
     # and, for a line just cut, any that was already standing elsewhere.
     cuts.add(records)
-    if not cuts.numbers:
+    if not cuts:
         return new
     lo, hi = a, b + len(text) - len(old)
     spans = [(lo + i, lo + j) for i, j in _rows(text[lo:hi])]
