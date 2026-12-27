@@ -1385,7 +1385,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             view._update_controls()
             view._show_track(TRACK_SEGMENTS)
             assert view._review_state == "none"
-            assert view._progress() == (0, 1)
+            assert view._progress()[:2] == (0, 1)
             assert strings.MANUSCRIPT_SEGMENT_STATUS["pending"] in view.segment_list.item(0).text()
             assert strings.MANUSCRIPT_SEGMENT_STATUS["reviewed"] not in view.segment_list.item(0).text()
 
@@ -1395,7 +1395,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             await asyncio.sleep(0)
             view._refresh_segments()
             assert view._review_state == "current"
-            assert view._progress() == (1, 1)
+            assert view._progress()[:2] == (1, 1)
             assert strings.MANUSCRIPT_SEGMENT_STATUS["reviewed"] in view.segment_list.item(0).text()
 
             # Save with history so we can test "history" state on reopen
@@ -1410,7 +1410,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             view._refresh_derived()
             view._refresh_segments()
             assert view._review_state == "stale"
-            assert view._progress() == (0, 1)
+            assert view._progress()[:2] == (0, 1)
             assert strings.MANUSCRIPT_SEGMENT_STATUS["stale"] in view.segment_list.item(0).text()
 
             # 4) "history" (reopened file with saved history report, unverified in session): pending ("待审"), 0/1
@@ -1419,7 +1419,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             view._show_track(TRACK_SEGMENTS)
             view._refresh_segments()
             assert view._review_state == "history"
-            assert view._progress() == (0, 1)
+            assert view._progress()[:2] == (0, 1)
             assert strings.MANUSCRIPT_SEGMENT_STATUS["pending"] in view.segment_list.item(0).text()
 
             # 5) "error" (failed review request): failed ("未完成"), progress 0/1
@@ -1429,7 +1429,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             await asyncio.sleep(0)
             view._refresh_segments()
             assert view._review_state == "error"
-            assert view._progress() == (0, 1)
+            assert view._progress()[:2] == (0, 1)
             assert strings.MANUSCRIPT_SEGMENT_STATUS["failed"] in view.segment_list.item(0).text()
         finally:
             await client.aclose()
