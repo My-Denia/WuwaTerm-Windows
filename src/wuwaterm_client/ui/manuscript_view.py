@@ -5742,15 +5742,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             prev_raw, next_raw = neighbours
         source, target = self._payload["source"], self._payload["target"]
 
-        def neighbour(text: str | None) -> tuple[str | None, bool]:
-            if not text or not text.strip():
-                return None, False
-            if len(text) > tm.SOURCE_SCALARS[1]:
-                return None, True
-            return text, False
-
-        prev_text, prev_unhashable = neighbour(prev_raw)
-        next_text, next_unhashable = neighbour(next_raw)
+        prev_text, prev_unhashable = tm.memory_neighbour(prev_raw)
+        next_text, next_unhashable = tm.memory_neighbour(next_raw)
         return ActiveSegment(
             source=source[pair.source.core_start:pair.source.core_end],
             target=target[pair.target.core_start:pair.target.core_end],
@@ -6127,62 +6120,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.status_label.setText(template.format(source=candidate.source, target=candidate.target))
 
     def _classify_reuse(self, sources: list[str]) -> list[tm.TmSegmentClassification | None]:
-        """Classify the segments the store can hold, keeping each one's neighbours.
-
-        ``classify_segments_for_tm`` refuses a blank or over-long source (a value
-        it cannot store, which is not a broken file), so those segments are
-        skipped and the rest are classified in runs. Each run is given its
-        neighbours explicitly: a skipped neighbour cannot be hashed by the store
-        either, so it is passed as none - the truth about the context - instead
-        of the text that would be refused.
-        """
-        def readable(text: str) -> bool:
-            return self._memory_text(text) is not None
-
-        def neighbour(index: int) -> tuple[str | None, bool]:
-            if not 0 <= index < len(sources):
-                return None, False
-            text = sources[index]
-            if not text.strip():
-                return None, False
-            if len(text) > tm.SOURCE_SCALARS[1]:
-                return None, True
-            return text, False
-
-        classes: list[tm.TmSegmentClassification | None] = [None] * len(sources)
-        run: list[int] = []
-
-        def flush() -> None:
-            if not run:
-                return
-            items = []
-            for index in run:
-                prev_src, prev_unhashable = neighbour(index - 1)
-                next_src, next_unhashable = neighbour(index + 1)
-                items.append({
-                    "source": sources[index],
-                    "prev_source": prev_src,
-                    "next_source": next_src,
-                    "prev_unhashable": prev_unhashable,
-                    "next_unhashable": next_unhashable,
-                })
-            found = self._translation_memory.classify_segments_for_tm(
-                items,
-                self._payload["direction"],
-                current_terms_db_revision=self._terms_db_revision(),
-                current_game_version=self._game_version(),
-            )
-            for index, item in zip(run, found):
-                classes[index] = item
-            run.clear()
-
-        for position, text in enumerate(sources):
-            if readable(text):
-                run.append(position)
-            else:
-                flush()
-        flush()
-        return classes
+        assert self._translation_memory is not None
+        return tm.classify_manuscript(
+            self._translation_memory, sources, self._payload["direction"],
+            self._terms_db_revision(), self._game_version(),
+        )
 
     def _check_memory_reuse(self) -> None:
         """Count what the memory offers for the current pairing. Reads the memory only.
