@@ -329,8 +329,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._row_texts: list[str] = []
         self._rows_dirty = False
         self._segment_rows: list = []
-        # The pairing the rows were listed from (identity only).
-        self._segment_rows_from: list | None = None
         self._refreshing_lists = False
         # One segment status per pair, valid while the inputs listed in
         # _segment_status are the same objects and values.
@@ -1264,11 +1262,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._highlight_issue_at(side, offset)
             # The memory panel is not a row of the segment list: when the terms
             # track is the one showing, nothing above would refresh it.
-            self._refresh_tm_panel()
+            self._refresh_tm_panel(following=True)
         self.workbenchStatusChanged.emit()
 
     def _highlight_segment_row(self, pairs: list, index: int) -> None:
-        if pairs is not self._segment_rows_from or not 0 <= index < self.segment_list.count():
+        if pairs is not self._segment_rows or not 0 <= index < self.segment_list.count():
             return
         if self.segment_list.currentRow() == index:
             return
@@ -1278,7 +1276,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         finally:
             self._refreshing_lists = False
         self.segment_list.scrollToItem(self.segment_list.item(index))
-        self._render_segment(self._current_segment())
+        self._render_segment(self._current_segment(), refresh_memory=False)
         self._update_tracks()
 
     @staticmethod
@@ -2189,7 +2187,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 row = self._segment_cursor  # restored from progress.current on open
         self._refreshing_lists = True
         try:
-            self._segment_rows, self._segment_rows_from = list(pairs), pairs
+            self._segment_rows = pairs
             seg_rows = []
             for pair in pairs:
                 target_info = self._controller.target_info_for(pair)
@@ -2250,12 +2248,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         index belong to the old text: selecting, finishing or translating it
         would act on the wrong range."""
         pairs = self._cached_pairs()
-        if pairs is None or pairs is not self._segment_rows_from:
+        if pairs is None or pairs is not self._segment_rows:
             return None
         row = self.segment_list.currentRow()
         return self._segment_rows[row] if 0 <= row < len(self._segment_rows) else None
 
-    def _render_segment(self, pair) -> None:
+    def _render_segment(self, pair, *, refresh_memory: bool = True) -> None:
         records = self._records() if pair is not None else None
         record = records[pair.index] if records is not None and pair.index < len(records) else None
         if pair is None:
@@ -2290,10 +2288,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._render_segment_choices(pair.index if record is not None else None)
         self._update_segment_actions()
         self._render_translate_offer()
-        # The memory lists what is confirmed for this segment, so it follows the
-        # same event as the segment details. A read of a local file: cheap, and
-        # nothing is written.
-        self._refresh_tm_panel()
+        if refresh_memory:
+            self._refresh_tm_panel()
 
     def _render_segment_choices(self, index: int | None) -> None:
         """The segment's choices, then history choices that can come back to it.
@@ -5526,9 +5522,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return None
         pair = self._current_segment()
         if pair is not None:
-            for idx, candidate in enumerate(pairs):
-                if candidate is pair or candidate.source.core_start == pair.source.core_start:
-                    return idx
+            return pair.index
         side = self._caret_side
         return self._pair_index_at(pairs, side, self._caret_offset(side))
 
@@ -5567,8 +5561,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if active_seg_idx is not None
             else None
         )
-        if seg_record is None and self._segment_prompt_refs:
-            active_seg_idx, seg_record = next(reversed(self._segment_prompt_refs.items()))
         doc_record = self._document_prompt_ref
 
         if self._prompt_ref_scope == "segment" and seg_record is not None:
@@ -5675,17 +5667,21 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             confirmable=pair.status == STATUS_READY,
         )
 
-    def _refresh_tm_panel(self) -> None:
-        """Re-read the memory for the active segment. Reads only."""
-        self._tm_timer.stop()
+    def _refresh_tm_panel(self, *, following: bool = False) -> None:
+        """Only caret movement may reuse a reading. Edits and store changes refresh it."""
         # A refresh for the same segment (the caret pause landing just after
         # a confirmation) must not flash-hide the offer it just produced;
         # only an actual segment switch drops it.
         if self._tm_promote_candidate is not None and self._tm_promote_segment_identity() != self._tm_promote_segment:
             self._hide_tm_promote_bar()
+        active = self._active_segment_context()
+        if following and not self._tm_timer.isActive() and active == self.tm_panel.active:
+            self._render_prompt_references()
+            return
+        self._tm_timer.stop()
         # A fill plan belongs to the text it counted; a refresh is a new reading.
         self._tm_fill_plan = []
-        self.tm_panel.set_context(self._active_segment_context())
+        self.tm_panel.set_context(active)
         self._render_prompt_references()
 
     def _memory_problem(self) -> str | None:

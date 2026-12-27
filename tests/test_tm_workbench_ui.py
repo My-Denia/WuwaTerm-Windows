@@ -629,7 +629,7 @@ def test_the_panel_follows_the_caret_while_the_terms_track_is_showing(qapp, memo
         # nothing but the caret follow can refresh the memory panel.
         install(view, source, target, alignments=alignments, list_segments=False)
         assert view.track_stack.currentIndex() == 0
-        assert view._segment_rows_from is None
+        assert not view._segment_rows
         view.target_edit.setFocus()
         view.target_edit.set_raw_cursor_offset(0)
         view._caret_side = "target"
@@ -843,6 +843,8 @@ def test_the_reuse_check_counts_fresh_stale_and_unmatched_segments(qapp, memory)
             assert summary.fillable == 1
             assert view.status_label.text() == strings.TM_PANEL_CHECK_SUMMARY.format(fresh=2, stale=1, unmatched=0)
             assert view.tm_panel.fill_button.text() == strings.TM_PANEL_CHECK_FILL.format(n=1)
+            view._follow_caret()
+            assert view.tm_panel.summary is summary
 
             # Filling writes the one empty target, as one edit that undo takes back,
             # and schedules local Layer 1 check asynchronously even when unconfigured.
