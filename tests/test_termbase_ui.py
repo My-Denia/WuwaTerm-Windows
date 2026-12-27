@@ -365,8 +365,8 @@ def test_the_workbench_lists_the_terms_found_in_the_source_text_for_the_current_
     QTest.qWait(450)
     assert panel.hit_texts() == [] and panel.notice_label.text() == strings.TERMBASE_HITS_NONE
     assert panel.basis_label.text() == strings.TERMBASE_MATCH_BASIS.format(direction=strings.TERMBASE_DIRECTION_ZH)
-    view.source_edit.set_raw_text("Open the Burst Window now")
-    view._on_edit()
+    view.source_edit.selectAll()
+    view.source_edit.insertPlainText("Open the Burst Window now")
     QTest.qWait(450)
     assert panel.hit_texts() and "burst window → 爆发窗口" in panel.hit_texts()[0]
 
@@ -661,8 +661,8 @@ def _install_and_edit(view: ManuscriptView, source: str, machine: str, edited: s
     value = empty_workfile()
     value.update(source=source, target=machine, direction="en")
     view._replace_document(value, None)
-    view.target_edit.set_raw_text(edited)
-    view._on_edit()
+    view.target_edit.selectAll()
+    view.target_edit.insertPlainText(edited)
     view._refresh_tm_panel()
 
 
@@ -862,8 +862,8 @@ def test_same_source_segments_do_not_share_a_baseline_and_replace_path_still_off
         # Edit only the third segment and confirm it: its baseline is its own.
         payload_target = view._payload["target"]
         second = payload_target.index(machine, 1)
-        view.target_edit.set_raw_text(payload_target[:second] + 'Visit "Black Shores".')
-        view._on_edit()
+        view.target_edit.select_raw_span(dict(start=second, end=len(payload_target), text=payload_target[second:]))
+        view.target_edit.insertPlainText('Visit "Black Shores".')
         view._refresh_segments()
         view.segment_list.setCurrentRow(2)
         view._refresh_tm_panel()
@@ -912,9 +912,8 @@ def test_single_segment_machine_write_does_not_wash_another_segments_baseline(qa
         # The person edits segment 0 (unconfirmed) …
         target = view._payload["target"]
         start0 = target.index("Dark Coast")
-        view.target_edit.set_raw_text(
-            target[:start0] + "Black Shores" + target[start0 + len("Dark Coast"):])
-        view._on_edit()
+        view.target_edit.select_raw_span(dict(start=start0, end=start0 + len("Dark Coast"), text="Dark Coast"))
+        view.target_edit.insertPlainText("Black Shores")
         # … then a run/machine write lands on segment 2 only.
         raw = view._payload["target"]
         start2 = raw.index(machine, 1)

@@ -478,8 +478,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             editor.lookupRequested.connect(
                 lambda lang, e=editor: self.lookup_selection_in_terms(side=e.side, source_lang=lang)
             )
-            editor.rawChanged.connect(lambda side="source" if editor is self.source_edit else "target",
-                                      e=editor: self._on_edit(edit=(side, *e.last_edit)))
+            editor.rawChanged.connect(lambda e=editor: self._on_edit(e))
             editor.undoRequested.connect(self._undo_replace)
             editor.redoRequested.connect(self._redo_edit)
             editor.compositionChanged.connect(self._on_composition_changed)
@@ -491,7 +490,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.direction_combo = ChevronComboBox(self)
         self.direction_combo.addItem(strings.DIRECTION_TO_EN, "en")
         self.direction_combo.addItem(strings.DIRECTION_TO_ZH, "zh")
-        self.direction_combo.currentIndexChanged.connect(self._on_edit)
+        self.direction_combo.currentIndexChanged.connect(self._direction_changed)
         self.review_button = QPushButton(strings.MANUSCRIPT_REVIEW, self)
         self.review_button.setObjectName("primaryButton")
         self.review_button.clicked.connect(self._start_review)
@@ -3754,43 +3753,34 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.segment_list.setCurrentRow(-1)
         self._render_structure()
 
-    def _on_edit(self, *_args, edit: tuple | None = None) -> None:
+    def _direction_changed(self) -> None:
+        if not self._updating:
+            self.preview.display(None)
+            self._finish(self._controller.set_direction(self.direction_combo.currentData(),
+                                                        view_state=self._editor_state()), editors=False)
+
+    def _on_edit(self, editor: LosslessEditor) -> None:
         if self._updating:
             return
         self.preview.display(None)
-        before = self._draft_snapshot()
-        direction = self.direction_combo.currentData()
-        if direction != before["direction"]:
-            # A new direction clears every explicit alignment (R7).
-            self._finish(self._controller.set_direction(direction, view_state=self._editor_state()),
-                         editors=False)
-            return
-        texts = {"source": self.source_edit.raw_text(), "target": self.target_edit.raw_text()}
-        if texts["source"] == before["source"] and texts["target"] == before["target"]:
-            if edit is not None:
-                # Text rewritten with identical text: still an edit of that range.
-                self._controller.note_edit(edit)
+        side, reported = editor.side, editor.last_edit
+        old_text, text = self._payload[side], editor.raw_text()
+        if text == old_text:
+            # Replacing a range with identical text is still a manual edit.
+            if reported is not None:
+                self._controller.note_edit((side, *reported))
                 self._refresh_semantic()
                 self._update_controls()
             return
-        for side, editor in (("source", self.source_edit), ("target", self.target_edit)):
-            old_text = self._payload[side]
-            if texts[side] == old_text:
-                continue
-            reported = tuple(edit[1:]) if edit is not None and edit[0] == side else None
-            self._update_char_count_for_edit(side, old_text, texts[side], reported)
-            view_state = self._editor_state()
-            if reported is not None and editor.last_edit_view is not None:
-                view_state[side] = editor.last_edit_view
-            outcome = self._controller.edit_text(
-                side,
-                texts[side],
-                edit=reported,
-                view_state=view_state,
-                composing=editor.composition_continues,
-                hand=editor.last_edit_hand if reported is not None else False,
-            )
-            self._finish(outcome, editors=False)
+        self._update_char_count_for_edit(side, old_text, text, reported)
+        view_state = self._editor_state()
+        if editor.last_edit_view is not None:
+            view_state[side] = editor.last_edit_view
+        outcome = self._controller.edit_text(
+            side, text, edit=reported, view_state=view_state,
+            composing=editor.composition_continues, hand=editor.last_edit_hand,
+        )
+        self._finish(outcome, editors=False)
 
     def _start_review(self) -> None:
         """Start the document review from the text as it is now."""

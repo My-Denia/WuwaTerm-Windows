@@ -2108,8 +2108,8 @@ def test_more_details_is_collapsed_by_default(qapp) -> None:
         view.close()
 
 
-def test_remap_alignments_for_side_edit_preserves_shifts_and_drops_crossing() -> None:
-    from wuwaterm_client.document_edits import compute_minimal_splice, remap_alignments_for_side_edit
+def test_remap_for_free_edit_preserves_shifts_and_drops_crossing() -> None:
+    from wuwaterm_client.document_edits import compute_minimal_splice, remap_for_free_edit
 
     old_source = "Alpha. Beta."
     old_target = "甲。 乙。"
@@ -2121,45 +2121,45 @@ def test_remap_alignments_for_side_edit_preserves_shifts_and_drops_crossing() ->
     # Insert outside/after keeps spans intact; insert inside/before shifts or resizes spans.
     appended = old_source + "!"
     assert compute_minimal_splice(old_source, appended) == (len(old_source), len(old_source), 1)
-    assert remap_alignments_for_side_edit(
+    assert remap_for_free_edit(
         alignments, "source", old_source, old_target, appended, old_target,
-    ) == alignments
+    ).alignments == alignments
 
     inserted = "Alpha! Beta."
-    assert remap_alignments_for_side_edit(
+    assert remap_for_free_edit(
         alignments, "source", old_source, old_target, inserted, old_target,
-    ) == [
+    ).alignments == [
         {"source": {"start": 0, "end": 6, "text": "Alpha!"}, "target": {"start": 0, "end": 2, "text": "甲。"}},
         {"source": {"start": 7, "end": 12, "text": "Beta."}, "target": {"start": 3, "end": 5, "text": "乙。"}},
     ]
 
     prefixed = "00 " + old_source
-    assert remap_alignments_for_side_edit(
+    assert remap_for_free_edit(
         alignments, "source", old_source, old_target, prefixed, old_target,
-    ) == [
+    ).alignments == [
         {"source": {"start": 3, "end": 9, "text": "Alpha."}, "target": {"start": 0, "end": 2, "text": "甲。"}},
         {"source": {"start": 10, "end": 15, "text": "Beta."}, "target": {"start": 3, "end": 5, "text": "乙。"}},
     ]
 
     # Target-side safe edit shifts target spans while leaving source untouched.
     prefixed_target = "pre " + old_target
-    assert remap_alignments_for_side_edit(
+    assert remap_for_free_edit(
         alignments, "target", old_source, old_target, old_source, prefixed_target,
-    ) == [
+    ).alignments == [
         {"source": {"start": 0, "end": 6, "text": "Alpha."}, "target": {"start": 4, "end": 6, "text": "甲。"}},
         {"source": {"start": 7, "end": 12, "text": "Beta."}, "target": {"start": 7, "end": 9, "text": "乙。"}},
     ]
 
     # Deleting across a span boundary or deleting an entire span clears alignments.
-    assert remap_alignments_for_side_edit(
+    assert remap_for_free_edit(
         alignments, "source", old_source, old_target, "Alpha", old_target,
-    ) == []
-    assert remap_alignments_for_side_edit(
+    ).alignments == []
+    assert remap_for_free_edit(
         alignments, "source", old_source, old_target, "Alphata.", old_target,
-    ) == []
+    ).alignments == []
 
 
-def test_on_edit_two_sided_fallback_preserves_non_crossing_alignments(qapp) -> None:
+def test_typing_on_both_sides_preserves_non_crossing_alignments(qapp) -> None:
     view = ManuscriptView(ApiClient(None))
     try:
         value = empty_workfile()
@@ -2173,9 +2173,8 @@ def test_on_edit_two_sided_fallback_preserves_non_crossing_alignments(qapp) -> N
             ],
         )
         view._set_payload(value)
-        view.source_edit.set_raw_text("00 Alpha. Beta.")
-        view.target_edit.set_raw_text("前 甲。 乙。")
-        view._on_edit(edit=None)
+        view.source_edit.insertPlainText("00 ")
+        view.target_edit.insertPlainText("前 ")
         assert view._payload["alignments"] == [
             {"source": {"start": 3, "end": 9, "text": "Alpha."}, "target": {"start": 2, "end": 4, "text": "甲。"}},
             {"source": {"start": 10, "end": 15, "text": "Beta."}, "target": {"start": 5, "end": 7, "text": "乙。"}},

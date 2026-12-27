@@ -512,24 +512,6 @@ def remap_for_free_edit(alignments: list | None, side: str, old_source: str, old
     return remap_splice(alignments, side, new_source, new_target, *splice)
 
 
-def remap_for_edit(alignments: list | None, side: str, old_source: str, old_target: str,
-                   new_source: str, new_target: str,
-                   edit: tuple[int, int, int] | None = None) -> AlignmentRemap:
-    """Alignments after an edit of ``side`` the editor reported as ``edit``
-    (``(start, old_end, new_length)``), narrowed to the text it changed; a free
-    edit when there is no report."""
-    if edit is None:
-        return remap_for_free_edit(alignments, side, old_source, old_target, new_source, new_target)
-    before = old_source if side == "source" else old_target
-    after = new_source if side == "source" else new_target
-    splice = narrow_splice(before, after, *edit)
-    if splice is None:
-        return remap_for_free_edit(alignments, side, old_source, old_target, new_source, new_target)
-    if alignments is None:
-        return _unchanged(None)
-    return remap_splice(alignments, side, new_source, new_target, *splice)
-
-
 def remap_for_target_fill(alignments: list | None, source: str, next_target: str,
                           pair_source_start: int, pair_source_end: int, splice_pos: int,
                           core_start: int, core_end: int, delta: int) -> AlignmentRemap:
@@ -693,13 +675,6 @@ def valid_invalidation(item: Any) -> bool:
 
 
 # Compatibility names: the kept alignments only.
-
-def remap_alignments_for_side_edit(alignments: list[dict[str, Any]] | None, side: str, old_source: str,
-                                   old_target: str, new_source: str, new_target: str,
-                                   edit: tuple[int, int, int] | None = None) -> list[dict[str, Any]] | None:
-    """The alignments ``remap_for_edit`` keeps."""
-    return remap_for_edit(alignments, side, old_source, old_target, new_source, new_target, edit).alignments
-
 
 def remap_alignments_for_target_splice(alignments: list[dict[str, Any]] | None, source: str, next_target: str,
                                        start: int, end: int, replacement_len: int) -> list[dict[str, Any]] | None:
