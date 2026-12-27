@@ -988,13 +988,13 @@ def test_termbase_dialog_save_and_preview_callback_and_wrong_document_guard(qapp
         outcome = view._controller.edits.apply_edit(edited)
         view._finish(outcome, editors=True)
         assert view._open_termbase_entry_preview(captured[0], expected_identity=old_identity) is None
-        assert view._active_consistency_preview is None
+        assert view.consistency_card.active_preview is None
 
         # 2. Flipping direction -> previous identity rejected.
         pre_dir_identity = view._current_manuscript_identity()
         view.direction_combo.setCurrentIndex(view.direction_combo.findData("zh"))
         assert view._open_termbase_entry_preview(captured[0], expected_identity=pre_dir_identity) is None
-        assert view._active_consistency_preview is None
+        assert view.consistency_card.active_preview is None
 
         # 3. Switching to another document -> previous identity rejected.
         pre_doc_identity = view._current_manuscript_identity()
@@ -1002,7 +1002,7 @@ def test_termbase_dialog_save_and_preview_callback_and_wrong_document_guard(qapp
         other.update(source="副C：另一稿。", target="Sub: Other.", direction="en")
         view._replace_document(other, None)
         assert view._open_termbase_entry_preview(captured[0], expected_identity=pre_doc_identity) is None
-        assert view._active_consistency_preview is None
+        assert view.consistency_card.active_preview is None
         assert view.consistency_card.preview_host.isHidden()
         assert view.target_edit.raw_text() == "Sub: Other."
     finally:

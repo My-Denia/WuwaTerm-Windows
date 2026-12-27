@@ -402,7 +402,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._document_token: int = 1
         self._consistency_scan: clqa.ConsistencyScanResult = clqa.EMPTY_CONSISTENCY_SCAN
         self._consistency_feedback: str = ""
-        self._active_consistency_preview: clqa.ConsistencyPropagationPreview | None = None
         self._last_applied_review_segments: tuple[int, ...] = ()
         self._last_applied_revision: int | None = None
         self._last_applied_doc_token: int | None = None
@@ -3318,7 +3317,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._last_applied_doc_token = None
         if hasattr(self, "consistency_card"):
             self.consistency_card.invalidate_actions()
-            self._active_consistency_preview = self.consistency_card._active_preview
             self.consistency_card.set_review_changed_action(0, enabled=False, on_click=None)
         srt_draft = (
             self._workspace.structured is not None
@@ -5003,15 +5001,16 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         personal_entries,
         official: clqa.OfficialTermIndex,
     ) -> None:
-        preview = self._active_consistency_preview
-        if preview is None or not hasattr(self, "consistency_card"):
+        if not hasattr(self, "consistency_card"):
+            return
+        preview = self.consistency_card.active_preview
+        if preview is None:
             return
         current_snapshot = self._current_consistency_snapshot()
         if preview.stale or current_snapshot != preview.snapshot or not self._entry_still_matches_preview(
             preview, personal_entries
         ):
             self.consistency_card.mark_preview_stale()
-            self._active_consistency_preview = self.consistency_card._active_preview
             return
         unchecked = self.consistency_card.unchecked_preview_segments()
         direction = self._payload.get("direction")
@@ -5031,7 +5030,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             collision_state=collision_state,
         )
         if refreshed is not None:
-            self._active_consistency_preview = refreshed
             self.consistency_card.render_preview(
                 refreshed,
                 enabled=not self._translating(),
@@ -5084,7 +5082,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         notice_override = ""
         if request.kind == "personal_glossary_drift" and request.entry_kind == "avoid":
             notice_override = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_AVOID_BLOCK.format(source=source_label)
-        self._active_consistency_preview = preview
         self.set_inspector_visible(True)
         self.consistency_card.render_preview(
             preview,
@@ -5137,7 +5134,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         return self._open_consistency_preview(request, source, expected_target)
 
     def _recheck_active_consistency_preview(self) -> None:
-        preview = self._active_consistency_preview
+        preview = self.consistency_card.active_preview
         if preview is None or not self._input_ready() or self._translating():
             return
         direction = self._payload.get("direction")
@@ -5159,7 +5156,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._open_consistency_preview(fresh_request, preview.source_label, preview.target_label)
 
     def _cancel_active_consistency_preview(self) -> None:
-        self._active_consistency_preview = None
         if hasattr(self, "consistency_card"):
             self.consistency_card.clear_preview()
 
@@ -5178,7 +5174,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._reveal_finding(next(filter(self.is_finding_visible, matches), matches[0]))
 
     def _apply_active_consistency_preview(self, selected_segments: tuple[int, ...]) -> None:
-        preview = self._active_consistency_preview
+        preview = self.consistency_card.active_preview
         if preview is None or not self._input_ready() or self._translating():
             return
         if preview.snapshot.document_token is not None and preview.snapshot.document_token != self._document_token:
@@ -5196,7 +5192,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             or not self._entry_still_matches_preview(preview, personal_entries)
         ):
             self.consistency_card.mark_preview_stale()
-            self._active_consistency_preview = self.consistency_card._active_preview
             self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_PREVIEW_STALE)
             return
         if clqa.find_official_term_collision(preview.request.source, direction, official) is not None:
@@ -5234,7 +5229,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if result.applied == 0:
             if any(s.reason == "stale_selection" for s in result.skipped_segments):
                 self.consistency_card.mark_preview_stale()
-                self._active_consistency_preview = self.consistency_card._active_preview
                 self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_PREVIEW_STALE)
                 return
             if result.truncated:
@@ -5271,7 +5265,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 applied=result.applied,
             )
 
-        self._active_consistency_preview = None
         self.consistency_card.clear_preview()
         if edit_outcome.committed:
             self._finish(edit_outcome, editors=True)
@@ -5756,7 +5749,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 active.direction,
                 view_state=self._editor_state(),
             ):
-                if self._consistency_scan.issues or self._active_consistency_preview is not None:
+                if self._consistency_scan.issues or self.consistency_card.active_preview is not None:
                     self._refresh_consistency_lqa(schedule_lookup=False)
                 else:
                     self._consistency_lqa_dirty = True
@@ -6506,7 +6499,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.documentLeaving.emit()
         self._clear_transient_views()
         self._document_token += 1
-        self._active_consistency_preview = None
         self._last_applied_review_segments = ()
         self._last_applied_revision = None
         self._last_applied_doc_token = None

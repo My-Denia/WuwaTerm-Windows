@@ -3251,7 +3251,7 @@ def test_splitting_a_hand_edited_paragraph_with_enter_keeps_both_halves_protecte
         )
         view._open_consistency_preview(req, "秧秧", "Yangyang")
         qapp.processEvents()
-        preview = view._active_consistency_preview
+        preview = view.consistency_card.active_preview
         assert preview is not None
         assert [item.patch.segment_index for item in preview.items] == [3]
         assert any(s.segment_index == 1 and s.reason == "protected" for s in preview.skipped_segments)
@@ -3370,9 +3370,9 @@ def test_unify_find_replace_and_direction_toggle_preserve_protection_semantics(q
             kind="source_rendering_inconsistency", source="秧秧", chosen_target="Yangyang",
         )
         view._open_consistency_preview(req, "秧秧", "Yangyang")
-        assert view._active_consistency_preview is not None
+        assert view.consistency_card.active_preview is not None
         view._apply_active_consistency_preview(
-            tuple(item.patch.segment_index for item in view._active_consistency_preview.items)
+            tuple(item.patch.segment_index for item in view.consistency_card.active_preview.items)
         )
         assert view._current_protected_segments() == set()
 
