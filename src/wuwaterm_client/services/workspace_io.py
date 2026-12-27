@@ -7,8 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -17,6 +15,7 @@ from .. import markdown_report as mdr
 from .. import segment_records as sr
 from .. import strings
 from .. import structured_formats as sf
+from ..file_io import atomic_write_bytes as atomic_write_bytes
 from ..document_edits import copy_payload, normalize_semantic
 from ..manuscript import (
     empty_workfile,
@@ -78,21 +77,6 @@ class WorkspaceState:
         self.path = Path(source_path) if source_path else None
         self.structured = structured
         self.saved_payload = empty_workfile()
-
-
-def atomic_write_bytes(destination: Path, content: bytes) -> None:
-    """Write ``content`` to ``destination`` via a sibling temp file and atomic replace."""
-    fd, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(content)
-        os.replace(temporary, destination)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
-        raise
 
 
 def has_recovery_content(payload: Mapping[str, Any]) -> bool:

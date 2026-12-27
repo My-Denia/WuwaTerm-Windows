@@ -79,7 +79,7 @@ def test_failed_replace_preserves_original_and_removes_temporary_file(tmp_path: 
     def fail_replace(source: str, destination: Path) -> None:
         raise PermissionError("simulated replace failure")
 
-    monkeypatch.setattr(manuscript.os, "replace", fail_replace)
+    monkeypatch.setattr("wuwaterm_client.file_io.os.replace", fail_replace)
     with pytest.raises(PermissionError):
         manuscript.save_workfile(path, sample())
     assert path.read_text(encoding="utf-8") == "original"
