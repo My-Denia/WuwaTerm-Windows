@@ -11,6 +11,7 @@ import asyncio
 import copy
 import itertools
 import re
+from bisect import bisect_right
 from math import ceil
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -1085,7 +1086,10 @@ class TranslationRunner:
             if run.memory and text is not None:
                 item.update(
                     target=text,
-                    refs=[ref for ref in row.get("refs", ()) if run.authorized or ref["kind"] != "user_glossary"],
+                    refs=[
+                        ref for ref in row.get("refs", ())
+                        if run.authorized or ref["kind"] not in ("user_glossary", "memory_reference")
+                    ],
                 )
                 if "baseline" in row:
                     item["baseline"] = visible(row["baseline"]).strip()
@@ -1107,15 +1111,15 @@ class TranslationRunner:
             # Core folds contiguous history into bilingual blocks. Include
             # every member of the block immediately before each pending gap.
             completed = {item["start"]: item["end"] for item, _ in history}
+            ends = [item["end"] for item, _ in history]
             for span in scope:
                 pos = span["start"]
                 while pos in completed and pos < span["end"]:
                     pos = completed[pos]
                 if pos >= span["end"]:
                     continue
-                for item, text in reversed(history):
-                    if item["end"] > pos:
-                        continue
+                for index in range(bisect_right(ends, pos) - 1, -1, -1):
+                    item, text = history[index]
                     if doc.source[item["end"] : pos].strip() or text is None:
                         break
                     item["target"] = text
@@ -1135,6 +1139,10 @@ class TranslationRunner:
                 pos = completed[pos]
             if pos < span["end"]:
                 pending.append((pos, span["end"]))
+        if not pending:
+            body.update(glossary=[], examples=[])
+            return
+        ends = [end for _, end in pending]
         hits, examples = set(), []
         payload = self._edits.payload
         if payload["source"] == run.source:
@@ -1144,9 +1152,11 @@ class TranslationRunner:
         for a, b in source_spans:
             if run.generation != self.translate_generation:
                 return
-            if not any(lo < doc.offset(b) and doc.offset(a) < hi for lo, hi in pending):
+            start, end = doc.offset(a), doc.offset(b)
+            index = bisect_right(ends, start)
+            if index == len(pending) or pending[index][0] >= end:
                 continue
-            text = doc.source[doc.offset(a) : doc.offset(b)]
+            text = doc.source[start:end]
             if not text:
                 continue
             if entries:
@@ -1158,8 +1168,8 @@ class TranslationRunner:
                 if src.strip() and tgt.strip():
                     examples.append(
                         dict(
-                            start=doc.offset(a),
-                            end=doc.offset(b),
+                            start=start,
+                            end=end,
                             source=src,
                             target=tgt,
                             match_kind=ref["match_kind"],
