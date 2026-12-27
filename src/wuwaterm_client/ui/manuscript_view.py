@@ -542,6 +542,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.candidates_label = self._terms_track.candidates_label
         self.choice_area = self._terms_track.choice_area
         self.choice_combo = self._terms_track.choice_combo
+        self.choice_combo.activated.connect(self._preview_term_choice)
         self.choice_button = self._terms_track.choice_button
         self.choice_button.clicked.connect(self._choose_term)
         self.unchoice_button = self._terms_track.unchoice_button
@@ -2820,7 +2821,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if isinstance(span, dict) and type(span.get("start")) is int and type(span.get("end")) is int:
                 positions.append(strings.MANUSCRIPT_POSITION.format(side=side, start=span["start"] + 1, end=span["end"]))
         self.finding_positions.setText("\n".join(positions))
-        pairs = [self._candidate_text(item) for item in finding["candidates"]]
+        candidates = finding["candidates"]
+        # The current pair and the picker already show an exact, single match.
+        same = (not self.choice_area.isHidden() and len(candidates) == 1
+                and candidates[0][self._payload["direction"]] == self.finding_pair.text()
+                and candidates[0]["zh" if self._payload["direction"] == "en" else "en"] == source.get("text"))
+        pairs = [] if same else [self._candidate_text(item) for item in candidates]
         # Choices stay open on what is shown; the notes say what is not.
         notes = [strings.MANUSCRIPT_CANDIDATES_TRUNCATED] if finding["candidates_truncated"] else []
         ref = self._finding_record(index)
@@ -2915,6 +2921,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.choice_state.setText(state)
         self.choice_button.setText(strings.MANUSCRIPT_TERM_CHOICE_RECONFIRM if choice is not None
                                    and not choice["confirmed"] else strings.MANUSCRIPT_TERM_CHOICE_RECORD)
+        self.unchoice_button.setVisible(choice is not None)
         self.choice_area.show()
         self._update_choice_actions()
 
@@ -4103,6 +4110,20 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         else:
             self.segment_list.setCurrentRow(target_pair.index)
         self.status_label.setText(strings.MANUSCRIPT_MISMATCH_JUMPED.format(number=target_pair.index + 1))
+
+    def _preview_term_choice(self, option: int) -> None:
+        """Only a user activation can suggest a replacement. Keep any typed revision."""
+        index = self.current_finding_index()
+        if (self.replace_toggle.isHidden() or self.replacement_edit.isModified()
+                or self._report is None or not 0 <= index < len(self._report["findings"])):
+            return
+        finding = self._report["findings"][index]
+        if not self._target_span_reliable(finding.get("target_span")):
+            return
+        chosen = self.choice_combo.itemData(option)
+        offer = next((c[self._payload["direction"]] for c in finding["candidates"] if c["candidate_id"] == chosen), "")
+        self.replacement_edit.setText(offer)
+        self.replace_toggle.setChecked(bool(offer))
 
     def _offer_replacement(self, index: int) -> None:
         finding = self._report["findings"][index] if self._report is not None and 0 <= index < len(self._report["findings"]) else None
