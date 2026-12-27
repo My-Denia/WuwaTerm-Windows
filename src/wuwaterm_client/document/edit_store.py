@@ -210,7 +210,7 @@ def ownership_of(value: Mapping[str, Any], entries: list[dict] | None = None) ->
         doc = Document.reopen(value["source"], value["target"], value.get("alignments"), confirmed)
     except ValueError:
         doc = Document.reopen(value["source"], value["target"], None, confirmed)
-    return open_protection(replace(doc, inferred=value.get("alignments") is None and bool(doc.target.strip())), entries)
+    return open_protection(doc, entries)
 
 
 _BREAK = re.compile(r"(\r\n|\r|\n)")
@@ -458,7 +458,7 @@ class DocumentEditStore:
             changed = _edited(held, "target", text)
             return stand(changed, lambda line, _: KEEP if line.stood is not None else False)
         if not pasted:
-            return open_protection(replace(Document.reopen(held.source, text), inferred=bool(text.strip())), [])
+            return open_protection(Document.reopen(held.source, text), [])
         src, tgt = _paired(held.source, text)
         if not src or len(src) != len(tgt):
             return None
