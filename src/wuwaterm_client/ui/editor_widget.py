@@ -156,6 +156,7 @@ class LosslessEditor(QPlainTextEdit):
     promoteRequested = Signal()
     lookupRequested = Signal(object)
     translateRequested = Signal(bool)
+    selectionMenu = Signal(object)
 
     side = "source"
 
@@ -435,7 +436,10 @@ class LosslessEditor(QPlainTextEdit):
                 menu.addSeparator()
             promote = menu.addAction(self._promote_label)
             promote.triggered.connect(self.promoteRequested.emit)
+        if has_selection:
+            self.selectionMenu.emit(menu)
         menu.exec(event.globalPos())
+        menu.deleteLater()
 
     @staticmethod
     def typed_with_altgr(event) -> bool:

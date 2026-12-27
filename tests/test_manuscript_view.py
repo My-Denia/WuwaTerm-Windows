@@ -3876,3 +3876,38 @@ def test_picked_term_previews_only_the_selected_occurrence_and_preserves_typing(
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
         asyncio.run(client.aclose())
+
+
+def test_pair_disputed_selections_without_replacing_text(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMenu
+    from wuwaterm_client.document.ownership import Document, edit, plan, translation_of
+
+    doc = Document.seed("甲\n甲\n乙", "X\nY\nZ", [
+        dict(start=i, end=i+1, left=i, right=i+1, drafted=True) for i in (0, 2, 4)])
+    doc = edit(edit(doc, "source", 0, 4, ""), "source", 1, 1, "\n甲")
+    view = ManuscriptView(ApiClient(None))
+    try:
+        view._replace_document(dict(empty_workfile(), source=doc.source, target=doc.target, direction="en"), None, read=doc)
+        edits = view._controller.edits
+        assert edits.pair_selection((2, 3), (4, 5)) is None
+        view._select_ranges((2, 3), (2, 3))
+        menu = QMenu(view)
+        view.target_edit.selectionMenu.emit(menu)
+        action, = menu.actions()
+        action.trigger()
+        assert translation_of(edits.ownership, 2, 3) == (2, 3)
+        assert view.document_dirty
+        assert edits.ownership.target == "X\nY\nZ"
+        view._undo_replace()
+        assert any(n.kind == "ambiguous" for n in plan(edits.ownership).notices)
+        view._redo_edit()
+        path = tmp_path / "manual.json"
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(path), ""))
+        assert view.save_document()
+        assert view.open_path(path)
+        assert translation_of(edits.ownership, 2, 3) == (2, 3)
+        reopened = edits.ownership
+        action.trigger()
+        assert edits.ownership is reopened
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)

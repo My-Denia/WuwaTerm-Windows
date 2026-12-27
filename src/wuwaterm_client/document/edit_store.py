@@ -73,6 +73,9 @@ from .ownership import (
     MANUAL,
     stand,
     Document,
+    _alone,
+    _cut,
+    _keys,
     _paired,
     _paragraphs as ow_paragraphs,
     _whole,
@@ -207,7 +210,7 @@ def ownership_of(value: Mapping[str, Any], entries: list[dict] | None = None) ->
         doc = Document.reopen(value["source"], value["target"], value.get("alignments"), confirmed)
     except ValueError:
         doc = Document.reopen(value["source"], value["target"], None, confirmed)
-    return open_protection(replace(doc, inferred=value.get("alignments") is None and bool(doc.target.strip())), entries)
+    return open_protection(doc, entries)
 
 
 _BREAK = re.compile(r"(\r\n|\r|\n)")
@@ -455,7 +458,7 @@ class DocumentEditStore:
             changed = _edited(held, "target", text)
             return stand(changed, lambda line, _: KEEP if line.stood is not None else False)
         if not pasted:
-            return open_protection(replace(Document.reopen(held.source, text), inferred=bool(text.strip())), [])
+            return open_protection(Document.reopen(held.source, text), [])
         src, tgt = _paired(held.source, text)
         if not src or len(src) != len(tgt):
             return None
@@ -478,6 +481,23 @@ class DocumentEditStore:
         source = [_core(doc.source, *span) for span in src]
         target = [_core(doc.target, *span) for span in tgt]
         return list(zip(source, target)) if translations_of(doc, source) == target else []
+
+    def pair_selection(self, source: tuple[int, int], target: tuple[int, int]) -> Document | None:
+        """A person's choice of whole, unlinked passages. Never steal a live link."""
+        doc = self.ownership
+        if self.payload["alignments"] is not None or doc.uncertain:
+            return None
+        a, b = _core(doc.source, *source)
+        x, y = _core(doc.target, *target)
+        for text, parts, other, start, end in (
+            (doc.source, doc.src, doc.tgt, a, b), (doc.target, doc.tgt, doc.src, x, y),
+        ):
+            if start >= end or not _alone(text, start, end):
+                return None
+            selected = _cut(_cut(parts, start)[1], end - start)[0]
+            if not _keys(selected).isdisjoint(_keys(other)):
+                return None
+        return realign(doc, [{"source": {"start": a, "end": b}, "target": {"start": x, "end": y}}])
 
     def confirm_order(self, shown: Document) -> bool:
         if shown is not self.ownership or not self.proposed_pairs():
