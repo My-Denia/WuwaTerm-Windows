@@ -45,13 +45,12 @@ import datetime
 import hashlib
 import json
 import math
-import os
 import re
 import sqlite3
-import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from .file_io import atomic_write_bytes
 from typing import Any, Final, Literal
 
 TM_FORMAT: Final = "wuwaterm-tm-v1"
@@ -457,24 +456,7 @@ def write_tm_file_atomically(path: Path, data: bytes) -> None:
     """Writes ``data`` through a temporary file in the same directory, flushed
     and fsynced before one ``os.replace``; a failure leaves the previous file."""
     path = Path(path)
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        try:
-            handle = os.fdopen(descriptor, "wb")
-        except BaseException:
-            os.close(descriptor)
-            raise
-        with handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
+    atomic_write_bytes(path, data)
 
 
 def serialize_tm_export(exported_at: str, entries: Iterable[TmJsonEntry]) -> bytes:
