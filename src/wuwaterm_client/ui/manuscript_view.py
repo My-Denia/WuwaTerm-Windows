@@ -13,6 +13,7 @@ import asyncio
 import bisect
 import copy
 import weakref
+from collections import Counter
 from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
@@ -957,9 +958,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.semantic_list = sem.semantic_list
         self.semantic_list.currentRowChanged.connect(self._select_issue)
         self.low_toggle = sem.low_toggle
-        self.low_toggle.toggled.connect(self._low_toggled)
+        self.low_toggle.toggled.connect(self._review_filter_changed)
         self.handled_toggle = sem.handled_toggle
-        self.handled_toggle.toggled.connect(self._handled_toggled)
+        self.handled_toggle.toggled.connect(self._review_filter_changed)
         self.shortcuts_label = sem.shortcuts_label
 
         seg = SegmentsTrackWidget(self)
@@ -1609,14 +1610,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._segment_status_cache[pair.index] = (pair, status)
         return status
 
-    def _progress(self) -> tuple[int, int] | None:
+    def _progress(self) -> tuple[int, int, Counter[str]] | None:
         pairs = self._cached_pairs()
         if pairs is None:
             self._derived_timer.start()
             return None
-        ready = [pair for pair in pairs if pair.status == STATUS_READY]
-        done = sum(1 for pair in ready if self._segment_status(pair) == "reviewed")
-        return done, len(ready)
+        counts = Counter(self._segment_status(pair) for pair in pairs if pair.status == STATUS_READY)
+        return counts["reviewed"], counts.total(), counts
 
     def _semantic_available(self) -> bool:
         return self._controller.reviews.semantic_available()
@@ -1754,37 +1754,34 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             bool(self._controller.reviews.structure.results),
         )
 
-    def _low_toggled(self, _open: bool) -> None:
-        self._refresh_semantic()
-        self._update_tracks()
-
-    def _handled_toggled(self, _open: bool) -> None:
+    def _review_filter_changed(self, _open: bool) -> None:
         self._refresh_semantic()
         self._update_tracks()
 
     def _render_semantic_progress(self) -> None:
-        if self._semantic_state == "error" and not self._semantic_running():
+        # The button and the status card describe the same review, including deferred edits.
+        semantic = self._semantic_available()
+        running = self._semantic_running()
+        has_results = self._has_results()
+        unavailable = self._capabilities is not None and not semantic
+        idle = self._semantic_state == "none" and not running
+        failed_run = self._semantic_state == "error" and not running
+        progress = self._progress() if has_results or not (idle or unavailable or failed_run) else None
+        partial = self._semantic_state in ("paused", "quota") or (has_results and progress and progress[0] < progress[1])
+        self.review_button.setText(strings.MANUSCRIPT_REVIEW_CONTINUE if partial else strings.MANUSCRIPT_REVIEW)
+        if failed_run:
             self._show_status(self._semantic_detail, "danger")
             return
-        semantic = self._semantic_available()
-        if self._capabilities is not None and not semantic and not self._has_results():
-            # The usual state: a short manuscript reviewed for terms only. Its
-            # result is the term report; an empty semantic card would be noise.
-            self.semantic_progress.setText(strings.MANUSCRIPT_SEMANTIC_UNAVAILABLE)
+        if not has_results and (unavailable or idle):
+            self.semantic_progress.setText(
+                strings.MANUSCRIPT_SEMANTIC_UNAVAILABLE if unavailable else strings.MANUSCRIPT_SEMANTIC_NOT_RUN)
             self._hide_status()
             return
-        if self._semantic_state == "none" and not self._has_results() and not self._semantic_running():
-            self.semantic_progress.setText(strings.MANUSCRIPT_SEMANTIC_NOT_RUN)
-            self._hide_status()
-            return
-        progress = self._progress()
         if progress is None:
             return  # refreshed shortly by the derived-state timer
-        done, total = progress
-        pending = sum(1 for issue in self._session.issues() if self._issue_state(issue) in sessions.UNHANDLED)
-        pending = max(0, pending - self._covered_count)  # Layer 1 shows those
+        done, total, counts = progress
         tone, bar = "neutral", None
-        if self._semantic_running():
+        if running:
             # Name the segment actually in flight, numbered as in the segment
             # list; the count of segments already reviewed is separate.
             checking = self._session.pending
@@ -1800,21 +1797,25 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             text = strings.MANUSCRIPT_SEMANTIC_QUOTA.format(done=done, total=total)
             tone, bar = "warn", (done, total)
         else:
-            text = (strings.MANUSCRIPT_SEMANTIC_PROGRESS.format(done=done, total=total, pending=pending) if semantic
-                    else strings.MANUSCRIPT_SEGMENTS_PROGRESS.format(done=done, total=total))
-            statuses = [self._segment_status(pair) for pair in self._cached_pairs() or ()]
-            failed = sum(1 for status in statuses if status in ("failed", "not_reviewed"))
+            issues = self._session.issues() if semantic else ()
+            if semantic:
+                pending = sum(self._issue_state(issue) in sessions.UNHANDLED for issue in issues)
+                text = strings.MANUSCRIPT_SEMANTIC_PROGRESS.format(
+                    done=done, total=total, pending=max(0, pending - self._covered_count))
+            else:
+                text = strings.MANUSCRIPT_SEGMENTS_PROGRESS.format(done=done, total=total)
+            failed = counts["failed"] + counts["not_reviewed"]
             if failed:
                 text += "\n" + strings.MANUSCRIPT_SEMANTIC_FAILED_SEGMENTS.format(count=failed)
                 tone = "warn"
-            if "saved" in statuses:
-                text += "\n" + strings.MANUSCRIPT_SEGMENTS_SAVED.format(count=statuses.count("saved"))
-            elif "stale" in statuses:
-                text += "\n" + strings.MANUSCRIPT_SEGMENTS_RECHECK.format(count=statuses.count("stale"))
+            if counts["saved"]:
+                text += "\n" + strings.MANUSCRIPT_SEGMENTS_SAVED.format(count=counts["saved"])
+            elif counts["stale"]:
+                text += "\n" + strings.MANUSCRIPT_SEGMENTS_RECHECK.format(count=counts["stale"])
             finished = len(sr.parts_of(self._payload).progress["completed"])
             if finished:
                 text += "\n" + strings.MANUSCRIPT_SEGMENTS_FINISHED.format(count=finished)
-            if semantic and not self._session.issues() and done:
+            if semantic and not issues and done:
                 text += "\n" + strings.MANUSCRIPT_SEMANTIC_NONE
         self._show_status(text, tone, bar)
 
@@ -3162,18 +3163,16 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         valid = all(len(value) > 0 for value in (self._payload["source"], self._payload["target"]))
         self.review_button.setEnabled(bool(self._api_client.is_configured and valid and not busy and not composing))
         self.review_button.setVisible(not busy)
-        progress = self._progress() if self._has_results() else None
-        partial = self._semantic_state in ("paused", "quota") or bool(progress and progress[0] < progress[1])
-        self.review_button.setText(strings.MANUSCRIPT_REVIEW_CONTINUE if partial else strings.MANUSCRIPT_REVIEW)
         self.cancel_button.setEnabled(busy)
         self.cancel_button.setVisible(busy)
         self.cancel_button.setText(strings.MANUSCRIPT_REVIEW_PAUSE if self._semantic_running() or self._translating()
                                    else strings.CANCEL_BUTTON)
-        self.translate_button.setEnabled(self._translate_ready() or (
+        ready = self._translate_ready()
+        self.translate_button.setEnabled(ready or (
             isinstance(self._api_client, DirectClient) and not self._api_client.is_configured
             and not busy and not composing and not _blank(self._payload["source"])
         ))
-        self.translate_segment_button.setEnabled(self._translate_ready())
+        self.translate_segment_button.setEnabled(ready)
         if hasattr(self, "retrieval_bar"):
             self.retrieval_bar.set_busy(busy)
         if hasattr(self, "knowledge_panel") and self.knowledge_panel._task is None:
@@ -3204,7 +3203,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.undo_button.setEnabled(self._controller.edits.can_undo() and not composing)
         self.redo_button.setEnabled(self._controller.edits.can_redo() and not composing)
         self.remove_choice_button.setEnabled(0 <= self.conflict_list.currentRow() < len(self._conflict_indexes))
-        self.resolve_conflicts_save_button.setEnabled(not composing and not self._busy())
+        self.resolve_conflicts_save_button.setEnabled(not composing and not busy)
         self.export_prose_button.setEnabled(not composing)
         self.entity_profiles_button.setText(
             strings.ENTITY_PROFILES_EDIT.format(count=len(self._payload.get("entity_profiles") or ())))
@@ -3221,8 +3220,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self.preview.isHidden():
             self.target_header_label.setText(f"{strings.RESULT_LABEL} · {target_language}")
         self.limit_label.setVisible(any(len(self._payload[key]) > _DOCUMENT_REVIEW_LIMIT for key in ("source", "target")))
-        self.document_label.set_full_text(self.document_title + (" *" if self.document_dirty else ""))
-        state = (self._path, self.document_dirty, self._controller.edits.document_revision, self._payload["direction"])
+        dirty = self.document_dirty
+        self.document_label.set_full_text(self.document_title + (" *" if dirty else ""))
+        state = (self._path, dirty, self._controller.edits.document_revision, self._payload["direction"])
         if state != self._document_state:
             self._document_state = state
             self.documentChanged.emit()
