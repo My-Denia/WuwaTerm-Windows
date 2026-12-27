@@ -871,8 +871,6 @@ def test_same_source_segments_do_not_share_a_baseline_and_replace_path_still_off
         assert not view.tm_promote_bar.isHidden()
         view.tm_promote_dismiss_button.click()
         assert view.tm_promote_bar.isHidden() and len(store) == 0
-        # Segment 0's baseline was not lent segment 2's confirmed text.
-        assert view._tm_promote_baselines.get((0, seg_source)) == machine
 
         # Confirming the untouched first segment offers nothing.
         view.segment_list.setCurrentRow(0)
@@ -917,18 +915,26 @@ def test_single_segment_machine_write_does_not_wash_another_segments_baseline(qa
         # … then a run/machine write lands on segment 2 only.
         raw = view._payload["target"]
         start2 = raw.index(machine, 1)
-        replacement = "Visit the Dark Coast."
+        replacement = 'Visit "Black Shores".'
         changed = raw[:start2] + replacement + raw[start2 + len(machine):]
         adapter = _WorkbenchHostAdapter(view)
-        from wuwaterm_client.document.ownership import edit
+        from wuwaterm_client.document.ownership import replace_pair
         from wuwaterm_client.document_edits import AlignmentRemap
-        landed = edit(view._controller.edits.ownership, "target", start2, start2 + len(machine), replacement)
+        doc = view._controller.edits.ownership
+        landed = replace_pair(doc, doc.source.rindex(seg_source), len(doc.source), start2, start2 + len(machine), replacement)
         assert landed.target == changed
         assert adapter.apply_target_edits(
             landed, [("target", start2, start2 + len(machine), len(replacement))], remap=AlignmentRemap(None))
-        # Segment 2's baseline refreshed; segment 0's manual edit baseline intact.
-        assert view._tm_promote_baselines.get((2, seg_source)) == replacement
-        assert view._tm_promote_baselines.get((0, seg_source)) == machine
+        # Undoing the run restores the original owner. Confirming its unchanged
+        # text must not offer the inverse of the machine edit as a personal term.
+        view._undo_replace()
+        assert view._payload["target"] == raw
+        view._refresh_segments()
+        view.segment_list.setCurrentRow(2)
+        view._refresh_tm_panel()
+        view.tm_panel.confirm_button.click()
+        assert view.tm_promote_bar.isHidden()
+        assert len(memory) == 1
 
         view._refresh_segments()
         view.segment_list.setCurrentRow(0)

@@ -55,7 +55,7 @@ class Unit:
     lines: tuple
 
 
-@dataclass(frozen=True, slots=True, eq=False)
+@dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
 class Owner:
     unit: Unit
     source: str
@@ -1522,7 +1522,7 @@ def translations_of(doc: Document, spans):
 def memory_groups(doc: Document, spans: Sequence[tuple[int, int]]):
     """Minimal connected components of ``spans`` joined by live owners.
 
-    Returns ``(first_i, src_spans, tgt_spans, ready, clean, cut)`` per component
+    Returns ``(first_i, src_spans, tgt_spans, ready, clean, cut, owner)`` per component
     in ascending ``first_i`` order. ``clean`` holds iff both sides are single
     contiguous runs (with only whitespace between merged source spans), no
     foreign or unowned target text lies inside, no live owner escapes or shares
@@ -1639,7 +1639,7 @@ def memory_groups(doc: Document, spans: Sequence[tuple[int, int]]):
         if ks:
             comp_spans.setdefault(find(ks[0]), []).append(i)
         else:
-            groups.append((i, ((starts[i], ends[i]),), (), False, False, False))
+            groups.append((i, ((starts[i], ends[i]),), (), False, False, False, None))
     comp_tgt: dict = {}
     for k, hits in tgt_hits.items():
         comp_tgt.setdefault(find(k), []).extend(hits)
@@ -1653,7 +1653,9 @@ def memory_groups(doc: Document, spans: Sequence[tuple[int, int]]):
         clean = (len(s_runs) == 1 and len(t_runs) == 1 and not cut
                  and root not in mixed_roots)
         ready = clean and not any(incomplete[i] for i in idxs)
-        groups.append((idxs[0], s_runs, t_runs, ready, clean, cut))
+        # A lexical correction can be compared to one original only.
+        owner = root if ready and len(idxs) == 1 and all(k is root for k in span_keys[idxs[0]]) else None
+        groups.append((idxs[0], s_runs, t_runs, ready, clean, cut, owner))
     return sorted(groups, key=lambda g: g[0])
 
 
