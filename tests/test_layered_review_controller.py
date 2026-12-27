@@ -599,3 +599,17 @@ def test_direction_change_clears_clean_targeted_cache_and_stale_preview_is_disca
         assert p_ctrl.reviews.repair_preview_for(live_issue) is None
         assert len(p_host.statuses) == status_before
     asyncio.run(scenario())
+
+
+def test_rejected_links_do_not_fall_back_to_ready_pairs() -> None:
+    from wuwaterm_client.document.alignment_state import AlignmentState
+
+    state = AlignmentState()
+    payload = dict(source="A\n\nB", target="甲\n\n乙", alignments=[
+        {"source": dict(start=0, end=1, text="B"), "target": dict(start=0, end=1, text="甲")},
+    ])
+    assert [pair.status for pair in state.current_pairs(payload)] == ["needs_manual_split"]
+    payload["alignments"] = None
+    assert state.cached_pairs(payload) is None
+    pairs = state.current_pairs(payload)
+    assert state.cached_pairs(payload) is pairs and all(pair.status == "ready" for pair in pairs)
