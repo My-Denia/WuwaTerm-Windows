@@ -24,7 +24,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from wuwaterm_client import document_controller as dc
+from wuwaterm_client import document_controller as dc, structure
+from wuwaterm_client.services import provenance_service, translation_runner
 from wuwaterm_client import document_edits as de
 from wuwaterm_client import segment_records as sr
 from wuwaterm_client import semantic, strings
@@ -290,8 +291,8 @@ class StubHost:
         return dict(self.view)
 
     def render_review_state(self) -> None:
-        self.review_states.append((self.controller.review_state, self.controller.review_detail,
-                                   self.controller.request_id))
+        self.review_states.append((self.controller.reviews.review_state, self.controller.reviews.review_detail,
+                                   self.controller.reviews.request_id))
 
     def clear_report(self) -> None:
         self._record("clear_report")
@@ -349,11 +350,11 @@ class StubHost:
         if self.refuse_write:
             return False
         self.writes.append((changed, edit))
-        value = self.controller.draft_snapshot()
+        value = self.controller.edits.draft_snapshot()
         value["target"] = changed
         if remap is not None:
             value["alignments"] = remap.alignments
-        self.controller.apply_edit(value, edits=[edit], remap=remap)
+        self.controller.edits.apply_edit(value, edits=[edit], remap=remap)
         return True
 
 
@@ -364,22 +365,22 @@ def make(client: FakeClient | None = None, payload: dict | None = None) -> tuple
     controller = dc.DocumentRunController(client, host)
     host.controller = controller
     if payload is not None:
-        controller.payload = payload
+        controller.edits.payload = payload
     return controller, client, host
 
 
 async def settle(controller: dc.DocumentRunController, *, limit: int = 2000) -> None:
     """Wait until no run is in flight and its completion callbacks have run."""
     for _ in range(limit):
-        running = [task for task in (controller.task, controller.semantic_task, controller.translate_task,
-                                     controller.structure_task)
+        running = [task for task in (controller.reviews.task, controller.reviews.semantic_task, controller.translator.translate_task,
+                                     controller.reviews.structure_task)
                    if task is not None and not task.done()]
         if running:
             await asyncio.wait(running, timeout=0.05)
             continue
         await asyncio.sleep(0)
-        if all(task is None for task in (controller.task, controller.semantic_task, controller.translate_task,
-                                         controller.structure_task)):
+        if all(task is None for task in (controller.reviews.task, controller.reviews.semantic_task, controller.translator.translate_task,
+                                         controller.reviews.structure_task)):
             return
     raise AssertionError("the controller did not settle")
 
@@ -435,19 +436,19 @@ def test_a_document_review_commits_its_report_snapshot_and_phase() -> None:
         client = FakeClient(capabilities=())
         controller, client, host = make(client, document_draft(source="Jinhsi"))
 
-        controller.start_review()
-        assert controller.review_state == "reviewing" and controller.task is not None
+        controller.reviews.start_review()
+        assert controller.reviews.review_state == "reviewing" and controller.reviews.task is not None
         await settle(controller)
 
-        assert controller.review_state == "current" and controller.request_id == "term"
-        assert controller.term_mode == "document"
+        assert controller.reviews.review_state == "current" and controller.reviews.request_id == "term"
+        assert controller.reviews.term_mode == "document"
         # The report, its snapshot and the document revision are committed once.
-        assert len(controller.payload["history"]) == 1
-        assert controller.payload["history"][0]["report"] == host.reports[-1]
-        assert host.snapshots == [controller.payload["history"][0]]
-        assert controller.document_revision == 1
+        assert len(controller.edits.payload["history"]) == 1
+        assert controller.edits.payload["history"][0]["report"] == host.reports[-1]
+        assert host.snapshots == [controller.edits.payload["history"][0]]
+        assert controller.edits.document_revision == 1
         # A short manuscript with no semantic capability runs no segmented review.
-        assert controller.semantic_task is None and client.semantic_calls == []
+        assert controller.reviews.semantic_task is None and client.semantic_calls == []
         assert client.review_calls[0]["source"] == "Jinhsi"
     asyncio.run(scenario())
 
@@ -455,12 +456,12 @@ def test_a_document_review_commits_its_report_snapshot_and_phase() -> None:
 def test_an_answer_from_a_superseded_generation_is_ignored() -> None:
     async def scenario() -> None:
         controller, client, host = make(FakeClient(capabilities=()), document_draft())
-        controller.generation = 7  # a newer run owns the document now
+        controller.reviews.generation = 7  # a newer run owns the document now
 
-        await controller.run_review(6, "Jinhsi", "今汐", "en", None)
+        await controller.reviews.run_review(6, "Jinhsi", "今汐", "en", None)
 
-        assert controller.review_state == "none", "the stale run must not report a phase"
-        assert controller.payload["history"] == [] and controller.document_revision == 0
+        assert controller.reviews.review_state == "none", "the stale run must not report a phase"
+        assert controller.edits.payload["history"] == [] and controller.edits.document_revision == 0
         assert host.reports == [] and host.snapshots == []
     asyncio.run(scenario())
 
@@ -471,16 +472,16 @@ def test_cancelling_a_document_review_keeps_the_draft_and_says_cancelled() -> No
         gate = asyncio.Event()
         client.hold["review_pair"] = (1, gate)
         controller, client, host = make(client, document_draft())
-        before = dict(controller.payload)
+        before = dict(controller.edits.payload)
 
-        controller.start_review()
+        controller.reviews.start_review()
         await until(lambda: client.review_calls)
         controller.cancel_review()
         gate.set()
         await settle(controller)
 
-        assert controller.review_state == "cancelled"
-        assert controller.payload == before and controller.document_revision == 0
+        assert controller.reviews.review_state == "cancelled"
+        assert controller.edits.payload == before and controller.edits.document_revision == 0
         assert host.reports == []
         # A cancelled review is still a review that was asked for once.
         assert len(client.review_calls) == 1
@@ -491,7 +492,7 @@ def test_cancelling_a_document_review_keeps_the_draft_and_says_cancelled() -> No
 
 async def long_run(client: FakeClient, payload: dict) -> tuple[dc.DocumentRunController, FakeClient, StubHost]:
     controller, client, host = make(client, payload)
-    controller.start_review()
+    controller.reviews.start_review()
     await settle(controller)
     return controller, client, host
 
@@ -500,20 +501,20 @@ def test_a_long_manuscript_probes_the_basis_then_reviews_every_segment() -> None
     async def scenario() -> None:
         controller, client, host = await long_run(FakeClient(), manuscript(words={0: TERM}))
 
-        assert controller.term_mode == "segments" and controller.semantic_state == "done"
-        assert controller.term_basis == BASIS
-        statuses = [record["status"] for record in controller.payload["segments"]]
+        assert controller.reviews.term_mode == "segments" and controller.reviews.semantic_state == "done"
+        assert controller.reviews.term_basis == BASIS
+        statuses = [record["status"] for record in controller.edits.payload["segments"]]
         assert statuses == ["done", "done", "done"]
         # One term check per segment, all after the first response supplied the basis.
         assert len(client.review_calls) == 3
         assert all(call["resolutions"] is None for call in client.review_calls)
         assert [call["source"] for call in client.semantic_calls] == [
-            controller.payload["source"][a:b] for a, b in
-            [(record["source_start"], record["source_end"]) for record in controller.payload["segments"]]]
+            controller.edits.payload["source"][a:b] for a, b in
+            [(record["source_start"], record["source_end"]) for record in controller.edits.payload["segments"]]]
         # One snapshot of this run, holding all three segments.
-        assert len(controller.payload["semantic_history"]) == 1
-        assert len(controller.payload["semantic_history"][0]["segments"]) == 3
-        assert controller.segment_failures == {}
+        assert len(controller.edits.payload["semantic_history"]) == 1
+        assert len(controller.edits.payload["semantic_history"][0]["segments"]) == 3
+        assert controller.reviews.segment_failures == {}
         assert host.reports == []
     asyncio.run(scenario())
 
@@ -521,19 +522,19 @@ def test_a_long_manuscript_probes_the_basis_then_reviews_every_segment() -> None
 def test_a_reopened_manuscript_probes_the_live_basis_once_and_sends_no_term_rechecks() -> None:
     async def scenario() -> None:
         first, _client, _host = await long_run(FakeClient(), manuscript(words={0: TERM}))
-        saved = first.payload
+        saved = first.edits.payload
 
         # Reopened: the records are saved, but this session has no basis yet.
         controller, client, host = await long_run(FakeClient(), saved)
 
-        assert controller.term_basis == BASIS
+        assert controller.reviews.term_basis == BASIS
         # Exactly one term request: the probe for the first segment. Nothing
         # saved is current before that answer.
         assert len(client.review_calls) == 1
         assert client.review_calls[0]["resolutions"] is None
         # The other segments needed no term check at all, only their semantics.
         assert len(client.semantic_calls) == 3
-        assert [record["status"] for record in controller.payload["segments"]] == ["done", "done", "done"]
+        assert [record["status"] for record in controller.edits.payload["segments"]] == ["done", "done", "done"]
     asyncio.run(scenario())
 
 
@@ -542,28 +543,28 @@ def test_a_rejected_request_with_resolutions_falls_back_once_without_them() -> N
         payload = manuscript(words={0: TERM})
         first = (await long_run(FakeClient(), payload))[0]
         # The owner confirms the only candidate, so the next check carries a resolution.
-        record = first.payload["segments"][0]
+        record = first.edits.payload["segments"][0]
         finding = record["result"]["findings"][0]
         start, end = finding["source"]
-        first.put_parts(sr.choose(first.payload, 0, start, end, sr.OFFICIAL_PAIR,
+        first.edits.put_parts(sr.choose(first.edits.payload, 0, start, end, sr.OFFICIAL_PAIR,
                                   CANDIDATE["candidate_id"]))
-        assert first.payload["segments"][0]["status"] == "stale"
-        saved = first.payload
+        assert first.edits.payload["segments"][0]["status"] == "stale"
+        saved = first.edits.payload
 
         client = FakeClient()
         # Core refuses the resolutions once; the fallback (no resolutions) succeeds.
         refusals = [ClientError("invalid_request")]
         client.fail["review_pair"] = refusals
         controller, client, host = make(client, saved)
-        controller.term_basis = BASIS
-        controller.start_review()
+        controller.reviews.term_basis = BASIS
+        controller.reviews.start_review()
         await settle(controller)
 
         assert len(client.review_calls) == 3, client.review_calls
         assert client.review_calls[0]["resolutions"]
         assert client.review_calls[1]["resolutions"] is None, "the fallback carries no resolutions"
         assert client.review_calls[2]["resolutions"], "the kept choice goes out once more"
-        assert controller.payload["segments"][0]["status"] == "done"
+        assert controller.edits.payload["segments"][0]["status"] == "done"
     asyncio.run(scenario())
 
 
@@ -573,10 +574,10 @@ def test_a_fatal_code_stops_the_run_where_it_happened() -> None:
         client.fail["review_pair"] = [ClientError("forbidden")]
         controller, client, _host = await long_run(client, manuscript(words={0: TERM}))
 
-        assert controller.semantic_state == "error"
-        assert controller.semantic_detail == ClientError("forbidden").message
+        assert controller.reviews.semantic_state == "error"
+        assert controller.reviews.semantic_detail == ClientError("forbidden").message
         assert len(client.review_calls) == 1, "nothing else may be asked after a fatal code"
-        assert all(record["status"] == "pending" for record in controller.payload["segments"] if record["result"] is None)
+        assert all(record["status"] == "pending" for record in controller.edits.payload["segments"] if record["result"] is None)
     asyncio.run(scenario())
 
 
@@ -586,9 +587,9 @@ def test_the_same_failure_twice_is_the_service_so_the_run_stops() -> None:
         client.fail["review_pair"] = [ClientError("internal"), ClientError("internal")]
         controller, client, _host = await long_run(client, manuscript(words={0: TERM}))
 
-        assert controller.semantic_state == "error"
+        assert controller.reviews.semantic_state == "error"
         assert len(client.review_calls) == 2, "the streak stops at two, not three"
-        failures = list(controller.segment_failures.values())
+        failures = list(controller.reviews.segment_failures.values())
         assert failures == ["failed", "failed"]
     asyncio.run(scenario())
 
@@ -600,8 +601,8 @@ def test_a_quota_answer_pauses_the_run_and_keeps_what_it_has(code: str) -> None:
         client.fail["review_pair"] = [None, ClientError(code)]
         controller, client, _host = await long_run(client, manuscript(words={0: TERM}))
 
-        assert controller.semantic_state == "quota"
-        records = controller.payload["segments"]
+        assert controller.reviews.semantic_state == "quota"
+        records = controller.edits.payload["segments"]
         assert records[0]["status"] == "done", "the segment that finished is still finished"
         assert records[0]["result"] is not None
         assert len(client.semantic_calls) == 1, "one segment was fully reviewed"
@@ -614,19 +615,19 @@ def test_cancelling_mid_segment_keeps_the_stored_results_and_stops_the_loop() ->
         gate = asyncio.Event()
         client.hold["semantic_review"] = (1, gate)
         controller, client, host = make(client, manuscript(words={0: TERM}))
-        controller.start_review()
+        controller.reviews.start_review()
         await until(lambda: client.semantic_calls)
 
         controller.cancel_review()
-        assert controller.semantic_state == "paused"
+        assert controller.reviews.semantic_state == "paused"
         gate.set()
         await settle(controller)
 
         # The first segment's term result is committed; its semantic answer never is.
-        assert controller.payload["segments"][0]["status"] == "done"
-        assert controller.payload["segments"][1]["result"] is None
+        assert controller.edits.payload["segments"][0]["status"] == "done"
+        assert controller.edits.payload["segments"][1]["result"] is None
         assert len(client.semantic_calls) == 1
-        assert controller.payload.get("semantic_history") is None
+        assert controller.edits.payload.get("semantic_history") is None
         assert "refresh_semantic" in host.calls and "update_controls" in host.calls
     asyncio.run(scenario())
 
@@ -637,15 +638,15 @@ def test_a_whole_manuscript_run_writes_every_piece_as_one_edit() -> None:
     async def scenario() -> None:
         controller, client, host = make(FakeClient(), translation_draft())
 
-        controller.start_translation()
-        assert controller.translate_state == "waiting"
+        controller.translator.start_translation()
+        assert controller.translator.translate_state == "waiting"
         await settle(controller)
 
         assert [call["text"] for call in client.translation_calls] == CORES
-        assert controller.payload["target"] == written(4)
+        assert controller.edits.payload["target"] == written(4)
         assert len(host.writes) == 4
         assert len(controller.edits.history.undo) == 1
-        assert controller.translate_state == "idle" and controller.translate_run is None
+        assert controller.translator.translate_state == "idle" and controller.translator.translate_run is None
         assert host.completed == [0]
     asyncio.run(scenario())
 
@@ -657,23 +658,23 @@ def test_pausing_keeps_the_finished_pieces_and_the_next_press_resumes_there() ->
         client.hold["translate"] = (2, gate)
         controller, client, host = make(client, translation_draft())
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await until(lambda: len(client.translation_calls) == 2)  # the second piece is held
         controller.cancel_review()  # the cancel button while a translation runs
 
         # What finished is written at once, as one edit.
-        assert controller.payload["target"] == written(1)
-        assert controller.translate_state == "paused"
-        run = controller.resumable()
+        assert controller.edits.payload["target"] == written(1)
+        assert controller.translator.translate_state == "paused"
+        run = controller.translator.resumable()
         assert run is not None and run.done == 1
 
         gate.set()
-        controller.start_translation()
+        controller.translator.start_translation()
         await settle(controller)
 
         # The resumed run asks for the held piece again and finishes the rest.
         assert [call["text"] for call in client.translation_calls] == CORES[:2] + CORES[1:]
-        assert controller.payload["target"] == written(4)
+        assert controller.edits.payload["target"] == written(4)
         assert len(host.writes) == 4
     asyncio.run(scenario())
 
@@ -685,14 +686,14 @@ def test_a_hard_stop_rejects_the_answer_of_the_abandoned_run() -> None:
         client.hold["translate"] = (1, gate)
         controller, client, host = make(client, translation_draft())
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await until(lambda: client.translation_calls)
-        controller.stop_translation()
+        controller.translator.stop_translation()
         gate.set()
         await settle(controller)
 
-        assert controller.payload["target"] == "", "nothing the stopped run asked for is written"
-        assert controller.translate_state == "idle" and controller.translate_run is None
+        assert controller.edits.payload["target"] == "", "nothing the stopped run asked for is written"
+        assert controller.translator.translate_state == "idle" and controller.translator.translate_run is None
         assert host.writes == []
     asyncio.run(scenario())
 
@@ -702,11 +703,11 @@ def test_an_editor_that_cannot_show_the_result_writes_nothing() -> None:
         controller, client, host = make(FakeClient(), translation_draft())
         host.refuse_write = True
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await settle(controller)
 
-        assert controller.payload["target"] == ""
-        assert controller.translate_state == "idle"
+        assert controller.edits.payload["target"] == ""
+        assert controller.translator.translate_state == "idle"
         assert host.statuses[-1] == strings.MANUSCRIPT_EDIT_REJECTED
     asyncio.run(scenario())
 
@@ -718,7 +719,7 @@ def test_a_translation_refreshes_the_segment_rows_it_makes_stale() -> None:
     async def scenario() -> None:
         controller, client, host = make(FakeClient(), translation_draft())
         host.calls.clear()
-        controller.start_translation()
+        controller.translator.start_translation()
         assert "refresh_segments_if_shown" in host.calls
         await settle(controller)
         assert host.calls.count("refresh_segments_if_shown") >= 2
@@ -726,11 +727,11 @@ def test_a_translation_refreshes_the_segment_rows_it_makes_stale() -> None:
         gate = asyncio.Event()
         client.hold["translate"] = (1, gate)
         controller, client, host = make(client, translation_draft())
-        controller.start_translation()
+        controller.translator.start_translation()
         await until(lambda: client.translation_calls)
         host.calls.clear()
         controller.cancel_review()
-        assert controller.payload["target"] == "", "nothing finished, so nothing was written"
+        assert controller.edits.payload["target"] == "", "nothing finished, so nothing was written"
         assert "refresh_segments_if_shown" in host.calls
         gate.set()
         await settle(controller)
@@ -781,7 +782,7 @@ def test_the_client_calls_name_the_wire_shapes_they_answer_with() -> None:
     assert typing.get_type_hints(dc.WorkbenchApiClient.translate_document)["return"] is type(None)
     assert typing.get_type_hints(dc.WorkbenchApiClient.get_dictionary)["return"] == dc.DictionaryIdentity | None
     # The same shapes annotate the commits, so the boundary is typed end to end.
-    assert typing.get_type_hints(dc.DocumentRunController.store_semantic)["report"] is semantic.SemanticReviewReport
+    assert typing.get_type_hints(dc.ReviewCoordinator.store_semantic)["report"] is semantic.SemanticReviewReport
     assert typing.get_type_hints(dc.WorkbenchHost.show_term_report)["report"] is ReviewReport
 
 
@@ -843,47 +844,47 @@ def test_an_edit_commits_as_one_step_and_undo_and_redo_restore_it_with_the_view(
     controller, client, host = make(FakeClient(capabilities=()), document_draft())
     host.view = {"side": "target", "source": {"row": 1}, "target": {"row": 2}}
 
-    value = controller.draft_snapshot()
+    value = controller.edits.draft_snapshot()
     value["target"] = "今汐 "
-    outcome = controller.apply_edit(value, edits=[("target", 2, 2, 1)])
+    outcome = controller.edits.apply_edit(value, edits=[("target", 2, 2, 1)])
 
     assert outcome.committed and outcome.review_inputs_changed
-    assert controller.payload["target"] == "今汐 "
-    assert controller.can_undo() and not controller.can_redo()
-    assert controller.document_revision == 1
-    assert controller.history.undo[-1].view == host.view, "the step keeps the host's own view state"
+    assert controller.edits.payload["target"] == "今汐 "
+    assert controller.edits.can_undo() and not controller.edits.can_redo()
+    assert controller.edits.document_revision == 1
+    assert controller.edits.history.undo[-1].view == host.view, "the step keeps the host's own view state"
 
     host.view = {"side": "source", "source": {"row": 9}, "target": {"row": 9}}
     undone = controller.undo()
-    assert controller.document_revision == 2
+    assert controller.edits.document_revision == 2
 
     assert undone.entry.view == {"side": "target", "source": {"row": 1}, "target": {"row": 2}}
-    assert controller.payload["target"] == "今汐"
-    assert controller.can_undo() is False and controller.can_redo()
+    assert controller.edits.payload["target"] == "今汐"
+    assert controller.edits.can_undo() is False and controller.edits.can_redo()
     # Redo records where the owner is now, not where the undone step was.
     redone = controller.redo()
-    assert controller.document_revision == 3
-    assert redone is not None and controller.payload["target"] == "今汐 "
-    assert controller.history.undo[-1].view == {"side": "source", "source": {"row": 9}, "target": {"row": 9}}
+    assert controller.edits.document_revision == 3
+    assert redone is not None and controller.edits.payload["target"] == "今汐 "
+    assert controller.edits.history.undo[-1].view == {"side": "source", "source": {"row": 9}, "target": {"row": 9}}
 
 
 def test_an_unchanged_draft_is_not_a_step() -> None:
     controller, _client, _host = make(FakeClient(capabilities=()), document_draft())
 
-    outcome = controller.apply_edit(controller.draft_snapshot())
+    outcome = controller.edits.apply_edit(controller.edits.draft_snapshot())
 
-    assert not outcome.committed and not controller.can_undo()
-    assert controller.document_revision == 0
+    assert not outcome.committed and not controller.edits.can_undo()
+    assert controller.edits.document_revision == 0
 
 
 def test_a_direction_change_drops_the_other_directions_results() -> None:
     async def scenario() -> None:
         controller, _client, _host = await decision_scene()
         assert controller.session.results
-        value = controller.draft_snapshot()
+        value = controller.edits.draft_snapshot()
         value["direction"] = "zh"
 
-        outcome = controller.apply_edit(value)
+        outcome = controller.edits.apply_edit(value)
 
         assert outcome.committed and outcome.semantic_cleared
         assert controller.session.results == [], "results belong to one direction"
@@ -892,14 +893,14 @@ def test_a_direction_change_drops_the_other_directions_results() -> None:
 
 def test_a_new_document_clears_the_history() -> None:
     controller, _client, _host = make(FakeClient(capabilities=()), document_draft())
-    value = controller.draft_snapshot()
+    value = controller.edits.draft_snapshot()
     value["target"] = "别的"
-    controller.apply_edit(value)
-    assert controller.can_undo()
+    controller.edits.apply_edit(value)
+    assert controller.edits.can_undo()
 
-    controller.clear_history()
+    controller.edits.clear_history()
 
-    assert not controller.can_undo() and not controller.can_redo()
+    assert not controller.edits.can_undo() and not controller.edits.can_redo()
 
 
 # -- term choices -----------------------------------------------------------
@@ -910,13 +911,13 @@ async def term_scene() -> tuple[dc.DocumentRunController, FakeClient, StubHost]:
 
 
 def first_finding(controller: dc.DocumentRunController) -> tuple[int, int, int]:
-    record = controller.payload["segments"][0]
+    record = controller.edits.payload["segments"][0]
     finding = record["result"]["findings"][0]
     return (0, *finding["source"])
 
 
 def choices(controller: dc.DocumentRunController) -> list:
-    return controller.payload["segments"][0]["choices"]
+    return controller.edits.payload["segments"][0]["choices"]
 
 
 def test_choosing_an_official_term_is_a_command_with_an_undo_step() -> None:
@@ -924,16 +925,16 @@ def test_choosing_an_official_term_is_a_command_with_an_undo_step() -> None:
         controller, _client, _host = await term_scene()
         index, start, end = first_finding(controller)
 
-        outcome = controller.choose_term(index, start, end, sr.OFFICIAL_PAIR, CANDIDATE["candidate_id"])
+        outcome = controller.edits.choose_term(index, start, end, sr.OFFICIAL_PAIR, CANDIDATE["candidate_id"])
 
         assert outcome.committed and outcome.changed
         choice = choices(controller)[0]
         assert (choice["choice"], choice["confirmed"]) == (sr.OFFICIAL_PAIR, True)
         assert choice["candidate"]["candidate_id"] == CANDIDATE["candidate_id"]
-        assert controller.payload["segments"][0]["status"] == "stale", "a changed confirmed choice is stale"
+        assert controller.edits.payload["segments"][0]["status"] == "stale", "a changed confirmed choice is stale"
 
         controller.undo()
-        assert choices(controller) == [] and controller.payload["segments"][0]["status"] == "done"
+        assert choices(controller) == [] and controller.edits.payload["segments"][0]["status"] == "done"
         controller.redo()
         assert len(choices(controller)) == 1
     asyncio.run(scenario())
@@ -944,10 +945,10 @@ def test_choosing_not_a_term_and_taking_the_choice_back_again() -> None:
         controller, _client, _host = await term_scene()
         index, start, end = first_finding(controller)
 
-        controller.choose_term(index, start, end, sr.NOT_A_TERM)
+        controller.edits.choose_term(index, start, end, sr.NOT_A_TERM)
         assert choices(controller)[0]["choice"] == sr.NOT_A_TERM
 
-        outcome = controller.unchoose_term(index, start, end)
+        outcome = controller.edits.unchoose_term(index, start, end)
 
         assert outcome.committed
         assert choices(controller) == []
@@ -960,10 +961,10 @@ def test_a_choice_the_records_refuse_commits_nothing() -> None:
         index, start, end = first_finding(controller)
 
         # A candidate that is not this finding's: segment_records refuses it.
-        outcome = controller.choose_term(index, start, end, sr.OFFICIAL_PAIR, "0" * 64)
+        outcome = controller.edits.choose_term(index, start, end, sr.OFFICIAL_PAIR, "0" * 64)
 
         assert not outcome.committed and outcome.reason == de.REASON_FAILED
-        assert choices(controller) == [] and not controller.can_undo()
+        assert choices(controller) == [] and not controller.edits.can_undo()
     asyncio.run(scenario())
 
 
@@ -971,15 +972,15 @@ def test_a_finished_mark_is_one_step_and_a_second_press_changes_nothing() -> Non
     async def scenario() -> None:
         controller, _client, _host = await term_scene()
 
-        outcome = controller.set_finished(0, True)
+        outcome = controller.edits.set_finished(0, True)
         assert outcome.committed and outcome.changed
-        assert controller.payload["progress"]["completed"] == [0]
+        assert controller.edits.payload["progress"]["completed"] == [0]
 
-        again = controller.set_finished(0, True)
+        again = controller.edits.set_finished(0, True)
         assert again.committed and not again.changed, "the records already held that state"
 
         controller.undo()
-        assert controller.payload["progress"]["completed"] == []
+        assert controller.edits.payload["progress"]["completed"] == []
     asyncio.run(scenario())
 
 
@@ -1014,7 +1015,7 @@ async def decision_scene() -> tuple[dc.DocumentRunController, FakeClient, StubHo
     client = FakeClient()
     client.semantic = lambda call: decision_report(call["source"], call["target"])
     controller, client, host = make(client, document_draft(source=DECISION_SOURCE, target=DECISION_TARGET))
-    controller.start_review()
+    controller.reviews.start_review()
     await settle(controller)
     return controller, client, host
 
@@ -1030,25 +1031,25 @@ def test_accepting_an_issue_is_a_domain_command_with_an_undo_step() -> None:
         controller, _client, _host = await decision_scene()
         issue = only_issue(controller)
         accepted = DECISION_TARGET.replace("遇见", GREETS)
-        assert controller.issue_state(issue) == "pending"
-        assert controller.can_accept(issue) and controller.can_adjust(issue) and controller.can_ignore(issue)
+        assert controller.reviews.issue_state(issue) == "pending"
+        assert controller.reviews.can_accept(issue) and controller.reviews.can_adjust(issue) and controller.reviews.can_ignore(issue)
 
-        outcome = controller.accept_issue(issue, can_display=lambda text: True)
+        outcome = controller.reviews.accept_issue(issue, can_display=lambda text: True)
 
         assert outcome.committed and outcome.changed
-        assert controller.payload["target"] == accepted
-        assert [d["decision"] for d in controller.payload["semantic_decisions"]] == ["accepted"]
-        decision = controller.payload["semantic_decisions"][0]
+        assert controller.edits.payload["target"] == accepted
+        assert [d["decision"] for d in controller.edits.payload["semantic_decisions"]] == ["accepted"]
+        decision = controller.edits.payload["semantic_decisions"][0]
         assert decision["applied_text"] == GREETS
         assert decision["target_revision"] == semantic.text_revision(DECISION_TARGET)
-        assert controller.issue_state(issue) == "accepted"
-        assert not controller.can_accept(issue) and not controller.can_ignore(issue)
+        assert controller.reviews.issue_state(issue) == "accepted"
+        assert not controller.reviews.can_accept(issue) and not controller.reviews.can_ignore(issue)
 
         controller.undo()
-        assert controller.payload["target"] == DECISION_TARGET
-        assert controller.payload.get("semantic_decisions") == []
+        assert controller.edits.payload["target"] == DECISION_TARGET
+        assert controller.edits.payload.get("semantic_decisions") == []
         controller.redo()
-        assert controller.payload["target"] == accepted
+        assert controller.edits.payload["target"] == accepted
     asyncio.run(scenario())
 
 
@@ -1057,14 +1058,14 @@ def test_ignoring_an_issue_records_the_decision_without_touching_the_text() -> N
         controller, _client, _host = await decision_scene()
         issue = only_issue(controller)
 
-        outcome = controller.ignore_issue(issue)
+        outcome = controller.reviews.ignore_issue(issue)
 
         assert outcome.committed
-        assert controller.payload["target"] == DECISION_TARGET
-        assert [d["decision"] for d in controller.payload["semantic_decisions"]] == ["ignored"]
-        assert controller.issue_state(issue) == "ignored"
-        assert not controller.can_ignore(issue), "a decision already made is not decided again"
-        assert not controller.can_accept(issue)
+        assert controller.edits.payload["target"] == DECISION_TARGET
+        assert [d["decision"] for d in controller.edits.payload["semantic_decisions"]] == ["ignored"]
+        assert controller.reviews.issue_state(issue) == "ignored"
+        assert not controller.reviews.can_ignore(issue), "a decision already made is not decided again"
+        assert not controller.reviews.can_accept(issue)
     asyncio.run(scenario())
 
 
@@ -1073,12 +1074,12 @@ def test_adjusting_an_issue_applies_the_owners_own_replacement() -> None:
         controller, _client, _host = await decision_scene()
         issue = only_issue(controller)
 
-        outcome = controller.adjust_issue(issue, "碰见", can_display=lambda text: True)
+        outcome = controller.reviews.adjust_issue(issue, "碰见", can_display=lambda text: True)
 
         assert outcome.committed
-        assert controller.payload["target"] == DECISION_TARGET.replace("遇见", "碰见")
-        assert controller.payload["semantic_decisions"][0]["decision"] == "adjusted"
-        assert controller.payload["semantic_decisions"][0]["applied_text"] == "碰见"
+        assert controller.edits.payload["target"] == DECISION_TARGET.replace("遇见", "碰见")
+        assert controller.edits.payload["semantic_decisions"][0]["decision"] == "adjusted"
+        assert controller.edits.payload["semantic_decisions"][0]["applied_text"] == "碰见"
     asyncio.run(scenario())
 
 
@@ -1087,11 +1088,11 @@ def test_a_decision_the_editor_cannot_display_commits_nothing() -> None:
         controller, _client, _host = await decision_scene()
         issue = only_issue(controller)
 
-        outcome = controller.accept_issue(issue, can_display=lambda text: False)
+        outcome = controller.reviews.accept_issue(issue, can_display=lambda text: False)
 
         assert not outcome.committed and outcome.reason == de.REASON_REJECTED
-        assert controller.payload["target"] == DECISION_TARGET
-        assert not controller.can_undo()
+        assert controller.edits.payload["target"] == DECISION_TARGET
+        assert not controller.edits.can_undo()
     asyncio.run(scenario())
 
 
@@ -1100,14 +1101,14 @@ def test_a_decision_whose_span_moved_is_refused_as_stale() -> None:
         controller, _client, _host = await decision_scene()
         issue = only_issue(controller)
         # An edit inside the reported text: the suggestion no longer describes it.
-        controller.apply_edit({"target": DECISION_TARGET.replace("遇见", "碰见")})
+        controller.edits.apply_edit({"target": DECISION_TARGET.replace("遇见", "碰见")})
 
-        assert controller.issue_state(issue) == "stale"
-        assert not controller.can_accept(issue)
-        outcome = controller.accept_issue(issue, can_display=lambda text: True)
+        assert controller.reviews.issue_state(issue) == "stale"
+        assert not controller.reviews.can_accept(issue)
+        outcome = controller.reviews.accept_issue(issue, can_display=lambda text: True)
 
         assert not outcome.committed and outcome.reason == de.REASON_STALE
-        assert controller.payload["target"] == DECISION_TARGET.replace("遇见", "碰见")
+        assert controller.edits.payload["target"] == DECISION_TARGET.replace("遇见", "碰见")
     asyncio.run(scenario())
 
 
@@ -1132,22 +1133,22 @@ def test_localized_decision_splice_preserves_and_shifts_explicit_alignments() ->
             else semantic_report(call["source"], call["target"])
         )
         controller, _client, _host = make(client, copy_payload_for_alignment_test(source, target, alignments))
-        controller.start_review()
+        controller.reviews.start_review()
         await settle(controller)
         issue = only_issue(controller)
-        outcome = controller.accept_issue(issue, can_display=lambda text: True)
+        outcome = controller.reviews.accept_issue(issue, can_display=lambda text: True)
         assert outcome.committed and outcome.changed
         expected_t2 = t2.replace("遇见", GREETS)
-        assert controller.payload["target"] == f"{p1_t}\n\n{expected_t2}"
-        assert controller.payload["alignments"][0]["target"] == {"start": 0, "end": len(p1_t), "text": p1_t}
-        assert controller.payload["alignments"][1]["target"] == {
+        assert controller.edits.payload["target"] == f"{p1_t}\n\n{expected_t2}"
+        assert controller.edits.payload["alignments"][0]["target"] == {"start": 0, "end": len(p1_t), "text": p1_t}
+        assert controller.edits.payload["alignments"][1]["target"] == {
             "start": p2_t_start,
             "end": p2_t_start + len(expected_t2),
             "text": expected_t2,
         }
         controller.undo()
-        assert controller.payload["target"] == target
-        assert controller.payload["alignments"][1]["target"]["text"] == t2
+        assert controller.edits.payload["target"] == target
+        assert controller.edits.payload["alignments"][1]["target"]["text"] == t2
 
         # A fill whose pair region holds no untranslated entry is a plain
         # insertion: the entry outside it keeps its source anchor, untouched.
@@ -1189,18 +1190,18 @@ def test_batch_resume_reopened_untranslated_partial_prefix_and_retranslate_undo(
         ]
         p = copy_payload_for_alignment_test(source, target, alignments)
         controller, client, host = make(FakeClient(), p)
-        assert controller.has_resumable_remainder() is True
-        controller.start_translation()
+        assert controller.translator.has_resumable_remainder() is True
+        controller.translator.start_translation()
         await settle(controller)
         assert [c["text"] for c in client.translation_calls] == [p2, p3]
         t2 = f"[{p2}]"
         t3 = f"[{p3}]"
-        assert controller.payload["target"] == f"{target}\n\n{t2}\n\n{t3}"
+        assert controller.edits.payload["target"] == f"{target}\n\n{t2}\n\n{t3}"
         t2_start = len(target) + 2
         t2_end = t2_start + len(t2)
         t3_start = t2_end + 2
         t3_end = t3_start + len(t3)
-        assert controller.payload["alignments"] == [
+        assert controller.edits.payload["alignments"] == [
             {"source": {"start": 0, "end": s1_end, "text": p1}, "target": {"start": 0, "end": len(target), "text": target}},
             {"source": {"start": s2_start, "end": s2_end, "text": p2}, "target": {"start": t2_start, "end": t2_end, "text": t2}},
             {"source": {"start": s3_start, "end": s3_end, "text": p3}, "target": {"start": t3_start, "end": t3_end, "text": t3}},
@@ -1211,23 +1212,23 @@ def test_batch_resume_reopened_untranslated_partial_prefix_and_retranslate_undo(
         # cleanly), however short the document.
         short_existing = copy_payload_for_alignment_test("  First paragraph.\n\nSecond paragraph.\n", "已有译文", None)
         c_short, cl_short, _ = make(FakeClient(), short_existing)
-        assert c_short.has_resumable_remainder() is True
-        c_short.start_translation()
+        assert c_short.translator.has_resumable_remainder() is True
+        c_short.translator.start_translation()
         await settle(c_short)
         assert not cl_short.translation_calls and c_short.translator.question().translated == 1
-        c_short.translator.answer((c_short.payload["source"].index("Second"), 1))
+        c_short.translator.answer((c_short.edits.payload["source"].index("Second"), 1))
         await settle(c_short)
         assert [c["text"] for c in cl_short.translation_calls] == ["Second paragraph."]
-        assert c_short.payload["target"] == "已有译文\n\n[Second paragraph.]\n"
+        assert c_short.edits.payload["target"] == "已有译文\n\n[Second paragraph.]\n"
 
         partial_src = f"{p1}\n\n{p2}\n\n{p3}"
         partial = copy_payload_for_alignment_test(partial_src, "Prefix one.\n", None)
         c2, cl2, _h2 = make(FakeClient(capabilities=(dc.semantic.CAPABILITY_TRANSLATION_CONTEXT,)), partial)
-        assert c2.has_resumable_remainder() is True
+        assert c2.translator.has_resumable_remainder() is True
         c2.translator.answer((len(p1) + 2, 2))
         await settle(c2)
         assert [c["text"] for c in cl2.translation_calls] == [p2, p3]
-        assert c2.payload["target"] == f"Prefix one.\n\n[{p2}]\n\n[{p3}]"
+        assert c2.edits.payload["target"] == f"Prefix one.\n\n[{p2}]\n\n[{p3}]"
 
         # Non-adjacent untranslated regions use the immediate preceding ready pair as before context, not an earlier batch output.
         p4 = "甲四。" + "文" * 980
@@ -1248,7 +1249,7 @@ def test_batch_resume_reopened_untranslated_partial_prefix_and_retranslate_undo(
             FakeClient(capabilities=(dc.semantic.CAPABILITY_TRANSLATION_CONTEXT,)),
             copy_payload_for_alignment_test(non_adj_src, non_adj_target, non_adj_align),
         )
-        c_na.start_translation()
+        c_na.translator.start_translation()
         await settle(c_na)
 
         # Blank-target full write drops stale target:None regions instead of leaving them unfilled.
@@ -1260,22 +1261,22 @@ def test_batch_resume_reopened_untranslated_partial_prefix_and_retranslate_undo(
             ],
         )
         c_sb, _cl_sb, _ = make(FakeClient(), stale_blank)
-        c_sb.start_translation()
+        c_sb.translator.start_translation()
         await settle(c_sb)
-        assert all(row["target"] for row in c_sb.payload["alignments"])
+        assert all(row["target"] for row in c_sb.edits.payload["alignments"])
 
         # 3. Single-segment retranslate of a ready pair updates target & preserves shifted alignments.
         pairs = controller.current_pairs()
         assert len(pairs) == 3
         prior_calls = len(client.translation_calls)
-        controller.retranslate_segment(pairs[0])
+        controller.translator.retranslate_segment(pairs[0])
         await settle(controller)
         assert len(client.translation_calls) == prior_calls + 1
         t1 = f"[{p1}]"
-        assert controller.payload["target"] == f"{t1}\n\n{t2}\n\n{t3}"
-        assert controller.payload["alignments"][0]["target"]["text"] == t1
-        assert controller.payload["alignments"][1]["target"]["text"] == t2
-        assert controller.payload["alignments"][2]["target"]["text"] == t3
+        assert controller.edits.payload["target"] == f"{t1}\n\n{t2}\n\n{t3}"
+        assert controller.edits.payload["alignments"][0]["target"]["text"] == t1
+        assert controller.edits.payload["alignments"][1]["target"]["text"] == t2
+        assert controller.edits.payload["alignments"][2]["target"]["text"] == t3
     asyncio.run(scenario())
 
 
@@ -1305,25 +1306,25 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
         edited_sources[2] = "第2段已修改的新内容。" + "文" * 960
         client = FakeClient(capabilities=(
             dc.semantic.CAPABILITY_TRANSLATION_CONTEXT,
-            dc.structure.CAPABILITY_STRUCTURE_CHECK,
+            structure.CAPABILITY_STRUCTURE_CHECK,
         ))
         host = StubHost()
         draft = empty_workfile()
         draft.update(source="\n\n".join(edited_sources), target="", direction="en")
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.payload = draft
-        controller.term_basis = dict(BASIS)
+        controller.edits.payload = draft
+        controller.reviews.term_basis = dict(BASIS)
         controller.record_live_review_dictionary(BASIS["dictionary"])
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await settle(controller)
 
         # Only segments 1, 2, 3 were sent to the model; 0, 4, 5 had zero model calls.
         assert [c["text"] for c in client.translation_calls] == [
             edited_sources[1], edited_sources[2], edited_sources[3],
         ]
-        assert controller.payload["target"] == "\n\n".join([
+        assert controller.edits.payload["target"] == "\n\n".join([
             original_targets[0],
             f"[{edited_sources[1]}]",
             f"[{edited_sources[2]}]",
@@ -1331,8 +1332,8 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
             original_targets[4],
             original_targets[5],
         ])
-        assert len(controller.payload["alignments"]) == 6
-        assert [a["target"]["text"] for a in controller.payload["alignments"]] == [
+        assert len(controller.edits.payload["alignments"]) == 6
+        assert [a["target"]["text"] for a in controller.edits.payload["alignments"]] == [
             original_targets[0],
             f"[{edited_sources[1]}]",
             f"[{edited_sources[2]}]",
@@ -1341,9 +1342,9 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
             original_targets[5],
         ]
         # Layer 1 structure check ran locally (0 HTTP calls) after incremental translation.
-        assert controller.structure.phase == "done"
+        assert controller.reviews.structure.phase == "done"
 
-        summary = controller.last_tm_translation_summary
+        summary = controller.translator.last_tm_translation_summary
         assert summary is not None
         assert summary["reused_segments"] == 3
         assert summary["translated_segments"] == 3
@@ -1360,39 +1361,39 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
                 assert secret not in status_entry
 
         # Case 2: All 6 segments unchanged -> 0 model calls, 100% reused, Layer 1 triggered.
-        client2 = FakeClient(capabilities=(dc.structure.CAPABILITY_STRUCTURE_CHECK,))
+        client2 = FakeClient(capabilities=(structure.CAPABILITY_STRUCTURE_CHECK,))
         host2 = StubHost()
         draft2 = empty_workfile()
         draft2.update(source="\n\n".join(original_sources), target="", direction="en")
         c2 = dc.DocumentRunController(client2, host2, translation_memory=memory)
         host2.controller = c2
-        c2.payload = draft2
-        c2.term_basis = dict(BASIS)
+        c2.edits.payload = draft2
+        c2.reviews.term_basis = dict(BASIS)
         c2.record_live_review_dictionary(BASIS["dictionary"])
 
-        c2.start_translation()
+        c2.translator.start_translation()
         await settle(c2)
 
         assert client2.translation_calls == []
-        assert c2.payload["target"] == "\n\n".join(original_targets)
-        assert c2.structure.phase == "done"
-        assert c2.last_tm_translation_summary["reused_segments"] == 6
-        assert c2.last_tm_translation_summary["model_calls"] == 0
+        assert c2.edits.payload["target"] == "\n\n".join(original_targets)
+        assert c2.reviews.structure.phase == "done"
+        assert c2.translator.last_tm_translation_summary["reused_segments"] == 6
+        assert c2.translator.last_tm_translation_summary["model_calls"] == 0
         assert any("记忆复用 6/6 段" in s and "模型调用 0 次" in s for s in host2.statuses)
         assert host2.statuses[-1] == strings.MANUSCRIPT_L1_CLEAN.format(checked=6)
 
         # Case 3: Missing verified terms_db_revision (term_basis=None) -> falls back to original full model path.
-        client3 = FakeClient(capabilities=(dc.structure.CAPABILITY_STRUCTURE_CHECK,))
+        client3 = FakeClient(capabilities=(structure.CAPABILITY_STRUCTURE_CHECK,))
         host3 = StubHost()
         draft3 = empty_workfile()
         draft3.update(source="\n\n".join(original_sources[:2]), target="", direction="en")
         c3 = dc.DocumentRunController(client3, host3, translation_memory=memory)
         host3.controller = c3
-        c3.payload = draft3
-        c3.start_translation()
+        c3.edits.payload = draft3
+        c3.translator.start_translation()
         await settle(c3)
         assert [c["text"] for c in client3.translation_calls] == original_sources[:2]
-        assert c3.last_tm_translation_summary is None
+        assert c3.translator.last_tm_translation_summary is None
 
         # Case 4: Homograph Encore! moved to manuscript end (next disappeared -> None) or in new context
         # is never skipped when resuming untranslated segments in an aligned draft.
@@ -1413,24 +1414,24 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
             {"source": {"start": len(homograph_src) - len(review_outro), "end": len(homograph_src), "text": review_outro},
              "target": None},
         ]
-        client4 = FakeClient(capabilities=(dc.structure.CAPABILITY_STRUCTURE_CHECK,))
+        client4 = FakeClient(capabilities=(structure.CAPABILITY_STRUCTURE_CHECK,))
         host4 = StubHost()
         draft4 = empty_workfile()
         draft4.update(source=homograph_src, target=intro_target, direction="en", alignments=c4_align)
         c4 = dc.DocumentRunController(client4, host4, translation_memory=memory)
         host4.controller = c4
-        c4.payload = draft4
-        c4.term_basis = dict(BASIS)
+        c4.edits.payload = draft4
+        c4.reviews.term_basis = dict(BASIS)
         c4.record_live_review_dictionary(BASIS["dictionary"])
 
-        c4.start_translation()
+        c4.translator.start_translation()
         await settle(c4)
         # review_outro matches context_exact_fresh (skipped, 0 model calls); Encore! is exact_fresh -> sent to model!
         assert [c["text"] for c in client4.translation_calls] == [encore]
-        assert c4.last_tm_translation_summary["reused_segments"] == 1
-        assert c4.last_tm_translation_summary["translated_segments"] == 1
-        assert "Audience applauds." in c4.payload["target"]
-        assert f"[{encore}]" in c4.payload["target"]
+        assert c4.translator.last_tm_translation_summary["reused_segments"] == 1
+        assert c4.translator.last_tm_translation_summary["translated_segments"] == 1
+        assert "Audience applauds." in c4.edits.payload["target"]
+        assert f"[{encore}]" in c4.edits.payload["target"]
 
         # Encore! moved to the end after story_prev (next_source=None) also degrades to exact -> sent to model!
         story_prev_long = story_prev + "剧" * 960
@@ -1443,16 +1444,16 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
              "target": {"start": 0, "end": len(story_target), "text": story_target}},
             {"source": {"start": len(story_prev_long) + 2, "end": len(end_src), "text": encore}, "target": None},
         ]
-        client4b = FakeClient(capabilities=(dc.structure.CAPABILITY_STRUCTURE_CHECK,))
+        client4b = FakeClient(capabilities=(structure.CAPABILITY_STRUCTURE_CHECK,))
         host4b = StubHost()
         draft4b = empty_workfile()
         draft4b.update(source=end_src, target=story_target, direction="en", alignments=c4b_align)
         c4b = dc.DocumentRunController(client4b, host4b, translation_memory=memory)
         host4b.controller = c4b
-        c4b.payload = draft4b
-        c4b.term_basis = dict(BASIS)
+        c4b.edits.payload = draft4b
+        c4b.reviews.term_basis = dict(BASIS)
         c4b.record_live_review_dictionary(BASIS["dictionary"])
-        c4b.start_translation()
+        c4b.translator.start_translation()
         await settle(c4b)
         assert [c["text"] for c in client4b.translation_calls] == [encore]
     asyncio.run(scenario())
@@ -1492,14 +1493,14 @@ def test_incremental_prefill_preserves_middle_segment_review_and_reports_honest_
                 t_span = None
             aligns.append({"source": s_span, "target": t_span})
 
-        client = FakeClient(capabilities=(dc.structure.CAPABILITY_STRUCTURE_CHECK,))
+        client = FakeClient(capabilities=(structure.CAPABILITY_STRUCTURE_CHECK,))
         host = StubHost()
         draft = empty_workfile()
         draft.update(source=full_src, target=raw_tgt, direction="en", alignments=aligns)
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.payload = draft
-        controller.term_basis = dict(BASIS)
+        controller.edits.payload = draft
+        controller.reviews.term_basis = dict(BASIS)
         controller.record_live_review_dictionary(BASIS["dictionary"])
 
         pairs_before = controller.current_pairs()
@@ -1518,35 +1519,35 @@ def test_incremental_prefill_preserves_middle_segment_review_and_reports_honest_
             controller.session.add(res)
             results.append((res, txt))
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await settle(controller)
 
         assert client.translation_calls == []
-        assert controller.payload["target"] == f"{t0}\n\nTM Target 1.\n\n{t2}\n\nTM Target 3.\n\n{t4}"
+        assert controller.edits.payload["target"] == f"{t0}\n\nTM Target 1.\n\n{t2}\n\nTM Target 3.\n\n{t4}"
         for res, expected_txt in results:
             assert res.invalid is False
             cs, ce = res.target_core
-            assert controller.payload["target"][cs:ce] == expected_txt
+            assert controller.edits.payload["target"][cs:ce] == expected_txt
 
         # 2. 3 short segments fitting into 1 packed request (baseline=1), middle hits TM -> actual=2 requests.
         # The service reports actual calls, including repairs.
         short_sources = ["短句甲。", "短句乙。", "短句丙。"]
         memory.add(short_sources[1], "Short B.", "en", prev_source=short_sources[0], next_source=short_sources[2],
                    origin=tm.TM_ORIGIN_HUMAN, terms_db_revision=rev)
-        client2 = FakeClient(capabilities=(dc.structure.CAPABILITY_STRUCTURE_CHECK,))
+        client2 = FakeClient(capabilities=(structure.CAPABILITY_STRUCTURE_CHECK,))
         host2 = StubHost()
         draft2 = empty_workfile()
         draft2.update(source="\n\n".join(short_sources), target="", direction="en")
         c2 = dc.DocumentRunController(client2, host2, translation_memory=memory)
         host2.controller = c2
-        c2.payload = draft2
-        c2.term_basis = dict(BASIS)
+        c2.edits.payload = draft2
+        c2.reviews.term_basis = dict(BASIS)
         c2.record_live_review_dictionary(BASIS["dictionary"])
-        c2.start_translation()
+        c2.translator.start_translation()
         await settle(c2)
 
         assert [c["text"] for c in client2.translation_calls] == [short_sources[0], short_sources[2]]
-        s2 = c2.last_tm_translation_summary
+        s2 = c2.translator.last_tm_translation_summary
         assert s2["model_calls"] == 2
         no_saving_status = next(st for st in host2.statuses if "模型调用 2 次" in st)
         assert "节省" not in no_saving_status
@@ -1577,16 +1578,16 @@ def test_incremental_prefill_preserves_middle_segment_review_and_reports_honest_
         draft3["history"] = [{"source": mixed_src, "target": mixed_tgt, "direction": "en", "report": new_report}]
         c3 = dc.DocumentRunController(client3, host3, translation_memory=memory)
         host3.controller = c3
-        c3.payload = draft3
-        c3.trusted_snapshots.append(copy.deepcopy(draft3["history"][0]))
-        c3.term_basis = dict(BASIS)  # older basis must NOT shadow new_report
+        c3.edits.payload = draft3
+        c3.edits.trusted_snapshots.append(copy.deepcopy(draft3["history"][0]))
+        c3.reviews.term_basis = dict(BASIS)  # older basis must NOT shadow new_report
         c3.record_live_review_dictionary(new_report["dictionary"])
-        c3.start_translation()
+        c3.translator.start_translation()
         await settle(c3)
 
         assert client3.translation_calls == []
-        assert c3.last_tm_translation_summary["terms_db_revision"] == new_rev
-        assert c3.last_tm_translation_summary["mismatched_segments"] == 1
+        assert c3.translator.last_tm_translation_summary["terms_db_revision"] == new_rev
+        assert c3.translator.last_tm_translation_summary["mismatched_segments"] == 1
         assert strings.MANUSCRIPT_TRANSLATE_TM_MISMATCH_NOTE.format(count=1) in host3.statuses[-1]
     asyncio.run(scenario())
 
@@ -1611,14 +1612,14 @@ def test_tm_summary_counts_actual_calls_with_blank_target_and_explicit_null_alig
         draft.update(source=src, target="", direction="en", alignments=aligns)
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.payload = draft
-        controller.term_basis = dict(BASIS)
+        controller.edits.payload = draft
+        controller.reviews.term_basis = dict(BASIS)
         controller.record_live_review_dictionary(BASIS["dictionary"])
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await settle(controller)
 
-        summary = controller.last_tm_translation_summary
+        summary = controller.translator.last_tm_translation_summary
         assert summary is not None
         assert summary["reused_segments"] == 1
         assert summary["translated_segments"] == 2
@@ -1651,12 +1652,12 @@ def test_headless_controller_tm_provenance_tracks_latest_live_review_across_mode
         draft.update(source="甲。", target="A.", direction="en")
         controller = dc.DocumentRunController(client, host)
         host.controller = controller
-        controller.payload = draft
+        controller.edits.payload = draft
 
         # 1. Document-mode review produces rev_a.
         client.term = lambda _call: copy.deepcopy(report_a)
-        controller.generation += 1
-        assert await controller.run_document_review(controller.generation, "甲。", "A.", "en", None) is True
+        controller.reviews.generation += 1
+        assert await controller.reviews.run_document_review(controller.reviews.generation, "甲。", "A.", "en", None) is True
         assert controller._tm_provenance() == (rev_a, None)
 
         # 2. Segment-mode review later produces rev_b -> must override rev_a!
@@ -1664,27 +1665,27 @@ def test_headless_controller_tm_provenance_tracks_latest_live_review_across_mode
         long_tgt = f"{seg0_tgt}\n\n{seg1_tgt}"
         long_draft = empty_workfile()
         long_draft.update(source=long_src, target=long_tgt, direction="en")
-        controller.payload = long_draft
+        controller.edits.payload = long_draft
         controller.records()
         client.term = lambda _call: copy.deepcopy(report_b)
-        controller.semantic_generation += 1
-        assert await controller.check_term(0, controller.semantic_generation) is None
+        controller.reviews.semantic_generation += 1
+        assert await controller.reviews.check_term(0, controller.reviews.semantic_generation) is None
         assert controller._tm_provenance() == (rev_b, None)
 
         # 3. Document-mode review again with rev_a overrides rev_b.
-        controller.payload = copy.deepcopy(draft)
+        controller.edits.payload = copy.deepcopy(draft)
         client.term = lambda _call: copy.deepcopy(report_a)
-        controller.generation += 1
-        assert await controller.run_document_review(controller.generation, "甲。", "A.", "en", None) is True
+        controller.reviews.generation += 1
+        assert await controller.reviews.run_document_review(controller.reviews.generation, "甲。", "A.", "en", None) is True
         assert controller._tm_provenance() == (rev_a, None)
 
         # 4. Credential change / term session reset clears live provenance immediately,
         # without falling back to historical term_basis or trusted_snapshots.
-        assert controller.latest_trusted() is not None
+        assert controller.edits.latest_trusted() is not None
         controller.invalidate_provenance_for_credential_change()
-        assert controller.live_review_dictionary is None
+        assert controller.provenance.live_review_dictionary is None
         assert controller._tm_provenance() == (None, None)
-        controller.reset_term_session()
+        controller.reviews.reset_term_session()
         assert controller._tm_provenance() == (None, None)
 
     asyncio.run(scenario())
@@ -1742,18 +1743,18 @@ def test_a_translation_reuses_confirmed_segments_from_the_served_dictionary_iden
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.payload = blank_draft(sources)
+        controller.edits.payload = blank_draft(sources)
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await settle(controller)
 
         assert client.dictionary_calls == 1, "the identity was not asked for"
         assert client.review_calls == [], "a review was spent to learn the revision"
         assert client.translation_calls == [], "fresh confirmed segments were translated again"
-        assert controller.payload["target"] == "\n\n".join(targets)
+        assert controller.edits.payload["target"] == "\n\n".join(targets)
         assert controller._tm_provenance() == (rev, "3.7.0")
         assert host.service_dictionaries[-1] is client.dictionary
-        assert controller.last_tm_translation_summary["reused_segments"] == len(sources)
+        assert controller.translator.last_tm_translation_summary["reused_segments"] == len(sources)
 
     asyncio.run(scenario())
 
@@ -1777,24 +1778,24 @@ def test_every_reusable_press_asks_and_a_changed_revision_stops_the_reuse(tmp_pa
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
 
-        controller.payload = blank_draft(sources)
-        controller.start_translation()
+        controller.edits.payload = blank_draft(sources)
+        controller.translator.start_translation()
         await settle(controller)
         assert client.dictionary_calls == 1
         assert client.translation_calls == [], "the fresh entries were not reused"
-        assert controller.payload["target"] == "\n\n".join(targets)
-        first_summary = controller.last_tm_translation_summary
+        assert controller.edits.payload["target"] == "\n\n".join(targets)
+        first_summary = controller.translator.last_tm_translation_summary
         assert first_summary["reused_segments"] == len(sources)
 
         # The service now serves another dictionary - same tuple, same version.
         client.dictionary = fake_identity(after)
-        controller.payload = blank_draft(sources)
-        controller.start_translation()
+        controller.edits.payload = blank_draft(sources)
+        controller.translator.start_translation()
         await settle(controller)
 
         assert client.dictionary_calls == 2, "the second press reused the cached revision"
         assert [call["text"] for call in client.translation_calls] == sources
-        assert controller.last_tm_translation_summary is first_summary, (
+        assert controller.translator.last_tm_translation_summary is first_summary, (
             "the second run reported a reuse summary although it reused nothing"
         )
 
@@ -1816,20 +1817,20 @@ def test_an_identity_that_cannot_be_read_skips_nothing_and_does_not_fail_the_run
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.payload = blank_draft(sources)
+        controller.edits.payload = blank_draft(sources)
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await settle(controller)
 
         assert client.dictionary_calls == 1
         assert [call["text"] for call in client.translation_calls] == sources
-        assert controller.payload["target"] == "\n\n".join(f"[{source}]" for source in sources)
+        assert controller.edits.payload["target"] == "\n\n".join(f"[{source}]" for source in sources)
         assert controller._tm_provenance() == (None, None)
-        assert controller.identity_probe_state == dc.IDENTITY_FAILED
+        assert controller.provenance.identity_probe_state == provenance_service.IDENTITY_FAILED
         assert host.service_dictionaries == [], "a failed probe recorded an identity"
         assert host.cleared_provenance == 1, "the unreadable answer was not reported as unknown"
-        assert not any(target in controller.payload["target"] for target in targets)
-        assert controller.last_tm_translation_summary is None
+        assert not any(target in controller.edits.payload["target"] for target in targets)
+        assert controller.translator.last_tm_translation_summary is None
 
     asyncio.run(scenario())
 
@@ -1846,9 +1847,9 @@ def test_a_server_without_the_capability_is_never_asked_for_a_dictionary(tmp_pat
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.payload = blank_draft(sources)
+        controller.edits.payload = blank_draft(sources)
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await settle(controller)
 
         assert client.dictionary_calls == 0
@@ -1891,15 +1892,15 @@ def test_stopping_during_the_identity_request_does_not_start_the_run(tmp_path) -
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.payload = blank_draft(sources)
+        controller.edits.payload = blank_draft(sources)
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await until(lambda: client.dictionary_calls == 1)
-        controller.stop_translation()
+        controller.translator.stop_translation()
         gate.set()
         await settle(controller)
 
-        assert controller.translate_task is None
+        assert controller.translator.translate_task is None
         assert client.translation_calls == []
         assert host.service_dictionaries == [] or all(item is None for item in host.service_dictionaries)
 
@@ -1921,13 +1922,13 @@ def test_a_changed_identity_revision_sends_every_segment_to_the_model(tmp_path) 
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.payload = blank_draft(sources)
+        controller.edits.payload = blank_draft(sources)
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await settle(controller)
 
         assert [call["text"] for call in client.translation_calls] == sources
-        assert controller.last_tm_translation_summary is None
+        assert controller.translator.last_tm_translation_summary is None
         assert controller._tm_provenance() == (served_now, "3.7.0")
 
     asyncio.run(scenario())
@@ -1970,20 +1971,20 @@ def test_a_second_press_while_the_identity_is_in_flight_does_not_start_a_second_
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.payload = blank_draft(sources)
+        controller.edits.payload = blank_draft(sources)
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await until(lambda: client.dictionary_calls == 1)
-        first = controller.translate_task
-        controller.start_translation()
-        assert controller.translate_task is first, "a second probe was started"
+        first = controller.translator.translate_task
+        controller.translator.start_translation()
+        assert controller.translator.translate_task is first, "a second probe was started"
 
         gate.set()
         await settle(controller)
 
         assert client.dictionary_calls == 1
         assert [call["text"] for call in client.translation_calls] == [], "the run was not the reusing one"
-        assert controller.last_tm_translation_summary["reused_segments"] == len(sources)
+        assert controller.translator.last_tm_translation_summary["reused_segments"] == len(sources)
 
     asyncio.run(scenario())
 
@@ -2003,9 +2004,9 @@ def test_a_client_stand_in_written_before_the_endpoint_still_translates(tmp_path
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.payload = blank_draft(sources)
+        controller.edits.payload = blank_draft(sources)
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await settle(controller)
 
         assert client.dictionary_calls == 0
@@ -2033,20 +2034,20 @@ def test_the_identity_wait_is_rendered_and_cancellable(tmp_path) -> None:
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.payload = blank_draft(sources)
+        controller.edits.payload = blank_draft(sources)
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await until(lambda: client.dictionary_calls == 1)
 
-        assert controller.translate_state == dc.TRANSLATION_PROBING
-        assert controller.translating() is True, "Cancel would stay hidden"
+        assert controller.translator.translate_state == translation_runner.TRANSLATION_PROBING
+        assert controller.translator.translating() is True, "Cancel would stay hidden"
         assert "update_controls" in host.calls, "the controls were never re-rendered"
         assert host.current_status() == strings.MANUSCRIPT_TRANSLATE_PROVENANCE
 
         gate.set()
         await settle(controller)
 
-        assert controller.translate_state == dc.TRANSLATION_IDLE
+        assert controller.translator.translate_state == translation_runner.TRANSLATION_IDLE
         assert [call["text"] for call in client.translation_calls] == []
 
     asyncio.run(scenario())
@@ -2070,15 +2071,15 @@ def test_cancelling_while_the_identity_is_pending_ends_the_press_quietly(tmp_pat
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.payload = blank_draft(sources)
+        controller.edits.payload = blank_draft(sources)
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await until(lambda: client.dictionary_calls == 1)
 
         controller.cancel_review()
 
-        assert controller.translate_task is None
-        assert controller.translate_state == dc.TRANSLATION_IDLE
+        assert controller.translator.translate_task is None
+        assert controller.translator.translate_state == translation_runner.TRANSLATION_IDLE
         assert "update_controls" in host.calls
         assert host.current_status() == strings.MANUSCRIPT_TRANSLATE_PROVENANCE_CANCELLED
 
@@ -2087,7 +2088,7 @@ def test_cancelling_while_the_identity_is_pending_ends_the_press_quietly(tmp_pat
         await asyncio.sleep(0)
 
         assert client.translation_calls == [], "the cancelled press started a run"
-        assert controller.payload["target"] == ""
+        assert controller.edits.payload["target"] == ""
 
     asyncio.run(scenario())
 
@@ -2110,18 +2111,18 @@ def test_a_credential_change_drops_a_pending_identity_request(tmp_path) -> None:
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.payload = blank_draft(sources)
+        controller.edits.payload = blank_draft(sources)
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await until(lambda: client.dictionary_calls == 1)
-        generation = controller.translate_generation
+        generation = controller.translator.translate_generation
 
         controller.invalidate_provenance_for_credential_change()
 
-        assert controller.translate_generation > generation, "the pending answer was not invalidated"
-        assert controller.provenance_task is None
-        assert controller.translate_task is None
-        assert controller.translate_state == dc.TRANSLATION_IDLE
+        assert controller.translator.translate_generation > generation, "the pending answer was not invalidated"
+        assert controller.translator.provenance_task is None
+        assert controller.translator.translate_task is None
+        assert controller.translator.translate_state == translation_runner.TRANSLATION_IDLE
 
         gate.set()
         await asyncio.sleep(0)
@@ -2155,20 +2156,20 @@ def test_an_edit_during_the_identity_wait_ends_the_press_instead_of_adopting_it(
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.payload = blank_draft(sources)
+        controller.edits.payload = blank_draft(sources)
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await until(lambda: client.dictionary_calls == 1)
 
-        value = controller.draft_snapshot()
+        value = controller.edits.draft_snapshot()
         value["source"] = "\n\n".join(sources) + "\n\n新增的一段。" + "文" * 960
-        controller.apply_edit(value)
+        controller.edits.apply_edit(value)
         gate.set()
         await settle(controller)
 
         assert client.translation_calls == [], "the edited text was translated without a press"
-        assert controller.payload["target"] == ""
-        assert controller.translate_state == dc.TRANSLATION_IDLE
+        assert controller.edits.payload["target"] == ""
+        assert controller.translator.translate_state == translation_runner.TRANSLATION_IDLE
         assert host.current_status() == strings.MANUSCRIPT_TRANSLATE_CHANGED
 
     asyncio.run(scenario())
@@ -2195,12 +2196,12 @@ def test_a_failed_identity_request_never_falls_back_to_the_review_basis(tmp_path
         controller.record_live_review_dictionary({"schema_version": "test-schema", "source_commit": "test-commit",
                                                   "term_count": 1, "revision": rev})
         assert controller._tm_provenance() == (rev, None)
-        controller.payload = blank_draft(sources)
+        controller.edits.payload = blank_draft(sources)
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await settle(controller)
 
-        assert controller.identity_probe_state == dc.IDENTITY_FAILED
+        assert controller.provenance.identity_probe_state == provenance_service.IDENTITY_FAILED
         assert [call["text"] for call in client.translation_calls] == sources, "the review basis was reused"
         assert controller._tm_provenance() == (None, None)
         assert host.cleared_provenance == 1
@@ -2230,20 +2231,20 @@ def test_an_alignment_change_during_the_identity_wait_ends_the_press(tmp_path) -
         draft["alignments"] = [
             {"source": {"start": 0, "end": 10, "text": "第一段"}, "target": None},
         ]
-        controller.payload = draft
-        before = controller.draft_snapshot()
+        controller.edits.payload = draft
+        before = controller.edits.draft_snapshot()
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await until(lambda: client.dictionary_calls == 1)
 
-        value = controller.draft_snapshot()
+        value = controller.edits.draft_snapshot()
         value["alignments"] = None
-        controller.apply_edit(value, alignment_reset=True)
+        controller.edits.apply_edit(value, alignment_reset=True)
         gate.set()
         await settle(controller)
 
         assert client.translation_calls == [], "the press adopted a re-paired document"
-        assert controller.payload["target"] == before["target"]
+        assert controller.edits.payload["target"] == before["target"]
         assert host.current_status() == strings.MANUSCRIPT_TRANSLATE_CHANGED
 
     asyncio.run(scenario())
@@ -2266,20 +2267,20 @@ def test_a_404_after_a_cached_identity_forgets_it(tmp_path) -> None:
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
 
-        controller.payload = blank_draft(sources)
-        controller.start_translation()
+        controller.edits.payload = blank_draft(sources)
+        controller.translator.start_translation()
         await settle(controller)
         assert controller._tm_provenance() == (rev, None)
-        assert controller.payload["target"] == "\n\n".join(targets)
+        assert controller.edits.payload["target"] == "\n\n".join(targets)
         assert host.service_dictionaries[-1] is client.dictionary
 
         # The endpoint is gone now (a fallback in front of an older Core).
         client.dictionary = None
-        controller.payload = blank_draft(sources)
-        controller.start_translation()
+        controller.edits.payload = blank_draft(sources)
+        controller.translator.start_translation()
         await settle(controller)
 
-        assert controller.identity_probe_state == dc.IDENTITY_UNSUPPORTED
+        assert controller.provenance.identity_probe_state == provenance_service.IDENTITY_UNSUPPORTED
         assert controller.live_dictionary_identity is None, "a cached identity survived a 404"
         assert host.service_dictionaries[-1] is None, "the view kept a cached identity"
         assert controller._tm_provenance() == (None, None)
@@ -2303,15 +2304,15 @@ def test_a_404_keeps_the_review_basis_as_the_fallback(tmp_path) -> None:
         host.controller = controller
         controller.record_live_review_dictionary({"schema_version": "test-schema", "source_commit": "test-commit",
                                                   "term_count": 1, "revision": rev})
-        controller.payload = blank_draft(sources)
+        controller.edits.payload = blank_draft(sources)
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await settle(controller)
 
-        assert controller.identity_probe_state == dc.IDENTITY_UNSUPPORTED
+        assert controller.provenance.identity_probe_state == provenance_service.IDENTITY_UNSUPPORTED
         assert controller._tm_provenance() == (rev, None)
         assert client.translation_calls == [], "the review basis was not used as the fallback"
-        assert controller.payload["target"] == "\n\n".join(targets)
+        assert controller.edits.payload["target"] == "\n\n".join(targets)
 
     asyncio.run(scenario())
 
@@ -2335,9 +2336,9 @@ def test_a_slow_probe_does_not_overwrite_a_newer_identity(tmp_path) -> None:
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.payload = blank_draft(sources)
+        controller.edits.payload = blank_draft(sources)
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await until(lambda: client.dictionary_calls == 1)
 
         # What the window's background refresh does when its answer arrives first.
@@ -2347,7 +2348,7 @@ def test_a_slow_probe_does_not_overwrite_a_newer_identity(tmp_path) -> None:
         gate.set()
         await settle(controller)
 
-        assert controller.identity_probe_state == dc.IDENTITY_SUPERSEDED
+        assert controller.provenance.identity_probe_state == provenance_service.IDENTITY_SUPERSEDED
         assert host.service_dictionaries[-1] is newer, "the older answer overwrote the newer one"
         assert controller.live_dictionary_identity is None, "the superseded answer was adopted"
         assert [call["text"] for call in client.translation_calls] == sources, "entries of the old revision were reused"
@@ -2376,7 +2377,7 @@ def test_a_cancelled_probe_is_not_a_service_failure(tmp_path) -> None:
         client.fail["get_dictionary"] = [ClientError(ERROR_CANCELLED)]
         assert await controller.refresh_live_dictionary_identity() is None
 
-        assert controller.identity_probe_state is None, "a cancel was classified as a probe outcome"
+        assert controller.provenance.identity_probe_state is None, "a cancel was classified as a probe outcome"
         assert controller._tm_provenance() == (rev, "3.7.0"), "a cancel cleared verified provenance"
         assert host.cleared_provenance == 0
 
@@ -2400,17 +2401,17 @@ def test_a_capability_downgrade_forgets_the_identity_it_confirmed(tmp_path) -> N
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
 
-        controller.payload = blank_draft(sources)
-        controller.start_translation()
+        controller.edits.payload = blank_draft(sources)
+        controller.translator.start_translation()
         await settle(controller)
         assert client.translation_calls == [], "the first press did not reuse"
 
         client.capabilities = frozenset()
-        controller.payload = blank_draft(sources)
-        controller.start_translation()
+        controller.edits.payload = blank_draft(sources)
+        controller.translator.start_translation()
         await settle(controller)
 
-        assert controller.identity_probe_state == dc.IDENTITY_UNSUPPORTED
+        assert controller.provenance.identity_probe_state == provenance_service.IDENTITY_UNSUPPORTED
         assert controller.live_dictionary_identity is None, "the downgraded server kept the identity"
         assert host.service_dictionaries[-1] is None
         assert controller._tm_provenance() == (None, None)
@@ -2439,8 +2440,8 @@ def test_a_capability_upgrade_stops_using_the_older_review_revision(tmp_path) ->
         host.controller = controller
         controller.record_live_review_dictionary({"schema_version": "test-schema", "source_commit": "test-commit",
                                                   "term_count": 1, "revision": rev_a})
-        controller.payload = blank_draft(sources)
-        controller.start_translation()
+        controller.edits.payload = blank_draft(sources)
+        controller.translator.start_translation()
         await settle(controller)
         assert client.translation_calls == [], "the review fallback did not reuse"
         assert client.dictionary_calls == 0
@@ -2448,12 +2449,12 @@ def test_a_capability_upgrade_stops_using_the_older_review_revision(tmp_path) ->
         # The same service now advertises the endpoint, and serves another dictionary.
         client.capabilities = frozenset((dc.semantic.CAPABILITY_DICTIONARY_IDENTITY,))
         client.dictionary = fake_identity(rev_b, None)
-        controller.payload = blank_draft(sources)
-        controller.start_translation()
+        controller.edits.payload = blank_draft(sources)
+        controller.translator.start_translation()
         await settle(controller)
 
         assert client.dictionary_calls == 1, "the upgraded server was still judged by a cached capability list"
-        assert controller.identity_probe_state == dc.IDENTITY_FRESH
+        assert controller.provenance.identity_probe_state == provenance_service.IDENTITY_FRESH
         assert controller._tm_provenance() == (rev_b, None)
         assert [call["text"] for call in client.translation_calls] == sources, (
             "the older review revision still decided the reuse"
@@ -2487,22 +2488,22 @@ def test_a_paused_run_that_no_longer_fits_asks_for_the_identity(tmp_path) -> Non
                      alignments=[{"source": {"start": 0, "end": 10, "text": "Line zero."},
                                   "target": {"start": 0, "end": 4, "text": "第零句。"}},
                                  {"source": {"start": 12, "end": 21, "text": pair_source}, "target": None}])
-        controller.payload = draft
-        controller.translate_run = dc.Translation(
+        controller.edits.payload = draft
+        controller.translator.translate_run = translation_runner.Translation(
             generation=0, source=source, direction="en", target="第零句。",
             segment=12, count=1, done=0,
         )
-        controller.translate_state = "paused"
-        assert controller._resume_for_press()[0] is not None, "fixture failed: not a resumable press"
+        controller.translator.translate_state = "paused"
+        assert controller.translator._resume_for_press()[0] is not None, "fixture failed: not a resumable press"
 
         # Re-pair the same text: the paused segment is not a segment any more.
-        value = controller.draft_snapshot()
+        value = controller.edits.draft_snapshot()
         value["alignments"] = None
-        controller.apply_edit(value, alignment_reset=True)
-        assert controller.resumable() is not None, "fixture failed: the text is no longer the run's"
-        assert controller._resume_for_press()[0] is None, "fixture failed: the press still resumes"
+        controller.edits.apply_edit(value, alignment_reset=True)
+        assert controller.translator.resumable() is not None, "fixture failed: the text is no longer the run's"
+        assert controller.translator._resume_for_press()[0] is None, "fixture failed: the press still resumes"
 
-        controller.start_translation()
+        controller.translator.start_translation()
         await settle(controller)
 
         assert client.dictionary_calls == 1, "the identity was not asked for before a fresh run"
@@ -2523,7 +2524,7 @@ def test_memory_off_replays_only_the_contiguous_block_before_the_gap():
         controller, client, host = make(FakeClient(), draft)
         host.precedents = False
         host.segment = controller.current_pairs()[-1]
-        controller.start_translation(single_segment=True)
+        controller.translator.start_translation(single_segment=True)
         await settle(controller)
         body = client.translation_calls[0]["body"]
         assert body["scope"] == [dict(start=12, end=13)]
@@ -2539,23 +2540,23 @@ def test_source_correction_does_not_duplicate_an_existing_translation(where):
     """The corrected paragraph is translated again and written over its old translation."""
     async def scenario():
         controller, client, _ = make(FakeClient(), translation_draft())
-        controller.start_translation()
+        controller.translator.start_translation()
         await settle(controller)
-        target = controller.payload["target"]
+        target = controller.edits.payload["target"]
         pos, size, text = {
             "inside": (PIECES[1].core_start + 1, 1, "改"),
             "paragraph_start": (PIECES[1].core_start, 0, "新"),
             "append_sentence": (len(SOURCE), 0, "又一句。"),
         }[where]
-        controller.edit_text("source", SOURCE[:pos] + text + SOURCE[pos+size:])
+        controller.edits.edit_text("source", SOURCE[:pos] + text + SOURCE[pos+size:])
         client.translation_calls.clear()
-        controller.start_translation()
+        controller.translator.start_translation()
         await settle(controller)
         corrected = 3 if where == "append_sentence" else 1
-        said = controller.payload["source"].split("\n\n")[corrected]
+        said = controller.edits.payload["source"].split("\n\n")[corrected]
         assert [call["text"] for call in client.translation_calls] == [said]
         assert target == written(4)
-        assert controller.payload["target"] == target.replace(f"[{CORES[corrected]}]", f"[{said}]")
+        assert controller.edits.payload["target"] == target.replace(f"[{CORES[corrected]}]", f"[{said}]")
 
     asyncio.run(scenario())
 
@@ -2565,14 +2566,14 @@ def test_handwritten_next_paragraph_wins_over_inflight_translation():
         controller, client, _ = make(FakeClient(), translation_draft())
         gate = asyncio.Event()
         client.hold["translate"] = (3, gate)
-        controller.start_translation()
+        controller.translator.start_translation()
         await until(lambda: len(client.translation_calls) == 3)
         manual = written(2) + "My third paragraph."
-        controller.edit_text("target", manual, hand=True)
+        controller.edits.edit_text("target", manual, hand=True)
         gate.set()
         await settle(controller)
         # The third paragraph is the person's; the run goes on to the fourth.
-        assert controller.payload["target"] == manual + "\n\n" + f"[{CORES[3]}]"
+        assert controller.edits.payload["target"] == manual + "\n\n" + f"[{CORES[3]}]"
         assert len(client.translation_calls) == 4
 
     asyncio.run(scenario())
@@ -2583,17 +2584,17 @@ def test_inserted_paragraph_is_the_only_request_and_lands_between_its_neighbors(
     async def scenario():
         source = "甲。\n\n乙。" if packed else SOURCE
         controller, client, _ = make(FakeClient(), document_draft(source, ""))
-        controller.start_translation()
+        controller.translator.start_translation()
         await settle(controller)
         pos = source.index("\n\n") + 2
-        controller.edit_text("source", source[:pos] + "新段。\n\n" + source[pos:])
+        controller.edits.edit_text("source", source[:pos] + "新段。\n\n" + source[pos:])
         client.translation_calls.clear()
-        controller.start_translation()
+        controller.translator.start_translation()
         await settle(controller)
         assert [call["text"] for call in client.translation_calls] == ["新段。"]
         expected = ("[甲。\n\n[新段。]\n\n乙。]" if packed else
                     written(1) + "[新段。]\n\n" + written(4)[len(written(1)):])
-        assert controller.payload["target"] == expected
+        assert controller.edits.payload["target"] == expected
 
     asyncio.run(scenario())
 

@@ -118,10 +118,10 @@ def make_view(transport: Transport, source: str = SOURCE, target: str = "", alig
 
 async def settle(view: ManuscriptView) -> None:
     for _ in range(200):
-        if view._controller.translate_task is None or view._controller.translate_task.done():
+        if view._controller.translator.translate_task is None or view._controller.translator.translate_task.done():
             await asyncio.sleep(0)
             return
-        await asyncio.wait([view._controller.translate_task])
+        await asyncio.wait([view._controller.translator.translate_task])
     raise AssertionError("translation did not settle")
 
 
@@ -149,7 +149,7 @@ def test_a_failure_at_piece_three_keeps_pieces_one_and_two_and_a_retry_resumes_t
         await settle(view)
         # Pieces 1 and 2 are in the target, with their separators, as one edit.
         assert view._payload["target"] == written(2) and written(2).endswith("\n\n")
-        assert len(view._controller.history.undo) == 1
+        assert len(view._controller.edits.history.undo) == 1
         assert view._translate_state == "failed"
         assert view.status_label.text() == failed_text(3, 2)
         assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RETRY
@@ -168,7 +168,7 @@ def test_a_failure_at_piece_three_keeps_pieces_one_and_two_and_a_retry_resumes_t
         assert [b["text"] for b in transport.sent] == CORES[:3] + CORES[2:]
         assert len(transport.sent) == len(PIECES) + 1
         assert view._payload["target"] == reference
-        assert len(view._controller.history.undo) == 2, "the remainder is a second single edit"
+        assert len(view._controller.edits.history.undo) == 2, "the remainder is a second single edit"
         assert view._translate_state == "idle" and view.status_label.text() == strings.MANUSCRIPT_TRANSLATED
         assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
     asyncio.run(scenario())
@@ -277,7 +277,7 @@ def test_one_undo_removes_the_partial_write_and_the_next_press_starts_over(qapp)
         await settle(view)
         assert view._payload["target"] == written(2)
         view._undo_replace()
-        assert view._payload["target"] == "" and not view._controller.history.undo
+        assert view._payload["target"] == "" and not view._controller.edits.history.undo
         assert view._translate_state == "idle" and view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
         assert view.status_label.text() != failed_text(3, 2)
         view._redo_edit()
@@ -328,7 +328,7 @@ def test_failure_or_pause_after_source_edit_keeps_real_reason_and_continues_on_e
         view.source_edit.insertPlainText("丁")
         gate.set()
         await settle(view)
-        assert view._payload["target"] == written(2) and len(view._controller.history.undo) == 2
+        assert view._payload["target"] == written(2) and len(view._controller.edits.history.undo) == 2
         assert view._translate_state == "failed"
         assert view.status_label.text() == failed_text(3, 2)
         view.translate_button.click()
@@ -797,7 +797,7 @@ def test_failed_segment_retranslation_reveals_original_without_undo(qapp) -> Non
         assert view.target_edit.toPlainText() == original
         assert view.status_label.text() == strings.MANUSCRIPT_RETRANSLATE_FAILED.format(
             reason=strings.ERROR_MSG_INTERNAL)
-        assert not view._controller.can_undo()
+        assert not view._controller.edits.can_undo()
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()

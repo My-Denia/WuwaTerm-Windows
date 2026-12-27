@@ -283,7 +283,7 @@ def test_add_remove_findings_touches_only_the_rows_it_changed(qapp) -> None:
     findings_spy = _ModelSignalSpy(view.findings)
     groups_spy = _ModelSignalSpy(view.term_groups)
     try:
-        view._controller.capabilities = frozenset()
+        view._controller.reviews.capabilities = frozenset()
         view._term_basis = basis
         view._set_payload(payload)
         view._records()
@@ -356,7 +356,7 @@ def test_a_segment_status_is_rebuilt_when_a_counter_it_is_keyed_on_moves(qapp) -
     view.show()
     qapp.processEvents()
     try:
-        view._controller.capabilities = frozenset()
+        view._controller.reviews.capabilities = frozenset()
         # Before the session's first check: records read as saved, so it is a
         # recorded failure that decides this pair's status.
         view._term_basis = None

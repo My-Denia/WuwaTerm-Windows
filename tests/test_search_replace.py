@@ -140,40 +140,40 @@ def test_single_replace_and_scoped_replace_preserve_edit_history_and_alignments(
     doc = empty_workfile()
     doc.update(source=source, target=target, direction="en", alignments=alignments)
     controller = DocumentRunController(_DummyApi(), _DummyHost())
-    controller.restore_draft(doc)
+    controller.edits.restore_draft(doc)
 
     ctrl = SearchReplaceController()
     ctrl.query = "Camelia"
     ctrl.side = "target"
     matches = ctrl.refresh(
-        controller.payload["target"],
+        controller.edits.payload["target"],
         segment_ranges=[(0, seg0_t_end), (seg1_t_start, len(target))],
     )
     assert len(matches) == 3
 
     # Single-occurrence replace on match 0 only
-    res1 = replace_match(controller.payload["target"], matches[0], "Camellya")
+    res1 = replace_match(controller.edits.payload["target"], matches[0], "Camellya")
     remap1 = remap_splice(
-        controller.payload["alignments"], "target", controller.payload["source"], res1.text,
+        controller.edits.payload["alignments"], "target", controller.edits.payload["source"], res1.text,
         res1.edit[1], res1.edit[2], res1.edit[3],
     )
-    draft1 = controller.draft_snapshot()
+    draft1 = controller.edits.draft_snapshot()
     draft1["target"] = res1.text
     draft1["alignments"] = remap1.alignments
-    outcome1 = controller.apply_edit(draft1, edits=[res1.edit], remap=remap1)
+    outcome1 = controller.edits.apply_edit(draft1, edits=[res1.edit], remap=remap1)
     assert outcome1.committed
     assert outcome1.invalidated == 0
-    assert controller.payload["target"].startswith("Camellya at tower.")
+    assert controller.edits.payload["target"].startswith("Camellya at tower.")
     # Other occurrences untouched
-    assert controller.payload["target"].count("Camelia") == 2
+    assert controller.edits.payload["target"].count("Camelia") == 2
 
     # Scoped segment replace on segment 1 only
     seg1_range = (
-        controller.payload["alignments"][1]["target"]["start"],
-        controller.payload["alignments"][1]["target"]["end"],
+        controller.edits.payload["alignments"][1]["target"]["start"],
+        controller.edits.payload["alignments"][1]["target"]["end"],
     )
     res2 = replace_in_segment(
-        controller.payload["target"],
+        controller.edits.payload["target"],
         "Camelia",
         "Camellya",
         side="target",
@@ -182,27 +182,27 @@ def test_single_replace_and_scoped_replace_preserve_edit_history_and_alignments(
     )
     assert res2 is not None and res2.replaced_count == 2
     remap2 = remap_splice(
-        controller.payload["alignments"], "target", controller.payload["source"], res2.text,
+        controller.edits.payload["alignments"], "target", controller.edits.payload["source"], res2.text,
         res2.edit[1], res2.edit[2], res2.edit[3],
     )
-    draft2 = controller.draft_snapshot()
+    draft2 = controller.edits.draft_snapshot()
     draft2["target"] = res2.text
     draft2["alignments"] = remap2.alignments
-    outcome2 = controller.apply_edit(draft2, edits=[res2.edit], remap=remap2)
+    outcome2 = controller.edits.apply_edit(draft2, edits=[res2.edit], remap=remap2)
     assert outcome2.committed
     assert outcome2.invalidated == 0
-    assert controller.payload["target"] == "Camellya at tower.\n\nCamellya walked. Camellya stopped."
+    assert controller.edits.payload["target"] == "Camellya at tower.\n\nCamellya walked. Camellya stopped."
 
     # Undo reverses scoped replace in one step, then single replace in one step.
     assert controller.undo() is not None
-    assert controller.payload["target"].count("Camelia") == 2
+    assert controller.edits.payload["target"].count("Camelia") == 2
     assert controller.undo() is not None
-    assert controller.payload["target"] == target
-    assert controller.payload["alignments"] == alignments
+    assert controller.edits.payload["target"] == target
+    assert controller.edits.payload["alignments"] == alignments
 
     # Redo reapplies cleanly.
     assert controller.redo() is not None
-    assert controller.payload["target"].startswith("Camellya at tower.")
+    assert controller.edits.payload["target"].startswith("Camellya at tower.")
 
 
 def test_replace_match_rejects_stale_span() -> None:

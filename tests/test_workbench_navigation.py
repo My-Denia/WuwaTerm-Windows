@@ -427,7 +427,7 @@ def test_the_status_bar_counts_the_manuscript_switches_scroll_sync_and_opens_the
         window.show_page(main_window_module.PAGE_TERMS)
         assert window.document_stats_label.isHidden() and window.scroll_sync_button.isHidden()
     finally:
-        window.manuscript_view._controller.document_revision = 0
+        window.manuscript_view._controller.edits.document_revision = 0
         window.manuscript_view._saved_payload = window.manuscript_view._payload
         window.close()
 
@@ -485,24 +485,24 @@ def test_a_line_break_and_a_command_are_steps_of_their_own_inside_a_typing_run()
     controller = dc.DocumentRunController(object(), _Host(), clock=lambda: now[0])
     payload = empty_workfile()
     payload.update(source="ab", target="", direction="en")
-    controller.payload = payload
+    controller.edits.payload = payload
 
     def type_at(ms: float, text: str) -> None:
         now[0] = ms
-        controller.edit_text("source", text)
+        controller.edits.edit_text("source", text)
 
     type_at(0, "abc")
     type_at(100, "abcd")
-    assert len(controller.history.undo) == 1, "a typing run is one step"
+    assert len(controller.edits.history.undo) == 1, "a typing run is one step"
     type_at(200, "abcd\n")
-    assert len(controller.history.undo) == 2, "a paragraph break is its own step"
+    assert len(controller.edits.history.undo) == 2, "a paragraph break is its own step"
     type_at(300, "abcd\ne")
-    assert len(controller.history.undo) == 3
-    value = controller.draft_snapshot()
+    assert len(controller.edits.history.undo) == 3
+    value = controller.edits.draft_snapshot()
     value["target"] = "译"
-    controller.apply_edit(value)
+    controller.edits.apply_edit(value)
     type_at(400, "abcd\nef")
-    assert len(controller.history.undo) == 5, "a command splits the run on both sides"
+    assert len(controller.edits.history.undo) == 5, "a command splits the run on both sides"
     controller.undo()
-    assert controller.payload["source"] == "abcd\ne" and controller.payload["target"] == "译"
+    assert controller.edits.payload["source"] == "abcd\ne" and controller.edits.payload["target"] == "译"
     assert de.HISTORY_LIMIT == 50

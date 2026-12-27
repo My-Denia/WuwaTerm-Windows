@@ -24,8 +24,8 @@ def _controller(source: str, target: str, direction: str = "en") -> DocumentRunC
     ctrl = DocumentRunController(SimpleNamespace(), SimpleNamespace(editor_state=lambda: {}))
     payload = empty_workfile()
     payload.update(source=source, target=target, direction=direction)
-    ctrl.payload = payload
-    ctrl.reset_known_texts(payload)
+    ctrl.edits.payload = payload
+    ctrl.reviews.reset_known_texts(payload)
     return ctrl
 
 
@@ -51,12 +51,12 @@ def test_scan_and_single_step_undoable_propagation_via_pyo3() -> None:
     assert res.applied == 2 and res.skipped == 0 and res.applied_segments == (1, 2)
     assert outcome.committed
     assert ctrl.edits.payload["target"] == "Yangyang: Look over here.\n\nYangyang: Follow me.\n\nYangyang: Wait for me."
-    assert ctrl.can_undo()
+    assert ctrl.edits.can_undo()
 
     undone = ctrl.undo()
     assert undone is not None
     assert ctrl.edits.payload["target"] == tgt
-    assert not ctrl.can_undo()
+    assert not ctrl.edits.can_undo()
 
 
 def test_dnt_requires_source_surface_and_official_collision_blocks_drift_and_propagation() -> None:
@@ -92,7 +92,7 @@ def test_dnt_requires_source_surface_and_official_collision_blocks_drift_and_pro
     )
     assert res.applied == 0 and not outcome.committed
     assert any(s.reason == "official_collision" for s in res.skipped_segments)
-    assert not ctrl.can_undo()
+    assert not ctrl.edits.can_undo()
 
 
 def test_stale_rule_protected_segment_and_structured_guard_never_push_undo() -> None:
@@ -116,7 +116,7 @@ def test_stale_rule_protected_segment_and_structured_guard_never_push_undo() -> 
     res_stale, out_stale = ctrl.apply_consistency_preview(
         preview_stale, (0,), personal_terms=[live_rule], document_token=1
     )
-    assert res_stale.applied == 0 and not out_stale.committed and not ctrl.can_undo()
+    assert res_stale.applied == 0 and not out_stale.committed and not ctrl.edits.can_undo()
     assert any(s.reason == "stale_selection" for s in res_stale.skipped_segments)
 
     # Protected segment is skipped without modifying draft or undo stack.
@@ -136,7 +136,7 @@ def test_stale_rule_protected_segment_and_structured_guard_never_push_undo() -> 
     res_prot, out_prot = ctrl.apply_consistency_preview(
         preview_prot, (0,), personal_terms=[live_rule], protected_segments=(0,), document_token=1
     )
-    assert res_prot.applied == 0 and not out_prot.committed and not ctrl.can_undo()
+    assert res_prot.applied == 0 and not out_prot.committed and not ctrl.edits.can_undo()
 
     # Structured envelope guard rejects edits that violate displayability or slot integrity.
     parsed_srt = sf.parse_srt("1\n00:00:01,000 --> 00:00:02,000\nSkyward: Watch out.\n", "line.srt")
@@ -150,7 +150,7 @@ def test_stale_rule_protected_segment_and_structured_guard_never_push_undo() -> 
         can_display=lambda _text: False,
         structured_envelope=parsed_srt.envelope,
     )
-    assert res_rej.rejected and res_rej.applied == 0 and not out_rej.committed and not ctrl.can_undo()
+    assert res_rej.rejected and res_rej.applied == 0 and not out_rej.committed and not ctrl.edits.can_undo()
 
     # Valid SRT slot passes guard and commits cleanly in one undo step.
     res_ok, out_ok = ctrl.apply_consistency_preview(
@@ -173,7 +173,7 @@ def test_stale_expected_snapshot_is_rejected_without_touching_draft_or_undo() ->
         chosen_target="Yangyang",
         segment_indices=(0, 1),
         expected_snapshot=clqa.make_draft_snapshot(
-            src, tgt, "en", None, document_revision=ctrl.document_revision, document_token=1
+            src, tgt, "en", None, document_revision=ctrl.edits.document_revision, document_token=1
         ),
     )
     old_preview = ctrl.preview_consistency_fix(old_req, document_token=1)
@@ -182,12 +182,12 @@ def test_stale_expected_snapshot_is_rejected_without_touching_draft_or_undo() ->
     # Simulate an edit adding a new inconsistent segment after the preview rendered.
     new_src = src + "\n\n秧秧：等等我。"
     new_tgt = tgt + "\n\nYanyang: Wait."
-    edited = dict(ctrl.payload, source=new_src, target=new_tgt)
-    ctrl.payload = edited
-    ctrl.document_revision += 1
+    edited = dict(ctrl.edits.payload, source=new_src, target=new_tgt)
+    ctrl.edits.payload = edited
+    ctrl.edits.document_revision += 1
 
     plan = clqa.plan_consistency_propagation(
-        new_src, new_tgt, "en", old_req, document_revision=ctrl.document_revision, document_token=1
+        new_src, new_tgt, "en", old_req, document_revision=ctrl.edits.document_revision, document_token=1
     )
     assert plan.patches == ()
     assert any(s.reason == "stale_selection" for s in plan.skipped_segments)
@@ -195,8 +195,8 @@ def test_stale_expected_snapshot_is_rejected_without_touching_draft_or_undo() ->
     res, outcome = ctrl.apply_consistency_preview(old_preview, (1,), document_token=1)
     assert res.applied == 0 and not outcome.committed
     assert any(s.reason == "stale_selection" for s in res.skipped_segments)
-    assert ctrl.payload["target"] == new_tgt
-    assert not ctrl.can_undo()
+    assert ctrl.edits.payload["target"] == new_tgt
+    assert not ctrl.edits.can_undo()
 
 
 def test_collect_session_official_terms_merges_reports_lookup_and_whitespace_folds() -> None:
@@ -265,7 +265,7 @@ def test_explicit_cross_paragraph_alignment_maps_protected_target_paragraphs_acc
     assert [(s.index, s.protected) for s in segments] == [(0, True), (1, False)]
 
     ctrl = _controller(src, tgt, "en")
-    ctrl.payload["alignments"] = alignments
+    ctrl.edits.payload["alignments"] = alignments
     req = clqa.ConsistencyPropagationRequest(
         kind="personal_glossary_drift",
         source="主C",
@@ -286,15 +286,15 @@ def test_explicit_cross_paragraph_alignment_maps_protected_target_paragraphs_acc
     res_bad, out_bad = ctrl.apply_consistency_preview(
         preview, (0, 1), personal_terms=[rule], protected_segments={1}, document_token=1
     )
-    assert res_bad.applied == 0 and not out_bad.committed and not ctrl.can_undo()
+    assert res_bad.applied == 0 and not out_bad.committed and not ctrl.edits.can_undo()
 
     # Applying only the checked applicable segment 1 updates P2 and preserves P0+P1.
     res_ok, out_ok = ctrl.apply_consistency_preview(
         preview, (1,), personal_terms=[rule], protected_segments={1}, document_token=1
     )
     assert res_ok.applied == 1 and res_ok.applied_segments == (1,) and out_ok.committed
-    assert "Carry: Line zero.\n\nProtected line one." in ctrl.payload["target"]
-    assert "main DPS: Line two." in ctrl.payload["target"]
+    assert "Carry: Line zero.\n\nProtected line one." in ctrl.edits.payload["target"]
+    assert "main DPS: Line two." in ctrl.edits.payload["target"]
 
 
 def test_map_lqa_segments_to_review_pairs_and_over_512_segments_apply_and_undo() -> None:
@@ -351,15 +351,15 @@ def test_map_lqa_segments_to_review_pairs_and_over_512_segments_apply_and_undo()
     res, outcome = ctrl.apply_consistency_preview(
         preview, selected, personal_terms=[rule], protected_segments=protected, document_token=1
     )
-    assert res.applied == 514 and not res.truncated and outcome.committed and ctrl.can_undo()
-    lines = ctrl.payload["target"].split("\n\n")
+    assert res.applied == 514 and not res.truncated and outcome.committed and ctrl.edits.can_undo()
+    lines = ctrl.edits.payload["target"].split("\n\n")
     assert lines[0] == "main DPS: Line 0."
     assert lines[512] == "main DPS: Line 512."
     assert lines[513] == "Carry: Line 513."
     assert lines[514] == "main DPS: Line 514."
 
     ctrl.undo()
-    assert ctrl.payload["target"] == tgt_515 and not ctrl.can_undo()
+    assert ctrl.edits.payload["target"] == tgt_515 and not ctrl.edits.can_undo()
 
     # A truncated preview (e.g. from kernel request_limit) still blocks apply cleanly.
     truncated_preview = clqa.ConsistencyPropagationPreview(
@@ -374,7 +374,7 @@ def test_map_lqa_segments_to_review_pairs_and_over_512_segments_apply_and_undo()
     res_t, out_t = ctrl.apply_consistency_preview(
         truncated_preview, (0,), personal_terms=[rule], document_token=1
     )
-    assert res_t.applied == 0 and res_t.truncated is True and not out_t.committed and not ctrl.can_undo()
+    assert res_t.applied == 0 and res_t.truncated is True and not out_t.committed and not ctrl.edits.can_undo()
 
 
 def test_explicit_alignment_batch_apply_and_single_undo_restores_text_and_alignments() -> None:
@@ -401,7 +401,7 @@ def test_explicit_alignment_batch_apply_and_single_undo_restores_text_and_alignm
         id="tb-align", source="主C", target="main DPS", direction="en", kind="preferred_term"
     )
     ctrl = _controller(src, tgt, "en")
-    ctrl.payload["alignments"] = copy.deepcopy(original_alignments)
+    ctrl.edits.payload["alignments"] = copy.deepcopy(original_alignments)
     req = clqa.ConsistencyPropagationRequest(
         kind="personal_glossary_drift",
         source="主C",
@@ -414,10 +414,10 @@ def test_explicit_alignment_batch_apply_and_single_undo_restores_text_and_alignm
     assert preview is not None and [item.patch.segment_index for item in preview.items] == [0, 1]
 
     res, outcome = ctrl.apply_consistency_preview(preview, (0, 1), personal_terms=[rule], document_token=7)
-    assert res.applied == 2 and outcome.committed and ctrl.can_undo()
+    assert res.applied == 2 and outcome.committed and ctrl.edits.can_undo()
     expected_tgt = "main DPS: First segment.\n\nmain DPS: Second segment."
-    assert ctrl.payload["target"] == expected_tgt
-    new_align = ctrl.payload["alignments"]
+    assert ctrl.edits.payload["target"] == expected_tgt
+    new_align = ctrl.edits.payload["alignments"]
     assert new_align[0]["target"] == {
         "start": 0,
         "end": len("main DPS: First segment."),
@@ -433,9 +433,9 @@ def test_explicit_alignment_batch_apply_and_single_undo_restores_text_and_alignm
     # One single undo restores BOTH original target text and original alignment spans.
     undone = ctrl.undo()
     assert undone is not None
-    assert ctrl.payload["target"] == tgt
-    assert ctrl.payload["alignments"] == original_alignments
-    assert not ctrl.can_undo()
+    assert ctrl.edits.payload["target"] == tgt
+    assert ctrl.edits.payload["alignments"] == original_alignments
+    assert not ctrl.edits.can_undo()
 
 
 def test_map_lqa_segments_to_review_pairs_handles_empty_and_unmatched_inputs() -> None:

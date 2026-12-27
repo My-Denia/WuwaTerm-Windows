@@ -125,7 +125,7 @@ def make_view(core: Core, source: str = SOURCE, target: str = TARGET) -> Manuscr
 async def review(view: ManuscriptView) -> None:
     view._start_review()
     for _ in range(200):
-        tasks = [t for t in (view._controller.task, view._controller.semantic_task) if t is not None and not t.done()]
+        tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
         if not tasks:
             await asyncio.sleep(0)
             view._refresh_derived()
@@ -441,7 +441,7 @@ def test_an_edit_while_a_refused_request_is_out_sends_no_fallback_for_the_old_se
         cursor.removeSelectedText()
         core.gate.set()
         for _ in range(200):
-            tasks = [t for t in (view._controller.task, view._controller.semantic_task) if t is not None and not t.done()]
+            tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
             if not tasks:
                 break
             await asyncio.wait(tasks)
@@ -485,7 +485,7 @@ def test_the_running_label_names_the_segment_in_flight_not_the_count_plus_one(qa
             strings.MANUSCRIPT_SEMANTIC_RUNNING.format(index=1, count=3, done=2, total=3))
         core.gate.set()
         for _ in range(200):
-            tasks = [t for t in (view._controller.task, view._controller.semantic_task) if t is not None and not t.done()]
+            tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
             if not tasks:
                 break
             await asyncio.wait(tasks)

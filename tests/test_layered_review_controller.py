@@ -17,7 +17,7 @@ import json
 import pytest
 from test_document_controller import BASIS, CANDIDATE, TERM, FakeClient, StubHost, make, manuscript, settle
 
-from wuwaterm_client import document_controller as dc
+from wuwaterm_client import document_controller as dc, structure
 from wuwaterm_client import segment_records as sr
 from wuwaterm_client import strings
 from wuwaterm_client.errors import ERROR_INVALID_REQUEST, ClientError
@@ -68,12 +68,12 @@ def test_the_structure_check_runs_locally_with_zero_http_requests(monkeypatch: p
         payload = empty_workfile()
         payload.update(source="价格是 100 元。", target="The price is 10 yuan.")
         controller, _, _ = make(offline_client, payload)
-        assert not controller.structure_known_unavailable()
-        assert controller.start_structure_check()
+        assert not controller.reviews.structure_known_unavailable()
+        assert controller.reviews.start_structure_check()
         await settle(controller)
         assert offline_client.capability_calls == 0
-        assert controller.structure.phase == "done"
-        views = controller.structure_views()
+        assert controller.reviews.structure.phase == "done"
+        views = controller.reviews.structure_views()
         assert [v.flagged for v in views] == [True]
         assert [f["rule_id"] for f in views[0].result["findings"]] == ["number_missing", "number_unexpected"]
         assert views[0].result["layout"] == {
@@ -82,11 +82,11 @@ def test_the_structure_check_runs_locally_with_zero_http_requests(monkeypatch: p
 
         client = FakeClient(capabilities=())
         controller2, client2, _ = make(client, payload)
-        assert not controller2.structure_known_unavailable()
-        assert controller2.start_structure_check()
+        assert not controller2.reviews.structure_known_unavailable()
+        assert controller2.reviews.start_structure_check()
         await settle(controller2)
         assert client2.capability_calls == 0
-        assert controller2.structure.phase == "done"
+        assert controller2.reviews.structure.phase == "done"
 
     asyncio.run(scenario())
 
@@ -95,17 +95,17 @@ def test_local_native_structure_check_error_transitions_to_failed(monkeypatch: p
     def boom(_segments):
         raise RuntimeError("kernel failure")
 
-    monkeypatch.setattr(dc.structure.segmentation._native_kernel, "check_segments_batch", boom)
+    monkeypatch.setattr(structure.segmentation._native_kernel, "check_segments_batch", boom)
 
     async def scenario() -> None:
         client = FakeClient(capabilities=())
         client.configured = False
         controller, _, host = make(client, short_payload())
-        assert controller.start_structure_check()
+        assert controller.reviews.start_structure_check()
         await settle(controller)
-        assert controller.structure.phase == "failed"
-        assert controller.structure.error == ("kernel failure", None)
-        assert controller.structure_task is None
+        assert controller.reviews.structure.phase == "failed"
+        assert controller.reviews.structure.error == ("kernel failure", None)
+        assert controller.reviews.structure_task is None
         assert host.statuses[-1] == strings.MANUSCRIPT_L1_FAILED.format(reason="kernel failure")
 
     asyncio.run(scenario())
@@ -117,27 +117,27 @@ def test_structure_results_follow_the_text_and_never_reach_the_manuscript() -> N
         payload = {**empty_workfile(), **manuscript()}
         payload["target"] = "\n\n".join(f"Paragraph {chr(65 + i)} ".ljust(400, "x") for i in range(3))
         controller, client, host = make(client, payload)
-        before_bytes = serialize_workfile(controller.payload)
-        before_payload = copy.deepcopy(controller.payload)
-        revision = controller.document_revision
-        assert controller.start_structure_check()
+        before_bytes = serialize_workfile(controller.edits.payload)
+        before_payload = copy.deepcopy(controller.edits.payload)
+        revision = controller.edits.document_revision
+        assert controller.reviews.start_structure_check()
         await settle(controller)
-        assert controller.structure.phase == "done"
+        assert controller.reviews.structure.phase == "done"
         assert client.capability_calls == 0
-        views = controller.structure_views()
+        views = controller.reviews.structure_views()
         assert [v.flagged for v in views] == [True, True, True]
         # Nothing of it is in the manuscript, the undo history or the written bytes.
-        assert controller.payload == before_payload
-        assert serialize_workfile(controller.payload) == before_bytes
-        assert not controller.can_undo() and controller.document_revision == revision
+        assert controller.edits.payload == before_payload
+        assert serialize_workfile(controller.edits.payload) == before_bytes
+        assert not controller.edits.can_undo() and controller.edits.document_revision == revision
         # Editing the second paragraph drops its result at once; the others stay.
-        source = controller.payload["source"]
+        source = controller.edits.payload["source"]
         at = source.index("段001") + 4
-        controller.edit_text("source", source[:at] + "改" + source[at:], edit=(at, at, 1))
-        assert [v.result is not None for v in controller.structure_views()] == [True, False, True]
+        controller.edits.edit_text("source", source[:at] + "改" + source[at:], edit=(at, at, 1))
+        assert [v.result is not None for v in controller.reviews.structure_views()] == [True, False, True]
         # Undo restores the text, and with it the result that was made for it.
         controller.undo()
-        assert [v.result is not None for v in controller.structure_views()] == [True, True, True]
+        assert [v.result is not None for v in controller.reviews.structure_views()] == [True, True, True]
         assert "render_structure" in host.calls
     asyncio.run(scenario())
 
@@ -146,11 +146,11 @@ def test_a_new_document_drops_the_structure_results() -> None:
     async def scenario() -> None:
         client = FakeClient(capabilities=(STRUCTURE,))
         controller, client, _host = make(client, {**empty_workfile(), **manuscript()})
-        controller.start_structure_check()
+        controller.reviews.start_structure_check()
         await settle(controller)
-        assert controller.structure.results
-        controller.reset_term_session()
-        assert controller.structure.results == {} and controller.structure.phase == "idle"
+        assert controller.reviews.structure.results
+        controller.reviews.reset_term_session()
+        assert controller.reviews.structure.results == {} and controller.reviews.structure.phase == "idle"
     asyncio.run(scenario())
 
 
@@ -161,39 +161,39 @@ def test_a_document_check_asks_for_the_feature_and_sends_this_sessions_choice() 
         client = FakeClient(capabilities=(AMB,))
         client.term = ambiguous_report
         controller, client, _host = make(client, short_payload())
-        controller.start_review()
+        controller.reviews.start_review()
         await settle(controller)
         first = client.review_calls[0]
         assert first["features"] == (AMB,) and first["resolutions"] is None
-        finding = controller.payload["history"][-1]["report"]["findings"][0]
+        finding = controller.edits.payload["history"][-1]["report"]["findings"][0]
         assert finding["reason"] == "ambiguous_mention"
         # The file records the feature its results were made with.
-        assert json.loads(serialize_workfile(controller.payload))["format"] == WORKFILE_FORMAT_V5
+        assert json.loads(serialize_workfile(controller.edits.payload))["format"] == WORKFILE_FORMAT_V5
 
-        outcome = controller.choose_document(finding, CANDIDATE)
+        outcome = controller.edits.choose_document(finding, CANDIDATE)
         assert outcome.committed
-        choice = controller.payload["choices"][0]
+        choice = controller.edits.payload["choices"][0]
         assert choice["choice"] == sr.OFFICIAL_PAIR and choice["candidate"] == CANDIDATE
-        assert controller.is_session_choice(choice)
-        assert controller.document_choice_at(finding) == choice
+        assert controller.edits.is_session_choice(choice)
+        assert controller.edits.document_choice_at(finding) == choice
 
-        controller.start_review()
+        controller.reviews.start_review()
         await settle(controller)
         second = client.review_calls[1]
-        report = controller.payload["history"][-2]["report"]
+        report = controller.edits.payload["history"][-2]["report"]
         assert second["resolutions"] == [{"mention_id": finding["id"], "choice": "official_pair",
                                           "candidate_id": CANDIDATE["candidate_id"]}]
         assert second["resolution_context"] == {
             "source_revision": report["source_revision"], "rule_version": "review-v2",
             "dictionary_revision": BASIS["dictionary"]["revision"], "matcher_revision": BASIS["matcher_revision"]}
-        latest = controller.payload["history"][-1]
+        latest = controller.edits.payload["history"][-1]
         assert latest["resolutions"] == second["resolutions"]
         assert latest["report"]["findings"][0]["verdict"] == "verified_constraint"
         # Undo and redo keep it this session's own choice.
         controller.undo()
-        assert controller.payload["choices"] == []
+        assert controller.edits.payload["choices"] == []
         controller.redo()
-        assert controller.is_session_choice(controller.payload["choices"][0])
+        assert controller.edits.is_session_choice(controller.edits.payload["choices"][0])
     asyncio.run(scenario())
 
 
@@ -208,24 +208,24 @@ def test_a_short_manuscript_with_32_choices_still_takes_an_ambiguous_choice() ->
         payload = short_payload()
         payload["source"] = SHORT_SOURCE + "字" * 40
         controller, client, _host = make(client, payload)
-        controller.start_review()
+        controller.reviews.start_review()
         await settle(controller)
-        report = controller.payload["history"][-1]["report"]
-        source = controller.payload["source"]
+        report = controller.edits.payload["history"][-1]["report"]
+        source = controller.edits.payload["source"]
         first = source.index("字")
-        controller.payload["choices"] = [{
+        controller.edits.payload["choices"] = [{
             "source": source, "direction": "en",
             "source_span": {"start": first + i, "end": first + i + 1, "text": "字"},
             "scope": "positional", "choice": "not_a_term", "candidate": None, "basis": mdr.basis_of(report),
         } for i in range(32)]
         finding = report["findings"][0]
-        outcome = controller.choose_document(finding, CANDIDATE)
-        assert outcome.committed and len(controller.payload["choices"]) == 33
-        assert controller.choose_document(finding, None).committed  # replaces it, still 33
-        assert len(controller.payload["choices"]) == 33
-        written = json.loads(serialize_workfile(controller.payload))
+        outcome = controller.edits.choose_document(finding, CANDIDATE)
+        assert outcome.committed and len(controller.edits.payload["choices"]) == 33
+        assert controller.edits.choose_document(finding, None).committed  # replaces it, still 33
+        assert len(controller.edits.payload["choices"]) == 33
+        written = json.loads(serialize_workfile(controller.edits.payload))
         assert written["format"] == WORKFILE_FORMAT_V5 and len(written["choices"]) == 33
-        controller.start_review()
+        controller.reviews.start_review()
         await settle(controller)
         assert client.review_calls[-1]["resolutions"] == [{"mention_id": finding["id"], "choice": "not_a_term"}]
     asyncio.run(scenario())
@@ -236,20 +236,20 @@ def test_a_refused_resolution_is_checked_once_more_without_it() -> None:
         client = FakeClient(capabilities=(AMB,))
         client.term = ambiguous_report
         controller, client, _host = make(client, short_payload())
-        controller.start_review()
+        controller.reviews.start_review()
         await settle(controller)
-        finding = controller.payload["history"][-1]["report"]["findings"][0]
-        controller.choose_document(finding, None)
-        assert controller.payload["choices"][0]["choice"] == sr.NOT_A_TERM
+        finding = controller.edits.payload["history"][-1]["report"]["findings"][0]
+        controller.edits.choose_document(finding, None)
+        assert controller.edits.payload["choices"][0]["choice"] == sr.NOT_A_TERM
         client.fail["review_pair"] = [ClientError(ERROR_INVALID_REQUEST, status_code=400)]
-        controller.start_review()
+        controller.reviews.start_review()
         await settle(controller)
         sent = [call["resolutions"] for call in client.review_calls]
         assert sent == [None, [{"mention_id": finding["id"], "choice": "not_a_term"}], None]
-        assert controller.review_state == "current"
-        assert controller.payload["history"][-1]["resolutions"] == []
+        assert controller.reviews.review_state == "current"
+        assert controller.edits.payload["history"][-1]["resolutions"] == []
         # The choice stays and waits for a report that names its place.
-        assert controller.payload["choices"]
+        assert controller.edits.payload["choices"]
     asyncio.run(scenario())
 
 
@@ -262,15 +262,15 @@ def test_the_report_tells_this_sessions_choice_from_a_files() -> None:
         client = FakeClient(capabilities=(AMB,))
         client.term = ambiguous_report
         controller, client, _host = make(client, short_payload())
-        controller.start_review()
+        controller.reviews.start_review()
         await settle(controller)
-        finding = controller.payload["history"][-1]["report"]["findings"][0]
-        controller.choose_document(finding, CANDIDATE)
-        latest = {**controller.payload["history"][-1], "trusted": True}
-        choices = controller.payload["choices"]
-        mine = mdr.reconcile_choices(choices, controller.payload, latest, own=controller.is_session_choice)
+        finding = controller.edits.payload["history"][-1]["report"]["findings"][0]
+        controller.edits.choose_document(finding, CANDIDATE)
+        latest = {**controller.edits.payload["history"][-1], "trusted": True}
+        choices = controller.edits.payload["choices"]
+        mine = mdr.reconcile_choices(choices, controller.edits.payload, latest, own=controller.edits.is_session_choice)
         assert [(r["status"], r["code"]) for r in mine] == [("applicable", "position_basis_match")]
-        as_file = mdr.reconcile_choices(choices, controller.payload, latest)
+        as_file = mdr.reconcile_choices(choices, controller.edits.payload, latest)
         assert [(r["status"], r["code"]) for r in as_file] == [("pending", "desktop_not_submitted")]
     asyncio.run(scenario())
 
@@ -280,15 +280,15 @@ def test_a_choice_read_from_a_file_is_never_sent() -> None:
         client = FakeClient(capabilities=(AMB,))
         client.term = ambiguous_report
         controller, client, _host = make(client, short_payload())
-        controller.start_review()
+        controller.reviews.start_review()
         await settle(controller)
-        finding = controller.payload["history"][-1]["report"]["findings"][0]
-        controller.choose_document(finding, CANDIDATE)
+        finding = controller.edits.payload["history"][-1]["report"]["findings"][0]
+        controller.edits.choose_document(finding, CANDIDATE)
         # Save and open again: the choice is the file's now, not this session's.
-        reopened = parse_workfile(serialize_workfile(controller.payload))
+        reopened = parse_workfile(serialize_workfile(controller.edits.payload))
         controller2, client2, _ = make(FakeClient(capabilities=(AMB,)), reopened)
         client2.term = ambiguous_report
-        controller2.start_review()
+        controller2.reviews.start_review()
         await settle(controller2)
         assert client2.review_calls[0]["resolutions"] is None
         assert reopened["review_features"] == [AMB]
@@ -298,10 +298,10 @@ def test_a_choice_read_from_a_file_is_never_sent() -> None:
 def test_without_the_capability_no_feature_is_asked_for() -> None:
     async def scenario() -> None:
         controller, client, _host = make(FakeClient(capabilities=()), short_payload())
-        controller.start_review()
+        controller.reviews.start_review()
         await settle(controller)
         assert client.review_calls[0]["features"] == ()
-        assert controller.review_features() == ()
+        assert controller.reviews.review_features() == ()
     asyncio.run(scenario())
 
 
@@ -309,18 +309,18 @@ def test_segment_checks_ask_for_the_feature_and_store_it_with_the_result() -> No
     async def scenario() -> None:
         client = FakeClient(capabilities=(AMB,))
         controller, client, _host = make(client, {**empty_workfile(), **manuscript(words={1: TERM})})
-        controller.start_review()
+        controller.reviews.start_review()
         await settle(controller)
         assert client.review_calls and all(call["features"] == (AMB,) for call in client.review_calls)
         records = controller.records()
         assert [r["status"] for r in records] == ["done", "done", "done"]
         assert all(r["features"] == (AMB,) for r in records)
-        written = json.loads(serialize_workfile(controller.payload))
+        written = json.loads(serialize_workfile(controller.edits.payload))
         assert written["format"] == WORKFILE_FORMAT_V5 and written["review_features"] == [AMB]
         assert all("features" not in r for r in written["segments"])
         # The same results under a session without the feature are checked again.
         views = sr.RecordViews()
-        assert all(views.get(r, controller.payload, controller.term_basis, ()).state == "stale" for r in records)
+        assert all(views.get(r, controller.edits.payload, controller.reviews.term_basis, ()).state == "stale" for r in records)
     asyncio.run(scenario())
 
 
@@ -339,10 +339,10 @@ def test_the_pairing_label_reaches_the_records() -> None:
                              for i in (0, 2)]
     controller, _client, _host = make(FakeClient(), payload)
     records = controller.records()
-    assert controller.pairs_version == GAP_SEGMENTATION_VERSION
+    assert controller.alignment.pairs_version == GAP_SEGMENTATION_VERSION
     assert [p.status for p in controller.current_pairs()] == ["ready", "needs_manual_split", "ready"]
     assert {r["segmentation_version"] for r in records} == {"segmentation-v1-gaps"}
-    assert json.loads(serialize_workfile(controller.payload))["format"] == WORKFILE_FORMAT_V5
+    assert json.loads(serialize_workfile(controller.edits.payload))["format"] == WORKFILE_FORMAT_V5
 
 
 def test_the_host_protocol_names_the_layer_one_render() -> None:
@@ -373,22 +373,22 @@ def test_targeted_review_prioritizes_flagged_segments_and_skips_clean_ones() -> 
             ),
         )
         controller, client, _host = make(client, payload)
-        controller.start_review()
+        controller.reviews.start_review()
         await settle(controller)
         assert len(client.target_calls) == 1
         # Only flagged segments hit semantic_review, in priority order (s2 before s0); clean s1 skipped.
         semantic_order = [call["source"][:4] for call in client.semantic_calls]
         assert semantic_order == ["段002", "段000"]
         pairs = controller.current_pairs()
-        assert controller.target_info_for(pairs[2]).priority == 1
-        assert controller.target_info_for(pairs[0]).priority == 3
-        assert controller.segment_target_skipped(pairs[1]) is True
-        assert controller.segment_review_status(pairs[1], "current", None) == "reviewed"
+        assert controller.reviews.target_info_for(pairs[2]).priority == 1
+        assert controller.reviews.target_info_for(pairs[0]).priority == 3
+        assert controller.reviews.segment_target_skipped(pairs[1]) is True
+        assert controller.reviews.segment_review_status(pairs[1], "current", None) == "reviewed"
 
         # Without targeted-review-v1: /v1/reviews/targets is never called and all 3 segments run in order.
         legacy_client = FakeClient(capabilities=("semantic-review-v1",))
         legacy_controller, legacy_client, _ = make(legacy_client, {**empty_workfile(), **manuscript()})
-        legacy_controller.start_review()
+        legacy_controller.reviews.start_review()
         await settle(legacy_controller)
         assert legacy_client.target_calls == []
         assert [call["source"][:4] for call in legacy_client.semantic_calls] == ["段000", "段001", "段002"]
@@ -472,28 +472,28 @@ def test_repair_preview_gates_unsafe_apply_and_requires_explicit_human_confirmat
         client.semantic = issue_report
         client.repair_preview = preview_answer
         controller, client, _host = make(client, payload)
-        controller.start_review()
+        controller.reviews.start_review()
         await settle(controller)
         live_issue = controller._session.issues()[0]
 
         # Unsafe primary suggestion: preview returns safe_to_apply=False, text untouched, accept blocked.
-        unsafe = await controller.preview_issue_repair(live_issue, alternative=False)
+        unsafe = await controller.reviews.preview_issue_repair(live_issue, alternative=False)
         assert unsafe is not None and unsafe.safe_to_apply is False
         assert unsafe.new_layer1_issues == ("number_missing",)
-        assert controller.payload["target"] == target
-        assert controller.can_accept(live_issue, alternative=False) is False
-        blocked = controller.accept_issue(live_issue, can_display=lambda _t: True, alternative=False)
+        assert controller.edits.payload["target"] == target
+        assert controller.reviews.can_accept(live_issue, alternative=False) is False
+        blocked = controller.reviews.accept_issue(live_issue, can_display=lambda _t: True, alternative=False)
         assert not blocked.committed and blocked.reason == REASON_UNSAFE_REPAIR
-        assert controller.payload["target"] == target
+        assert controller.edits.payload["target"] == target
 
         # Safe alternative: preview returns safe_to_apply=True, still does NOT auto-apply until user confirms.
-        safe = await controller.preview_issue_repair(live_issue, alternative=True)
+        safe = await controller.reviews.preview_issue_repair(live_issue, alternative=True)
         assert safe is not None and safe.safe_to_apply is True
-        assert controller.payload["target"] == target
-        assert controller.can_accept(live_issue, alternative=True) is True
-        applied = controller.accept_issue(live_issue, can_display=lambda _t: True, alternative=True)
+        assert controller.edits.payload["target"] == target
+        assert controller.reviews.can_accept(live_issue, alternative=True) is True
+        applied = controller.reviews.accept_issue(live_issue, can_display=lambda _t: True, alternative=True)
         assert applied.committed
-        assert controller.payload["target"] == "The price is 100 yuan."
+        assert controller.edits.payload["target"] == "The price is 100 yuan."
 
         # Legacy server without targeted-repair-v1: zero preview calls and accept still works.
         legacy_payload = empty_workfile()
@@ -501,12 +501,12 @@ def test_repair_preview_gates_unsafe_apply_and_requires_explicit_human_confirmat
         legacy_client = FakeClient(capabilities=("semantic-review-v1",))
         legacy_client.semantic = issue_report
         legacy_controller, legacy_client, _ = make(legacy_client, legacy_payload)
-        legacy_controller.start_review()
+        legacy_controller.reviews.start_review()
         await settle(legacy_controller)
         legacy_issue = legacy_controller._session.issues()[0]
-        assert await legacy_controller.preview_issue_repair(legacy_issue) is None
+        assert await legacy_controller.reviews.preview_issue_repair(legacy_issue) is None
         assert legacy_client.repair_preview_calls == []
-        assert legacy_controller.accept_issue(legacy_issue, can_display=lambda _t: True, alternative=True).committed
+        assert legacy_controller.reviews.accept_issue(legacy_issue, can_display=lambda _t: True, alternative=True).committed
     asyncio.run(scenario())
 
 
@@ -520,18 +520,18 @@ def test_direction_change_clears_clean_targeted_cache_and_stale_preview_is_disca
         # 1. All segments clean-skipped -> _session.results is empty -> switch direction must clear cache.
         client = FakeClient(capabilities=("semantic-review-v1", tr.CAPABILITY_TARGETED_REVIEW))
         controller, client, _host = make(client, {**empty_workfile(), **manuscript()})
-        controller.start_review()
+        controller.reviews.start_review()
         await settle(controller)
         assert controller._session.results == []
         assert len(client.target_calls) == 1 and client.target_calls[0]["direction"] == "en"
         assert controller.reviews.targeted_checked_keys
         pairs = controller.current_pairs()
-        assert all(controller.segment_review_status(p, "current", None) == "reviewed" for p in pairs)
+        assert all(controller.reviews.segment_review_status(p, "current", None) == "reviewed" for p in pairs)
 
-        controller.set_direction("zh")
+        controller.edits.set_direction("zh")
         assert controller.reviews.targeted_checked_keys == set()
         assert controller.reviews.target_selection == {}
-        controller.start_review()
+        controller.reviews.start_review()
         await settle(controller)
         assert len(client.target_calls) == 2 and client.target_calls[1]["direction"] == "zh"
 
@@ -586,16 +586,16 @@ def test_direction_change_clears_clean_targeted_cache_and_stale_preview_is_disca
         payload = empty_workfile()
         payload.update(source=source, target=target)
         p_ctrl, p_client, p_host = make(p_client, payload)
-        p_ctrl.start_review()
+        p_ctrl.reviews.start_review()
         await settle(p_ctrl)
         live_issue = p_ctrl._session.issues()[0]
         status_before = len(p_host.statuses)
-        pending_task = asyncio.create_task(p_ctrl.preview_issue_repair(live_issue))
+        pending_task = asyncio.create_task(p_ctrl.reviews.preview_issue_repair(live_issue))
         await asyncio.sleep(0)
-        p_ctrl.cancel_repair_preview()
+        p_ctrl.reviews.cancel_repair_preview()
         gate.set()
         late = await pending_task
         assert late is None
-        assert p_ctrl.repair_preview_for(live_issue) is None
+        assert p_ctrl.reviews.repair_preview_for(live_issue) is None
         assert len(p_host.statuses) == status_before
     asyncio.run(scenario())
