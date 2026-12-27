@@ -18,9 +18,13 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ## 版本与接口兼容
 
-本仓库的 Windows 客户端版本为 **1.0.2**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
+本仓库的 Windows 客户端版本为 **1.0.3**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
 
 1.0.0 是第一个正式稳定版，之后以维护为主：跟随游戏版本更新资料，修复实际使用中遇到的问题。
+
+### [1.0.3 的变化](releases/1.0.3.md)
+
+长稿中选取和复制译文更快。内置 Core 与本地网页更新到 1.0.2，复用已下载的独立版本前会核对发布清单。
 
 ### 1.0.2 的变化
 
@@ -94,7 +98,7 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ### 接口与稿件格式
 
-`contracts/sources.json` 固定 Core `be9af3c1`（`v1.0.1`）与 Web `72185699`（`web-v1.0.1` 下的 `web/`）。本地控制协议为 `local-v1`，共享文本内核为 `0.4.0`（原生 wheel `0.4.7`）。客户端仅在用户显式开启「发送个人参考」（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考。Core 根据当前稿件和「翻译和检查时沿用前面段落的译名和你的处理」设置选择上文、译名和人物档案。
+[跨产品契约](contracts/sources.json) 固定 Core 和 Web 的源码提交与文件摘要。本地控制协议为 `local-v1`，共享文本内核为 `0.4.0`（原生 wheel `0.4.7`）。客户端仅在用户显式开启「发送个人参考」（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考。Core 根据当前稿件和「翻译和检查时沿用前面段落的译名和你的处理」设置选择上文、译名和人物档案。
 
 单机直连模式通过本机 HTTP 接口查词、翻译与检查，只有需要模型的步骤会请求你在引导或设置里填写的 LLM 端点。远程模式下，这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
 `GET /v1/meta` 回复里的 `api_version` 字段。稿件检查还需要服务端支持 `review-v2`。AI 检查和翻译
@@ -108,11 +112,11 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 可从 [WuwaTerm Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载便携压缩包及同次发布的 `SHA256SUMS`；也可按下文自行构建。
 
-1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.0.2-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
+1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.0.3-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
 2. 核对校验和，再解压：
 
 ```powershell
-Get-FileHash .\WuwaTerm-1.0.2-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\WuwaTerm-1.0.3-windows-x64.zip -Algorithm SHA256
 ```
 
    将输出与 `SHA256SUMS` 中该文件的哈希比对，不一致时不要解压。
@@ -164,7 +168,7 @@ Get-FileHash .\WuwaTerm-1.0.2-windows-x64.zip -Algorithm SHA256
 
 ## 它能做什么
 
-以下介绍 Windows 1.0.2 的功能。旧版支持范围请查看对应的发布说明。
+以下介绍 Windows 1.0.3 的功能。旧版支持范围请查看对应的发布说明。
 
 - **两种运行模式**：单机直连模式（默认）用本地 Core 和 `%APPDATA%\WuwaTerm\data\` 下的本地词库在本机查词、翻译与检查，只把需要模型的步骤发往你自己填写的 LLM API；远程模式通过 HTTP API 连接自托管的 Core 服务器。两种模式可在工作台内热切换，本地稿件与本机数据不随切换丢失。单机模式可在「设置 → 本地词库与 Core」检查、安装与切换兼容的 Core 版本，失败时回退到上次确认版本或内置版本。
 
@@ -720,7 +724,7 @@ Windows 凭据,找到 WuwaTerm 条目并删除(每个服务器地址一条)。
 - `Pure manuscript contract`（`ubuntu-latest`，Python 3.12，没有 Qt 和 keyring）：先从 `core-lock.json` 下载并校验预编译的 `wuwaterm` 与 manylinux 版 `_wuwaterm_text_kernel` wheel（无需 Rust 工具链），再检出固定的 Core、Web 源码并运行纯稿件与契约测试文件。
 - `Windows build and contracts`（`windows-build.yml`）：由 `core-wheels` 作业按 `core-lock.json` 下载并校验预编译的 Core 与 `win_amd64` 原生内核 wheel，随后并行运行 `test (1/2)` 与 `test (2/2)`（`windows-latest`、`uv sync --locked`、安装校验后的 Core wheel 与完整 `pytest` 套件）、`screenshots`（离屏工作台截图）、`package`（`uv build --no-cache` 与制品检查、`build.ps1` PyInstaller 打包、ZIP 校验与解压自检、构建残留检查），并由汇总门禁 `build and test` 确认全部通过。
 
-下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 0.14.0 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再按 `core-lock.json` 下载并校验预编译的匹配 `cp311-abi3-win_amd64` 原生内核 wheel 与 Core Python wheel（两者锁定同一 Core 发布版本，当前为 Core `v1.0.0`、内核 wheel `0.4.6`（运行时报告 `0.4.0`）；固定 Core 提交见 `core-lock.json` 与 `src/wuwaterm_client/segmentation.py` 的 `KERNEL_SOURCE_COMMIT`，当前为 `d3eeb2a5457faa61a6766f57d37410dfc3983439`；无需 Rust 工具链）：
+下面的命令用于自行构建（不接受未签名发布包时，见「获取与运行」），也用于复现 CI 红灯。在 Windows 的仓库根目录中，安装 Python 3.12 和 uv 0.14.0 后，先同步 `uv.lock` 锁定的纯 Python/Qt 依赖，再按 `core-lock.json` 下载并校验预编译的匹配 `cp311-abi3-win_amd64` 原生内核 wheel 与 Core Python wheel（版本与文件摘要见 [core-lock.json](core-lock.json)，构建脚本会核对内核提交，无需 Rust 工具链）：
 
 ```powershell
 uv sync --locked --managed-python --python 3.12.16 --extra dev --extra build
@@ -755,7 +759,7 @@ $env:PYTHONPATH = "src"
 python -m pytest tests/test_manuscript.py
 ```
 
-跨产品契约测试还需 Node 及 [固定的 Core 和 Web 源码](contracts/sources.json)，两者分别固定到 `My-Denia/WuwaTerm` 的对应发布提交（Core 为 `v1.0.1` 的 `be9af3c1`，Web 为 `web-v1.0.1` 的 `72185699`）。`WUWATERM_CORE_ROOT` 指向固定 Core 提交的仓库根目录，`WUWATERM_WEB_ROOT` 指向固定 Web 提交下包含 `package.json`、`lib/` 和 `contracts/` 的 `web/` 目录。源码文件哈希与记录不符会失败；设置 `WUWATERM_CONTRACTS_REQUIRED=1` 后，缺少源码或 Node 也会失败。CI 强制执行 Core API 和 Web 双向稿件测试。
+跨产品契约测试还需 Node 及 [固定的 Core 和 Web 源码](contracts/sources.json)。`WUWATERM_CORE_ROOT` 指向固定 Core 提交的仓库根目录，`WUWATERM_WEB_ROOT` 指向固定 Web 提交下包含 `package.json`、`lib/` 和 `contracts/` 的 `web/` 目录。源码文件哈希与记录不符会失败；设置 `WUWATERM_CONTRACTS_REQUIRED=1` 后，缺少源码或 Node 也会失败。CI 强制执行 Core API 和 Web 双向稿件测试。
 
 重构前（`e6835f3`）与当前工作台架构（`bd239c7`）的 6 项量化性能对照结果见 [工作台性能对照基准报告](docs/benchmarks/workbench-before-after.md)；500 / 1000 / 2000 段大稿的后续两轮定向优化分别见 [D2 报告](docs/benchmarks/d2-before-after.md) 与 [D3 报告](docs/benchmarks/d3-before-after.md)（一次性性能对比脚本已退役，最后所在提交 `04a58c7`）。
 
@@ -817,6 +821,8 @@ uv run --no-project --python 3.12 --with pip-audit==2.10.1 python scripts/check_
 job 名是 `locked dependencies (critical/high)`。每条阻断的漏洞会有一条注释，写明包名、漏洞编号和修复版本。成功和失败都会上传 `dependency-audit-report-<run_attempt>`，内容是 `pip-audit.json` 和 `requirements-locked.txt`；名字带 attempt 号，重跑才不会和上一次的上传撞名。
 
 ## 发布
+
+在 `releases/<版本号>.md` 中写入中英文更新说明，草稿从对应的构建提交读取。
 
 `release.yml` 手动构建指定的完整 main 祖先提交，要求该提交在 `main` 上的 CI 完整成功——`push` 运行，或对同一提交手动 dispatch 的 `ci.yml` 运行；默认只构建，取消 dry run 才创建草稿。只改 `README.md`、`README.*.md`、`CHANGELOG.md`、`docs/**`、`provenance/**` 的提交不启动 `ci.yml`，因为这类改动到不了运行时、契约、依赖和打包出的 exe；发布必须改 `pyproject.toml` 和 `src/wuwaterm_client/__init__.py` 里的版本，这两个文件不在跳过清单里，所以发布源码总有自己的一次完整运行。因此不要把 `ci.yml` 的 job 设成 required status check：只改文档的 PR 不会启动它，设了就会永远等一个不会出现的状态。需要时可以用 `workflow_dispatch` 对 `main` 手动跑整套 CI。草稿包含 ZIP、`SHA256SUMS` 和记录版本、源码提交、ZIP 哈希及未签名状态的 manifest。检查产物及实际 Windows 启动后，再单独发布草稿。发布草稿和构建是两个步骤。
 

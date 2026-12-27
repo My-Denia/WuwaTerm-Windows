@@ -51,6 +51,7 @@ jobs:
           test "$source" = "$TARGET"
           version=$(git show "$source:pyproject.toml" | python -c 'import sys,tomllib; print(tomllib.loads(sys.stdin.read())["project"]["version"])')
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test -n "$(git show "$source:releases/$version.md")"
           echo "source=$source" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Verify CI for the exact source
@@ -119,19 +120,7 @@ jobs:
           {
             printf 'WuwaTerm Windows %s\n\n' "$VERSION"
             printf '**未签名（UNSIGNED）**。Windows SmartScreen 可能提示风险。解压前在 PowerShell 运行 `Get-FileHash .\\%s -Algorithm SHA256`，核对同次发布的 `SHA256SUMS`。\n\n' "$zip"
-            cat <<'NOTES'
-          ### 1.0.2 的变化
-
-          - 内置 Core 和本地网页更新到 1.0.1。声骸技能描述不再作为名称提供给模型。
-          - 升级整包后，如果待试用的 Core 与内置版本相同，将直接验证内置版本。验证失败时优先回退到可用的已确认版本。
-          - 请先保存稿件并退出，再解压到新目录。稿件格式仍为 v8，无需重建词库。
-
-          ### Windows 1.0.2
-
-          - Includes Core and local Web 1.0.1. Echo skill descriptions are no longer supplied as names.
-          - When an upgrade bundles the pending Core, verify it before promotion and fall back to the last usable confirmed version on failure.
-          - Save your work, exit and extract to a new folder. No manuscript conversion or dictionary rebuild is needed.
-          NOTES
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GH_REPO/contents/releases/$VERSION.md?ref=$SOURCE"
             printf '\n源码提交 `%s`\n' "$SOURCE"
           } > ../notes.md
           gh release create "$tag" --draft --latest=false --target "$SOURCE" --title "WuwaTerm Windows $VERSION" --notes-file ../notes.md "$zip" SHA256SUMS manifest.json
