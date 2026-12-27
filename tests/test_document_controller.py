@@ -2594,3 +2594,21 @@ def test_inserted_paragraph_is_the_only_request_and_lands_between_its_neighbors(
         assert controller.payload["target"] == expected
 
     asyncio.run(scenario())
+
+
+def test_restored_history_respects_current_personal_reference_consent(monkeypatch):
+    from wuwaterm_client.knowledge import CAPABILITY_USER_MEMORY_CONTEXT
+    from wuwaterm_client.services.translation_runner import Translation
+
+    controller, _, host = make(payload=copy_payload_for_alignment_test("甲\n\n乙", "A", None))
+    host.precedents = True
+    runner = controller.translator
+    runner._capabilities = frozenset({CAPABILITY_USER_MEMORY_CONTEXT})
+    refs = [dict(kind=k, source="甲", target="A") for k in ("user_glossary", "memory_reference", "dictionary_reference")]
+    history = [dict(start=0, end=1, origin="machine", target="A", refs=refs)]
+    monkeypatch.setattr(runner, "_done_rows", lambda run: history)
+    run = Translation(runner.translate_generation, "甲\n\n乙", "en", "A", scope=[(3, 4)], mark=1)
+    for allowed in (False, True, False):
+        monkeypatch.setattr(host, "send_user_memory_references", lambda: allowed, raising=False)
+        _, body = runner._document_body(run)
+        assert body["done"][0]["refs"] == (refs if allowed else refs[2:])
