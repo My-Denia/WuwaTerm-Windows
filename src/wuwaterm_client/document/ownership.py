@@ -213,12 +213,20 @@ _NEAR = 64  # pieces on either side of a splice that reach the next line
 
 class _Run:
     """An immutable block of pieces, caching what whole-document passes ask of it."""
-    __slots__ = ("items", "size", "_keys", "_loose", "_ranges", "_encoded", "_suspect", "_guarded", "_all_stood")
+    __slots__ = ("items", "size", "_request_end", "_keys", "_loose", "_ranges", "_encoded", "_suspect", "_guarded", "_all_stood")
 
     def __init__(self, items):
         self.items = items
         self.size = sum(len(p.text) for p in items)
         self._keys = self._loose = self._ranges = self._encoded = self._suspect = self._guarded = self._all_stood = None
+        self._request_end = None
+
+    @property
+    def request_end(self) -> int:
+        """Upper bound in sent coordinates, reusable even after an earlier edit."""
+        if self._request_end is None:
+            self._request_end = max((p.offset + len(p.text) for p in self.items if p.request is not None), default=0)
+        return self._request_end
 
     @property
     def all_stood(self) -> bool:
@@ -2044,17 +2052,24 @@ def land_over(doc: Document, request, sent: str, start: int, end: int, text: str
     if request is None or not 0 <= start < end <= len(sent):
         return None
     pos, offset = 0, start
-    for part in doc.src:
-        if offset == start and part.request == request and part.offset <= start < part.offset + len(part.text):
-            a = pos + start - part.offset
-            offset = part.offset + len(part.text)
-        elif offset > start:
-            if part.request != request or part.offset != offset:
-                return None
-            offset += len(part.text)
+    for block in doc.src.runs:
+        if offset == start and block.request_end <= start:
+            pos += block.size
+            continue
+        for part in block.items:
+            if offset == start:
+                if part.request == request and part.offset <= start < part.offset + len(part.text):
+                    a = pos + start - part.offset
+                    offset = part.offset + len(part.text)
+            else:
+                if part.request != request or part.offset != offset:
+                    return None
+                offset += len(part.text)
+            if offset >= end:
+                break
+            pos += len(part.text)
         if offset >= end:
             break
-        pos += len(part.text)
     else:
         return None
     b = a + end - start
