@@ -3834,3 +3834,41 @@ def test_pasted_pairing_status_is_part_of_undo_and_redo(qapp, tmp_path, monkeypa
         assert not edits.confirm_order(shown)
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
+
+
+def test_picked_term_previews_only_the_selected_occurrence_and_preserves_typing(qapp):
+    source = "\n\n".join("甲术" + str(i) + "文" * 1100 for i in range(3))
+    target = "\n\n".join("Old " + str(i) + "x" * 1050 for i in range(3))
+
+    async def handler(request):
+        body = json.loads(request.content)
+        candidates = [dict(candidate_id=str(i) * 64, zh="甲术", en=name, category="skill", sources=[])
+                      for i, name in enumerate(("Alpha", "Bravo"), 1)]
+        finding = dict(id="0:2:甲术", rule_id="review.term_pair", verdict="confirmed_conflict",
+                       source_span=dict(start=0, end=2, text="甲术"), target_span=dict(start=0, end=3, text="Old"),
+                       candidates=candidates, candidates_truncated=False)
+        return httpx.Response(200, json=_segment_report(body["source"], body["target"], [finding]))
+
+    client, view = _long_term_workbench(qapp, source, target, handler)
+    try:
+        view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
+        view.findings.setCurrentRow(1)
+        combo = view.choice_combo
+        assert combo.count() == 3 and not view.replacement_edit.text()
+        combo.setCurrentIndex(1)
+        combo.activated.emit(1)
+        assert view.replacement_edit.text() == "Bravo" and view.replace_toggle.isChecked()
+        assert view.target_edit.raw_text() == target
+        view.replacement_edit.selectAll()
+        QTest.keyClicks(view.replacement_edit, "Custom")
+        combo.setCurrentIndex(0)
+        combo.activated.emit(0)
+        assert view.replacement_edit.text() == "Custom"
+        view.replace_button.click()
+        assert view.target_edit.raw_text() == target.replace("Old 1", "Custom 1")
+        view._undo_replace()
+        assert view.target_edit.raw_text() == target
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+        asyncio.run(client.aclose())
