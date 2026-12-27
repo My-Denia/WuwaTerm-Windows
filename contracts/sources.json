@@ -1,10 +1,10 @@
 {
   "core": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "d3eeb2a5457faa61a6766f57d37410dfc3983439",
+    "commit": "be9af3c154db6c2f29a8d1f93aa869b044b6c5c7",
     "files": {
       "src/wuwaterm_api/__init__.py": "899c04b074cc81c315c5d97c951bc26046d23abd10d0fb0f7ebb3dfed0dc47c6",
-      "docs/api/openapi.json": "e9b1bbaeab807672508b4d9803a2f1428bede9f98c92e7ad3cbeecd38a9776ca",
+      "docs/api/openapi.json": "c412a6970028eecce290f6e1635d0ffaf628b61c64fbff8b713e4fdcc4cb87d3",
       "contracts/established-renderings-v1.json": "0ad431f3fd22ea6171c8e3bba1a32c306f02368ee1654eb70772b1d22f6fd787",
       "contracts/segmentation-v1.json": "23886d22236e69ac44c2d824ac95d0c0d24a137596015fa3715b9567a425ab8a",
       "contracts/structured-formats-v1/cases.json": "632804d84fc340dd7162e618925d288c2ce993226d53862b29d2cc188f955d16",
@@ -34,12 +34,12 @@
   },
   "web": {
     "repository": "My-Denia/WuwaTerm",
-    "commit": "e1a12e05b94310d0ab60ea487ed154b4f915739e",
+    "commit": "72185699dfa156faf2ec5ebee3c8139d706142a9",
     "subdirectory": "web",
     "files": {
       "contracts/workbench-state/cases.json": "226368210e557d061f02fbb0fb1a48e215d050668a5cdb2fa42329c4af71e8c2",
       "contracts/workbench-state/duplicate-attribution.json": "9b8d6211a4bb9fc10c17b4ba0ee419397810a4410263e95f7d1e97fe9be1d2f4",
-      "package.json": "3eee44b2949b77852001e8c90ee58b0a7567ab80d88321f39ddf5e1541aadd22",
+      "package.json": "9beb4459e860c91ba491e8f4a40c185e012837d4bf63524a7c5a1d5b0a978175",
       "lib/manuscript.js": "91e4963ea3f6555a0ef7a82ab797c2e3e04da7fd7473940d12802d53d56aaa13",
       "lib/direction.js": "c21ce8a2b7d7516288dbdc3f6bad0c20b6424ede621e78ec390a909c83f71e58",
       "lib/review-report.js": "b8af2d636f935b43fd8e80305070ccba122c1aa2d4167e15032e989ff4dc9ae0",
@@ -115,7 +115,7 @@
       "contracts/manuscript-v3/valid-v3-with-semantic.json": "3e5c22a125fa57a2c718117fbb4f55ea78679854c838f6d7e2c02b11ad3e67ae",
       "contracts/manuscript-v3/invalid-v3-129-decisions.json": "e7d5b83839aa9d268ea93cf1ed513a0ebe09404acb2b031d6b052e3062d688b0",
       "lib/markdown-report.ts": "e13e50cc710aa6a261fb1aea87e7b8dd90ac838c3d5f4d11152f4fec0638bcb0",
-      "lib/messages.ts": "8072dba2b0bbbc9b22ced0921945f022eb1a03f84cb2ea1be0a644074eafef5b",
+      "lib/messages.ts": "e8722711e81a966b4a33106bfdd88ce2d809148a40d3a6971d14c6fcfff1153c",
       "lib/dictionary-labels.ts": "03ae9b8c2a68d9cb2bca1d76723b6bae9d93e1cf213abc903c8544a43ebe8468",
       "lib/review-navigation.js": "934460d7b961524ba876de4766076b4564c1c128adcbadf5f3d477464fc73929",
       "lib/ui-runtime.ts": "b74e937d91f40eb7c3b7fff77292d5507b2a06de403d535cd572d8a15eb9df21",
@@ -259,7 +259,7 @@
       "contracts/manuscript-v6/valid-v6-json-bigint.json": "4387256bbeef10ab02495f517edc2c3b5ea7380da9420fd49412ff1ee4173512",
       "contracts/manuscript-v6/valid-v6-protected.json": "ed752b6ba9bb729e8bdcc337c0388ba1cc72df222ca8dbd4d57e656f0b513649",
       "contracts/manuscript-v6/valid-v6-srt-bom-crlf.json": "63e97b2f245f5c148df4fa5bfe509b11eacae89792e636096c14f4de87aec7e2",
-      "lib/workbench-protection.ts": "0fd1d710802b0047fbceebaa5bf34013ddd0e66ad606b750d80fbeba15a96ef3",
+      "lib/workbench-protection.ts": "242b68d9660d08d949d35132280d2c9fa40506443e196bbfb40b545186bc242d",
       "contracts/manuscript-v7/SPEC.md": "a778774acef4f1ee68c6ccc0a62bd257c111a498a7b540169221be1e4188cfea",
       "contracts/manuscript-v7/cases.json": "9f620d96bdfa839ee85cd8bb63e498a7a2aa0412f4e1e459141e1ce178261d46",
       "contracts/manuscript-v7/invalid-escaped-v7-format-duplicate.json": "32e15627e3925c0edf0066ff1981bda304a859012dc52273099fee25fe661f7a",
@@ -304,7 +304,7 @@
       "contracts/manuscript-v8/valid-v8-state-unreadable.json": "df5be03cea45008aefcfb701729951dc7d38d2f8d6cc4b55e38891efbccc8d13",
       "contracts/manuscript-v8/valid-v8-wide-characters.json": "de0b721ff5f5e0054350d32ea99d2fdc2e45b10b96d509cebcdc84543d33eb98",
       "contracts/manuscript-v8/valid-v8-with-v6-v7-fields.json": "546fb77b934f3837118910f41a25d53cfc50dd3929b1428aebd68bb8bf139123",
-      "lib/ownership.ts": "e14c1717b1af30b9b9cc49fe1588c1d3ba075af00b64c8348ac8888f5a86d6d3",
+      "lib/ownership.ts": "2096646a7b08c133e6f0c7dd9da3ba7e7a61cf16261209b401b0be378611acf5",
       "lib/ownership-state.ts": "ef83841ccdf7ef250c054e1a26dff3cddb615ccf44a8148f5c56e09b75fe3f49"
     }
   }
