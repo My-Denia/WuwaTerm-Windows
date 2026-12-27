@@ -57,7 +57,7 @@ from ..document_edits import (
     NOTICE_ALL, NOTICE_PARTIAL, REASON_FAILED, REASON_FULL, REASON_NOT_APPLICABLE, REASON_RECONFIRM,
     REASON_REJECTED, REASON_STALE, REASON_UNSAFE_REPAIR, AlignmentRemap, CommandOutcome, EditOutcome,
     build_target_fill_transaction, copy_payload as _copy_payload, normalize_semantic as _normalize_semantic,
-    remap_for_free_edit, remap_for_target_fill, remap_splice,
+    remap_for_target_fill, remap_splice,
 )
 from ..manuscript import (
     MAX_PROTECTED_PARAGRAPHS, MAX_SEGMENT_CHOICE_HISTORY, WorkfileError, choice_conflict_groups,
@@ -2497,6 +2497,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         doc = self._controller.edits.ownership
         if doc is self._saved_ownership:
             return False
+        if self._saved_ownership is not None and doc.inferred != self._saved_ownership.inferred:
+            return True
         saved = self._saved_payload.get("paragraph_protection") or []
         if paragraph_protection_of(doc, self._protecting()) == saved:
             self._saved_ownership = doc
@@ -3646,11 +3648,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 save_recovery, self._recovery_path, snapshot, source_path=self._path,
                 alignment_invalidations=copy.deepcopy(list(self._controller.alignment_invalidations)),
                 alignments=copy.deepcopy(self._payload["alignments"]))
-            edits = self._controller.edits
-            ownership, inferred, protecting = edits.ownership, edits.inferred, self._protecting()
+            ownership, protecting = self._controller.edits.ownership, self._protecting()
 
             def write_draft() -> None:
-                state = encode(ownership, inferred)
+                state = encode(ownership)
                 protection, state = listed_protection(
                     paragraph_protection_of(ownership, protecting),
                     state, snapshot["source"], snapshot["target"],
@@ -3799,7 +3800,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         edits = self._controller.edits
         landing = edits.automatic()
         kept = bool(value["source"].strip() and value["target"].strip()) and landing is edits.ownership
-        edits.landing, edits.inferred = landing, bool(value["target"].strip())
+        edits.landing = landing
         self._apply_edit(value, editors_already_updated=True, alignment_reset=True)
         if kept:
             self.status_label.setText(strings.MANUSCRIPT_AUTO_ALIGN_KEPT)
@@ -3979,6 +3980,18 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._asked_of = self._controller.edits.ownership
         short = self._controller.translator.question()
         if short is None:
+            shown = self._asked_of
+            edits = self._controller.edits
+            if not self._busy() and (count := edits.proposed_count()):
+                def confirm() -> None:
+                    if self._input_ready() and not self._busy() and edits.confirm_order(shown):
+                        self.missing_banner.clear()
+                        self._finish(EditOutcome(committed=True), editors=False)
+
+                self.missing_banner.show_message(
+                    strings.MANUSCRIPT_CHECK_ORDER.format(count=count), SEVERITY_INFO,
+                    primary=True, actions=((strings.MANUSCRIPT_CONFIRM_ORDER, confirm),))
+                return False
             self.missing_banner.clear()
             return False
         source = self._payload["source"]
@@ -4183,7 +4196,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if hasattr(self, "find_bar") and self.find_bar.isVisible():
             self.find_bar.refresh_matches(preserve_current=True)
 
-    def _set_payload(self, value: dict, *, read: tuple[Document, bool] | None = None) -> None:
+    def _set_payload(self, value: dict, *, read: Document | None = None) -> None:
         self._controller.edits.open_document(_normalize_semantic(_copy_payload(value)), read)
         self._show_payload(keep_view=False)
 
@@ -6460,7 +6473,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         to_write = _copy_payload(payload)
         to_write["alignments"] = self._controller.translator.alignments_for_file()
         edits = self._controller.edits
-        state = encode(edits.ownership, edits.inferred, draft=False)
+        state = encode(edits.ownership, draft=False)
         protection, state = listed_protection(
             paragraph_protection_of(edits.ownership, self._protecting()),
             state,
@@ -6617,7 +6630,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         return True
 
     def _replace_document(self, value: dict, cursor: int | None,
-                          read: tuple[Document, bool] | None = None) -> None:
+                          read: Document | None = None) -> None:
         """Leave the open manuscript and hold ``value`` in its place: the one
         way opening and New replace the whole document."""
         self.documentLeaving.emit()
@@ -7108,20 +7121,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if not editor.can_display(text):
             self.status_label.setText(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
             return False
-        value = self._draft_snapshot()
-        if value[side] == text:
+        if self._payload[side] == text:
             self.status_label.setText(strings.IMPORT_UNCHANGED)
             return False
-        before_source, before_target = value["source"], value["target"]
-        value[side] = text
-        remap = remap_for_free_edit(value["alignments"], side, before_source, before_target,
-                                    value["source"], value["target"])
-        value["alignments"] = remap.alignments
-        if side == "target":
-            edits = self._controller.edits
-            edits.landing = edits.incoming_target(text, pasted=pasted)
-            edits.inferred = True
-        self._apply_edit(value, remap=remap)
+        self._finish(self._controller.edits.replace_side(side, text, pasted=pasted), editors=True)
         self._capture_tm_promote_baselines()
         self.status_label.setText(strings.IMPORT_REPLACED[side])
         return True
