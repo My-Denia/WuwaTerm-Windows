@@ -430,6 +430,9 @@ class PromptReferencesPanel(QFrame):
         *,
         stale: bool = False,
     ) -> None:
+        if record is self._record:
+            self.set_stale(stale)
+            return
         self._record = record
         self._stale = bool(stale) and record is not None
         self._rebuild()
@@ -444,10 +447,7 @@ class PromptReferencesPanel(QFrame):
         self.stale_banner.setVisible(flag)
 
     def clear_record(self) -> None:
-        self._record = None
-        self._stale = False
-        self._rebuild()
-        self._refresh_visibility()
+        self.set_record(None)
 
     # -- internals ---------------------------------------------------------
 
