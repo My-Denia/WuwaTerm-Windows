@@ -472,6 +472,13 @@ def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp
     assert view.prompt_references_panel.record.segment_index == 0
     assert not view.prompt_references_panel.is_stale
 
+    view._refresh_segments()
+    view.segment_list.setCurrentRow(1)
+    view._render_prompt_references()
+    assert view.prompt_references_panel.record is None
+    view.segment_list.setCurrentRow(0)
+    view._render_prompt_references()
+
     # Editing segment 2 leaves segment 0 fresh
     edited_other = view._payload["target"].replace(
         "The Midnight Rangers hold the frontier.",
