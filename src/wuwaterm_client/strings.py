@@ -839,6 +839,7 @@ MANUSCRIPT_TRANSLATE_ONLY_BLANK = "只翻译空白的译文或尚未翻译的段
 # are missing. {unit} is a paragraph, or a line where they are lines of one.
 MANUSCRIPT_MISSING_UNIT = {"paragraph": "段", "line": "行"}
 MANUSCRIPT_CHECK_ORDER = "请核对这 {count} 组原文和译文。如有漏段或错位，请先调整。确认只保存对应关系，不写入翻译记忆。"
+MANUSCRIPT_COMPARE_ORDER = "定位组号"
 MANUSCRIPT_CONFIRM_ORDER = "确认按顺序对应"
 MANUSCRIPT_MISSING_ASK = "原文第 {first}–{last} {unit}，译文只有 {count} {unit}。"
 MANUSCRIPT_MISSING_LAST = "从第 {number} {unit}继续翻译"
