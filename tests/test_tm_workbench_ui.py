@@ -33,7 +33,7 @@ from wuwaterm_client import strings
 from wuwaterm_client import translation_memory as tm
 from wuwaterm_client.api import ApiClient, DictionaryIdentityResult, MetaResult
 from wuwaterm_client.config import ClientConfig
-from wuwaterm_client.document_controller import IDENTITY_FAILED, IDENTITY_FRESH, IDENTITY_SUPERSEDED
+from wuwaterm_client.services.provenance_service import IDENTITY_FAILED, IDENTITY_FRESH, IDENTITY_SUPERSEDED
 from wuwaterm_client.manuscript import empty_workfile, load_workfile
 from wuwaterm_client.semantic_session import SegmentResult
 from wuwaterm_client.ui.main_window import MainWindow
@@ -851,11 +851,11 @@ def test_the_reuse_check_counts_fresh_stale_and_unmatched_segments(qapp, memory)
             view._fill_from_memory()
             assert view._payload["target"] == "甲句。乙句。"
             assert view.status_label.text() == strings.TM_PANEL_CHECK_FILLED_CHECKING.format(n=1)
-            assert view._controller.structure.phase == "running"
-            task = view._controller.structure_task
+            assert view._controller.reviews.structure.phase == "running"
+            task = view._controller.reviews.structure_task
             assert task is not None
             await task
-            assert view._controller.structure.phase == "done"
+            assert view._controller.reviews.structure.phase == "done"
             assert view.status_label.text() == strings.MANUSCRIPT_L1_SUMMARY.format(
                 checked=2, segments=1, count=1
             )
@@ -1040,26 +1040,26 @@ def test_fill_from_memory_triggers_layer_one_structure_check_and_restarts_inflig
             view._record_live_review_dictionary({"revision": REVISION, "source_commit": source_commit})
             install(view, source, target, alignments=alignments)
             # Start an in-flight Layer 1 check before filling; _fill_from_memory must restart it.
-            assert view._controller.start_structure_check() is True
-            prior_generation = view._controller.structure_generation
+            assert view._controller.reviews.start_structure_check() is True
+            prior_generation = view._controller.reviews.structure_generation
             view._check_memory_reuse()
             assert view.tm_panel.summary.fillable == 1
             view._fill_from_memory()
-            assert view._controller.structure_generation > prior_generation
+            assert view._controller.reviews.structure_generation > prior_generation
             assert view._payload["target"] == "甲句。乙句。"
             assert view.status_label.text() == strings.TM_PANEL_CHECK_FILLED_CHECKING.format(n=1)
             for _ in range(100):
-                task = view._controller.structure_task
+                task = view._controller.reviews.structure_task
                 if task is None or task.done():
                     break
                 await asyncio.sleep(0.01)
             assert requests == []
             # Latest structure check covered the newly filled target and updated the status bar.
-            assert view._controller.structure.phase == "done"
-            assert view._controller.structure_views()[0].result is not None
+            assert view._controller.reviews.structure.phase == "done"
+            assert view._controller.reviews.structure_views()[0].result is not None
             assert view.status_label.text() == strings.MANUSCRIPT_L1_CLEAN.format(checked=1)
             # Undo remains intact and reverts the batch fill cleanly.
-            assert view._controller.can_undo() is True
+            assert view._controller.edits.can_undo() is True
             view._undo_replace()
             assert view._payload["target"] == target
         finally:
@@ -1135,12 +1135,12 @@ def test_undoing_fill_during_inflight_layer_one_does_not_report_zero_checked(
             assert view._payload["target"] == target
             assert view.status_label.text() == strings.MANUSCRIPT_UNDONE
 
-            task = view._controller.structure_task
+            task = view._controller.reviews.structure_task
             release_l1.set()
             if task is not None:
                 await asyncio.wait_for(task, timeout=2.0)
 
-            assert view._controller.structure.phase == "idle"
+            assert view._controller.reviews.structure.phase == "idle"
             assert view.status_label.text() == strings.MANUSCRIPT_UNDONE
             assert strings.MANUSCRIPT_L1_CLEAN.format(checked=0) not in view.status_label.text()
         finally:
@@ -1177,12 +1177,12 @@ def test_editing_during_inflight_layer_one_clears_running_status_when_stale_resp
             view._refresh_derived()
             assert strings.TM_AUTO_CHECK_RUNNING in view.status_label.text()
 
-            task = view._controller.structure_task
+            task = view._controller.reviews.structure_task
             release_l1.set()
             if task is not None:
                 await asyncio.wait_for(task, timeout=2.0)
 
-            assert view._controller.structure.phase == "idle"
+            assert view._controller.reviews.structure.phase == "idle"
             assert strings.TM_AUTO_CHECK_RUNNING not in view.status_label.text()
             assert view.status_label.text() == strings.MANUSCRIPT_L1_NOT_RUN
             assert strings.MANUSCRIPT_L1_NOT_RUN in view.l1_status.text()
@@ -1218,13 +1218,13 @@ def test_undoing_fill_during_inflight_layer_one_failure_keeps_undo_status(
             assert view._payload["target"] == target
             assert view.status_label.text() == strings.MANUSCRIPT_UNDONE
 
-            task = view._controller.structure_task
+            task = view._controller.reviews.structure_task
             release_l1.set()
             if task is not None:
                 await asyncio.wait_for(task, timeout=2.0)
 
-            assert view._controller.structure.phase == "idle"
-            assert view._controller.structure.error is None
+            assert view._controller.reviews.structure.phase == "idle"
+            assert view._controller.reviews.structure.error is None
             assert view.status_label.text() == strings.MANUSCRIPT_UNDONE
         finally:
             await client.aclose()
@@ -1493,8 +1493,8 @@ def test_startup_silent_meta_and_live_review_end_to_end_tm_confirm_and_reuse(
             source, target, alignments = two_segments()
             install(view, source, target, alignments=alignments)
             view._start_review()
-            assert view._controller.task is not None
-            await asyncio.wait_for(view._controller.task, timeout=2.0)
+            assert view._controller.reviews.task is not None
+            await asyncio.wait_for(view._controller.reviews.task, timeout=2.0)
             await asyncio.sleep(0)
 
             assert view._controller._tm_provenance() == (REVISION, "3.7.0")
@@ -1521,9 +1521,9 @@ def test_startup_silent_meta_and_live_review_end_to_end_tm_confirm_and_reuse(
 
             # Incremental translation skips segment 0 via TM and only sends segment 1 to /v1/documents/translations.
             translate_calls_before = asked.count("/v1/documents/translations")
-            view._controller.start_translation()
-            if view._controller.translate_task is not None:
-                await asyncio.wait_for(view._controller.translate_task, timeout=2.0)
+            view._controller.translator.start_translation()
+            if view._controller.translator.translate_task is not None:
+                await asyncio.wait_for(view._controller.translator.translate_task, timeout=2.0)
             assert asked.count("/v1/documents/translations") == translate_calls_before + 1
             assert "首句。" in view._payload["target"] or "甲句。" in view._payload["target"]
             assert "[MT:Second line.]" in view._payload["target"]
@@ -1542,7 +1542,7 @@ def test_startup_silent_meta_and_live_review_end_to_end_tm_confirm_and_reuse(
                 ))
             )
             install(view, long_source, long_target, alignments=long_align)
-            err = await view._controller.check_term(0, view._controller.semantic_generation)
+            err = await view._controller.reviews.check_term(0, view._controller.reviews.semantic_generation)
             assert err is None
             assert view._controller._tm_provenance() == (REVISION, "3.7.0")
         finally:
@@ -1759,8 +1759,8 @@ def test_late_old_review_after_newer_meta_and_503_refetch_preserves_meta_and_blo
             await asyncio.wait_for(review_started.wait(), timeout=2.0)
 
             release_review.set()
-            if view._controller.task is not None:
-                await asyncio.wait_for(view._controller.task, timeout=2.0)
+            if view._controller.reviews.task is not None:
+                await asyncio.wait_for(view._controller.reviews.task, timeout=2.0)
             await asyncio.sleep(0)
             if window.status_view._task is not None:
                 await asyncio.wait_for(window.status_view._task, timeout=2.0)
@@ -1850,7 +1850,7 @@ def test_same_origin_token_replacement_advances_review_generations_and_blocks_in
 
             # Start both an in-flight document review AND a segment-mode check_term under tok-A.
             view._start_review()
-            old_review_task = view._controller.task
+            old_review_task = view._controller.reviews.task
             await asyncio.wait_for(review_started.wait(), timeout=2.0)
 
             long_seg0 = "Segment zero. " + ("x" * 1050)
@@ -1863,16 +1863,16 @@ def test_same_origin_token_replacement_advances_review_generations_and_blocks_in
                 target=f"{long_tgt0}\n\n{long_tgt1}",
                 direction="en",
             )
-            view._controller.payload = long_view_payload
+            view._controller.edits.payload = long_view_payload
             assert view._controller.records() is not None
             review_started.clear()
             seg_task = asyncio.ensure_future(
-                view._controller.check_term(0, view._controller.semantic_generation)
+                view._controller.reviews.check_term(0, view._controller.reviews.semantic_generation)
             )
             await asyncio.wait_for(review_started.wait(), timeout=2.0)
 
-            doc_gen_before = view._controller.generation
-            seg_gen_before = view._controller.semantic_generation
+            doc_gen_before = view._controller.reviews.generation
+            seg_gen_before = view._controller.reviews.semantic_generation
             meta_gen_before = window.status_view._generation
 
             # Replace tok-A -> tok-B via SettingsDialog (same endpoint, has_token stays True).
@@ -1892,8 +1892,8 @@ def test_same_origin_token_replacement_advances_review_generations_and_blocks_in
             assert window._meta is None
             assert view._service_meta is None
             assert view._live_review_dictionary is None
-            assert view._controller.generation > doc_gen_before
-            assert view._controller.semantic_generation > seg_gen_before
+            assert view._controller.reviews.generation > doc_gen_before
+            assert view._controller.reviews.semantic_generation > seg_gen_before
             assert window.status_view._generation > meta_gen_before
 
             # Complete both pre-change reviews and wait for the replacement silent meta.
@@ -2121,9 +2121,9 @@ def test_settings_dialog_credential_change_is_origin_scoped_and_immediate(
 
             # Start an in-flight review on active origin https://a.example.
             view._start_review()
-            task_a = view._controller.task
+            task_a = view._controller.reviews.task
             await asyncio.wait_for(review_started.wait(), timeout=2.0)
-            gen_before = view._controller.generation
+            gen_before = view._controller.reviews.generation
 
             # 1. Edit & delete credential for another origin https://b.example, then Cancel.
             def _other_origin_exec(dlg: settings_dialog_module.SettingsDialog) -> int:
@@ -2141,20 +2141,20 @@ def test_settings_dialog_credential_change_is_origin_scoped_and_immediate(
             assert window._meta is not None and window._meta.source_game_version == "3.7.0"
             assert view._service_meta is not None
             assert view._live_review_dictionary == live_dict
-            assert view._controller.generation == gen_before
+            assert view._controller.reviews.generation == gen_before
 
             release_review.set()
             if task_a is not None:
                 await asyncio.wait_for(task_a, timeout=2.0)
-            assert view._controller.generation == gen_before
+            assert view._controller.reviews.generation == gen_before
 
             # 2. Change token for active origin https://a.example -> cancels BEFORE dialog closes!
             review_started.clear()
             release_review.clear()
             view._start_review()
-            task_b = view._controller.task
+            task_b = view._controller.reviews.task
             await asyncio.wait_for(review_started.wait(), timeout=2.0)
-            gen_before_2 = view._controller.generation
+            gen_before_2 = view._controller.reviews.generation
             seen_inside_exec: dict[str, object] = {}
 
             def _same_origin_exec(dlg: settings_dialog_module.SettingsDialog) -> int:
@@ -2164,7 +2164,7 @@ def test_settings_dialog_credential_change_is_origin_scoped_and_immediate(
                 seen_inside_exec["meta_is_none"] = window._meta is None
                 seen_inside_exec["service_meta_is_none"] = view._service_meta is None
                 seen_inside_exec["live_dict_is_none"] = view._live_review_dictionary is None
-                seen_inside_exec["gen_bumped"] = view._controller.generation > gen_before_2
+                seen_inside_exec["gen_bumped"] = view._controller.reviews.generation > gen_before_2
                 return QDialog.DialogCode.Rejected
 
             monkeypatch.setattr(settings_dialog_module.SettingsDialog, "exec", _same_origin_exec)
@@ -2198,7 +2198,7 @@ def test_settings_dialog_credential_change_is_origin_scoped_and_immediate(
 async def _settle_translation(view) -> None:
     """Wait out a press of 翻译, probe and run, whichever is in flight."""
     for _ in range(200):
-        task = view._controller.translate_task
+        task = view._controller.translator.translate_task
         if task is None:
             return
         await asyncio.wait_for(task, timeout=2.0)
@@ -2253,7 +2253,7 @@ def test_the_served_dictionary_identity_is_live_provenance_without_a_review(qapp
             install(view, source, target, alignments=alignments)
             assert view._terms_db_revision() is None, "nothing has verified a dictionary yet"
 
-            view._controller.start_translation()
+            view._controller.translator.start_translation()
             await _settle_translation(view)
 
             assert asked.count("/v1/dictionary") == 1, f"the identity was not fetched once: {asked}"
@@ -2262,7 +2262,7 @@ def test_the_served_dictionary_identity_is_live_provenance_without_a_review(qapp
             assert view._game_version() == "3.7.0"
             assert asked.count("/v1/documents/translations") == 0, "the confirmed segment cost a model call"
             assert view._payload["target"] == "甲句。乙句。", view._payload["target"]
-            assert view._controller.last_tm_translation_summary["reused_segments"] == 1
+            assert view._controller.translator.last_tm_translation_summary["reused_segments"] == 1
         finally:
             await client.aclose()
             view.close()
@@ -2344,12 +2344,12 @@ def test_a_dictionary_edit_with_the_same_meta_tuple_still_makes_entries_stale(qa
                 "an entry confirmed under another dictionary was treated as fresh"
             )
 
-            view._controller.start_translation()
+            view._controller.translator.start_translation()
             await _settle_translation(view)
 
             assert asked.count("/v1/documents/translations") == 1, "a stale entry was skipped"
             assert "乙句。" not in view._payload["target"]
-            assert view._controller.last_tm_translation_summary is None
+            assert view._controller.translator.last_tm_translation_summary is None
         finally:
             await client.aclose()
             view.close()
@@ -2382,8 +2382,8 @@ def test_a_server_without_the_capability_keeps_the_meta_and_review_path(qapp, me
             source, target, alignments = two_segments()
             install(view, source, target, alignments=alignments)
             view._start_review()
-            assert view._controller.task is not None
-            await asyncio.wait_for(view._controller.task, timeout=2.0)
+            assert view._controller.reviews.task is not None
+            await asyncio.wait_for(view._controller.reviews.task, timeout=2.0)
 
             assert view._terms_db_revision() == REVISION
             assert asked.count("/v1/dictionary") == 0
@@ -2578,7 +2578,7 @@ def test_the_identity_wait_shows_cancel_and_cancelling_leaves_the_text_alone(qap
 
             view.cancel_button.click()
             for _ in range(200):
-                if view._controller.translate_task is None:
+                if view._controller.translator.translate_task is None:
                     break
                 await asyncio.sleep(0)
 
@@ -2592,7 +2592,7 @@ def test_the_identity_wait_shows_cancel_and_cancelling_leaves_the_text_alone(qap
             for _ in range(50):
                 await asyncio.sleep(0)
             assert view._payload["target"] == target
-            assert view._controller.translate_task is None
+            assert view._controller.translator.translate_task is None
             assert "/v1/documents/translations" not in asked, "the cancelled press started a run"
         finally:
             gate[0].set()
@@ -2760,14 +2760,14 @@ def test_the_same_workbench_notices_a_dictionary_swap_between_two_presses(qapp, 
         try:
             source, target, alignments = two_segments()
             install(view, source, target, alignments=alignments)
-            view._controller.start_translation()
+            view._controller.translator.start_translation()
             await _settle_translation(view)
             assert view._payload["target"] == "甲句。乙句。", "the first press did not reuse"
             assert asked.count("/v1/documents/translations") == 0
 
             served["revision"] = after
             install(view, source, target, alignments=alignments)
-            view._controller.start_translation()
+            view._controller.translator.start_translation()
             await _settle_translation(view)
 
             assert asked.count("/v1/dictionary") == 2, "the second press reused the cached revision"
@@ -2818,7 +2818,7 @@ def test_a_failed_dictionary_answer_does_not_reuse_the_cached_review_basis(qapp,
             })
             assert view._terms_db_revision() == rev
 
-            view._controller.start_translation()
+            view._controller.translator.start_translation()
             await _settle_translation(view)
 
             assert asked.count("/v1/documents/translations") == 1, "the review basis was reused after a failed probe"
@@ -3222,7 +3222,7 @@ def test_foreground_started_first_is_rejected_when_newer_background_finishes_fir
 
             # 1. Foreground starts first (seq=N, A) and waits on the network.
             state["mode"] = "fg"
-            view._controller.start_translation()
+            view._controller.translator.start_translation()
             await asyncio.wait_for(fg_started.wait(), timeout=2.0)
 
             # 2. Background starts second (seq=N+1, B) and finishes first.
@@ -3239,7 +3239,7 @@ def test_foreground_started_first_is_rejected_when_newer_background_finishes_fir
             fg_release.set()
             await _settle_translation(view)
 
-            assert view._controller.identity_probe_state == IDENTITY_SUPERSEDED
+            assert view._controller.provenance.identity_probe_state == IDENTITY_SUPERSEDED
             assert view._controller.provenance.service_dictionary is not None
             assert view._controller.provenance.service_dictionary.revision == OTHER_REVISION
             assert view._terms_db_revision() == OTHER_REVISION
@@ -3324,7 +3324,7 @@ def test_background_started_first_does_not_drop_newer_foreground(
 
             # 2. Foreground starts second (seq=N+1, B) and holds.
             state["mode"] = "fg"
-            view._controller.start_translation()
+            view._controller.translator.start_translation()
             await asyncio.wait_for(fg_started.wait(), timeout=2.0)
 
             # 3. Background finishes first with A.
@@ -3338,7 +3338,7 @@ def test_background_started_first_does_not_drop_newer_foreground(
             fg_release.set()
             await _settle_translation(view)
 
-            assert view._controller.identity_probe_state == IDENTITY_FRESH
+            assert view._controller.provenance.identity_probe_state == IDENTITY_FRESH
             assert view._controller.provenance.service_dictionary is not None
             assert view._controller.provenance.service_dictionary.revision == OTHER_REVISION
             assert view._terms_db_revision() == OTHER_REVISION
@@ -3404,7 +3404,7 @@ def test_cold_start_foreground_503_rejects_late_background_identity(
             # Foreground starts second (seq=2) and hits 503 on cold start.
             state["fail_fg"] = True
             assert await view._controller.refresh_live_dictionary_identity() is None
-            assert view._controller.identity_probe_state == IDENTITY_FAILED
+            assert view._controller.provenance.identity_probe_state == IDENTITY_FAILED
             assert view._controller.provenance.service_dictionary is None
             assert view._live_review_dictionary is None
             assert view._terms_db_revision() is None
@@ -3499,7 +3499,7 @@ def test_earlier_background_503_does_not_retire_in_flight_newer_foreground(
 
             # 2. Newer foreground starts while background is still in flight.
             state["mode"] = "fg"
-            view._controller.start_translation()
+            view._controller.translator.start_translation()
             await asyncio.wait_for(fg_started.wait(), timeout=2.0)
 
             # 3. Earlier background fails with 503 first; must not retire newer foreground.
@@ -3512,7 +3512,7 @@ def test_earlier_background_503_does_not_retire_in_flight_newer_foreground(
             fg_release.set()
             await _settle_translation(view)
 
-            assert view._controller.identity_probe_state == IDENTITY_FRESH
+            assert view._controller.provenance.identity_probe_state == IDENTITY_FRESH
             assert view._controller.provenance.service_dictionary is not None
             assert view._controller.provenance.service_dictionary.revision == OTHER_REVISION
             assert view._terms_db_revision() == OTHER_REVISION
@@ -3589,7 +3589,7 @@ def test_foreground_waiting_on_capabilities_gets_fresh_seq_for_dictionary_and_wi
 
             # 1. Foreground starts and pauses inside /v1/capabilities.
             state["mode"] = "fg"
-            view._controller.start_translation()
+            view._controller.translator.start_translation()
             await asyncio.wait_for(fg_caps_started.wait(), timeout=2.0)
 
             # 2. While foreground waits on /v1/capabilities, background finishes /v1/dictionary with A.
@@ -3607,7 +3607,7 @@ def test_foreground_waiting_on_capabilities_gets_fresh_seq_for_dictionary_and_wi
             fg_caps_release.set()
             await _settle_translation(view)
 
-            assert view._controller.identity_probe_state == IDENTITY_FRESH
+            assert view._controller.provenance.identity_probe_state == IDENTITY_FRESH
             assert view._controller.provenance.service_dictionary is not None
             assert view._controller.provenance.service_dictionary.revision == OTHER_REVISION
             assert view._terms_db_revision() == OTHER_REVISION
@@ -3751,9 +3751,9 @@ def test_large_document_adopt_lands_in_place_and_context_matches_before_and_afte
         view._replace_document(wf2, None)
         view._controller.edits.ownership = doc2
         off501 = src2.index(paras2[501]) + 2
-        before = view._controller.active_memory_context("source", off501)
+        before = view._controller.edits.active_memory_context("source", off501)
         view._check_memory_reuse()
-        after = view._controller.active_memory_context("source", off501)
+        after = view._controller.edits.active_memory_context("source", off501)
         assert before == after
         assert before[1] == paras2[500] and before[2] == paras2[502]
         assert before[0].index == after[0].index
@@ -3917,7 +3917,7 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
             if case == "5d":
                 assert any(
                     p.status == "untranslated" and doc.source[p.source.start:p.source.end] == "NEW"
-                    for p in view._controller.memory_pairs()
+                    for p in view._controller.edits.memory_pairs()
                 )
         finally:
             view.close()

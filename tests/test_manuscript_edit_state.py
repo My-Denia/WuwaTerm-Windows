@@ -50,14 +50,14 @@ def test_empty_hint_does_not_paint_over_qt_preedit_and_returns_on_cancel(qapp, s
         qapp.processEvents()
         assert editor._ime_active and editor.raw_text() == ""
         assert painted_hint() == blank, "the hint must not paint beneath preedit"
-        assert view._controller.history.undo == []
+        assert view._controller.edits.history.undo == []
 
         QCoreApplication.sendEvent(editor, QInputMethodEvent())
         qapp.processEvents()
         assert not editor._ime_active and editor.raw_text() == ""
         assert editor.placeholderText() == hint
         assert painted_hint() == with_hint
-        assert view._controller.history.undo == []
+        assert view._controller.edits.history.undo == []
 
         QCoreApplication.sendEvent(editor, QInputMethodEvent(preedit, []))
         commit = QInputMethodEvent()

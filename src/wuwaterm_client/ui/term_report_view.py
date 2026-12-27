@@ -85,7 +85,7 @@ class TermReportMixin:
                 records or [], self._current_pairs(),
                 self._payload["source"], self._payload["target"], self._payload["direction"],
                 alignments=self._payload["alignments"], basis=self._term_basis,
-                features=self._controller.review_features(), file_features=self._payload.get("review_features"),
+                features=self._controller.reviews.review_features(), file_features=self._payload.get("review_features"),
             )
         else:
             groups = self._build_document_term_groups(report)

@@ -583,7 +583,7 @@ def test_promote_to_personal_termbase_prefills_from_term_finding_semantic_and_ed
     assert view._payload["target"] == target
 
     # 2) Semantic review detail card promote
-    view._controller.capabilities = frozenset({"semantic-review-v1"})
+    view._controller.reviews.capabilities = frozenset({"semantic-review-v1"})
     result = sessions.SegmentResult(
         sent_source=source,
         sent_target=target,
@@ -975,7 +975,7 @@ def test_termbase_dialog_save_and_preview_callback_and_wrong_document_guard(qapp
 
         # 1. Editing the same draft bumps revision -> old identity rejected.
         edited = dict(view._draft_snapshot(), target="Sub: First edited.\n\nSub: Second.")
-        outcome = view._controller.apply_edit(edited)
+        outcome = view._controller.edits.apply_edit(edited)
         view._finish(outcome, editors=True)
         assert view._open_termbase_entry_preview(captured[0], expected_identity=old_identity) is None
         assert view._active_consistency_preview is None

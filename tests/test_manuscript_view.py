@@ -275,7 +275,7 @@ def test_review_locates_second_occurrence_and_replaces_once_then_undoes(qapp) ->
         view = ManuscriptView(client)
         install(view, source, target)
         view._start_review()
-        await view._controller.task
+        await view._controller.reviews.task
         await asyncio.sleep(0)
         assert view._report is not None
         view.findings.setCurrentRow(0)
@@ -307,7 +307,7 @@ def test_review_error_preserves_draft_and_displays_request_id(qapp) -> None:
         view = ManuscriptView(client)
         install(view, "term", "词")
         view._start_review()
-        await view._controller.task
+        await view._controller.reviews.task
         await asyncio.sleep(0)
         assert "req-example" in view.request_id_label.text()
         assert view.source_edit.raw_text() == "term"
@@ -334,7 +334,7 @@ def test_old_response_cannot_be_displayed_after_edit_or_endpoint_change(qapp, ol
         view = ManuscriptView(client)
         install(view, "term", "词")
         view._start_review()
-        task = view._controller.task
+        task = view._controller.reviews.task
         await asyncio.sleep(0)
         cursor = view.source_edit.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
@@ -400,7 +400,7 @@ def test_full_import_edit_undo_save_review_and_endpoint_lifecycle(qapp, tmp_path
         assert view.save_document()
         assert on_disk(path, view._payload) == view._payload == view._saved_payload
         view._start_review()
-        await view._controller.task
+        await view._controller.reviews.task
         await asyncio.sleep(0)
         assert view._report is not None
         assert view._payload["choices"] == value["choices"]
@@ -423,7 +423,7 @@ def test_cancel_before_request_starts_preserves_document(qapp) -> None:
         install(view, "term", "词")
         before = copy.deepcopy(view._payload)
         view._start_review()
-        task = view._controller.task
+        task = view._controller.reviews.task
         view._cancel_review()
         await asyncio.gather(task, return_exceptions=True)
         await asyncio.sleep(0)
@@ -460,12 +460,12 @@ def test_ime_selection_commit_and_document_undo_redo_keep_raw_and_metadata(qapp,
         cursor.setPosition(2)
         cursor.setPosition(5, QTextCursor.MoveMode.KeepAnchor)
         widget.setTextCursor(cursor)
-    before_undo = copy.deepcopy(view._controller.history.undo)
+    before_undo = copy.deepcopy(view._controller.edits.history.undo)
     for widget in (editor, reference):
         QCoreApplication.sendEvent(widget, QInputMethodEvent("ni", []))
     assert editor.raw_text() == source
     assert view._payload == view._saved_payload == value
-    assert view._controller.history.undo == before_undo
+    assert view._controller.edits.history.undo == before_undo
     assert editor.toPlainText() == reference.toPlainText()
     assert editor.textCursor().position() == reference.textCursor().position()
     assert view.save_document() is False
@@ -508,7 +508,7 @@ def test_preedit_cancellation_and_relative_replacement_follow_qt(qapp) -> None:
     QCoreApplication.sendEvent(editor, QInputMethodEvent("ni", []))
     QCoreApplication.sendEvent(editor, QInputMethodEvent())
     assert editor.raw_text() == source and view._payload == value
-    assert view._controller.history.undo == []
+    assert view._controller.edits.history.undo == []
     cursor = editor.textCursor()
     cursor.setPosition(1)
     editor.setTextCursor(cursor)
@@ -546,7 +546,7 @@ def test_mouse_save_during_preedit_keeps_focus_and_does_not_save(qapp, tmp_path,
             window.activateWindow()
             install(view, source, target)
             view._start_review()
-            await view._controller.task
+            await view._controller.reviews.task
             await asyncio.sleep(0)
             assert view._review_state == "current" and view._report is not None
             view.findings.setCurrentRow(0)
@@ -557,7 +557,7 @@ def test_mouse_save_during_preedit_keeps_focus_and_does_not_save(qapp, tmp_path,
             before = copy.deepcopy(view._payload)
             saved_before = copy.deepcopy(view._saved_payload)
             current_report = copy.deepcopy(view._report)
-            request_id, generation = view.request_id_label.text(), view._controller.generation
+            request_id, generation = view.request_id_label.text(), view._controller.reviews.generation
             dialogs = []
             def choose_file(*_args):
                 dialogs.append(True)
@@ -579,7 +579,7 @@ def test_mouse_save_during_preedit_keeps_focus_and_does_not_save(qapp, tmp_path,
             assert editor._ime_active and view._payload == before
             assert view._saved_payload == saved_before and not view.review_button.isEnabled()
             assert view._report == current_report and view._review_state == "current"
-            assert view._controller.generation == generation and view.request_id_label.text() == request_id
+            assert view._controller.reviews.generation == generation and view.request_id_label.text() == request_id
             assert view.findings.currentRow() == 0 and view.findings.count() == 1
             assert path.read_bytes() == original_bytes and not alternate.exists() and dialogs == []
             assert "完成或取消" in view.status_label.text()
@@ -590,7 +590,7 @@ def test_mouse_save_during_preedit_keeps_focus_and_does_not_save(qapp, tmp_path,
             QCoreApplication.sendEvent(editor, event)
             if resolution == "cancel":
                 assert view._payload == before and view._report == current_report
-                assert view._controller.generation == generation and view.request_id_label.text() == request_id
+                assert view._controller.reviews.generation == generation and view.request_id_label.text() == request_id
                 assert view.review_button.isEnabled()
                 QTest.keyClicks(editor, "x")
             added = "x" if resolution == "cancel" else "中"
@@ -803,7 +803,7 @@ def test_missing_target_span_is_manual_and_lookup_uses_real_source(qapp) -> None
             view.show()
             install(view, source, target)
             view._start_review()
-            await view._controller.task
+            await view._controller.reviews.task
             await asyncio.sleep(0)
             qapp.processEvents()
             assert view.findings.currentRow() == 0
@@ -839,7 +839,7 @@ def test_replacement_action_requires_a_located_nonverified_finding(qapp, verdict
             view.show()
             install(view, "term", "词")
             view._start_review()
-            await view._controller.task
+            await view._controller.reviews.task
             await asyncio.sleep(0)
             qapp.processEvents()
             assert not view.manual_edit_label.isVisible()
@@ -870,7 +870,7 @@ def test_successful_empty_review_does_not_say_unreviewed(qapp) -> None:
             view.show()
             install(view, "term", "词")
             view._start_review()
-            await view._controller.task
+            await view._controller.reviews.task
             await asyncio.sleep(0)
             qapp.processEvents()
             assert view._review_state == "current"
@@ -905,7 +905,7 @@ def test_current_report_survives_preedit_cancel_with_correct_locations(qapp, sid
         view.show()
         install(view, source[:-1], target)
         # Each keystroke past the typing pause, so "x" is its own undo step.
-        view._controller.clock = itertools.count(0, 5000).__next__
+        view._controller.edits.clock = itertools.count(0, 5000).__next__
         cursor = view.source_edit.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         cursor.insertText("m")
@@ -913,7 +913,7 @@ def test_current_report_survives_preedit_cancel_with_correct_locations(qapp, sid
         view.undo_button.click()
         assert view._payload["source"] == source
         view._start_review()
-        await view._controller.task
+        await view._controller.reviews.task
         await asyncio.sleep(0)
         view.findings.setCurrentRow(0)
         editor = getattr(view, f"{side}_edit")
@@ -941,14 +941,14 @@ def test_current_report_survives_preedit_cancel_with_correct_locations(qapp, sid
         assert original_highlights[1][0][2] == "词"
         before = copy.deepcopy(view._payload)
         request_id = view.request_id_label.text()
-        generation = view._controller.generation
+        generation = view._controller.reviews.generation
         report_label = view.report_label.text()
         items = [view.findings.item(i).text() for i in range(view.findings.count())]
         assert view.replace_button.isEnabled() and view.undo_button.isEnabled() and view.redo_button.isEnabled()
         for widget in (editor, reference):
             QCoreApplication.sendEvent(widget, QInputMethodEvent("ni", []))
         assert view._review_state == "current" and view._report == response
-        assert view._payload == before and view._controller.generation == generation
+        assert view._payload == before and view._controller.reviews.generation == generation
         assert view.request_id_label.text() == request_id and view.report_label.text() == report_label
         assert [view.findings.item(i).text() for i in range(view.findings.count())] == items
         assert not view.findings.isEnabled() and not view.replace_button.isEnabled()
@@ -965,7 +965,7 @@ def test_current_report_survives_preedit_cancel_with_correct_locations(qapp, sid
         assert (editor.textCursor().position(), editor.textCursor().anchor()) == (
             reference.textCursor().position(), reference.textCursor().anchor())
         assert view._review_state == "current" and view._report == response
-        assert view._controller.generation == generation and view.request_id_label.text() == request_id
+        assert view._controller.reviews.generation == generation and view.request_id_label.text() == request_id
         assert view.report_label.text() == report_label and view.findings.currentRow() == 0
         assert (highlight(view.source_edit), highlight(view.target_edit)) == original_highlights
         assert view.findings.isEnabled() and view.review_button.isEnabled() and view.replace_button.isEnabled()
@@ -992,7 +992,7 @@ def test_committed_preedit_stales_current_report(qapp, side) -> None:
         view = ManuscriptView(client)
         install(view, source, target)
         view._start_review()
-        await view._controller.task
+        await view._controller.reviews.task
         await asyncio.sleep(0)
         view.findings.setCurrentRow(0)
         editor = getattr(view, f"{side}_edit")
@@ -1051,7 +1051,7 @@ def test_replacement_then_edit_undo_preserves_later_report_history(qapp) -> None
         view._saved_payload = copy.deepcopy(initial)
         view._update_controls()
         view._start_review()
-        await view._controller.task
+        await view._controller.reviews.task
         await asyncio.sleep(0)
         history = copy.deepcopy(view._payload["history"])
         assert len(history) == 2
@@ -1210,7 +1210,7 @@ def test_delayed_review_cannot_leave_busy_state_or_overwrite_new_state(qapp, ope
         install(view, "term", "词")
         view._saved_payload = copy.deepcopy(view._payload)
         view._start_review()
-        old_task = view._controller.task
+        old_task = view._controller.reviews.task
         await started.wait()
         assert view._review_state == "reviewing" and strings.MANUSCRIPT_REVIEWING in view.report_label.text()
         if operation == "edit":
@@ -1235,7 +1235,7 @@ def test_delayed_review_cannot_leave_busy_state_or_overwrite_new_state(qapp, ope
             view._cancel_review()
             assert view._review_state == "cancelled" and "取消" in view.report_label.text()
             view._start_review()
-            await view._controller.task
+            await view._controller.reviews.task
             await asyncio.sleep(0)
             assert view._review_state == "current" and view._report["request_id"] == "new-request"
         assert strings.MANUSCRIPT_REVIEWING not in view.report_label.text()
@@ -1391,7 +1391,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
 
             # 2) "current": reviewed ("已审"), progress 1/1
             view._start_review()
-            await view._controller.task
+            await view._controller.reviews.task
             await asyncio.sleep(0)
             view._refresh_segments()
             assert view._review_state == "current"
@@ -1425,7 +1425,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             # 5) "error" (failed review request): failed ("未完成"), progress 0/1
             fail_next = True
             view._start_review()
-            await view._controller.task
+            await view._controller.reviews.task
             await asyncio.sleep(0)
             view._refresh_segments()
             assert view._review_state == "error"
@@ -1530,7 +1530,7 @@ def test_long_manuscript_term_groups_filters_reasons_choice_and_single_occurrenc
             view._update_controls()
             view._start_review()
             for _ in range(200):
-                tasks = [t for t in (view._controller.task, view._controller.semantic_task) if t is not None and not t.done()]
+                tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
                 if not tasks:
                     await asyncio.sleep(0)
                     break
@@ -1606,7 +1606,7 @@ def _long_term_workbench(qapp, source: str, target: str, handler):
         view._update_controls()
         view._start_review()
         for _ in range(400):
-            tasks = [t for t in (view._controller.task, view._controller.semantic_task) if t is not None and not t.done()]
+            tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
             if not tasks:
                 await asyncio.sleep(0)
                 break
@@ -1802,7 +1802,7 @@ def _run_review(view) -> None:
     async def run():
         view._start_review()
         for _ in range(400):
-            tasks = [t for t in (view._controller.task, view._controller.semantic_task) if t is not None and not t.done()]
+            tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
             if not tasks:
                 await asyncio.sleep(0)
                 break
@@ -2283,7 +2283,7 @@ def test_find_and_replace_scoped_second_segment_keeps_segment_and_noop_replace_d
         view.find_bar.find_replace_edit.setText("Camelia")
         view.find_bar.find_replace_one_button.click()
         qapp.processEvents()
-        assert not view._controller.can_undo()
+        assert not view._controller.edits.can_undo()
         assert view.status_label.text() != strings.FIND_BAR_REPLACED_ONE
         assert view._payload["target"] == target
 
@@ -2406,7 +2406,7 @@ def test_long_manuscript_finding_row_ids_stable_after_prepending_paragraph(qapp)
             )
             view._start_review()
             for _ in range(400):
-                tasks = [t for t in (view._controller.task, view._controller.semantic_task) if t is not None and not t.done()]
+                tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
                 if not tasks:
                     await asyncio.sleep(0)
                     break
@@ -3585,7 +3585,7 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
         async def recheck(target_view: ManuscriptView) -> None:
             target_view._start_review()
             for _ in range(400):
-                tasks = [t for t in (target_view._controller.task, target_view._controller.semantic_task) if t is not None and not t.done()]
+                tasks = [t for t in (target_view._controller.reviews.task, target_view._controller.reviews.semantic_task) if t is not None and not t.done()]
                 if not tasks:
                     await asyncio.sleep(0)
                     break

@@ -88,7 +88,7 @@ def inspect_selection(view):
     destination = view.source_edit if from_target else view.target_edit
     document_direction = view._payload["direction"]
     direction = ({"en": "zh", "zh": "en"}[document_direction] if from_target else document_direction)
-    revision = view._controller.document_revision
+    revision = view._controller.edits.document_revision
     dialog = view.context_dialog = QDialog(view)
     dialog.setWindowTitle("查证选区")
     dialog.resize(480, 420)
@@ -116,7 +116,7 @@ def inspect_selection(view):
         target = choices.currentText().strip()
         if not target or not view._input_ready():
             return
-        if revision != view._controller.document_revision:
+        if revision != view._controller.edits.document_revision:
             report.setPlainText("稿件已变化，请重新选取词句。")
             return
         dialog.accept()
