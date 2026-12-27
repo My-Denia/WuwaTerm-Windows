@@ -7,9 +7,13 @@ on:
         required: true
         type: string
       dry_run:
-        description: Build without creating a draft release
+        description: Validate package without creating a draft release
         type: boolean
         default: true
+      force_rebuild:
+        description: Run the full Windows build even if exact main CI already validated a package
+        type: boolean
+        default: false
       validation_run_id:
         description: Optional successful main CI run ID for this exact commit
           (a push run, or a ci.yml dispatch run on main for the same commit)
@@ -28,6 +32,8 @@ jobs:
       source: ${{ steps.source.outputs.source }}
       version: ${{ steps.source.outputs.version }}
       ci_run: ${{ steps.ci.outputs.run }}
+      reuse: ${{ steps.upload.outcome == 'success' }}
+      package_sha: ${{ steps.stage.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -72,22 +78,56 @@ jobs:
           run=$(cut -d ' ' -f 3 <<< "$result")
           [[ "$run" =~ ^[1-9][0-9]*$ ]]
           echo "run=$run" >> "$GITHUB_OUTPUT"
+      - name: Stage the exact tested main CI package
+        id: stage
+        if: inputs.force_rebuild == false && steps.source.outputs.source == github.workflow_sha
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          SOURCE: ${{ steps.source.outputs.source }}
+          CONTROL: ${{ github.workflow_sha }}
+          RUN_ID: ${{ steps.ci.outputs.run }}
+          VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          if digest=$(python scripts/verify_ci_source.py --stage-package "$SOURCE" "$CONTROL" "$RUN_ID" "$VERSION" "$RUNNER_TEMP/verified-main-release-zip"); then
+            echo "sha=$digest" >> "$GITHUB_OUTPUT"
+          else
+            echo 'Package reuse unavailable; run the full Windows build.'
+          fi
+      - uses: actions/upload-artifact@v7
+        id: upload
+        if: steps.stage.outputs.sha != ''
+        continue-on-error: true
+        with:
+          name: verified-main-release-zip
+          path: ${{ runner.temp }}/verified-main-release-zip/*.zip
+          if-no-files-found: error
   windows:
     name: Release build
     needs: preflight
+    if: needs.preflight.outputs.reuse != 'true'
     uses: ./.github/workflows/windows-build.yml
     with:
       source_commit: ${{ needs.preflight.outputs.source }}
   draft:
     needs: [preflight, windows]
-    if: inputs.dry_run == false
+    if: >-
+      ${{ !cancelled() && inputs.dry_run == false && needs.preflight.result == 'success' &&
+      (needs.windows.result == 'success' || (needs.preflight.outputs.reuse == 'true' && needs.windows.result == 'skipped')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
+        if: needs.preflight.outputs.reuse != 'true'
         with:
           name: windows-release-zip
+          path: staging
+      - uses: actions/download-artifact@v8
+        if: needs.preflight.outputs.reuse == 'true'
+        with:
+          name: verified-main-release-zip
           path: staging
       - name: Create a draft with checksums and manifest
         env:
@@ -96,6 +136,8 @@ jobs:
           VERSION: ${{ needs.preflight.outputs.version }}
           SOURCE: ${{ needs.preflight.outputs.source }}
           VALIDATION_RUN: ${{ needs.preflight.outputs.ci_run }}
+          REUSED: ${{ needs.preflight.outputs.reuse }}
+          PACKAGE_SHA: ${{ needs.preflight.outputs.package_sha }}
         run: |
           set -euo pipefail
           tag="v$VERSION"
@@ -109,6 +151,9 @@ jobs:
           test "$(find . -maxdepth 1 -name '*.zip' | wc -l)" -eq 1
           sha256sum "$zip" > SHA256SUMS
           sha256sum -c SHA256SUMS
+          if [ "$REUSED" = true ]; then
+            test "$(cut -d ' ' -f 1 SHA256SUMS)" = "$PACKAGE_SHA"
+          fi
           python - "$zip" <<'PY'
           import hashlib, json, os, pathlib, sys
           name = sys.argv[1]
