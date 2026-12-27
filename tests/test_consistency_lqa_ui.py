@@ -1379,7 +1379,7 @@ def test_lazy_preview_batches_preserve_selection_select_all_none_and_apply_undo(
         assert bar.value() == scrolled_pos
         assert not card._preview_checkboxes[1].isChecked()
 
-        # Genuine rebuild of the same preview target (changed items) keeps rendered count and scroll position.
+        # Changing only the unseen tail must leave the loaded rows and scroll position intact.
         trimmed_preview = clqa.ConsistencyPropagationPreview(
             request=preview.request,
             source_label=preview.source_label,
@@ -1406,7 +1406,9 @@ def test_lazy_preview_batches_preserve_selection_select_all_none_and_apply_undo(
         qapp.processEvents()
         qapp.processEvents()
         assert len(card._preview_checkboxes) == 120
-        assert bar.value() > 0
+        assert card.preview_items_host is host_before
+        assert bar.value() == scrolled_pos
+        assert len(card.selected_preview_segments()) == 128
         assert not card._preview_checkboxes[1].isChecked()
 
         # Switching to another term clears all previous cards with zero leftovers and resets scroll to top.
