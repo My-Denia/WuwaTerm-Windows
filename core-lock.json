@@ -26,6 +26,7 @@
     "filename": "wuwaterm-core-1.0.3-windows-x64.zip",
     "sha256": "d658e5ba337586307c829e95360b769c2f2c6536165669fe530c8695488818cb",
     "size": 22378312,
-    "entrypoint": "wuwaterm-core.exe"
+    "entrypoint": "wuwaterm-core.exe",
+    "web_version": "1.0.4"
   }
 }
