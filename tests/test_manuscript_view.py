@@ -3408,6 +3408,54 @@ def test_unify_find_replace_and_direction_toggle_preserve_protection_semantics(q
         view.close()
 
 
+@pytest.mark.parametrize("pasted", [True, False])
+@pytest.mark.parametrize("replacement,expected", [
+    ("乙\n\n甲\n\n丙", [(3, 4), (0, 1), (6, 7)]),
+    ("新\n\n甲\n\n丙", [(3, 4), (), (6, 7)]),
+])
+def test_whole_target_replacement_follows_existing_lines(qapp, tmp_path, pasted, replacement, expected):
+    from wuwaterm_client.document.ownership import plan, translations_of
+
+    view = ManuscriptView(ApiClient(None))
+    spans = [(0, 1), (3, 4), (6, 7)]
+    try:
+        _open_seeded(view, tmp_path, "A\n\nB\n\nC", "甲\n\n乙\n\n丙", [
+            dict(start=a, end=b, left=a, right=b, drafted=True) for a, b in spans
+        ])
+        if pasted:
+            QApplication.clipboard().setText(replacement)
+            assert view.paste_as("target")
+        else:
+            path = tmp_path / "translated.txt"
+            path.write_text(replacement, encoding="utf-8")
+            assert view.import_files([str(path)], "target")
+        edits = view._controller.edits
+        assert translations_of(edits.ownership, spans) == expected
+        assert [slot.start for slot in plan(edits.ownership).pending] == ([3] if not expected[1] else [])
+        view._undo_replace()
+        assert translations_of(edits.ownership, spans) == spans
+        view._redo_edit()
+        assert translations_of(edits.ownership, spans) == expected
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+
+
+def test_equal_target_lines_do_not_share_a_confirmation_on_replacement(qapp, tmp_path):
+    approved = _protection(1, "同", origin="confirmed", source_hash="c" * 64, direction="en-zh")
+    view = ManuscriptView(ApiClient(None))
+    try:
+        install(view, "A\n\nB\n\nC", "同\n\n同\n\n丙", paragraph_protection=[approved])
+        path = tmp_path / "target.txt"
+        path.write_text("同\n\n同\n\n新", encoding="utf-8")
+        assert view.import_files([str(path)], "target")
+        assert view._current_protected_segments() == {1}
+        QApplication.clipboard().setText("同\n\n同\n\n改")
+        assert view.paste_as("target")
+        assert view._current_protected_segments() == {1, 2}
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+
+
 def test_whole_target_paste_and_import_carry_line_protection(qapp, tmp_path: Path) -> None:
     """Whole-target paste_as over a machine-translated draft keeps untouched lines
     unprotected and protects only newly edited lines; old v6 files keep listed
