@@ -427,7 +427,7 @@ def test_the_status_bar_counts_the_manuscript_switches_scroll_sync_and_opens_the
         window.show_page(main_window_module.PAGE_TERMS)
         assert window.document_stats_label.isHidden() and window.scroll_sync_button.isHidden()
     finally:
-        window.manuscript_view._document_revision = 0
+        window.manuscript_view._controller.document_revision = 0
         window.manuscript_view._saved_payload = window.manuscript_view._payload
         window.close()
 

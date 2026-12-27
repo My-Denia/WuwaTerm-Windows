@@ -460,9 +460,11 @@ def test_reopen_preserves_protection_for_aligned_and_unaligned_old_files() -> No
     assert len(protected_paragraphs(m_restored, False)) == n
 
 
-def test_protected_paragraph_indices_resolve_like_restore() -> None:
+def test_protected_ranges_follow_resolved_indices() -> None:
     target = "P0\n\nP1"
-    assert manuscript.protected_paragraph_indices([], target) == set()
-    assert manuscript.protected_paragraph_indices([_protection(0, "P0")], target) == {0}
-    assert manuscript.protected_paragraph_indices([_protection(0, "P1")], target) == {1}
-    assert manuscript.protected_paragraph_indices([_protection(1, "gone")], target) == {1}
+    for entries, spans in [
+        ([], []), ([_protection(0, "P0")], [(0, 2)]),
+        ([_protection(0, "P1")], [(4, 6)]), ([_protection(1, "gone")], [(4, 6)]),
+    ]:
+        resolved = manuscript.restore_paragraph_protection(entries, target)
+        assert manuscript.protected_paragraph_ranges(resolved, target) == spans

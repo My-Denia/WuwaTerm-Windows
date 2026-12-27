@@ -3974,8 +3974,7 @@ def test_realign_over_interleaved_translation_and_auto_align_preserve_ownership(
     try:
         wf = empty_workfile()
         wf.update(source=source, target=target, direction="en")
-        view._controller.edits.preload_ownership(machine_doc(), False)
-        view._set_payload(wf)
+        view._set_payload(wf, read=(machine_doc(), False))
 
         # Confirm paragraph 1 (乙 -> B.) first so its lock must stay untouched.
         sc = view.source_edit.textCursor()
@@ -4043,8 +4042,7 @@ def test_realign_over_interleaved_translation_and_auto_align_preserve_ownership(
         ]
         wf2 = empty_workfile()
         wf2.update(source=source, target=target, direction="en", alignments=aligns)
-        view._controller.edits.preload_ownership(machine_doc(), False)
-        view._set_payload(wf2)
+        view._set_payload(wf2, read=(machine_doc(), False))
         tc = view.target_edit.textCursor()
         tc.setPosition(0)
         tc.setPosition(len("A1.\nA2.\nA3.\n\n"), QTextCursor.MoveMode.KeepAnchor)

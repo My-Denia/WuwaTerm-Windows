@@ -117,7 +117,8 @@ def _held_by(
     entries: Sequence[Mapping[str, Any]], target: str, lines: Sequence[Line],
 ) -> list[dict[str, Any] | None]:
     by_idx = {e["target_index"]: dict(e) for e in entries}
-    named = [by_idx.get(p["index"]) if p is not None else None for p in holding(_paragraphs(target), lines)]
+    cuts = _paragraph_cuts(target)
+    named = [by_idx.get(bisect_right(cuts, line.start)) for line in lines]
     told = {
         id(e) for e, line in zip(named, lines)
         if e and not e["source_hash"] and line.by != "machine"
@@ -150,6 +151,8 @@ def open_protection(
 ) -> Document:
     """Stamp an opened/restored document with its file's protection entries.
     A full 512-entry list beside a translation_state protects every non-machine line."""
+    if not entries:
+        return stand(doc, lambda *_: None)
     held = _held_by(entries, doc.target, target_lines(doc))
     full = stated and len(entries) == MAX_PROTECTED_PARAGRAPHS
     return stand(
