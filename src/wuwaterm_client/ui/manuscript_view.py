@@ -263,7 +263,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # lexical change into the personal termbase after a TM confirmation.
         # Captured when a document replaces the open one and after a run writes
         # a target; refreshed to the confirmed text on every confirmation.
-        self._tm_promote_baselines: dict[tuple[int, str], str] = {}
         self._tm_promote_candidate: TermPromotionCandidate | None = None
         self._tm_promote_segment: tuple[int, str] | None = None
         self._my_terms_timer = QTimer(self)
@@ -4151,9 +4150,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         remap = remap_splice(value["alignments"], "target", value["source"], changed,
                              span["start"], span["end"], len(replacement))
         value["alignments"] = remap.alignments
-        written = self._tm_promote_segment_indexes_for_edits([("target", span["start"], span["end"], len(replacement))])
-        self._apply_edit(value, edits=[("target", span["start"], span["end"], len(replacement))], remap=remap)
-        self._capture_tm_promote_baselines(written)
+        edits = [("target", span["start"], span["end"], len(replacement))]
+        self._apply_edit(value, edits=edits, remap=remap)
+        self._controller.edits.remember_rendering(edits)
         self.status_label.setText(strings.MANUSCRIPT_REPLACED)
         self._update_controls()
 
@@ -5275,9 +5274,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._active_consistency_preview = None
         self.consistency_card.clear_preview()
         if edit_outcome.committed:
-            written = self._tm_promote_segment_indexes_for_edits(list(result.edits))
             self._finish(edit_outcome, editors=True)
-            self._capture_tm_promote_baselines(written)
+            self._controller.edits.remember_rendering(result.edits)
             self._save_recovery_snapshot()
             self._update_controls()
         mapped_review_pairs = clqa.map_lqa_segments_to_review_pairs(
@@ -5712,13 +5710,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if not self.target_edit.can_display(landing.target):
             self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
             return
-        src_core = landing.source[pair.source.core_start:pair.source.core_end]
         self._apply_target(landing, edits, remap)
-        if src_core.strip():
-            self._tm_promote_baselines = {
-                key: val for key, val in self._tm_promote_baselines.items() if key[0] != pair.index
-            }
-            self._tm_promote_baselines[(pair.index, src_core)] = text
         if match.needs_recheck:
             self.status_label.setText(strings.TM_PANEL_APPLIED_RECHECK.format(
                 reasons="、".join(stale_labels(match.stale_reasons))))
@@ -5801,45 +5793,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         apply_confirmed_protection()
         self._refresh_tm_panel()
         self.status_label.setText(strings.TM_PANEL_CONFIRMED.format(count=entry.use_count))
-        self._offer_term_promotion(active)
+        self._offer_term_promotion(active, pair)
 
     # -- one-click promotion of a confirmed edit into the personal termbase ----
-
-    def _capture_tm_promote_baselines(self, segment_indexes: set[int] | None = None) -> None:
-        """Remember segments' current targets as their pre-edit baselines.
-
-        Keyed by segment identity ``(index, source core)``, so two segments
-        with the same source text never share a baseline: confirming one
-        cannot lend its confirmed text to the other. With no argument every
-        baseline is recaptured (a document was opened or a whole side was
-        replaced); with segment indexes only those segments refresh, so a
-        machine write to one segment never washes another segment's
-        unconfirmed manual edit out of its baseline.
-        """
-        pairs = self._memory_pairs()
-        source, target = self._payload["source"], self._payload["target"]
-        captured: dict[tuple[int, str], str] = {}
-        ambiguous: set[tuple[int, str]] = set()
-        for pair in pairs:
-            if segment_indexes is not None and pair.index not in segment_indexes:
-                continue
-            src = source[pair.source.core_start:pair.source.core_end]
-            if not src.strip():
-                continue
-            key = (pair.index, src)
-            tgt = target[pair.target.core_start:pair.target.core_end]
-            if key in captured and captured[key] != tgt:
-                ambiguous.add(key)
-            captured[key] = tgt
-        for key in ambiguous:
-            captured.pop(key, None)
-        if segment_indexes is None:
-            self._tm_promote_baselines = captured
-        else:
-            self._tm_promote_baselines = {
-                key: text for key, text in self._tm_promote_baselines.items() if key[0] not in segment_indexes
-            }
-            self._tm_promote_baselines.update(captured)
 
     def _tm_promote_segment_identity(self) -> tuple[int, str] | None:
         """The active segment's baseline/offer identity, or None without a segment."""
@@ -5848,37 +5804,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return None
         source = self._payload["source"]
         return (pair.index, source[pair.source.core_start:pair.source.core_end])
-
-    def _tm_promote_segment_indexes_for_edits(self, edits) -> set[int]:
-        """Segment indexes a set of target edits touches, read before they land."""
-        spans: list[tuple[int, int]] = []
-        for edit in edits or []:
-            if not edit or edit[0] != "target":
-                continue
-            spans.append((int(edit[1]), int(edit[2])))
-        if not spans:
-            return set()
-        spans.sort()
-        starts: list[int] = []
-        ends: list[int] = []
-        cur_start, cur_end = spans[0]
-        for start, end in spans[1:]:
-            if start <= cur_end:
-                if end > cur_end:
-                    cur_end = end
-            else:
-                starts.append(cur_start)
-                ends.append(cur_end)
-                cur_start, cur_end = start, end
-        starts.append(cur_start)
-        ends.append(cur_end)
-
-        indexes: set[int] = set()
-        for pair in self._memory_pairs():
-            idx = bisect.bisect_left(ends, pair.target.core_start)
-            if idx < len(starts) and starts[idx] <= pair.target.core_end:
-                indexes.add(pair.index)
-        return indexes
 
     def _tm_promote_term_references(self, active: ActiveSegment) -> list[tuple[str, str]]:
         """Known ``(source, target)`` pairs for this segment, for aligning the edit."""
@@ -5911,17 +5836,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                     offer(source_text, target_text)
         return references
 
-    def _offer_term_promotion(self, active: ActiveSegment) -> None:
+    def _offer_term_promotion(self, active: ActiveSegment, pair) -> None:
         """After a successful confirmation, offer one clean lexical save.
 
         Runs after the panel refresh, so the refresh's own cleanup cannot hide
         the bar it is about to show. The confirmed text becomes the new
         baseline either way: confirming the same text again offers nothing.
         """
-        identity = self._tm_promote_segment_identity()
-        before = self._tm_promote_baselines.get(identity) if identity is not None else None
-        if identity is not None:
-            self._tm_promote_baselines[identity] = active.target
+        before = self._controller.edits.confirmed_rendering(pair)
         store = self._termbase_store
         if before is None or store is None or not store.usable:
             return
@@ -5936,7 +5858,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if candidate is None:
             return
         self._tm_promote_candidate = candidate
-        self._tm_promote_segment = identity
+        self._tm_promote_segment = (pair.index, active.source)
         if candidate.action == "update":
             self.tm_promote_label.setText(strings.TM_PROMOTE_HINT_UPDATE.format(
                 source=candidate.source, target=candidate.target))
@@ -6075,9 +5997,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if not self.target_edit.can_display(landing.target):
             self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
             return
-        written = self._tm_promote_segment_indexes_for_edits(edits)
         self._apply_target(landing, edits, remap)
-        self._capture_tm_promote_baselines(written)
         self._tm_fill_plan = []
         self.tm_panel.clear_reuse()
         l1_started = self._controller.reviews.start_structure_check(restart=True)
@@ -6646,7 +6566,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._subtitle_qa_report = None
         if hasattr(self, "subtitle_qa_card"):
             self.subtitle_qa_card.reset()
-        self._capture_tm_promote_baselines()
+        self._controller.edits.remember_rendering()
         self.workbenchStatusChanged.emit()
 
     # -- report export ----------------------------------------------------------
@@ -7074,7 +6994,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(strings.IMPORT_UNCHANGED)
             return False
         self._finish(self._controller.edits.replace_side(side, text, pasted=pasted), editors=True)
-        self._capture_tm_promote_baselines()
+        self._controller.edits.remember_rendering()
         self.status_label.setText(strings.IMPORT_REPLACED[side])
         return True
 

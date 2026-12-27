@@ -160,12 +160,7 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         if document.source != view._payload["source"] or not view.target_edit.can_display(document.target):
             view.preview.display(None)
             return False
-        # A run-written target becomes those segments' pre-edit baseline;
-        # segments the run did not touch keep theirs (a manual edit there
-        # is still unconfirmed and must stay comparable).
-        written = view._tm_promote_segment_indexes_for_edits(edits)
         view._apply_target(document, edits, remap, join=join)
-        view._capture_tm_promote_baselines(written)
         view._save_recovery_snapshot()
         return True
 
