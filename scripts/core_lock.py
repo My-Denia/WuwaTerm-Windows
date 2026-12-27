@@ -182,6 +182,7 @@ def validate_lock(lock: object, root: Path = ROOT) -> dict:
     bundle = lock.get("windows_bundle")
     require(isinstance(bundle, dict)
             and bundle.get("filename") == f"wuwaterm-core-{version}-windows-x64.zip"
+            and isinstance(bundle.get("web_version"), str) and VERSION.fullmatch(bundle["web_version"]) is not None
             and bundle.get("entrypoint") == "wuwaterm-core.exe"
             and HEX64.fullmatch(str(bundle.get("sha256"))) is not None
             and type(bundle.get("size")) is int and 0 < bundle["size"] <= MAX_ASSET_BYTES,
