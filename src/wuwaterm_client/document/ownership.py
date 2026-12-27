@@ -383,14 +383,15 @@ class Document:
         one. With fewer in the translation nothing says which are missing: ``plan``
         asks. ``confirmed``: translation ranges a person approved before this session."""
         by_line = False
+        inferred = alignments is None and bool(target.strip())
         if alignments:
             pairs = _spans(source, target, alignments)
         else:
             src, tgt = _paired(source, target)
             if len(tgt) > len(src):
-                return replace(cls.seed(source, target), uncertain=True)
+                return replace(cls.seed(source, target), uncertain=True, inferred=inferred)
             if len(tgt) < len(src):
-                return cls.seed(source, target)
+                return replace(cls.seed(source, target), inferred=inferred)
             pairs = [(a, b, x, y) for (a, b), (x, y) in zip(src, tgt)]
             # Blank lines cut the source and none the translation: line by line.
             by_line = bool(target.strip() and _BLANK.search(source) and not _BLANK.search(target)
@@ -407,7 +408,7 @@ class Document:
             if active and active[0] < y:
                 unit.update(human=True, baseline=target[x:y])
             units.append(unit)
-        return replace(cls.seed(source, target, units), by_line=by_line)
+        return replace(cls.seed(source, target, units), by_line=by_line, inferred=inferred)
 
     @classmethod
     def seed(cls, source, target="", units=()):
