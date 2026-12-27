@@ -8,15 +8,26 @@ can still be released with full CI evidence.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import hashlib
 import json
 import os
+from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+from zipfile import BadZipFile, ZipFile
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 TRUSTED_EVENTS = {"push", "workflow_dispatch"}
 REQUIRED_JOBS = {"Pure manuscript contract", "Windows build and contracts / build and test"}
+PACKAGE_JOB = "Windows build and contracts / package"
+FULL_PACKAGE_JOBS = REQUIRED_JOBS | {"Route CI lanes", PACKAGE_JOB} | {
+    f"Windows build and contracts / {name}" for name in ("Core wheels", "screenshots", "test (1/2)", "test (2/2)")
+}
+MAX_PACKAGE_BYTES = 256 * 1024 * 1024
 
 
 def verify_record(run: dict, jobs: list[dict], repository: str, source: str, workflow_id: int) -> None:
@@ -77,7 +88,102 @@ def verify_source(source: str, run_id: str | None = None) -> int:
                      + ("; ".join(errors) or "no matching run"))
 
 
+def package_artifact(run: dict, jobs: list[dict], artifacts: list[dict], repository: str,
+                     source: str, workflow_id: int, run_id: int) -> dict:
+    verify_record(run, jobs, repository, source, workflow_id)
+    if (run.get("id") != run_id or run.get("run_attempt") != 1
+            or not FULL_PACKAGE_JOBS <= {job.get("name") for job in jobs}
+            or any(job.get("run_id") != run_id or job.get("run_attempt") != 1
+                   or job.get("head_sha") != source for job in jobs)):
+        raise ValueError("package needs an unambiguous full CI attempt")
+    matches = [item for item in artifacts if item.get("name") == "windows-release-zip"]
+    if len(matches) != 1:
+        raise ValueError("missing or ambiguous package artifact")
+    item = matches[0]
+    repo_id = run["repository"]["id"]
+    if (item.get("workflow_run") != {"id": run_id, "repository_id": repo_id,
+                                     "head_repository_id": repo_id, "head_branch": "main", "head_sha": source}
+            or item.get("expired") is not False
+            or datetime.fromisoformat(item["expires_at"]) <= datetime.now(timezone.utc)
+            or not isinstance(item.get("id"), int) or item["id"] <= 0
+            or not 0 < item.get("size_in_bytes", 0) <= MAX_PACKAGE_BYTES
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", item.get("digest") or "")):
+        raise ValueError("package artifact identity, age or digest is invalid")
+    package = next(job for job in jobs if job["name"] == PACKAGE_JOB)
+    if not package["started_at"] <= item["created_at"] <= item["updated_at"] <= package["completed_at"]:
+        raise ValueError("artifact not produced within the successful package job")
+    return item
+
+
+def verify_package(path: Path, lock: dict) -> None:
+    with ZipFile(path) as archive:
+        names = archive.namelist()
+        if len(names) != len(set(names)) or archive.testzip() is not None:
+            raise ValueError("invalid package archive")
+        for name in ("WuwaTerm/WuwaTerm.exe", "WuwaTerm/core/wuwaterm-core.exe"):
+            if not archive.getinfo(name).file_size:
+                raise ValueError("missing executable")
+        core = json.loads(archive.read("WuwaTerm/core/core-manifest.json"))
+        web = json.loads(archive.read("WuwaTerm/core/web/workbench.json"))
+        wasm = json.loads(archive.read("WuwaTerm/core/web/wasm/manifest.json"))
+        if (core.get("platform") != "windows-x64" or core.get("entrypoint") != "wuwaterm-core.exe"
+                or any(manifest.get("version") != lock["version"] for manifest in (core, web, wasm))
+                or any(manifest.get("source_commit") != lock["source_commit"] for manifest in (core, wasm))
+                or wasm.get("kernel_version") != lock["kernel_version"]):
+            raise ValueError("bundled Core/Web identity differs from source lock")
+
+
+def stage_package(source: str, control: str, run_id: int, version: str, destination: Path) -> str:
+    # Reuse is intentionally narrower than releasing an arbitrary main ancestor.
+    if source != control or subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != source:
+        raise ValueError("release control does not match source")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("invalid package version")
+    repository = os.environ["GH_REPO"]
+    workflow = gh_json(f"repos/{repository}/actions/workflows/ci.yml")
+    endpoint = f"repos/{repository}/actions/runs/{run_id}"
+    run = gh_json(endpoint)
+    jobs = gh_json(f"{endpoint}/jobs?per_page=100")
+    artifacts = gh_json(f"{endpoint}/artifacts?per_page=100")
+    if jobs["total_count"] != len(jobs["jobs"]) or artifacts["total_count"] != len(artifacts["artifacts"]):
+        raise ValueError("cannot prove a complete job and artifact inventory")
+    item = package_artifact(run, jobs["jobs"], artifacts["artifacts"], repository, source, workflow["id"], run_id)
+    name = f"WuwaTerm-{version}-windows-x64.zip"
+    with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
+        outer, inner = Path(temp) / "provider.zip", Path(temp) / name
+        with outer.open("wb") as output:
+            subprocess.run(["gh", "api", f"repos/{repository}/actions/artifacts/{item['id']}/zip"],
+                           stdout=output, check=True, timeout=180)
+        with outer.open("rb") as downloaded:
+            digest = hashlib.file_digest(downloaded, "sha256").hexdigest()
+        if outer.stat().st_size != item["size_in_bytes"] or "sha256:" + digest != item["digest"]:
+            raise ValueError("provider artifact digest or size mismatch")
+        with ZipFile(outer) as archive:
+            if archive.namelist() != [name] or not 0 < archive.getinfo(name).file_size <= MAX_PACKAGE_BYTES:
+                raise ValueError("unexpected package artifact contents")
+            with archive.open(name) as package, inner.open("wb") as output:
+                shutil.copyfileobj(package, output)
+        verify_package(inner, json.loads(Path("core-lock.json").read_text(encoding="utf-8")))
+        # The run could have been rerun while downloading; never adopt a mixed attempt.
+        latest = gh_json(endpoint)
+        if latest.get("run_attempt") != 1 or latest.get("conclusion") != "success" or latest.get("status") != "completed":
+            raise ValueError("CI attempt changed during package download")
+        with inner.open("rb") as package:
+            digest = hashlib.file_digest(package, "sha256").hexdigest()
+        destination.mkdir()
+        inner.replace(destination / name)
+    print(f"Verified package artifact {item['id']} from CI run {run_id}", file=sys.stderr)
+    return digest
+
+
 def main() -> int:
+    if len(sys.argv) == 7 and sys.argv[1] == "--stage-package":
+        try:
+            print(stage_package(sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5], Path(sys.argv[6])))
+            return 0
+        except (OSError, ValueError, KeyError, TypeError, BadZipFile, subprocess.SubprocessError) as exc:
+            print(f"Verified package unavailable: {exc}", file=sys.stderr)
+            return 1
     if len(sys.argv) not in (2, 3):
         print("usage: verify_ci_source.py SOURCE_SHA [RUN_ID]", file=sys.stderr)
         return 2
