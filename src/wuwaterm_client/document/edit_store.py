@@ -69,15 +69,12 @@ from .ownership import (
     _paired,
     _paragraphs as ow_paragraphs,
     _whole,
-    changed_spans,
     memory_groups,
-    plan,
     realign,
     release_alignments,
     replace_pair,
     translations_of,
     unpaired,
-    untranslated_spans,
 )
 from .ownership import edit as edit_ownership
 from .protection import carried_protection, confirm_protection, needs_protection, open_protection, same_protection
@@ -181,10 +178,10 @@ def _locate(entries: Sequence[_MemoryEntry], side: str, offset: int) -> tuple[in
     return ends, ends is not None
 
 
-def _approved_translation(value: Mapping[str, Any]) -> list[tuple[int, int]]:
+def _approved_translation(value: Mapping[str, Any], entries: list[dict]) -> list[tuple[int, int]]:
     """Translation ranges the file marks as a person's: protected paragraphs,
     and segments marked finished whose text is still what was checked."""
-    ranges = protected_paragraph_ranges(value.get("paragraph_protection"), value["target"])
+    ranges = protected_paragraph_ranges(entries, value["target"])
     records = value.get("segments") or ()
     for index in (value.get("progress") or {}).get("completed", ()):
         if index < len(records) and sr.content_current(records[index], value):
@@ -192,35 +189,17 @@ def _approved_translation(value: Mapping[str, Any]) -> list[tuple[int, int]]:
     return ranges
 
 
-def ownership_of(value: Mapping[str, Any]) -> Document:
+def ownership_of(value: Mapping[str, Any], entries: list[dict] | None = None) -> Document:
     """Which source each translated character belongs to, for a draft with no
     session history: the alignment field when it fits, else paragraph inference."""
-    confirmed = _approved_translation(value)
+    if entries is None:
+        entries = restore_paragraph_protection(value.get("paragraph_protection"), value["target"])
+    confirmed = _approved_translation(value, entries)
     try:
         doc = Document.reopen(value["source"], value["target"], value.get("alignments"), confirmed)
     except ValueError:
         doc = Document.reopen(value["source"], value["target"], None, confirmed)
-    entries = restore_paragraph_protection(value.get("paragraph_protection"), value["target"])
     return open_protection(doc, entries)
-
-
-def _waiting(document: Document) -> set[int]:
-    """The source characters that have no translation."""
-    return {i for a, b in untranslated_spans(document) for i in range(a, b) if not document.source[i].isspace()}
-
-
-def _changed_chars(document: Document) -> set[int]:
-    """The source characters whose words no longer match what their translation was written from."""
-    return {i for a, b in changed_spans(document) for i in range(a, b) if not document.source[i].isspace()}
-
-
-def _paragraph_pairs(paired: Document) -> list[tuple[int, int, int, int]] | None:
-    """(source, target) spans of a document just paired by paragraphs."""
-    rows = [(row["start"], row["end"]) for row in plan(paired).done]
-    spans = translations_of(paired, rows)
-    if not all(spans):
-        return None
-    return [(a, b, *span) for (a, b), span in zip(rows, spans)]
 
 
 _BREAK = re.compile(r"(\r\n|\r|\n)")
@@ -369,9 +348,7 @@ class DocumentEditStore:
             Document, Any, list[SegmentPair], list[_MemoryEntry], dict[SegmentPair, _MemoryEntry]
         ] | None = None
         self.protecting: Callable[[], bool] = lambda: False
-        self._preloaded: tuple[Document, bool] | None = None
         self.ownership: Document = ownership_of(self._payload)
-        self._foreign = False
         # The pairing was inferred from paragraphs and no press has said so yet.
         self.inferred = False
         self.history = EditHistory()
@@ -393,23 +370,27 @@ class DocumentEditStore:
 
     @payload.setter
     def payload(self, value: dict[str, Any]) -> None:
+        if (self.ownership.source, self.ownership.target) != (value["source"], value["target"]):
+            self.ownership = ownership_of(value)
+            self.inferred = value["alignments"] is None and bool(value["target"].strip())
         self._payload = value
-        preloaded, self._preloaded = self._preloaded, None
-        if preloaded is not None and (preloaded[0].source, preloaded[0].target) == (value["source"], value["target"]):
-            self.ownership, self.inferred, self._foreign = preloaded[0], preloaded[1], False
-            return
-        held = self.ownership
-        if self._foreign or (held.source, held.target) != (value["source"], value["target"]):
-            self.ownership, self._foreign = ownership_of(value), False
-            self.inferred = value["alignments"] is None and not value["target"].isspace() and bool(value["target"])
 
-    def preload_ownership(self, document: Document, inferred: bool) -> None:
-        """Supply decoded ownership for the next payload install, skipping ``ownership_of``."""
-        self._preloaded = (document, inferred)
-
-    def forget_ownership(self) -> None:
-        """The next payload is another document, even if its texts look the same."""
-        self._foreign, self._preloaded = True, None
+    def open_document(self, value: dict[str, Any], read: tuple[Document, bool] | None = None) -> None:
+        """Install text, ownership and protection together, even for identical manuscripts."""
+        entries = restore_paragraph_protection(value.get("paragraph_protection"), value["target"])
+        if entries:
+            value["paragraph_protection"] = entries
+        else:
+            value.pop("paragraph_protection", None)
+        if read is not None and (read[0].source, read[0].target) == (value["source"], value["target"]):
+            doc, inferred = read
+            self.ownership = open_protection(doc, entries, stated=True)
+        else:
+            self.ownership = ownership_of(value, entries)
+            inferred = value["alignments"] is None and bool(value["target"].strip())
+        self._payload, self.inferred, self.landing = value, inferred, None
+        self.document_revision += 1
+        self._memory = None
 
     def adoption(
         self, raw_target: str, current: str, edits: Sequence[tuple[Any, ...]],
@@ -461,20 +442,20 @@ class DocumentEditStore:
         one unless the paragraphs match one to one: pairing a prefix of them
         could leave translated text to be translated again."""
         held = self.ownership
-        paired = Document.reopen(held.source, held.target)
-        pairs = None if paired.uncertain else _paragraph_pairs(paired)
-        if pairs is None or any(block.strip() for block in (held.source[pairs[-1][1]:] if pairs else held.source,)):
+        src, tgt = _paired(held.source, held.target)
+        if not src or len(src) != len(tgt):
             return held
+        source = [_core(held.source, a, b) for a, b in src]
+        target = [_core(held.target, x, y) for x, y in tgt]
         if not held.uncertain:
             free = release_alignments(held, self.payload.get("alignments"))
-            spans = translations_of(free, [(a, b) for a, b, _, _ in pairs])
-            if any(span is None or (span and span != (x, y)) for span, (_, _, x, y) in zip(spans, pairs)):
+            spans = translations_of(free, source)
+            if any(span is None or (span and span != expected) for span, expected in zip(spans, target)):
                 return held
-        result = realign(held, [dict(source=dict(start=a, end=b), target=dict(start=x, end=y))
-                                for a, b, x, y in pairs])
-        # Pairing paragraphs must not call a line translated that was waiting,
-        # or drop a source rewrite that still asks to be translated again.
-        if not held.uncertain and (_waiting(held) - _waiting(result) or _changed_chars(held) - _changed_chars(result)):
+        rows = [dict(source=dict(start=a, end=b), target=dict(start=x, end=y))
+                for (a, b), (x, y) in zip(source, target)]
+        result = realign(held, rows, automatic=True)
+        if result is held:
             return held
         protecting = self.protecting()
         return same_protection(held, result, protecting) if needs_protection(held, protecting) else result
@@ -931,6 +912,8 @@ class DocumentEditStore:
         self._composition = None
         later = sr.parts_of(self.payload)
         self.restore_draft(entry.value)
+        self.document_revision += 1
+        self.landing = None
         self.ownership = entry.ownership or ownership_of(entry.value)
         self.alignment_invalidations = [copy.deepcopy(item) for item in entry.invalidations]
         if "segments" in self.payload:

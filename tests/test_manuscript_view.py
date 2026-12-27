@@ -205,7 +205,11 @@ def test_opening_same_file_after_save_reads_the_new_disk_contents(qapp, tmp_path
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
     monkeypatch.setattr(QMessageBox, "exec", lambda self: QMessageBox.StandardButton.Save)
     view = ManuscriptView(ApiClient(None))
+    reads = []
+    monkeypatch.setattr("wuwaterm_client.ui.manuscript_view.load_workfile",
+                        lambda name: reads.append(name) or load_workfile(name))
     view.open_document()
+    assert reads == [str(path)]
     cursor = view.source_edit.textCursor()
     cursor.movePosition(QTextCursor.MoveOperation.End)
     cursor.insertText("!")
@@ -3092,7 +3096,11 @@ def test_a_failed_save_keeps_the_open_protection(qapp, tmp_path: Path, monkeypat
 
     view = ManuscriptView(ApiClient(None))
     stale = _protection(0, "old", origin="confirmed", source_hash="c" * 64, direction="en-zh")
-    install(view, "S0", "P0", paragraph_protection=[stale])
+    install(view, "S0", "old", paragraph_protection=[stale])
+    # An actual edit leaves the on-disk anchor stale until Save succeeds.
+    view.target_edit.selectAll()
+    view.target_edit.insertPlainText("P0")
+    assert view._payload["paragraph_protection"] == [stale]
     view._path = tmp_path / "draft.json"
 
     def refuse(*_args, **_kwargs):

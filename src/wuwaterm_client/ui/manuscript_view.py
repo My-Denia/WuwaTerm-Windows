@@ -46,7 +46,7 @@ from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
 from ..document.ownership import Document, numbered, partial_correspondence, release
 from ..document.protection import (
-    listed_protection, open_protection, paragraph_protection_of, protected_paragraphs,
+    listed_protection, paragraph_protection_of, protected_paragraphs,
 )
 from ..document.state import decode, encode
 from ..document_controller import (
@@ -62,7 +62,7 @@ from ..document_edits import (
 from ..manuscript import (
     MAX_PROTECTED_PARAGRAPHS, MAX_SEGMENT_CHOICE_HISTORY, WorkfileError, choice_conflict_groups,
     empty_workfile, is_ambiguous_mention, load_workfile,
-    parse_workfile, restore_paragraph_protection,
+    parse_workfile,
     sanitize_duplicate_choices, save_workfile, serialize_workfile, _paragraphs as _manuscript_paragraphs,
 )
 from ..recovery import (LEGACY_DRAFT_NAME, DraftOffer, DraftWriter, RecoveryState, claim_draft,
@@ -827,10 +827,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _payload(self) -> dict:
         return self._controller.payload
 
-    @_payload.setter
-    def _payload(self, value: dict) -> None:
-        self._controller.payload = value
-
     @property
     def _session(self) -> sessions.Session:
         return self._controller.session
@@ -879,14 +875,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     @property
     def _translate_state(self) -> str:
         return self._controller.translate_state
-
-    @property
-    def _document_revision(self) -> int:
-        return self._controller.document_revision
-
-    @_document_revision.setter
-    def _document_revision(self, value: int) -> None:
-        self._controller.document_revision = value
 
     # Workspace & provenance single-source-of-truth delegators (no duplicated fields).
     @property
@@ -1599,7 +1587,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._capabilities,
             payload["direction"],
             tuple(payload.get("review_features") or ()),
-            self._document_revision,
+            self._controller.document_revision,
             self._session.version,
             self._controller.reviews.segment_failures_version,
             self._controller.reviews.targeted_state_version,
@@ -3242,7 +3230,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.target_header_label.setText(f"{strings.RESULT_LABEL} · {target_language}")
         self.limit_label.setVisible(any(len(self._payload[key]) > _DOCUMENT_REVIEW_LIMIT for key in ("source", "target")))
         self.document_label.set_full_text(self.document_title + (" *" if self.document_dirty else ""))
-        state = (self._path, self.document_dirty, self._document_revision, self._payload["direction"])
+        state = (self._path, self.document_dirty, self._controller.document_revision, self._payload["direction"])
         if state != self._document_state:
             self._document_state = state
             self.documentChanged.emit()
@@ -3336,7 +3324,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(strings.MANUSCRIPT_UNSAVED)
         if editors:
             with self.scroll_sync.suspended():
-                self.preview.write_through(lambda: self._set_payload(self._payload, keep_view=True))
+                self.preview.write_through(lambda: self._show_payload(keep_view=True))
         elif not self.preview.isHidden():
             self.preview.display(None)
         self._after_edit(edit)
@@ -3554,7 +3542,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._replace_document(payload, (payload.get("progress") or {}).get("current"), read)
         self._controller.reset_known_texts(payload)
         self._controller.restore_invalidations(state.alignment_invalidations)
-        structured, v6_notice = self._adopt_v6_state(payload, stated=read is not None)
+        structured, v6_notice = self._adopt_v6_state(payload)
         self._workspace.mark_recovered(state.source_path, structured)
         self._saved_ownership = None
         self._records()
@@ -4209,15 +4197,18 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if hasattr(self, "find_bar") and self.find_bar.isVisible():
             self.find_bar.refresh_matches(preserve_current=True)
 
-    def _set_payload(self, value: dict, *, keep_view: bool = False) -> None:
+    def _set_payload(self, value: dict, *, read: tuple[Document, bool] | None = None) -> None:
+        self._controller.edits.open_document(_normalize_semantic(_copy_payload(value)), read)
+        self._show_payload(keep_view=False)
+
+    def _show_payload(self, *, keep_view: bool) -> None:
+        value = self._payload
         self._updating = True
         try:
             with self.scroll_sync.suspended():
                 self.source_edit.set_raw_text(value["source"], keep_view=keep_view)
                 self.target_edit.set_raw_text(value["target"], keep_view=keep_view)
             self.direction_combo.setCurrentIndex(self.direction_combo.findData(value["direction"]))
-            self._payload = _normalize_semantic(_copy_payload(value))
-            self._document_revision += 1
         finally:
             self._updating = False
         self._hide_tm_promote_bar()
@@ -5619,7 +5610,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             stale = chosen.is_stale(
                 source_text=self._payload["source"],
                 target_text=self._payload["target"],
-                document_revision=self._document_revision,
+                document_revision=self._controller.document_revision,
             )
         self.prompt_references_panel.set_record(chosen, stale=stale)
 
@@ -6562,20 +6553,17 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if not self.source_edit.can_display(value["source"]) or not self.target_edit.can_display(value["target"]):
                 raise ValueError(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
             return value
-        if self._is_report_file(Path(name)):
+        if is_report_file(Path(name)):
             self.status_label.setText(strings.MANUSCRIPT_REPORT_NOT_MANUSCRIPT)
             return False
         try:
-            read_candidate()
-        except (OSError, WorkfileError, ValueError) as exc:
-            self.status_label.setText(strings.MANUSCRIPT_OPEN_FAILED.format(reason=str(exc)))
-            return False
-        if not self.confirm_discard():
-            return False
-        # Saving the dirty draft may have overwritten the selected file. Read
-        # again so the restored draft and the saved baseline reflect disk.
-        try:
             value = read_candidate()
+            # Only a dirty document can open a dialog that changes the selected
+            # file. Validate before asking, then honor what is on disk afterwards.
+            if self.document_dirty:
+                if not self.confirm_discard():
+                    return False
+                value = read_candidate()
         except (OSError, WorkfileError, ValueError) as exc:
             self.status_label.setText(strings.MANUSCRIPT_OPEN_FAILED.format(reason=str(exc)))
             return False
@@ -6589,7 +6577,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # A file this client wrote normalizes to itself; anything else is
         # mapped now, before the baseline, so opening never looks edited.
         self._records()
-        structured, v6_notice = self._adopt_v6_state(value, stated=read is not None)
+        structured, v6_notice = self._adopt_v6_state(value)
         self._workspace.mark_opened(Path(name), self._payload, structured)
         self._saved_ownership = self._controller.edits.ownership
         self._refresh_subtitle_qa()
@@ -6604,32 +6592,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.documentOpened.emit(name)
         return True
 
-    def _adopt_v6_state(self, value: dict, *, stated: bool = False) -> tuple[sf.StructuredEnvelope | None, str | None]:
-        """Resolve a v6 file's protection and skeleton against this draft.
-
-        Protection is carried over losslessly (exact index, then a unique hash
-        relocation, then a downgrade to manual). The skeleton is activated only
-        when it re-parses to exactly the stored digests, slot count and columns
-        and both texts are displayable; otherwise it stays rejected with a
-        notice, and the bilingual source and target open as usual.
-        """
+    def _adopt_v6_state(self, value: dict) -> tuple[sf.StructuredEnvelope | None, str | None]:
+        """Restore the structured file only if its skeleton still matches the texts."""
         if not self._payload.get("entity_profiles"):
             # An empty v7 list and an absent key are the same file state; the
             # draft keeps only the non-empty one, so an undo never leaves the
             # document looking edited against a baseline that held [] (the v6
             # protection below is normalized the same way).
             self._payload.pop("entity_profiles", None)
-        protection = restore_paragraph_protection(value.get("paragraph_protection"), value["target"])
-        if stated:
-            self._controller.edits.ownership = open_protection(
-                self._controller.edits.ownership, protection, stated=True,
-            )
-        if "format_envelope" not in value and "paragraph_protection" not in value:
-            return None, None
-        if protection:
-            self._payload["paragraph_protection"] = protection
-        else:
-            self._payload.pop("paragraph_protection", None)
         stored = value.get("format_envelope")
         if stored is None:
             return None, None
@@ -6667,7 +6637,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.documentLeaving.emit()
         self._clear_transient_views()
         self._document_token += 1
-        self._controller.edits.forget_ownership()
         self._active_consistency_preview = None
         self._last_applied_review_segments = ()
         self._last_applied_revision = None
@@ -6703,9 +6672,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._lookup_official_matches = ()
         self._official_collision_extra_queries.clear()
         self._reset_official_collision_state(clear_cache=False, clear_extra=True)
-        if read is not None:
-            self._controller.edits.preload_ownership(*read)
-        self._set_payload(value)
+        self._set_payload(value, read=read)
         # Opening or clearing a document has not moved the caret: cancel the
         # follow timer started by _set_payload so a restored progress.current
         # (or None) is not overwritten by caret offset 0, and update counts now.
@@ -7144,10 +7111,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if error is not None:
             self.status_label.setText(error)
         return text
-
-    @staticmethod
-    def _is_report_file(path: Path) -> bool:
-        return is_report_file(path)
 
     def take_translation(self, segments) -> None:
         """Parts of this source already translated on another page."""

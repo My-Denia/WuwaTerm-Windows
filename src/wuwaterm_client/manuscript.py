@@ -1170,18 +1170,29 @@ def restore_paragraph_protection(entries: Any, target: str) -> list[dict[str, An
     """
     if not entries:
         return []
-    hashes = [paragraph_hash(core) for core in _paragraph_cores(target)]
+    cuts = _paragraph_cuts(target)
+    count = len(cuts) + 1 if cuts or target.strip(_WS_STR) else 0
+    # An unchanged file only needs its protected paragraphs. Search the
+    # remaining paragraphs once, on the first displaced entry.
+    hashes: dict[int, str] = {}
+
+    def digest(index: int) -> str:
+        if index not in hashes:
+            hashes[index] = paragraph_hash(_paragraph(target, cuts, index)["text"])
+        return hashes[index]
+
     positions: dict[str, int] | None = None
     restored: list[dict[str, Any]] = []
     for entry in entries:
         index = entry["target_index"]
-        in_range = index < len(hashes)
-        if in_range and hashes[index] == entry["target_hash"]:
+        in_range = index < count
+        if in_range and digest(index) == entry["target_hash"]:
             restored.append(dict(entry))
             continue
         if positions is None:
             positions = {}
-            for position, value in enumerate(hashes):
+            for position in range(count):
+                value = digest(position)
                 positions[value] = -1 if value in positions else position
         match = positions.get(entry["target_hash"], -1)
         if match >= 0:
@@ -1194,16 +1205,13 @@ def restore_paragraph_protection(entries: Any, target: str) -> list[dict[str, An
     return _normalized_protection(restored)
 
 
-def protected_paragraph_indices(entries: Any, target: str) -> set[int]:
-    """The target paragraphs automatic work must not overwrite."""
-    return {entry["target_index"] for entry in restore_paragraph_protection(entries, target)}
-
-
-def protected_paragraph_ranges(entries: Any, target: str) -> list[tuple[int, int]]:
-    """Where those paragraphs' text is."""
-    paragraphs = _paragraphs(target)
-    return [(paragraphs[i]["core_start"], paragraphs[i]["core_end"])
-            for i in sorted(protected_paragraph_indices(entries, target)) if i < len(paragraphs)]
+def protected_paragraph_ranges(entries: list[dict], target: str) -> list[tuple[int, int]]:
+    """Read only the already resolved target indices, without hashing the file again."""
+    if not entries:
+        return []
+    cuts = _paragraph_cuts(target)
+    paragraphs = (_paragraph(target, cuts, entry["target_index"]) for entry in entries)
+    return [(p["core_start"], p["core_end"]) for p in paragraphs]
 
 
 def is_ambiguous_mention(finding: Any) -> bool:
