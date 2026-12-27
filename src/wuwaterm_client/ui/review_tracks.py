@@ -9,6 +9,7 @@ Splits the inspector's four visual areas out of ``manuscript_view.py``:
 from __future__ import annotations
 
 from collections.abc import Callable, Collection
+from dataclasses import replace
 
 from PySide6.QtCore import QEvent, QSize, Qt, Signal
 from PySide6.QtWidgets import (
@@ -811,13 +812,11 @@ class ConsistencyLqaCard(QFrame):
         layout.addWidget(self.more_label)
         self._action_buttons: list[QPushButton] = []
         self._preview_checkboxes: dict[int, QCheckBox] = {}
-        self._preview_items: tuple[clqa.ConsistencyPreviewItem, ...] = ()
         self._preview_unchecked: set[int] = set()
-        self._preview_rendered_count: int = 0
         self._pending_preview_scroll: int | None = None
         self._preview_interactive: bool = False
         self._on_preview_jump: Callable[[clqa.DocSpan | None, clqa.DocSpan | None], None] | None = None
-        self._active_preview: clqa.ConsistencyPropagationPreview | None = None
+        self.active_preview: clqa.ConsistencyPropagationPreview | None = None
         self._preview_enabled: bool = True
         self._on_preview_apply: Callable[[tuple[int, ...]], None] | None = None
         self._on_preview_recheck: Callable[[], None] | None = None
@@ -886,13 +885,13 @@ class ConsistencyLqaCard(QFrame):
         """Disable rendered unify actions immediately after a draft edit before debounced rescan."""
         for btn in self._action_buttons:
             btn.setEnabled(False)
-        if self._active_preview is not None:
+        if self.active_preview is not None:
             self.mark_preview_stale()
 
     def _sync_visibility(self) -> None:
         visible = (
             self._has_scan_content
-            or self._active_preview is not None
+            or self.active_preview is not None
             or self._review_changed_count > 0
         )
         self.setVisible(visible)
@@ -935,9 +934,7 @@ class ConsistencyLqaCard(QFrame):
 
     def _clear_preview_items(self) -> None:
         self._preview_checkboxes.clear()
-        self._preview_items = ()
         self._preview_unchecked.clear()
-        self._preview_rendered_count = 0
         self._pending_preview_scroll = None
         self._preview_interactive = False
         self._on_preview_jump = None
@@ -966,16 +963,17 @@ class ConsistencyLqaCard(QFrame):
             self._on_preview_jump(source_span, target_span)
 
     def _append_preview_batch(self, limit: int | None = None) -> None:
-        if self._preview_rendered_count >= len(self._preview_items) or self._on_preview_jump is None:
+        if self._on_preview_jump is None or self.active_preview is None:
             return
-        end = min(
-            len(self._preview_items),
-            self._preview_rendered_count + (limit or self._PREVIEW_BATCH_SIZE),
-        )
+        items = self.active_preview.items
+        start = self._preview_items_layout.count()
+        if start >= len(items):
+            return
+        end = start + (limit or self._PREVIEW_BATCH_SIZE)
         interactive = self._preview_interactive
         self.preview_items_host.setUpdatesEnabled(False)
         try:
-            for item in self._preview_items[self._preview_rendered_count:end]:
+            for item in items[start:end]:
                 seg_idx = item.patch.segment_index
                 row_card = QFrame(self.preview_items_host)
                 row_card.setObjectName("consistencyPreviewItem")
@@ -1034,7 +1032,6 @@ class ConsistencyLqaCard(QFrame):
                     row_layout.addWidget(ctx_label)
 
                 self._preview_items_layout.addWidget(row_card)
-            self._preview_rendered_count = end
         finally:
             self.preview_items_host.setUpdatesEnabled(True)
 
@@ -1046,8 +1043,6 @@ class ConsistencyLqaCard(QFrame):
         self.preview_scroll.verticalScrollBar().setValue(min(pos, maximum))
 
     def _on_preview_scrolled(self, value: int) -> None:
-        if self._preview_rendered_count >= len(self._preview_items):
-            return
         bar = self.preview_scroll.verticalScrollBar()
         if bar.maximum() > 0 and bar.maximum() - value <= 120:
             self._append_preview_batch()
@@ -1081,10 +1076,12 @@ class ConsistencyLqaCard(QFrame):
         )
 
     def selected_preview_segments(self) -> tuple[int, ...]:
+        if self.active_preview is None:
+            return ()
         return tuple(
             sorted(
                 item.patch.segment_index
-                for item in self._preview_items
+                for item in self.active_preview.items
                 if item.patch.segment_index not in self._preview_unchecked
             )
         )
@@ -1093,10 +1090,10 @@ class ConsistencyLqaCard(QFrame):
         return frozenset(self._preview_unchecked)
 
     def _set_all_preview_checked(self, checked: bool) -> None:
-        if checked:
+        if checked or self.active_preview is None:
             self._preview_unchecked.clear()
         else:
-            self._preview_unchecked = {item.patch.segment_index for item in self._preview_items}
+            self._preview_unchecked = {item.patch.segment_index for item in self.active_preview.items}
         for box in self._preview_checkboxes.values():
             box.blockSignals(True)
             box.setChecked(checked)
@@ -1104,10 +1101,10 @@ class ConsistencyLqaCard(QFrame):
         self._update_preview_selection_state()
 
     def _update_preview_selection_state(self) -> None:
-        preview = self._active_preview
+        preview = self.active_preview
         if preview is None:
             return
-        selected_count = len(self.selected_preview_segments())
+        selected_count = len(preview.items) - len(self._preview_unchecked)
         applicable = len(preview.items)
         skipped_count = len(preview.skipped_segments)
         summary = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_SUMMARY.format(
@@ -1135,23 +1132,9 @@ class ConsistencyLqaCard(QFrame):
         self.preview_apply_button.setEnabled(can_apply)
 
     def mark_preview_stale(self, message: str | None = None) -> None:
-        if self._active_preview is None:
+        if self.active_preview is None:
             return
-        preview = self._active_preview
-        self._active_preview = clqa.ConsistencyPropagationPreview(
-            request=preview.request,
-            source_label=preview.source_label,
-            target_label=preview.target_label,
-            snapshot=preview.snapshot,
-            items=preview.items,
-            skipped_segments=preview.skipped_segments,
-            already_matching_count=preview.already_matching_count,
-            truncated=preview.truncated,
-            official_collision=preview.official_collision,
-            collision_state=preview.collision_state,
-            stale=True,
-            entry_id=preview.entry_id,
-        )
+        self.active_preview = replace(self.active_preview, stale=True)
         self.preview_notice.setText(message or strings.MANUSCRIPT_CONSISTENCY_PREVIEW_STALE)
         self.preview_notice.show()
         self._preview_interactive = False
@@ -1162,7 +1145,7 @@ class ConsistencyLqaCard(QFrame):
         self.preview_select_none_button.setEnabled(False)
 
     def clear_preview(self) -> None:
-        self._active_preview = None
+        self.active_preview = None
         self._on_preview_apply = None
         self._on_preview_recheck = None
         self._on_preview_cancel = None
@@ -1195,7 +1178,7 @@ class ConsistencyLqaCard(QFrame):
         unchecked_segments: Collection[int] = (),
         notice_override: str = "",
     ) -> None:
-        prev_preview = self._active_preview
+        prev_preview = self.active_preview
         same_target = prev_preview is not None and (
             preview.request.kind,
             preview.request.source,
@@ -1209,16 +1192,17 @@ class ConsistencyLqaCard(QFrame):
             prev_preview.target_label,
             prev_preview.entry_id,
         )
+        prev_rendered = self._preview_items_layout.count() if same_target else 0
+        # The unseen tail has no widgets. Updating it cannot invalidate
+        # the existing rows, their selection or the current scroll position.
         same_items = (
-            same_target
-            and preview.items == self._preview_items
-            and (bool(preview.items) == bool(self._preview_rendered_count))
+            same_target and (prev_rendered or not preview.items)
+            and preview.items[:prev_rendered] == prev_preview.items[:prev_rendered]
         )
-        prev_rendered = self._preview_rendered_count if same_target else 0
         prev_scroll = self.preview_scroll.verticalScrollBar().value() if same_target else 0
         if not same_items:
             self._clear_preview_items()
-        self._active_preview = preview
+        self.active_preview = preview
         self._preview_enabled = enabled
         self._on_preview_apply = on_apply
         self._on_preview_recheck = on_recheck
@@ -1278,7 +1262,6 @@ class ConsistencyLqaCard(QFrame):
         self.preview_official_guide_button.setEnabled(show_official_guide)
 
         valid_indices = {item.patch.segment_index for item in preview.items}
-        self._preview_items = preview.items
         self._preview_unchecked = set(unchecked_segments) & valid_indices
         self._preview_interactive = (
             enabled
