@@ -1133,22 +1133,23 @@ def test_alignments_with_surrounding_whitespace_reach_the_segment_term_requests(
     asyncio.run(scenario())
 
 
-def test_alignment_spans_are_clipped_to_the_core_or_left_out(qapp) -> None:
-    view = make_view(Server(), ALIGNED_SOURCE, ALIGNED_TARGET)
+def test_alignment_spans_are_clipped_to_the_core_or_left_out() -> None:
+    from wuwaterm_client.segment_records import alignment_list
+
     first, second = ((2, 1202), (1, 1201)), ((1204, 2404), (1203, 2403))
     # Crossing the core boundary: the part inside each core is kept.
-    view._payload["alignments"] = [{"source": _span(ALIGNED_SOURCE, 1000, 1500),
+    rows = [{"source": _span(ALIGNED_SOURCE, 1000, 1500),
                                     "target": _span(ALIGNED_TARGET, 1100, 1300)}]
-    assert view._controller.alignments_for(*first) == [{"source": _span(ALIGNED_SOURCE[2:1202], 998, 1200),
+    assert alignment_list(rows, ALIGNED_SOURCE, ALIGNED_TARGET, *first) == [{"source": _span(ALIGNED_SOURCE[2:1202], 998, 1200),
                                              "target": _span(ALIGNED_TARGET[1:1201], 1099, 1200)}]
-    assert view._controller.alignments_for(*second) == [{"source": _span(ALIGNED_SOURCE[1204:2404], 0, 296),
+    assert alignment_list(rows, ALIGNED_SOURCE, ALIGNED_TARGET, *second) == [{"source": _span(ALIGNED_SOURCE[1204:2404], 0, 296),
                                               "target": _span(ALIGNED_TARGET[1203:2403], 0, 97)}]
     # Entirely outside one side's core: the whole alignment is left out there.
-    view._payload["alignments"] = [{"source": _span(ALIGNED_SOURCE, 1300, 1400),
+    rows = [{"source": _span(ALIGNED_SOURCE, 1300, 1400),
                                     "target": _span(ALIGNED_TARGET, 100, 200)},
                                    {"source": _span(ALIGNED_SOURCE, 1500, 1600), "target": None}]
-    assert view._controller.alignments_for(*first) == []
-    assert view._controller.alignments_for(*second) == [{"source": _span(ALIGNED_SOURCE[1204:2404], 296, 396),
+    assert alignment_list(rows, ALIGNED_SOURCE, ALIGNED_TARGET, *first) == []
+    assert alignment_list(rows, ALIGNED_SOURCE, ALIGNED_TARGET, *second) == [{"source": _span(ALIGNED_SOURCE[1204:2404], 296, 396),
                                               "target": None}]
 
 

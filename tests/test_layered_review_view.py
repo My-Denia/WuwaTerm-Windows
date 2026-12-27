@@ -228,6 +228,10 @@ def test_layer_two_folds_low_confidence_and_leaves_out_what_layer_one_shows(qapp
         assert [i.issue["confidence"] for i in view._issue_rows] == ["medium", "low"]
         assert view.low_toggle.text() == strings.MANUSCRIPT_L2_LOW_HIDE.format(count=1)
         assert view.l2_note.isHidden()
+        # An obsolete structure view cannot suppress a finding while pairing is pending.
+        view._controller.alignment.invalidate()
+        assert view._controller.reviews.visible_issues()[1] == 0
+        assert view._controller.cached_pairs() is None
         # Nothing was decided or saved by leaving an issue out.
         assert view._payload.get("semantic_decisions", []) == []
         assert not view.document_dirty or view._payload["semantic_history"]
