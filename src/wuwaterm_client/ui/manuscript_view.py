@@ -465,6 +465,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """
         for editor in (self.source_edit, self.target_edit):
             editor.filesDropped.connect(self._files_dropped)
+            editor.selectionMenu.connect(self._pair_menu)
             editor.focused.connect(lambda e=editor: setattr(self, "_last_side", e.side))
             editor.promoteRequested.connect(lambda e=editor: self._promote_from_editor(e.side))
             editor.lookupRequested.connect(
@@ -2469,7 +2470,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         doc = self._controller.edits.ownership
         if doc is self._saved_ownership:
             return False
-        if self._saved_ownership is not None and doc.inferred != self._saved_ownership.inferred:
+        if self._saved_ownership is not None and (
+            doc.inferred != self._saved_ownership.inferred or doc.src != self._saved_ownership.src
+        ):
             return True
         saved = self._saved_payload.get("paragraph_protection") or []
         if paragraph_protection_of(doc, self._protecting()) == saved:
@@ -3762,6 +3765,30 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self.inspector.isHidden():
             self.set_inspector_visible(True)
         self._controller.reviews.start_review()
+
+    def _pair_menu(self, menu) -> None:
+        if self._busy() or self._protecting():
+            return
+        spans = []
+        for editor in (self.source_edit, self.target_edit):
+            cursor = editor.textCursor()
+            if not cursor.hasSelection() or editor._ime_active:
+                return
+            spans.append((editor.raw_offset_at_position(cursor.selectionStart()),
+                          editor.raw_offset_at_position(cursor.selectionEnd())))
+        edits = self._controller.edits
+        shown = edits.ownership
+        paired = edits.pair_selection(*spans)
+        if paired is None:
+            return
+
+        def confirm() -> None:
+            if edits.ownership is shown and not self._busy() and self._input_ready():
+                edits.answer(paired)
+                self._finish(EditOutcome(committed=True, review_inputs_changed=True), editors=False)
+                self.status_label.setText("已将两侧选区配对，可撤销。")
+
+        menu.addAction("将两侧选区配对").triggered.connect(confirm)
 
     def _use_auto_alignment(self) -> None:
         if self._payload["alignments"] is None or not self._input_ready():
