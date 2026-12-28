@@ -382,8 +382,7 @@ def collect_session_official_terms(
     *,
     reports: Sequence[Mapping[str, Any]] | None = None,
     segments: Sequence[Mapping[str, Any]] | None = None,
-    document_prompt_ref: Any = None,
-    segment_prompt_refs: Mapping[str, Any] | None = None,
+    prompt_records: Iterable[Any] = (),
     lookup_matches: Iterable[Any] | None = None,
     extra_terms: Iterable[KnownOfficialTerm | Mapping[str, Any]] | None = None,
 ) -> OfficialTermIndex:
@@ -419,8 +418,8 @@ def collect_session_official_terms(
                 if isinstance(cand, Mapping):
                     collected.append(KnownOfficialTerm(zh=str(cand.get("zh") or ""), en=str(cand.get("en") or "")))
 
-    def _push_ref(record: Any) -> None:
-        refs = _attr_or_key(record, "references") if record is not None else None
+    for record in prompt_records:
+        refs = _attr_or_key(record, "references")
         for item in (_attr_or_key(refs, "items") or () if refs is not None else ()):
             if str(_attr_or_key(item, "kind", "") or "") not in ("locked_term", "dictionary_reference"):
                 continue
@@ -432,9 +431,6 @@ def collect_session_official_terms(
                 d = "en" if (zh and k == _collision_key(zh)) else "zh" if (en and k == _collision_key(en)) else ("en" if _has_han(src) else "zh")
             collected.append(KnownOfficialTerm(zh=zh, en=en, source=src, direction=d))
 
-    _push_ref(document_prompt_ref)
-    for key in sorted(segment_prompt_refs or ()):
-        _push_ref(segment_prompt_refs[key])  # type: ignore[index]
     for match in lookup_matches or ():
         zh, en = str(_attr_or_key(match, "zh", "") or ""), str(_attr_or_key(match, "en", "") or "")
         if zh or en:

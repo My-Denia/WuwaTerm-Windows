@@ -112,8 +112,7 @@ class Translation:
     count: int = 0
     scope: list[tuple[int, int]] = field(default_factory=list)
     units: dict[int, dict] = field(default_factory=dict)
-    references: list[knowledge.PromptReferences] = field(default_factory=list)
-    kind: str = ""
+    deliveries: list[knowledge.PromptReferenceRecord] = field(default_factory=list)
     request_id: str | None = None
     # The request identity the pending source pieces carry.
     mark: int | None = None
@@ -123,7 +122,6 @@ class Translation:
     # For a selection the live ticket can authorize a shift to a newer revision.
     replace_revision: object | None = None
     staged: Document | None = None
-    staged_refs: list[knowledge.PromptReferenceRecord] = field(default_factory=list)
     revision: int = 0
     authorized: bool = False
     memory: bool = False
@@ -273,9 +271,8 @@ class TranslationRunner:
                 entry_kind="translation", translation_kind=kind, references=refs, request_id=run.request_id,
                 source_text=doc.source[slice(*found["source"])], target_text=doc.target[slice(*found["target"])],
             )
-            if run.staged:
-                run.staged_refs.append(record)
-            else:
+            run.deliveries.append(record)
+            if run.staged is None:
                 self._record_prompt_references(record)
 
     def _termbase_entries(self) -> list[Mapping[str, Any]]:
@@ -714,7 +711,12 @@ class TranslationRunner:
             raise ClientError("destination_changed")
         if not self._destination_current(run):
             raise ClientError("destination_changed")
-        run.target = self._edits.payload["target"]
+        current = self._edits.payload["target"]
+        if run.target != current:
+            # A manual change leaves per-unit evidence available (and marked
+            # stale), but the machine no longer supplied this entire target.
+            run.deliveries.clear()
+        run.target = current
 
     def _done_rows(self, run: Translation) -> list[dict]:
         """What is already translated, in editor offsets."""
@@ -957,9 +959,8 @@ class TranslationRunner:
             raise ClientError("write_rejected")
         if run.staged is not None:
             run.staged = None
-            for record in run.staged_refs:
+            for record in run.deliveries:
                 self._record_prompt_references(record)
-            run.staged_refs.clear()
         return target, *landed.source
 
     @staticmethod
@@ -1041,14 +1042,11 @@ class TranslationRunner:
                 if run.undo_serial is not None:
                     run.serials.add(run.undo_serial)
                 run.target = target
+                if self._include_prompt_references() and (refs or item["kind"] in ("exact", "fuzzy", "noop", "tm")):
+                    self._record_segment(run, live_a, item["kind"], refs)
             run.revision = self._edits.document_revision
             run.units.pop(item["start"])
             run.done += 1
-            if refs:
-                run.references.append(refs)
-                if len(run.scope) > 1 or run.count > 1 or run.segment is not None:
-                    self._record_segment(run, live_a, item["kind"], refs)
-            run.kind = item["kind"]
             return (
                 target_edited
                 or (changed and not run.rescoped)
@@ -1168,26 +1166,23 @@ class TranslationRunner:
             return
         self.translate_task = self.translate_run = None
         self.translate_state = TRANSLATION_IDLE
-        if (
-            run.done
-            and not blank(self._edits.payload["source"])
-            and self._include_prompt_references()
-            and len(run.scope) == 1
-            and run.segment is None
-        ):
-            self._record_prompt_references(
-                knowledge.PromptReferenceRecord(
-                    scope="document",
-                    segment_index=None,
-                    entry_kind="translation",
-                    translation_kind=run.kind,
-                    references=knowledge.merge_prompt_references(run.references) if run.references else None,
-                    request_id=run.request_id,
-                    source_text=self._edits.payload["source"],
-                    target_text=self._edits.payload["target"],
-                    document_revision=self._edits.document_revision,
-                )
-            )
+        # One pending range might be the very last gap of a much larger
+        # document. Only a run covering every current delivery has a summary.
+        doc = self._edits.ownership
+        records = run.deliveries
+        if (records and run.segment is None and self._include_prompt_references()
+                and len(records) == doc.info["count"] and not doc.info["pending"]
+                and doc.target == run.target and doc.source == run.source
+                and doc.snapshot.receipts() == [r.receipt for r in records]):
+            refs = [r.references for r in records if r.references is not None]
+            summary = knowledge.merge_prompt_references(refs) if len(refs) > 1 else next(iter(refs), None)
+            self._record_prompt_references(replace(
+                records[-1], scope="document", segment_index=None,
+                receipt=records[0].receipt if len(records) == 1 else None,
+                references=summary,
+                source_text=doc.source, target_text=doc.target,
+                document_revision=self._edits.document_revision,
+            ))
         await self._wait_for_composition()
         if run.generation != self.translate_generation:
             return

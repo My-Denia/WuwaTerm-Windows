@@ -389,9 +389,6 @@ class DocumentEditStore:
             self._memory = self.ownership.revision, self.ownership.query("memory")
         return self._memory[1]
 
-    def current_receipts(self):
-        return (r["receipt"] for r in self.memory_units() if r["receipt"])
-
     def replaceable_target(self, pair: SegmentPair) -> tuple[int, int] | tuple[()] | None:
         if not isinstance(pair, MemoryPair) or pair.revision is not self.ownership.revision:
             return None

@@ -2891,7 +2891,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._caret_timer.start()
         if self.tm_panel.summary:
             self.tm_panel.clear_reuse()
-        self._render_prompt_references()
+        if not self._translating():
+            self._render_prompt_references()
+        elif self.prompt_references_panel.record:
+            self.prompt_references_panel.set_stale(True)
 
     def _apply_target(self, document: Document, edits: list, *, join: int | None = None) -> None:
         value = self._draft_snapshot()
@@ -3708,9 +3711,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         return clqa.collect_session_official_terms(
             reports=reports,
             segments=self._payload.get("segments"),
-            document_prompt_ref=self._document_prompt_ref,
-            segment_prompt_refs=({key: self._segment_prompt_refs[key] for key in self._controller.edits.current_receipts()
-                                  if key in self._segment_prompt_refs} if self._segment_prompt_refs else None),
+            prompt_records=(
+                self._segment_prompt_refs[key] for key in self._controller.edits.ownership.snapshot.receipts()
+                if key in self._segment_prompt_refs
+            ) if self._segment_prompt_refs else (),
             lookup_matches=self._lookup_official_matches,
             extra_terms=extra_terms,
         )
@@ -4335,13 +4339,18 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         else:
             self._document_prompt_ref = record
             self._prompt_ref_scope = "document"
-        self._render_prompt_references()
-        if hasattr(self, "my_terms"):
+        # Several units can land in one response. The scheduled editor refresh
+        # already follows the caret and rebuilds the current terminology once.
+        if not self._derived_timer.isActive():
             self._refresh_my_terms()
+        if record.scope == "document" or not self._caret_timer.isActive():
+            self._render_prompt_references()
 
     def _clear_prompt_references(self) -> None:
         self._document_prompt_ref = None
         self._segment_prompt_refs.clear()
+        if run := self._controller.translator.translate_run:
+            run.deliveries.clear()
         self._prompt_ref_scope = "document"
         if hasattr(self, "prompt_references_panel"):
             self.prompt_references_panel.set_scope_options(
@@ -4361,6 +4370,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             active = self._active_segment_context()
         seg_record = self._active_reference(active)
         doc_record = self._document_prompt_ref
+        single = bool(seg_record and doc_record and seg_record.receipt == doc_record.receipt
+                      and self._controller.edits.ownership.info["count"] == 1)
+        if single:
+            seg_record = None  # One delivery needs no whole/segment switch.
 
         if self._prompt_ref_scope == "segment" and seg_record is not None:
             chosen = seg_record
@@ -4389,7 +4402,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             stale = chosen.is_stale(
                 source_text=self._payload["source"],
                 target_text=self._payload["target"],
-                document_revision=self._controller.edits.document_revision,
+                document_revision=None if single else self._controller.edits.document_revision,
             )
         self.prompt_references_panel.set_record(chosen, stale=stale)
 
@@ -4580,10 +4593,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 seen.add(key)
                 references.append(key)
 
-        whole = self._document_prompt_ref
-        for record in (self._active_reference(active), whole if whole and whole.source_text == active.source else None):
-            if record is None or record.references is None:
-                continue
+        record = self._active_reference(active)
+        if record and record.references:
             for item in record.references.items:
                 if item.kind != "memory_reference":
                     offer(item.source, item.en if active.direction == "en" else item.zh)
