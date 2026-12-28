@@ -62,7 +62,7 @@ change that makes a record pending (a source edit, a new direction) leaves its
 choices unconfirmed, and the re-check realigns them by step 7: a kept choice
 becomes confirmed.
 
-Order of use: ``apply_edit`` for every replacement the editor performed, then
+Order of use: ``apply_edits`` once per edited side, then
 ``normalize`` against the current pairing before planning, display or save.
 The planner and the request functions expect normalized parts: one record per
 pair, in order.
@@ -71,7 +71,7 @@ pair, in order.
 from __future__ import annotations
 
 import bisect
-from collections import Counter, deque
+from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
@@ -80,12 +80,12 @@ import re
 from typing import Any, NamedTuple
 
 from . import manuscript, strings
+from .document.ownership import Document, review_map, review_positions
 from .manuscript import (ALIGNMENT_AUTOMATIC, MAX_CORE_SCALARS, MAX_SEGMENT_CHOICE_HISTORY, MAX_SEGMENTS,
                          MAX_V4_CHOICES, REVIEW_FEATURE_VALUES, SEGMENTATION_VERSION, WorkfileError,
                          is_ambiguous_mention, record_features)
-from .segmentation import STATUS_READY, _sentence_pieces, pair_is_sendable
+from .segmentation import STATUS_READY, pair_is_sendable
 from . import semantic_session as sessions
-from .semantic_session import _shift
 
 RULE_VERSION = "review-v2"
 TERM_PAIR_RULE = "review.term_pair"
@@ -150,47 +150,42 @@ def content_hash(core: str) -> str:
     return hashlib.sha256(core.encode("utf-8")).hexdigest()
 
 
-def alignment_list(alignments: Sequence[Mapping] | None, source: str, target: str,
-                   source_core: tuple[int, int], target_core: tuple[int, int]) -> list | None:
-    """The ``alignments`` a segment request sends for these cores; ``None`` (omit it,
-    automatic) when the manuscript's alignments are ``None``. Each alignment is
-    intersected with the cores and rebased to them, its text is the core slice,
-    and one whose source, or non-null target, misses its core is left out. An
-    explicit list, even ``[]``, never becomes automatic."""
-    if alignments is None:
+def request_rows(links, source: str, target: str) -> list | None:
+    """Read exactly the local spans supplied by the native review partition."""
+    if links is None:
         return None
-
-    def clip(span: Mapping, core: tuple[int, int], text: str) -> dict | None:
-        start, end = max(span["start"], core[0]), min(span["end"], core[1])
-        if start >= end:
-            return None
-        return {"start": start - core[0], "end": end - core[0], "text": text[start:end]}
-
-    out = []
-    for item in alignments:
-        clipped_source = clip(item["source"], source_core, source)
-        clipped_target = None if item["target"] is None else clip(item["target"], target_core, target)
-        if clipped_source is None or (item["target"] is not None and clipped_target is None):
-            continue
-        if len(out) == 64:
-            raise ValueError("review window exceeds the alignment limit")
-        out.append({"source": clipped_source, "target": clipped_target})
-    return out
+    return [{"source": {"start": a, "end": b, "text": source[a:b]},
+             "target": {"start": x, "end": y, "text": target[x:y]}} for a, b, x, y in links]
 
 
-def _overlap(a: int, b: int, c: int, d: int) -> int:
-    """Shared scalars of the spans ``[a, b)`` and ``[c, d)``; 0 when disjoint."""
-    return max(0, min(b, d) - max(a, c))
+def _rows(payload: Mapping, index: int, core: tuple) -> list | None:
+    (a, b), (c, d) = core
+    source, target = payload["source"], payload["target"]
+    if "review_windows" in payload:
+        windows = payload["review_windows"]
+    else:
+        # A standalone v3 file has no live editor. Resolve explicit links
+        # with the same document as the workbench, never by row number.
+        listed = payload["alignments"]
+        if not listed or (a == c == 0 and b == len(source) and d == len(target)):
+            return listed
+        from .segmentation import SEGMENT_LIMIT
+        doc = Document.reopen(source, target, listed)
+        review = doc.query("review", limit=SEGMENT_LIMIT, merge=True)
+        p = review["pairs"][index]
+        if core != tuple((p[key]["core_start"], p[key]["core_end"]) for key in ("source", "target")):
+            raise ValueError("review window is no longer current")
+        windows = review["windows"]
+    if windows is None:
+        return None
+    return request_rows(windows[index], source[a:b], target[c:d])
 
 
 def _digest(items: list) -> str:
     return content_hash(json.dumps(items, ensure_ascii=False, separators=(",", ":")))
 
 
-def alignment_input(alignments: Sequence[Mapping] | None, source: str, target: str,
-                    source_core: tuple[int, int], target_core: tuple[int, int]) -> str:
-    """``"automatic"``, or the SHA-256 of the minified ``alignment_list``."""
-    items = alignment_list(alignments, source, target, source_core, target_core)
+def alignment_input(items: list | None) -> str:
     return ALIGNMENT_AUTOMATIC if items is None else _digest(items)
 
 
@@ -199,7 +194,7 @@ def _cores(record: Mapping) -> tuple[tuple[int, int], tuple[int, int]]:
 
 
 def _input_now(record: Mapping, payload: Mapping) -> str:
-    return alignment_input(payload["alignments"], payload["source"], payload["target"], *_cores(record))
+    return alignment_input(_rows(payload, record["index"], _cores(record)))
 
 
 # ---- basis (SPEC "Terms") ----
@@ -467,7 +462,7 @@ class RecordViews:
 
     def get(self, record: Mapping, payload: Mapping[str, Any], basis: Mapping | None,
             features: Sequence[str] | None = ()) -> RecordView:
-        key = (payload["source"], payload["target"], payload["alignments"], payload["direction"], basis,
+        key = (payload["source"], payload["target"], payload.get("review_windows", payload["alignments"]), payload["direction"], basis,
                None if features is None else tuple(features), payload.get("review_features"))
         if (self._key is None or any(a is not b for a, b in zip(self._key[:5], key[:5]))
                 or self._key[3] != key[3] or self._key[5:] != key[5:]):
@@ -533,11 +528,10 @@ def next_index(payload: Mapping[str, Any], pairs: Sequence, basis: Mapping | Non
     return plan.order[0] if plan.order else None
 
 
-def pair_key(pair: Any, source: str, target: str) -> tuple:
-    """Occurrence and text version, distinguishing identical paragraphs."""
+def pair_cores(pair: Any, source: str, target: str) -> tuple[str, str]:
     a, b = pair.source.core_start, pair.source.core_end
     c, d = pair.target.core_start, pair.target.core_end
-    return a, b, c, d, source[a:b], target[c:d]
+    return source[a:b], target[c:d]
 
 
 @dataclass(frozen=True)
@@ -548,41 +542,40 @@ class NextReview:
 
 
 def next_review(payload: Mapping[str, Any], pairs: Sequence, term_basis: Mapping | None,
-                session: sessions.Session, semantic_basis: sessions.Basis, *, terms: bool,
-                attempted: Collection[tuple] = (), views: RecordViews | None = None,
+                session: sessions.Session, *, semantic: bool, terms: bool,
+                skip: Collection[int] = (), views: RecordViews | None = None,
                 features: Sequence[str] | None = ()) -> NextReview | None:
     """Combine term and semantic work, giving the first term-basis probe priority."""
     source, target = payload["source"], payload["target"]
-    skip = {i for i, pair in enumerate(pairs) if pair_key(pair, source, target) in attempted}
     views = views if views is not None else RecordViews()
     plan = term_plan(payload, pairs, term_basis, skip, views, features) if terms else None
     term = plan.order[0] if plan and plan.order else None
-    if plan is not None and plan.probe is not None:
+    reviewed = session.reviewed(pairs, source, target) if semantic else set()
+
+    def semantic_due(i, pair):
+        return (semantic and i not in skip and pair.status == STATUS_READY
+                and i not in reviewed and not session.screened_clean(pair))
+
+    if session.targets:
+        priority = min((
+            (session.targets[i].priority if i in session.targets else 999, i)
+            for i, pair in enumerate(pairs)
+            if semantic_due(i, pair)
+        ), default=None)
+        if priority is None:
+            return NextReview(term, True, False) if term is not None else None
+        index = priority[1]
+    elif plan is not None and plan.probe is not None:
         index = plan.probe
     else:
-        semantic = next((i for i, pair in enumerate(pairs) if i not in skip and pair.status == STATUS_READY
-                         and semantic_basis.needs(session.result_for(pair, source, target))), None)
-        indexes = [i for i in (term, semantic) if i is not None]
-        if not indexes:
+        first = next((i for i, pair in enumerate(pairs) if semantic_due(i, pair)), None)
+        index = min((i for i in (term, first) if i is not None), default=None)
+        if index is None:
             return None
-        index = min(indexes)
     need_term = terms and (term_basis is None or views.get(
         parts_of(payload).segments[index], payload, term_basis, features).needs_check)
-    need_semantic = semantic_basis.needs(session.result_for(pairs[index], source, target))
+    need_semantic = semantic_due(index, pairs[index])
     return NextReview(index, need_term, need_semantic)
-
-
-def review_status(pair: Any, term: str, payload: Mapping[str, Any], session: sessions.Session,
-                  semantic_basis: sessions.Basis, failure: str | None) -> str:
-    """Combine term, semantic and failure state for one segment."""
-    if pair.status != STATUS_READY:
-        return pair.status
-    result = session.result_for(pair, payload["source"], payload["target"])
-    if term == "current" and not semantic_basis.needs(result):
-        return "reviewed"
-    if failure is not None:
-        return failure
-    return term if term in ("saved", "stale", "failed") else "pending"
 
 
 def choice_reconfirmable(record: Mapping, choice: Mapping, basis: Mapping | None) -> bool:
@@ -627,14 +620,14 @@ def plan_request(payload: Mapping[str, Any], index: int, basis: Mapping | None, 
     record = parts_of(payload).segments[index]
     (a, b), (c, d) = _cores(record)
     source_core, target_core = payload["source"][a:b], payload["target"][c:d]
-    items = alignment_list(payload["alignments"], payload["source"], payload["target"], (a, b), (c, d))
+    items = _rows(payload, index, ((a, b), (c, d)))
     source_hash = content_hash(source_core)
     carry = (allow_resolutions and basis is not None and record["status"] != "pending"
              and record["source_hash"] == source_hash and record["direction"] == payload["direction"]
              and same_basis(record["basis"], basis))
     resolutions = resolutions_for(record) if carry else []
     return Request(index=index, source=source_core, target=target_core, direction=payload["direction"],
-                   alignments=items, alignment_input=ALIGNMENT_AUTOMATIC if items is None else _digest(items),
+                   alignments=items, alignment_input=alignment_input(items),
                    resolutions=resolutions,
                    resolution_context=resolution_context(source_hash, basis) if resolutions else None,
                    realign=not carry, features=review_feature_set(features))
@@ -753,48 +746,43 @@ def _pending(record: Mapping, choices: list, *, target_only: bool = False, **cha
     return out
 
 
-def apply_edit(parts: Parts, before: str, side: str, start: int, old_end: int, new_len: int) -> Parts:
-    """One replacement the editor performed, as ``Session.apply_edit`` receives it;
-    ``before`` is that side's text before the edit.
-
-    Records the edit does not touch shift (``semantic_session._shift``). A
-    record whose core it hits becomes pending and covers the edited range;
-    its index leaves ``progress.completed``. On the target side its choices keep
-    their confirmed values (see the module docstring); on the source side they
-    become unconfirmed.
-    On the source side, a choice whose span the edit overlaps moves to the
-    history with the pre-edit core's hash, and the others keep their place.
-    The ranges are provisional until ``normalize``."""
-    new_end = start + new_len
-    delta = new_end - old_end
-    first, last = ("source_start", "source_end") if side == "source" else ("target_start", "target_end")
-    segments, moved, hit_indexes = [], [], set()
+def apply_edits(parts: Parts, before: str, side: str, edits: Sequence[tuple[int, int, int]]) -> Parts:
+    """Edits share original coordinates. Keep untouched choices even when
+    another part of their segment must be checked again. History always
+    refers to the original source, never a partially edited intermediate."""
+    first, last = side + "_start", side + "_end"
+    ranges = [(r[first], r[last]) for r in parts.segments]
+    if side == "source":
+        for record in parts.segments:
+            a = record[first]
+            ranges.extend((a + start, a + end) for start, end in map(_place, record["choices"]))
+    positions = review_positions(edits, ranges)
+    offset = len(parts.segments)
+    segments, moved, touched = [], [], set()
     for index, record in enumerate(parts.segments):
-        a, b = record[first], record[last]
-        na, nb, hit = _shift(a, b, start, old_end, new_end)
+        a, b, hit = positions[index]
+        first_choice = offset
+        offset += len(record["choices"])
         if not hit:
-            segments.append(record if (na, nb) == (a, b) else {**record, first: na, last: nb})
+            segments.append(record if (a, b) == ranges[index] else {**record, first: a, last: b})
             continue
-        hit_indexes.add(index)
-        na, nb = min(a, start), max(b, old_end) + delta
-        choices = []
-        for choice in record["choices"]:
-            if side == "source":
-                span = choice["source_span"]
-                cs, ce, overlapped = _shift(a + span["start"], a + span["end"], start, old_end, new_end)
-                if overlapped:
-                    moved.append(_history_entry(choice, content_hash(before[a:b])))
-                    continue
-                if (cs - na, ce - na) != (span["start"], span["end"]):
-                    choice = {**choice, "source_span": {"start": cs - na, "end": ce - na, "text": span["text"]}}
-            choices.append(choice)
-        segments.append(_pending(record, choices, target_only=side == "target", **{first: na, last: nb}))
-    if not hit_indexes:
-        return parts._replace(segments=segments)
-    completed = [i for i in parts.progress["completed"] if i not in hit_indexes]
-    progress = parts.progress if len(completed) == len(parts.progress["completed"]) else {
-        "current": parts.progress["current"], "completed": completed}
-    return Parts(segments, [*parts.history, *moved] if moved else parts.history, progress)
+        touched.add(index)
+        choices = record["choices"]
+        if side == "source":
+            choices = []
+            original = None
+            for i, choice in enumerate(record["choices"], first_choice):
+                start, end, lost = positions[i]
+                if lost:
+                    original = original or content_hash(before[record[first]:record[last]])
+                    moved.append(_history_entry(choice, original))
+                else:
+                    choices.append({**choice, "source_span": {**choice["source_span"],
+                                                              "start": start - a, "end": end - a}})
+        segments.append(_pending(record, choices, target_only=side == "target", **{first: a, last: b}))
+    completed = [i for i in parts.progress["completed"] if i not in touched]
+    progress = parts.progress if completed == parts.progress["completed"] else {**parts.progress, "completed": completed}
+    return Parts(_shared(parts.segments, segments), [*parts.history, *moved] if moved else parts.history, progress)
 
 
 # ---- normalization (SPEC "Writing", "Runtime" step 2) ----
@@ -826,19 +814,16 @@ def _new_record(index: int, core: tuple, hashes: tuple[str, str], version: str =
 
 
 def normalize(payload: Mapping[str, Any], pairs: Sequence, basis: Mapping | None = None, *,
-              check_limits: bool = True, version: str = SEGMENTATION_VERSION) -> Parts:
+              check_limits: bool = True, version: str = SEGMENTATION_VERSION, reopening: bool = True) -> Parts:
     """The parts mapped to ``pairs``, the current pairing of the payload, and
     labelled ``version`` (``segmentation-v1``, or ``segmentation-v1-gaps`` when
     explicit alignments leave text uncovered: v5 SPEC "Gap-tolerant segment
     records"). The label says how the ranges were cut; it never decides reuse.
 
-    In long mode there is one record per pair, in order. Records map by position
-    when the counts and all core ranges are equal; otherwise matching runs in
-    three passes (see ``rank`` in the body): (1) exact source occurrence
-    (``source_start``, ``source_end``, ``source_hash``), (2) globally best-ranked
-    ``(old, pair)`` pairs with both hashes equal (kept), and (3) globally
-    best-ranked pairs with only the source hash equal (choices kept unconfirmed,
-    no result); every other pair gets a new pending record. Then:
+    The native document associates surviving source occurrences with their
+    review windows. A shifted source in a saved file can be recovered by its
+    fingerprint only when unique in both versions. This locates work but does
+    not certify it. In particular,
     a changed core, a changed direction or a pair that is not ready makes a
     record pending; a changed alignment input, or a basis that differs from
     ``basis`` when one is given, makes a done record stale. A choice that no
@@ -861,59 +846,12 @@ def normalize(payload: Mapping[str, Any], pairs: Sequence, basis: Mapping | None
     old = parts.segments
     cores = [((p.source.core_start, p.source.core_end), (p.target.core_start, p.target.core_end)) for p in pairs]
     hashes = [(content_hash(source[a:b]), content_hash(target[c:d])) for (a, b), (c, d) in cores]
-    count = len(pairs)
-    match: list[int | None] = [None] * count
-    if len(old) == count and all(_cores(r) == core for r, core in zip(old, cores, strict=True)):
-        match = list(range(count))
-    else:
-        # A pending record has no result, so its identity is what its range holds now.
-        def keys(record: Mapping) -> tuple[str, str]:
-            if record["status"] != "pending":
-                return record["source_hash"], record["target_hash"]
-            (a, b), (c, d) = _cores(record)
-            return content_hash(source[a:b]), content_hash(target[c:d])
-        old_keys = [keys(record) for record in old]
-        old_cores = [_cores(record) for record in old]
-        used: set[int] = set()
-        # Pass 1: exact source occurrence (source_start, source_end, source_hash).
-        by_exact: dict[tuple[tuple[int, int], str], deque[int]] = {}
-        for i, (rc, rk) in enumerate(zip(old_cores, old_keys, strict=True)):
-            by_exact.setdefault((rc[0], rk[0]), deque()).append(i)
-        for j in range(count):
-            bucket = by_exact.get((cores[j][0], hashes[j][0]))
-            if bucket:
-                i = bucket.popleft()
-                match[j] = i
-                used.add(i)
-
-        def rank(i: int, j: int) -> tuple[int, int, int, int, int]:
-            """How well record ``i`` explains pair ``j`` (highest 5-tuple wins).
-
-            Equal hashes make records interchangeable by content, so stored
-            order cannot tell duplicate paragraphs apart: positions still can.
-            Pass 2 and Pass 3 rank every candidate ``(i, j)`` globally by source
-            overlap, target overlap, negative source start delta, ``-j``, and
-            ``-i``, falling back to earliest-pair / earliest-record order only
-            when all positional signals tie."""
-            (a, b), (c, d) = old_cores[i]
-            (pa, pb), (pc, pd) = cores[j]
-            return _overlap(a, b, pa, pb), _overlap(c, d, pc, pd), -abs(a - pa), -j, -i
-
-        # Pass 2: both hashes equal (global best pair); Pass 3: source hash equal only.
-        if len(used) < len(old):
-            for pred in (lambda i, j: old_keys[i] == hashes[j], lambda i, j: old_keys[i][0] == hashes[j][0]):
-                if len(used) == len(old):
-                    break
-                candidates = [
-                    (rank(i, j), j, i)
-                    for j in range(count) if match[j] is None
-                    for i in range(len(old)) if i not in used and pred(i, j)
-                ]
-                candidates.sort(key=lambda item: item[0], reverse=True)
-                for _, j, i in candidates:
-                    if match[j] is None and i not in used:
-                        match[j] = i
-                        used.add(i)
+    if not old:
+        return Parts([_new_record(i, core, hashes[i], version) for i, core in enumerate(cores)],
+                     parts.history, _empty_progress())
+    saved = ([r["source_hash"] for r in old], [h for h, _ in hashes]) if reopening else None
+    progress = review_map(old, cores, parts.progress, saved)
+    match = progress.pop("owner")
 
     pool: list[tuple[Mapping, dict]] = []   # (record it was in, choice), placed by absolute position below
     records: list[dict] = []
@@ -944,7 +882,7 @@ def normalize(payload: Mapping[str, Any], pairs: Sequence, basis: Mapping | None
                 record = _pending(record, choices, target_only=only_target)
         else:
             if status == "done" and (lost_confirmed or (basis is not None and not same_basis(record["basis"], basis))
-                                     or alignment_input(payload["alignments"], source, target, core[0], core[1])
+                                     or alignment_input(_rows(payload, j, core))
                                      != record["alignment_input"]):
                 status = "stale"
             if status != record["status"] or len(choices) != len(record["choices"]):
@@ -979,7 +917,8 @@ def normalize(payload: Mapping[str, Any], pairs: Sequence, basis: Mapping | None
                     source[record["source_start"]:record["source_end"]])))
     history = [*parts.history, *moved] if moved else parts.history
     _check_history(history, check_limits)
-    return Parts(_shared(old, records), history, _map_progress(parts.progress, old, match, records, cores))
+    progress["completed"] = [i for i in progress["completed"] if records[i]["status"] != "pending"]
+    return Parts(_shared(old, records), history, parts.progress if progress == parts.progress else progress)
 
 
 def _shared(old: list, records: list) -> list:
@@ -988,48 +927,43 @@ def _shared(old: list, records: list) -> list:
     return records
 
 
-def _map_progress(progress: Mapping, old: list, match: list, records: list, cores: list) -> dict:
-    new_index = {i: j for j, i in enumerate(match) if i is not None}
-    completed = sorted(new_index[i] for i in progress["completed"]
-                       if i in new_index and records[new_index[i]]["status"] in ("done", "stale"))
-    current = progress["current"]
-    if current is not None:
-        if current in new_index:
-            current = new_index[current]
-        elif current < len(old) and records:
-            # The record went away: stay at the pair at or after its old place.
-            begin = old[current]["source_start"]
-            current = next((j for j, core in enumerate(cores) if core[0][1] > begin), len(records) - 1)
-        else:
-            current = None
-    value = {"current": current, "completed": completed}
-    return progress if value == progress else value
+def _by_origin(doc, ranges, rows):
+    keys = doc.query("review_keys", ranges=ranges)
+    return {k: r for k, r in zip(keys, rows, strict=True) if k is not None}
 
 
-def carry_results(parts: Parts, later: Parts) -> Parts:
-    """Undo or redo: ``parts`` is the restored snapshot, ``later`` what it replaces.
+def review_indices(before, sent, after, current) -> dict[int, int]:
+    """A check can follow a shifted occurrence only with the same request."""
+    def origins(doc, pairs):
+        ready = [p for p in pairs if p.status == STATUS_READY]
+        ranges = [((p.source.core_start, p.source.core_end), (p.target.core_start, p.target.core_end)) for p in ready]
+        return _by_origin(doc, ranges, ready)
 
-    A restored record without a done result takes the done result of a later
-    record with the same stored hashes and the same choices, so a check made
-    after the snapshot is not lost. Call ``normalize`` afterwards: it compares
-    the hashes with the current cores again, so a carried result is kept only
-    where the content really is the one it was computed for."""
-    done: dict[tuple[str, str], list[dict]] = {}
-    for record in later.segments:
-        if record["status"] == "done":
-            done.setdefault((record["source_hash"], record["target_hash"]), []).append(record)
-    if not done:
+    now = origins(after, current)
+    return {pair.index: now[key].index for key, pair in origins(before, sent).items() if key in now}
+
+
+def carry_results(parts: Parts, later: Parts, restored, previous) -> Parts:
+    """Retain a later check on undo only for the same intact source units.
+    Normalisation revalidates the request inputs before use. Never carry
+    choices or completion over the user's history step."""
+    pending = [r for r in parts.segments if r["status"] == "pending"]
+    if not pending:
         return parts
-    segments = []
-    for record in parts.segments:
-        if record["status"] != "done":
-            match = next((r for r in done.get((record["source_hash"], record["target_hash"]), ())
-                          if r["choices"] == record["choices"]), None)
-            if match is not None:
-                record = {**match, **{key: record[key] for key in (
-                    "index", "source_start", "source_end", "target_start", "target_end")}}
-        segments.append(record)
-    return parts._replace(segments=_shared(parts.segments, segments))
+
+    def keyed(doc, rows):
+        return _by_origin(doc, [_cores(r) for r in rows], rows)
+
+    checked = keyed(previous, [r for r in later.segments if r["status"] == "done"])
+    segments = None
+    for key, record in keyed(restored, pending).items():
+        result = checked.get(key)
+        if result and all(result[k] == record[k] for k in ("source_hash", "target_hash", "choices")):
+            if segments is None:
+                segments = list(parts.segments)
+            segments[record["index"]] = {**result, **{k: record[k] for k in (
+                "index", "source_start", "source_end", "target_start", "target_end", "choices")}}
+    return parts if segments is None else parts._replace(segments=segments)
 
 
 # ---- history and progress (SPEC "Runtime" step 8, "Progress") ----
@@ -1091,12 +1025,6 @@ def set_finished(parts: Parts, index: int, finished: bool) -> Parts:
 
 _FLAT_WS = re.compile(r"[\r\n\t]+")
 _CONTEXT_WINDOW = 34
-_GROUP_STATUS_PRIORITY = {
-    "inconsistent": 0,
-    "pending": 1,
-    "not_evaluated": 2,
-    "confirmed": 3,
-}
 _VERDICT_LABELS = {
     "verified_constraint": strings.MANUSCRIPT_VERDICT_VERIFIED,
     "confirmed_conflict": strings.MANUSCRIPT_VERDICT_CONFLICT,
@@ -1127,91 +1055,6 @@ def localized_verdict_label(verdict: str, reason: str | None = None) -> str:
     return _VERDICT_LABELS.get(verdict, verdict)
 
 
-def _en_singular_forms(word: str) -> set[str]:
-    w = word.lower()
-    forms = {w}
-    if len(w) > 3 and w.endswith("ies"):
-        forms.add(w[:-3] + "y")
-    if len(w) > 3 and w.endswith("ves"):
-        forms.add(w[:-3] + "f")
-        forms.add(w[:-3] + "fe")
-    if len(w) > 2 and w.endswith("es"):
-        forms.add(w[:-2])
-    if len(w) > 1 and w.endswith("s") and not w.endswith("ss"):
-        forms.add(w[:-1])
-    return forms
-
-
-def _english_surface_tokens(surface: str) -> tuple[tuple[str, ...], frozenset[str]] | None:
-    if (not surface
-            or not any(ch.isascii() and ch.isalpha() for ch in surface)
-            or any(ord(ch) >= 0x3000 for ch in surface)):
-        return None
-    words = surface.strip().split()
-    if not words:
-        return None
-    prefix = tuple(w.lower() for w in words[:-1])
-    return prefix, frozenset(_en_singular_forms(words[-1]))
-
-
-def _attention(choice: Mapping[str, Any] | None, freshness: str, verdict: str) -> str:
-    """What one place still needs, as Web's ``attention`` (``lib/long-review.js``):
-    ``settled``, ``pending``, ``conflict``, ``not_evaluated`` or ``ok``.
-
-    A place is decided when it has a confirmed choice and its segment is not
-    stale; a place whose choice waits for the next check, or that sits in a
-    stale segment, needs a check; a conflict needs a decision. ``ok`` is a
-    verified place with nothing to do.
-
-    ``saved`` (``_record_freshness``: a reopened result whose basis this session
-    has not checked against the live server yet) is never ``settled`` or ``ok``:
-    nothing about a saved result is verified here, so every saved place needs
-    that check. A conflict it records still reads as a conflict, because a
-    recorded conflict is a decision to make, never a settled place.
-    """
-    if freshness == "saved":
-        return "conflict" if verdict == "confirmed_conflict" else "pending"
-    if choice is not None and choice.get("confirmed") and freshness != "stale":
-        return "settled"
-    if choice is not None and not choice.get("confirmed"):
-        return "pending"
-    if freshness == "stale":
-        return "pending"
-    if verdict == "confirmed_conflict":
-        return "conflict"
-    if verdict == "needs_review":
-        return "pending"
-    if verdict == "not_evaluated":
-        return "not_evaluated"
-    return "ok"
-
-
-def _needs_action(occurrence: Mapping[str, Any]) -> bool:
-    return occurrence["attention"] in ("pending", "conflict")
-
-
-def _unchecked_holding(
-    surfaces: Sequence[str],
-    unchecked: Sequence[tuple[int, str]],
-    direction: str,
-) -> list[int]:
-    """The 1-based numbers of the unchecked segments whose source core holds one
-    of these spellings: a substring for a non-English source, a whole word
-    (case-insensitive, plural included) for an English one. Web
-    ``uncheckedHolding``."""
-    forms = [name for name in (surface.strip() for surface in surfaces) if name]
-    if not forms or not unchecked:
-        return []
-    english = direction == "zh"
-    if english:
-        pattern = re.compile(
-            r"(?<![^\W\d_])(?:" + "|".join(re.escape(name) for name in forms) + r")(?:es|s)?(?![^\W\d_])",
-            re.IGNORECASE,
-        )
-        return sorted(index + 1 for index, core in unchecked if pattern.search(core))
-    return sorted(index + 1 for index, core in unchecked if any(name in core for name in forms))
-
-
 def group_matches_filter(group: Mapping[str, Any], key: str) -> bool:
     """Whether a status filter shows this group (Web ``groupMatch``).
 
@@ -1226,7 +1069,7 @@ def group_matches_filter(group: Mapping[str, Any], key: str) -> bool:
     if key == "unhandled":
         return group["status"] != "confirmed"
     if key == "inconsistent":
-        return bool(group.get("inconsistent", group["status"] == "inconsistent"))
+        return group["status"] == "inconsistent"
     if key == "pending":
         return group["pending_count"] > 0 or bool(group["unverified_segments"])
     if key == "not_evaluated":
@@ -1236,349 +1079,174 @@ def group_matches_filter(group: Mapping[str, Any], key: str) -> bool:
     return True
 
 
-def _context_snippet(
-    core_text: str,
-    hit: tuple[int, int] | None,
-    *,
-    source_core: str = "",
-    source_hit: tuple[int, int] | None = None,
-    window: int = _CONTEXT_WINDOW,
-) -> str:
-    """Compact ~28–40 scalar snippet around ``hit``, or paired sentence excerpt when ``hit`` is None."""
-    if not core_text:
-        return ""
-    if hit is not None:
-        a, b = hit
-        a = max(0, min(a, len(core_text)))
-        b = max(a, min(b, len(core_text)))
-        hit_len = b - a
-        pad = max(6, (window - hit_len) // 2)
-        left = max(0, a - pad)
-        right = min(len(core_text), b + pad)
-        if left == 0:
-            right = min(len(core_text), max(right, window))
-        elif right == len(core_text):
-            left = max(0, min(left, len(core_text) - window))
-        # Avoid slicing ASCII words in half at the outer edges while keeping the hit intact.
-        if left > 0 and core_text[left - 1].isascii() and core_text[left - 1].isalnum():
-            while left < a and core_text[left].isascii() and core_text[left].isalnum():
-                left += 1
-        if right < len(core_text) and core_text[right].isascii() and core_text[right].isalnum():
-            while right > b and core_text[right - 1].isascii() and core_text[right - 1].isalnum():
-                right -= 1
-        body = _FLAT_WS.sub(" ", core_text[left:right]).strip()
-        return ("…" if left > 0 else "") + body + ("…" if right < len(core_text) else "")
-
-    stripped = core_text.strip()
-    if not stripped:
-        return ""
-    seg_start, seg_end = 0, len(core_text)
-    if source_core and source_hit is not None:
-        s_sents = _sentence_pieces(source_core, 0, len(source_core))
-        t_sents = _sentence_pieces(core_text, 0, len(core_text))
-        if s_sents and t_sents:
-            if len(s_sents) == len(t_sents):
-                s_idx = next(
-                    (k for k, (sa, sb) in enumerate(s_sents) if sa <= source_hit[0] < sb),
-                    len(s_sents) - 1,
-                )
-                seg_start, seg_end = t_sents[s_idx]
-            else:
-                target_pos = min(
-                    len(core_text) - 1,
-                    int((source_hit[0] / max(1, len(source_core))) * len(core_text)),
-                )
-                seg_start, seg_end = next(
-                    ((ta, tb) for ta, tb in t_sents if ta <= target_pos < tb),
-                    t_sents[-1],
-                )
-    excerpt_raw = _FLAT_WS.sub(" ", core_text[seg_start:seg_end]).strip()
-    if not excerpt_raw:
-        excerpt_raw = _FLAT_WS.sub(" ", stripped).strip()
-        seg_start, seg_end = 0, len(core_text)
-    clipped_left = seg_start > 0
-    clipped_right = seg_end < len(core_text)
-    if len(excerpt_raw) > window:
-        cut = excerpt_raw[:window]
-        if excerpt_raw[window].isascii() and excerpt_raw[window].isalnum() and " " in cut:
-            cut = cut.rsplit(" ", 1)[0]
-        excerpt_raw = cut.rstrip()
-        clipped_right = True
-    return ("…" if clipped_left else "") + excerpt_raw + ("…" if clipped_right else "")
+def _context_snippet(core_text: str, hit: tuple[int, int], window: int = _CONTEXT_WINDOW) -> str:
+    a, b = hit
+    a = max(0, min(a, len(core_text)))
+    b = max(a, min(b, len(core_text)))
+    hit_len = b - a
+    pad = max(6, (window - hit_len) // 2)
+    left = max(0, a - pad)
+    right = min(len(core_text), b + pad)
+    if left == 0:
+        right = min(len(core_text), max(right, window))
+    elif right == len(core_text):
+        left = max(0, min(left, len(core_text) - window))
+    # Avoid slicing ASCII words in half at the outer edges while keeping the hit intact.
+    if left > 0 and core_text[left - 1].isascii() and core_text[left - 1].isalnum():
+        while left < a and core_text[left].isascii() and core_text[left].isalnum():
+            left += 1
+    if right < len(core_text) and core_text[right].isascii() and core_text[right].isalnum():
+        while right > b and core_text[right - 1].isascii() and core_text[right - 1].isalnum():
+            right -= 1
+    body = _FLAT_WS.sub(" ", core_text[left:right]).strip()
+    return ("…" if left > 0 else "") + body + ("…" if right < len(core_text) else "")
 
 
-def _record_freshness(
-    record: Mapping,
-    source: str,
-    target: str,
-    direction: str,
-    alignments: Sequence[Mapping] | None,
-    basis: Mapping | None,
-    features: Sequence[str] | None = (),
-    file_features: Sequence[str] | None = None,
-) -> str | None:
-    """``current``, ``saved`` or ``stale`` when the record's content hashes and
-    direction match the current cores; ``None`` when pending or content-diverged."""
-    view = record_view(record, {"source": source, "target": target, "direction": direction,
-                                "alignments": alignments, "review_features": file_features}, basis, features)
-    return view.state if view.content_current else None
-
-
-def _canonical_group_surface(surfaces: Sequence[str], candidates: Sequence[Mapping]) -> str:
-    if len(surfaces) == 1 or not _english_surface_tokens(surfaces[0]):
-        return surfaces[0]
-    candidate_en = [c["en"] for c in candidates if isinstance(c.get("en"), str) and c["en"]]
-    for wanted in candidate_en:
-        if wanted in surfaces:
-            return wanted
-    lower_map = {s.lower(): s for s in surfaces}
-    for wanted in candidate_en:
-        if wanted.lower() in lower_map:
-            return wanted
-    return min(surfaces, key=lambda s: (len(s), surfaces.index(s)))
-
-
-def group_term_occurrences(
-    records: Sequence[Mapping],
-    pairs: Sequence,
-    source: str,
-    target: str,
-    direction: str,
-    *,
-    alignments: Sequence[Mapping] | None = None,
-    basis: Mapping | None = None,
-    features: Sequence[str] | None = (),
-    file_features: Sequence[str] | None = None,
-) -> list[dict[str, Any]]:
-    """Aggregate findings across non-pending content-current (current/saved/stale)
-    segment records by source surface (merging English singular/plural surfaces
-    sharing candidate sets), with per-occurrence spans, ~28–40 scalar context
-    snippets, rendering distribution and group status.
-
-    Ambiguous one-character names (``ambiguous_mention``) are no place in any
-    group and take no ``finding_index``: they are not evaluated and not a
-    problem until the user resolves them, so a caller lists them apart, after
-    the groups. ``features`` is the session's review
-    feature set (``None`` while unknown), ``file_features`` the
-    ``review_features`` of the file the records were read from.
-
-    A ready segment with no usable record yet is not a place in any group, but
-    its source core may hold one of a group's spellings: ``unverified_segments``
-    lists it, and the group is never ``confirmed`` while one stands, so a header
-    cannot claim the term is settled across a manuscript that still owes a check.
-
-    Saved results (a reopened manuscript, before the session has checked the live
-    basis) are listed as usual, with ``saved_count`` saying how many places are
-    such results. They are never settled: every saved place counts as pending, so
-    the group is never ``confirmed`` either.
+class TermReview(NamedTuple):
+    """One display result. Groups reference the very same places as reading order.
+    Only the original report or compact records ever go into a workfile.
     """
-    raw_groups: list[dict[str, Any]] = []
-    finding_index = 0
+
+    report: dict
+    places: list[dict]
+    groups: list[dict]
+    ambiguous: list[tuple[dict, tuple[int, int, int] | None]]
+
+
+def term_review(
+    owner: Document, payload: Mapping, pairs: Sequence = (), *, document: dict | None = None, state: str = "current",
+    basis: Mapping | None = None, features: Sequence[str] | None = (), views: RecordViews | None = None,
+    scope: Collection[int] | None = None,
+) -> TermReview | None:
+    """Place a checked document or the visible records once, in manuscript order.
+
+    Coverage includes checked segments without findings. An ambiguous mention is
+    offered separately, without shifting the indices of judged places. Keep the
+    local address for decisions and the absolute spans for reading and editing.
+    """
+    source, target = payload["source"], payload["target"]
+    records = payload.get("segments") or ()
     checked: set[int] = set()
+    english = payload["direction"] == "zh"
+    findings, places, ambiguous, checks = [], [], [], []
+    evaluated = not_evaluated = 0
+    truncated = False
 
-    for fallback_idx, record in enumerate(records or ()):
-        seg_index = record.get("index", fallback_idx)
-        if pairs and 0 <= seg_index < len(pairs) and getattr(pairs[seg_index], "status", STATUS_READY) != STATUS_READY:
-            continue
-        freshness = _record_freshness(record, source, target, direction, alignments, basis, features,
-                                      file_features)
-        if freshness is None:
-            continue
-        checked.add(seg_index)
-        (s_core_start, s_core_end), (t_core_start, t_core_end) = _cores(record)
-        source_core = source[s_core_start:s_core_end]
-        target_core = target[t_core_start:t_core_end]
-        expanded = expand_result(record, source, target)
-        choices_by_place = {_place(c): c for c in record.get("choices") or ()}
-
-        for finding in expanded["findings"]:
+    def include(report, freshness, record=None):
+        index = record["index"] if record else 0
+        start, end = (record["source_start"], record["source_end"]) if record else (0, len(source))
+        left, right = (record["target_start"], record["target_end"]) if record else (0, len(target))
+        source_core, target_core = source[start:end], target[left:right]
+        choices = {_place(c): c for c in record["choices"]} if record else {}
+        for finding in report["findings"]:
+            s, t = finding["source_span"], finding["target_span"]
+            at = s["start"], s["end"]
+            ref = None
+            if record:
+                ref = (index, *at)
+                finding = {**finding, "source_span": sessions._offset(s, start),
+                           "target_span": sessions._offset(t, left)}
             if is_ambiguous_mention(finding):
+                ambiguous.append((finding, ref))
                 continue
-            core_s = finding["source_span"]
-            core_t = finding["target_span"]
-            doc_s = {
-                "start": s_core_start + core_s["start"],
-                "end": s_core_start + core_s["end"],
-                "text": core_s["text"],
-            }
-            doc_t = None if core_t is None else {
-                "start": t_core_start + core_t["start"],
-                "end": t_core_start + core_t["end"],
-                "text": core_t["text"],
-            }
+
             verdict = finding["verdict"]
-            reason = finding.get("reason") if verdict == "not_evaluated" else None
-            reason_label = localized_not_evaluated_reason(reason)
-            verdict_label = localized_verdict_label(verdict, reason)
-            actual_translation = doc_t["text"] if doc_t is not None else None
-            choice = choices_by_place.get((core_s["start"], core_s["end"]))
-            choice_state = (
-                "none" if choice is None else "confirmed" if choice.get("confirmed") else "unconfirmed"
-            )
-            source_ctx = _context_snippet(source_core, (core_s["start"], core_s["end"]))
-            target_ctx = _context_snippet(
-                target_core,
-                None if core_t is None else (core_t["start"], core_t["end"]),
-                source_core=source_core,
-                source_hit=(core_s["start"], core_s["end"]),
-            )
-            candidates = finding["candidates"]
-            cand_ids = frozenset(c["candidate_id"] for c in candidates if "candidate_id" in c)
-            surface = core_s["text"]
-            en_tokens = _english_surface_tokens(surface)
+            choice = choices.get(at)
+            checks.append({
+                "source": (start + s["start"], start + s["end"]),
+                "target": (left + t["start"], left + t["end"]) if t else None,
+                "verdict": verdict, "state": freshness,
+                "confirmed": choice["confirmed"] if choice else None,
+                "candidates": [(c.get("candidate_id") or "", c["en"]) for c in finding["candidates"]]
+                if english and not finding["candidates_truncated"] else None,
+            })
+            places.append({
+                "finding_index": len(findings), "ref": ref, "segment_number": index + 1,
+                "surface": s["text"], "source_span": finding["source_span"], "target_span": finding["target_span"],
+                "source_context": _context_snippet(source_core, at),
+                "target_context": _context_snippet(target_core, (t["start"], t["end"])) if t else None,
+                "window": (left, right),
+                "actual_translation": t["text"] if t else None,
+                "verdict": verdict, "verdict_label": localized_verdict_label(verdict, finding.get("reason")),
+                "reason": finding.get("reason"), "freshness": freshness, "choice": choice,
+            })
+            findings.append(finding)
 
-            occ = {
-                "finding_index": finding_index,
-                "segment_index": seg_index,
-                "segment_number": seg_index + 1,
-                "surface": surface,
-                "core_source_span": core_s,
-                "core_target_span": core_t,
-                "source_span": doc_s,
-                "target_span": doc_t,
-                "source_context": source_ctx,
-                "target_context": target_ctx,
-                "actual_translation": actual_translation,
-                "verdict": verdict,
-                "reason": reason,
-                "reason_label": reason_label,
-                "verdict_label": verdict_label,
-                "freshness": freshness,
-                "choice": choice,
-                "choice_state": choice_state,
-                "candidates": candidates,
-                "candidates_truncated": finding["candidates_truncated"],
-                "attention": _attention(choice, freshness, verdict),
-            }
-            finding_index += 1
+    if document is not None:
+        include(document, state)
+        report = document
+    else:
+        views = views or RecordViews()
+        for record in records:
+            index = record["index"]
+            if pairs and pairs[index].status != STATUS_READY:
+                continue
+            view = views.get(record, payload, basis, features)
+            if not view.content_current:
+                continue
+            checked.add(index)
+            include(expand_result(record, source, target), view.state, record)
+            result = record["result"]
+            evaluated += result["evaluated"]
+            not_evaluated += result["not_evaluated"]
+            truncated |= result["truncated"]
+        if not checked:
+            return None
+        report = {
+            "request_id": None, "findings": findings, "truncated": truncated,
+            "coverage": {"evaluated": evaluated, "not_evaluated": not_evaluated, "rules": list(COVERAGE_RULES)},
+        }
+        count = len(checked if scope is None else checked.intersection(scope))
+        if count < len(records):
+            report["scope"] = {"checked_segments": count, "total_segments": len(records)}
 
-            matched_group = None
-            for grp in raw_groups:
-                if surface in grp["surfaces_set"]:
-                    matched_group = grp
-                    break
-                if (en_tokens is not None
-                        and grp["en_prefix"] is not None
-                        and cand_ids
-                        and cand_ids == grp["cand_ids"]
-                        and en_tokens[0] == grp["en_prefix"]
-                        and bool(en_tokens[1] & grp["en_forms"])):
-                    matched_group = grp
-                    break
-
-            if matched_group is None:
-                raw_groups.append({
-                    "surfaces": [surface],
-                    "surfaces_set": {surface},
-                    "cand_ids": cand_ids,
-                    "en_prefix": None if en_tokens is None else en_tokens[0],
-                    "en_forms": set() if en_tokens is None else set(en_tokens[1]),
-                    "candidates": candidates,
-                    "occurrences": [occ],
-                })
-            else:
-                if surface not in matched_group["surfaces_set"]:
-                    matched_group["surfaces"].append(surface)
-                    matched_group["surfaces_set"].add(surface)
-                if en_tokens is not None:
-                    matched_group["en_forms"].update(en_tokens[1])
-                if not matched_group["candidates"] and candidates:
-                    matched_group["candidates"] = candidates
-                matched_group["occurrences"].append(occ)
-
-    # A ready segment whose record is missing, pending or content-diverged has no
-    # place in a group yet; Web's `unchecked`, narrowed to these spellings per group.
-    unchecked: list[tuple[int, str]] = []
-    for pair in pairs or ():
-        index = getattr(pair, "index", None)
-        if index is None or index in checked:
-            continue
-        if getattr(pair, "status", STATUS_READY) != STATUS_READY:
-            continue
-        region = getattr(pair, "source", None)
-        start, end = getattr(region, "core_start", None), getattr(region, "core_end", None)
-        if start is None or end is None or not 0 <= start <= end <= len(source):
-            continue
-        unchecked.append((index, source[start:end]))
-
-    groups: list[dict[str, Any]] = []
-    for order_idx, grp in enumerate(raw_groups):
-        occurrences = grp["occurrences"]
-        counts: Counter[str] = Counter()
-        first_seen: dict[str, int] = {}
-        for pos, occ in enumerate(occurrences):
-            if occ["actual_translation"] is not None:
-                label = occ["actual_translation"]
-            elif occ["verdict"] == "not_evaluated":
-                label = occ["verdict_label"]
-            else:
-                label = strings.MANUSCRIPT_TERM_TARGET_MISS
-            counts[label] += 1
-            first_seen.setdefault(label, pos)
-
-        distribution = sorted(counts.items(), key=lambda item: (-item[1], first_seen[item[0]]))
-        distribution_text = " · ".join(
-            strings.MANUSCRIPT_TERM_DISTRIBUTION_ITEM.format(label=lbl, count=cnt)
-            for lbl, cnt in distribution
-        )
-
-        eval_occs = [o for o in occurrences if o["verdict"] != "not_evaluated"]
-        # Derive status from the same _attention-based counts Web uses, so
-        # status and group_matches_filter can never disagree or drop a group
-        # under any filter.
-        has_conflict = any(o["attention"] == "conflict" for o in occurrences)
-        distinct_renderings = len({o["actual_translation"] for o in eval_occs})
-        undecided_evaluated = any(
-            not (o.get("choice") or {}).get("confirmed") for o in eval_occs
-        )
-        inconsistent = has_conflict or (distinct_renderings >= 2 and undecided_evaluated)
-
-        pending_count = sum(1 for o in occurrences if _needs_action(o))
-        not_evaluated_count = sum(1 for o in occurrences if o["attention"] == "not_evaluated")
-        saved_count = sum(1 for o in occurrences if o["freshness"] == "saved")
-        unverified = _unchecked_holding(grp["surfaces"], unchecked, direction)
-
-        if inconsistent:
-            status = "inconsistent"
-        elif pending_count > 0 or saved_count > 0 or bool(unverified):
-            # A saved result is never settled: its basis is not the live one.
-            status = "pending"
-        elif not_evaluated_count > 0:
-            status = "not_evaluated"
-        else:
-            status = "confirmed"
-
-        clean_occurrences = []
-        for occ in occurrences:
-            item = dict(occ)
-            item["group_status"] = status
-            clean_occurrences.append(item)
-
-        seg_indices = sorted({o["segment_index"] for o in clean_occurrences})
+    if ambiguous:
+        coverage = report["coverage"]
+        report = {**report, "findings": findings, "coverage": {
+            **coverage, "not_evaluated": max(0, coverage["not_evaluated"] - len(ambiguous)),
+        }}
+    groups = []
+    if not places:
+        return TermReview(report, places, groups, ambiguous)
+    unchecked = [(p.index, (p.source.core_start, p.source.core_end)) for p in pairs
+                 if p.index not in checked and p.status == STATUS_READY]
+    seen: Counter = Counter()
+    for group in owner.query("term_groups", places=checks, english=english, unchecked=unchecked):
+        occurrences = []
+        translations: Counter[str] = Counter()
+        for member in group["members"]:
+            place = places[member["index"]]
+            occurrences.append(place)
+            key = member["key"]
+            place["row_id"] = (key, seen[key])
+            seen[key] += 1
+            place["attention"] = member["attention"]
+            place["passage"] = member["passage"]
+            label = place["actual_translation"]
+            if label is None:
+                label = place["verdict_label"] if place["verdict"] == "not_evaluated" else strings.MANUSCRIPT_TERM_TARGET_MISS
+                a, b = member["passage"] or place["window"]
+                excerpt = _FLAT_WS.sub(" ", target[a:min(b, a + 96)]).strip()
+                place["target_context"] = excerpt + ("…" if b > a + 96 else "")
+            translations[label] += 1
+        distribution = translations.most_common()
         groups.append({
-            "surface": _canonical_group_surface(grp["surfaces"], grp["candidates"]),
-            "surfaces": list(grp["surfaces"]),
-            "count": len(clean_occurrences),
-            "segment_indices": seg_indices,
-            "segments": [idx + 1 for idx in seg_indices],
+            "surface": Counter(o["surface"] for o in occurrences).most_common(1)[0][0],
+            "count": len(occurrences),
             "distribution": distribution,
-            "distribution_text": distribution_text,
-            "status": status,
-            "inconsistent": inconsistent,
-            "pending_count": pending_count,
-            "saved_count": saved_count,
-            "not_evaluated_count": not_evaluated_count,
-            "confirmed_count": len(occurrences) - pending_count - not_evaluated_count,
-            "unverified_segments": unverified,
-            "candidates": grp["candidates"],
-            "occurrences": clean_occurrences,
-            "_order": order_idx,
+            "distribution_text": " · ".join(
+                strings.MANUSCRIPT_TERM_DISTRIBUTION_ITEM.format(label=label, count=count)
+                for label, count in distribution
+            ),
+            "status": group["status"],
+            "pending_count": group["pending"],
+            "saved_count": group["saved"],
+            "not_evaluated_count": group["unevaluated"],
+            "confirmed_count": len(occurrences) - group["pending"] - group["unevaluated"],
+            "unverified_segments": [i + 1 for i in group["unchecked"]],
+            "occurrences": occurrences,
         })
-
-    groups.sort(key=lambda g: (_GROUP_STATUS_PRIORITY.get(g["status"], 99), g["_order"]))
-    for g in groups:
-        g.pop("_order", None)
-    return groups
+    return TermReview(report, places, groups, ambiguous)
 
 
 def parts_for_file(parts: Parts) -> tuple[Parts, bool]:
@@ -1630,8 +1298,6 @@ def with_file_parts(payload: Mapping[str, Any], *, segment_cursor: int | None = 
     if parts.segments and segment_cursor is not None and 0 <= segment_cursor < len(parts.segments):
         parts = set_current(parts, segment_cursor)
     file_parts, left_out = parts_for_file(parts)
-    if file_parts is parts_of(payload):
-        return dict(payload), left_out
     return with_parts(payload, file_parts), left_out
 
 

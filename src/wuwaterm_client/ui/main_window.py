@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
 from .. import __version__, core_updates, recent, strings, theme
 from ..recovery import default_recovery_path
 from ..translation_memory import TmError, TranslationMemory, default_tm_path
-from ..api import CAPABILITY_DICTIONARY_IDENTITY, ApiClient, DictionaryIdentityResult
+from ..api import ApiClient
 from ..client_factory import DirectClient, client_mode, create_api_client, create_dictionary_service
 from ..config import (
     MODE_DIRECT,
@@ -853,49 +853,13 @@ class MainWindow(QMainWindow):
             task.cancel()
 
     async def _refresh_dictionary_identity(self, generation: int) -> None:
-        """One identity probe, delivered only if it still describes this window.
-
-        Two answers are not the same thing and are not treated as one:
-
-        * the server does not serve the endpoint (no capability, or a 404) - the
-          identity is cleared, and the older `/v1/meta` + `/v1/reviews`
-          statements stay in charge, as ADR 0023 requires;
-        * the request failed (503, a timeout, a broken body) - the identity *and*
-          this session's review dictionary are cleared, because neither is a
-          substitute for the answer that did not arrive; a stale one would let a
-          memory entry confirmed under another dictionary count as fresh.
-        """
         client = self.api_client
         origin = client.current_origin
-        # Reserve a monotonic request ordinal before awaiting the network so a
-        # newer request (e.g. a foreground press) is never overwritten by an
-        # older request arriving late.
-        seq = self.manuscript_view.begin_dictionary_identity_request()
-        identity: "DictionaryIdentityResult | None" = None
-        capabilities: frozenset[str] | None = None
-        failed = False
-        try:
-            capabilities = await client.get_capabilities()
-            if CAPABILITY_DICTIONARY_IDENTITY in capabilities:
-                # Re-reserve the ordinal at the moment the dictionary request
-                # itself is issued so any answer installed while capabilities
-                # were in flight does not falsely mark this request stale.
-                seq = self.manuscript_view.begin_dictionary_identity_request()
-                identity = await client.get_dictionary()
-        except Exception:  # noqa: BLE001 - the probe is optional: a failure means "nothing verified"
-            failed = True
-        if generation != self._dictionary_generation or self._closed:
-            return
-        if self.api_client is not client or client.current_origin != origin:
-            # The mode or address changed while the request was in flight; the
-            # reply describes the previous service.
-            return
-        if capabilities is not None:
-            self.manuscript_view.set_capabilities(capabilities)
-        if failed:
-            self.manuscript_view.clear_live_provenance(seq=seq)
-            return
-        self.manuscript_view.apply_dictionary_identity(identity, seq=seq)
+        await self.manuscript_view.provenance.refresh_live_dictionary_identity(
+            client, on_capabilities=self.manuscript_view.set_capabilities,
+            current=lambda: not self._closed and self._dictionary_generation == generation
+            and self.api_client is client and client.current_origin == origin,
+        )
 
     def _on_capabilities_broadcast(self, capabilities: frozenset[str] | None) -> None:
         self.translate_view.set_capabilities(capabilities)
@@ -1676,7 +1640,7 @@ class MainWindow(QMainWindow):
             self._meta = None
             self._cancel_dictionary_identity_refresh()
             self.status_view.clear_stale_meta()
-            self.manuscript_view.clear_live_provenance()
+            self.manuscript_view.provenance.clear_live_provenance()
         if isinstance(self.api_client, ManagedClient):
             # A model swap leaves the dictionary revision unchanged. Supersede
             # even a manual meta request made while the swap was in flight.

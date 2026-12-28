@@ -330,8 +330,8 @@ def test_a_stored_response_carries_the_features_it_was_asked_with() -> None:
 
 def test_ambiguous_names_are_no_place_in_a_term_group() -> None:
     payload, pairs = _long_payload([[AMB], [AMB], [AMB]], ambiguous=True)
-    groups = sr.group_term_occurrences(payload["segments"], pairs, payload["source"], payload["target"], "en",
-                                       basis=BASIS, features=(AMB,))
+    groups = sr.term_review(sr.Document.open(payload["source"], payload["target"]), payload, pairs,
+                            basis=BASIS, features=(AMB,)).groups
     assert groups == []
     # The finding itself is kept in the record; only the grouping leaves it out.
     assert [f["reason"] for f in payload["segments"][1]["result"]["findings"]] == ["ambiguous_mention"]
@@ -392,8 +392,8 @@ def test_one_invalidated_alignment_leaves_the_other_records_done() -> None:
     source, target, alignments = _long_draft()
     pairs, version = pair_segments_with_gaps(source, target, alignments=alignments)
     assert version == SEGMENTATION_VERSION and [p.status for p in pairs] == [STATUS_READY] * 3
-    inputs = [sr.alignment_input(alignments, source, target, (p.source.core_start, p.source.core_end),
-                                 (p.target.core_start, p.target.core_end)) for p in pairs]
+    inputs = [sr.alignment_input([{"source": _span(s, s), "target": _span(t, t.rstrip())}])
+              for s, t in zip(PARAGRAPHS_SOURCE, PARAGRAPHS_TARGET, strict=True)]
     payload = manuscript.empty_workfile()
     payload.update(source=source, target=target, alignments=alignments,
                    segments=[_record(i, source, target, p, [], alignment_input=inputs[i]) for i, p in enumerate(pairs)],

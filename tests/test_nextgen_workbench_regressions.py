@@ -76,18 +76,18 @@ def test_switching_manuscript_preserves_live_review_dictionary_provenance(qapp, 
 
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
-        view._record_live_review_dictionary({"revision": REVISION, "term_count": 100})
-        assert view._terms_db_revision() == REVISION
-        assert view._controller._tm_provenance()[0] == REVISION
+        view.provenance.record_live_review_dictionary({"revision": REVISION, "term_count": 100})
+        assert view.provenance.terms_db_revision() == REVISION
+        assert view.provenance.tm_provenance()[0] == REVISION
 
         # Creating a new manuscript or opening another workfile must keep service-level live provenance.
         assert view.new_document()
-        assert view._live_review_dictionary is not None
-        assert view._terms_db_revision() == REVISION
+        assert view.provenance.live_review_dictionary is not None
+        assert view.provenance.terms_db_revision() == REVISION
 
         assert view.open_path(other_path)
-        assert view._live_review_dictionary is not None
-        assert view._terms_db_revision() == REVISION
+        assert view.provenance.live_review_dictionary is not None
+        assert view.provenance.terms_db_revision() == REVISION
         view._check_memory_reuse()
         assert view.tm_panel.summary is not None
         assert view.tm_panel.summary.fresh == 1
@@ -95,14 +95,14 @@ def test_switching_manuscript_preserves_live_review_dictionary_provenance(qapp, 
 
         # Endpoint / credential changes still clear live provenance.
         view.reset_for_endpoint_change()
-        assert view._live_review_dictionary is None
-        assert view._terms_db_revision() is None
+        assert view.provenance.live_review_dictionary is None
+        assert view.provenance.terms_db_revision() is None
 
-        view._record_live_review_dictionary({"revision": REVISION, "term_count": 100})
-        assert view._terms_db_revision() == REVISION
+        view.provenance.record_live_review_dictionary({"revision": REVISION, "term_count": 100})
+        assert view.provenance.terms_db_revision() == REVISION
         view.reset_for_credential_change()
-        assert view._live_review_dictionary is None
-        assert view._terms_db_revision() is None
+        assert view.provenance.live_review_dictionary is None
+        assert view.provenance.terms_db_revision() is None
     finally:
         view.close()
 

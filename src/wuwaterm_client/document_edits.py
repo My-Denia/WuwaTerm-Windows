@@ -126,6 +126,8 @@ class EditOutcome:
     committed: bool = False
     semantic_cleared: bool = False
     review_inputs_changed: bool = False
+    # Reuse original-coordinate ranges for the editor, never for undo.
+    changes: dict[str, list[tuple[int, int, int]]] | None = None
 
 
 @dataclass(frozen=True)

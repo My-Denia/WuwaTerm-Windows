@@ -15,7 +15,7 @@ import copy
 import json
 
 import pytest
-from test_document_controller import BASIS, CANDIDATE, TERM, FakeClient, StubHost, make, manuscript, settle
+from test_document_controller import BASIS, CANDIDATE, TERM, FakeClient, StubHost, make, manuscript, settle, until
 
 from wuwaterm_client import document_controller as dc, structure
 from wuwaterm_client import segment_records as sr
@@ -317,7 +317,7 @@ def test_segment_checks_ask_for_the_feature_and_store_it_with_the_result() -> No
         controller.reviews.start_review()
         await settle(controller)
         assert client.review_calls and all(call["features"] == (AMB,) for call in client.review_calls)
-        records = controller.records()
+        records = controller.edits.records(controller.reviews.term_basis)
         assert [r["status"] for r in records] == ["done", "done", "done"]
         assert all(r["features"] == (AMB,) for r in records)
         written = json.loads(serialize_workfile(controller.edits.payload))
@@ -343,9 +343,9 @@ def test_the_pairing_label_reaches_the_records() -> None:
     payload["alignments"] = [{"source": span(source, paragraphs[i]), "target": span(target, targets[i])}
                              for i in (0, 2)]
     controller, _client, _host = make(FakeClient(), payload)
-    records = controller.records()
+    records = controller.edits.records(controller.reviews.term_basis)
     assert controller.edits.pairs_version == GAP_SEGMENTATION_VERSION
-    assert [p.status for p in controller.current_pairs()] == ["ready", "needs_manual_split", "ready"]
+    assert [p.status for p in controller.edits.current_pairs()] == ["ready", "needs_manual_split", "ready"]
     assert {r["segmentation_version"] for r in records} == {"segmentation-v1-gaps"}
     assert json.loads(serialize_workfile(controller.edits.payload))["format"] == WORKFILE_FORMAT_V5
 
@@ -384,11 +384,18 @@ def test_targeted_review_prioritizes_flagged_segments_and_skips_clean_ones() -> 
         # Only flagged segments hit semantic_review, in priority order (s2 before s0); clean s1 skipped.
         semantic_order = [call["source"][:4] for call in client.semantic_calls]
         assert semantic_order == ["段002", "段000"]
-        pairs = controller.current_pairs()
-        assert controller.reviews.target_info_for(pairs[2]).priority == 1
-        assert controller.reviews.target_info_for(pairs[0]).priority == 3
-        assert controller.reviews.segment_target_skipped(pairs[1]) is True
-        assert controller.reviews.segment_review_status(pairs[1], "current", None) == "reviewed"
+        pairs = controller.edits.current_pairs()
+        assert controller.session.targets[2].priority == 1
+        assert controller.session.targets[0].priority == 3
+        assert controller.session.screened_clean(pairs[1]) is True
+        assert controller.reviews.segment_statuses(pairs) == ["reviewed", "screened", "reviewed"]
+        assert controller.reviews.check_screened()
+        assert not controller.reviews.check_screened()
+        await settle(controller)
+        assert [call["source"][:4] for call in client.semantic_calls] == ["段002", "段000", "段001"]
+        assert controller.reviews.segment_statuses(pairs) == ["reviewed"] * 3
+        assert not controller.reviews.check_screened()
+        assert len(client.target_calls) == 1
 
         # Without targeted-review-v1: /v1/reviews/targets is never called and all 3 segments run in order.
         legacy_client = FakeClient(capabilities=("semantic-review-v1",))
@@ -397,6 +404,41 @@ def test_targeted_review_prioritizes_flagged_segments_and_skips_clean_ones() -> 
         await settle(legacy_controller)
         assert legacy_client.target_calls == []
         assert [call["source"][:4] for call in legacy_client.semantic_calls] == ["段000", "段001", "段002"]
+    asyncio.run(scenario())
+
+
+def test_scoped_screening_and_clean_status_do_not_move_to_a_new_copy() -> None:
+    async def scenario():
+        client = FakeClient(capabilities=("semantic-review-v1", "targeted-review-v1"))
+        gate = asyncio.Event()
+        client.hold["review_targets"] = (1, gate)
+        payload = {**empty_workfile(), **manuscript((1060, 1060, 1060))}
+        controller, _, _ = make(client, payload)
+        edits = controller.edits
+        assert controller.reviews.start_scoped_review({0, 2})
+        await until(lambda: client.target_calls)
+
+        def duplicate_first():
+            for side in ("source", "target"):
+                text = edits.payload[side]
+                prefix = text.split("\n\n", 1)[0] + "\n\n"
+                edits.edit_text(side, prefix + text, edit=(0, 0, len(prefix)))
+
+        duplicate_first()
+        gate.set()
+        await settle(controller)
+        assert len(client.review_calls) == 2
+        assert not client.semantic_calls
+        assert controller.session.targets == {1: None, 3: None}
+        duplicate_first()
+        pairs = edits.current_pairs()
+        assert [p.index for p in pairs if controller.session.screened_clean(p)] == [2, 4]
+        assert controller.reviews.start_scoped_review({0})
+        await settle(controller)
+        assert len(client.target_calls) == 2
+        assert len(client.target_calls[-1]["segments"]) == 1
+        assert controller.session.targets == {0: None, 2: None, 4: None}
+
     asyncio.run(scenario())
 
 
@@ -479,10 +521,10 @@ def test_repair_preview_gates_unsafe_apply_and_requires_explicit_human_confirmat
         controller, client, _host = make(client, payload)
         controller.reviews.start_review()
         await settle(controller)
-        live_issue = controller._session.issues()[0]
+        live_issue = controller.session.issues()[0]
 
         # Unsafe primary suggestion: preview returns safe_to_apply=False, text untouched, accept blocked.
-        unsafe = await controller.reviews.preview_issue_repair(live_issue, alternative=False)
+        unsafe = await controller.reviews.start_repair_preview(live_issue, alternative=False)
         assert unsafe is not None and unsafe.safe_to_apply is False
         assert unsafe.new_layer1_issues == ("number_missing",)
         assert controller.edits.payload["target"] == target
@@ -492,10 +534,14 @@ def test_repair_preview_gates_unsafe_apply_and_requires_explicit_human_confirmat
         assert controller.edits.payload["target"] == target
 
         # Safe alternative: preview returns safe_to_apply=True, still does NOT auto-apply until user confirms.
-        safe = await controller.reviews.preview_issue_repair(live_issue, alternative=True)
+        safe = await controller.reviews.start_repair_preview(live_issue, alternative=True)
         assert safe is not None and safe.safe_to_apply is True
         assert controller.edits.payload["target"] == target
         assert controller.reviews.can_accept(live_issue, alternative=True) is True
+        assert not controller.reviews.can_accept(live_issue)
+        assert not controller.reviews.accept_issue(live_issue, adjusted="ten", can_display=bool).committed
+        assert controller.reviews.start_repair_preview(live_issue, alternative=True) is None
+        assert len(client.repair_preview_calls) == 2
         applied = controller.reviews.accept_issue(live_issue, can_display=lambda _t: True, alternative=True)
         assert applied.committed
         assert controller.edits.payload["target"] == "The price is 100 yuan."
@@ -508,8 +554,8 @@ def test_repair_preview_gates_unsafe_apply_and_requires_explicit_human_confirmat
         legacy_controller, legacy_client, _ = make(legacy_client, legacy_payload)
         legacy_controller.reviews.start_review()
         await settle(legacy_controller)
-        legacy_issue = legacy_controller._session.issues()[0]
-        assert await legacy_controller.reviews.preview_issue_repair(legacy_issue) is None
+        legacy_issue = legacy_controller.session.issues()[0]
+        assert legacy_controller.reviews.start_repair_preview(legacy_issue) is None
         assert legacy_client.repair_preview_calls == []
         assert legacy_controller.reviews.accept_issue(legacy_issue, can_display=lambda _t: True, alternative=True).committed
     asyncio.run(scenario())
@@ -527,15 +573,14 @@ def test_direction_change_clears_clean_targeted_cache_and_stale_preview_is_disca
         controller, client, _host = make(client, {**empty_workfile(), **manuscript()})
         controller.reviews.start_review()
         await settle(controller)
-        assert controller._session.results == []
+        assert controller.session.results == []
         assert len(client.target_calls) == 1 and client.target_calls[0]["direction"] == "en"
-        assert controller.reviews.targeted_checked_keys
-        pairs = controller.current_pairs()
-        assert all(controller.reviews.segment_review_status(p, "current", None) == "reviewed" for p in pairs)
+        assert controller.session.targets
+        pairs = controller.edits.current_pairs()
+        assert controller.reviews.segment_statuses(pairs) == ["screened"] * len(pairs)
 
         controller.edits.set_direction("zh")
-        assert controller.reviews.targeted_checked_keys == set()
-        assert controller.reviews.target_selection == {}
+        assert controller.session.targets == {}
         controller.reviews.start_review()
         await settle(controller)
         assert len(client.target_calls) == 2 and client.target_calls[1]["direction"] == "zh"
@@ -593,16 +638,28 @@ def test_direction_change_clears_clean_targeted_cache_and_stale_preview_is_disca
         p_ctrl, p_client, p_host = make(p_client, payload)
         p_ctrl.reviews.start_review()
         await settle(p_ctrl)
-        live_issue = p_ctrl._session.issues()[0]
+        live_issue = p_ctrl.session.issues()[0]
         status_before = len(p_host.statuses)
-        pending_task = asyncio.create_task(p_ctrl.reviews.preview_issue_repair(live_issue))
+        review = p_ctrl.reviews
+        pending_task = review.start_repair_preview(live_issue)
         await asyncio.sleep(0)
-        p_ctrl.reviews.cancel_repair_preview()
+        assert review.start_repair_preview(live_issue) is None
+        assert not review.can_accept(live_issue)
+        assert not review.accept_issue(live_issue, can_display=bool).committed
+        review.cancel_repair_preview()
+        await asyncio.gather(pending_task, return_exceptions=True)
+        assert pending_task.cancelled()
+
+        # The delayed answer for the removed link must not reappear as a safe edit.
+        pending_task = review.start_repair_preview(live_issue)
+        await asyncio.sleep(0)
+        assert p_ctrl.edits.record_alignment(p_ctrl.edits.ownership, "release", (0, len(source)))
         gate.set()
-        late = await pending_task
-        assert late is None
+        assert await pending_task is None
+        assert review.start_repair_preview(live_issue) is None
+        assert len(p_client.repair_preview_calls) == 2
         assert p_ctrl.reviews.repair_preview_for(live_issue) is None
-        assert len(p_host.statuses) == status_before
+        assert p_host.statuses[status_before:] == [strings.MANUSCRIPT_RECONFIRM_NEEDED]
     asyncio.run(scenario())
 
 
@@ -611,8 +668,8 @@ def test_rejected_links_do_not_fall_back_to_ready_pairs() -> None:
         {"source": dict(start=0, end=1, text="B"), "target": dict(start=0, end=1, text="甲")},
     ]}
     controller, _, _ = make(FakeClient(), payload)
-    assert [p.status for p in controller.current_pairs()] == ["needs_manual_split"]
+    assert [p.status for p in controller.edits.current_pairs()] == ["needs_manual_split"]
     controller.edits.open_document({**payload, "alignments": None})
-    assert controller.cached_pairs() is None
-    pairs = controller.current_pairs()
-    assert controller.cached_pairs() is pairs and all(p.status == "ready" for p in pairs)
+    assert controller.edits.cached_pairs() is None
+    pairs = controller.edits.current_pairs()
+    assert controller.edits.cached_pairs() is pairs and all(p.status == "ready" for p in pairs)

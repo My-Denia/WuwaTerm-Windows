@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import markdown_report as mdr
 from .. import segment_records as sr
@@ -17,10 +17,13 @@ from .. import strings
 from .. import structured_formats as sf
 from ..file_io import atomic_write_bytes as atomic_write_bytes
 from ..document.ownership import Document
-from ..document_edits import copy_payload, normalize_semantic
+from ..document_edits import copy_payload
 from ..manuscript import save_workfile, valid_format_envelope
 from ..segmentation import STATUS_READY
-from .review_coordinator import offset_span
+from ..semantic_session import _offset as offset_span
+
+if TYPE_CHECKING:
+    from ..document_controller import DocumentRunController
 
 MAX_IMPORT_BYTES = 1_048_576
 TEXT_SUFFIXES = (".txt", ".md")
@@ -34,21 +37,6 @@ def has_recovery_content(payload: Mapping[str, Any]) -> bool:
     return (payload.get("format_envelope") is not None
             or any(bool(payload.get(k)) for k in ("source", "target", "choices", "history", "semantic_decisions",
                                                  "paragraph_protection", "entity_profiles")))
-
-
-def prepare_recovery_snapshot(
-    payload: Mapping[str, Any],
-    semantic_texts_fn: Callable[[dict[str, Any]], list[dict[str, Any]]],
-    *,
-    segment_cursor: int | None = None,
-) -> dict[str, Any]:
-    snapshot = copy_payload(dict(payload))
-    snapshot, _ = sr.with_file_parts(snapshot, segment_cursor=segment_cursor)
-    if snapshot.get("semantic_decisions") or snapshot.get("semantic_history"):
-        snapshot.setdefault("semantic_history", [])
-        snapshot["semantic_texts"] = semantic_texts_fn(snapshot)
-        normalize_semantic(snapshot)
-    return snapshot
 
 
 def is_report_file(path: Path) -> bool:
@@ -368,22 +356,13 @@ def save_manuscript_file(
     return written, adopted_parts, features, checks_left_out
 
 
-def build_report_input(
-    *,
-    payload: Mapping[str, Any],
-    review_state: str,
-    session_snapshots: Sequence[dict[str, Any]],
-    long_mode: bool,
-    records: Sequence[dict[str, Any]] | None,
-    term_state_fn: Callable[[Mapping[str, Any]], str],
-    issues: Sequence[Any],
-    decisions: Sequence[Any],
-    issue_state_fn: Callable[[Any], str],
-    pairs: Sequence[Any],
-    session_result_for: Callable[[Any, str, str], Any],
-    is_session_choice: Callable[[Mapping[str, Any] | None], bool],
-) -> dict[str, Any]:
-    """Assemble the pure-Python Markdown report projection matching the Web contract."""
+def build_report_input(controller: DocumentRunController) -> dict[str, Any]:
+    """Project the current manuscript and its checks without consulting any widgets."""
+    edits, reviews, session = controller.edits, controller.reviews, controller.session
+    records = edits.records(reviews.term_basis)
+    pairs = edits.current_pairs()
+    payload = edits.review_payload()
+    long_mode = edits.long_now()
     source, target, direction = payload["source"], payload["target"], payload["direction"]
 
     def snapshot(entry: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -392,7 +371,7 @@ def build_report_input(
         return {
             **entry,
             "resolutions": entry.get("resolutions"),
-            "trusted": any(entry == own for own in session_snapshots),
+            "trusted": any(entry == own for own in edits.trusted_snapshots),
         }
 
     history = [] if long_mode else payload["history"]
@@ -401,7 +380,7 @@ def build_report_input(
     current = bool(
         latest
         and latest["trusted"]
-        and review_state == "current"
+        and reviews.review_state == "current"
         and latest["source"] == source
         and latest["target"] == target
         and latest["direction"] == direction
@@ -411,12 +390,15 @@ def build_report_input(
     draft = {"source": source, "target": target, "direction": direction, "alignments": payload["alignments"]}
 
     segment_terms = None
+    current_count = 0
     if records is not None:
         segment_terms = []
+        features = reviews.review_features()
         for index, record in enumerate(records):
-            state = term_state_fn(record)
             if record["result"] is None and not record["choices"]:
                 continue
+            state = reviews.record_views.get(record, payload, reviews.term_basis, features).state
+            current_count += state == "current"
             findings = []
             if record["result"] is not None:
                 for finding in sr.expand_result(record, source, target)["findings"]:
@@ -445,12 +427,13 @@ def build_report_input(
             })
 
     semantic_part = None
-    if issues or decisions:
+    issues = session.issues()
+    if issues or edits.decisions() or session.results or session.targets:
         statuses = {"needs_reconfirm": "needs_reconfirmation", "ignored_carried": "ignored"}
         items = []
         for issue in issues:
             raw = issue.issue
-            state = issue_state_fn(issue)
+            state = reviews.issue_state(issue)
             items.append({
                 "issue_id": raw["id"],
                 "category": raw["category"],
@@ -464,11 +447,7 @@ def build_report_input(
                 "status": statuses.get(state, state),
             })
         ready = [pair for pair in pairs if pair.status == STATUS_READY]
-        reviewed = sum(
-            1
-            for pair in ready
-            if (result := session_result_for(pair, source, target)) is not None and result.report is not None
-        )
+        reviewed = len(session.reviewed(ready, source, target))
         semantic_part = {
             "items": items,
             "resolved": sum(1 for item in items if item["status"] in ("accepted", "adjusted", "ignored")),
@@ -479,7 +458,7 @@ def build_report_input(
         rec_list = records or []
         if not any(record["result"] is not None for record in rec_list):
             currency = "none"
-        elif all(pair.status == STATUS_READY for pair in pairs) and all(term_state_fn(r) == "current" for r in rec_list):
+        elif current_count == len(rec_list) and all(pair.status == STATUS_READY for pair in pairs):
             currency = "current"
         else:
             currency = "stale"
@@ -490,7 +469,7 @@ def build_report_input(
         "previous": previous,
         "currency": currency,
         "choices": payload["choices"],
-        "reconciled": mdr.reconcile_choices(payload["choices"], draft, latest, own=is_session_choice),
+        "reconciled": mdr.reconcile_choices(payload["choices"], draft, latest, own=edits.is_session_choice),
         "comparison": mdr.compare_reports(previous, latest) if latest and previous else None,
         "semantic": semantic_part,
         "segment_terms": segment_terms,
@@ -498,5 +477,5 @@ def build_report_input(
     }
 
 
-def render_report_markdown(report_input: Mapping[str, Any]) -> str:
-    return mdr.render(dict(report_input))
+def render_report_markdown(controller: DocumentRunController) -> str:
+    return mdr.render(build_report_input(controller))

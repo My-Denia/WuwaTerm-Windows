@@ -23,6 +23,21 @@ def _call(snapshot, **args):
     return handle, info, value
 
 
+def review_positions(edits, ranges):
+    """Follow scalar ranges through one transaction. A touched range is stale."""
+    return _call(None, op="review_positions", edits=edits, ranges=ranges)[2] if ranges else []
+
+
+def review_map(records, cores, progress, saved):
+    """Source ranges already follow the Qt transactions. Only a file can need fingerprint recovery."""
+    return _call(
+        None, op="review_map",
+        old=[(r["source_start"], r["source_end"]) for r in records],
+        new=[source for source, _ in cores],
+        saved=saved, current=progress["current"], completed=progress["completed"],
+    )[2]
+
+
 @dataclass(frozen=True, eq=False)
 class Document:
     source: str
@@ -59,10 +74,18 @@ class Document:
         return Document(source, target, handle, info, self.request if token is None else token,
                         self.revision if op == "mark" else object())
 
-    def reuse(self, matches):
-        handle, info, writes = _call(self.snapshot, op="reuse", matches=matches)
-        target = _call(handle, op="text", side="target")[2]
-        return Document(self.source, target, handle, info), writes
+    def reuse(self, matches) -> tuple[Document, list[tuple[str, int, int, int]]]:
+        """Apply the kernel's ascending original target edits in a single pass."""
+        handle, info, changes = _call(self.snapshot, op="reuse", matches=matches)
+        chunks, edits = [], []
+        cursor = 0
+        for start, end, inserted in changes:
+            chunks.extend((self.target[cursor:start], inserted))
+            edits.append(("target", start, end, len(inserted)))
+            cursor = end
+        chunks.append(self.target[cursor:])
+        edits.reverse()
+        return Document(self.source, "".join(chunks), handle, info), edits
 
     @cached_property
     def planned(self):
@@ -165,10 +188,10 @@ def realign(doc, alignments, *, action="align"):
     return doc.change("align", pairs=alignments, action=action)
 
 
-def mark(result, request, ranges=None):
+def mark(result, request, ranges=None, *, over=None):
     if request is None:
         raise ValueError("missing request identity")
-    return result.document.change("mark", token=request, ranges=ranges)
+    return result.document.change("mark", token=request, ranges=ranges, over=over)
 
 
 def asked(doc, request):
@@ -201,9 +224,3 @@ def land_over(doc, request, sent, start, end, text, refs=(), *, human=False):
 def land(doc, request, sent, start, end, text, refs=()):
     landed = land_over(doc, request, sent, start, end, text, refs)
     return landed and landed.document
-
-
-def replace_pair(doc, a, b, x, y, text, refs=(), human=False):
-    snapshot, info, written = _call(doc.snapshot, op="write", source=[a, b], over=[x, y],
-                                    written=text, refs=refs, human=human)
-    return Document(doc.source, doc.target[:x] + written + doc.target[y:], snapshot, info, doc.request)

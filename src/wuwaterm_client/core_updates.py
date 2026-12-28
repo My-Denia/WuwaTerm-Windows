@@ -49,6 +49,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from http.client import IncompleteRead
+from importlib import metadata
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -84,6 +85,7 @@ MAX_REASON_CHARS = 300
 INNER_MANIFEST_NAME = "core-manifest.json"
 _VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
 _STABLE_TAG = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)\Z")
+_WINDOWS_KERNEL = re.compile(r"wuwaterm_text_kernel-([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})-cp[0-9]+-abi3-win_amd64\.whl")
 _PROTOCOL = re.compile(r"v([0-9]+)\Z")
 DICTIONARY_UPDATE_SUPPLEMENT = "supplement"
 
@@ -189,6 +191,10 @@ class CoreVersion:
 
     version: str
     tag: str
+    editor_kernel: str | None = None
+
+    def offers_newer_kernel(self, installed: str) -> bool:
+        return bool(self.editor_kernel and _version_key(self.editor_kernel) > _version_key(installed))
 
 
 @dataclass(frozen=True)
@@ -230,6 +236,15 @@ class CoreUpdateState:
 
 def _version_key(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split("."))
+
+
+def editor_kernel_version() -> str | None:
+    """Read the native distribution loaded by this GUI, independent of the Core process."""
+    try:
+        installed = metadata.version("wuwaterm-text-kernel")
+    except metadata.PackageNotFoundError:
+        return None
+    return installed if len(installed) < 32 and _VERSION.fullmatch(installed) else None
 
 
 def _release_base_url(version: str) -> str:
@@ -281,9 +296,13 @@ def stable_versions(payload: bytes | str) -> tuple[CoreVersion, ...]:
             "release-manifest.json",
             "SHA256SUMS",
         }
-        if not required <= _release_asset_names(item):
+        assets = _release_asset_names(item)
+        if not required <= assets:
             continue
-        found.setdefault(version, CoreVersion(version=version, tag=tag))
+        # A published Windows wheel can flag an editor update. It is never
+        # installed into this process and is not an API compatibility gate.
+        kernels = {m[1] for name in assets if (m := _WINDOWS_KERNEL.fullmatch(name))}
+        found.setdefault(version, CoreVersion(version, tag, kernels.pop() if len(kernels) == 1 else None))
     return tuple(found[version] for version in sorted(found, key=_version_key, reverse=True))
 
 

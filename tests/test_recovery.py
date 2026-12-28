@@ -335,6 +335,29 @@ def _drain_result(view):
     pytest.fail("draft completion was not delivered")
 
 
+def test_reading_does_not_postpone_or_repeat_a_pending_write(tmp_path, qapp) -> None:
+    path = tmp_path / "draft-own.json"
+    view = _view(path)
+    try:
+        timer = view._recovery_timer
+        timer.setInterval(60_000)
+        view.source_edit.textCursor().insertText("第一行。")
+        clock = timer.timerId()
+        assert timer.isActive()
+        view._update_controls()
+        view.source_edit.textCursor().insertText("继续输入。")
+        assert timer.timerId() == clock
+        timer.timeout.emit()
+        assert view._drafts.wait()
+        _drain_result(view)
+        view._update_controls()
+        assert not timer.isActive()
+        assert recovery.load_recovery(path).payload["source"] == "第一行。继续输入。"
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
 def test_no_draft_is_written_without_its_lock(tmp_path, monkeypatch, qapp) -> None:
     folder = tmp_path / "recovery"
     held, claim = [False], manuscript_view.claim_draft
