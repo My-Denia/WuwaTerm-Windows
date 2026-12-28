@@ -1111,6 +1111,7 @@ class TermReview(NamedTuple):
     places: list[dict]
     groups: list[dict]
     ambiguous: list[tuple[dict, tuple[int, int, int] | None]]
+    problems: tuple[int, ...] = ()
 
 
 def term_review(
@@ -1246,7 +1247,12 @@ def term_review(
             "unverified_segments": [i + 1 for i in group["unchecked"]],
             "occurrences": occurrences,
         })
-    return TermReview(report, places, groups, ambiguous)
+    # The report is immutable between checks. F7 walks this sequence even
+    # while the visible Qt rows are filtered or grouped by term.
+    problems = tuple(p["finding_index"] for p in places
+                     if p["attention"] in ("pending", "conflict")
+                     and p["verdict"] in ("confirmed_conflict", "needs_review"))
+    return TermReview(report, places, groups, ambiguous, problems)
 
 
 def parts_for_file(parts: Parts) -> tuple[Parts, bool]:

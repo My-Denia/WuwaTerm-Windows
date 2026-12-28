@@ -281,7 +281,6 @@ def test_add_remove_findings_touches_only_the_rows_it_changed(qapp) -> None:
     view.show()
     qapp.processEvents()
     findings_spy = _ModelSignalSpy(view.findings)
-    groups_spy = _ModelSignalSpy(view.term_groups)
     try:
         view._controller.reviews.capabilities = frozenset()
         view._term_basis = basis
@@ -295,26 +294,21 @@ def test_add_remove_findings_touches_only_the_rows_it_changed(qapp) -> None:
         qapp.processEvents()
 
         findings_spy.reset()
-        groups_spy.reset()
         view._controller.edits.put_parts(parts)
         view._show_segment_term_report()
         qapp.processEvents()
 
         findings = findings_spy.snapshot()
-        groups = groups_spy.snapshot()
 
         # No whole-table reset, and the changed rows stay a small minority.
         assert findings["model_reset_count"] == 0
-        assert groups["model_reset_count"] == 0
         assert findings["touched_ratio"] < 0.10, findings
-        assert groups["touched_ratio"] < 0.10, groups
         # The five segments are really there: three gained a finding, two lost one.
         assert findings["rows_inserted_rows"] == 3
         assert findings["rows_removed_rows"] == 2
 
         # The same edit coming back is a no-op for the models.
         findings_spy.reset()
-        groups_spy.reset()
         view._controller.edits.put_parts(base_parts)
         view._show_segment_term_report()
         qapp.processEvents()
@@ -329,7 +323,6 @@ def test_add_remove_findings_touches_only_the_rows_it_changed(qapp) -> None:
         assert view.findings.source_model.row_at(view.findings.current_source_row()) is not None
     finally:
         findings_spy.close()
-        groups_spy.close()
         view._derived_timer.stop()
         view._caret_timer.stop()
         view._recovery_timer.stop()

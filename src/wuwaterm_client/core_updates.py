@@ -194,7 +194,7 @@ class CoreVersion:
     editor_kernel: str | None = None
 
     def offers_newer_kernel(self, installed: str) -> bool:
-        return bool(self.editor_kernel and _version_key(self.editor_kernel) > _version_key(installed))
+        return bool(self.editor_kernel and version_key(self.editor_kernel) > version_key(installed))
 
 
 @dataclass(frozen=True)
@@ -234,7 +234,7 @@ class CoreUpdateState:
     installed_versions: tuple[str, ...]
 
 
-def _version_key(version: str) -> tuple[int, ...]:
+def version_key(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split("."))
 
 
@@ -303,7 +303,7 @@ def stable_versions(payload: bytes | str) -> tuple[CoreVersion, ...]:
         # installed into this process and is not an API compatibility gate.
         kernels = {m[1] for name in assets if (m := _WINDOWS_KERNEL.fullmatch(name))}
         found.setdefault(version, CoreVersion(version, tag, kernels.pop() if len(kernels) == 1 else None))
-    return tuple(found[version] for version in sorted(found, key=_version_key, reverse=True))
+    return tuple(found[version] for version in sorted(found, key=version_key, reverse=True))
 
 
 # -- Identity and compatibility -------------------------------------------
@@ -452,7 +452,7 @@ def installed_versions(app_dir: Path | None = None) -> tuple[str, ...]:
         if _VERSION.fullmatch(entry.name) is not None
         and (entry / WINDOWS_ENTRYPOINT).is_file()
     }
-    return tuple(sorted(versions, key=_version_key, reverse=True))
+    return tuple(sorted(versions, key=version_key, reverse=True))
 
 
 # -- The selection record --------------------------------------------------
@@ -621,6 +621,22 @@ class RuntimeChoice:
     # False when the trial outcome could not be written to the record.
     recorded: bool = True
 
+    def bundled_web_version(self) -> str | None:
+        """Static workbench shipped in this bundle, independent of any Web override."""
+        if self.origin not in ("builtin", "selected") or not self.executable:
+            return None
+        from wuwaterm.workbench_archive import WorkbenchArchiveError, read_workbench_stamp
+
+        try:
+            stamp = read_workbench_stamp(
+                self.executable.parent / "web",
+                api_version=SUPPORTED_API_VERSIONS[0],
+                local_control_version=LOCAL_CONTROL_VERSION,
+            )
+        except (WorkbenchArchiveError, RecursionError):
+            return None
+        return stamp.version if _VERSION.fullmatch(stamp.version) else None
+
     @cached_property
     def _dictionary_target(self) -> tuple[str, str] | None:
         # Only the running Core decides which data a normal update fetches.
@@ -667,7 +683,7 @@ class RuntimeChoice:
             return supplement
         current = snapshot.source_game_version
         if current and _VERSION.fullmatch(current):
-            if _version_key(current) > _version_key(version):
+            if version_key(current) > version_key(version):
                 return None
             if not snapshot.pinned_commit and current == version:
                 return supplement

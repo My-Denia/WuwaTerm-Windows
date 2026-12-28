@@ -415,7 +415,120 @@ def test_manuscript_view_prompt_references_stale_and_never_persisted_in_workfile
     view.target_edit.selectAll()
     view.target_edit.insertPlainText("Jinhsi is the Magistrate of Jinzhou (edited).")
     assert view.prompt_references_panel.is_stale
+    view.undo_button.click()
+    assert view.prompt_references_panel.record and not view.prompt_references_panel.is_stale
+    view.source_edit.selectAll()
+    view.source_edit.insertPlainText("另一个人物。")
+    assert not view._collect_official_terms().terms
     view.close()
+
+
+def test_one_remaining_unit_has_its_own_evidence_and_never_claims_the_whole_draft(qapp, monkeypatch):
+    from wuwaterm_client.document.ownership import Document
+
+    phrase = "今汐是今州令尹。"
+    source = phrase + "\n\n" + phrase
+    target = "Jinhsi is the Magistrate of Jinzhou."
+
+    def handler(request):
+        assert request.url.path == "/v1/documents/translations"
+        return ds.answer(request, target, prompt_references=_prompt_refs_json())
+
+    client = _client(handler)
+    client._capabilities = ALL_CAPS
+    view = ManuscriptView(client)
+    view.set_capabilities(ALL_CAPS)
+    view.retrieval_bar.set_include_prompt_references(True)
+    doc = Document.seed(source, target, [dict(start=0, end=len(phrase), left=0, right=len(target))])
+    view._replace_document(dict(empty_workfile(), source=source, target=target, direction="en"), None, doc)
+    edits = view._controller.edits
+    monkeypatch.setattr(edits, "memory_units", lambda: pytest.fail("reading evidence loaded the memory table"))
+
+    async def translate():
+        view._translate()
+        await view._controller.translator.translate_task
+        await client.aclose()
+
+    def read(at):
+        view.segment_list.setCurrentRow(-1)
+        view.source_edit.set_raw_cursor_offset(at)
+        view._caret_side = "source"
+        view._render_prompt_references()
+        return view.prompt_references_panel.record
+
+    try:
+        asyncio.run(translate())
+        assert view.target_edit.raw_text() == target + "\n\n" + target
+        assert read(0) is None
+        assert read(len(phrase) + 2).segment_index == 1
+        assert not view.prompt_references_panel.is_stale
+        assert len(view._collect_official_terms().terms) == 2
+        view.source_edit.selectAll()
+        view.source_edit.insertPlainText("换了一篇稿件。")
+        assert not view._collect_official_terms().terms
+        view.undo_button.click()
+        assert read(0) is None and read(len(phrase) + 2).segment_index == 1
+        assert len(view._collect_official_terms().terms) == 2
+        view.prompt_references_panel.clear_button.click()
+        assert read(len(phrase) + 2) is None and not view._collect_official_terms().terms
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+@pytest.mark.parametrize("clear", [True, False])
+def test_a_late_delivery_never_resets_references_after_an_edit_or_clear(qapp, clear):
+    head = dict(start=0, end=5, core_start=0, core_end=3)
+    tail = dict(start=5, end=8, core_start=5, core_end=8)
+
+    class Events(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield ds.begin(2) + ds.frame("unit", **head)
+            yield ds.frame("segment", **head, text="Jinhsi.", kind="llm", dictionary_miss=False,
+                           prompt_references=_prompt_refs_json())
+            view._follow_caret()
+            assert view.prompt_references_panel.record.segment_index == 0
+            if clear:
+                view.prompt_references_panel.clear_button.click()
+                assert not view._collect_official_terms().terms
+            else:
+                view.target_edit.set_raw_cursor_offset(2)
+                view.target_edit.insertPlainText("!")
+            yield ds.frame("unit", **tail)
+            yield ds.frame("segment", **tail, text="Jiyan.", kind="llm", dictionary_miss=False,
+                           prompt_references=_prompt_refs_json())
+            yield ds.complete(2)
+
+    client = _client(lambda _: httpx.Response(200, stream=Events()))
+    client._capabilities = ALL_CAPS
+    view = ManuscriptView(client)
+    view.set_capabilities(ALL_CAPS)
+    view.retrieval_bar.set_include_prompt_references(True)
+    view._replace_document(dict(empty_workfile(), source="今汐。\n\n忌炎。", direction="en"))
+
+    async def run():
+        view._translate()
+        await view._controller.translator.translate_task
+        await client.aclose()
+
+    try:
+        asyncio.run(run())
+        assert view._payload["target"] == ("Jinhsi." if clear else "Ji!nhsi.") + "\n\nJiyan."
+        view._caret_side = "source"
+        view._follow_caret()
+        if clear:
+            assert view.prompt_references_panel.record is None
+        else:
+            assert view.prompt_references_panel.record.segment_index == 0
+            assert view.prompt_references_panel.is_stale
+        view.source_edit.set_raw_cursor_offset(5)
+        view._caret_side = "source"
+        view._follow_caret()
+        assert view.prompt_references_panel.record.segment_index == 1
+        assert not view.prompt_references_panel.is_stale
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
 
 
 def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp) -> None:

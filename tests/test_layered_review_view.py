@@ -16,7 +16,7 @@ import httpx
 import pytest
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QApplication
-from test_manuscript_semantic import issue, semantic_report
+from test_manuscript_semantic import issue, semantic_report, visible_issues
 
 from wuwaterm_client import markdown_report as mdr
 from wuwaterm_client import segmentation, strings, theme
@@ -142,8 +142,8 @@ def test_layer_one_runs_when_pressed_locates_and_is_never_written(qapp, tmp_path
         await settle(view)
         assert server.paths() == []
         assert view.l1_list.count() == 2
-        row = view.l1_list.item(0)
-        assert strings.MANUSCRIPT_L1_RULES["number_missing"] in row.text() and "100" in row.text()
+        row = view.l1_list.model().index(0, 0)
+        assert strings.MANUSCRIPT_L1_RULES["number_missing"] in row.data() and "100" in row.data()
         assert row.data(review_states.STATE_ROLE) == review_states.NEEDS_CHECK
         assert strings.MANUSCRIPT_L1_SUMMARY.format(checked=1, segments=1, count=2) in view.l1_status.text()
         assert view.l1_run_button.text() == strings.MANUSCRIPT_L1_RERUN.format(count=1)
@@ -214,7 +214,7 @@ def test_layer_two_folds_low_confidence_and_leaves_out_what_layer_one_shows(qapp
         view.l1_run_button.click()
         await settle(view)
         assert view.l1_list.count() == 2
-        assert [i.issue["confidence"] for i in view._issue_rows] == ["medium"]
+        assert [i.issue["confidence"] for i in visible_issues(view)] == ["medium"]
         assert view.l2_covered.text() == strings.MANUSCRIPT_L2_COVERED.format(count=1)
         assert view.semantic_track_button.text() == strings.MANUSCRIPT_TRACK_SEMANTIC.format(count=2)
         assert strings.MANUSCRIPT_L2_OVERVIEW.format(high=0, medium=1, low=1) in view.l2_overview.text()
@@ -224,7 +224,7 @@ def test_layer_two_folds_low_confidence_and_leaves_out_what_layer_one_shows(qapp
         assert view._current_issue().issue["confidence"] == "medium"
         # Opening the fold lists the low issue last.
         view.low_toggle.click()
-        assert [i.issue["confidence"] for i in view._issue_rows] == ["medium", "low"]
+        assert [i.issue["confidence"] for i in visible_issues(view)] == ["medium", "low"]
         assert view.low_toggle.text() == strings.MANUSCRIPT_L2_LOW_HIDE.format(count=1)
         assert view.l2_note.isHidden()
         # An obsolete structure view cannot suppress a finding while pairing is pending.
@@ -259,7 +259,7 @@ def test_one_edit_renders_the_layer_two_rows_once(qapp) -> None:
         # Layer 1 holds a result and Layer 2 a list: the state where the card
         # refreshes the issue rows itself.
         assert view._controller.reviews.structure.results and view._session.issues()
-        assert [i.issue["confidence"] for i in view._issue_rows] == ["medium"]
+        assert [i.issue["confidence"] for i in visible_issues(view)] == ["medium"]
         refreshed: list[int] = []
         rebuild = view._refresh_semantic
 
@@ -275,10 +275,10 @@ def test_one_edit_renders_the_layer_two_rows_once(qapp) -> None:
         assert len(refreshed) == 1, "one committed edit renders the Layer 2 rows once"
         # The one pass is the one that shows what the edit left: rebuilding
         # again changes nothing and no rows are left waiting for a redraw.
-        rows = list(view._issue_rows)
+        rows = list(visible_issues(view))
         assert view._rows_dirty is False
         view._refresh_semantic()
-        assert list(view._issue_rows) == rows
+        assert list(visible_issues(view)) == rows
     asyncio.run(scenario())
 
 
@@ -295,7 +295,7 @@ def test_layer_one_leaves_out_a_low_confidence_issue_while_every_issue_is_folded
         view._start_review()
         await settle(view)
         view._show_track(TRACK_SEMANTIC)
-        assert view._issue_rows == [] and len(view._session.issues()) == 1
+        assert visible_issues(view) == [] and len(view._session.issues()) == 1
         assert view.low_toggle.text() == strings.MANUSCRIPT_L2_LOW_SHOW.format(count=1)
         assert view.semantic_track_button.text() == strings.MANUSCRIPT_TRACK_SEMANTIC.format(count=1)
         view.l1_run_button.click()
@@ -306,7 +306,7 @@ def test_layer_one_leaves_out_a_low_confidence_issue_while_every_issue_is_folded
         assert view.semantic_track_button.text() == strings.MANUSCRIPT_TRACK_SEMANTIC.format(count=0)
         assert strings.MANUSCRIPT_L2_OVERVIEW.format(high=0, medium=0, low=0) in view.l2_overview.text()
         view.low_toggle.setChecked(True)
-        assert view._issue_rows == []
+        assert visible_issues(view) == []
     asyncio.run(scenario())
 
 
@@ -358,7 +358,7 @@ def test_ambiguous_names_are_folded_after_the_judged_findings_and_not_counted(qa
         # Confirmed findings are hidden by the default "仅看未处理" filter until "全部" is selected.
         assert view.term_filter_combo.currentData() == "unhandled"
         assert view.findings.count() == 0
-        assert view.finding_count.text() == strings.MANUSCRIPT_FINDING_COUNT.format(current=0, total=1)
+        assert view.finding_count.text() == strings.MANUSCRIPT_FINDING_COUNT.format(current=0, total=0)
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
         assert view.findings.count() == 1
         assert view.finding_count.text() == strings.MANUSCRIPT_FINDING_COUNT.format(current=1, total=1)
@@ -369,7 +369,7 @@ def test_ambiguous_names_are_folded_after_the_judged_findings_and_not_counted(qa
         assert view.ambiguous_area.isVisibleTo(view)
         assert view.ambiguous_list.count() == 1
         second = AMBIGUOUS_SOURCE.index("椿", 1)
-        assert view.ambiguous_list.item(0).text() == strings.MANUSCRIPT_AMBIGUOUS_ITEM_DOCUMENT.format(
+        assert view.ambiguous_list.model().index(0, 0).data() == strings.MANUSCRIPT_AMBIGUOUS_ITEM_DOCUMENT.format(
             text="椿", start=second + 1, end=second + 1)
         adopt = view.ambiguous_adopt_button
         assert view.ambiguous_combo.count() == 1 and view.ambiguous_combo.currentData() == CANDIDATE["candidate_id"]
@@ -382,7 +382,7 @@ def test_ambiguous_names_are_folded_after_the_judged_findings_and_not_counted(qa
         assert (choice["choice"], choice["candidate"]["en"]) == ("official_pair", "Camellya")
         assert view.status_label.text() == strings.MANUSCRIPT_AMBIGUOUS_ADOPTED.format(zh="椿", en="Camellya")
         assert view.findings.count() == 1 and view.ambiguous_list.count() == 1
-        assert strings.MANUSCRIPT_AMBIGUOUS_STAGED in view.ambiguous_list.item(0).text()
+        assert strings.MANUSCRIPT_AMBIGUOUS_STAGED in view.ambiguous_list.model().index(0, 0).data()
         # The exported report says the choice goes out, not that a desktop never sends it.
         exported = view.report_markdown()
         assert mdr.CHOICE_REASONS["position_basis_match"] in exported
@@ -439,7 +439,7 @@ def test_long_manuscripts_resolve_an_ambiguous_name_as_a_segment_choice(qapp) ->
         view.ambiguous_toggle.click()
         view.ambiguous_list.setCurrentRow(0)
         finding, ref = view._terms.ambiguous[0]
-        assert view.ambiguous_list.item(0).text().startswith(
+        assert view.ambiguous_list.model().index(0, 0).data().startswith(
             strings.MANUSCRIPT_AMBIGUOUS_ITEM.format(text="椿", number=2))
         view.ambiguous_ignore_button.click()
         record = view._payload["segments"][1]
@@ -514,7 +514,7 @@ def test_every_layer_open_never_widens_the_inspector(qapp, scheme, font_scale) -
             view._show_track(track)
             for _ in range(3):
                 QApplication.processEvents()
-            assert view.l1_list.count() and view.ambiguous_list.count() and view._issue_rows
+            assert view.l1_list.count() and view.ambiguous_list.count() and visible_issues(view)
             assert scroll.horizontalScrollBar().maximum() == 0, (scheme, font_scale, track)
             room = scroll.viewport().width() - scroll.widget().minimumSizeHint().width()
             assert room >= 40, (scheme, font_scale, track, room)
@@ -580,7 +580,7 @@ def test_layer_two_handled_low_confidence_only_keeps_handled_toggle_reachable(qa
             assert view.semantic_list.count() == 1
             view.semantic_list.setCurrentRow(0)
             view.ignore_button.click()
-            assert view._issue_state(only_rows := view._layer2_listed[0]) == "ignored"
+            assert view._issue_state(only_rows := view._session.issues()[0]) == "ignored"
             assert not view.low_toggle.isVisibleTo(view)
             assert view.handled_toggle.isVisibleTo(view)
             assert view.handled_toggle.text() == strings.MANUSCRIPT_L2_HANDLED_SHOW.format(count=1)
@@ -598,7 +598,7 @@ def test_layer_two_handled_low_confidence_only_keeps_handled_toggle_reachable(qa
             assert view.semantic_list.count() == 0
             view.low_toggle.click()
             assert view.semantic_list.count() == 1
-            assert view._issue_state(view._issue_rows[0]) == "ignored"
+            assert view._issue_state(visible_issues(view)[0]) == "ignored"
         finally:
             view.close()
 

@@ -33,9 +33,9 @@ from .. import consistency_lqa as clqa
 from .. import strings
 from .. import structured_formats as sf
 from . import review_states
-from .components import ChevronComboBox, set_dynamic_property
+from .components import ChevronComboBox, ChevronSpinBox, set_dynamic_property
 from .icons import icon
-from .review_models import ModelListView, ReviewRow
+from .review_models import AUX_ROLE, ModelListView, ReviewRow
 from .term_report_view import TERM_FILTER_LABELS
 
 
@@ -133,7 +133,7 @@ class LayersCardWidget(QFrame):
 
 
 class TermsTrackWidget(QWidget):
-    """Term review sub-track: grouped/ordered ModelListViews, ambiguous names, details & replace."""
+    """Inspect one occurrence in the manuscript or grouped by term."""
 
     def __init__(
         self,
@@ -151,7 +151,7 @@ class TermsTrackWidget(QWidget):
         self.terms_note = QLabel(strings.MANUSCRIPT_TERMS_NOTE, self)
         self.terms_note.setObjectName("secondaryText")
         self.terms_note.setWordWrap(True)
-        term_details.addWidget(self.terms_note)
+        self.terms_note.setTextFormat(Qt.TextFormat.PlainText)
 
         self.term_toolbar = QWidget(self)
         self.term_toolbar.setObjectName("inspectorBody")
@@ -180,18 +180,30 @@ class TermsTrackWidget(QWidget):
         self.term_toolbar.hide()
         term_details.addWidget(self.term_toolbar)
 
-        self.term_groups = ModelListView(self)
-        self.term_groups.setMinimumHeight(140)
-        self.term_groups.setMaximumHeight(175)
-        self.term_groups.setAccessibleName(strings.MANUSCRIPT_INSPECTOR_TITLE)
-        self.term_groups.hide()
-        term_details.addWidget(self.term_groups)
-
         self.findings = ModelListView(self)
-        self.findings.setMinimumHeight(76)
-        self.findings.setMaximumHeight(220)
+        self.findings.proxy_model.setSortRole(AUX_ROLE)
+        self.findings.setUniformItemSizes(True)
+        self.findings.setWordWrap(False)
+        self.findings.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.findings.setMinimumHeight(140)
+        self.findings.setMaximumHeight(190)
+        self.findings.setToolTip(strings.MANUSCRIPT_TERMS_NOTE)
         self.findings.setAccessibleName(strings.MANUSCRIPT_INSPECTOR_TITLE)
         term_details.addWidget(self.findings)
+        self.replacement_area = QWidget(self)
+        self.replacement_area.setObjectName("inspectorBody")
+        replacement = QHBoxLayout(self.replacement_area)
+        replacement.setContentsMargins(0, 0, 0, 0)
+        self.replacement_edit = QLineEdit(self.replacement_area)
+        self.replacement_edit.setAccessibleName(strings.MANUSCRIPT_REPLACEMENT)
+        self.replacement_edit.setPlaceholderText(strings.MANUSCRIPT_REPLACEMENT_HINT)
+        self.replace_button = QPushButton(strings.MANUSCRIPT_REPLACE, self.replacement_area)
+        replacement.addWidget(self.replacement_edit, 1)
+        replacement.addWidget(self.replace_button)
+        self.replacement_area.hide()
+        term_details.addWidget(self.replacement_area)
+
+        term_details.addWidget(self.terms_note)
 
         self.ambiguous_toggle = _ElidingButton(parent=self)
         self.ambiguous_toggle.setObjectName("commandButton")
@@ -248,6 +260,7 @@ class TermsTrackWidget(QWidget):
         self.finding_title = QLabel(strings.MANUSCRIPT_FINDING_PROMPT, self)
         self.finding_title.setObjectName("findingTitle")
         self.finding_title.setWordWrap(True)
+        self.finding_title.setTextFormat(Qt.TextFormat.PlainText)
         pair.addWidget(self.finding_title)
         self.inspector_hint = QLabel(self)
         self.inspector_hint.setObjectName("secondaryText")
@@ -284,6 +297,7 @@ class TermsTrackWidget(QWidget):
         self.finding_positions.setWordWrap(True)
         self.candidates_label = QLabel(self)
         self.candidates_label.setWordWrap(True)
+        self.candidates_label.setTextFormat(Qt.TextFormat.PlainText)
         term_details.addWidget(self.candidates_label)
 
         self.choice_area = QWidget(self)
@@ -321,40 +335,20 @@ class TermsTrackWidget(QWidget):
         self.lookup_button = _ElidingButton(strings.NAV_ITEM_TERMS, self)
         self.lookup_button.setIcon(icon("external-link"))
         self.lookup_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-        self.replace_toggle = _ElidingButton(strings.MANUSCRIPT_REPLACE, self)
-        self.replace_toggle.setCheckable(True)
-        self.replace_toggle.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-        term_actions = QHBoxLayout()
-        term_actions.setSpacing(6)
-        term_actions.addWidget(self.replace_toggle)
-        term_actions.addWidget(self.lookup_button)
-        term_actions.addStretch(1)
-        term_details.addLayout(term_actions)
-
         self.promote_term_button = _ElidingButton(promote_label, self)
         self.promote_term_button.setToolTip(promote_tooltip)
         self.promote_term_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.promote_term_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-        term_details.addWidget(self.promote_term_button, 0, Qt.AlignmentFlag.AlignLeft)
+        term_actions = QHBoxLayout()
+        term_actions.addWidget(self.lookup_button)
+        term_actions.addWidget(self.promote_term_button)
+        term_actions.addStretch(1)
+        term_details.addLayout(term_actions)
 
         self.manual_edit_label = QLabel(strings.MANUSCRIPT_MANUAL_EDIT, self)
         self.manual_edit_label.setWordWrap(True)
         term_details.addWidget(self.manual_edit_label)
 
-        self.replacement_area = QWidget(self)
-        self.replacement_area.setObjectName("inspectorBody")
-        replacement = QVBoxLayout(self.replacement_area)
-        replacement.setContentsMargins(0, 0, 0, 0)
-        replacement_label = QLabel(strings.MANUSCRIPT_REPLACEMENT, self.replacement_area)
-        self.replacement_edit = QLineEdit(self.replacement_area)
-        self.replacement_edit.setPlaceholderText(strings.MANUSCRIPT_REPLACEMENT_HINT)
-        replacement_label.setBuddy(self.replacement_edit)
-        self.replace_button = QPushButton(strings.MANUSCRIPT_REPLACE, self.replacement_area)
-        replacement.addWidget(replacement_label)
-        replacement.addWidget(self.replacement_edit)
-        replacement.addWidget(self.replace_button)
-        self.replace_toggle.toggled.connect(self.replacement_area.setVisible)
-        term_details.addWidget(self.replacement_area)
         term_details.addStretch(1)
 
 
@@ -580,10 +574,7 @@ class SegmentsTrackWidget(QWidget):
         layout.addStretch(1)
 
 
-_CONSISTENCY_ISSUES_SHOWN = 40
 _CONSISTENCY_SEGMENTS_SHOWN = 6
-_CONSISTENCY_JUMPS_SHOWN = 6
-_CONSISTENCY_JUMPS_PER_ROW = 3
 
 
 class ConsistencyLqaCard(QFrame):
@@ -703,13 +694,6 @@ class ConsistencyLqaCard(QFrame):
         self.preview_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.preview_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.preview_scroll.setMaximumHeight(270)
-        self.preview_items_host = QWidget()
-        self.preview_items_host.setObjectName("inspectorBody")
-        self._preview_items_layout = QVBoxLayout(self.preview_items_host)
-        self._preview_items_layout.setContentsMargins(0, 0, 0, 0)
-        self._preview_items_layout.setSpacing(6)
-        self._preview_items_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self.preview_scroll.setWidget(self.preview_items_host)
         self.preview_scroll.verticalScrollBar().valueChanged.connect(self._on_preview_scrolled)
         self.preview_scroll.verticalScrollBar().rangeChanged.connect(self._on_preview_range_changed)
         self.preview_scroll.hide()
@@ -773,13 +757,6 @@ class ConsistencyLqaCard(QFrame):
         self._issues_layout.setSpacing(8)
         layout.addWidget(self.issues_host)
 
-        self.more_label = QLabel(self)
-        self.more_label.setObjectName("secondaryText")
-        self.more_label.setWordWrap(True)
-        self.more_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.more_label.hide()
-        layout.addWidget(self.more_label)
-        self._action_buttons: list[QPushButton] = []
         self._preview_checkboxes: dict[int, QCheckBox] = {}
         self._preview_unchecked: set[int] = set()
         self._pending_preview_scroll: int | None = None
@@ -792,68 +769,75 @@ class ConsistencyLqaCard(QFrame):
         self._on_preview_cancel: Callable[[], None] | None = None
         self._on_preview_goto_official: Callable[[], None] | None = None
         self._has_scan_content: bool = False
+        self._clear_preview_items()
 
         self.hide()
 
-    def _clear_issues(self) -> None:
-        self._action_buttons.clear()
-        while self._issues_layout.count():
-            item = self._issues_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
+    def _clear_issues(self, *, keep_picker: bool = False) -> None:
+        while self._issues_layout.count() > int(keep_picker):
+            item = self._issues_layout.takeAt(int(keep_picker))
+            if widget := item.widget():
+                widget.setEnabled(False)
                 widget.setParent(None)
                 widget.deleteLater()
 
     @staticmethod
-    def _format_segments(indices: tuple[int, ...], *, include_total: bool = True) -> str:
+    def _format_segments(indices: tuple[int, ...]) -> str:
         shown = strings.MANUSCRIPT_CONSISTENCY_SEGMENT_JOINER.join(
             str(idx + 1) for idx in indices[:_CONSISTENCY_SEGMENTS_SHOWN]
         )
         if len(indices) <= _CONSISTENCY_SEGMENTS_SHOWN:
             return shown
-        template = (
-            strings.MANUSCRIPT_CONSISTENCY_SEGMENTS_TRUNCATED
-            if include_total
-            else strings.MANUSCRIPT_CONSISTENCY_SEGMENTS_ELLIPSIS
-        )
-        return template.format(shown=shown, total=len(indices))
+        return strings.MANUSCRIPT_CONSISTENCY_SEGMENTS_ELLIPSIS.format(shown=shown)
 
-    def _add_jump_rows(
-        self,
-        parent_layout: QVBoxLayout,
-        parent_widget: QWidget,
-        segment_spans: list[tuple[int, clqa.DocSpan | None, clqa.DocSpan | None]],
-        on_jump: Callable[[clqa.DocSpan | None, clqa.DocSpan | None], None],
-    ) -> None:
-        visible = segment_spans[:_CONSISTENCY_JUMPS_SHOWN]
-        extra = len(segment_spans) - len(visible)
-        for offset in range(0, len(visible), _CONSISTENCY_JUMPS_PER_ROW):
-            chunk = visible[offset : offset + _CONSISTENCY_JUMPS_PER_ROW]
-            row = QHBoxLayout()
-            row.setContentsMargins(0, 0, 0, 0)
-            row.setSpacing(4)
-            for seg_idx, src_span, tgt_span in chunk:
-                btn = _ElidingButton(strings.MANUSCRIPT_CONSISTENCY_JUMP_SEGMENT.format(n=seg_idx + 1), parent_widget)
-                btn.setObjectName("commandButton")
-                btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-                btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-                btn.clicked.connect(lambda _checked=False, s=src_span, t=tgt_span: on_jump(s, t))
-                row.addWidget(btn)
-            row.addStretch(1)
-            parent_layout.addLayout(row)
-        if extra > 0:
-            more = QLabel(strings.MANUSCRIPT_CONSISTENCY_JUMP_MORE.format(n=extra), parent_widget)
-            more.setObjectName("secondaryText")
-            more.setWordWrap(True)
-            more.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-            parent_layout.addWidget(more)
+    def _add_places(self, column: QVBoxLayout, places: tuple[clqa.Occurrence, ...], on_jump, name: str) -> None:
+        """One control per visible spelling, including repeated hits in one unit."""
+        if not places:
+            return
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        column.addLayout(row)
+        direct = len(places) <= 3 and len({p.segment_index for p in places}) == len(places)
+        if direct:
+            for place in places:
+                label = strings.MANUSCRIPT_CONSISTENCY_JUMP_SEGMENT.format(n=place.segment_index + 1)
+                button = _ElidingButton(label)
+                button.setObjectName("commandButton")
+                button.setAccessibleName(f"{name} · {label}")
+                button.clicked.connect(
+                    lambda _=False, p=place, b=button: b.isEnabled() and on_jump(p.source_span, p.target_span)
+                )
+                row.addWidget(button)
+        else:
+            number = ChevronSpinBox()
+            number.setAccessibleName(strings.MANUSCRIPT_CONSISTENCY_OCCURRENCE.format(name=name))
+            number.setRange(1, len(places))
+            number.setSuffix(f" / {len(places)}")
+            number.setWrapping(True)
+            number.setKeyboardTracking(False)
+            jump = _ElidingButton()
+            jump.setObjectName("commandButton")
+            number.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            row.addWidget(number)
+            row.addWidget(jump)
+
+            def go(_=None, *, reveal=True):
+                place = places[number.value() - 1]
+                jump.setText(strings.MANUSCRIPT_CONSISTENCY_JUMP_SEGMENT.format(n=place.segment_index + 1))
+                if reveal and jump.isEnabled():
+                    on_jump(place.source_span, place.target_span)
+
+            go(reveal=False)
+            number.valueChanged.connect(go)
+            jump.clicked.connect(go)
+        row.addStretch(1)
 
     def invalidate_actions(self) -> None:
-        """Disable rendered unify actions immediately after a draft edit before debounced rescan."""
-        for btn in self._action_buttons:
-            btn.setEnabled(False)
+        """No navigation or preview may use old coordinates during a rescan."""
+        self.issues_host.setEnabled(False)
         if self.active_preview is not None:
             self.mark_preview_stale()
+
 
     def _sync_visibility(self) -> None:
         visible = (
@@ -900,6 +884,7 @@ class ConsistencyLqaCard(QFrame):
         self._on_preview_jump = None
         old_host = self.preview_scroll.takeWidget()
         if old_host is not None:
+            old_host.setEnabled(False)
             old_host.hide()
             old_host.deleteLater()
         self.preview_items_host = QWidget()
@@ -1026,7 +1011,7 @@ class ConsistencyLqaCard(QFrame):
             parts.append(
                 strings.MANUSCRIPT_CONSISTENCY_PREVIEW_SKIPPED_GROUP.format(
                     reason=cls._skip_reason_label(reason),
-                    segments=cls._format_segments(uniq, include_total=False),
+                    segments=cls._format_segments(uniq),
                     count=len(uniq),
                 )
             )
@@ -1094,6 +1079,8 @@ class ConsistencyLqaCard(QFrame):
     def mark_preview_stale(self, message: str | None = None) -> None:
         if self.active_preview is None:
             return
+        self._on_preview_jump = None
+        self.preview_items_host.setEnabled(False)
         self.active_preview = replace(self.active_preview, stale=True)
         self.preview_notice.setText(message or strings.MANUSCRIPT_CONSISTENCY_PREVIEW_STALE)
         self.preview_notice.show()
@@ -1230,7 +1217,8 @@ class ConsistencyLqaCard(QFrame):
             and preview.official_collision is None
             and preview.collision_state == "checked"
         )
-        self._on_preview_jump = on_jump
+        self._on_preview_jump = None if preview.stale else on_jump
+        self.preview_items_host.setEnabled(not preview.stale)
         if same_items:
             for seg_idx, box in self._preview_checkboxes.items():
                 box.blockSignals(True)
@@ -1295,304 +1283,120 @@ class ConsistencyLqaCard(QFrame):
         on_jump: Callable[[clqa.DocSpan | None, clqa.DocSpan | None], None],
         feedback_text: str = "",
         enabled: bool = True,
-        pending_collision_keys: Collection[str] = (),
-        failed_collision_keys: Collection[str] = (),
-        blocked_collision_keys: Collection[str] = (),
-        unready_collision_keys: Collection[str] = (),
+        collisions: dict[str, str | clqa.KnownOfficialTerm] | None = None,
         on_retry_collision: Callable[[str], None] | None = None,
         draft_snapshot: clqa.ConsistencyDraftSnapshot | None = None,
     ) -> None:
+        # Group by the spelling the reader sees. Never transfer a decision,
+        # collision status or patch scope between the entries in a group.
+        groups: dict[str, list[clqa.ConsistencyIssue]] = {}
+        for issue in scan.issues:
+            groups.setdefault(issue.source, []).append(issue)
+        previous = self.issues_host.findChild(ChevronComboBox)
+        active = previous.currentText() if previous else ""
+        old_row = previous.currentIndex() if previous else 0
         self._clear_issues()
-        has_issues = bool(scan.issues)
-        effective_feedback = feedback_text or (strings.MANUSCRIPT_CONSISTENCY_TRUNCATED_NOTE if scan.truncated else "")
-        has_feedback = bool(effective_feedback)
-        self._has_scan_content = has_issues or has_feedback
-        if not has_issues and not has_feedback:
-            self.title_label.setVisible(False)
-            self.note_label.setVisible(False)
-            self.feedback_label.clear()
-            self.feedback_label.hide()
-            self.more_label.hide()
-            self._sync_visibility()
+        self.issues_host.setEnabled(True)
+        self.issues_host.setVisible(bool(groups))
+        feedback = feedback_text or (strings.MANUSCRIPT_CONSISTENCY_TRUNCATED_NOTE if scan.truncated else "")
+        self.feedback_label.setText(feedback)
+        self.feedback_label.setVisible(bool(feedback))
+        self.title_label.setText(strings.MANUSCRIPT_CONSISTENCY_TITLE.format(n=len(scan.issues)))
+        self.title_label.setVisible(bool(groups))
+        self.note_label.setVisible(bool(groups))
+        self._has_scan_content = bool(groups or feedback)
+        self._sync_visibility()
+        if not groups:
             return
 
-        self.title_label.setText(strings.MANUSCRIPT_CONSISTENCY_TITLE.format(n=len(scan.issues)))
-        self.title_label.setVisible(has_issues)
-        self.note_label.setVisible(has_issues)
+        picker = ChevronComboBox(self.issues_host)
+        picker.setAccessibleName(strings.MANUSCRIPT_CONSISTENCY_PICK)
+        picker.setSizeAdjustPolicy(ChevronComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        picker.addItems(list(groups))
+        picker.setCurrentIndex(picker.findText(active) if active in groups else min(old_row, len(groups) - 1))
+        self._issues_layout.addWidget(picker)
+        picker.setVisible(len(groups) > 1)
 
-        if has_feedback:
-            self.feedback_label.setText(effective_feedback)
-            self.feedback_label.show()
-        else:
-            self.feedback_label.clear()
-            self.feedback_label.hide()
-
-        can_apply = enabled and not scan.truncated
-        shown = scan.issues[:_CONSISTENCY_ISSUES_SHOWN]
-        for issue in shown:
+        def show_term(source):
+            if not picker.isEnabledTo(self):
+                return
+            self._clear_issues(keep_picker=True)
             card = QFrame(self.issues_host)
             card.setObjectName("consistencyItem")
-            card_layout = QVBoxLayout(card)
-            card_layout.setContentsMargins(8, 6, 8, 6)
-            card_layout.setSpacing(4)
+            column = QVBoxLayout(card)
+            column.setContentsMargins(8, 6, 8, 6)
+            column.setSpacing(4)
 
-            if isinstance(issue, clqa.SourceInconsistencyIssue):
-                variants_text = strings.MANUSCRIPT_CONSISTENCY_VARIANT_JOINER.join(
-                    strings.MANUSCRIPT_CONSISTENCY_VARIANT_SUMMARY.format(
-                        target=v.display,
-                        segments=self._format_segments(v.segment_indices),
-                        count=v.count,
-                    )
-                    for v in issue.variants
-                )
-                summary_text = (
-                    f"[{strings.MANUSCRIPT_CONSISTENCY_BADGE_INCONSISTENCY}] "
-                    + strings.MANUSCRIPT_CONSISTENCY_SUMMARY_INCONSISTENCY.format(
-                        source=issue.source,
-                        n=len(issue.variants),
-                        variants=variants_text,
-                    )
-                )
-                summary_label = QLabel(summary_text, card)
-                summary_label.setTextFormat(Qt.TextFormat.PlainText)
-                summary_label.setWordWrap(True)
-                summary_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-                card_layout.addWidget(summary_label)
+            def label(text, style=""):
+                line = QLabel(text, card)
+                line.setObjectName(style)
+                line.setTextFormat(Qt.TextFormat.PlainText)
+                line.setWordWrap(True)
+                line.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+                column.addWidget(line)
 
-                ckey = clqa._collision_key(issue.source)
-                collision_blocked = ckey in blocked_collision_keys
-                collision_unready = (not collision_blocked) and (ckey in unready_collision_keys)
-                collision_failed = (not collision_blocked) and (not collision_unready) and (ckey in failed_collision_keys)
-                collision_pending = (
-                    (not collision_blocked)
-                    and (not collision_unready)
-                    and (not collision_failed)
-                    and (ckey in pending_collision_keys)
-                )
-                if collision_blocked:
-                    block_label = QLabel(
-                        strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=issue.source),
-                        card,
-                    )
-                    block_label.setObjectName("noticeText")
-                    block_label.setTextFormat(Qt.TextFormat.PlainText)
-                    block_label.setWordWrap(True)
-                    block_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-                    card_layout.addWidget(block_label)
-                elif collision_unready or collision_failed:
-                    fail_label = QLabel(
-                        (
-                            strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY
-                            if collision_unready
-                            else strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED
-                        ).format(source=issue.source),
-                        card,
-                    )
-                    fail_label.setObjectName("noticeText")
-                    fail_label.setTextFormat(Qt.TextFormat.PlainText)
-                    fail_label.setWordWrap(True)
-                    fail_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-                    card_layout.addWidget(fail_label)
-                    retry_btn = _ElidingButton(strings.MANUSCRIPT_CONSISTENCY_RETRY_COLLISION, card)
-                    retry_btn.setObjectName("secondaryButton")
-                    retry_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-                    retry_btn.setEnabled(enabled and on_retry_collision is not None)
-                    retry_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-                    if on_retry_collision is not None:
-                        retry_btn.clicked.connect(
-                            lambda _checked=False, s=issue.source: on_retry_collision(s)
-                        )
-                    card_layout.addWidget(retry_btn, 0, Qt.AlignmentFlag.AlignLeft)
+            def button(text, allowed, click):
+                btn = _ElidingButton(text, card)
+                btn.setObjectName("secondaryButton")
+                btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+                btn.setEnabled(allowed)
+                btn.setToolTip(text)
+                btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+                btn.clicked.connect(lambda: btn.isEnabled() and click())
+                column.addWidget(btn, 0, Qt.AlignmentFlag.AlignLeft)
+                return btn
 
-                for variant in issue.variants:
-                    unify_btn = _ElidingButton(
-                        strings.MANUSCRIPT_CONSISTENCY_APPLY_CHECKING
-                        if collision_pending
-                        else strings.MANUSCRIPT_CONSISTENCY_UNIFY_TO.format(target=variant.display),
-                        card,
-                    )
-                    unify_btn.setObjectName("secondaryButton")
-                    unify_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-                    unify_btn.setEnabled(
-                        can_apply
-                        and not collision_blocked
-                        and not collision_unready
-                        and not collision_pending
-                        and not collision_failed
-                    )
-                    if collision_blocked:
-                        unify_btn.setToolTip(
-                            strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=issue.source)
-                        )
-                    elif collision_unready:
-                        unify_btn.setToolTip(
-                            strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY.format(source=issue.source)
-                        )
-                    elif collision_pending:
-                        unify_btn.setToolTip(
-                            strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.format(source=issue.source)
-                        )
-                    elif collision_failed:
-                        unify_btn.setToolTip(
-                            strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=issue.source)
-                        )
-                    unify_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-                    req = clqa.ConsistencyPropagationRequest(
-                        kind=issue.kind,
-                        source=issue.source,
-                        chosen_target=variant.display,
-                        segment_indices=issue.segment_indices,
-                        expected_snapshot=draft_snapshot,
-                    )
-                    unify_btn.clicked.connect(
-                        lambda _checked=False, r=req, s=issue.source, t=variant.display: on_unify(r, s, t)
-                    )
-                    self._action_buttons.append(unify_btn)
-                    card_layout.addWidget(unify_btn, 0, Qt.AlignmentFlag.AlignLeft)
-                    self._add_jump_rows(
-                        card_layout,
-                        card,
-                        [(occ.segment_index, occ.source_span, occ.target_span) for occ in variant.occurrences],
-                        on_jump,
-                    )
-            else:
-                summary_tpl = (
-                    strings.MANUSCRIPT_CONSISTENCY_SUMMARY_GLOSSARY_AVOID
-                    if issue.entry_kind == "avoid"
-                    else strings.MANUSCRIPT_CONSISTENCY_SUMMARY_GLOSSARY
-                )
-                summary_text = (
-                    f"[{strings.MANUSCRIPT_CONSISTENCY_BADGE_GLOSSARY}] "
-                    + summary_tpl.format(
-                        source=issue.source,
-                        target=issue.expected_target,
-                        segments=self._format_segments(issue.segment_indices),
-                    )
-                )
-                summary_label = QLabel(summary_text, card)
-                summary_label.setTextFormat(Qt.TextFormat.PlainText)
-                summary_label.setWordWrap(True)
-                summary_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-                card_layout.addWidget(summary_label)
+            state = collisions.get(clqa._collision_key(source)) if collisions else None
+            notice = ""
+            if isinstance(state, clqa.KnownOfficialTerm):
+                notice = strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=source)
+                if state.zh and state.en:
+                    label(strings.MANUSCRIPT_CONSISTENCY_CANDIDATE.format(zh=state.zh, en=state.en))
+            elif state:
+                notice = strings.MANUSCRIPT_CONSISTENCY_WARNINGS[state].format(source=source)
+            if notice:
+                label(notice, "noticeText")
+                if state in ("failed", "unready") and on_retry_collision:
+                    button(strings.MANUSCRIPT_CONSISTENCY_RETRY_COLLISION, enabled,
+                           lambda _=False: on_retry_collision(source))
 
-                if issue.entry_kind != "avoid":
-                    ckey = clqa._collision_key(issue.source)
-                    collision_blocked = ckey in blocked_collision_keys
-                    collision_unready = (not collision_blocked) and (ckey in unready_collision_keys)
-                    collision_failed = (not collision_blocked) and (not collision_unready) and (ckey in failed_collision_keys)
-                    collision_pending = (
-                        (not collision_blocked)
-                        and (not collision_unready)
-                        and (not collision_failed)
-                        and (ckey in pending_collision_keys)
-                    )
-                    if collision_blocked:
-                        block_label = QLabel(
-                            strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=issue.source),
-                            card,
-                        )
-                        block_label.setObjectName("noticeText")
-                        block_label.setTextFormat(Qt.TextFormat.PlainText)
-                        block_label.setWordWrap(True)
-                        block_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-                        card_layout.addWidget(block_label)
-                    elif collision_unready or collision_failed:
-                        fail_label = QLabel(
-                            (
-                                strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY
-                                if collision_unready
-                                else strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED
-                            ).format(source=issue.source),
-                            card,
-                        )
-                        fail_label.setObjectName("noticeText")
-                        fail_label.setTextFormat(Qt.TextFormat.PlainText)
-                        fail_label.setWordWrap(True)
-                        fail_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-                        card_layout.addWidget(fail_label)
-                    apply_btn = _ElidingButton(
-                        strings.MANUSCRIPT_CONSISTENCY_APPLY_CHECKING
-                        if collision_pending
-                        else strings.MANUSCRIPT_CONSISTENCY_APPLY_GLOSSARY.format(target=issue.expected_target),
-                        card,
-                    )
-                    apply_btn.setObjectName("secondaryButton")
-                    apply_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-                    apply_btn.setEnabled(
-                        can_apply
-                        and not collision_blocked
-                        and not collision_unready
-                        and not collision_pending
-                        and not collision_failed
-                    )
-                    if collision_blocked:
-                        apply_btn.setToolTip(
-                            strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=issue.source)
-                        )
-                    elif collision_unready:
-                        apply_btn.setToolTip(
-                            strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY.format(source=issue.source)
-                        )
-                    elif collision_pending:
-                        apply_btn.setToolTip(
-                            strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.format(source=issue.source)
-                        )
-                    elif collision_failed:
-                        apply_btn.setToolTip(
-                            strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=issue.source)
-                        )
-                    apply_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-                    req = clqa.ConsistencyPropagationRequest(
-                        kind="personal_glossary_drift",
-                        source=issue.source,
-                        entry_id=issue.entry_id,
-                        raw_target=issue.raw_target,
-                        expected_target=issue.expected_target,
-                        entry_kind=issue.entry_kind,
-                        segment_indices=issue.segment_indices,
-                        expected_snapshot=draft_snapshot,
-                    )
-                    apply_btn.clicked.connect(
-                        lambda _checked=False, r=req, s=issue.source, t=issue.expected_target: on_unify(r, s, t)
-                    )
-                    self._action_buttons.append(apply_btn)
-                    if collision_unready or collision_failed:
-                        action_row = QHBoxLayout()
-                        action_row.setContentsMargins(0, 0, 0, 0)
-                        action_row.setSpacing(6)
-                        action_row.addWidget(apply_btn)
-                        retry_btn = _ElidingButton(strings.MANUSCRIPT_CONSISTENCY_RETRY_COLLISION, card)
-                        retry_btn.setObjectName("secondaryButton")
-                        retry_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-                        retry_btn.setEnabled(enabled and on_retry_collision is not None)
-                        retry_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-                        if on_retry_collision is not None:
-                            retry_btn.clicked.connect(
-                                lambda _checked=False, s=issue.source: on_retry_collision(s)
-                            )
-                        action_row.addWidget(retry_btn)
-                        action_row.addStretch(1)
-                        card_layout.addLayout(action_row)
-                    else:
-                        card_layout.addWidget(apply_btn, 0, Qt.AlignmentFlag.AlignLeft)
-                self._add_jump_rows(
-                    card_layout,
-                    card,
-                    [(seg_item.segment_index, seg_item.source_span, seg_item.target_span) for seg_item in issue.segments],
-                    on_jump,
-                )
+            def preview(text, request, target):
+                btn = button(text, enabled and not scan.truncated and state is None,
+                             lambda _=False: on_unify(request, source, target))
+                if notice:
+                    btn.setToolTip(notice)
 
+            for issue in groups[source]:
+                if isinstance(issue, clqa.SourceInconsistencyIssue):
+                    label(strings.MANUSCRIPT_CONSISTENCY_SUMMARY_INCONSISTENCY.format(
+                        source=source, n=len(issue.variants)))
+                    for variant in issue.variants:
+                        preview(strings.MANUSCRIPT_CONSISTENCY_UNIFY_TO.format(target=variant.display),
+                                clqa.ConsistencyPropagationRequest(
+                                    kind=issue.kind, source=source, chosen_target=variant.display,
+                                    segment_indices=issue.segment_indices, expected_snapshot=draft_snapshot,
+                                ), variant.display)
+                        self._add_places(column, variant.occurrences, on_jump, variant.display)
+                else:
+                    avoid = issue.entry_kind == "avoid"
+                    template = (strings.MANUSCRIPT_CONSISTENCY_SUMMARY_GLOSSARY_AVOID if avoid
+                                else strings.MANUSCRIPT_CONSISTENCY_SUMMARY_GLOSSARY)
+                    label(template.format(source=source, target=issue.expected_target))
+                    if not avoid:
+                        preview(strings.MANUSCRIPT_CONSISTENCY_APPLY_GLOSSARY.format(target=issue.expected_target),
+                                clqa.ConsistencyPropagationRequest(
+                                    kind=issue.kind, source=source, entry_id=issue.entry_id,
+                                    raw_target=issue.raw_target, expected_target=issue.expected_target,
+                                    entry_kind=issue.entry_kind, segment_indices=issue.segment_indices,
+                                    expected_snapshot=draft_snapshot,
+                                ), issue.expected_target)
+                    self._add_places(column, issue.segments, on_jump, source)
             self._issues_layout.addWidget(card)
 
-        if len(scan.issues) > len(shown):
-            self.more_label.setText(
-                strings.MANUSCRIPT_CONSISTENCY_MORE_ISSUES.format(shown=len(shown), total=len(scan.issues))
-            )
-            self.more_label.show()
-        else:
-            self.more_label.hide()
+        picker.currentTextChanged.connect(show_term)
+        show_term(picker.currentText())
 
-        self._sync_visibility()
+
 
 
 _SUBTITLE_QA_PRESETS = (
@@ -1787,7 +1591,7 @@ class SubtitleQaCard(QFrame):
         self.findings_list.setMinimumHeight(52)
         self.findings_list.setAccessibleName(strings.SUBTITLE_QA_TITLE)
         self.findings_list.currentRowChanged.connect(lambda _row: self._jump_current())
-        self.findings_list.itemClicked.connect(lambda _item: self._jump_current())
+        self.findings_list.clicked.connect(self._jump_current)
         self.findings_list.hide()
         layout.addWidget(self.findings_list)
 

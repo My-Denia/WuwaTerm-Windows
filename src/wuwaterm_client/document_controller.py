@@ -274,7 +274,6 @@ class DocumentRunController:
         edits = self.edits
         return clqa.ConsistencyDraftSnapshot(
             edits.ownership, edits.payload["direction"], (edits.ownership.revision, edits.document_revision),
-            {i: row for i, row in enumerate(edits.memory_units()) if row["trusted"]},
         )
 
     def preview_consistency_fix(

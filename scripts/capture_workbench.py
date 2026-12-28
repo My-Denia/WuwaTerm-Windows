@@ -980,26 +980,24 @@ def _states(semantic: bool):
         view = window.manuscript_view
         view._refresh_derived()
         view._show_track(TRACK_TERMS)
-        for r in range(view.term_groups.count()):
-            text = view.term_groups.item(r).text()
+        for r in range(view.findings.count()):
+            text = view.findings.model().index(r, 0).data()
             if "#3" in text and "Camelia" in text:
-                view.term_groups.setCurrentRow(r)
+                view.findings.setCurrentRow(r)
                 break
         QApplication.processEvents()
-        view.term_groups.doItemsLayout()
-        view.term_groups.verticalScrollBar().setValue(0)
+        view.findings.doItemsLayout()
+        view.findings.verticalScrollBar().setValue(0)
         return window
 
     def homograph_replace():
         window = homograph_groups()
         view = window.manuscript_view
-        if view.replace_toggle.isVisible():
-            view.replace_toggle.setChecked(True)
         QApplication.processEvents()
         from PySide6.QtWidgets import QScrollArea
         scroll = view.inspector.findChild(QScrollArea)
         if scroll is not None:
-            scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
+            scroll.ensureWidgetVisible(view.choice_button, 0, 12)
         return window
 
     def tuner_and_reason_groups():
@@ -1009,13 +1007,12 @@ def _states(semantic: bool):
         view = window.manuscript_view
         view._refresh_derived()
         view._show_track(TRACK_TERMS)
-        for r in range(view.term_groups.count()):
-            text = view.term_groups.item(r).text()
-            if "普通词义" in text and text.startswith("  #"):
-                view.term_groups.setCurrentRow(r)
+        for r in range(view.findings.count()):
+            text = view.findings.model().index(r, 0).data()
+            if "普通词义" in text:
+                view.findings.setCurrentRow(r)
                 break
-        # Scroll to top of term_groups so Tuner (调谐器 ×2 · 调音师 ×1) header AND spring (普通词义) are visible together.
-        view.term_groups.verticalScrollBar().setValue(0)
+        view.findings.verticalScrollBar().setValue(0)
         return window
 
     def term_group_pending_filter():
@@ -1025,7 +1022,7 @@ def _states(semantic: bool):
         # conflict: the 待处理 filter must still list it.
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("pending"))
         QApplication.processEvents()
-        view.term_groups.verticalScrollBar().setValue(0)
+        view.findings.verticalScrollBar().setValue(0)
         return window
 
     def term_groups_saved_reopen():
@@ -1045,7 +1042,7 @@ def _states(semantic: bool):
         if not view.open_path(path):
             raise AssertionError("the written workfile did not open again")
         QApplication.processEvents()
-        view.term_groups.verticalScrollBar().setValue(0)
+        view.findings.verticalScrollBar().setValue(0)
         return window
 
     def term_group_after_replace():
@@ -1063,15 +1060,15 @@ def _states(semantic: bool):
         QApplication.processEvents()
         # Replace the second place only: that segment goes back to pending, so the
         # group header may no longer call the term settled.
-        for r in range(view.term_groups.count()):
-            if view.term_groups.item(r).text().startswith("  #2"):
-                view.term_groups.setCurrentRow(r)
+        for r in range(view.findings.count()):
+            if "#2" in view.findings.model().index(r, 0).data():
+                view.findings.setCurrentRow(r)
                 break
         view.replacement_edit.setText("attuned Resonators")
         view._replace_one()
         QApplication.processEvents()
         view._refresh_derived()
-        view.term_groups.verticalScrollBar().setValue(0)
+        view.findings.verticalScrollBar().setValue(0)
         return window
 
     def match_passages():

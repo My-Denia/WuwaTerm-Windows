@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QApplication, QPushButton
 from wuwaterm_client import consistency_lqa, strings
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.document.edit_store import ownership_of
-from wuwaterm_client.document.ownership import plan, untranslated_spans
+from wuwaterm_client.document.ownership import plan
 from wuwaterm_client.manuscript import empty_workfile
 from wuwaterm_client.recovery import load_recovery
 from wuwaterm_client.segmentation import SEGMENT_LIMIT
@@ -492,7 +492,7 @@ def test_a_resumed_run_does_not_report_pairs_it_cannot_judge_yet(qapp) -> None:
             assert view._payload["target"] == written(1)
             assert not view._translating()
             assert [p.status for p in view._controller.edits.current_pairs()] == ["ready"] + ["untranslated"] * 3
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["untranslated"] in view.segment_list.item(1).text()
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["untranslated"] in view.segment_list.model().index(1, 0).data()
 
             view.translate_button.click()
             await transport.reached(3)
@@ -500,7 +500,7 @@ def test_a_resumed_run_does_not_report_pairs_it_cannot_judge_yet(qapp) -> None:
             pairs = view._controller.edits.current_pairs()
             assert [pair.status for pair in pairs] == ["ready"] + ["untranslated"] * 3
             assert [view._segment_status(pair) for pair in pairs[1:]] == ["translating"] * 3
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["translating"] in view.segment_list.item(2).text()
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["translating"] in view.segment_list.model().index(2, 0).data()
             view.segment_list.setCurrentRow(2)
             qapp.processEvents()
             assert view.segment_hint.text() == strings.MANUSCRIPT_SEGMENT_HINT["translating"]
@@ -512,7 +512,7 @@ def test_a_resumed_run_does_not_report_pairs_it_cannot_judge_yet(qapp) -> None:
             pairs = view._controller.edits.current_pairs()
             assert [pair.status for pair in pairs] == ["ready", "ready", "ready", "ready"]
             assert "translating" not in [view._segment_status(pair) for pair in pairs]
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["translating"] not in view.segment_list.item(0).text()
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["translating"] not in view.segment_list.model().index(0, 0).data()
         finally:
             view.close()
 
@@ -550,7 +550,7 @@ def test_a_failed_run_that_writes_nothing_puts_the_real_verdict_back(qapp) -> No
             pairs = view._controller.edits.current_pairs()
             assert [pair.status for pair in pairs] == ["ready"] + ["untranslated"] * 3
             assert all(view._segment_status(pair) == "untranslated" for pair in pairs[1:])
-            row = view.segment_list.item(1).text()
+            row = view.segment_list.model().index(1, 0).data()
             assert strings.MANUSCRIPT_SEGMENT_STATUS["untranslated"] in row
             assert strings.MANUSCRIPT_SEGMENT_STATUS["translating"] not in row
         finally:
@@ -1426,11 +1426,12 @@ def test_a_crash_draft_does_not_call_newly_typed_text_translated(qapp, tmp_path,
     cursor.insertText("Gamma brand new.\n")
     restored = restored_from_draft(view, Transport(), tmp_path)
     source = restored._payload["source"]
-    waiting = untranslated_spans(restored._controller.edits.ownership)
+    progress = restored._controller.edits.ownership.planned
+    waiting = [(s.start, s.end) for s in progress.pending] + list(map(tuple, progress.unresolved))
     if divided:
         assert [source[a:b] for a, b in waiting] == ["Gamma brand new."]
     else:
-        assert not restored._controller.edits.ownership.planned.done
+        assert not progress.done
         assert "Gamma brand new." in source[slice(*waiting[0])]
     assert restored._payload["target"] == target
     view.close()

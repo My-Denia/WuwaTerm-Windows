@@ -921,10 +921,10 @@ def test_single_segment_machine_write_does_not_wash_another_segments_baseline(qa
         replacement = 'Visit "Black Shores".'
         changed = raw[:start2] + replacement + raw[start2 + len(machine):]
         adapter = _WorkbenchHostAdapter(view)
-        from wuwaterm_client.document.ownership import land, mark, plan
+        from wuwaterm_client.document.ownership import land, mark
         doc = view._controller.edits.ownership
         scope = doc.source.rindex(seg_source), len(doc.source)
-        sent = mark(plan(doc), 1, [scope], over=(start2, start2 + len(machine)))
+        sent = mark(doc, 1, [scope], over=(start2, start2 + len(machine)))
         landed = land(sent, 1, doc.source, *scope, replacement)
         assert landed.target == changed
         assert adapter.apply_target_edits(
