@@ -183,10 +183,10 @@ def test_reopening_restores_choices_marks_and_position_and_one_probe_confirms_ev
         choose(view, 1, 0)
         await review(view)
         select_segment(view, 0)
-        assert strings.MANUSCRIPT_VERDICT_VERIFIED not in view.segment_list.item(0).toolTip()
+        assert strings.MANUSCRIPT_VERDICT_VERIFIED not in view.segment_list.model().index(0, 0).data(Qt.ItemDataRole.ToolTipRole)
         view.finish_button.click()
         select_segment(view, 2)
-        assert strings.MANUSCRIPT_SEGMENT_FINISHED_MARK in view.segment_list.item(0).text()
+        assert strings.MANUSCRIPT_SEGMENT_FINISHED_MARK in view.segment_list.model().index(0, 0).data()
         sent = len(core.requests)
         reopened = reopen(view, tmp_path / "long.json", core)
         assert len(core.requests) == sent, "opening sends nothing"
@@ -224,7 +224,7 @@ def test_a_choice_goes_out_as_a_resolution_and_is_not_raised_again_after_reopeni
         await review(reopened)
         row = next(row for row, p in enumerate(reopened._terms.places) if p["ref"] == (1, 0, 2))
         assert reopened._report["findings"][row]["verdict"] == "verified_constraint"
-        assert strings.MANUSCRIPT_VERDICT_CONFLICT not in reopened.findings.item(row).text()
+        assert strings.MANUSCRIPT_VERDICT_CONFLICT not in reopened.findings.model().index(row, 0).data()
     asyncio.run(scenario())
 
 
@@ -618,7 +618,7 @@ def test_a_truncated_segment_says_it_has_more_findings_and_still_takes_choices(q
         view = make_view(TruncatingCore("甲术段02"))
         await review(view)
         view._show_track(TRACK_SEGMENTS)
-        rows = [view.segment_list.item(i).text() for i in range(view.segment_list.count())]
+        rows = [view.segment_list.model().index(i, 0).data() for i in range(view.segment_list.count())]
         shown = len(view._payload["segments"][1]["result"]["findings"])
         mark = strings.MANUSCRIPT_SEGMENT_TRUNCATED_MARK.format(count=shown)
         assert [mark in row for row in rows] == [False, True, False]
@@ -749,8 +749,8 @@ def choice_labels(view: ManuscriptView, index: int) -> tuple[str, list[str]]:
     view._refresh_derived()
     select_segment(view, 1 if index == 0 else 0)
     select_segment(view, index)
-    return (view.segment_list.item(index).text(),
-            [view.segment_choices.item(row).text() for row in range(view.segment_choices.count())])
+    return (view.segment_list.model().index(index, 0).data(),
+            [view.segment_choices.model().index(row, 0).data() for row in range(view.segment_choices.count())])
 
 
 def test_choices_of_a_pending_segment_wait_for_its_check_and_are_not_raised_for_reconfirmation(qapp, tmp_path) -> None:
@@ -835,7 +835,7 @@ def test_opening_another_long_manuscript_lists_its_segments_and_marks_the_one_se
     def assert_lists(view: ManuscriptView, count: int) -> None:
         pairs, records = view._controller.edits.current_pairs(), view._controller.edits.records(view._term_basis)
         assert len(pairs) == count
-        assert [view.segment_list.item(row).text() for row in range(view.segment_list.count())] == [
+        assert [view.segment_list.model().index(row, 0).data() for row in range(view.segment_list.count())] == [
             strings.MANUSCRIPT_SEGMENT_ITEM.format(
                 number=pair.index + 1, status=view._segment_row_status(pair, records, view._segment_status(pair)),
                 source=pair.source.core_end - pair.source.core_start,
@@ -866,7 +866,7 @@ def test_opening_another_long_manuscript_lists_its_segments_and_marks_the_one_se
         assert view.finish_button.isEnabled()
         view.finish_button.click()
         assert view._payload["progress"]["completed"] == [1]
-        assert [strings.MANUSCRIPT_SEGMENT_FINISHED_MARK in view.segment_list.item(row).text()
+        assert [strings.MANUSCRIPT_SEGMENT_FINISHED_MARK in view.segment_list.model().index(row, 0).data()
                 for row in range(view.segment_list.count())] == [False, True, False]
         assert view.save_document()
         assert load_workfile(tmp_path / "three.json")["progress"]["completed"] == [1]
@@ -948,10 +948,10 @@ def test_a_segment_row_wraps_instead_of_ending_in_an_ellipsis(qapp) -> None:
         assert listing.textElideMode() == Qt.TextElideMode.ElideNone
         assert not listing.uniformItemSizes()
         assert listing.resizeMode() == QListView.ResizeMode.Adjust
-        item = listing.item(0)
-        assert item is not None and "（原文" in item.text()
-        wrapped = listing.visualItemRect(item).height()
-        assert wrapped > listing.fontMetrics().height() * 2, (wrapped, item.text())
+        item = listing.model().index(0, 0)
+        assert item.isValid() and "（原文" in item.data()
+        wrapped = listing.visualRect(item).height()
+        assert wrapped > listing.fontMetrics().height() * 2, (wrapped, item.data())
     finally:
         view.close()
 

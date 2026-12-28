@@ -228,16 +228,14 @@ def test_review_list_model_and_view_stable_row_id_and_proxy_mapping(qapp) -> Non
             row_id=("doc", 12, 15, 0),
             filter_keys=frozenset({"all", "focus"}),
         )
-        listing.addItem(extra)
+        listing.apply_rows([*rows, extra])
         assert listing.source_model.row_for_id(("doc", 12, 15, 0)) == 3
-        listing.update_row(
-            2,
-            ReviewRow(
-                text="Row C2",
-                row_id=("doc", 9, 11, 1),
-                filter_keys=frozenset({"all", "focus"}),
-            ),
+        rows[2] = ReviewRow(
+            text="Row C2",
+            row_id=("doc", 9, 11, 1),
+            filter_keys=frozenset({"all", "focus"}),
         )
+        listing.apply_rows([*rows, extra])
         assert listing.source_model.row_for_id(("doc", 9, 11, 0)) == -1
         assert listing.source_model.row_for_id(("doc", 9, 11, 1)) == 2
 

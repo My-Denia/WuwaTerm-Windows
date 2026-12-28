@@ -34,6 +34,10 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
+def visible_issues(view: ManuscriptView) -> list[sessions.LiveIssue]:
+    return [row.row_id for row in view.semantic_list.source_model]
+
+
 def digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -324,14 +328,14 @@ def test_accept_advances_and_undo_redo_restore_text_and_decision(qapp) -> None:
         view._undo_replace()
         view._undo_replace()
         assert view._payload["target"] == TARGET and view._controller.reviews.file_payload()["semantic_decisions"] == []
-        states = [view._issue_state(i) for i in view._issue_rows]
+        states = [view._issue_state(i) for i in visible_issues(view)]
         assert states == ["pending", "pending"]
         view._redo_edit()
         assert view._payload["target"] == accepted
-        assert [view._issue_state(i) for i in view._issue_rows] == ["pending"]
+        assert [view._issue_state(i) for i in visible_issues(view)] == ["pending"]
         assert view.handled_toggle.isVisibleTo(view)
         view.handled_toggle.click()
-        assert [view._issue_state(i) for i in view._issue_rows] == ["pending", "accepted"]
+        assert [view._issue_state(i) for i in visible_issues(view)] == ["pending", "accepted"]
     asyncio.run(scenario())
 
 
@@ -418,7 +422,7 @@ def test_editing_inside_an_issue_needs_reconfirmation_and_shifts_later_issues(qa
         cursor.setPosition(0)
         view.target_edit.setTextCursor(cursor)
         view.target_edit.insertPlainText("So, ")
-        first, second = view._issue_rows
+        first, second = visible_issues(view)
         assert first.target_span["start"] == TARGET.index("second day") + 4
         assert view._issue_state(first) == "pending" and view._issue_state(second) == "pending"
         start = view._payload["target"].index("will")
@@ -484,9 +488,9 @@ def test_decisions_persist_in_the_file_and_re_review_applies_the_merge_rules(qap
         # Same texts and spans, one issue with that fingerprint: the ignore carries over
         # (hidden by default until handled issues are expanded).
         reopened, _ = await review_reopened()
-        assert [reopened._issue_state(i) for i in reopened._issue_rows] == ["pending"]
+        assert [reopened._issue_state(i) for i in visible_issues(reopened)] == ["pending"]
         reopened.handled_toggle.click()
-        assert [reopened._issue_state(i) for i in reopened._issue_rows] == ["pending", "ignored_carried"]
+        assert [reopened._issue_state(i) for i in visible_issues(reopened)] == ["pending", "ignored_carried"]
 
         # An edit on another line: the saved old text lets the ignore recover.
         cursor = reopened.target_edit.textCursor()
@@ -498,7 +502,7 @@ def test_decisions_persist_in_the_file_and_re_review_applies_the_merge_rules(qap
         assert [t["revision"] for t in saved["semantic_texts"]] == [digest(TARGET)]
         edited, _ = await review_reopened()
         edited.handled_toggle.click()
-        assert [edited._issue_state(i) for i in edited._issue_rows] == ["pending", "ignored_carried"]
+        assert [edited._issue_state(i) for i in visible_issues(edited)] == ["pending", "ignored_carried"]
 
         # A change inside the reported line: the old decision is only a reference.
         loaded = load_workfile(path)
@@ -506,7 +510,7 @@ def test_decisions_persist_in_the_file_and_re_review_applies_the_merge_rules(qap
         from wuwaterm_client.manuscript import save_workfile
         save_workfile(path, loaded)
         changed, _ = await review_reopened()
-        second = changed._issue_rows[1]
+        second = visible_issues(changed)[1]
         assert changed._issue_state(second) == "needs_reconfirm" and second.previous["decision"] == "ignored"
     asyncio.run(scenario())
 
@@ -571,7 +575,7 @@ def test_later_segment_issue_is_located_through_utf16_and_crlf(qapp) -> None:
         assert len(server.sent("/v1/semantic-reviews")) == 2
         view._show_track(TRACK_SEMANTIC)
         view.semantic_list.setCurrentRow(0)
-        [live] = view._issue_rows
+        [live] = visible_issues(view)
         assert live.target_span["start"] == target.index("will leave")
         cursor = view.target_edit.textCursor()
         assert cursor.selectedText() == "will leave"
@@ -787,13 +791,17 @@ def test_deciding_one_identical_occurrence_leaves_the_others_pending(qapp) -> No
         await settle(view)
         assert len({i.id for i in view._session.issues()}) == 1, "same request-local id in every paragraph"
         view._show_track(TRACK_SEMANTIC)
-        view.semantic_list.setCurrentRow(0)
-        view.ignore_button.click()
-        assert [view._issue_state(i) for i in view._issue_rows] == ["pending", "pending"]
-        view.handled_toggle.click()
-        assert [view._issue_state(i) for i in view._issue_rows] == ["pending", "pending", "ignored"]
+        first, middle, last = visible_issues(view)
         view.semantic_list.setCurrentRow(1)
         view.ignore_button.click()
+        assert visible_issues(view) == [first, last]
+        assert view._current_issue() is last
+        view.handled_toggle.click()
+        assert visible_issues(view) == [first, last, middle]
+        assert [view._issue_state(i) for i in visible_issues(view)] == ["pending", "pending", "ignored"]
+        assert view._current_issue() is last
+        view.ignore_button.click()
+        assert view._current_issue() is first
         assert len(view._decisions()) == 2, "two occurrences, two decisions"
     asyncio.run(scenario())
 
@@ -816,7 +824,7 @@ def test_an_ignore_on_one_identical_paragraph_never_carries_to_another(qapp, tmp
         reopened._start_review()
         await settle(reopened)
         # Three candidates for one decision: nothing carries over (Web rule).
-        assert [reopened._issue_state(i) for i in reopened._issue_rows] == ["needs_reconfirm"] * 3
+        assert [reopened._issue_state(i) for i in visible_issues(reopened)] == ["needs_reconfirm"] * 3
     asyncio.run(scenario())
 
 
@@ -836,7 +844,7 @@ def test_deleting_a_reviewed_line_does_not_retarget_its_twin(qapp) -> None:
         assert view._payload["target"] == "will leave"
         view._show_track(TRACK_SEMANTIC)
         view.semantic_list.setCurrentRow(0)
-        assert view._issue_state(view._issue_rows[0]) == "stale"
+        assert view._issue_state(visible_issues(view)[0]) == "stale"
         assert not view.accept_button.isEnabled()
         view._accept_current()
         assert view._payload["target"] == "will leave"
@@ -857,7 +865,7 @@ def test_rewriting_an_issue_with_identical_text_still_needs_reconfirmation(qapp)
         mime.setText("will leave")
         view.target_edit.insertFromMimeData(mime)
         assert view._payload["target"] == TARGET
-        assert [view._issue_state(i) for i in view._issue_rows] == ["pending", "stale"]
+        assert [view._issue_state(i) for i in visible_issues(view)] == ["pending", "stale"]
     asyncio.run(scenario())
 
 
@@ -873,7 +881,7 @@ def test_editing_inside_an_ignored_issue_needs_reconfirmation_and_undo_restores_
         cursor.setPosition(TARGET.index("will") + 1)
         view.target_edit.setTextCursor(cursor)
         view.target_edit.insertPlainText("!")
-        second = view._issue_rows[1]
+        second = visible_issues(view)[1]
         assert view._issue_state(second) == "stale"
         assert [d["decision"] for d in view._decisions()] == ["ignored"], "the decision stays as history"
         view.semantic_list.setCurrentRow(1)
@@ -1035,7 +1043,7 @@ def test_an_edit_that_merges_two_segments_leaves_no_duplicate_issues(qapp) -> No
         await settle(view)
         assert len(view._session.results) == 1
         assert len(view._session.issues()) == 1
-        assert [view._issue_state(i) for i in view._issue_rows] == ["pending"]
+        assert [view._issue_state(i) for i in visible_issues(view)] == ["pending"]
     asyncio.run(scenario())
 
 
@@ -1079,9 +1087,9 @@ def test_an_ignore_survives_reopening_and_an_unrelated_edit_before_the_next_revi
         reopened.target_edit.insertPlainText("Intro.\n")
         reopened._start_review()
         await settle(reopened)
-        assert [reopened._issue_state(i) for i in reopened._issue_rows] == ["pending"]
+        assert [reopened._issue_state(i) for i in visible_issues(reopened)] == ["pending"]
         reopened.handled_toggle.click()
-        assert [reopened._issue_state(i) for i in reopened._issue_rows] == ["pending", "ignored_carried"]
+        assert [reopened._issue_state(i) for i in visible_issues(reopened)] == ["pending", "ignored_carried"]
     asyncio.run(scenario())
 
 
@@ -1323,7 +1331,7 @@ def test_withdrawn_semantic_capability_leaves_old_issues_stale_on_a_short_manusc
         view._start_review()
         await settle(view)
         assert len(server.sent("/v1/semantic-reviews")) == 1
-        assert [view._issue_state(i) for i in view._issue_rows] == ["stale", "stale"]
+        assert [view._issue_state(i) for i in visible_issues(view)] == ["stale", "stale"]
         view.semantic_list.setCurrentRow(0)
         assert not view.accept_button.isEnabled() and not view.adjust_button.isEnabled()
         assert [d["decision"] for d in view._decisions()] == ["ignored"], "decisions stay as history"
@@ -1348,10 +1356,10 @@ def test_undo_never_revives_issues_whose_semantic_basis_was_withdrawn(qapp, long
         server.capabilities = ()
         view._start_review()
         await settle(view)
-        assert [view._issue_state(i) for i in view._issue_rows] == ["stale", "stale"]
+        assert [view._issue_state(i) for i in visible_issues(view)] == ["stale", "stale"]
         view._undo_replace()  # takes back the ignore, not the lost basis
         assert view._decisions() == []
-        assert [view._issue_state(i) for i in view._issue_rows] == ["stale", "stale"]
+        assert [view._issue_state(i) for i in visible_issues(view)] == ["stale", "stale"]
         view.semantic_list.setCurrentRow(0)
         assert not view.accept_button.isEnabled() and not view.adjust_button.isEnabled()
         view.accept_button.setEnabled(True)  # even a stale enabled state cannot execute
@@ -1376,21 +1384,21 @@ def test_accepting_one_issue_leaves_the_other_issues_of_its_segment_executable(q
         view.accept_button.click()
         both = TARGET.replace("second", "third").replace("will leave", "will not leave")
         assert view._payload["target"] == both
-        assert view._issue_rows == []
+        assert visible_issues(view) == []
         view.handled_toggle.click()
-        assert [view._issue_state(i) for i in view._issue_rows] == ["accepted", "accepted"]
+        assert [view._issue_state(i) for i in visible_issues(view)] == ["accepted", "accepted"]
         view._undo_replace()
         assert view._payload["target"] == TARGET.replace("second", "third")
-        assert [view._issue_state(i) for i in view._issue_rows] == ["pending", "accepted"]
+        assert [view._issue_state(i) for i in visible_issues(view)] == ["pending", "accepted"]
         view.semantic_list.setCurrentRow(0)
         assert view.accept_button.isEnabled()
         view._undo_replace()
         assert view._payload["target"] == TARGET
-        assert [view._issue_state(i) for i in view._issue_rows] == ["pending", "pending"]
+        assert [view._issue_state(i) for i in visible_issues(view)] == ["pending", "pending"]
         view._redo_edit()
         view._redo_edit()
         assert view._payload["target"] == both
-        assert [view._issue_state(i) for i in view._issue_rows] == ["accepted", "accepted"]
+        assert [view._issue_state(i) for i in visible_issues(view)] == ["accepted", "accepted"]
     asyncio.run(scenario())
 
 
@@ -1483,7 +1491,7 @@ def test_status_queries_stay_fast_with_many_issues_and_decisions(qapp) -> None:
     view._refresh_semantic()
     view._update_controls()
     rebuild = time.perf_counter() - started
-    states = [view._issue_state(i) for i in view._issue_rows]
+    states = [view._issue_state(i) for i in visible_issues(view)]
     assert states.count("ignored") == 128 and states.count("pending") == 896
     cursor = view.target_edit.textCursor()
     cursor.setPosition(1)  # inside the first issue's target span
@@ -1491,7 +1499,7 @@ def test_status_queries_stay_fast_with_many_issues_and_decisions(qapp) -> None:
     started = time.perf_counter()
     view.target_edit.insertPlainText("x")
     keystroke = time.perf_counter() - started
-    assert view._issue_state(view._issue_rows[0]) == "stale"
+    assert view._issue_state(visible_issues(view)[0]) == "stale"
     assert rebuild < 0.2 and keystroke < 0.2, (rebuild, keystroke)
 
 
@@ -1504,7 +1512,7 @@ def test_reopening_restores_the_selected_occurrence_of_a_repeated_issue(qapp) ->
         view = make_view(Server(issues=two_issues), source, target)
         view._start_review()
         await settle(view)
-        assert len(view._issue_rows) == 4
+        assert len(visible_issues(view)) == 4
         view.semantic_list.setCurrentRow(3)
         selected = view._current_issue()
         assert selected.segment_index == 1

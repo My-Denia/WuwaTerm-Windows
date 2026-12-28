@@ -981,7 +981,7 @@ def _states(semantic: bool):
         view._refresh_derived()
         view._show_track(TRACK_TERMS)
         for r in range(view.findings.count()):
-            text = view.findings.item(r).text()
+            text = view.findings.model().index(r, 0).data()
             if "#3" in text and "Camelia" in text:
                 view.findings.setCurrentRow(r)
                 break
@@ -1008,7 +1008,7 @@ def _states(semantic: bool):
         view._refresh_derived()
         view._show_track(TRACK_TERMS)
         for r in range(view.findings.count()):
-            text = view.findings.item(r).text()
+            text = view.findings.model().index(r, 0).data()
             if "普通词义" in text:
                 view.findings.setCurrentRow(r)
                 break
@@ -1061,7 +1061,7 @@ def _states(semantic: bool):
         # Replace the second place only: that segment goes back to pending, so the
         # group header may no longer call the term settled.
         for r in range(view.findings.count()):
-            if "#2" in view.findings.item(r).text():
+            if "#2" in view.findings.model().index(r, 0).data():
                 view.findings.setCurrentRow(r)
                 break
         view.replacement_edit.setText("attuned Resonators")

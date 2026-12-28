@@ -284,10 +284,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.setAcceptDrops(True)
         self._compact = None
         self._inspector_requested = True
-        self._issue_rows: list[sessions.LiveIssue] = []
         self._rows_dirty = False
         self._segment_rows: list = []
-        self._refreshing_lists = False
         self._side_char_counts: dict[str, tuple[str, int] | None] = {"source": None, "target": None}
         self._consistency_lqa_dirty: bool = False
         self._structure_dirty: bool = False
@@ -1128,14 +1126,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return
         if self.segment_list.currentRow() == index:
             return
-        self._refreshing_lists = True
-        try:
+        with QSignalBlocker(self.segment_list):
             self.segment_list.setCurrentRow(index)
-        finally:
-            self._refreshing_lists = False
         if not self._showing_segments():
             return
-        self.segment_list.scrollToItem(self.segment_list.item(index))
+        self.segment_list.scrollTo(self.segment_list.currentIndex())
         self._render_segment(self._current_segment(), refresh_memory=False)
         self._show_position()
 
@@ -1169,16 +1164,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         current = self._current_issue()
         if current is not None and self._span_holds(getattr(current, key), offset):
             return
-        row = next((i for i, issue in enumerate(self._issue_rows)
-                    if self._span_holds(getattr(issue, key), offset)), -1)
-        if row < 0 or row >= self.semantic_list.count():
+        listing = self.semantic_list
+        row = next((i for i, item in enumerate(listing.source_model)
+                    if self._span_holds(getattr(item.row_id, key), offset)), -1)
+        if row < 0:
             return
-        self._refreshing_lists = True
-        try:
-            self.semantic_list.setCurrentRow(row)
-        finally:
-            self._refreshing_lists = False
-        self.semantic_list.scrollToItem(self.semantic_list.item(row))
+        with QSignalBlocker(listing):
+            listing.setCurrentRow(row)
+        listing.scrollTo(listing.currentIndex())
         self._select_issue(row, locate=False)
 
     def _jump_segment(self, step: int) -> None:
@@ -1418,8 +1411,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _refresh_semantic(self) -> None:
         """One list in reading order within each confidence and action group."""
-        if self._refreshing_lists:
-            return
         if self.inspector.isHidden() and self._session.results:
             # Never offer a hidden, superseded issue for a shortcut. Rebuild
             # from the live session when the inspector is next opened.
@@ -1446,8 +1437,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 low += 1
                 if not open_low:
                     continue
-            start = (issue.source_span or issue.target_span or {"start": 0})["start"]
-            rows.append(((confidence == "low", done, issue.segment_index, start), issue, state))
+            folded, segment, start = self._issue_position(issue)
+            rows.append(((folded, done, segment, start), issue, state))
         self._handled_count = handled
         rows.sort(key=lambda item: item[0])
         self.l2_covered.setText(strings.MANUSCRIPT_L2_COVERED.format(count=covered))
@@ -1478,7 +1469,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 changed = True
             model_rows.append(row)
         if changed:
-            self._issue_rows = [issue for _, issue, _ in rows]
             with QSignalBlocker(listing):
                 listing.apply_rows(model_rows)
         self._select_pending_issue()
@@ -1631,8 +1621,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _current_issue(self) -> sessions.LiveIssue | None:
         if self._rows_dirty:
             return None
-        row = self.semantic_list.currentRow()
-        return self._issue_rows[row] if 0 <= row < len(self._issue_rows) else None
+        return self.semantic_list.current_row_id()
 
     def _selected_option(self, issue: sessions.LiveIssue) -> tuple[str, str] | None:
         """(replacement, term_effect) of the suggestion or its chosen alternative."""
@@ -1642,7 +1631,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         widgets = (self.issue_confidence, self.issue_excerpts, self.issue_rationale, self.issue_suggestion,
                    self.issue_term_effect, self.issue_repair_preview, self.issue_notice)
         if issue is None:
-            if self._issue_rows:
+            if self.semantic_list.count():
                 self.issue_title.setText(strings.MANUSCRIPT_SEMANTIC_PROMPT)
             elif self._handled_count and not self._open_issues:
                 self.issue_title.setText(strings.MANUSCRIPT_ALL_HANDLED)
@@ -1759,8 +1748,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._render_issue(self._current_issue())
 
     def _select_issue(self, _row: int, *, locate: bool = True) -> None:
-        if self._refreshing_lists:
-            return
         self._controller.reviews.cancel_repair_preview()
         issue = self._current_issue()
         if issue is not None:
@@ -1787,50 +1774,45 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """F8 / Shift+F8: the next or previous issue still waiting for a decision."""
         if not self._input_ready():
             return
-        if self.inspector.isHidden() and (self._rows_dirty or self._issue_rows):
+        listing = self.semantic_list
+        if self.inspector.isHidden() and (self._rows_dirty or listing.count()):
             self.set_inspector_visible(True)
-        if not self._issue_rows:
+        count = listing.count()
+        if not count:
             return
         self._show_track(TRACK_SEMANTIC)
-        count = len(self._issue_rows)
-        start = self.semantic_list.currentRow()
+        start = listing.currentRow()
+        if start < 0 and step < 0:
+            start = 0
         for offset in range(1, count + 1):
-            row = (start + step * offset) % count if start >= 0 else (offset - 1 if step > 0 else count - offset)
-            if self._issue_state(self._issue_rows[row]) in sessions.UNHANDLED:
-                self.semantic_list.setCurrentRow(row)
+            row = (start + step * offset) % count
+            if self._issue_state(listing.source_model.row_at(row).row_id) in sessions.UNHANDLED:
+                listing.setCurrentRow(row)
                 return
         self.status_label.setText(strings.MANUSCRIPT_ALL_HANDLED)
 
+    @staticmethod
+    def _issue_position(issue: sessions.LiveIssue) -> tuple[bool, int, int]:
+        span = issue.source_span or issue.target_span
+        return issue.issue.get("confidence") == "low", issue.segment_index, span["start"] if span else 0
+
     def _advance_after_decision(self, handled: sessions.LiveIssue) -> None:
-        rows = self._issue_rows
-        if handled in rows:
-            index = rows.index(handled)
-            for row in list(range(index + 1, len(rows))) + list(range(0, index)):
-                if self._issue_state(rows[row]) in sessions.UNHANDLED:
-                    self.semantic_list.setCurrentRow(row)
-                    return
-        else:
-            handled_pos = (
-                1 if handled.issue.get("confidence") == "low" else 0,
-                handled.segment_index,
-                (handled.source_span or handled.target_span or {"start": 0})["start"],
-            )
-            unhandled_rows = [
-                (
-                    row,
-                    (
-                        1 if issue.issue.get("confidence") == "low" else 0,
-                        issue.segment_index,
-                        (issue.source_span or issue.target_span or {"start": 0})["start"],
-                    ),
-                )
-                for row, issue in enumerate(rows)
-                if self._issue_state(issue) in sessions.UNHANDLED
-            ]
-            if unhandled_rows:
-                next_row = next((row for row, pos in unhandled_rows if pos >= handled_pos), unhandled_rows[0][0])
-                self.semantic_list.setCurrentRow(next_row)
+        # A decision can move to the bottom or disappear under the filter.
+        # Continue reading at its text position in either case.
+        position = self._issue_position(handled)
+        first = None
+        for row, item in enumerate(self.semantic_list.source_model):
+            issue = item.row_id
+            if issue is handled or self._issue_state(issue) not in sessions.UNHANDLED:
+                continue
+            if first is None:
+                first = row
+            if self._issue_position(issue) >= position:
+                self.semantic_list.setCurrentRow(row)
                 return
+        if first is not None:
+            self.semantic_list.setCurrentRow(first)
+            return
         self.status_label.setText(self.status_label.text() + " " + strings.MANUSCRIPT_ALL_HANDLED)
 
     # -- semantic review: decisions ------------------------------------------
@@ -1911,8 +1893,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     # -- segments --------------------------------------------------------------
     def _refresh_segments(self) -> None:
-        if self._refreshing_lists:
-            return
         pairs = self._controller.edits.current_pairs()
         records = self._controller.edits.records(self._term_basis)
         pending_row = self._pending_segment_row
@@ -1923,8 +1903,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             row = self.segment_list.currentRow()
             if row < 0 and self._segment_cursor is not None:
                 row = self._segment_cursor  # restored from progress.current on open
-        self._refreshing_lists = True
-        try:
+        with QSignalBlocker(self.segment_list):
             self._segment_rows = pairs
             seg_rows = []
             for pair, status in zip(pairs, self._segment_statuses(pairs), strict=True):
@@ -1944,8 +1923,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 )
             self.segment_list.set_rows(seg_rows)
             self.segment_list.setCurrentRow(row if row < len(pairs) else -1)
-        finally:
-            self._refreshing_lists = False
         pair = self._current_segment()
         if pending_row is not None and pair is not None and pair.index != self._segment_cursor:
             # A row clicked while the list still held the old text: now that
@@ -2153,8 +2130,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.status_label.setText(strings.MANUSCRIPT_NO_PENDING_SEGMENT)
 
     def _select_segment(self, _row: int) -> None:
-        if self._refreshing_lists:
-            return
         pair = self._current_segment()
         if pair is not None:
             self._pending_segment_row = None
@@ -2202,7 +2177,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             {semantic.CAPABILITY_SEMANTIC_REVIEW, semantic.CAPABILITY_TRANSLATION_CONTEXT} & self._capabilities)
         if self.precedents_check.isVisibleTo(self.more_details) != offered:
             self.precedents_check.setVisible(offered)
-        show_semantic = self._semantic_available() or bool(self._issue_rows) or bool(self._decisions())
+        show_semantic = self._semantic_available() or bool(self.semantic_list.count()) or bool(self._decisions())
         if self.semantic_track_button.isVisibleTo(self) != show_semantic:
             self.semantic_track_button.setVisible(show_semantic)
         if not show_semantic and self.track_stack.currentIndex() == TRACK_SEMANTIC:
@@ -5835,14 +5810,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         return f"{self._texts_tag()}|{self._occurrence(issue)}"
 
     def _select_pending_issue(self) -> None:
-        if self._pending_issue_id is None or self._current_issue() is not None or not self._issue_rows:
+        if self._pending_issue_id is None or self._current_issue() is not None or not self.semantic_list.count():
             return
         tag, _, occurrence = self._pending_issue_id.partition("|")
         if tag != self._texts_tag():
             # Other texts (or an older bare fingerprint): never guess.
             self._pending_issue_id = None
             return
-        matches = [row for row, issue in enumerate(self._issue_rows) if self._occurrence(issue) == occurrence]
+        matches = [row for row, item in enumerate(self.semantic_list.source_model)
+                   if self._occurrence(item.row_id) == occurrence]
         # Only an exact, unique occurrence; otherwise nothing is selected.
         if len(matches) == 1:
             self._pending_issue_id = None
