@@ -30,7 +30,6 @@ class FindReplaceBar(QFrame):
         is_input_ready: Callable[[], bool],
         suspend_scroll_sync: Callable[[], Any],
         set_status: Callable[[str], None],
-        draft_snapshot: Callable[[], dict[str, Any]],
         apply_edit: Callable[..., None],
     ) -> None:
         super().__init__(parent)
@@ -46,7 +45,6 @@ class FindReplaceBar(QFrame):
         self._is_input_ready = is_input_ready
         self._suspend_scroll_sync = suspend_scroll_sync
         self._set_status = set_status
-        self._draft_snapshot = draft_snapshot
         self._apply_edit = apply_edit
         self.suppress_refresh = False
 
@@ -319,11 +317,9 @@ class FindReplaceBar(QFrame):
         if not editor.can_display(result.text):
             self._set_status(strings.MANUSCRIPT_EDIT_REJECTED)
             return
-        value = self._draft_snapshot()
-        value[side] = result.text
         self.suppress_refresh = True
         try:
-            self._apply_edit(value, edits=[result.edit])
+            self._apply_edit({side: result.text}, edits=[result.edit])
         finally:
             self.suppress_refresh = False
         editor.set_raw_cursor_offset(result.new_cursor_offset)
@@ -362,11 +358,9 @@ class FindReplaceBar(QFrame):
         if not editor.can_display(result.text):
             self._set_status(strings.MANUSCRIPT_EDIT_REJECTED)
             return
-        value = self._draft_snapshot()
-        value[side] = result.text
         self.suppress_refresh = True
         try:
-            self._apply_edit(value, edits=list(result.edits))
+            self._apply_edit({side: result.text}, edits=list(result.edits))
         finally:
             self.suppress_refresh = False
         editor.set_raw_cursor_offset(result.new_cursor_offset)

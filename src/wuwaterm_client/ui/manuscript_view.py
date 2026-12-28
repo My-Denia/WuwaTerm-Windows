@@ -2830,10 +2830,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _set_review_state(self, state: str, *, detail: str = "", request_id: str | None = None) -> None:
         self._controller.reviews.set_review_state(state, detail=detail, request_id=request_id)
 
-    def _draft_snapshot(self) -> dict:
-        """The undoable draft of the document (the controller's)."""
-        return self._controller.edits.draft_snapshot()
-
     def _editor_state(self) -> dict:
         return {"side": self._last_side, "source": self.source_edit.view_state(),
                 "target": self.target_edit.view_state()}
@@ -2907,11 +2903,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._render_prompt_references()
         elif self.prompt_references_panel.record:
             self.prompt_references_panel.set_stale(True)
-
-    def _apply_target(self, document: Document, edits: list, *, join: int | None = None) -> None:
-        value = self._draft_snapshot()
-        value["target"] = document.target
-        self._apply_edit(value, edits=edits, landing=document, join=join)
 
     def _apply_edit(self, value: dict, *, editors_already_updated: bool = False, edits: list | None = None,
                     landing: Document | None = None, join: int | None = None) -> None:
@@ -3180,7 +3171,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.clear_llm_hint_banner()
         self._invalidate_report(update_controls=False)
         self._stop_translation()
-        self._controller.edits.payload = self._controller.reviews.file_payload()
+        self._payload.update(self._controller.reviews.file_payload())
         self._controller.reviews.reset_session()
         self._capabilities = None
         self._clear_prompt_references()
@@ -3490,10 +3481,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if not self.target_edit.can_display(changed):
             self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
             return
-        value = self._draft_snapshot()
-        value["target"] = changed
         edits = [("target", span["start"], span["end"], len(replacement))]
-        self._apply_edit(value, edits=edits)
+        self._apply_edit({"target": changed}, edits=edits)
         self.status_label.setText(strings.MANUSCRIPT_REPLACED)
         self._update_controls()
 
@@ -4755,7 +4744,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if not self.target_edit.can_display(document.target):
             self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
             return False
-        self._apply_target(document, edits)
+        self._apply_edit({"target": document.target}, edits=edits, landing=document)
         return True
 
     def _fill_from_memory(self) -> None:
@@ -4994,11 +4983,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         profiles = dialog.profiles()
         if profiles == before:
             return
-        # The whole draft, not just the profiles: merge_draft drops every
-        # long-mode part a partial value does not carry.
-        value = self._draft_snapshot()
-        value["entity_profiles"] = profiles
-        self._apply_edit(value, editors_already_updated=True)
+        self._apply_edit({"entity_profiles": profiles}, editors_already_updated=True)
         self.status_label.setText(strings.ENTITY_PROFILES_SAVED.format(count=len(profiles))
                                   if profiles else strings.ENTITY_PROFILES_CLEARED)
 
@@ -5334,7 +5319,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             is_input_ready=self._input_ready,
             suspend_scroll_sync=self.scroll_sync.suspended,
             set_status=self.status_label.setText,
-            draft_snapshot=self._draft_snapshot,
             apply_edit=self._apply_edit,
         )
 

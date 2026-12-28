@@ -324,7 +324,7 @@ def make(client: FakeClient | None = None, payload: dict | None = None) -> tuple
     controller = dc.DocumentRunController(client, host)
     host.controller = controller
     if payload is not None:
-        controller.edits.payload = payload
+        controller.edits.open_document(payload)
     return controller, client, host
 
 
@@ -394,6 +394,7 @@ def test_a_document_review_commits_its_report_snapshot_and_phase() -> None:
     async def scenario() -> None:
         client = FakeClient(capabilities=())
         controller, client, host = make(client, document_draft(source="Jinhsi"))
+        initial = controller.edits.document_revision
 
         controller.reviews.start_review()
         assert controller.reviews.review_state == "reviewing" and controller.reviews.task is not None
@@ -405,7 +406,7 @@ def test_a_document_review_commits_its_report_snapshot_and_phase() -> None:
         assert len(controller.edits.payload["history"]) == 1
         assert controller.edits.payload["history"][0]["report"] == host.reports[-1]
         assert controller.edits.trusted_snapshots == [controller.edits.payload["history"][0]]
-        assert controller.edits.document_revision == 1
+        assert controller.edits.document_revision == initial + 1
         # A short manuscript with no semantic capability runs no segmented review.
         assert controller.reviews.semantic_task is None and client.semantic_calls == []
         assert client.review_calls[0]["source"] == "Jinhsi"
@@ -415,12 +416,13 @@ def test_a_document_review_commits_its_report_snapshot_and_phase() -> None:
 def test_an_answer_from_a_superseded_generation_is_ignored() -> None:
     async def scenario() -> None:
         controller, client, host = make(FakeClient(capabilities=()), document_draft())
+        initial = controller.edits.document_revision
         controller.reviews.generation = 7  # a newer run owns the document now
 
         await controller.reviews.run_review(6, "Jinhsi", "今汐", "en", None)
 
         assert controller.reviews.review_state == "none", "the stale run must not report a phase"
-        assert controller.edits.payload["history"] == [] and controller.edits.document_revision == 0
+        assert controller.edits.payload["history"] == [] and controller.edits.document_revision == initial
         assert host.reports == [] and controller.edits.trusted_snapshots == []
     asyncio.run(scenario())
 
@@ -431,6 +433,7 @@ def test_cancelling_a_document_review_keeps_the_draft_and_says_cancelled() -> No
         gate = asyncio.Event()
         client.hold["review_pair"] = (1, gate)
         controller, client, host = make(client, document_draft())
+        initial = controller.edits.document_revision
         before = dict(controller.edits.payload)
 
         controller.reviews.start_review()
@@ -440,7 +443,7 @@ def test_cancelling_a_document_review_keeps_the_draft_and_says_cancelled() -> No
         await settle(controller)
 
         assert controller.reviews.review_state == "cancelled"
-        assert controller.edits.payload == before and controller.edits.document_revision == 0
+        assert controller.edits.payload == before and controller.edits.document_revision == initial
         assert host.reports == []
         # A cancelled review is still a review that was asked for once.
         assert len(client.review_calls) == 1
@@ -451,6 +454,7 @@ def test_cancelling_a_document_review_keeps_the_draft_and_says_cancelled() -> No
 
 async def long_run(client: FakeClient, payload: dict) -> tuple[dc.DocumentRunController, FakeClient, StubHost]:
     controller, client, host = make(client, payload)
+    initial = controller.edits.document_revision
     controller.reviews.start_review()
     await settle(controller)
     return controller, client, host
@@ -863,39 +867,39 @@ def test_importing_the_commands_loads_no_desktop_or_http_module() -> None:
 
 def test_an_edit_commits_as_one_step_and_undo_and_redo_restore_it_with_the_view() -> None:
     controller, client, host = make(FakeClient(capabilities=()), document_draft())
+    initial = controller.edits.document_revision
     host.view = {"side": "target", "source": {"row": 1}, "target": {"row": 2}}
 
-    value = controller.edits.draft_snapshot()
-    value["target"] = "今汐 "
-    outcome = controller.edits.apply_edit(value, edits=[("target", 2, 2, 1)])
+    outcome = controller.edits.apply_edit({"target": "今汐 "}, edits=[("target", 2, 2, 1)])
 
     assert outcome.committed and outcome.review_inputs_changed
     assert controller.edits.payload["target"] == "今汐 "
     assert controller.edits.can_undo() and not controller.edits.can_redo()
-    assert controller.edits.document_revision == 1
+    assert controller.edits.document_revision == initial + 1
     assert controller.edits.history.undo[-1].view == host.view, "the step keeps the host's own view state"
 
     host.view = {"side": "source", "source": {"row": 9}, "target": {"row": 9}}
     undone = controller.undo()
-    assert controller.edits.document_revision == 2
+    assert controller.edits.document_revision == initial + 2
 
     assert undone.entry.view == {"side": "target", "source": {"row": 1}, "target": {"row": 2}}
     assert controller.edits.payload["target"] == "今汐"
     assert controller.edits.can_undo() is False and controller.edits.can_redo()
     # Redo records where the owner is now, not where the undone step was.
     redone = controller.redo()
-    assert controller.edits.document_revision == 3
+    assert controller.edits.document_revision == initial + 3
     assert redone is not None and controller.edits.payload["target"] == "今汐 "
     assert controller.edits.history.undo[-1].view == {"side": "source", "source": {"row": 9}, "target": {"row": 9}}
 
 
 def test_an_unchanged_draft_is_not_a_step() -> None:
     controller, _client, _host = make(FakeClient(capabilities=()), document_draft())
+    initial = controller.edits.document_revision
 
     outcome = controller.edits.apply_edit(controller.edits.draft_snapshot())
 
     assert not outcome.committed and not controller.edits.can_undo()
-    assert controller.edits.document_revision == 0
+    assert controller.edits.document_revision == initial
 
 
 def test_a_direction_change_drops_the_other_directions_results() -> None:
@@ -958,6 +962,27 @@ def test_choosing_an_official_term_is_a_command_with_an_undo_step() -> None:
         assert choices(controller) == [] and controller.edits.payload["segments"][0]["status"] == "done"
         controller.redo()
         assert len(choices(controller)) == 1
+    asyncio.run(scenario())
+
+
+def test_profile_edits_preserve_the_checked_segment_and_its_term_choice() -> None:
+    async def scenario() -> None:
+        controller, _client, _host = await term_scene()
+        edits = controller.edits
+        index, start, end = first_finding(controller)
+        assert edits.choose_term(index, start, end, sr.NOT_A_TERM).committed
+        checked = edits.payload["segments"]
+        profile = {"name": "今汐", "rendering": "Jinhsi", "pronoun": "she", "address": ""}
+        assert edits.apply_edit({"entity_profiles": [profile]}).committed
+        profile["rendering"] = "later edit in the dialog"
+        assert edits.payload["segments"] is checked
+        assert edits.payload["entity_profiles"][0]["rendering"] == "Jinhsi"
+        controller.undo()
+        assert "entity_profiles" not in edits.payload
+        assert choices(controller)[0]["choice"] == sr.NOT_A_TERM
+        controller.redo()
+        assert choices(controller)[0]["choice"] == sr.NOT_A_TERM
+        assert edits.payload["entity_profiles"][0]["rendering"] == "Jinhsi"
     asyncio.run(scenario())
 
 
@@ -1357,7 +1382,7 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
         draft.update(source="\n\n".join(edited_sources), target="", direction="en")
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.edits.payload = draft
+        controller.edits.open_document(draft)
         controller.reviews.term_basis = dict(BASIS)
         controller.provenance.record_live_review_dictionary(BASIS["dictionary"])
 
@@ -1413,7 +1438,7 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
         draft2.update(source="\n\n".join(original_sources), target="", direction="en")
         c2 = dc.DocumentRunController(client2, host2, translation_memory=memory)
         host2.controller = c2
-        c2.edits.payload = draft2
+        c2.edits.open_document(draft2)
         c2.reviews.term_basis = dict(BASIS)
         c2.provenance.record_live_review_dictionary(BASIS["dictionary"])
 
@@ -1435,7 +1460,7 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
         draft3.update(source="\n\n".join(original_sources[:2]), target="", direction="en")
         c3 = dc.DocumentRunController(client3, host3, translation_memory=memory)
         host3.controller = c3
-        c3.edits.payload = draft3
+        c3.edits.open_document(draft3)
         c3.translator.start_translation()
         await settle(c3)
         assert [c["text"] for c in client3.translation_calls] == original_sources[:2]
@@ -1466,7 +1491,7 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
         draft4.update(source=homograph_src, target=intro_target, direction="en", alignments=c4_align)
         c4 = dc.DocumentRunController(client4, host4, translation_memory=memory)
         host4.controller = c4
-        c4.edits.payload = draft4
+        c4.edits.open_document(draft4)
         c4.reviews.term_basis = dict(BASIS)
         c4.provenance.record_live_review_dictionary(BASIS["dictionary"])
 
@@ -1496,7 +1521,7 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
         draft4b.update(source=end_src, target=story_target, direction="en", alignments=c4b_align)
         c4b = dc.DocumentRunController(client4b, host4b, translation_memory=memory)
         host4b.controller = c4b
-        c4b.edits.payload = draft4b
+        c4b.edits.open_document(draft4b)
         c4b.reviews.term_basis = dict(BASIS)
         c4b.provenance.record_live_review_dictionary(BASIS["dictionary"])
         c4b.translator.start_translation()
@@ -1545,7 +1570,7 @@ def test_incremental_prefill_preserves_middle_segment_review_and_reports_honest_
         draft.update(source=full_src, target=raw_tgt, direction="en", alignments=aligns)
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.edits.payload = draft
+        controller.edits.open_document(draft)
         controller.reviews.term_basis = dict(BASIS)
         controller.provenance.record_live_review_dictionary(BASIS["dictionary"])
 
@@ -1584,7 +1609,7 @@ def test_incremental_prefill_preserves_middle_segment_review_and_reports_honest_
         draft2.update(source="\n\n".join(short_sources), target="", direction="en")
         c2 = dc.DocumentRunController(client2, host2, translation_memory=memory)
         host2.controller = c2
-        c2.edits.payload = draft2
+        c2.edits.open_document(draft2)
         c2.reviews.term_basis = dict(BASIS)
         c2.provenance.record_live_review_dictionary(BASIS["dictionary"])
         c2.translator.start_translation()
@@ -1622,7 +1647,7 @@ def test_incremental_prefill_preserves_middle_segment_review_and_reports_honest_
         draft3["history"] = [{"source": mixed_src, "target": mixed_tgt, "direction": "en", "report": new_report}]
         c3 = dc.DocumentRunController(client3, host3, translation_memory=memory)
         host3.controller = c3
-        c3.edits.payload = draft3
+        c3.edits.open_document(draft3)
         c3.edits.trusted_snapshots.append(copy.deepcopy(draft3["history"][0]))
         c3.reviews.term_basis = dict(BASIS)  # older basis must NOT shadow new_report
         c3.provenance.record_live_review_dictionary(new_report["dictionary"])
@@ -1656,7 +1681,7 @@ def test_tm_summary_counts_actual_calls_with_blank_target_and_explicit_null_alig
         draft.update(source=src, target="", direction="en", alignments=aligns)
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.edits.payload = draft
+        controller.edits.open_document(draft)
         controller.reviews.term_basis = dict(BASIS)
         controller.provenance.record_live_review_dictionary(BASIS["dictionary"])
 
@@ -1696,7 +1721,7 @@ def test_headless_controller_tm_provenance_tracks_latest_live_review_across_mode
         draft.update(source="甲。", target="A.", direction="en")
         controller = dc.DocumentRunController(client, host)
         host.controller = controller
-        controller.edits.payload = draft
+        controller.edits.open_document(draft)
 
         # 1. Document-mode review produces rev_a.
         client.term = lambda _call: copy.deepcopy(report_a)
@@ -1709,7 +1734,7 @@ def test_headless_controller_tm_provenance_tracks_latest_live_review_across_mode
         long_tgt = f"{seg0_tgt}\n\n{seg1_tgt}"
         long_draft = empty_workfile()
         long_draft.update(source=long_src, target=long_tgt, direction="en")
-        controller.edits.payload = long_draft
+        controller.edits.open_document(long_draft)
         controller.edits.records(controller.reviews.term_basis)
         client.term = lambda _call: copy.deepcopy(report_b)
         controller.reviews.semantic_generation += 1
@@ -1718,7 +1743,7 @@ def test_headless_controller_tm_provenance_tracks_latest_live_review_across_mode
         assert controller.provenance.tm_provenance() == (rev_b, None)
 
         # 3. Document-mode review again with rev_a overrides rev_b.
-        controller.edits.payload = copy.deepcopy(draft)
+        controller.edits.open_document(copy.deepcopy(draft))
         client.term = lambda _call: copy.deepcopy(report_a)
         controller.reviews.generation += 1
         assert await controller.reviews.run_document_review(controller.reviews.generation, "甲。", "A.", "en", None) is True
@@ -1788,7 +1813,7 @@ def test_a_translation_reuses_confirmed_segments_from_the_served_dictionary_iden
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
 
         controller.translator.start_translation()
         await settle(controller)
@@ -1823,7 +1848,7 @@ def test_every_reusable_press_asks_and_a_changed_revision_stops_the_reuse(tmp_pa
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
 
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
         controller.translator.start_translation()
         await settle(controller)
         assert client.dictionary_calls == 1
@@ -1834,7 +1859,7 @@ def test_every_reusable_press_asks_and_a_changed_revision_stops_the_reuse(tmp_pa
 
         # The service now serves another dictionary - same tuple, same version.
         client.dictionary = fake_identity(after)
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
         controller.translator.start_translation()
         await settle(controller)
 
@@ -1862,7 +1887,7 @@ def test_an_identity_that_cannot_be_read_skips_nothing_and_does_not_fail_the_run
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
 
         controller.translator.start_translation()
         await settle(controller)
@@ -1890,7 +1915,7 @@ def test_a_server_without_the_capability_is_never_asked_for_a_dictionary(tmp_pat
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
 
         controller.translator.start_translation()
         await settle(controller)
@@ -1935,7 +1960,7 @@ def test_stopping_during_the_identity_request_does_not_start_the_run(tmp_path) -
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
 
         controller.translator.start_translation()
         await until(lambda: client.dictionary_calls == 1)
@@ -1965,7 +1990,7 @@ def test_a_changed_identity_revision_sends_every_segment_to_the_model(tmp_path) 
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
 
         controller.translator.start_translation()
         await settle(controller)
@@ -2014,7 +2039,7 @@ def test_a_second_press_while_the_identity_is_in_flight_does_not_start_a_second_
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
 
         controller.translator.start_translation()
         await until(lambda: client.dictionary_calls == 1)
@@ -2047,7 +2072,7 @@ def test_a_client_stand_in_written_before_the_endpoint_still_translates(tmp_path
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
 
         controller.translator.start_translation()
         await settle(controller)
@@ -2077,7 +2102,7 @@ def test_the_identity_wait_is_rendered_and_cancellable(tmp_path) -> None:
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
 
         controller.translator.start_translation()
         await until(lambda: client.dictionary_calls == 1)
@@ -2114,7 +2139,7 @@ def test_cancelling_while_the_identity_is_pending_ends_the_press_quietly(tmp_pat
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
 
         controller.translator.start_translation()
         await until(lambda: client.dictionary_calls == 1)
@@ -2154,7 +2179,7 @@ def test_a_credential_change_drops_a_pending_identity_request(tmp_path) -> None:
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
 
         controller.translator.start_translation()
         await until(lambda: client.dictionary_calls == 1)
@@ -2198,7 +2223,7 @@ def test_an_edit_during_the_identity_wait_ends_the_press_instead_of_adopting_it(
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
 
         controller.translator.start_translation()
         await until(lambda: client.dictionary_calls == 1)
@@ -2238,7 +2263,7 @@ def test_a_failed_identity_request_never_falls_back_to_the_review_basis(tmp_path
         controller.provenance.record_live_review_dictionary({"schema_version": "test-schema", "source_commit": "test-commit",
                                                   "term_count": 1, "revision": rev})
         assert controller.provenance.tm_provenance() == (rev, None)
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
 
         controller.translator.start_translation()
         await settle(controller)
@@ -2271,7 +2296,7 @@ def test_an_alignment_change_during_the_identity_wait_ends_the_press(tmp_path) -
         draft["alignments"] = [
             {"source": {"start": 0, "end": 10, "text": "第一段"}, "target": None},
         ]
-        controller.edits.payload = draft
+        controller.edits.open_document(draft)
         before = controller.edits.draft_snapshot()
 
         controller.translator.start_translation()
@@ -2305,7 +2330,7 @@ def test_a_404_after_a_cached_identity_forgets_it(tmp_path) -> None:
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
 
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
         controller.translator.start_translation()
         await settle(controller)
         assert controller.provenance.tm_provenance() == (rev, None)
@@ -2314,7 +2339,7 @@ def test_a_404_after_a_cached_identity_forgets_it(tmp_path) -> None:
 
         # The endpoint is gone now (a fallback in front of an older Core).
         client.dictionary = None
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
         controller.translator.start_translation()
         await settle(controller)
 
@@ -2340,7 +2365,7 @@ def test_a_404_keeps_the_review_basis_as_the_fallback(tmp_path) -> None:
         host.controller = controller
         controller.provenance.record_live_review_dictionary({"schema_version": "test-schema", "source_commit": "test-commit",
                                                   "term_count": 1, "revision": rev})
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
 
         controller.translator.start_translation()
         await settle(controller)
@@ -2394,7 +2419,7 @@ def test_a_slow_probe_does_not_overwrite_a_newer_identity(tmp_path) -> None:
         host = StubHost()
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
 
         controller.translator.start_translation()
         await until(lambda: client.dictionary_calls == 1)
@@ -2456,13 +2481,13 @@ def test_a_capability_downgrade_forgets_the_identity_it_confirmed(tmp_path) -> N
         controller = dc.DocumentRunController(client, host, translation_memory=memory)
         host.controller = controller
 
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
         controller.translator.start_translation()
         await settle(controller)
         assert client.translation_calls == [], "the first press did not reuse"
 
         client.capabilities = frozenset()
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
         controller.translator.start_translation()
         await settle(controller)
 
@@ -2493,7 +2518,7 @@ def test_a_capability_upgrade_stops_using_the_older_review_revision(tmp_path) ->
         host.controller = controller
         controller.provenance.record_live_review_dictionary({"schema_version": "test-schema", "source_commit": "test-commit",
                                                   "term_count": 1, "revision": rev_a})
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
         controller.translator.start_translation()
         await settle(controller)
         assert client.translation_calls == [], "the review fallback did not reuse"
@@ -2502,7 +2527,7 @@ def test_a_capability_upgrade_stops_using_the_older_review_revision(tmp_path) ->
         # The same service now advertises the endpoint, and serves another dictionary.
         client.capabilities = frozenset((dc.semantic.CAPABILITY_DICTIONARY_IDENTITY,))
         client.dictionary = fake_identity(rev_b, None)
-        controller.edits.payload = blank_draft(sources)
+        controller.edits.open_document(blank_draft(sources))
         controller.translator.start_translation()
         await settle(controller)
 
@@ -2540,10 +2565,10 @@ def test_a_paused_run_that_no_longer_fits_asks_for_the_identity(tmp_path) -> Non
                      alignments=[{"source": {"start": 0, "end": 10, "text": "Line zero."},
                                   "target": {"start": 0, "end": 4, "text": "第零句。"}},
                                  {"source": {"start": 12, "end": 21, "text": pair_source}, "target": None}])
-        controller.edits.payload = draft
+        controller.edits.open_document(draft)
         controller.translator.translate_run = translation_runner.Translation(
             generation=0, source=source, direction="en", target="第零句。",
-            segment=12, count=1, done=0,
+            segment=12, count=1, done=0, revision=controller.edits.document_revision,
         )
         controller.translator.translate_state = "paused"
         assert controller.translator.resumable() is not None, "fixture failed: not a resumable press"

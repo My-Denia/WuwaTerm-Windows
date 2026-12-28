@@ -2950,7 +2950,7 @@ def test_target_edit_remaps_protection_and_undo_redo_carry_it(qapp) -> None:
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {1}
 
     inserted = "New\n\n"
-    view._apply_edit({**view._draft_snapshot(), "target": inserted + "P0\n\nP1\n\nP2"},
+    view._apply_edit({"target": inserted + "P0\n\nP1\n\nP2"},
                      edits=[("target", 0, 0, len(inserted))])
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {0, 2}
     moved = view._controller.edits.ownership.protection()
@@ -2970,7 +2970,7 @@ def test_deleting_a_paragraph_above_moves_protection_back(qapp) -> None:
     entry = _protection(1, "P1")
     install(view, "S0\n\nS1", "P0\n\nP1", paragraph_protection=[entry])
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {1}
-    view._apply_edit({**view._draft_snapshot(), "target": "P1"},
+    view._apply_edit({"target": "P1"},
                      edits=[("target", 0, len("P0\n\n"), 0)])
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {0}
     saved = view._controller.edits.ownership.protection()
@@ -3033,7 +3033,7 @@ def test_a_whole_single_paragraph_replacement_keeps_protection_as_manual(qapp) -
     original = _protection(0, "Jinhsi", origin="confirmed", source_hash="c" * 64, direction="en-zh")
     install(view, "S0", "Jinhsi", paragraph_protection=[original])
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {0}
-    view._apply_edit({**view._draft_snapshot(), "target": "Rover"},
+    view._apply_edit({"target": "Rover"},
                      edits=[("target", 0, len("Jinhsi"), len("Rover"))])
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {0}
     assert view._controller.edits.ownership.protection() == [
@@ -3052,7 +3052,7 @@ def test_only_an_explicit_whole_document_retranslation_clears_protection(qapp) -
     landing = Document.seed(
         "S0", "Whole new text", [dict(start=0, end=2, left=0, right=len("Whole new text"), drafted=True)]
     )
-    view._apply_edit({**view._draft_snapshot(), "target": "Whole new text"}, landing=landing)
+    view._apply_edit({"target": "Whole new text"}, landing=landing)
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == set()
     assert view._controller.edits.ownership.protection() == []
     view._undo_replace()
@@ -3075,7 +3075,7 @@ def test_a_manual_batch_change_protects_edited_units_and_keeps_an_untouched_conf
     cursor.setPosition(before.index("Confirmed") + 9)
     cursor.setPosition(before.index("Confirmed"), QTextCursor.MoveMode.KeepAnchor)
     editor.setTextCursor(cursor)
-    view._apply_edit({**view._draft_snapshot(), "target": after}, edits=edits)
+    view._apply_edit({"target": after}, edits=edits)
     assert editor.selected_raw_text() == "Confirmed" and editor.raw_cursor_offset() == after.index("Confirmed")
     approved = view._controller.edits.ownership.protection()
     assert approved == [_protection(0, "Yangyang: A"), entry, _protection(2, "Yangyang: C")]
@@ -3520,13 +3520,13 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
         try:
             clean_src = v3._payload["source"].replace("，声骸微鸣", "")
             clean_tgt = v3._payload["target"].replace("Red Petal", "Red Camellia")
-            v3._apply_edit({**v3._draft_snapshot(), "source": clean_src, "target": clean_tgt})
+            v3._apply_edit({"source": clean_src, "target": clean_tgt})
             asyncio.run(recheck(v3))
             assert v3.finding_title.text() == "椿"
             assert v3.replacement_edit.text() == "Camellya"
             v3.replacement_edit.setText("Manual Camellya")
             edited_tgt = v3._payload["target"].replace("walked through the hall.", "walked through the quiet hall.")
-            v3._apply_edit({**v3._draft_snapshot(), "target": edited_tgt})
+            v3._apply_edit({"target": edited_tgt})
             asyncio.run(recheck(v3))
             assert v3.finding_title.text() == "椿"
             assert v3.replacement_edit.text() == "Manual Camellya"
@@ -3542,7 +3542,7 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
             qapp.processEvents()
             assert v4.replacement_edit.text() == "Red Camellia"
             edited_p0 = v4._payload["target"].replace("Prologue opens,", "Prologue now opens,")
-            v4._apply_edit({**v4._draft_snapshot(), "target": edited_p0})
+            v4._apply_edit({"target": edited_p0})
             asyncio.run(recheck(v4))
             assert v4.finding_title.text() == "红椿蕊"
             v4._goto_official_term_finding("椿")
@@ -3602,7 +3602,7 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
             assert v5.finding_title.text() == "今汐"
             assert v5.replacement_edit.text() == ""
             v5.replacement_edit.setText("My Jinhsi")
-            v5._apply_edit({**v5._draft_snapshot(), "source": "秧秧走过。"})
+            v5._apply_edit({"source": "秧秧走过。"})
             v5._show_term_report(short_report("秧秧走过。", "Person walked by."))
             assert v5.finding_title.text() == "秧秧"
             assert v5.replacement_edit.text() == ""

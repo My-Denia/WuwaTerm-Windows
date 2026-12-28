@@ -282,7 +282,7 @@ def test_an_edit_inside_one_segment_makes_only_it_pending_and_drops_only_its_mar
             view.finish_button.click()
         choose(view, 1, 2, option=2)  # 乙术 in paragraph 3: not a term
         records = list(view._payload["segments"])
-        assert view._draft_snapshot()["segments"] is view._payload["segments"], "snapshots share the records"
+        assert view._controller.edits.draft_snapshot()["segments"] is view._payload["segments"], "snapshots share the records"
         at = SOURCE.index("甲术段02") + 20  # in segment 1, before the choice
         type_at(view.source_edit, at, "改")
         assert view._payload["segments"][0] is records[0], "a keystroke copies no untouched record"

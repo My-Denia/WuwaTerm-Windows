@@ -188,9 +188,7 @@ def test_stale_expected_snapshot_is_rejected_without_touching_draft_or_undo() ->
     # Simulate an edit adding a new inconsistent segment after the preview rendered.
     new_src = src + "\n\n秧秧：等等我。"
     new_tgt = tgt + "\n\nYanyang: Wait."
-    edited = dict(ctrl.edits.payload, source=new_src, target=new_tgt)
-    ctrl.edits.payload = edited
-    ctrl.edits.document_revision += 1
+    assert ctrl.edits.apply_edit({"source": new_src, "target": new_tgt}).committed
 
     plan = clqa.plan_consistency_propagation(
         ctrl.consistency_snapshot(), old_req
@@ -202,6 +200,8 @@ def test_stale_expected_snapshot_is_rejected_without_touching_draft_or_undo() ->
     assert res.applied == 0 and not outcome.committed
     assert any(s.reason == "stale_selection" for s in res.skipped_segments)
     assert ctrl.edits.payload["target"] == new_tgt
+    assert ctrl.edits.step_history(undo=True)
+    assert ctrl.edits.payload["target"] == tgt
     assert not ctrl.edits.can_undo()
 
 
