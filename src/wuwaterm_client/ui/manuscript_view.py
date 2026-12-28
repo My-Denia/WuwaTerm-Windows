@@ -42,6 +42,7 @@ from ..config import MAX_PANEL_WIDTH, MIN_PANEL_WIDTH
 from ..errors import ClientError
 from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
+from ..document.edit_store import MemoryPair
 from ..document.ownership import Document, translation_of
 from ..document.state import encode
 from ..document_controller import DocumentRunController
@@ -250,7 +251,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._translation_memory = translation_memory
         # Offers are scoped to a confirmed edit of the current unit.
         self._tm_promote_candidate: TermPromotionCandidate | None = None
-        self._tm_promote_segment: tuple[int, str] | None = None
+        self._tm_promote_segment = None
         self._drafts = DraftWriter()
         self._draft_lock = None  # held while this window's draft is on disk
         self._draft_misses = 0
@@ -1349,14 +1350,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def status_summary(self) -> dict:
         """What the status bar shows about the open manuscript."""
-        payload = self._payload
-        pairs = self._cached_pairs()
-        if pairs is None:
-            # Pairing waits for a pause like the segment track's count does.
-            self._derived_timer.start()
-        current = None
-        if pairs:
-            current = self._pair_index_at(pairs, self._caret_side, self._caret_offset(self._caret_side)) + 1
+        document = self._controller.edits.ownership
+        active = self.tm_panel.active
+        unit = active.occurrence if active else None
+        current = unit.index + 1 if isinstance(unit, MemoryPair) and unit.revision is document.revision else None
+        source_chars, target_chars = self._char_counts()
         basis = self._term_basis
         live_dictionary = self._live_review_dictionary
         dictionary = (
@@ -1367,9 +1365,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             else None
         )
         return {
-            "source_chars": self._char_counts()[0],
-            "target_chars": self._char_counts()[1],
-            "segments": None if pairs is None else len(pairs),
+            "source_chars": source_chars,
+            "target_chars": target_chars,
+            "segments": document.info["count"],
             "current_segment": current,
             "dictionary": dictionary,
         }
@@ -4805,11 +4803,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if selected:
             self.knowledge_panel.prefill(selected, expand=True, submit=False)
 
-    def _active_reference(self):
-        if not self._segment_prompt_refs:
-            return None
-        pair = self._active_segment_pair()
-        if pair is None or pair.status != STATUS_READY:
+    def _active_reference(self, active: ActiveSegment | None):
+        pair = active.occurrence if active else None
+        if not isinstance(pair, MemoryPair) or pair.status != STATUS_READY:
             return None
         record = self._segment_prompt_refs.get(pair.record["receipt"])
         if record and record.segment_index != pair.index:
@@ -4842,10 +4838,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._prompt_ref_scope = scope
             self._render_prompt_references()
 
-    def _render_prompt_references(self) -> None:
-        if not hasattr(self, "prompt_references_panel"):
+    def _render_prompt_references(self, active: ActiveSegment | None = None) -> None:
+        if not self._segment_prompt_refs and self._document_prompt_ref is None:
             return
-        seg_record = self._active_reference()
+        if active is None and self._segment_prompt_refs:
+            active = self._active_segment_context()
+        seg_record = self._active_reference(active)
         doc_record = self._document_prompt_ref
 
         if self._prompt_ref_scope == "segment" and seg_record is not None:
@@ -4869,12 +4867,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if chosen is None:
             self.prompt_references_panel.clear_record()
             return
-        if chosen.scope == "segment":
-            pair = self._active_segment_pair()
-            stale = chosen.is_stale(
-                source_text=self._payload["source"][pair.source.core_start:pair.source.core_end],
-                target_text=self._payload["target"][pair.target.core_start:pair.target.core_end],
-            )
+        if chosen.scope == "segment" and active is not None:
+            stale = chosen.is_stale(source_text=active.source, target_text=active.target)
         else:
             stale = chosen.is_stale(
                 source_text=self._payload["source"],
@@ -4908,21 +4902,16 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         side = self._caret_side
         return self._controller.edits.active_memory_context(side, self._caret_offset(side))
 
-    def _active_segment_pair(self):
-        """The segment the memory is read for: the selected row where it is one
-        of these pairs, else the pair at the caret."""
-        found = self._active_memory_triple()
-        return None if found is None else found[0]
-
-    def _active_segment_context(self, pair=None, *, neighbours: tuple[str | None, str | None] = (None, None)) -> ActiveSegment | None:
-        """The active segment's texts and neighbours, as the memory wants them."""
-        if pair is None:
-            triple = self._active_memory_triple()
-            if triple is None:
-                return None
-            pair, prev_raw, next_raw = triple
-        else:
-            prev_raw, next_raw = neighbours
+    def _active_segment_context(self, *, settle: bool = False) -> ActiveSegment | None:
+        """Read the unit, its neighbours and its write identity together."""
+        if settle and self._caret_timer.isActive():
+            self._caret_timer.stop()
+            self._follow_caret()
+            return self.tm_panel.active
+        triple = self._active_memory_triple()
+        if triple is None:
+            return None
+        pair, prev_raw, next_raw = triple
         source, target = self._payload["source"], self._payload["target"]
 
         prev_text, prev_unhashable = tm.memory_neighbour(prev_raw)
@@ -4938,21 +4927,17 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             terms_db_revision=self._terms_db_revision(),
             game_version=self._game_version(),
             confirmable=pair.status == STATUS_READY,
+            occurrence=pair,
         )
 
     def _refresh_tm_panel(self, *, following: bool = False) -> None:
         """Only caret movement may reuse a reading. Edits and store changes refresh it."""
-        # A refresh for the same segment (the caret pause landing just after
-        # a confirmation) must not flash-hide the offer it just produced;
-        # only an actual segment switch drops it.
-        if self._tm_promote_candidate is not None and self._tm_promote_segment_identity() != self._tm_promote_segment:
-            self._hide_tm_promote_bar()
         active = self._active_segment_context()
-        if following and active == self.tm_panel.active:
-            self._render_prompt_references()
-            return
-        self.tm_panel.set_context(active)
-        self._render_prompt_references()
+        if self._tm_promote_candidate is not None and self._tm_promote_segment != active:
+            self._hide_tm_promote_bar()
+        if not following or active != self.tm_panel.active:
+            self.tm_panel.set_context(active)
+        self._render_prompt_references(active)
 
     def _memory_problem(self) -> str | None:
         """Why the memory cannot be written to, in the workbench's words."""
@@ -4978,13 +4963,17 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if problem is not None:
             self.status_label.setText(problem)
             return
-        pair = self._active_segment_pair()
+        displayed = self.tm_panel.active
+        active = self._active_segment_context(settle=True)
+        pair = active.occurrence if active else None
         target_span = None if pair is None else self._controller.edits.replaceable_target(pair)
         if target_span is None:
             self.status_label.setText(strings.TM_PANEL_APPLY_NO_SEGMENT if pair is None else strings.TM_PANEL_APPLY_NOT_PAIRED)
             return
-        if self._active_segment_context() != self.tm_panel.active:
-            self._refresh_tm_panel()
+        if active != displayed or not any(candidate is match for candidate in self.tm_panel.matches):
+            if active != self.tm_panel.active:
+                self._refresh_tm_panel()
+            self.status_label.setText(strings.TM_PANEL_APPLY_MOVED)
             return
         span = pair.source.core_start, pair.source.core_end
         landing, edits = self._controller.edits.adoption([(span, target_span or None, match.entry.target_text)])
@@ -5012,15 +5001,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if problem is not None:
             self.status_label.setText(problem)
             return
-        # Flush a pending caret-follow before reading the active segment:
-        # it may switch the segment, and the confirmation, the candidate
-        # and the baseline update must all use the one segment it settles on.
-        if self._caret_timer.isActive():
-            self._caret_timer.stop()
-            self._follow_caret()
-        triple = self._active_memory_triple()
-        pair = None if triple is None else triple[0]
-        active = None if triple is None else self._active_segment_context(pair, neighbours=(triple[1], triple[2]))
+        active = self._active_segment_context(settle=True)
+        pair = active.occurrence if active else None
         if pair is None or active is None:
             self.status_label.setText(strings.TM_PANEL_CONFIRM_NO_SEGMENT)
             return
@@ -5046,7 +5028,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                     self._consistency_lqa_dirty = True
                 self._schedule_recovery_save()
                 self._update_controls()
-                self.workbenchStatusChanged.emit()
+            self._refresh_tm_panel()
+            self.workbenchStatusChanged.emit()
 
         too_long = (
             len(active.source) > tm.SOURCE_SCALARS[1]
@@ -5054,7 +5037,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         )
         if too_long:
             apply_confirmed_protection()
-            self._refresh_tm_panel()
             self.status_label.setText(strings.TM_PANEL_CONFIRMED_PROTECTED_ONLY.format(max=tm.SOURCE_SCALARS[1]))
             return
         prev_source = None if (active.prev_unhashable or active.next_unhashable) else active.prev_source
@@ -5076,19 +5058,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return
         before = pair.record["previous"]
         apply_confirmed_protection()
-        self._refresh_tm_panel()
         self.status_label.setText(strings.TM_PANEL_CONFIRMED.format(count=entry.use_count))
-        self._offer_term_promotion(active, pair.index, before)
+        self._offer_term_promotion(active, before)
 
     # -- one-click promotion of a confirmed edit into the personal termbase ----
-
-    def _tm_promote_segment_identity(self) -> tuple[int, str] | None:
-        """The active segment's baseline/offer identity, or None without a segment."""
-        pair = self._active_segment_pair()
-        if pair is None:
-            return None
-        source = self._payload["source"]
-        return (pair.index, source[pair.source.core_start:pair.source.core_end])
 
     def _tm_promote_term_references(self, active: ActiveSegment) -> list[tuple[str, str]]:
         """Known ``(source, target)`` pairs for this segment, for aligning the edit."""
@@ -5102,7 +5075,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 references.append(key)
 
         whole = self._document_prompt_ref
-        for record in (self._active_reference(), whole if whole and whole.source_text == active.source else None):
+        for record in (self._active_reference(active), whole if whole and whole.source_text == active.source else None):
             if record is None or record.references is None:
                 continue
             for item in record.references.items:
@@ -5117,7 +5090,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                     offer(source_text, target_text)
         return references
 
-    def _offer_term_promotion(self, active: ActiveSegment, index: int, before: str | None) -> None:
+    def _offer_term_promotion(self, active: ActiveSegment, before: str | None) -> None:
         """After a successful confirmation, offer one clean lexical save.
 
         Runs after the panel refresh, so the refresh's own cleanup cannot hide
@@ -5138,7 +5111,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if candidate is None:
             return
         self._tm_promote_candidate = candidate
-        self._tm_promote_segment = (index, active.source)
+        self._tm_promote_segment = self.tm_panel.active
         if candidate.action == "update":
             self.tm_promote_label.setText(strings.TM_PROMOTE_HINT_UPDATE.format(
                 source=candidate.source, target=candidate.target))
