@@ -712,6 +712,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _finish_init(self) -> None:
         """The first render: empty panels, shortcuts, hints and the recovery draft."""
+        self._render_review_state()
         self._render_finding(-1)
         self._build_shortcuts()
         self._render_issue(None)
@@ -1147,7 +1148,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return
         self.segment_list.scrollToItem(self.segment_list.item(index))
         self._render_segment(self._current_segment(), refresh_memory=False)
-        self._update_tracks()
+        self._show_position()
 
     @staticmethod
     def _span_holds(span: object, offset: int) -> bool:
@@ -1173,10 +1174,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.select_finding_index(index)
         self.findings.scrollTo(self.findings.currentIndex())
         self._render_finding(index)
-        # What _select_finding does besides locating: the replacement offered
-        # is this finding's own, never the previous one's.
-        self._offer_replacement(index)
-        self._update_controls()
 
     def _highlight_issue_at(self, side: str, offset: int) -> None:
         key = "source_span" if side == "source" else "target_span"
@@ -1193,17 +1190,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         finally:
             self._refreshing_lists = False
         self.semantic_list.scrollToItem(self.semantic_list.item(row))
-        issue = self._current_issue()
-        if issue is not None:
-            self._pending_issue_id = None
-        # What _select_issue does besides locating: the alternative and the
-        # adjustment typed for the previous issue never carry over.
-        self.issue_alternative_button.blockSignals(True)
-        self.issue_alternative_button.setChecked(False)
-        self.issue_alternative_button.blockSignals(False)
-        self.adjust_area.hide()
-        self._render_issue(issue)
-        self._update_tracks()
+        self._select_issue(row, locate=False)
 
     def _jump_segment(self, step: int) -> None:
         """Alt+Up / Alt+Down: the caret to the start of the previous or next
@@ -1241,24 +1228,21 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         or needs a check, located in both editors."""
         if not self._input_ready():
             return
-        problems = [p["finding_index"] for p in self._terms.places
-                    if p["attention"] in ("pending", "conflict")
-                    and p["verdict"] in ("confirmed_conflict", "needs_review")] if self._terms else []
+        problems = self._terms.problems if self._terms else ()
         if not problems:
             self.status_label.setText(strings.MANUSCRIPT_NO_TERM_PROBLEMS)
             return
         current = self.current_finding_index()
         if self.inspector.isHidden():
             self.set_inspector_visible(True)
-        self._show_track(TRACK_TERMS)
-        if step > 0:
-            row = next((i for i in problems if i > current), problems[0])
-        else:
-            row = next((i for i in reversed(problems) if i < current), problems[-1])
-        self._reveal_finding(row)
-        located = self.status_label.text()
+        if self.track_stack.currentIndex() != TRACK_TERMS:
+            self._show_track(TRACK_TERMS)
+        position = (bisect.bisect_right(problems, current) if step > 0
+                    else bisect.bisect_left(problems, current) - 1) % len(problems)
+        self._reveal_finding(problems[position])
+        self.inspector_scroll.ensureWidgetVisible(self.findings, 0, 8)
         self.status_label.setText(strings.MANUSCRIPT_TERM_PROBLEM_AT.format(
-            current=problems.index(row) + 1, count=len(problems)) + " · " + located)
+            current=position + 1, count=len(problems)) + " · " + self.status_label.text())
 
     def _shortcut_track(self, index: int) -> None:
         """Ctrl+Alt+1/2/3: the terms, semantic or segments track, with the
@@ -1800,7 +1784,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._controller.reviews.cancel_repair_preview()
         self._render_issue(self._current_issue())
 
-    def _select_issue(self, _row: int) -> None:
+    def _select_issue(self, _row: int, *, locate: bool = True) -> None:
         if self._refreshing_lists:
             return
         self._controller.reviews.cancel_repair_preview()
@@ -1812,8 +1796,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.issue_alternative_button.blockSignals(False)
         self.adjust_area.hide()
         self._render_issue(issue)
-        self._update_tracks()
-        if issue is None:
+        self._show_position()
+        if not locate or issue is None:
             return
         with self.scroll_sync.suspended():
             source_ok = self.source_edit.select_raw_span(issue.source_span) if issue.source_span else False
@@ -2200,7 +2184,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         else:
             self._pending_segment_row = _row if _row >= 0 else None
         self._render_segment(pair)
-        self._update_tracks()
+        self._show_position()
         if pair is not None:
             self._select_cores(pair)
 
@@ -2249,13 +2233,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if not show_semantic and self.track_stack.currentIndex() == TRACK_SEMANTIC:
             self._show_track(TRACK_TERMS)
             return
-        track = self.track_stack.currentIndex()
-        if track == TRACK_SEMANTIC:
-            current, total = self.semantic_list.currentRow(), len(self._issue_rows)
-        elif track == TRACK_SEGMENTS:
-            current, total = self.segment_list.currentRow(), len(self._segment_rows)
-        else:
-            current, total = self.findings.currentRow(), self.findings.count()
+        self._show_position()
+
+    def _show_position(self) -> None:
+        listing = (self.findings, self.semantic_list, self.segment_list)[self.track_stack.currentIndex()]
+        current, total = listing.currentRow(), listing.count()
         self.finding_count.setText(strings.MANUSCRIPT_FINDING_COUNT.format(
             current=current + 1 if 0 <= current < total else 0, total=total))
 
@@ -2362,10 +2344,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         report = self._report
         finding = report["findings"][index] if report is not None and 0 <= index < len(report["findings"]) else None
         total = len(report["findings"]) if report is not None else 0
+        self._show_position()
         self._show_distribution(index)
         self._render_inspector_hint()
         self._render_choice(index if finding is not None else -1)
         if finding is None:
+            self._update_replacement()
             if self.findings.count():
                 prompt = strings.MANUSCRIPT_FINDING_PROMPT
             elif total and self.term_filter_combo.currentData() == "unhandled":
@@ -2450,6 +2434,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         skip_manual_notice = verdict == "not_evaluated" and reason in ("not_a_term", "ordinary_word")
         self.manual_edit_label.setVisible(not reliable and not skip_manual_notice)
         self.replacement_area.setVisible(reliable and verdict not in ("verified_constraint", "not_evaluated"))
+        self._offer_replacement(index)
 
     @staticmethod
     def _candidate_text(item: dict) -> str:
@@ -2828,7 +2813,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         choices, history = len(self._payload["choices"]), len(self._payload["history"])
         self.history_label.setVisible(bool(choices or history))
         self.history_label.setText(strings.MANUSCRIPT_SAVED_DETAILS.format(choices=choices, history=history))
-        self._render_review_state()
         self._update_tracks()
         self._update_semantic_actions()
         self._render_semantic_progress()
@@ -3490,7 +3474,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         owner = (self.findings.current_row_id(), str((finding.get("source_span") or {}).get("text") or ""), offer) if finding is not None else None
         if owner != self._replacement_owner or owner is None:
             self._replacement_owner = owner
-            self.replacement_edit.setText(offer)
+            with QSignalBlocker(self.replacement_edit):
+                self.replacement_edit.setText(offer)
+        self._update_replacement()
 
     def _reveal_finding(self, index: int) -> None:
         if not self.is_finding_visible(index):
@@ -3501,7 +3487,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _select_finding(self, index: int) -> None:
         self._render_finding(index)
         if self._report is None or not 0 <= index < len(self._report["findings"]):
-            self._update_controls()
             return
         finding = self._report["findings"][index]
         with self.scroll_sync.suspended():
@@ -3513,8 +3498,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.status_label.setText(strings.MANUSCRIPT_LOCATED if source_ok and target_ok
                                   else strings.MANUSCRIPT_TERM_PAIRED_NOTE if source_ok and passage
                                   else strings.MANUSCRIPT_PARTIAL_LOCATION)
-        self._offer_replacement(index)
-        self._update_controls()
 
     def _replace_one(self) -> None:
         if not self._input_ready():

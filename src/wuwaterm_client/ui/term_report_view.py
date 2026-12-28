@@ -71,9 +71,9 @@ class TermReportMixin:
             with QSignalBlocker(self.findings), QSignalBlocker(self.ambiguous_list):
                 self.findings.clear()
                 self.ambiguous_list.clear()
-            self._update_controls()
-            return
-        self._show_term_rows(quiet=quiet)
+        else:
+            self._show_term_rows(quiet=quiet)
+        self._update_controls()
 
     def _show_term_rows(self, *, quiet: bool) -> None:
         previous, ref, row = self._review_position
@@ -125,8 +125,6 @@ class TermReportMixin:
         else:
             row = -1
         self._refresh_term_list(quiet=quiet, preferred_index=row)
-        if quiet and self.current_finding_index() >= 0:
-            self._offer_replacement(self.current_finding_index())
         self._render_ambiguous()
 
     def _group_status_label(self, group: dict) -> str:
@@ -151,7 +149,6 @@ class TermReportMixin:
         selected = self.current_finding_index()
         if quiet or selected < 0:
             self._render_finding(selected)
-            self._update_controls()
         else:
             self._select_finding(selected)
 
