@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import copy
 from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from .. import segment_records as sr
@@ -71,79 +72,6 @@ def features_kw(features: Sequence[str]) -> dict[str, tuple[str, ...]]:
     return {"features": tuple(features)} if features else {}
 
 
-def offset_span(span: dict[str, Any] | None, by: int) -> dict[str, Any] | None:
-    return None if span is None else {"start": span["start"] + by, "end": span["end"] + by, "text": span["text"]}
-
-
-def build_document_term_groups(
-    payload: Mapping[str, Any],
-    report: Mapping[str, Any],
-    review_state: str,
-) -> list[dict[str, Any]]:
-    """Group findings of a short/document-mode report using segment_records rules."""
-    source, target, direction = payload["source"], payload["target"], payload["direction"]
-    if not report["findings"]:
-        return []
-    synthetic_findings = [
-        {**f, "rule_id": sr.TERM_PAIR_RULE}
-        for f in report["findings"]
-        if isinstance(f.get("source_span"), dict)
-    ]
-    dictionary = report.get("dictionary") or {}
-    coverage = report.get("coverage") or {}
-    synthetic_report = {
-        "request_id": report.get("request_id") or "doc",
-        "source_revision": sr.content_hash(source),
-        "target_revision": sr.content_hash(target),
-        "rule_version": sr.RULE_VERSION,
-        "matcher_revision": report.get("matcher_revision") or ("0" * 64),
-        "dictionary": {
-            "schema_version": dictionary.get("schema_version") or "1",
-            "source_commit": dictionary.get("source_commit") or "doc",
-            "term_count": int(dictionary.get("term_count") or 0),
-            "revision": dictionary.get("revision") or ("0" * 64),
-        },
-        "coverage": {
-            "evaluated": int(coverage.get("evaluated") or 0),
-            "not_evaluated": int(coverage.get("not_evaluated") or 0),
-            "rules": list(sr.COVERAGE_RULES),
-        },
-        "findings": synthetic_findings,
-        "truncated": bool(report.get("truncated")),
-    }
-    compact = sr.compact_result(synthetic_report, source, target)
-    if compact is None:
-        return []
-    basis = sr.basis_of(synthetic_report)
-    record = {
-        "index": 0,
-        "segmentation_version": "segmentation-v1",
-        "source_start": 0,
-        "source_end": len(source),
-        "target_start": 0,
-        "target_end": len(target),
-        "source_hash": sr.content_hash(source),
-        "target_hash": sr.content_hash(target),
-        "status": "done" if review_state == "current" else "stale",
-        "direction": direction,
-        "alignment_input": sr.alignment_input(
-            payload.get("alignments"), source, target, (0, len(source)), (0, len(target))
-        ),
-        "basis": basis,
-        "result": compact,
-        "choices": [],
-    }
-    return sr.group_term_occurrences(
-        [record],
-        [],
-        source,
-        target,
-        direction,
-        alignments=payload.get("alignments"),
-        basis=basis if review_state == "current" else None,
-    )
-
-
 def issue_pair_index(issue: sessions.LiveIssue, pairs: Sequence[Any]) -> int | None:
     """The current pair whose core holds the issue (its source span, else target span)."""
     span, side = (issue.source_span, "source") if issue.source_span is not None else (issue.target_span, "target")
@@ -188,15 +116,7 @@ class ReviewCoordinator:
         self.semantic_task: asyncio.Task | None = None
         self.semantic_state = "none"
         self.semantic_detail = ""
-        self.segment_failures: dict[tuple[Any, ...], str] = {}
-        # Bumped by every change to ``segment_failures``, replacements included.
-        # A reader cannot tell an in-place edit or a re-used object address from
-        # no change at all; a counter moves on every one.
-        self.segment_failures_version: int = 0
-        self.segment_notes: dict[tuple[Any, ...], list[str]] = {}
         self.known_texts: dict[str, str] = {}
-        self.history_run = 0
-        self.history_written = -1
         self.term_basis: dict[str, Any] | None = None
         self.record_views = sr.RecordViews()
 
@@ -207,14 +127,9 @@ class ReviewCoordinator:
         self._structure_progress_status: str | None = None
 
         # ADR 0024 targeted segment selection & candidate repair preview (runtime only)
-        self.target_selection: dict[tuple[Any, ...], tr.TargetedReviewTarget] = {}
-        self.targeted_checked_keys: set[tuple[Any, ...]] = set()
-        self.targeted_state_version: int = 0
-        self.repair_previews: dict[tuple[Any, ...], tr.TargetedRepairPreviewResult] = {}
-        self.repair_preview_errors: dict[tuple[Any, ...], str] = {}
-        self.repair_preview_generation = 0
         self.repair_preview_task: asyncio.Task | None = None
         # Optional subset of current review pair indices for explicit scoped re-review.
+        self.checking: Callable[[], int | None] | None = None
         self.scoped_pair_indices: frozenset[int] | None = None
         # Persisted scope of the latest review run for truthful report labeling
         # even when untouched segments still hold valid results from an earlier run.
@@ -226,9 +141,6 @@ class ReviewCoordinator:
 
     # -- state queries ------------------------------------------------------
 
-    def basis(self) -> sessions.Basis:
-        return sessions.Basis(semantic_required=self.semantic_available())
-
     def semantic_available(self) -> bool:
         return self.capabilities is not None and semantic.CAPABILITY_SEMANTIC_REVIEW in self.capabilities
 
@@ -238,22 +150,29 @@ class ReviewCoordinator:
     def targeted_repair_available(self) -> bool:
         return self.capabilities is not None and tr.CAPABILITY_TARGETED_REPAIR in self.capabilities
 
-    def target_info_for(self, pair: Any) -> tr.TargetedReviewTarget | None:
-        if not self.target_selection:
-            return None
-        return self.target_selection.get(self._edits.segment_key(pair))
+    def segment_statuses(self, pairs: Sequence) -> list[str]:
+        """Describe the requested rows in one pass over current evidence."""
+        records = self._edits.records(self.term_basis)
+        payload = self._edits.review_payload()
+        features = self.review_features()
+        semantic = self.semantic_available()
+        reviewed = self.session.reviewed(pairs, payload["source"], payload["target"]) if semantic else ()
+        document = {"current": "current", "stale": "stale", "error": "failed"}.get(self.review_state, "pending")
 
-    def segment_target_skipped(self, pair: Any) -> bool:
-        if not self.targeted_checked_keys:
-            return False
-        key = self._edits.segment_key(pair)
-        return key in self.targeted_checked_keys and key not in self.target_selection
+        def status(pair) -> str:
+            if pair.status != STATUS_READY:
+                return pair.status
+            i = pair.index
+            term = (self.record_views.get(records[i], payload, self.term_basis, features).state
+                    if records is not None else document)
+            if term == "current":
+                if not semantic or i in reviewed:
+                    return "reviewed"
+                if self.session.screened_clean(pair):
+                    return "incomplete_supplement" if i in self.session.failures else "screened"
+            return self.session.failures.get(i, term if term in ("saved", "stale", "failed") else "pending")
 
-    def segment_review_status(self, pair: Any, term: str, failure: str | None) -> str:
-        """Combine term, semantic, targeted-skip and failure state for one segment."""
-        if pair.status == STATUS_READY and term == "current" and self.segment_target_skipped(pair):
-            return "reviewed"
-        return sr.review_status(pair, term, self._edits.payload, self.session, self.basis(), failure)
+        return [status(pair) for pair in pairs]
 
     def review_features(self) -> tuple[str, ...] | None:
         return sr.session_review_features(self.capabilities)
@@ -274,11 +193,33 @@ class ReviewCoordinator:
             payload["target"],
         )
 
-    def reset_known_texts(self, value: Mapping[str, Any] | None = None) -> None:
-        self.known_texts = sessions.verified_texts((value or {}).get("semantic_texts") or [])
-        for text in ((value or {}).get("source"), (value or {}).get("target")):
-            if text is not None:
-                self.known_texts.setdefault(sessions.revision(text), text)
+    def _remember(self, text: str) -> str:
+        for key, known in self.known_texts.items():
+            if known is text:
+                return key
+        key = sessions.revision(text)
+        self.known_texts[key] = text
+        return key
+
+    def restore_semantic(self) -> None:
+        """Open verified file references without contacting the service or claiming current coverage."""
+        value = self._edits.payload
+        self.known_texts = sessions.verified_texts(value.get("semantic_texts") or [])
+        if value.get("semantic_decisions"):
+            self._remember(value["source"])
+            self._remember(value["target"])
+        history = value.get("semantic_history")
+        if not history or any(history[-1][k] != value[k] for k in ("source", "target", "direction")):
+            return
+        # The reader validated each report against these exact slices. Some
+        # older clients recorded the ordinal before a preceding edit.
+        ready = {(p.source.core_start, p.source.core_end, p.target.core_start, p.target.core_end): p
+                 for p in self._edits.current_pairs() if p.status == STATUS_READY}
+        for item in history[-1]["segments"]:
+            pair = ready.get((item["source_start"], item["source_end"], item["target_start"], item["target_end"]))
+            report = item["report"]
+            if pair and report["status"] == "complete" and semantic.history_ids_match(report):
+                self._place_report(pair, report, imported=True)
 
     def reset_session(self) -> None:
         """Discard results for an outgoing document or service before rendering the new one."""
@@ -295,208 +236,112 @@ class ReviewCoordinator:
     # -- semantic decisions -------------------------------------------------
 
     def basis_holds(self, issue: sessions.LiveIssue) -> bool:
-        if issue.basis_lost or not self.semantic_available():
+        result = self.session.report_for(issue)
+        if issue.basis_lost or result is None:
             return False
-        return any(issue in r.issues and sessions.semantic_part_valid(r) for r in self.session.results)
+        if result.imported:
+            # A person can use a suggestion from the file explicitly, but
+            # only while the exact saved passage is still present and paired.
+            value = self._edits.payload
+            return any(r is result for _, r in self.session.live_results(
+                self._edits.current_pairs(), value["source"], value["target"]))
+        return self.semantic_available() and sessions.semantic_part_valid(result)
 
-    def _repair_preview_context(
-        self,
-        issue: sessions.LiveIssue | None,
-        *,
-        alternative: bool = False,
-        replacement: str | None = None,
-    ) -> tuple[tuple[Any, ...], str, str, str, tr.TargetedRepairEdit, str | None] | None:
-        if issue is None:
+    def _repair_input(self, issue: sessions.LiveIssue, replacement: str):
+        """One current, sendable window containing both sides of this issue."""
+        span = issue.edit_span()
+        if span is None or not self.can_adjust(issue):
             return None
-        if replacement is not None:
-            span = issue.edit_span()
-            rep = replacement
-        else:
+        original = issue.source_span
+        for pair in self._edits.current_pairs():
+            if pair.status != STATUS_READY:
+                continue
+            start = pair.target.core_start
+            if not start <= span["start"] < span["end"] <= pair.target.core_end:
+                continue
+            if original and not pair.source.core_start <= original["start"] < original["end"] <= pair.source.core_end:
+                continue
+            document = self._edits.ownership
+            edit = tr.TargetedRepairEdit(
+                tr.TargetedRepairSpan(span["start"] - start, span["end"] - start, span["text"]), replacement,
+            )
+            return pair.index, (*sr.pair_cores(pair, document.source, document.target), self._edits.payload["direction"], edit)
+        return None
+
+    def repair_preview_for(
+        self, issue: sessions.LiveIssue | None, *, alternative: bool = False, replacement: str | None = None,
+    ) -> tr.TargetedRepairPreviewResult | str | None:
+        if issue is None or not issue.previews:
+            return None
+        if replacement is None:
             option = self.selected_option(issue, alternative)
             if option is None:
                 return None
-            span = issue.suggestion_span
-            rep = option[0]
-        if span is None:
-            return None
-        payload = self._edits.payload
-        source, target, direction = payload["source"], payload["target"], payload["direction"]
-        if direction not in tr.DIRECTIONS or not sessions.span_live(span, target):
-            return None
-        pairs = self._edits.current_pairs()
-        chosen_pair = None
-        if 0 <= issue.segment_index < len(pairs):
-            cand = pairs[issue.segment_index]
-            if cand.target.core_start <= span["start"] <= span["end"] <= cand.target.core_end:
-                chosen_pair = cand
-        if chosen_pair is None:
-            for cand in pairs:
-                if cand.target.core_start <= span["start"] <= span["end"] <= cand.target.core_end:
-                    chosen_pair = cand
-                    break
-        if chosen_pair is not None:
-            seg_source = source[chosen_pair.source.core_start : chosen_pair.source.core_end]
-            seg_target = target[chosen_pair.target.core_start : chosen_pair.target.core_end]
-            rel_start = span["start"] - chosen_pair.target.core_start
-            rel_end = span["end"] - chosen_pair.target.core_start
-            segment_id: str | None = f"s{chosen_pair.index}"
-        elif len(source) <= tr.MAX_SIDE_SCALARS and len(target) <= tr.MAX_SIDE_SCALARS:
-            seg_source, seg_target = source, target
-            rel_start, rel_end = span["start"], span["end"]
-            segment_id = "s0"
-        else:
-            return None
-        edit = tr.TargetedRepairEdit(
-            target_span=tr.TargetedRepairSpan(start=rel_start, end=rel_end, text=span["text"]),
-            replacement=rep,
-        )
-        try:
-            tr.build_repair_preview_request(seg_source, seg_target, direction, edit, segment_id=segment_id)
-        except ValueError:
-            return None
-        cache_key = (
-            issue.occurrence,
-            span["start"],
-            span["end"],
-            span["text"],
-            rep,
-            seg_source,
-            seg_target,
-            direction,
-        )
-        return cache_key, seg_source, seg_target, direction, edit, segment_id
-
-    def repair_preview_for(
-        self,
-        issue: sessions.LiveIssue | None,
-        *,
-        alternative: bool = False,
-        replacement: str | None = None,
-    ) -> tr.TargetedRepairPreviewResult | None:
-        context = self._repair_preview_context(issue, alternative=alternative, replacement=replacement)
-        if context is None:
-            return None
-        return self.repair_previews.get(context[0])
-
-    def repair_preview_error_for(
-        self,
-        issue: sessions.LiveIssue | None,
-        *,
-        alternative: bool = False,
-        replacement: str | None = None,
-    ) -> str | None:
-        context = self._repair_preview_context(issue, alternative=alternative, replacement=replacement)
-        if context is None:
-            return None
-        return self.repair_preview_errors.get(context[0])
+            replacement = option[0]
+        saved = issue.previews.get(replacement)
+        if saved:
+            current = self._repair_input(issue, replacement)
+            if current and current[1] == saved[0]:
+                return saved[1]
+        return None
 
     def repair_preview_running(self) -> bool:
         return self.repair_preview_task is not None and not self.repair_preview_task.done()
 
     def cancel_repair_preview(self) -> None:
-        self.repair_preview_generation += 1
         task, self.repair_preview_task = self.repair_preview_task, None
         if task is not None and not task.done():
             task.cancel()
 
-    async def preview_issue_repair(
-        self,
-        issue: sessions.LiveIssue | None,
-        *,
-        alternative: bool = False,
-        replacement: str | None = None,
-        generation: int | None = None,
-    ) -> tr.TargetedRepairPreviewResult | None:
-        """Preview one candidate repair without modifying target text or local TM."""
-        if not self.targeted_repair_available():
-            return None
-        context = self._repair_preview_context(issue, alternative=alternative, replacement=replacement)
-        if context is None:
-            return None
-        cache_key, seg_source, seg_target, direction, edit, segment_id = context
-        expected_gen = self.repair_preview_generation if generation is None else generation
-        cached = self.repair_previews.get(cache_key)
-        if cached is not None:
-            if expected_gen == self.repair_preview_generation:
-                self.host.report_status(
-                    strings.MANUSCRIPT_REPAIR_PREVIEW_SAFE
-                    if cached.safe_to_apply
-                    else strings.MANUSCRIPT_REPAIR_PREVIEW_UNSAFE
-                )
-            return cached
-        try:
-            preview = await self._api_client.review_repair_preview(
-                seg_source,
-                seg_target,
-                direction,
-                edit,
-                segment_id=segment_id,
-                capabilities=self.capabilities,
-            )
-        except ClientError as exc:
-            if expected_gen != self.repair_preview_generation:
-                return None
-            if exc.code != ERROR_CANCELLED:
-                self.repair_preview_errors[cache_key] = exc.message
-                self.host.report_status(strings.MANUSCRIPT_REPAIR_PREVIEW_FAILED.format(reason=exc.message))
-                self.host.refresh_semantic()
-                self.host.update_controls()
-            return None
-        if expected_gen != self.repair_preview_generation:
-            return None
-        if preview is None:
-            return None
-        self.repair_preview_errors.pop(cache_key, None)
-        self.repair_previews[cache_key] = preview
-        self.host.report_status(
-            strings.MANUSCRIPT_REPAIR_PREVIEW_SAFE
-            if preview.safe_to_apply
-            else strings.MANUSCRIPT_REPAIR_PREVIEW_UNSAFE
-        )
-        self.host.refresh_semantic()
-        self.host.update_controls()
-        return preview
-
     def start_repair_preview(
-        self,
-        issue: sessions.LiveIssue | None,
-        *,
-        alternative: bool = False,
-        replacement: str | None = None,
-    ) -> bool:
-        """Launch a non-blocking candidate repair preview for the UI."""
-        if not self.targeted_repair_available():
-            return False
-        if self._repair_preview_context(issue, alternative=alternative, replacement=replacement) is None:
-            return False
-        self.cancel_repair_preview()
-        generation = self.repair_preview_generation
+        self, issue: sessions.LiveIssue | None, *, alternative: bool = False,
+    ) -> asyncio.Task | None:
+        if not self.targeted_repair_available() or issue is None or self.repair_preview_running():
+            return None
+        option = self.selected_option(issue, alternative)
+        if not option:
+            return None
+        wording = option[0]
+        context = self._repair_input(issue, wording)
+        if not context:
+            self.host.report_status(strings.MANUSCRIPT_RECONFIRM_NEEDED)
+            return None
+        index, request = context
+        cached = issue.previews.get(wording)
+        if cached and cached[0] == request and not isinstance(cached[1], str):
+            return None
+        locations = self._edits.review_locations()
 
-        async def _run() -> None:
+        async def run():
             try:
-                await self.preview_issue_repair(
-                    issue, alternative=alternative, replacement=replacement, generation=generation
-                )
+                try:
+                    answer = await self._api_client.review_repair_preview(
+                        *request, segment_id=f"s{index}", capabilities=self.capabilities,
+                    )
+                except ValueError:
+                    answer = strings.MANUSCRIPT_REPAIR_PREVIEW_LIMIT
+                except ClientError as exc:
+                    if exc.code == ERROR_CANCELLED:
+                        return None
+                    answer = exc.message
+                if (self.repair_preview_task is asyncio.current_task() and index in locations()
+                        and self.can_adjust(issue)):
+                    issue.previews[wording] = (request, answer or strings.MANUSCRIPT_REPAIR_PREVIEW_UNAVAILABLE)
+                    return answer if isinstance(answer, tr.TargetedRepairPreviewResult) else None
             finally:
-                if generation == self.repair_preview_generation:
+                if self.repair_preview_task is asyncio.current_task():
                     self.repair_preview_task = None
                     self.host.refresh_semantic()
                     self.host.update_controls()
 
-        self.repair_preview_task = asyncio.ensure_future(_run())
-        return True
+        self.repair_preview_task = asyncio.ensure_future(run())
+        return self.repair_preview_task
 
     def can_accept(self, issue: sessions.LiveIssue | None, *, alternative: bool = False) -> bool:
-        if not (
-            issue is not None
-            and issue.issue["suggestion"] is not None
-            and self.basis_holds(issue)
-            and self.issue_state(issue) in (sessions.STATE_PENDING, sessions.STATE_NEEDS_RECONFIRM)
-            and sessions.span_live(issue.suggestion_span, self._edits.payload["target"])
-        ):
+        if not self.can_adjust(issue) or issue.suggestion_span is None or self.repair_preview_running():
             return False
         preview = self.repair_preview_for(issue, alternative=alternative)
-        return preview is None or preview.safe_to_apply
+        return not isinstance(preview, tr.TargetedRepairPreviewResult) or preview.safe_to_apply
 
     def can_adjust(self, issue: sessions.LiveIssue | None) -> bool:
         return (
@@ -510,6 +355,7 @@ class ReviewCoordinator:
     def can_ignore(self, issue: sessions.LiveIssue | None) -> bool:
         return (
             issue is not None
+            and self.session.report_for(issue) is not None
             and self.issue_state(issue) in sessions.UNHANDLED
             and sessions.decision_for(issue, self._edits.decision_index()) is None
         )
@@ -557,61 +403,42 @@ class ReviewCoordinator:
         )
 
     def accept_issue(
-        self,
-        issue: sessions.LiveIssue | None,
-        *,
-        can_display: Callable[[str], bool],
-        alternative: bool = False,
+        self, issue: sessions.LiveIssue | None, *, can_display: Callable[[str], bool],
+        alternative: bool = False, adjusted: str | None = None,
     ) -> CommandOutcome:
+        """Apply a suggestion, alternative or the author's wording through the same checked splice."""
         if issue is None:
             return CommandOutcome(reason=REASON_NOT_APPLICABLE)
-        if not self.basis_holds(issue):
+        if self.issue_state(issue) == sessions.STATE_STALE:
+            return CommandOutcome(reason=REASON_STALE)
+        if self.repair_preview_running() or not self.can_adjust(issue):
             return CommandOutcome(reason=REASON_RECONFIRM)
-        option = self.selected_option(issue, alternative)
-        if option is None:
-            return CommandOutcome(reason=REASON_NOT_APPLICABLE)
-        preview = self.repair_preview_for(issue, alternative=alternative)
-        if preview is not None and not preview.safe_to_apply:
+        if adjusted is None:
+            option = self.selected_option(issue, alternative)
+            if option is None or issue.suggestion_span is None:
+                return CommandOutcome(reason=REASON_NOT_APPLICABLE)
+            replacement = option[0]
+        else:
+            if len(adjusted) > semantic.MAX_SIDE_SCALARS:
+                return CommandOutcome(reason=REASON_NOT_APPLICABLE)
+            replacement = adjusted
+        preview = self.repair_preview_for(issue, replacement=replacement)
+        if isinstance(preview, tr.TargetedRepairPreviewResult) and not preview.safe_to_apply:
             return CommandOutcome(reason=REASON_UNSAFE_REPAIR)
-        replacement = option[0]
+        span = issue.edit_span()
         try:
-            changed = semantic.apply_span(self._edits.payload["target"], issue.suggestion_span, replacement)
+            changed = semantic.apply_span(self._edits.payload["target"], span, replacement)
         except semantic.StaleSpan:
             return CommandOutcome(reason=REASON_STALE)
         if not can_display(changed):
             return CommandOutcome(reason=REASON_REJECTED)
         return self.record_decision(
-            issue, "accepted", applied_text=replacement, target=changed, replaced=issue.suggestion_span
-        )
-
-    def adjust_issue(
-        self,
-        issue: sessions.LiveIssue | None,
-        text: str,
-        *,
-        can_display: Callable[[str], bool],
-    ) -> CommandOutcome:
-        if issue is None:
-            return CommandOutcome(reason=REASON_NOT_APPLICABLE)
-        if not self.can_adjust(issue):
-            return CommandOutcome(reason=REASON_RECONFIRM)
-        if len(text) > semantic.MAX_SIDE_SCALARS:
-            return CommandOutcome(reason=REASON_NOT_APPLICABLE)
-        preview = self.repair_preview_for(issue, replacement=text)
-        if preview is not None and not preview.safe_to_apply:
-            return CommandOutcome(reason=REASON_UNSAFE_REPAIR)
-        try:
-            changed = semantic.apply_span(self._edits.payload["target"], issue.edit_span(), text)
-        except semantic.StaleSpan:
-            return CommandOutcome(reason=REASON_STALE)
-        if not can_display(changed):
-            return CommandOutcome(reason=REASON_REJECTED)
-        return self.record_decision(
-            issue, "adjusted", applied_text=text, target=changed, replaced=issue.edit_span()
+            issue, "accepted" if adjusted is None else "adjusted",
+            applied_text=replacement, target=changed, replaced=span,
         )
 
     def ignore_issue(self, issue: sessions.LiveIssue | None) -> CommandOutcome:
-        if issue is None:
+        if not self.can_ignore(issue):
             return CommandOutcome(reason=REASON_NOT_APPLICABLE)
         return self.record_decision(issue, "ignored")
 
@@ -647,8 +474,9 @@ class ReviewCoordinator:
         generation = self.generation
         payload = self._edits.review_payload()
         self.host.clear_report()
-        self.segment_failures.clear()
-        self.segment_failures_version += 1
+        # A regular review will not retry optional AI checks.
+        self.session.failures = {i: error for i, error in self.session.failures.items()
+                                 if i in self.session.targets and self.session.targets[i] is None}
         self.semantic_state = "none"
         self.set_review_state("reviewing")
         self.task = asyncio.ensure_future(self.run_review(
@@ -692,7 +520,7 @@ class ReviewCoordinator:
         self.rebuild_plan()
         self.host.refresh_semantic()
         if scoped_document_subset:
-            ok = await self.run_scoped_document_term_review(generation, source, target, direction, alignments)
+            ok = await self.run_scoped_document_term_review(generation, source, target, direction)
             if not ok:
                 if generation == self.generation:
                     self.scoped_pair_indices = None
@@ -717,7 +545,6 @@ class ReviewCoordinator:
         source: str,
         target: str,
         direction: str,
-        alignments: list[dict[str, Any]] | None,
     ) -> bool:
         """Run `/v1/reviews` strictly for scoped pairs on a short multi-pair manuscript."""
         from ..segmentation import pair_is_sendable
@@ -727,6 +554,7 @@ class ReviewCoordinator:
             return False
         payload = self._edits.payload
         all_pairs = self._edits.current_pairs()
+        windows = self._edits.review_windows()
         pairs = [
             pair
             for pair in all_pairs
@@ -746,7 +574,7 @@ class ReviewCoordinator:
             t_start, t_end = pair.target.core_start, pair.target.core_end
             s_slice = source[s_start:s_end]
             t_slice = target[t_start:t_end]
-            pair_alignments = sr.alignment_list(alignments, source, target, (s_start, s_end), (t_start, t_end))
+            pair_alignments = sr.request_rows(windows[pair.index] if windows is not None else None, s_slice, t_slice)
             try:
                 report = await self._api_client.review_pair(
                     s_slice,
@@ -1018,21 +846,36 @@ class ReviewCoordinator:
     def semantic_running(self) -> bool:
         return self.semantic_task is not None and not self.semantic_task.done()
 
-    def start_semantic_run(self, *, preserve_scope: bool = False) -> None:
+    def check_screened(self) -> bool:
+        """Explicitly check the passages skipped by the first pass. No repeat
+        capability probe, term check or screen. Never include new passages."""
+        if not self.semantic_available() or self.semantic_task or self.task:
+            return False
+        pairs = self._edits.current_pairs()
+        scope = frozenset(p.index for p, state in zip(pairs, self.segment_statuses(pairs), strict=True)
+                          if state in ("screened", "incomplete_supplement"))
+        if not scope:
+            return False
+        self.start_semantic_run(supplement=scope)
+        self.host.update_controls()
+        return True
+
+    def start_semantic_run(self, *, preserve_scope: bool = False, supplement: frozenset[int] | None = None) -> None:
         self.stop_semantic(clear_scope=not preserve_scope)
-        if not preserve_scope:
+        if not preserve_scope and supplement is None:
             self.report_scope_indices = None
-        self.history_run += 1
         self.semantic_state = "running"
         generation = self.semantic_generation
-        self.semantic_task = asyncio.ensure_future(self.run_segments(generation))
+        self.semantic_task = asyncio.ensure_future(self.run_segments(
+            generation, self._edits.review_locations(), supplement,
+        ))
         self.semantic_task.add_done_callback(lambda task: self.semantic_finished(task, generation))
         self.host.render_semantic_progress()
 
     def stop_semantic(self, state: str | None = None, *, clear_scope: bool = True) -> None:
         self.semantic_generation += 1
         task, self.semantic_task = self.semantic_task, None
-        self.session.pending = None
+        self.checking = None
         if clear_scope:
             self.scoped_pair_indices = None
         if task is not None and not task.done():
@@ -1044,14 +887,6 @@ class ReviewCoordinator:
         self.stop_semantic("none")
         self.cancel_repair_preview()
         self.session.clear()
-        self.segment_failures.clear()
-        self.segment_failures_version += 1
-        self.segment_notes.clear()
-        self.target_selection.clear()
-        self.targeted_checked_keys.clear()
-        self.targeted_state_version += 1
-        self.repair_previews.clear()
-        self.repair_preview_errors.clear()
         self.scoped_pair_indices = None
         self.report_scope_indices = None
 
@@ -1059,6 +894,7 @@ class ReviewCoordinator:
         if generation != self.semantic_generation:
             return
         self.semantic_task = None
+        self.checking = None
         self.scoped_pair_indices = None
         if task.cancelled():
             self.semantic_state = "paused"
@@ -1069,105 +905,33 @@ class ReviewCoordinator:
         self.host.refresh_segments_if_shown()
         self.host.update_controls()
 
-    def record_view(self, record: Mapping) -> sr.RecordView:
-        return self.record_views.get(record, self._edits.review_payload(), self.term_basis, self.review_features())
-
-    def next_review(self, attempted: set[Any]) -> sr.NextReview | None:
+    def next_review(self, skip: set[int]) -> sr.NextReview | None:
         pairs = self._edits.current_pairs()
         terms = self.term_mode == "segments" and self._edits.records(self.term_basis) is not None
         payload = self._edits.review_payload()
-        effective_attempted: set[Any] = set(attempted)
-        if self.scoped_pair_indices is not None:
-            for pair in pairs:
-                if pair.index not in self.scoped_pair_indices:
-                    effective_attempted.add(self._edits.segment_key(pair))
-        if not self.targeted_checked_keys:
-            return sr.next_review(
-                payload,
-                pairs,
-                self.term_basis,
-                self.session,
-                self.basis(),
-                terms=terms,
-                attempted=effective_attempted,
-                views=self.record_views,
-                features=self.review_features(),
-            )
-        source, target = payload["source"], payload["target"]
-        features = self.review_features()
-        semantic_basis = self.basis()
-        skip = {i for i, pair in enumerate(pairs) if self._edits.segment_key(pair) in effective_attempted}
-        plan = (
-            sr.term_plan(payload, pairs, self.term_basis, skip, self.record_views, features)
-            if terms
-            else None
-        )
-        records = sr.parts_of(payload).segments if terms else ()
-
-        def _needs_semantic(pair: Any) -> bool:
-            if pair.status != STATUS_READY or not semantic_basis.needs(self.session.result_for(pair, source, target)):
-                return False
-            key = self._edits.segment_key(pair)
-            return key not in self.targeted_checked_keys or key in self.target_selection
-
-        semantic_candidates: list[tuple[int, int]] = []
-        for idx, pair in enumerate(pairs):
-            if idx in skip or not _needs_semantic(pair):
-                continue
-            key = self._edits.segment_key(pair)
-            target_info = self.target_selection.get(key)
-            semantic_candidates.append((target_info.priority if target_info is not None else 999, idx))
-        if semantic_candidates:
-            _, index = min(semantic_candidates)
-            need_term = terms and (
-                self.term_basis is None
-                or self.record_views.get(records[index], payload, self.term_basis, features).needs_check
-            )
-            return sr.NextReview(index, need_term, True)
-        if plan is not None and plan.probe is not None:
-            return sr.NextReview(plan.probe, True, False)
-        if plan is not None and plan.order:
-            return sr.NextReview(plan.order[0], True, False)
-        return None
-
-    def ready_pair_for(self, result: sessions.SegmentResult) -> Any:
-        payload = self._edits.payload
-        source, target = payload["source"], payload["target"]
-        return next(
-            (p for p in self._edits.current_pairs() if p.status == STATUS_READY and result.matches(p, source, target)),
-            None,
+        return sr.next_review(
+            payload, pairs, self.term_basis, self.session, semantic=self.semantic_available(), terms=terms, skip=skip,
+            views=self.record_views, features=self.review_features(),
         )
 
     def rebuild_plan(self) -> None:
         payload = self._edits.payload
         source, target = payload["source"], payload["target"]
         pairs = self._edits.current_pairs()
-        self.session.rebuild(pairs, source, target, self.basis())
-        keys = {self._edits.segment_key(p) for p in pairs if p.status == STATUS_READY}
-        self.segment_failures = {k: v for k, v in self.segment_failures.items() if k in keys}
-        self.segment_failures_version += 1
-        self.segment_notes = {k: v for k, v in self.segment_notes.items() if k in keys}
-        self.target_selection = {k: v for k, v in self.target_selection.items() if k in keys}
-        self.targeted_checked_keys = {k for k in self.targeted_checked_keys if k in keys}
-        self.targeted_state_version += 1
+        self.session.rebuild(pairs, source, target, semantic=self.semantic_available())
 
-    async def check_term(self, index: int, generation: int) -> ClientError | str | None:
+    async def check_term(
+        self, original: int, generation: int, locations: Callable[[], Mapping[int, int]],
+    ) -> ClientError | str | None:
         features = self.review_features()
-        request = sr.plan_request(self._edits.review_payload(), index, self.term_basis, features=features)
         fell_back = False
-
-        def still_there() -> bool:
-            records = self._edits.records(self.term_basis) if self.term_mode == "segments" else None
-            if records is None or not 0 <= index < len(records):
-                return False
-            record, payload = records[index], self._edits.payload
-            return (
-                payload["direction"] == request.direction
-                and payload["source"][record["source_start"]:record["source_end"]] == request.source
-                and payload["target"][record["target_start"]:record["target_end"]] == request.target
-            )
-
         for _ in range(3):
+            index = locations().get(original)
+            if index is None or self._edits.records(self.term_basis) is None:
+                return "changed"
+            request = sr.plan_request(
+                self._edits.review_payload(), index, self.term_basis, allow_resolutions=not fell_back, features=features
+            )
             try:
                 report = await self._api_client.review_pair(
                     request.source,
@@ -1179,22 +943,19 @@ class ReviewCoordinator:
                     **features_kw(request.features),
                 )
             except ClientError as exc:
-                if (
-                    exc.code == ERROR_INVALID_REQUEST
-                    and request.resolutions
-                    and not fell_back
-                    and generation == self.semantic_generation
-                ):
+                if generation != self.semantic_generation or original not in locations():
+                    return "changed"
+                if exc.code == ERROR_INVALID_REQUEST and request.resolutions and not fell_back:
                     fell_back = True
-                    if not still_there():
-                        return "changed"
-                    request = sr.plan_request(
-                        self._edits.review_payload(), index, self.term_basis, allow_resolutions=False, features=features
-                    )
                     continue
                 return exc
             if generation != self.semantic_generation:
                 return "changed"
+            current = locations().get(original)
+            if current is None or self._edits.records(self.term_basis) is None:
+                return "changed"
+            if current != index:
+                request = replace(request, index=current)
             self._record_live_review_dictionary(report.get("dictionary") if isinstance(report, Mapping) else None)
             applied = sr.apply_response(self._edits.review_payload(), request, report, self.term_basis)
             self.term_basis = applied.basis
@@ -1206,10 +967,13 @@ class ReviewCoordinator:
                 return "not_storable"
             if not applied.again:
                 return None
-            request = sr.plan_request(self._edits.review_payload(), index, self.term_basis, features=features)
+            # A fresh response can realign saved choices. Submit those once.
+            fell_back = False
         return None
 
-    async def _select_review_targets(self, generation: int) -> ClientError | None:
+    async def _select_review_targets(
+        self, generation: int, available: set[int], locations: Callable[[], Mapping[int, int]],
+    ) -> ClientError | None:
         """Query ``POST /v1/reviews/targets`` when ``targeted-review-v1`` is active."""
         from ..segmentation import pair_is_sendable
 
@@ -1220,30 +984,24 @@ class ReviewCoordinator:
         if direction not in tr.DIRECTIONS:
             return None
         pairs = self._edits.current_pairs()
-        semantic_basis = self.basis()
-        candidates: list[tuple[str, tuple[Any, ...], str, str]] = []
-        for pair in pairs:
-            if pair.status != STATUS_READY or not pair_is_sendable(pair, source, target):
+        reviewed = self.session.reviewed(pairs, source, target)
+        positions = locations()
+        candidates = []
+        for original in sorted(available):
+            i = positions.get(original)
+            if i is None or i in self.session.targets:
                 continue
-            if self.scoped_pair_indices is not None and pair.index not in self.scoped_pair_indices:
-                continue
-            if not semantic_basis.needs(self.session.result_for(pair, source, target)):
-                continue
-            key = self._edits.segment_key(pair)
-            if key in self.targeted_checked_keys:
-                continue
-            candidates.append((f"s{pair.index}", key, key[4], key[5]))
-        if not candidates:
-            return None
-        id_to_key = {seg_id: key for seg_id, key, _, _ in candidates}
-        batches, _skipped = tr.plan_target_batches(
-            direction, ((seg_id, seg_source, seg_target) for seg_id, _, seg_source, seg_target in candidates)
-        )
+            pair = pairs[i]
+            if i not in reviewed and pair_is_sendable(pair, source, target):
+                candidates.append((f"s{original}", *sr.pair_cores(pair, source, target)))
+        batches, _skipped = tr.plan_target_batches(direction, candidates)
         for body in batches:
+            positions = locations()
+            segments = [s for s in body["segments"] if int(s["segment_id"][1:]) in positions]
+            if not segments:
+                continue
             try:
-                result = await self._api_client.review_targets(
-                    direction, body["segments"], capabilities=self.capabilities
-                )
+                result = await self._api_client.review_targets(direction, segments, capabilities=self.capabilities)
             except ClientError as exc:
                 if exc.code == ERROR_CANCELLED or exc.code in QUOTA_CODES or exc.code in FATAL_CODES:
                     return exc
@@ -1253,26 +1011,28 @@ class ReviewCoordinator:
                 return None
             if result is None:
                 return None
-            batch_keys = [id_to_key[seg["segment_id"]] for seg in body["segments"] if seg["segment_id"] in id_to_key]
-            for key in batch_keys:
-                self.targeted_checked_keys.add(key)
-                self.target_selection.pop(key, None)
-            for item in result.targets:
-                if item.segment_id in id_to_key:
-                    self.target_selection[id_to_key[item.segment_id]] = item
-            self.targeted_state_version += 1
+            positions = locations()
+            flagged = {item.segment_id: item for item in result.targets}
+            for segment in segments:
+                name = segment["segment_id"]
+                i = positions.get(int(name[1:]))
+                if i is not None:
+                    self.session.targets[i] = flagged.get(name)
         self.host.refresh_segments_if_shown()
         return None
 
-    async def run_segments(self, generation: int) -> None:
+    async def run_segments(
+        self, generation: int, locations: Callable[[], Mapping[int, int]], supplement: frozenset[int] | None = None,
+    ) -> None:
         from ..segmentation import pair_is_sendable
 
-        attempted: set[tuple[Any, ...]] = set()
+        scope = supplement if supplement is not None else self.scoped_pair_indices
+        remaining = set(locations() if scope is None else scope)
         failure_streak: tuple[str | None, int] = (None, 0)
         self.rebuild_plan()
         if self.term_mode == "segments":
             self.host.show_segment_term_report()
-        target_error = await self._select_review_targets(generation)
+        target_error = None if supplement is not None else await self._select_review_targets(generation, remaining, locations)
         if generation != self.semantic_generation:
             return
         if target_error is not None:
@@ -1285,95 +1045,84 @@ class ReviewCoordinator:
             self.semantic_detail = target_error.message
             return
         while generation == self.semantic_generation:
-            next_review = self.next_review(attempted)
+            positions = locations()
+            if scope is not None and supplement is None:
+                self.scoped_pair_indices = self.report_scope_indices = frozenset(
+                    positions[i] for i in scope if i in positions)
+            candidates = {positions[i]: i for i in remaining if i in positions}
+            if not candidates:
+                break
+            next_review = (sr.NextReview(min(candidates), False, True) if supplement is not None
+                           else self.next_review(set(range(len(self._edits.current_pairs()))) - candidates.keys()))
             if next_review is None:
                 break
             payload = self._edits.payload
             pairs = self._edits.current_pairs()
             pair = pairs[next_review.index]
             source, target, direction = payload["source"], payload["target"], payload["direction"]
-            key = self._edits.segment_key(pair)
-            attempted.add(key)
+            original = candidates[pair.index]
+            remaining.remove(original)
             if not pair_is_sendable(pair, source, target):
-                self.segment_failures[key] = "needs_manual_split"
-                self.segment_failures_version += 1
+                self.session.failures[pair.index] = "needs_manual_split"
                 continue
             need_term, need_semantic = next_review.term, next_review.semantic
-            self.session.pending = sessions.SegmentResult(
-                sent_source=key[4],
-                sent_target=key[5],
-                source_core=(pair.source.core_start, pair.source.core_end),
-                target_core=(pair.target.core_start, pair.target.core_end),
-                hard_cut=pair.hard_cut,
-                report=None,
-                index=pair.index,
-            )
-            if self.scoped_pair_indices is None:
-                before = self._edits.context_for(pair)
-                precedents = (
-                    semantic.select_precedents(
-                        sessions.precedent_candidates(payload, pairs),
-                        key[4],
-                        pair.source.core_start,
-                    )
-                    if self.host.precedents_selected() and need_semantic
-                    else []
-                )
-            else:
-                before = (
-                    self._edits.context_for(pair)
-                    if pair.index > 0 and (pair.index - 1) in self.scoped_pair_indices
-                    else None
-                )
-                precedent_pairs = [p for p in pairs if p.index in self.scoped_pair_indices]
-                precedents = (
-                    semantic.select_precedents(
-                        sessions.precedent_candidates(payload, precedent_pairs, clamp_to_pair=True),
-                        key[4],
-                        pair.source.core_start,
-                    )
-                    if self.host.precedents_selected() and need_semantic
-                    else []
-                )
+            self.checking = lambda: locations().get(original)
             self.host.render_semantic_progress()
             report = None
             error: ClientError | str | None = None
             if need_term:
-                error = await self.check_term(pair.index, generation)
+                error = await self.check_term(original, generation, locations)
                 if generation != self.semantic_generation:
                     return
                 if error == "changed":
-                    error = None
+                    self.checking = None
+                    continue
                 if error is None:
-                    self.segment_failures.pop(key, None)
-                    self.segment_failures_version += 1
+                    self.session.failures.pop(locations().get(original), None)
                     self.host.show_segment_term_report()
             try:
                 if error is None and need_semantic and generation == self.semantic_generation:
+                    positions = locations()
+                    if original not in positions:
+                        self.checking = None
+                        continue
+                    pairs = self._edits.current_pairs()
+                    pair = pairs[positions[original]]
+                    texts = sr.pair_cores(pair, self._edits.ownership.source, self._edits.ownership.target)
+                    allowed = {positions[i] for i in scope if i in positions} if scope is not None else None
+                    before = self._edits.context_for(pair) if allowed is None or pair.index - 1 in allowed else None
+                    precedents = []
+                    if self.host.precedents_selected():
+                        included = pairs if allowed is None else [p for p in pairs if p.index in allowed]
+                        precedents = semantic.select_precedents(
+                            sessions.precedent_candidates(self._edits.payload, included, clamp_to_pair=allowed is not None),
+                            texts[0], pair.source.core_start,
+                        )
                     report = await self._api_client.semantic_review(
-                        key[4], key[5], direction, before=before, precedents=precedents
+                        *texts, direction, before=before, precedents=precedents
                     )
             except ClientError as exc:
                 error = exc
             if generation != self.semantic_generation:
                 return
-            pending, self.session.pending = self.session.pending, None
-            target_pair = self.ready_pair_for(pending) if pending is not None else None
-            if target_pair is not None:
-                key = self._edits.segment_key(target_pair)
-                if report is not None:
-                    self.store_semantic(target_pair, pending, report, direction)
+            self.checking = None
+            current = locations().get(original)
+            if current is None:
+                continue
+            target_pair = self._edits.current_pairs()[current]
+            if report is not None:
+                self.store_semantic(target_pair, report)
             if error is not None:
                 code = error if isinstance(error, str) else error.code
                 if code == ERROR_CANCELLED:
                     return
                 if code in QUOTA_CODES:
+                    if supplement is not None:
+                        self.session.failures[current] = "failed"
                     self.semantic_state = "quota"
                     return
                 failure_streak = (code, failure_streak[1] + 1 if failure_streak[0] == code else 1)
-                if target_pair is not None:
-                    self.segment_failures[key] = "failed"
-                    self.segment_failures_version += 1
+                self.session.failures[current] = "failed"
                 if code in FATAL_CODES or failure_streak[1] >= REPEATED_FAILURES:
                     self.semantic_state = "error"
                     if (
@@ -1394,9 +1143,7 @@ class ReviewCoordinator:
                 self.host.refresh_segments_if_shown()
                 continue
             if report is not None and report["status"] != "complete":
-                if target_pair is not None:
-                    self.segment_failures[key] = "not_reviewed"
-                    self.segment_failures_version += 1
+                self.session.failures[current] = "not_reviewed"
                 continue
             self.host.refresh_segments_if_shown()
             failure_streak = (None, 0)
@@ -1406,89 +1153,78 @@ class ReviewCoordinator:
             if self.term_mode == "segments":
                 self.host.show_segment_term_report()
 
-    def store_semantic(
-        self,
-        pair: Any,
-        pending: sessions.SegmentResult,
-        report: semantic.SemanticReviewReport,
-        direction: str,
+    def _place_report(
+        self, pair: Any, report: semantic.SemanticReviewReport, *, imported: bool,
     ) -> None:
-        payload = self._edits.payload
-        source, target = payload["source"], payload["target"]
-        if report["status"] != "complete":
-            return
+        source, target = self._edits.payload["source"], self._edits.payload["target"]
         result = self.session.result_for(pair, source, target)
         if result is None:
             result = sessions.SegmentResult(
-                sent_source=pending.sent_source,
-                sent_target=pending.sent_target,
-                source_core=pending.source_core,
-                target_core=pending.target_core,
-                hard_cut=pending.hard_cut,
-                report=None,
-                index=pair.index,
+                *sr.pair_cores(pair, source, target),
+                (pair.source.core_start, pair.source.core_end), (pair.target.core_start, pair.target.core_end),
+                report,
             )
             self.session.add(result)
-        key = self._edits.segment_key(pair)
-        result.report, result.index = report, pair.index
-        result.issues = sessions.live_issues_from_report(
-            report,
-            segment_index=pair.index,
-            source_offset=result.source_core[0],
-            target_offset=result.target_core[0],
-            source_revision=sessions.revision(source),
-            target_revision=sessions.revision(target),
-        )
-        self.known_texts.setdefault(sessions.revision(source), source)
-        self.known_texts.setdefault(sessions.revision(target), target)
-        notes: list[str] = []
-        if report["omitted_issues"]:
-            notes.append(strings.MANUSCRIPT_SEGMENT_HINT["truncated"].format(count=report["omitted_issues"]))
-        if report["dropped_unanchored"]:
-            notes.append(strings.MANUSCRIPT_SEGMENT_HINT["dropped"].format(count=report["dropped_unanchored"]))
-        self.segment_notes[key] = notes
-        sessions.apply_reconcile(
-            self.session.issues(), self._edits.decisions(), self.texts_for_reconcile(), source, target
-        )
-        self.remember_semantic_report(direction)
-        if not self.basis().needs(result):
-            self.segment_failures.pop(key, None)
-            self.segment_failures_version += 1
+        result.report = report
+        result.imported = imported
+        if report["issues"]:
+            source_revision, target_revision = self._remember(source), self._remember(target)
+            result.issues = sessions.live_issues_from_report(
+                report, segment_index=pair.index, source_offset=result.source_core[0],
+                target_offset=result.target_core[0], source_revision=source_revision, target_revision=target_revision,
+            )
+            if imported or not self._edits.decisions():
+                for issue in result.issues:
+                    issue.preexisting = frozenset()
+        else:
+            result.issues = []
+
+    def store_semantic(self, pair: Any, report: semantic.SemanticReviewReport) -> None:
+        if report["status"] != "complete":
+            return
+        self._place_report(pair, report, imported=False)
+        if self.session.screened_clean(pair):
+            self.session.targets.pop(pair.index)
+        if self._edits.decisions() and (issues := self.session.issues(fresh_only=True)):
+            payload = self._edits.payload
+            sessions.apply_reconcile(issues, self._edits.decisions(), self.texts_for_reconcile(),
+                                     payload["source"], payload["target"])
+        self._edits.saved_payload = None
+        self._edits.document_revision += 1
+        self.session.failures.pop(pair.index, None)
         self.host.refresh_semantic()
         self.host.refresh_segments_if_shown()
         self.host.update_controls()
 
-    def remember_semantic_report(self, direction: str) -> None:
-        payload = self._edits.payload
+    def file_payload(self) -> dict[str, Any]:
+        """One projection for save, recovery and compatible copies, including a run still in progress."""
+        payload = dict(self._edits.payload)
+        if payload.get("semantic_decisions"):
+            payload["semantic_texts"] = self.semantic_texts(payload)
+        if not self.session.results:
+            return payload
         source, target = payload["source"], payload["target"]
-        segments = [
-            {
-                "segment_index": r.index,
-                "source_start": r.source_core[0],
-                "source_end": r.source_core[1],
-                "target_start": r.target_core[0],
-                "target_end": r.target_core[1],
-                "report": r.report,
-            }
-            for r in self.session.results
-            if sessions.semantic_part_valid(r) and self.ready_pair_for(r) is not None
-        ]
-        snapshot = {
-            "source": source,
-            "target": target,
-            "direction": direction,
-            "segments": copy.deepcopy(segments[:MAX_HISTORY_SEGMENTS]),
-        }
-        candidate = copy_payload(payload)
-        history = list(candidate.get("semantic_history", []))
-        if self.history_written == self.history_run and history:
-            history[-1] = snapshot
-        else:
+        segments = []
+        for pair, result in self.session.live_results(self._edits.current_pairs(), source, target):
+            if result.report is None:
+                continue
+            segments.append({
+                "segment_index": pair.index,
+                "source_start": result.source_core[0],
+                "source_end": result.source_core[1],
+                "target_start": result.target_core[0],
+                "target_end": result.target_core[1],
+                "report": result.report,
+            })
+            if len(segments) == MAX_HISTORY_SEGMENTS:
+                break
+        snapshot = {"source": source, "target": target, "direction": payload["direction"], "segments": segments}
+        history = list(payload.get("semantic_history", []))
+        last = history[-1] if history else None
+        same_text = last and all(last[k] == payload[k] for k in ("source", "target", "direction"))
+        # An empty snapshot prevents deletion + pasting identical words from
+        # reviving a reference that was attached to the deleted occurrence.
+        if (segments or same_text) and last != snapshot:
             history.append(snapshot)
-        candidate["semantic_history"] = history[-MAX_SEMANTIC_HISTORY:]
-        candidate.setdefault("semantic_decisions", [])
-        candidate["semantic_texts"] = self.semantic_texts(candidate)
-        if semantic_payload_fits(normalize_semantic(candidate)):
-            self._edits.payload = candidate
-            self.history_written = self.history_run
-            self._edits.document_revision += 1
+            payload["semantic_history"] = history[-MAX_SEMANTIC_HISTORY:]
+        return normalize_semantic(payload)

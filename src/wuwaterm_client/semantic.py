@@ -70,6 +70,25 @@ def text_revision(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def occurrence_tuple(decision: Mapping[str, Any]) -> tuple:
+    """Category, both text versions and both exact ranges, regardless of the paragraph number."""
+    def bounds(span):
+        return None if span is None else (span["start"], span["end"])
+    return (decision["category"], decision["source_revision"], decision["target_revision"],
+            bounds(decision["source_span"]), bounds(decision["target_span"]))
+
+
+def occurrence_key(decision: Mapping[str, Any]) -> str:
+    return json.dumps(occurrence_tuple(decision), separators=(",", ":"))
+
+
+def history_ids_match(report: Mapping[str, Any]) -> bool:
+    """A saved report is reference material. Check its request-local IDs before placing it."""
+    return all(text_revision(occurrence_key(dict(issue, source_revision=report["source_revision"],
+                                                 target_revision=report["target_revision"])))[:32] == issue["id"]
+               for issue in report["issues"])
+
+
 def excerpt(text: str) -> str:
     """Core's display-only excerpt rule."""
     if len(text) <= MAX_EXCERPT_SCALARS:

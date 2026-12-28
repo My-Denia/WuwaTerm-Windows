@@ -728,7 +728,7 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
             view._replace_document(payload, None, _paired(payload))
             view.precedents_check.setChecked(True)
             from wuwaterm_client import semantic_session as _sessions
-            assert _sessions.precedent_candidates(view._payload, view._current_pairs()), (
+            assert _sessions.precedent_candidates(view._payload, view._controller.edits.current_pairs()), (
                 "precondition: unselected segment 0 choice must be a valid precedent candidate"
             )
             entry = store.add(source="主C", target="main DPS", direction="en", kind="preferred_term")
@@ -955,7 +955,7 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
             view._replace_document(payload, None, _paired(payload))
             view.precedents_check.setChecked(True)
             from wuwaterm_client import semantic_session as _sessions
-            assert _sessions.precedent_candidates(view._payload, view._current_pairs()), (
+            assert _sessions.precedent_candidates(view._payload, view._controller.edits.current_pairs()), (
                 "precondition: unselected segment 0 choice must be a valid precedent candidate"
             )
             entry = store.add(source="主C", target="main DPS", direction="en", kind="preferred_term")

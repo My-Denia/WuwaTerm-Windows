@@ -1,25 +1,8 @@
-"""Turning a term report into the workbench's term-track rows.
-
-Split out of ``manuscript_view.py``: everything that reads a report and writes
-the two term lists, the group headers and the folded ambiguous names, lives
-here. It stays a mixin of :class:`~wuwaterm_client.ui.manuscript_view.ManuscriptView`
-rather than a separate collaborator because every row it builds is described by
-state the view holds (the report, the pairing, the filter, the caret's row), and
-moving the method bodies onto a delegate would only add a forwarding layer that
-has to keep the same signatures by hand.
-
-``ManuscriptView`` inherits these methods unchanged, so a call such as
-``view._show_term_report(report)`` resolves exactly as before.
-"""
+"""Qt rows and selection for one review in reading order or grouped by term."""
 from __future__ import annotations
-
-from collections.abc import Hashable, Sequence
-from typing import Any
 
 from .. import segment_records as sr
 from .. import strings
-from ..manuscript import is_ambiguous_mention
-from ..services.review_coordinator import build_document_term_groups as _build_doc_term_groups
 from . import review_states
 from .review_models import ReviewRow
 
@@ -46,163 +29,117 @@ class TermReportMixin:
             return self._review_position
         return self.findings.current_row_id(), self._finding_record(index), index
 
-    def _show_term_report(self, report: dict, *, state: str = "current", refs: list | None = None,
-                          recheck: list | None = None, saved: list | None = None,
-                          ambiguous: list | None = None) -> None:
-        """List a report's findings. ``refs``, ``recheck`` and ``saved`` belong to a
-        long manuscript's findings: their records, whether each awaits a re-check,
-        and whether each comes from a saved result whose basis this session has
-        not checked against the live server yet; ``ambiguous`` holds its
-        ambiguous one-character names. A document report's ambiguous names are
-        taken out here: they are listed apart, folded, and never counted with
-        the judged findings (manuscript-v5 SPEC "Reason ambiguous_mention")."""
-        if refs is None:
-            held = [f for f in report["findings"] if is_ambiguous_mention(f)]
-            if held:
-                coverage = report.get("coverage") or {}
-                report = {**report, "findings": [f for f in report["findings"] if not is_ambiguous_mention(f)]}
-                if isinstance(coverage.get("not_evaluated"), int):
-                    report["coverage"] = {**coverage, "not_evaluated": max(0, coverage["not_evaluated"] - len(held))}
-            self._ambiguous = [(finding, None) for finding in held]
-        else:
-            self._ambiguous = list(ambiguous or [])
-        prev_row_id, prev_ref, fallback_index = self._finding_position()
-        prev_index = self.current_finding_index()
-        # Rebuilt from the records (after an edit, an action or a segment of a
-        # run): the list keeps its place without locating anything, so the
-        # caret and the status line stay as they are.
-        quiet = refs is not None
-        self._report = report
-        # A report is where the dictionary revision comes from: the memory's
-        # staleness reading follows it, without waiting for the next caret stop.
-        self._refresh_tm_panel()
-        self._finding_refs = list(refs or [])
-        self._finding_recheck = list(recheck or [False] * len(report["findings"]))
-        self._finding_saved = list(saved or [False] * len(report["findings"]))
-        self._set_review_state(state, request_id=report["request_id"])
+    @property
+    def _report(self) -> dict | None:
+        return self._terms.report if self._terms is not None else None
 
-        records = (self._records() or []) if refs is not None else None
-        finding_row_ids = self._build_finding_row_ids(report["findings"], refs, records)
+    def _clear_term_rows(self) -> None:
+        self._review_position = self._finding_position()
+        self._terms = None
+        self._render_ambiguous()
+        self.findings.clear()
+        self.term_groups.clear()
+        self.term_toolbar.hide()
+        self.term_groups.hide()
 
-        if refs is not None:
-            groups = sr.group_term_occurrences(
-                records or [], self._current_pairs(),
-                self._payload["source"], self._payload["target"], self._payload["direction"],
-                alignments=self._controller.edits.review_rows(), basis=self._term_basis,
-                features=self._controller.reviews.review_features(), file_features=self._payload.get("review_features"),
-            )
-        else:
-            groups = self._build_document_term_groups(report)
-        self._term_groups_data = groups
-        seen_group_ids: dict[tuple[Any, ...], int] = {}
-        group_identities: list[tuple[Any, ...]] = []
-        group_filter_keys: list[frozenset[str]] = []
-        group_id_by_finding: dict[int, Hashable] = {}
-        matched_by_index: list[frozenset[str]] = [frozenset() for _ in report["findings"]]
-        for grp in groups:
-            group_id = self._group_identity(grp, seen_group_ids)
-            keys = frozenset(key for key in TERM_FILTER_KEYS if sr.group_matches_filter(grp, key))
-            if any(
-                0 <= occ["finding_index"] < len(self._finding_saved) and self._finding_saved[occ["finding_index"]]
-                for occ in grp["occurrences"]
-            ):
-                keys = (keys - {"confirmed"}) | frozenset({"all", "unhandled", "pending"})
-            group_identities.append(group_id)
-            group_filter_keys.append(keys)
-            for occ in grp["occurrences"]:
-                f_idx = occ["finding_index"]
-                if 0 <= f_idx < len(matched_by_index):
-                    matched_by_index[f_idx] = keys
-                    group_id_by_finding.setdefault(f_idx, group_id)
-        if not groups and report["findings"]:
-            for idx, f in enumerate(report["findings"]):
-                if self._finding_saved[idx]:
-                    status = "pending"
-                elif f["verdict"] == "not_evaluated":
-                    status = "not_evaluated"
-                elif f["verdict"] == "verified_constraint" and state == "current":
-                    status = "confirmed"
-                else:
-                    status = "pending"
-                matched_by_index[idx] = (
-                    frozenset({"all", status})
-                    if status == "confirmed"
-                    else frozenset({"all", "unhandled", status})
-                )
+    def _show_term_report(self, report: dict, *, state: str = "current") -> None:
+        self._show_review(sr.term_review(self._controller.edits.ownership, self._payload, document=report, state=state), state, quiet=False)
 
-        finding_rows: list[ReviewRow] = []
-        for index, finding in enumerate(report["findings"]):
-            source_span = finding.get("source_span") or {}
-            target_span = finding.get("target_span") or {}
-            target_text = target_span.get("text")
-            verdict = sr.localized_verdict_label(
-                finding["verdict"],
-                finding.get("reason") if finding["verdict"] == "not_evaluated" else None,
-            )
-            if self._finding_saved[index]:
-                verdict = strings.MANUSCRIPT_TERM_SAVED_NOTE
-            second_line = f"{target_text} · {verdict}" if target_text else verdict
-            choice = self._choice_at(index)
-            if choice is not None:
-                second_line += " · " + (strings.MANUSCRIPT_FINDING_CHOSEN if choice["confirmed"]
-                                        else strings.MANUSCRIPT_FINDING_RECONFIRM)
-            if self._finding_recheck[index]:
-                second_line += " · " + strings.MANUSCRIPT_FINDING_RECHECK
-            finding_rows.append(
-                ReviewRow(
-                    text=f'{source_span.get("text", "")}\n{second_line}',
-                    state=review_states.for_verdict(
-                        finding["verdict"],
-                        saved=self._finding_saved[index],
-                        recheck=self._finding_recheck[index],
-                    ),
-                    # The stable id, never the index: the inspector resolves this
-                    # row's business finding from it, and an index here would make
-                    # every row behind an inserted or removed finding a different
-                    # row (one add/remove rewrote 99.98% of the list).
-                    user_data=finding_row_ids[index],
-                    filter_keys=matched_by_index[index] or frozenset({"all", "pending"}),
-                    row_id=finding_row_ids[index],
-                    group_id=group_id_by_finding.get(index),
-                )
-            )
-        group_rows = (
-            self._build_term_group_rows(groups, group_identities, group_filter_keys, finding_row_ids)
-            if report["findings"]
-            else []
+    def _show_segment_term_report(self) -> None:
+        if not self._payload.get("segments"):
+            return
+        edits, reviews = self._controller.edits, self._controller.reviews
+        if edits.records(reviews.term_basis) is None:
+            return
+        terms = sr.term_review(
+            edits.ownership, edits.review_payload(), edits.current_pairs(), basis=reviews.term_basis,
+            features=reviews.review_features(), views=reviews.record_views, scope=reviews.report_scope_indices,
         )
+        if terms is not None:
+            self._show_review(terms, "saved" if reviews.term_basis is None else "current", quiet=True)
 
-        self.findings.blockSignals(True)
-        self.findings.set_filter_key(self._term_filter)
-        self.findings.apply_rows(finding_rows)
-        self.findings.blockSignals(False)
+    def _show_review(self, terms: sr.TermReview, state: str, *, quiet: bool) -> None:
+        previous, ref, fallback = self._finding_position()
+        row = self.current_finding_index()
+        self._terms = terms
+        self._refresh_tm_panel()
+        self._set_review_state(state, request_id=terms.report["request_id"])
 
-        self.term_groups.blockSignals(True)
-        self.term_groups.set_filter_key(self._term_filter)
-        self.term_groups.apply_rows(group_rows)
-        self.term_groups.blockSignals(False)
+        # Both lists point back to the same place. Apply each model once,
+        # preserving persistent indexes for unchanged rows.
+        order = [None] * len(terms.places)
+        grouped = []
+        for group in terms.groups:
+            gid = ("group", group["surface"])
+            keys = frozenset(key for key in TERM_FILTER_KEYS if sr.group_matches_filter(group, key))
+            status = self._group_status_label(group)
+            header = strings.MANUSCRIPT_TERM_GROUP_HEADER.format(
+                surface=group["surface"], count=group["count"], status=status,
+                distribution=group["distribution_text"],
+            )
+            if group["saved_count"]:
+                header += "\n" + strings.MANUSCRIPT_TERM_SAVED_NOTE
+            unchecked = group["unverified_segments"]
+            if unchecked:
+                header += "\n" + strings.MANUSCRIPT_TERM_GROUP_UNVERIFIED.format(
+                    count=len(unchecked), segments="、".join(f"#{n}" for n in unchecked),
+                )
+            grouped.append(ReviewRow(
+                text=header, state_label=status,
+                state=review_states.for_group(group["status"], saved=bool(group["saved_count"])),
+                aux_data=("group_occ", gid, group["occurrences"][0]["row_id"]),
+                selectable=False, filter_keys=keys, row_id=("group_header", gid), group_id=gid,
+            ))
+            for place in group["occurrences"]:
+                fid = place["row_id"]
+                saved, stale = place["freshness"] == "saved", place["freshness"] == "stale"
+                actual, choice = place["actual_translation"], place["choice"]
+                summary = strings.MANUSCRIPT_TERM_SAVED_NOTE if saved else place["verdict_label"]
+                if choice is not None:
+                    summary += " · " + (strings.MANUSCRIPT_FINDING_CHOSEN if choice["confirmed"]
+                                        else strings.MANUSCRIPT_FINDING_RECONFIRM)
+                if stale:
+                    summary += " · " + strings.MANUSCRIPT_FINDING_RECHECK
+                if actual:
+                    summary = actual + " · " + summary
+                badge = review_states.for_verdict(place["verdict"], saved=saved, recheck=stale)
+                order[place["finding_index"]] = ReviewRow(
+                    text=f'{place["surface"]}\n{summary}', state=badge, user_data=fid,
+                    filter_keys=keys, row_id=fid, group_id=gid,
+                )
+                if actual is None and place["verdict"] != "not_evaluated":
+                    summary = strings.MANUSCRIPT_TERM_TARGET_MISS + " · " + summary
+                target_label = strings.MANUSCRIPT_TERM_HIT
+                if actual is None:
+                    target_label = (strings.MANUSCRIPT_TERM_PAIRED if place["passage"]
+                                    else strings.MANUSCRIPT_TERM_WINDOW)
+                context = dict(segment=place["segment_number"], summary=summary, target_label=target_label,
+                               source_context=place["source_context"], target_context=place["target_context"])
+                grouped.append(ReviewRow(
+                    text=strings.MANUSCRIPT_TERM_OCCURRENCE_ROW.format(**context),
+                    tooltip=strings.MANUSCRIPT_TERM_OCCURRENCE_TOOLTIP.format(**context),
+                    state=badge, user_data=fid, filter_keys=keys, row_id=("group_occ", gid, fid), group_id=gid,
+                ))
+        for widget, rows in ((self.findings, order), (self.term_groups, grouped)):
+            widget.blockSignals(True)
+            widget.apply_rows(rows)
+            widget.blockSignals(False)
 
-        row = prev_index
-        resolved_prev = self.findings.source_model.row_for_id(prev_row_id)
-        if quiet:
-            if resolved_prev >= 0:
-                row = resolved_prev
-            elif prev_ref is not None and refs and prev_ref in refs:
-                row = refs.index(prev_ref)
-            elif row < 0:
-                row = fallback_index
-        elif self._term_mode == "segments" and resolved_prev >= 0:
-            row = resolved_prev
-
-        preferred = row if 0 <= row < len(report["findings"]) and (quiet or self._term_mode == "segments") else -1
-        self._refresh_term_lists(quiet=quiet, preferred_index=preferred)
+        # A segment refresh must not move the caret or scroll the editors.
+        if quiet or self._term_mode == "segments":
+            resolved = self.findings.source_model.row_for_id(previous)
+            if resolved >= 0:
+                row = resolved
+            elif quiet and ref is not None:
+                row = next((p["finding_index"] for p in terms.places if p["ref"] == ref),
+                           row if row >= 0 else fallback)
+        else:
+            row = -1
+        self._refresh_term_lists(quiet=quiet, preferred_index=row)
         if quiet and self.current_finding_index() >= 0:
             self._offer_replacement(self.current_finding_index())
         self._render_ambiguous()
 
-    def _build_document_term_groups(self, report: dict) -> list[dict]:
-        """Group findings of a short/document-mode report with the same rules."""
-        return _build_doc_term_groups(self._controller.edits.review_payload(), report, review_state=self._review_state)
 
     def _group_status_label(self, group: dict) -> str:
         """The group header's status word. A saved result's basis is not the live
@@ -211,107 +148,6 @@ class TermReportMixin:
         if group.get("saved_count") and group["status"] == "pending":
             return strings.MANUSCRIPT_TERM_GROUP_STATUS_SAVED
         return strings.MANUSCRIPT_TERM_GROUP_STATUS.get(group["status"], group["status"])
-
-    def _build_term_group_rows(
-        self,
-        groups: Sequence[dict],
-        group_identities: Sequence[tuple[Any, ...]],
-        group_filter_keys: Sequence[frozenset[str]],
-        finding_row_ids: Sequence[Hashable],
-    ) -> list[ReviewRow]:
-        """Build all term-group header and occurrence rows with complete ``filter_keys``."""
-        group_rows: list[ReviewRow] = []
-        seen_occ_ids: dict[tuple[Hashable, Hashable], int] = {}
-        for group, group_id, filter_keys in zip(groups, group_identities, group_filter_keys):
-            header_text = strings.MANUSCRIPT_TERM_GROUP_HEADER.format(
-                surface=group["surface"],
-                count=group["count"],
-                status=self._group_status_label(group),
-                distribution=group["distribution_text"],
-            )
-            if group.get("saved_count"):
-                header_text += "\n" + strings.MANUSCRIPT_TERM_SAVED_NOTE
-            if group["unverified_segments"]:
-                header_text += "\n" + strings.MANUSCRIPT_TERM_GROUP_UNVERIFIED.format(
-                    count=len(group["unverified_segments"]),
-                    segments="、".join(f"#{n}" for n in group["unverified_segments"]),
-                )
-            occ_rows: list[ReviewRow] = []
-            for occ in group["occurrences"]:
-                f_idx = occ["finding_index"]
-                f_id = finding_row_ids[f_idx] if 0 <= f_idx < len(finding_row_ids) else None
-                occ_row_id = self._group_occ_identity(
-                    group_id,
-                    f_id if f_id is not None else ("finding_index", f_idx),
-                    seen_occ_ids,
-                )
-                summary_parts = []
-                if occ["actual_translation"] is not None:
-                    summary_parts.append(occ["actual_translation"])
-                elif occ["verdict"] != "not_evaluated":
-                    summary_parts.append(strings.MANUSCRIPT_TERM_TARGET_MISS)
-                summary_parts.append(
-                    strings.MANUSCRIPT_TERM_SAVED_NOTE if occ["freshness"] == "saved"
-                    else occ["verdict_label"]
-                )
-                if occ["choice"] is not None:
-                    summary_parts.append(
-                        strings.MANUSCRIPT_FINDING_CHOSEN
-                        if occ["choice"]["confirmed"]
-                        else strings.MANUSCRIPT_FINDING_RECONFIRM
-                    )
-                if occ["freshness"] == "stale":
-                    summary_parts.append(strings.MANUSCRIPT_FINDING_RECHECK)
-                summary_str = " · ".join(summary_parts)
-                row_text = strings.MANUSCRIPT_TERM_OCCURRENCE_ROW.format(
-                    segment=occ["segment_number"],
-                    summary=summary_str,
-                    source_context=occ["source_context"],
-                    target_context=occ["target_context"],
-                )
-                tooltip = strings.MANUSCRIPT_TERM_OCCURRENCE_TOOLTIP.format(
-                    segment=occ["segment_number"],
-                    summary=summary_str,
-                    source_context=occ["source_context"],
-                    target_context=occ["target_context"],
-                )
-                occ_rows.append(
-                    ReviewRow(
-                        text=row_text,
-                        state=review_states.for_verdict(
-                            occ["verdict"],
-                            saved=occ["freshness"] == "saved",
-                            recheck=occ["freshness"] == "stale",
-                        ),
-                        tooltip=tooltip,
-                        # The occurrence's place by identity, never its index: the
-                        # group lists are rebuilt on every segment update, and an
-                        # index would make every occurrence behind an inserted or
-                        # removed finding differ from the row it replaced.
-                        user_data=f_id if f_id is not None else ("finding_index", f_idx),
-                        filter_keys=filter_keys,
-                        row_id=occ_row_id,
-                        group_id=group_id,
-                    )
-                )
-            first_occ_row_id = occ_rows[0].row_id if occ_rows else None
-            group_rows.append(
-                ReviewRow(
-                    text=header_text,
-                    state_label=self._group_status_label(group),
-                    state=review_states.for_group(
-                        group["status"], saved=bool(group.get("saved_count"))
-                    ),
-                    user_data=None,
-                    aux_data=first_occ_row_id,
-                    selectable=False,
-                    filter_keys=filter_keys,
-                    row_id=("group_header", group_id),
-                    group_id=group_id,
-                )
-            )
-            group_rows.extend(occ_rows)
-        return group_rows
 
     def _refresh_term_lists(self, *, quiet: bool = False, preferred_index: int = -1) -> None:
         report = self._report

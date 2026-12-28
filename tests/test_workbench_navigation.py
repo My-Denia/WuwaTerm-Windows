@@ -23,7 +23,7 @@ from wuwaterm_client.manuscript import empty_workfile
 from wuwaterm_client.recovery import load_recovery, save_recovery
 from wuwaterm_client.ui import review_states
 from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, TRACK_TERMS, ManuscriptView
-from wuwaterm_client.ui.scroll_sync import map_offset, monotonic_anchors
+from wuwaterm_client.document.ownership import Document
 from wuwaterm_client.ui.shortcut_sheet import SHORTCUTS, registered_sequences
 
 
@@ -50,7 +50,7 @@ def _view(source: str = SOURCE, target: str = TARGET, *, alignments=None) -> Man
     view._replace_document(value)
     # As if opened from a file (a long one already holds its segment records):
     # nothing unsaved, so any edit would show.
-    view._records()
+    view._controller.edits.records(view._term_basis)
     view._controller.edits.mark_saved()
     view._update_controls()
     view.resize(1200, 760)
@@ -65,20 +65,38 @@ def _caret(editor) -> int:
 
 # -- scroll sync ----------------------------------------------------------------
 
-def test_anchor_mapping_interpolates_inside_a_segment_and_refuses_a_crossing_list() -> None:
-    anchors = monotonic_anchors([(0, 0), (10, 100), (20, 120)])
-    assert map_offset(anchors, 5, forward=True) == 50
-    assert map_offset(anchors, 15, forward=True) == 110
-    assert map_offset(anchors, 110, forward=False) == 15
-    assert map_offset(anchors, 99, forward=True) == 120
-    assert monotonic_anchors([(0, 0), (10, 50), (20, 40)]) is None
-    assert monotonic_anchors([]) is None
+def test_reading_follows_the_selected_occurrence_across_a_reorder_without_a_review_pass(qapp) -> None:
+    def locate(side, paragraph):
+        start = side.index(paragraph)
+        return {"start": start, "end": start + len(paragraph.rstrip())}
+
+    def pair(i, j):
+        return {"source": locate(SOURCE, SOURCE_PARAGRAPHS[i]), "target": locate(TARGET, TARGET_PARAGRAPHS[j])}
+
+    view = ManuscriptView(ApiClient(None))
+    doc = Document.reopen(SOURCE, TARGET).change("align", action="align", pairs=[pair(2, 5), pair(5, 2)])
+    try:
+        view.set_inspector_visible(False)
+        view._replace_document(dict(empty_workfile(), source=SOURCE, target=TARGET, direction="en"), read=doc)
+        view.resize(1200, 760)
+        view.show()
+        QApplication.processEvents()
+        view.source_edit.scroll_to_raw_offset(SOURCE.index(SOURCE_PARAGRAPHS[2]))
+        QApplication.processEvents()
+        assert view.target_edit.raw_offset_at_top() == TARGET.index(TARGET_PARAGRAPHS[5])
+        view.target_edit.scroll_to_raw_offset(TARGET.index(TARGET_PARAGRAPHS[2]))
+        QApplication.processEvents()
+        assert view.source_edit.raw_offset_at_top() == SOURCE.index(SOURCE_PARAGRAPHS[5])
+        assert view._controller.edits.cached_pairs() is None
+        assert not view._payload.get("segments")
+    finally:
+        view.close()
 
 
 def test_scrolling_one_editor_brings_the_same_segment_to_the_top_of_the_other(qapp) -> None:
     view = _view()
     try:
-        pairs = view._current_pairs()
+        pairs = view._controller.edits.current_pairs()
         assert len(pairs) == 8 and all(pair.status == "ready" for pair in pairs)
         assert view.scroll_sync.is_enabled(), "on by default"
         pair = pairs[6]
@@ -103,7 +121,7 @@ def test_scrolling_one_editor_brings_the_same_segment_to_the_top_of_the_other(qa
 def test_an_undo_restores_both_editors_scroll_positions_without_the_sync_moving_them(qapp) -> None:
     view = _view()
     try:
-        view._current_pairs()
+        view._controller.edits.current_pairs()
         with view.scroll_sync.suspended():
             view.source_edit.verticalScrollBar().setValue(3)
             view.target_edit.verticalScrollBar().setValue(17)
@@ -127,7 +145,7 @@ def test_an_undo_restores_both_editors_scroll_positions_without_the_sync_moving_
 def test_alt_up_and_alt_down_jump_segments_in_the_editor_that_has_the_focus(qapp) -> None:
     view = _view()
     try:
-        pairs = view._current_pairs()
+        pairs = view._controller.edits.current_pairs()
         view.target_edit.setFocus()
         QApplication.processEvents()
         view.target_edit.set_raw_cursor_offset(pairs[2].target.core_start + 3)
@@ -273,7 +291,7 @@ def test_a_character_typed_with_altgr_goes_to_the_editor_not_to_a_shortcut(qapp)
 def test_a_resting_caret_selects_its_segment_row_without_moving_the_caret_or_the_focus(qapp) -> None:
     view = _view()
     try:
-        pairs = view._current_pairs()
+        pairs = view._controller.edits.current_pairs()
         view._show_track(TRACK_SEGMENTS)
         view.target_edit.setFocus()
         QApplication.processEvents()
@@ -365,14 +383,18 @@ def test_every_row_carries_one_of_the_five_states_and_a_saved_result_is_never_ve
         assert view.segment_list.count() == 8
         assert all(view.segment_list.item(i).data(review_states.STATE_ROLE) in review_states.STATES
                    for i in range(view.segment_list.count()))
-        view._show_term_report(_term_report(SOURCE, TARGET, ["verified_constraint", "confirmed_conflict"]),
-                               saved=[True, False])
+        report = _term_report(SOURCE, TARGET, ["verified_constraint", "confirmed_conflict"])
+        view._show_term_report(report, state="saved")
         states = [view.findings.item(i).data(review_states.STATE_ROLE) for i in range(2)]
-        assert states == [review_states.STALE, review_states.CONFLICT]
+        assert states == [review_states.STALE, review_states.STALE]
         assert not view.findings.item(0).icon().isNull()
         assert view.findings.item(0).toolTip().startswith(strings.REVIEW_STATE_STALE)
         view.findings.setCurrentRow(0)
         assert view.finding_verdict.property("reviewState") == review_states.STALE
+        view._show_term_report(report)
+        view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
+        states = [view.findings.item(i).data(review_states.STATE_ROLE) for i in range(2)]
+        assert states == [review_states.VERIFIED, review_states.CONFLICT]
     finally:
         view.close()
 

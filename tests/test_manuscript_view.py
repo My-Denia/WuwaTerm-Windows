@@ -1706,8 +1706,8 @@ def test_pending_filter_shows_an_inconsistent_group_that_holds_a_place_to_check(
 
     client, view = _long_term_workbench(qapp, source, target, handler)
     try:
-        assert [g["status"] for g in view._term_groups_data] == ["inconsistent"]
-        assert view._term_groups_data[0]["pending_count"] == 1
+        assert [g["status"] for g in view._terms.groups] == ["inconsistent"]
+        assert view._terms.groups[0]["pending_count"] == 1
 
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("pending"))
         qapp.processEvents()
@@ -1748,8 +1748,8 @@ def test_replacing_one_occurrence_never_leaves_a_header_claiming_the_term_is_set
 
     client, view = _long_term_workbench(qapp, source, target, handler)
     try:
-        assert [g["status"] for g in view._term_groups_data] == ["confirmed"]
-        assert [g["count"] for g in view._term_groups_data] == [2]
+        assert [g["status"] for g in view._terms.groups] == ["confirmed"]
+        assert [g["count"] for g in view._terms.groups] == [2]
         # Default "仅看未处理" filter hides confirmed groups until switched to "all".
         assert view.term_filter_combo.currentData() == "unhandled"
         assert view.term_groups.count() == 0
@@ -1760,7 +1760,7 @@ def test_replacing_one_occurrence_never_leaves_a_header_claiming_the_term_is_set
         parts = sr.parts_of(view._payload)
         for index in (0, 1):
             parts = sr.set_finished(parts, index, True)
-        view._put_parts(parts)
+        view._controller.edits.put_parts(parts)
         view._refresh_derived()
         qapp.processEvents()
         assert strings.MANUSCRIPT_SEGMENTS_FINISHED.format(count=2) in view.semantic_progress.text()
@@ -1880,7 +1880,7 @@ def test_a_reopened_saved_manuscript_shows_its_terms_as_pending_not_confirmed(qa
         _reopen_saved(view, tmp_path, "saved-terms.json")
         assert view._term_basis is None
         qapp.processEvents()
-        group = view._term_groups_data[0]
+        group = view._terms.groups[0]
         assert (group["status"], group["pending_count"]) == ("pending", 1)
         assert group["distribution_text"] == "Camellya ×1"
         headers, places = _term_rows(view)
@@ -1931,7 +1931,7 @@ def test_a_reopened_saved_manuscript_shows_its_terms_as_pending_not_confirmed(qa
         view._term_basis = {**view._term_basis, "matcher_revision": "e" * 64}
         view._show_segment_term_report()
         qapp.processEvents()
-        assert [g["status"] for g in view._term_groups_data] == ["pending"]
+        assert [g["status"] for g in view._terms.groups] == ["pending"]
         headers, places = _term_rows(view)
         assert strings.MANUSCRIPT_TERM_GROUP_STATUS["confirmed"] not in headers[0] and strings.MANUSCRIPT_TERM_FILTER_PENDING in headers[0], headers[0]
         assert strings.MANUSCRIPT_TERM_SAVED_NOTE not in headers[0]
@@ -1957,7 +1957,7 @@ def test_a_saved_not_a_term_choice_is_recorded_but_never_confirmed_before_the_ch
                                       reason="not_a_term")
     client, view = _long_term_workbench(qapp, source, target, handler)
     try:
-        assert [g["status"] for g in view._term_groups_data] == ["not_evaluated"]
+        assert [g["status"] for g in view._terms.groups] == ["not_evaluated"]
         view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
         qapp.processEvents()
         assert view.findings.currentRow() == 0
@@ -1971,7 +1971,7 @@ def test_a_saved_not_a_term_choice_is_recorded_but_never_confirmed_before_the_ch
         record = view._payload["segments"][0]
         assert [(c["choice"], c["confirmed"]) for c in record["choices"]] == [("not_a_term", True)]
         assert record["status"] == "done"
-        assert [g["status"] for g in view._term_groups_data] == ["confirmed"]
+        assert [g["status"] for g in view._terms.groups] == ["confirmed"]
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
         view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("grouped"))
         qapp.processEvents()
@@ -1984,9 +1984,9 @@ def test_a_saved_not_a_term_choice_is_recorded_but_never_confirmed_before_the_ch
         # Reopened: the saved result keeps its recorded decision and is not 已确认.
         _reopen_saved(view, tmp_path, "saved-not-a-term.json")
         qapp.processEvents()
-        group = view._term_groups_data[0]
+        group = view._terms.groups[0]
         assert (group["status"], group["pending_count"]) == ("pending", 1)
-        assert group["occurrences"][0]["choice_state"] == "confirmed"
+        assert group["occurrences"][0]["choice"]["confirmed"] is True
         headers, places = _term_rows(view)
         assert strings.MANUSCRIPT_TERM_GROUP_STATUS_SAVED in headers[0], headers[0]
         assert group["saved_count"] == 1
@@ -2253,7 +2253,7 @@ def test_find_and_replace_scoped_second_segment_keeps_segment_and_noop_replace_d
         view._replace_document(value)
         view._update_controls()
         qapp.processEvents()
-        assert len(view._current_pairs()) == 2
+        assert len(view._controller.edits.current_pairs()) == 2
 
         view.target_edit.setFocus()
         QTest.keyClick(view.target_edit, Qt.Key.Key_H, Qt.KeyboardModifier.ControlModifier)
@@ -2492,6 +2492,12 @@ def test_identical_paragraphs_and_duplicate_document_findings_have_unique_row_id
         assert dr0 is not None and dr1 is not None
         assert dr0.row_id is not None and dr1.row_id is not None
         assert dr0.row_id != dr1.row_id
+        # Both entries also survive grouping. Compact storage would reject
+        # duplicate spans and silently drop the whole short-document group.
+        assert len(doc_view._terms.groups) == 1
+        for i, place in enumerate(doc_view._terms.groups[0]["occurrences"]):
+            assert place is doc_view._terms.places[i]
+        assert doc_view._terms.groups[0]["count"] == 2
         assert dr0.row_id != "same-id" and dr1.row_id != "same-id"
         assert doc_view.findings.source_model.row_for_id(dr0.row_id) == 0
         assert doc_view.findings.source_model.row_for_id(dr1.row_id) == 1
@@ -3169,11 +3175,20 @@ def test_a_manual_batch_change_protects_edited_units_and_keeps_an_untouched_conf
     first = len(before) - len("Yanyang: C")
     edits = [("target", first, len(before), len("Yangyang: C")),
              ("target", 0, len("Yanyang: A"), len("Yangyang: A"))]
+    editor = view.target_edit
+    cursor = editor.textCursor()
+    cursor.setPosition(before.index("Confirmed") + 9)
+    cursor.setPosition(before.index("Confirmed"), QTextCursor.MoveMode.KeepAnchor)
+    editor.setTextCursor(cursor)
     view._apply_edit({**view._draft_snapshot(), "target": after}, edits=edits)
+    assert editor.selected_raw_text() == "Confirmed" and editor.raw_cursor_offset() == after.index("Confirmed")
     approved = view._controller.edits.ownership.protection()
     assert approved == [_protection(0, "Yangyang: A"), entry, _protection(2, "Yangyang: C")]
     view._undo_replace()
     assert view._controller.edits.ownership.protection() == [entry]
+    assert editor.selected_raw_text() == "Confirmed" and editor.raw_cursor_offset() == before.index("Confirmed")
+    view._redo_edit()
+    assert editor.selected_raw_text() == "Confirmed" and editor.raw_cursor_offset() == after.index("Confirmed")
 
 
 def test_splitting_a_hand_edited_paragraph_with_enter_keeps_both_halves_protected_against_unify(
@@ -3491,7 +3506,7 @@ def test_retranslate_prompts_only_when_target_range_overlaps_protected_paragraph
         prompts: list[int] = []
         launched: list[tuple] = []
         view._confirm_retranslate_protected = lambda n: (prompts.append(n), False)[1]
-        view._controller.translator._launch = lambda run: launched.append((run.scope, run.replacement))
+        view._controller.translator._launch = lambda run: launched.append(run)
 
         # Whole-document retranslation overlaps paragraph 2 -> prompts and cancels.
         view._controller.translator.translate_range(0, len(src), whole=True)
@@ -3615,8 +3630,8 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
             v3.close()
             asyncio.run(c3.aclose())
 
-        # Repro 2: edit + recheck on '红椿蕊', switch to '椿', then recheck without editing ->
-        # list jumps back to '红椿蕊' and replacement_edit must switch back to 'Red Camellia'.
+        # Rechecking a selection keeps that place. Switching back explicitly
+        # must still switch the offered replacement, even without an edit.
         c4, v4 = _make_d2_multi_status_scenario(qapp)
         try:
             v4._goto_official_term_finding("红椿蕊")
@@ -3631,6 +3646,10 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
             assert v4.finding_title.text() == "椿"
             assert v4.replacement_edit.text() == "Camellya"
             asyncio.run(recheck(v4))
+            assert v4.finding_title.text() == "椿"
+            assert v4.replacement_edit.text() == "Camellya"
+            v4._goto_official_term_finding("红椿蕊")
+            qapp.processEvents()
             assert v4.finding_title.text() == "红椿蕊"
             assert v4.replacement_edit.text() == "Red Camellia"
             v4._replace_one()
@@ -3727,11 +3746,7 @@ def test_opening_sparse_long_manuscript_remaps_selected_segment_and_roundtrips(q
                 "source_hash": sr.content_hash(src[p_done.source.core_start:p_done.source.core_end]),
                 "target_hash": sr.content_hash(tgt[p_done.target.core_start:p_done.target.core_end]),
                 "status": "done", "direction": "en",
-                "alignment_input": sr.alignment_input(
-                    None, src, tgt,
-                    (p_done.source.core_start, p_done.source.core_end),
-                    (p_done.target.core_start, p_done.target.core_end),
-                ),
+                "alignment_input": "automatic",
                 "basis": basis,
                 "result": {"truncated": False, "evaluated": 0, "not_evaluated": 0, "findings": []},
                 "choices": [],
@@ -3759,8 +3774,7 @@ def test_opening_sparse_long_manuscript_remaps_selected_segment_and_roundtrips(q
         done_template = {k: view._payload["segments"][done_idx][k] for k in ("status", "direction", "basis", "result")}
         view._payload["segments"] = [
             {**r, **done_template,
-             "alignment_input": sr.alignment_input(None, src, tgt, (r["source_start"], r["source_end"]),
-                                                   (r["target_start"], r["target_end"]))}
+             "alignment_input": "automatic"}
             for r in view._payload["segments"]
         ]
         assert view.save_document()
@@ -4023,6 +4037,52 @@ def test_pairing_dialog_keeps_open_across_split_skip_queue_and_history(qapp, tmp
         view.close()
 
 
+def test_check_one_pair_then_follow_a_crossed_link_without_selecting_both_sides(qapp):
+    from wuwaterm_client.ui.pairing import PairingDialog
+
+    view = ManuscriptView(ApiClient(None))
+    try:
+        source = "今汐抵达今州。\n\n漂泊者停下脚步。\n\n今汐抵达今州。"
+        target = "Jinhsi arrived.\n\nThe Rover stopped.\n\nJinhsi arrived."
+        view._replace_document(dict(empty_workfile(), source=source, target=target, direction="en"))
+        view._show_pairing()
+        panel = view.findChild(PairingDialog)
+        qapp.processEvents()
+        from PySide6.QtTest import QSignalSpy
+
+        def shortcut(button, key, modifiers=Qt.KeyboardModifier.NoModifier):
+            clicked = QSignalSpy(panel.buttons[button].clicked)
+            QTest.keyClick(panel.lists[0], key, modifiers)
+            assert clicked.count() or clicked.wait(1000)
+
+        shortcut("next", Qt.Key.Key_F4)
+        assert panel.selected == [[0], []]
+        panel.buttons["clear"].click()
+        shortcut("next", Qt.Key.Key_F4)
+        assert panel.selected == [[0], []]
+        assert panel.buttons["align"].text() == "确认这一对"
+        shortcut("align", Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+        assert panel.lanes[0][0]["kind"] == "linked"
+        shortcut("next", Qt.Key.Key_F4)
+        assert panel.selected == [[1], []]
+        right = panel.lists[1]
+        right.setCurrentIndex(right.model().index(2))
+        panel.buttons["align"].click()
+        assert panel.lanes[0][1]["other"] == 2
+        left = panel.lists[0]
+        left.setCurrentIndex(left.model().index(1))
+        assert "预览第 3 段" in panel.labels[1].text()
+        panel.buttons["locate"].click()
+        assert view.source_edit.selected_raw_text() == "漂泊者停下脚步。"
+        assert view.target_edit.raw_selection() == (target.rindex("Jinhsi"), len(target))
+        view._undo_replace()
+        assert view._controller.edits.ownership.query("layout")[0][1]["kind"] == "proposal"
+        assert (view.source_edit.raw_text(), view.target_edit.raw_text()) == (source, target)
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
 def test_preview_can_pair_two_fragments_without_losing_the_rest_or_the_first_selection(qapp):
     from PySide6.QtCore import QItemSelection, QItemSelectionModel
     from wuwaterm_client.ui.pairing import PairingDialog
@@ -4066,4 +4126,56 @@ def test_preview_can_pair_two_fragments_without_losing_the_rest_or_the_first_sel
         assert not any(panel.selected)
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+def test_missing_echo_goes_to_the_paired_passage_without_selecting_or_replacing_it(qapp):
+    from wuwaterm_client.document.ownership import Document
+
+    source, target = "Echoes\nEcho", "🌙声骸\n没有写出名字"
+    doc = Document.seed(source, target, [
+        dict(start=0, end=6, left=0, right=3, drafted=True),
+        dict(start=7, end=11, left=4, right=len(target), drafted=True),
+    ])
+    candidate = dict(en="Echo", zh="声骸", candidate_id="c" * 64, category="item", sources=[])
+    report = _segment_report(source, target, [
+        dict(id=f"e{a}", rule_id="review.term_pair", verdict=verdict,
+             source_span=dict(text=source[a:b], start=a, end=b), target_span=hit,
+             candidates=[candidate], candidates_truncated=False)
+        for a, b, verdict, hit in [
+            (0, 6, "verified_constraint", dict(text="声骸", start=1, end=3)),
+            (7, 11, "needs_review", None),
+        ]
+    ])
+    view = ManuscriptView(ApiClient(None))
+    try:
+        data = dict(empty_workfile(), source=source, target=target, direction="zh")
+        view._replace_document(data, read=doc)
+        view._show_term_report(report)
+        group, = view._terms.groups
+        assert group["status"] == "inconsistent"
+        view.resize(1350, 825)
+        view.show()
+        qapp.processEvents()
+        assert view.findings.isVisible()
+        row = view.findings.proxy_row_for_source(1)
+        QTest.mouseClick(view.findings.viewport(), Qt.MouseButton.LeftButton,
+                         pos=view.findings.visualRect(view.findings.proxy_model.index(row, 0)).center())
+        qapp.processEvents()
+        assert view.current_finding_index() == 1
+        place = view._terms.places[1]
+        assert place["target_context"] == "没有写出名字"
+        assert place["target_span"] is None
+        assert view.target_edit.raw_cursor_offset() == 4
+        assert not view.target_edit.textCursor().hasSelection()
+        view.replacement_edit.setText("不准回填")
+        assert not view.replace_button.isEnabled()
+        view._replace_one()
+        assert view.target_edit.raw_text() == target
+
+        # The same two strings pasted without links cannot supply a partner.
+        view._replace_document(dict(data))
+        view._show_term_report(report)
+        assert view._terms.places[1]["passage"] is None
+    finally:
         view.close()

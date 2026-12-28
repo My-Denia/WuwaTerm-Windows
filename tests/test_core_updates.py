@@ -133,18 +133,24 @@ def _client(tmp_path: Path) -> ManagedClient:
 
 
 def test_stable_versions_requires_complete_non_web_releases():
+    first = _release_item("v0.29.1")
+    first["assets"].extend([
+        {"name": "wuwaterm_text_kernel-0.4.10-cp311-abi3-win_amd64.whl"},
+        {"name": "wuwaterm_text_kernel-0.4.11-cp311-abi3-manylinux_2_34_x86_64.whl"},
+    ])
     payload = json.dumps([
-        _release_item("v0.29.1"),
+        first,
         _release_item("web-v0.9.1"),
         _release_item("v0.30.0", draft=True),
         _release_item("v0.31.0", prerelease=True),
         _release_item("v0.28.0"),
         _release_item("v0.27.0", assets=False),
     ]).encode()
-    assert [item.version for item in core_updates.stable_versions(payload)] == [
-        "0.29.1",
-        "0.28.0",
-    ]
+    latest, older = core_updates.stable_versions(payload)
+    assert (latest.version, older.version) == ("0.29.1", "0.28.0")
+    assert latest.offers_newer_kernel("0.4.9")
+    assert not latest.offers_newer_kernel("0.4.10")
+    assert not older.offers_newer_kernel("0.4.8")
 
 
 def test_a_core_must_speak_v1_and_local_v1():

@@ -29,7 +29,6 @@ from ..document.ownership import (
     land_over,
     mark,
     plan,
-    replace_pair,
     translation_of,
     untranslated,
 )
@@ -60,7 +59,7 @@ def blank(text: str) -> bool:
 def _landing_base(ownership: Document) -> Document:
     """A translation of nothing but whitespace is no translation: the first unit replaces it."""
     if ownership.target and blank(ownership.target):
-        return edit_ownership(ownership, "target", 0, len(ownership.target), "")
+        return edit_ownership(ownership, "target", 0, len(ownership.target), "", texts=(ownership.source, ""))
     return ownership
 
 
@@ -121,8 +120,9 @@ class Translation:
     mark: int | None = None
     notices: list[Notice] = field(default_factory=list)
     spot: tuple | None = None
-    retranslate: bool = False
-    replacement: tuple[int, int] | None = None
+    # Whole-document replacement requires exactly this editor revision.
+    # For a selection the live ticket can authorize a shift to a newer revision.
+    replace_revision: object | None = None
     staged: Document | None = None
     staged_refs: list[knowledge.PromptReferenceRecord] = field(default_factory=list)
     revision: int = 0
@@ -214,6 +214,8 @@ class TranslationRunner:
     def resumable(self) -> Translation | None:
         run = self.translate_run
         if run is None or self.translate_state not in TRANSLATION_RESUMABLE or self.translating():
+            return None
+        if run.staged and run.replace_revision is not self._edits.ownership.revision:
             return None
         return run if run.revision == self._edits.document_revision and self.translation_basis_unchanged(run) else None
 
@@ -349,7 +351,7 @@ class TranslationRunner:
             _, matches = self.memory_offers(terms_rev, game_ver)
             if not matches:
                 return False, 0
-            doc, edits = self._edits.adoption(matches)
+            doc, edits = self._edits.ownership.reuse(matches)
             ok = self.host.apply_target_edits(doc, edits)
             return (not ok), (len(matches) if ok else 0)
         except (tm.TmError, OSError, ValueError):
@@ -453,7 +455,7 @@ class TranslationRunner:
         cursor = self.resumable()
         if cursor is not None:
             retry = self.translate_state == "failed"
-            if cursor.replacement is not None and cursor.staged is None:
+            if cursor.replace_revision is not None and cursor.segment is not None:
                 self.stop_translation()  # a refusal or a cancel must not leave this run on offer
                 self._retranslate(*cursor.scope[0], segment=cursor.segment, retry=retry)
                 self._translation_ui()
@@ -628,12 +630,17 @@ class TranslationRunner:
                     self.host.report_status(strings.MANUSCRIPT_TRANSLATE_CHANGED)
                     return
         self.stop_translation()
-        self._launch(Translation(
+        run = Translation(
             self.translate_generation, source, payload["direction"], target, segment=segment,
-            scope=scope, retry=retry, retranslate=replacement is not None, replacement=replacement,
-            staged=staged, revision=self._edits.document_revision,
+            scope=scope, retry=retry, staged=staged, revision=self._edits.document_revision,
             notices=list(planned.notices),
-        ))
+        )
+        if replacement is not None:
+            run.replace_revision = planned.document.revision
+            if staged is None:
+                run.mark = next(self._marks)
+                self._edits.ownership = mark(planned, run.mark, scope, over=replacement)
+        self._launch(run)
 
     def _stop_changed(self) -> None:
         self.stop_translation()
@@ -649,11 +656,22 @@ class TranslationRunner:
         if not (run and self.translating()):
             return
         if (
-            run.replacement is not None
+            run.replace_revision is not None
             or run.segment is not None
             or (undo and self._edits.history.top_serial() in run.serials)
         ):
             self._stop_changed()
+
+    def _destination_current(self, run: Translation) -> bool:
+        doc = self._edits.ownership
+        if run.replace_revision is None:
+            return run.segment is None or doc.source == run.source
+        if doc.revision is run.replace_revision:
+            return True
+        if run.segment is None or doc.request != run.mark or not doc.query("preview", range=run.scope[0]):
+            return False
+        run.replace_revision = doc.revision
+        return True
 
     def sync_edits(self, *, history: bool = False) -> None:
         p = self._edits.payload
@@ -662,14 +680,13 @@ class TranslationRunner:
             return
         if (
             p["direction"] != run.direction
-            or (run.replacement is not None and self._edits.document_revision != run.revision)
-            or (run.segment is not None and p["source"] != run.source)
+            or not self._destination_current(run)
             or (run.authorized and not self._memory_authorized())
             or (run.memory and not self.host.precedents_selected())
         ):
             self._stop_changed()
             return
-        if history or p["source"] != run.source:
+        if run.replace_revision is None and (history or p["source"] != run.source):
             run.rescoped = True
             run.spot = None
             getattr(self.host, "show_translation_preview", lambda _: None)(None)
@@ -692,24 +709,31 @@ class TranslationRunner:
                 return doc, body
 
     def _check_destination(self, run: Translation) -> None:
-        if (run.segment is None and run.replacement is None and run.revision != self._edits.document_revision
+        if (run.segment is None and run.replace_revision is None and run.revision != self._edits.document_revision
                 and asked(self._edits.ownership, run.mark)):
             raise ClientError("destination_changed")
-        if run.replacement is not None and self._edits.document_revision != run.revision:
+        if not self._destination_current(run):
             raise ClientError("destination_changed")
-        target = self._edits.payload["target"]
-        if target != run.target:
-            # A replacement was aimed at text that has since changed.
-            if run.replacement is not None:
-                raise ClientError("destination_changed")
-            run.target = target
+        run.target = self._edits.payload["target"]
 
     def _done_rows(self, run: Translation) -> list[dict]:
         """What is already translated, in editor offsets."""
         current = run.staged or self._edits.ownership
-        if run.replacement is not None and run.staged is None:
+        if run.replace_revision is not None and run.staged is None:
+            if run.done:
+                raise _NothingLeft()
+            # The editor can move the selection before capabilities arrive.
+            # Only a new request needs offsets in that newer source.
+            planned = plan(current)
+            if current.source != run.source:
+                moved = current.query("preview", range=run.scope[0])
+                run.source = current.source
+                run.scope = [tuple(moved["source"])]
+                run.segment = run.scope[0][0]
+                run.mark = next(self._marks)
+                self._edits.ownership = mark(planned, run.mark, run.scope, over=moved["over"])
             lo, hi = run.scope[0]
-            return [row for row in plan(current).done if row["end"] <= lo or row["start"] >= hi]
+            return [row for row in planned.done if row["end"] <= lo or row["start"] >= hi]
         planned = plan(current, split=bool(self._edits.payload.get("format_envelope")))
         run.notices = list(dict.fromkeys((*run.notices, *planned.notices)))
         run.source = current.source
@@ -865,8 +889,8 @@ class TranslationRunner:
         self, run: Translation, unit: dict, a: int, b: int, draft: str
     ) -> tuple[int, int, str, str] | None:
         """Where a draft will be written: the range and what surrounds it."""
-        if run.replacement is not None:
-            return None if run.staged and run.done else (*run.replacement, "", "")
+        if run.staged is not None:
+            return None if run.done else (0, len(run.target), "", "")
         # Only the outside characters of a draft can affect its spacing.
         edge = draft[:2] + draft[-1:]
         key = (run.mark, unit["start"], self._edits.document_revision, edge)
@@ -901,44 +925,32 @@ class TranslationRunner:
         ownership = self._edits.ownership
         text = _landing_text(run.source[a:b], added)
         changed = self._edits.document_revision != run.revision or run.rescoped
-        live_a, live_b = a, b
-        if run.staged is not None:
-            landed = land_over(run.staged, run.mark, run.source, a, b, text, evidence)
-            if not landed:
+        base = run.staged or _landing_base(ownership)
+        landed = land_over(base, run.mark, run.source, a, b, text, evidence)
+        if landed is None:
+            if run.replace_revision is not None:
                 raise ClientError("destination_changed")
-            if landed.document.info["pending"]:
-                run.staged = landed.document
-                return run.target, a, b
-            landing = landed.document
-            target, x, y, length = landing.target, 0, len(ownership.target), len(landing.target)
-        elif run.replacement is not None:
-            if translation_of(ownership, a, b) != run.replacement:
-                raise ClientError("destination_changed")
-            x, y = run.replacement
-            landing = replace_pair(ownership, a, b, x, y, text, evidence)
-            target = landing.target
-            length = len(target) - len(ownership.target) + (y - x)
-        else:
-            base = _landing_base(ownership)
-            landed = land_over(base, run.mark, run.source, a, b, text, evidence)
-            if landed is None:
-                if p["source"] != run.source or run.rescoped:
-                    return None
-                # A partly edited destination cannot be pieced back together
-                # by matching the number of lines in a model reply.
-                current = plan(self._edits.ownership)
-                if _within(current.pending, run.source, a, b) or any(x < b and a < y for x, y in current.unresolved):
-                    raise ClientError("destination_changed")
+            if p["source"] != run.source or run.rescoped:
                 return None
-            landing, over = landed.document, landed.over
-            live_a, live_b = landed.source
-            target = landing.target
-            if over:  # the source changed since this translation was written
-                x, y = over
-                length = len(target) - len(base.target) + (y - x)
-            else:
-                x = landed.at
-                y, length = x + len(ownership.target) - len(base.target), len(target) - len(base.target)
+            current = plan(ownership)
+            if _within(current.pending, run.source, a, b) or any(x < b and a < y for x, y in current.unresolved):
+                raise ClientError("destination_changed")
+            return None
+        landing = landed.document
+        target = landing.target
+        if run.staged is not None:
+            if landing.info["pending"]:
+                run.staged = landing
+                return run.target, a, b
+            x, y = 0, len(ownership.target)
+        else:
+            x, y = landed.over or (landed.at, landed.at + len(ownership.target) - len(base.target))
+            if run.replace_revision is not None:
+                run.scope = [landed.source]
+        length = len(target) - len(ownership.target) + (y - x)
+        if run.replace_revision is not None:
+            # Qt refreshes controls synchronously inside the commit.
+            run.replace_revision = landing.revision
         if not self.host.apply_target_edits(
             landing, [("target", x, y, length)], join=None if changed else run.undo_serial,
         ):
@@ -948,7 +960,7 @@ class TranslationRunner:
             for record in run.staged_refs:
                 self._record_prompt_references(record)
             run.staged_refs.clear()
-        return target, live_a, live_b
+        return target, *landed.source
 
     @staticmethod
     def _unit_span(run: Translation, doc: DocumentText, unit: dict) -> tuple[int, int]:
@@ -967,9 +979,7 @@ class TranslationRunner:
         if run.generation != self.translate_generation:
             raise ClientError(ERROR_CANCELLED)
         p = self._edits.payload
-        if p["direction"] != run.direction or (
-            (run.replacement is not None or run.segment is not None) and p["source"] != run.source
-        ):
+        if p["direction"] != run.direction:
             raise ClientError(ERROR_CANCELLED)
         if event == "start":
             run.count = run.done + item["remaining"]
@@ -983,7 +993,7 @@ class TranslationRunner:
             run.units[item["start"]] = item
             if (
                 run.segment is None
-                and run.replacement is None
+                and run.replace_revision is None
                 and (p["source"] != run.source or run.rescoped)
             ):
                 a, b = self._unit_span(run, doc, item)
@@ -1007,7 +1017,7 @@ class TranslationRunner:
                     x, y, prefix, suffix = spot
                     # A landing spot carries the unit's indentation already, and
                     # says itself whether the seam takes a space.
-                    if run.replacement is None:
+                    if run.staged is None:
                         indent, text = "", text.removeprefix(" ")
                     else:
                         indent = doc.source[unit["start"] : unit["core_start"]]
@@ -1031,8 +1041,6 @@ class TranslationRunner:
                 if run.undo_serial is not None:
                     run.serials.add(run.undo_serial)
                 run.target = target
-                if run.staged is None:
-                    run.replacement = None
             run.revision = self._edits.document_revision
             run.units.pop(item["start"])
             run.done += 1
@@ -1119,7 +1127,7 @@ class TranslationRunner:
                     if not req_landed:
                         raise ClientError("document_no_progress")
                     continue
-                if run.segment is not None or run.retranslate:
+                if run.segment is not None or run.replace_revision is not None:
                     break
                 await self._wait_for_composition()
                 if run.generation != self.translate_generation:
@@ -1141,7 +1149,7 @@ class TranslationRunner:
                 self.host.report_status(strings.MANUSCRIPT_EDIT_REJECTED)
                 return
             if exc.code == "destination_changed" or (
-                run.segment is None and run.replacement is None and asked(self._edits.ownership, run.mark)
+                run.segment is None and run.replace_revision is None and asked(self._edits.ownership, run.mark)
             ):
                 self.translate_task = None
                 self._stop_changed()
@@ -1185,12 +1193,13 @@ class TranslationRunner:
             return
         planned = plan(self._edits.ownership, split=bool(self._edits.payload.get("format_envelope")))
         notices = planned.notices
-        pairs = self._edits.current_pairs()
-        mismatched = sum(p.status == STATUS_NEEDS_MANUAL_SPLIT for p in pairs)
+        if run.segment is not None and run.replace_revision is not None and run.done:
+            self.host.report_status(strings.MANUSCRIPT_RETRANSLATED + _note(notices))
+            return
         live_source = self._edits.payload["source"]
         left = (
             [(slot.start, slot.end) for slot in planned.pending]
-            if run.segment is None and run.replacement is None
+            if run.segment is None and run.replace_revision is None
             else [part for a, b in run.scope for part in _within(planned.pending, live_source, a, b)]
         )
         if left:
@@ -1203,9 +1212,7 @@ class TranslationRunner:
             self.host.report_status(_note(notices))
             self._translation_ui()
         else:
-            self._report_complete(mismatched, notices)
-            if run.retranslate and run.segment is not None and not mismatched:
-                self.host.report_status(strings.MANUSCRIPT_RETRANSLATED + _note(notices))
+            self._report_complete(sum(p.status == STATUS_NEEDS_MANUAL_SPLIT for p in self._edits.current_pairs()), notices)
         if run.tm_reused and not blank(live_source):
             started = self._start_structure_check(restart=True)
             summary = self._record_tm_summary(
@@ -1215,7 +1222,7 @@ class TranslationRunner:
                 terms_rev=run.tm_revision,
                 game_ver=run.tm_game_version,
                 l1_started=started,
-                pairs=pairs,
+                pairs=self._edits.current_pairs(),
             )
             self.host.report_status(summary + _note(notices))
             if started:
@@ -1264,7 +1271,7 @@ class TranslationRunner:
         self.translate_task = None
         show = getattr(self.host, "show_translation_preview", None) or (lambda _draft: None)
         payload = self._edits.payload
-        if run.segment is not None or run.replacement is not None:
+        if run.segment is not None or run.replace_revision is not None:
             invalidated = not self.translation_basis_unchanged(run)
         else:
             invalidated = payload["direction"] != run.direction
@@ -1283,7 +1290,7 @@ class TranslationRunner:
         if run.staged and run.done:
             text = f"{reason} 原译文已保留，已译好 {run.done}/{run.count} 段。继续时只翻译剩余部分。".strip()
         elif state == "failed" and segment and not run.done:
-            template = (strings.MANUSCRIPT_RETRANSLATE_FAILED if run.retranslate
+            template = (strings.MANUSCRIPT_RETRANSLATE_FAILED if run.replace_revision is not None
                         else strings.MANUSCRIPT_TRANSLATE_SEGMENT_EMPTY_FAILED)
             text = template.format(reason=reason)
         elif state == "failed" and not run.count:

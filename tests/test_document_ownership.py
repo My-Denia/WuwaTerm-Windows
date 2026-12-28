@@ -5,9 +5,10 @@ from pathlib import Path
 
 import pytest
 
-from wuwaterm_client.document.edit_store import _splices
+from wuwaterm_client import manuscript, semantic_session
+from wuwaterm_client.document.edit_store import DocumentEditStore, _splices
 from wuwaterm_client.document.ownership import (
-    Document, edit, land, land_over, mark, plan, realign, replace_pair,
+    Document, edit, land, land_over, mark, plan, realign,
     translation_of, untranslated)
 from wuwaterm_client.document.state import decode, encode
 
@@ -77,11 +78,13 @@ def played(case):
         elif op == "replace":
             d = replaced(d, e["side"], e["start"], e["end"], e["text"], hand=bool(e.get("hand")))
         elif op == "replace_pair":
+            a, b, dest = e["a"], e["b"], (e["x"], e["y"])
             if e.get("refused"):
                 with pytest.raises(ValueError, match="invalid manuscript"):
-                    replace_pair(d, e["a"], e["b"], e["x"], e["y"], e["text"])
+                    mark(plan(d), 1, [(a, b)], over=dest)
                 continue
-            d = replace_pair(d, e["a"], e["b"], e["x"], e["y"], e["text"], human=e.get("human", False))
+            sent = mark(plan(d), 1, [(a, b)], over=dest)
+            d = land_over(sent, 1, d.source, a, b, e["text"], human=e.get("human", False)).document
         elif op == "realign":
             d = realign(d, e["alignments"], action=e.get("action", "align"))
         else:
@@ -185,3 +188,23 @@ def test_bulk_replace_uses_already_edited_suffix_and_rejects_stale_ranges(side):
     # A changed gap invalidates the entire list, even after a valid last edit.
     stale = after.replace("😀", "!")
     assert _splices(side, before, stale, edits) == _splices(side, before, stale, None)
+
+
+def test_two_memory_writes_in_reverse_order_leave_the_middle_review_live_across_undo() -> None:
+    source, target = "甲\n乙\n甲", "A\nKeep\nA"
+    doc = Document.reopen(source, target, [
+        {"source": {"start": s, "end": s + 1}, "target": {"start": a, "end": b}}
+        for s, a, b in [(0, 7, 8), (2, 2, 6), (4, 0, 1)]
+    ])
+    session = semantic_session.Session()
+    store = DocumentEditStore(session, editor_state_provider=dict, on_direction_changed=lambda: False)
+    store.open_document(dict(manuscript.empty_workfile(), source=source, target=target, direction="en"), doc)
+    session.results.append(semantic_session.SegmentResult("乙", "Keep", (2, 3), (2, 6), None))
+    new, edits = doc.reuse([([0, 1], [7, 8], "last"), ([4, 5], [0, 1], "🌙first")])
+    assert store.apply_edit(dict(store.draft_snapshot(), target=new.target), edits=edits, landing=new).committed
+    for undo, expected in [(None, "🌙first\nKeep\nlast"), (True, target), (False, new.target)]:
+        if undo is not None:
+            assert store.step_history(undo=undo)
+        assert store.payload["target"] == store.ownership.target == expected
+        assert session.results[0].current(source, expected)
+        assert [u["id"] for u in store.memory_units()] == [u["id"] for u in doc.query("memory")]

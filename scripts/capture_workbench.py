@@ -67,7 +67,7 @@ import keyring
 from keyring.backend import KeyringBackend
 from PySide6.QtCore import QItemSelectionModel
 from PySide6.QtGui import QFont, QFontDatabase, QRawFont
-from PySide6.QtWidgets import QApplication, QPlainTextEdit
+from PySide6.QtWidgets import QApplication, QFileDialog, QPlainTextEdit
 
 from wuwaterm_client import semantic, strings, theme
 from wuwaterm_client import structured_formats as sf
@@ -75,7 +75,7 @@ from wuwaterm_client.api import CAPABILITY_INSPECT, ApiClient
 from wuwaterm_client.config import ClientConfig
 from wuwaterm_client.credentials import store_token
 from wuwaterm_client.errors import ERROR_OFFLINE, ClientError
-from wuwaterm_client.manuscript import empty_workfile, save_workfile
+from wuwaterm_client.manuscript import empty_workfile
 from wuwaterm_client.ui.pairing import PairingDialog
 from wuwaterm_client.ui import main_window as main_window_module
 from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, TRACK_SEMANTIC, TRACK_TERMS
@@ -1039,8 +1039,9 @@ def _states(semantic: bool):
         view._refresh_derived()
         view._show_track(TRACK_TERMS)
         path = Path(os.environ["APPDATA"]) / "saved-reopen.json"
-        save_workfile(path, view._payload)
-        view._controller.edits.mark_saved()
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(path), "")):
+            if not view.save_document():
+                raise AssertionError("could not save the reviewed manuscript")
         if not view.open_path(path):
             raise AssertionError("the written workfile did not open again")
         QApplication.processEvents()
@@ -1055,11 +1056,9 @@ def _states(semantic: bool):
         view._refresh_derived()
         view._show_track(TRACK_TERMS)
         # Both segments settled and marked finished: the bar says 已标记完成 2 段.
-        from wuwaterm_client import segment_records as _sr
-        parts = _sr.parts_of(view._payload)
         for index in (0, 1):
-            parts = _sr.set_finished(parts, index, True)
-        view._put_parts(parts)
+            if not view._controller.edits.set_finished(index, True).committed:
+                raise AssertionError(f"could not finish segment {index}")
         view._refresh_derived()
         QApplication.processEvents()
         # Replace the second place only: that segment goes back to pending, so the
@@ -1094,7 +1093,7 @@ def _states(semantic: bool):
         window = quota()
         view = window.manuscript_view
         view._show_track(TRACK_SEGMENTS)
-        pairs = view._current_pairs()
+        pairs = view._controller.edits.current_pairs()
         view.target_edit.setFocus()
         view.target_edit.set_raw_cursor_offset(pairs[min(2, len(pairs) - 1)].target.core_start + 4)
         view._caret_side = "target"

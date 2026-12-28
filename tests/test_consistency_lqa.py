@@ -33,7 +33,7 @@ def _controller(source: str, target: str, direction: str = "en", *, rows=None, p
         assert len(ids) == len(protected)
         doc = doc.change("approve", ids=ids, direction="zh-en" if direction == "en" else "en-zh")
     ctrl.edits.open_document(payload, doc)
-    ctrl.reviews.reset_known_texts(payload)
+    ctrl.reviews.restore_semantic()
     return ctrl
 
 

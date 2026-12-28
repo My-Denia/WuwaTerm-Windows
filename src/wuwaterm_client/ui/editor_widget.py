@@ -15,15 +15,19 @@ import bisect
 import os
 import re
 from collections.abc import Sequence
+from operator import itemgetter
 from uuid import uuid4
 
 from PySide6.QtCore import QEvent, QMimeData, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QKeySequence, QPalette, QTextCursor, QTextDocument
 from PySide6.QtWidgets import QPlainTextEdit, QTextEdit, QWidget
 
+from ..document.ownership import review_positions
+from ..document_edits import compute_minimal_splice
+
 _CUT_MIME = "application/x-wuwaterm-cut"
-_ASTRAL = re.compile("[\U00010000-\U0010FFFF]")
-_NEEDS_DISPLAY_MAP = re.compile("[\r\xa0\u2028\u2029]")
+_PAIRS = re.compile(r"\r\n|[\U00010000-\U0010FFFF]")
+_RAW, _QT = itemgetter(0), itemgetter(1)
 # U+FEFF (dropped) and the Unicode noncharacters: U+FDD0-U+FDEF, and U+xFFFE /
 # U+xFFFF of every plane. They look ordinary, so the fast path used to pass them
 # and ``set_raw_text`` then refused the text (measured: U+FEFF is dropped,
@@ -37,7 +41,7 @@ _QT_REWRITES = (
     )
 )
 # Characters that Qt's QTextDocument never strips, alters or splits beyond
-# what _display_map accounts for: everything except C0/C1 controls (other than
+# what _display accounts for: everything except C0/C1 controls (other than
 # \t, \n, \r), NBSP, Unicode line/paragraph separators, surrogates, specials
 # and the characters listed above.
 _FAST_SAFE_CHARS = re.compile(
@@ -47,73 +51,25 @@ _FAST_SAFE_CHARS = re.compile(
 )
 
 
-def _display_map(raw: str) -> tuple[str, Sequence[int]]:
-    """Qt plain text and the corresponding raw offset at each boundary.
+def _display(text: str) -> str:
+    """QTextDocument.toPlainText() normalisations, preserving the original elsewhere."""
+    return (text.replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ")
+            .replace("\u2028", "\n").replace("\u2029", "\n"))
 
-    A text Qt shows unchanged maps to itself, and that map is the identity: a
-    ``range`` answers indexing, ``bisect``, ``in`` and ``.index()`` like the list
-    this used to build, without holding an integer per character of a document.
+
+def _width(text: str) -> int:
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _jumps(text: str, raw: int = 0, qt: int = 0):
+    """Raw and Qt offsets *after* each change in their difference.
+
+    A CRLF takes two raw scalars and one Qt unit. An astral character
+    takes one raw scalar and two Qt units. All other positions run 1:1.
     """
-    if not raw or _NEEDS_DISPLAY_MAP.search(raw) is None:
-        return raw, range(len(raw) + 1)
-    out: list[str] = []
-    bounds = [0]
-    i = 0
-    while i < len(raw):
-        c = raw[i]
-        if c == "\r":
-            i += 2 if i + 1 < len(raw) and raw[i + 1] == "\n" else 1
-            out.append("\n")
-        else:
-            i += 1
-            out.append(" " if c == "\xa0" else "\n" if c in "\u2028\u2029" else c)
-        bounds.append(i)
-    return "".join(out), bounds
-
-
-def _scalar_at(astral: list[int], position: int) -> int:
-    # The i-th astral scalar starts at UTF-16 position astral[i] + i.
-    lo, hi = 0, len(astral)
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if astral[mid] + mid < position:
-            lo = mid + 1
-        else:
-            hi = mid
-    return position - lo
-
-
-def _boundary(astral: list[int], position: int, length: int) -> int | None:
-    index = _scalar_at(astral, position)
-    if 0 <= index <= length and index + bisect.bisect_left(astral, index) == position:
-        return index
-    return None
-
-
-def _is_safe_bmp(text: str) -> bool:
-    """Ordinary BMP text: identity-mapped by Qt (UTF-16 == scalar == raw)."""
-    return not text or (
-        _NEEDS_DISPLAY_MAP.search(text) is None
-        and _FAST_SAFE_CHARS.match(text) is not None
-        and _ASTRAL.search(text) is None
-    )
-
-
-def _astral_indexes(text: str) -> list[int]:
-    """Scalar indexes of the characters UTF-16 stores as two units."""
-    return [match.start() for match in _ASTRAL.finditer(text)]
-
-
-def _splice_raw(prefix: str, inserted: str, suffix: str) -> str:
-    """Join ``prefix + inserted + suffix`` without collapsing adjacent CR and LF."""
-    if inserted:
-        if prefix.endswith("\r") and inserted.startswith("\n"):
-            inserted = "\n" + inserted
-        if inserted.endswith("\r") and suffix.startswith("\n"):
-            inserted = inserted + "\n"
-    elif prefix.endswith("\r") and suffix.startswith("\n"):
-        inserted = "\n"
-    return prefix + inserted + suffix
+    for match in _PAIRS.finditer(text):
+        qt += -1 if match[0] == "\r\n" else 1
+        yield raw + match.end(), qt + match.end()
 
 
 def top_position(edit: QPlainTextEdit) -> int | None:
@@ -175,9 +131,7 @@ class LosslessEditor(QPlainTextEdit):
         self._lookup_label = lookup_label
         self._lookup_options = tuple(lookup_options)
         self._raw = ""
-        self._shown = ""
-        self._bounds: Sequence[int] = range(1)
-        self._safe_bmp = True
+        self._points: list[tuple[int, int]] = []
         self._setting = False
         self._pending: str | None = None
         self._pending_range: tuple[int, int] | None = None
@@ -235,7 +189,7 @@ class LosslessEditor(QPlainTextEdit):
         """Check whether Qt represents ``raw`` losslessly without building a widget."""
         if not raw or _FAST_SAFE_CHARS.match(raw) is not None:
             return True
-        shown, _ = _display_map(raw)
+        shown = _display(raw)
         doc = self._probe_doc
         if doc is None:
             doc = QTextDocument(self)
@@ -246,30 +200,57 @@ class LosslessEditor(QPlainTextEdit):
         doc.clear()
         return ok
 
-    def set_raw_text(self, raw: str, *, keep_view: bool = False) -> None:
+    def set_raw_text(self, raw: str, *, keep_view: bool = False, changes=()) -> None:
         """Show ``raw``. ``keep_view`` is for an edit of the open document: only
         what differs is replaced, so the reading position and the caret stay."""
-        shown, bounds = _display_map(raw)
+        # Refreshing the other side must not reinsert a selection Qt has
+        # temporarily removed for input-method composition.
+        if keep_view and raw == self._raw:
+            return
+        shown = _display(raw)
         self._setting = True
         try:
-            if keep_view:
+            mapped = None
+            if keep_view and changes and not self._ime_active:
+                # One document mutation, even when hundreds of passages change.
+                # Preserve the actual occurrence at each end of the selection.
+                cursor = self.textCursor()
+                anchor, head = map(self.raw_offset_at_position, (cursor.anchor(), cursor.position()))
+                top = self.raw_offset_at_top()
+                mapped = review_positions(changes, [(min(anchor, head), max(anchor, head)), (top, top)])
+                a, b = changes[0][0], changes[-1][1]
+                cursor.setPosition(self.position_of_raw_offset(a))
+                cursor.setPosition(self.position_of_raw_offset(b), QTextCursor.MoveMode.KeepAnchor)
+                cursor.insertText(_display(raw[a:b + len(raw) - len(self._raw)]))
+            elif keep_view:
                 self._replace_changed(shown)
-            if not keep_view or self.toPlainText() != shown:  # Qt drops a U+FEFF that starts an inserted piece
+            # Qt drops a U+FEFF that starts an inserted piece.
+            if not keep_view or self.toPlainText() != shown:
                 super().setPlainText(raw)
-            if self.toPlainText() != shown:
-                raise ValueError("text cannot be represented by Qt")
-            self._raw, self._shown, self._bounds = raw, shown, bounds
-            self._safe_bmp = isinstance(bounds, range) and _is_safe_bmp(raw)
+                if self.toPlainText() != shown:
+                    raise ValueError("text cannot be represented by Qt")
+            self._raw = raw
+            self._points = list(_jumps(raw))
+            if mapped:
+                (start, end, _), (top, _, _) = mapped
+                if anchor == head:
+                    start = end
+                elif anchor > head:
+                    start, end = end, start
+                cursor.setPosition(self.position_of_raw_offset(start))
+                cursor.setPosition(self.position_of_raw_offset(end), QTextCursor.MoveMode.KeepAnchor)
+                self.setTextCursor(cursor)
+                self.scroll_to_raw_offset(top)
         finally:
             self._setting = False
 
     def _replace_changed(self, shown: str) -> None:
-        old = self.toPlainText()
-        if old == shown:
+        old = self.toPlainText() if self._ime_active else _display(self._raw)
+        change = compute_minimal_splice(old, shown)
+        if change is None:
             return
-        start = len(os.path.commonprefix((old, shown)))
-        limit = min(len(old), len(shown)) - start
-        kept = min(limit, len(os.path.commonprefix((old[::-1], shown[::-1]))))
+        start, end, _ = change
+        kept = len(old) - end
         line, added = old.rfind("\n", 0, start) + 1, len(shown) - len(old)
         if added > 0 and shown[line + added - 1] == "\n" and shown.startswith(old[line:], line + added):
             # Whole lines went in. Splice them ahead of the line break before this one, so
@@ -280,10 +261,10 @@ class LosslessEditor(QPlainTextEdit):
         top.setPosition(top_position(self) or 0)
         top.setKeepPositionOnInsert(True)
         cursor = QTextCursor(self.document())
-        astral = self._astral() if old == self._shown else _astral_indexes(old)
-        cursor.setPosition(start + bisect.bisect_left(astral, start))
+        left = _width(old[:start])
+        cursor.setPosition(left)
         end = len(old) - kept
-        cursor.setPosition(end + bisect.bisect_left(astral, end), QTextCursor.MoveMode.KeepAnchor)
+        cursor.setPosition(left + _width(old[start:end]), QTextCursor.MoveMode.KeepAnchor)
         cursor.insertText(shown[start:len(shown) - kept])
         scroll_to_position(self, top.position())
 
@@ -323,34 +304,36 @@ class LosslessEditor(QPlainTextEdit):
         super().focusInEvent(event)
 
     def raw_cursor_offset(self) -> int:
-        index = self._boundary_at(self.textCursor().position())
-        return self._bounds[index] if index is not None else 0
-
-    # -- positions for scroll sync and navigation (cheap on long texts) ------
-    def _astral(self) -> list[int]:
-        cached = getattr(self, "_astral_cache", None)
-        if cached is None or cached[0] is not self._shown:
-            cached = (self._shown, _astral_indexes(self._shown))
-            self._astral_cache = cached
-        return cached[1]
-
-    def _scalar_index_at(self, position: int) -> int:
-        return max(0, min(len(self._shown), _scalar_at(self._astral(), position)))
+        return self.raw_offset_at_position(self.textCursor().position())
 
     def _boundary_at(self, position: int) -> int | None:
-        return _boundary(self._astral(), position, len(self._shown))
+        """A UTF-16 cursor inside a surrogate pair is not a raw boundary."""
+        points = self._points
+        i = bisect.bisect_right(points, position, key=_QT)
+        a, b = points[i - 1] if i else (0, 0)
+        raw = position + a - b
+        if i < len(points) and raw == points[i][0]:
+            return None
+        return raw if 0 <= raw <= len(self._raw) else None
 
-    def _position_of(self, index: int) -> int:
-        index = max(0, min(index, len(self._shown)))
-        astral = self._astral()
-        return index + (bisect.bisect_left(astral, index) if astral else 0)
+    def _position_of(self, raw: int) -> int:
+        i = bisect.bisect_right(self._points, raw, key=_RAW)
+        a, b = self._points[i - 1] if i else (0, 0)
+        return raw + b - a
 
     def raw_offset_at_position(self, position: int) -> int:
-        return self._bounds[self._scalar_index_at(position)]
+        raw = self._boundary_at(position)
+        if raw is not None:
+            return raw
+        if position >= self._position_of(len(self._raw)):
+            return len(self._raw)
+        return self._boundary_at(position - 1) or 0
 
     def position_of_raw_offset(self, offset: int) -> int:
         offset = max(0, min(offset, len(self._raw)))
-        return self._position_of(max(0, bisect.bisect_right(self._bounds, offset) - 1))
+        if offset and self._raw[offset - 1:offset + 1] == "\r\n":
+            offset -= 1
+        return self._position_of(offset)
 
     def raw_offset_at_top(self) -> int | None:
         position = top_position(self)
@@ -360,10 +343,8 @@ class LosslessEditor(QPlainTextEdit):
         scroll_to_position(self, self.position_of_raw_offset(offset))
 
     def set_raw_cursor_offset(self, offset: int) -> None:
-        offset = max(0, min(offset, len(self._raw)))
-        index = max(0, bisect.bisect_right(self._bounds, offset) - 1)
         cursor = self.textCursor()
-        cursor.setPosition(self._position_of(index))
+        cursor.setPosition(self.position_of_raw_offset(offset))
         self.setTextCursor(cursor)
 
     def _finalize_pending(self) -> None:
@@ -373,7 +354,7 @@ class LosslessEditor(QPlainTextEdit):
         self._pending_view = None
         self._rejected_view = None
         if rejected is not None:
-            if self.toPlainText() != self._shown:
+            if self.toPlainText() != _display(self._raw):
                 self.set_raw_text(self._raw)
             self.restore_view_state(rejected)
 
@@ -413,7 +394,7 @@ class LosslessEditor(QPlainTextEdit):
         end = self._boundary_at(cursor.selectionEnd())
         if start is None or end is None:
             return None
-        return self._bounds[start], self._bounds[end]
+        return start, end
 
     def selected_raw_text(self) -> str:
         span = self.raw_selection()
@@ -426,7 +407,7 @@ class LosslessEditor(QPlainTextEdit):
         if start is None or end is None:
             return super().createMimeDataFromSelection()
         data = QMimeData()
-        data.setText(self._raw[self._bounds[start]:self._bounds[end]])
+        data.setText(self._raw[start:end])
         if self.transfer:
             data.setData(_CUT_MIME, self.transfer.encode("ascii"))
         return data
@@ -556,7 +537,7 @@ class LosslessEditor(QPlainTextEdit):
                 self._pending_view = None
             if not preedit and self._ime_active:
                 position = self.textCursor().position()
-                if self.toPlainText() != self._shown:
+                if self.toPlainText() != _display(self._raw):
                     self.set_raw_text(self._raw)
                     cursor = self.textCursor()
                     cursor.setPosition(min(position, self.document().characterCount() - 1))
@@ -606,144 +587,84 @@ class LosslessEditor(QPlainTextEdit):
         cur.setPosition(position + added, QTextCursor.MoveMode.KeepAnchor)
         return cur.selectedText().replace("\u2029", "\n")
 
+    def _commit(self, start: int, end: int, inserted: str) -> None:
+        old = self._raw
+        # Two independently displayed breaks must not become one CRLF at
+        # the join. An existing CR can now be the first half of a new pair.
+        scan = start
+        if start and old[start - 1] == "\r" and (inserted or old[end:end + 1]).startswith("\n"):
+            scan -= 1
+            inserted = "\n" + inserted
+        if inserted.endswith("\r") and old[end:end + 1] == "\n":
+            inserted += "\n"
+        first = bisect.bisect_right(self._points, scan, key=_RAW)
+        last = bisect.bisect_right(self._points, end, key=_RAW)
+        delta = start + len(inserted) - end
+        shift = self.document().characterCount() - 1 - self._position_of(len(old))
+        changed = list(_jumps(old[scan:start] + inserted, scan, self._position_of(scan)))
+        if delta or shift:
+            changed.extend((a + delta, b + shift) for a, b in self._points[last:])
+            last = len(self._points)
+        self._points[first:last] = changed
+        self._raw = old[:start] + inserted + old[end:]
+        self.last_edit = (start, end, len(inserted))
+        self.last_edit_view = self._pending_view
+        self._pending = self._pending_range = None
+        self.rawChanged.emit()
+
     def _content_changed(self, position: int, removed: int, added: int) -> None:
         if self._setting or self._ignore_ime_changes:
             return
-        old = self._shown
-        if self._safe_bmp and 0 <= position <= position + removed <= len(old):
-            doc_len = self.document().characterCount() - 1
-            if doc_len == len(old) - removed + added:
-                pending, prange = self._pending, self._pending_range
-                if pending is not None and prange is not None:
-                    p_start, p_end = prange
-                    if (
-                        position == p_start
-                        and removed == p_end - p_start
-                        and added == len(pending)
-                        and _is_safe_bmp(pending)
-                        and self._slice_document(position, added) == pending
-                    ):
-                        raw = old[:p_start] + pending + old[p_end:]
-                        self.last_edit = (p_start, p_end, added)
-                        self.last_edit_view = self._pending_view
-                        self._raw = self._shown = raw
-                        self._bounds = range(len(raw) + 1)
-                        self._pending = None
-                        self._pending_range = None
-                        self.rawChanged.emit()
-                        return
-                    if pending in ("\x08", "\x7f") and added == 0 and removed > 0:
-                        raw = old[:position] + old[position + removed :]
-                        self.last_edit = (position, position + removed, 0)
-                        self.last_edit_view = self._pending_view
-                        self._raw = self._shown = raw
-                        self._bounds = range(len(raw) + 1)
-                        self._pending = None
-                        self._pending_range = None
-                        self.rawChanged.emit()
-                        return
-                elif pending is None and added <= 4096:
-                    if removed == 0 and added == 0:
-                        return
-                    actual = self._slice_document(position, added)
-                    if actual == old[position : position + removed]:
-                        return
-                    if _is_safe_bmp(actual):
-                        raw = old[:position] + actual + old[position + removed :]
-                        self.last_edit = (position, position + removed, added)
-                        self.last_edit_view = self._pending_view
-                        self._raw = self._shown = raw
-                        self._bounds = range(len(raw) + 1)
-                        self.rawChanged.emit()
-                        return
-        new = self.toPlainText()
+        old = self._raw
+        a = self._boundary_at(position)
+        b = self._boundary_at(position + removed)
+        local = (a is not None and b is not None
+                 and self.document().characterCount() - 1 == self._position_of(len(old)) - removed + added)
+        if local:
+            actual = _display(self._slice_document(position, added))
+        else:
+            # An IME can remove the selection during preedit, before its
+            # commit signal. Accept only the recorded replacement in that case.
+            a, b = 0, len(old)
+            actual = self.toPlainText()
         if self._pending is not None and self._pending_range is not None:
-            left = self._boundary_at(self._pending_range[0])
-            right = self._boundary_at(self._pending_range[1])
-            inserted_shown, _ = _display_map(self._pending)
-            preliminary = old == new and (
-                position > self._pending_range[1] or position + removed < self._pending_range[0]
-            )
-            if (
-                not preliminary
-                and left is not None
-                and right is not None
-                and old[:left] + inserted_shown + old[right:] == new
-            ):
-                raw_left, raw_right = self._bounds[left], self._bounds[right]
-                raw = _splice_raw(self._raw[:raw_left], self._pending, self._raw[raw_right:])
-                shown, bounds = _display_map(raw)
-                if shown == new:
-                    self.last_edit = (raw_left, raw_right, len(raw) - len(self._raw) + raw_right - raw_left)
-                    self.last_edit_view = self._pending_view
-                    self._raw, self._shown, self._bounds = raw, shown, bounds
-                    self._safe_bmp = isinstance(bounds, range) and _is_safe_bmp(raw)
-                    self._pending = None
-                    self._pending_range = None
-                    self.rawChanged.emit()
-                    return
-        if old == new:
+            left, right = map(self._boundary_at, self._pending_range)
+            if (left is not None and right is not None and a <= left <= right <= b
+                    and _display(old[a:left]) + _display(self._pending) + _display(old[right:b]) == actual):
+                self._commit(left, right, self._pending)
+                return
+        part = old[a:b]
+        shown = _display(part)
+        if shown == actual:
             return
-        start = self._boundary_at(position)
-        end = self._boundary_at(position + removed)
-        astral = _astral_indexes(new)
-        new_start = _boundary(astral, position, len(new))
-        new_end = _boundary(astral, position + added, len(new))
-        valid = (
-            start is not None
-            and end is not None
-            and new_start is not None
-            and new_end is not None
-            and old[:start] == new[:new_start]
-            and old[end:] == new[new_end:]
-        )
-        if valid:
-            removed_part, inserted = old[start:end], new[new_start:new_end]
-            prefix = 0
-            while prefix < min(len(removed_part), len(inserted)) and removed_part[prefix] == inserted[prefix]:
-                prefix += 1
-            suffix = 0
-            while (
-                suffix < len(removed_part) - prefix
-                and suffix < len(inserted) - prefix
-                and removed_part[-1 - suffix] == inserted[-1 - suffix]
-            ):
-                suffix += 1
-            left, right = start + prefix, end - suffix
-            ins_mid = inserted[prefix : len(inserted) - suffix if suffix else None]
-            raw = _splice_raw(self._raw[: self._bounds[left]], ins_mid, self._raw[self._bounds[right] :])
+        if local:
+            # For a direct cursor edit Qt can report an entire block.
+            # Preserve the unchanged raw edges of any normalised whitespace.
+            if not actual or shown == part:
+                self._commit(a, b, actual)
+                return
+            prefix = len(os.path.commonprefix((shown, actual)))
+            suffix = len(os.path.commonprefix((shown[::-1], actual[::-1])))
+            common = min(len(shown), len(actual))
+            # Two possible trims matter only if the repeated *raw* edges
+            # differ (e.g. a nonbreaking space next to an ordinary space).
+            def left(n):
+                return self._boundary_at(position + _width(shown[:n]))
 
-            suffix2 = 0
-            while (
-                suffix2 < min(len(removed_part), len(inserted))
-                and removed_part[-1 - suffix2] == inserted[-1 - suffix2]
-            ):
-                suffix2 += 1
-            prefix2 = 0
-            while (
-                prefix2 < len(removed_part) - suffix2
-                and prefix2 < len(inserted) - suffix2
-                and removed_part[prefix2] == inserted[prefix2]
-            ):
-                prefix2 += 1
-            left2, right2 = start + prefix2, end - suffix2
-            ins_mid2 = inserted[prefix2 : len(inserted) - suffix2 if suffix2 else None]
-            raw2 = _splice_raw(self._raw[: self._bounds[left2]], ins_mid2, self._raw[self._bounds[right2] :])
+            def right(n):
+                return self._boundary_at(position + removed - _width(shown[len(shown) - n:]))
 
-            shown, bounds = _display_map(raw)
-            if raw == raw2 and shown == new:
-                old_start, old_end = self._bounds[start], self._bounds[end]
-                self.last_edit = (old_start, old_end, len(raw) - len(self._raw) + old_end - old_start)
-                self.last_edit_view = self._pending_view
-                self._raw, self._shown, self._bounds = raw, shown, bounds
-                self._astral_cache = (shown, astral)
-                self._safe_bmp = isinstance(bounds, range) and _is_safe_bmp(raw)
-                self.rawChanged.emit()
+            tail = min(suffix, common - prefix)
+            start, end = left(prefix), right(tail)
+            if start is not None and end is not None and (
+                suffix == tail or old[left(common - suffix):start] == old[right(suffix):end]
+            ):
+                self._commit(start, end, actual[prefix:len(actual) - tail])
                 return
         saved_view = dict(self._pending_view) if self._pending_view is not None else None
         if saved_view is None:
             cur = self.textCursor()
-            doc_limit = self._position_of(len(old))
+            doc_limit = self._position_of(len(self._raw))
             cur_pos = cur.position()
             if cur_pos >= position + added:
                 restored_pos = max(0, min(cur_pos - added + removed, doc_limit))
@@ -781,32 +702,23 @@ class LosslessEditor(QPlainTextEdit):
         selection.format.setForeground(self.palette().color(QPalette.ColorRole.HighlightedText))
         super().setExtraSelections([selection])
 
-    def select_raw_span(self, span: dict | None, *, move_cursor: bool = True, pulse: bool = False) -> bool:
-        self.setExtraSelections([])
+    def matches_span(self, span: object) -> bool:
         if not isinstance(span, dict):
             return False
         start, end, value = span.get("start"), span.get("end"), span.get("text")
-        if (
-            isinstance(start, bool)
-            or not isinstance(start, int)
-            or isinstance(end, bool)
-            or not isinstance(end, int)
-            or not isinstance(value, str)
-            or start < 0
-            or end <= start
-            or end > len(self._raw)
-            or self._raw[start:end] != value
-        ):
-            return False
-        left = bisect.bisect_left(self._bounds, start)
-        right = bisect.bisect_left(self._bounds, end)
-        if self._bounds[left] != start or self._bounds[right] != end:
+        return (type(start) is int and type(end) is int and isinstance(value, str)
+                and 0 <= start < end <= len(self._raw) and self._raw[start:end] == value
+                and all(not i or self._raw[i-1:i+1] != "\r\n" for i in (start, end)))
+
+    def select_raw_span(self, span: dict | None, *, move_cursor: bool = True, pulse: bool = False) -> bool:
+        self.setExtraSelections([])
+        if not self.matches_span(span):
             return False
         cursor = self.textCursor()
-        cursor.setPosition(self._position_of(right))
+        cursor.setPosition(self._position_of(span["end"]))
         if move_cursor:
             self.setTextCursor(cursor)
-        cursor.setPosition(self._position_of(left), QTextCursor.MoveMode.KeepAnchor)
+        cursor.setPosition(self._position_of(span["start"]), QTextCursor.MoveMode.KeepAnchor)
         if move_cursor:
             self.setTextCursor(cursor)
         selection = QTextEdit.ExtraSelection()
