@@ -199,7 +199,7 @@ def _term_report(source: str, target: str, verdicts: list[str]) -> dict:
             "findings": findings, "truncated": False}
 
 
-def test_f7_steps_through_conflicts_and_checks_only_and_wraps(qapp) -> None:
+def test_f7_steps_through_conflicts_and_checks_only_and_wraps(qapp, monkeypatch) -> None:
     view = _view()
     try:
         verdicts = ["verified_constraint", "confirmed_conflict", "not_evaluated", "needs_review", "verified_constraint"]
@@ -209,8 +209,14 @@ def test_f7_steps_through_conflicts_and_checks_only_and_wraps(qapp) -> None:
         view.findings.setCurrentRow(0)
         view.source_edit.setFocus()
         QApplication.processEvents()
+        report_renders = []
+        monkeypatch.setattr(view, "_render_review_state", lambda: report_renders.append(True))
+        scroll = view.inspector_scroll
+        scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
         QTest.keyClick(view.source_edit, Qt.Key.Key_F7)
         assert view.findings.currentRow() == 1
+        assert scroll.viewport().rect().intersects(view.findings.rect().translated(
+            view.findings.mapTo(scroll.viewport(), view.findings.rect().topLeft())))
         assert view.current_finding_index() == 1
         QTest.keyClick(view.source_edit, Qt.Key.Key_F7)
         assert view.findings.currentRow() == 3
@@ -237,6 +243,7 @@ def test_f7_steps_through_conflicts_and_checks_only_and_wraps(qapp) -> None:
         QTest.keyClick(view.source_edit, Qt.Key.Key_F7)
         assert view.current_finding_index() == 3
         assert view.findings.currentRow() == 2
+        assert not report_renders
     finally:
         view.close()
 
