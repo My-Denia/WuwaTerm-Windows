@@ -23,6 +23,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePol
 
 from .. import strings
 from .. import translation_memory as tm
+from ..segmentation import SegmentPair
 from .icons import icon
 from .tm_dialog import origin_label, refusal_text
 
@@ -76,6 +77,8 @@ class ActiveSegment:
     terms_db_revision: str | None = None
     game_version: str | None = None
     confirmable: bool = True
+    # Identical text and neighbours can belong to different units.
+    occurrence: SegmentPair | None = None
 
 
 @dataclass(frozen=True)
@@ -192,12 +195,12 @@ class TranslationMemoryPanel(QFrame):
         layout.setContentsMargins(0, 8, 0, 8)
         layout.setSpacing(6)
         layout.addLayout(header)
-        layout.addWidget(self.count_label)
         self._body = QWidget(self)
         self._body.setObjectName("inspectorBody")
         body = QVBoxLayout(self._body)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(6)
+        body.addWidget(self.count_label)
         # The two writes come before the list: the confirmation is the frequent
         # action, and it is not worth scrolling past five candidates to reach.
         body.addLayout(actions)
@@ -208,15 +211,21 @@ class TranslationMemoryPanel(QFrame):
         body.addWidget(self.fill_button, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self._body)
         self.set_expanded(True)
-        self.refresh()
 
     def set_expanded(self, expanded: bool) -> None:
-        """The candidates and their notes shown, or only the title line and the count."""
+        """Read candidates when opening, using the latest caret context."""
+        if self.toggle_button.isChecked() != expanded:
+            self.toggle_button.setChecked(expanded)
+            return  # toggled calls back once with the new state
         self._body.setVisible(expanded)
         self.toggle_button.setIcon(icon("chevron-down" if expanded else "chevron-right"))
         self.toggle_button.setToolTip(strings.TM_PANEL_COLLAPSE if expanded else strings.TM_PANEL_EXPAND)
-        if self.toggle_button.isChecked() != expanded:
-            self.toggle_button.setChecked(expanded)
+        self._read_candidates()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self.is_expanded():
+            self._read_candidates()
 
     def is_expanded(self) -> bool:
         return self.toggle_button.isChecked()
@@ -239,18 +248,6 @@ class TranslationMemoryPanel(QFrame):
     def summary(self) -> ReuseSummary | None:
         return self._summary
 
-    def hit_texts(self) -> list[str]:
-        """The visible text of every listed candidate, in order (for tests and accessibility)."""
-        out = []
-        for index in range(self._hits_layout.count()):
-            widget = self._hits_layout.itemAt(index).widget()
-            if widget is not None and widget.objectName() == "tmMatch":
-                out.append("\n".join(label.text() for label in widget.findChildren(QLabel)))
-        return out
-
-    def match_at(self, index: int) -> tm.TmMatch | None:
-        return self._matches[index] if 0 <= index < len(self._matches) else None
-
     def set_context(self, active: ActiveSegment | None) -> None:
         """The segment the matches are read for, or None when there is none."""
         self._active = active
@@ -263,16 +260,22 @@ class TranslationMemoryPanel(QFrame):
         confirmation, a refusal) belongs to the moment it was shown, and the
         workbench sets it again after a refresh when it still applies.
         """
-        self._matches = []
         self.clear_reuse()
+        self._read_candidates()
+
+    def _read_candidates(self) -> None:
+        self._matches = []
         self._clear_hits()
+        if not self._body.isVisibleTo(self.window()):
+            return
         memory = self._memory
         if memory is None:
             self.count_label.setText("")
             self._set_notice(strings.TM_PANEL_NO_MEMORY)
             self._set_actions_enabled(False, False)
             return
-        self.count_label.setText(strings.TM_PANEL_COUNT.format(n=len(memory) if memory.usable else 0))
+        total = strings.TM_PANEL_COUNT.format(n=len(memory) if memory.usable else 0)
+        self.count_label.setText(total)
         if not memory.usable:
             self._set_notice(strings.TM_PANEL_UNUSABLE.format(reason=refusal_text(memory.error)))
             self._set_actions_enabled(False, False)
@@ -321,11 +324,11 @@ class TranslationMemoryPanel(QFrame):
             )
             return
         self.count_label.setText(
-            strings.TM_PANEL_COUNT.format(n=len(memory))
+            total
             + " · " + strings.TM_PANEL_MATCH_COUNT.format(n=len(self._matches)))
         self._set_notice("")
-        for index, match in enumerate(self._matches):
-            self._hits_layout.addWidget(self._match_card(match, index))
+        for match in self._matches:
+            self._hits_layout.addWidget(self._match_card(match))
 
     def show_notice(self, text: str) -> None:
         """One line about what just happened (a confirmation, a refusal)."""
@@ -369,7 +372,7 @@ class TranslationMemoryPanel(QFrame):
                 widget.setParent(None)
                 widget.deleteLater()
 
-    def _match_card(self, match: tm.TmMatch, index: int) -> QFrame:
+    def _match_card(self, match: tm.TmMatch) -> QFrame:
         entry = match.entry
         card = QFrame(self._hits_host)
         card.setObjectName("tmMatch")
@@ -408,7 +411,7 @@ class TranslationMemoryPanel(QFrame):
         apply_button.setObjectName("secondaryButton")
         apply_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         apply_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        apply_button.clicked.connect(lambda _checked=False, position=index: self.apply_at(position))
+        apply_button.clicked.connect(lambda: self.apply_requested.emit(match))
         # The provenance and the button on one row: three wrapped lines of a
         # candidate and then its button made the inspector a scrolling list.
         footer = QHBoxLayout()
@@ -420,9 +423,3 @@ class TranslationMemoryPanel(QFrame):
         for label in card.findChildren(QLabel):
             label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         return card
-
-    def apply_at(self, index: int) -> None:
-        """The person chose one candidate: ask the workbench to write it."""
-        match = self.match_at(index)
-        if match is not None:
-            self.apply_requested.emit(match)

@@ -1002,9 +1002,7 @@ class MainWindow(QMainWindow):
         parts = [strings.STATUS_BAR_CHARS.format(source=f"{summary['source_chars']:,}",
                                                  target=f"{summary['target_chars']:,}")]
         segments = summary["segments"]
-        if segments is None:
-            parts.append(strings.STATUS_BAR_SEGMENTS_PENDING)
-        elif summary["current_segment"] is not None and segments:
+        if summary["current_segment"] is not None and segments:
             parts.append(strings.STATUS_BAR_SEGMENT_AT.format(current=summary["current_segment"], count=segments))
         else:
             parts.append(strings.STATUS_BAR_SEGMENTS.format(count=segments))
