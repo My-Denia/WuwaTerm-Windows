@@ -30,7 +30,6 @@ from ..document.ownership import (
     mark,
     plan,
     translation_of,
-    untranslated,
 )
 from ..errors import ERROR_CANCELLED, ERROR_CORE_DISCONNECTED, ERROR_LLM_UNAVAILABLE, ClientError
 from ..termbase import match_termbase as _match_termbase
@@ -225,7 +224,7 @@ class TranslationRunner:
         payload = self._edits.payload
         if blank(payload["source"]) or blank(payload["target"]):
             return False
-        return untranslated(self._edits.ownership)
+        return self._edits.ownership.resumable
 
     def withdraw_translation_offer(self) -> str | None:
         if self.translate_state in TRANSLATION_RESUMABLE and self.resumable() is None:
@@ -345,7 +344,7 @@ class TranslationRunner:
 
     def _prefill_from_translation_memory(self, terms_rev: str, game_ver: str | None) -> tuple[bool, int]:
         memory = self.translation_memory
-        if memory is None or not memory.usable or not plan(self._edits.ownership).pending:
+        if memory is None or not memory.usable or not self._edits.ownership.resumable:
             return False, 0
         try:
             _, matches = self.memory_offers(terms_rev, game_ver)
@@ -413,7 +412,7 @@ class TranslationRunner:
             return False
         if not self.client_configured():
             return False
-        if not (blank(self._edits.payload["target"]) or untranslated(self._edits.ownership)):
+        if not (blank(self._edits.payload["target"]) or self._edits.ownership.resumable):
             return False
         return self.resumable() is None
 
@@ -593,18 +592,19 @@ class TranslationRunner:
         """Translate source ``[start, end)`` again, over exactly its own translation."""
         payload = self._edits.payload
         source, target = payload["source"], payload["target"]
-        planned = plan(self._edits.ownership)
+        shown = self._edits.ownership
+        planned = plan(shown)
         staged = None
         replacement, scope = None, [(start, end)]
         if segment is None and (start, end) == (0, len(source)):
-            staged = planned.document.change("replace_target", target="", units=[], texts=(source, ""))
+            staged = shown.change("replace_target", target="", units=[], texts=(source, ""))
             if not staged.info["pending"]:
                 self.host.report_status("没有需要重译的内容。")
                 return
             replacement = (0, len(target))
         else:
             segment = start
-            replacement = translation_of(planned.document, start, end)
+            replacement = translation_of(shown, start, end)
             if replacement is None:
                 self.host.report_status(strings.MANUSCRIPT_TRANSLATE_WHOLE_PARAGRAPHS)
                 return
@@ -615,8 +615,8 @@ class TranslationRunner:
                     return
         if replacement is not None:
             x, y = replacement
-            touched = planned.document.query("protection", range=(x, y))
-            needs_ask = touched > 0 or planned.document.query("edited", source=(start, end), target=(x, y))
+            touched = shown.query("protection", range=(x, y))
+            needs_ask = touched > 0 or shown.query("edited", source=(start, end), target=(x, y))
             if needs_ask:
                 snap_rev = self._edits.document_revision
                 confirm = getattr(self.host, "confirm_retranslate_protected", None)
@@ -626,7 +626,7 @@ class TranslationRunner:
                         + _note([n for n in planned.notices if n.kind == "counted"])
                     )
                     return
-                if self._edits.document_revision != snap_rev or self._edits.ownership is not planned.document:
+                if self._edits.document_revision != snap_rev or self._edits.ownership is not shown:
                     self.host.report_status(strings.MANUSCRIPT_TRANSLATE_CHANGED)
                     return
         self.stop_translation()
@@ -636,10 +636,10 @@ class TranslationRunner:
             notices=list(planned.notices),
         )
         if replacement is not None:
-            run.replace_revision = planned.document.revision
+            run.replace_revision = shown.revision
             if staged is None:
                 run.mark = next(self._marks)
-                self._edits.ownership = mark(planned, run.mark, scope, over=replacement)
+                self._edits.ownership = mark(shown, run.mark, scope, over=replacement)
         self._launch(run)
 
     def _stop_changed(self) -> None:
@@ -731,7 +731,7 @@ class TranslationRunner:
                 run.scope = [tuple(moved["source"])]
                 run.segment = run.scope[0][0]
                 run.mark = next(self._marks)
-                self._edits.ownership = mark(planned, run.mark, run.scope, over=moved["over"])
+                self._edits.ownership = mark(current, run.mark, run.scope, over=moved["over"])
             lo, hi = run.scope[0]
             return [row for row in planned.done if row["end"] <= lo or row["start"] >= hi]
         planned = plan(current, split=bool(self._edits.payload.get("format_envelope")))
@@ -745,7 +745,7 @@ class TranslationRunner:
         run.spot = None
         run.rescoped = False
         run.mark = next(self._marks)
-        requested = mark(planned, run.mark, run.scope)
+        requested = mark(current, run.mark, run.scope)
         if run.staged is not None:
             run.staged = requested
         else:
@@ -910,7 +910,7 @@ class TranslationRunner:
         """Write translations made elsewhere of this very source into the empty
         translation, as a run here would have; what is left stays waiting."""
         source = self._edits.payload["source"]
-        ownership = mark(plan(self._edits.ownership), 0)
+        ownership = mark(self._edits.ownership, 0)
         for a, b, added, evidence in segments:
             ownership = land(ownership, 0, source, a, b, _landing_text(source[a:b], added), evidence) or ownership
         if not ownership.target:
@@ -1079,7 +1079,7 @@ class TranslationRunner:
             elif req_skipped:
                 empty_skips += 1
                 if empty_skips >= 2:
-                    if not plan(self._edits.ownership).pending:
+                    if not self._edits.ownership.resumable:
                         raise _NothingLeft()
                     raise ClientError("destination_changed")
 
@@ -1133,7 +1133,7 @@ class TranslationRunner:
                 if run.generation != self.translate_generation:
                     return
                 settle_request()
-                if not plan(self._edits.ownership).pending:
+                if not self._edits.ownership.resumable:
                     break
                 if not req_landed and not req_skipped:
                     break

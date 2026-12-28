@@ -88,6 +88,8 @@ class PairingDialog(QDialog):
         self.document = doc = self.edits.ownership
         self.lanes = doc.query("layout")
         left, right = self.lanes
+        self.proposals = sum(c["kind"] == "proposal" for c in left)
+        self.buttons["confirm"].setText(f"按顺序确认 {self.proposals} 对")
         self.together = len(left) == len(right) and all(c["other"] == i for i, c in enumerate(left))
         self.attention = [(0, i) for i, c in enumerate(left) if c["kind"] in ("changed", "uncertain", "proposal")]
         self.attention.extend((1, i) for i, c in enumerate(right) if c["kind"] == "loose")
@@ -149,15 +151,13 @@ class PairingDialog(QDialog):
         peer = not partial and a + b == 1 and all(self.displayed)
         selected = cell if a else self.lanes[1][self.selected[1][0]] if peer else None
         confirm = peer and selected["kind"] in ("proposal", "changed")
-        n = len(doc.planned.proposed)
         self.intro.setText("分别选择原文和译文，按住 Shift 可连选。双击可定位正文。" if not a and not b
                            else "仅使用划选的部分。未划选的一侧将使用所选整段。" if partial
                            else "核对下方两段。要重新配对，可在另一列选段。" if peer
                            else f"已选原文 {a} 段、译文 {b} 段。可在预览中划选一部分。")
         btn["undo"].setEnabled(doc is not self.initial and self.edits.can_undo())
         btn["redo"].setEnabled(self.edits.can_redo())
-        btn["confirm"].setText(f"按顺序确认 {n} 对")
-        btn["confirm"].setVisible(bool(n and not a and not b))
+        btn["confirm"].setVisible(bool(self.proposals and not a and not b))
         btn["locate"].setVisible(bool(a or b))
         btn["clear"].setVisible(bool(a or b))
         btn["align"].setText("确认这一对" if confirm else "配对选区" if partial else "配成一组")

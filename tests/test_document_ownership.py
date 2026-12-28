@@ -9,7 +9,7 @@ from wuwaterm_client import manuscript, semantic_session
 from wuwaterm_client.document.edit_store import DocumentEditStore, _splices
 from wuwaterm_client.document.ownership import (
     Document, edit, land, land_over, mark, plan, realign,
-    translation_of, untranslated)
+    translation_of)
 from wuwaterm_client.document.state import decode, encode
 
 FIXTURE = json.loads((Path(__file__).parents[1] / "contracts/document-ownership.json").read_text("utf-8"))
@@ -52,7 +52,7 @@ def played(case):
         if op == "mark":
             req += 1
             sent = d.source
-            d = mark(plan(d), req)
+            d = mark(d, req)
         elif op == "land":
             result = land(d, req, sent, e["start"], e["end"], e["text"])
             assert (result is None) == e.get("expect_none", False)
@@ -81,9 +81,9 @@ def played(case):
             a, b, dest = e["a"], e["b"], (e["x"], e["y"])
             if e.get("refused"):
                 with pytest.raises(ValueError, match="invalid manuscript"):
-                    mark(plan(d), 1, [(a, b)], over=dest)
+                    mark(d, 1, [(a, b)], over=dest)
                 continue
-            sent = mark(plan(d), 1, [(a, b)], over=dest)
+            sent = mark(d, 1, [(a, b)], over=dest)
             d = land_over(sent, 1, d.source, a, b, e["text"], human=e.get("human", False)).document
         elif op == "realign":
             d = realign(d, e["alignments"], action=e.get("action", "align"))
@@ -98,7 +98,9 @@ def played(case):
 def test_editor_plan(case):
     d = played(case)
     p = plan(d)
-    consistent(p.document)
+    consistent(d)
+    assert d.resumable == bool(p.pending)
+    assert d.needs_pairing == bool(d.target and p.unresolved and not p.pending)
     expected = dict(case["expected"])
     for a, b, span in expected.pop("translation_of", ()):
         found = translation_of(d, a, b)
@@ -109,7 +111,7 @@ def test_editor_plan(case):
     for draft in (False, True):
         stored = encode(d, draft=draft)
         back = decode(stored, d.source, d.target)
-        assert back and plan(back)[1:] == p[1:]
+        assert back and plan(back) == p
         assert encode(back, draft=draft) == stored
     assert all(q.end <= row["start"] or q.start >= row["end"] for q in p.pending for row in p.done)
     assert (
@@ -127,7 +129,7 @@ def test_editor_plan(case):
 
 def test_land_rechecks_text_and_destination_after_composition():
     doc = Document.seed("A\nB", "a", [dict(start=0, end=1, left=0, right=1)])
-    sent = mark(plan(doc), 1)
+    sent = mark(doc, 1)
     shifted = edit(sent, "source", 0, 0, "old ")
     assert land(shifted, 1, doc.source, 2, 3, "b").target == "a\nb"
     assert land(edit(sent, "target", 1, 1, "\nmanual"), 1, doc.source, 2, 3, "b") is None
@@ -137,11 +139,11 @@ def test_land_rechecks_text_and_destination_after_composition():
 
 def test_continuation_preserves_checked_ranges_and_references():
     doc = Document.seed("A\n\nBC")
-    sent = mark(plan(doc), 1)
+    sent = mark(doc, 1)
     refs = [{"kind": "locked_term", "source": "A", "target": "a"}]
     first = land(sent, 1, doc.source, 0, 3, "a", refs)
     assert plan(first).done == [dict(start=0, end=3, origin="machine", target="a", refs=refs)]
-    resumed = mark(plan(first), 2)
+    resumed = mark(first, 2)
     continuous = land(first, 1, doc.source, 3, 5, "bc")
     restarted = land(resumed, 2, doc.source, 3, 5, "bc")
     assert continuous.target == restarted.target == "a\n\nbc"
@@ -153,7 +155,7 @@ def test_nothing_is_offered_for_a_rewritten_line_whose_translation_was_added_to_
                                                dict(start=3, end=5, left=3, right=5)])
     doc = replaced(doc, "target", 5, 5, " mine")
     doc = replaced(doc, "source", 5, 5, "新")
-    assert not untranslated(doc) and not plan(doc).pending
+    assert not doc.resumable and not plan(doc).pending
 
 
 @pytest.mark.parametrize("case", FIXTURE["decisions"], ids=lambda case: case["name"])
@@ -166,7 +168,7 @@ def test_unit_decisions(case):
 
 def test_identical_replies_report_their_own_insertion_point():
     source = "甲乙"
-    doc = mark(plan(Document.seed(source)), 1)
+    doc = mark(Document.seed(source), 1)
     for index in range(2):
         result = land_over(doc, 1, source, index, index + 1, "🐋")
         assert result and result.at == index and result.source == (index, index + 1)
