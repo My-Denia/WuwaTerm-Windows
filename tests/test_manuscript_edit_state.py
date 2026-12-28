@@ -113,7 +113,7 @@ def test_real_edit_history_restores_utf16_selection_focus_and_scroll(qapp, side,
             assert bar.maximum() > row
             bar.setValue(row - 4)
             assert bar.value() > 0
-        before_payload = copy.deepcopy(view._draft_snapshot())
+        before_payload = copy.deepcopy(view._controller.edits.draft_snapshot())
         before = {s: _surface(getattr(view, s + "_edit")) for s in ("source", "target")}
         raw_start = raw.index("😀", raw.index("row055"))
         raw_end = raw_start + len("😀\xa0unit")
@@ -136,7 +136,7 @@ def test_real_edit_history_restores_utf16_selection_focus_and_scroll(qapp, side,
         expected = raw[:raw_start] + replacement + raw[raw_end:]
         assert editor.raw_text() == view._payload[side] == expected
         assert other.raw_text() == raw
-        after_payload = copy.deepcopy(view._draft_snapshot())
+        after_payload = copy.deepcopy(view._controller.edits.draft_snapshot())
         after = {s: _surface(getattr(view, s + "_edit")) for s in ("source", "target")}
 
         if kind == "key":
@@ -144,7 +144,7 @@ def test_real_edit_history_restores_utf16_selection_focus_and_scroll(qapp, side,
         else:
             QTest.mouseClick(view.undo_button, Qt.MouseButton.LeftButton)
         qapp.processEvents()
-        assert view._draft_snapshot() == before_payload
+        assert view._controller.edits.draft_snapshot() == before_payload
         assert {s: _surface(getattr(view, s + "_edit")) for s in before} == before
         assert editor.hasFocus()
 
@@ -154,12 +154,12 @@ def test_real_edit_history_restores_utf16_selection_focus_and_scroll(qapp, side,
         else:
             QTest.mouseClick(view.redo_button, Qt.MouseButton.LeftButton)
         qapp.processEvents()
-        assert view._draft_snapshot() == after_payload
+        assert view._controller.edits.draft_snapshot() == after_payload
         assert {s: _surface(getattr(view, s + "_edit")) for s in after} == after
         assert editor.hasFocus()
         QTest.keyClicks(editor, "Z")
         assert editor.raw_text() == raw[:raw_start] + replacement + "Z" + raw[raw_end:]
-        assert set(view._draft_snapshot()) == set(before_payload), "UI positions are not manuscript fields"
+        assert set(view._controller.edits.draft_snapshot()) == set(before_payload), "UI positions are not manuscript fields"
     finally:
         view.close()
         view.deleteLater()

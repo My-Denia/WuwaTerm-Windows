@@ -1930,7 +1930,7 @@ def test_same_origin_token_replacement_advances_review_generations_and_blocks_in
                 target=f"{long_tgt0}\n\n{long_tgt1}",
                 direction="en",
             )
-            view._controller.edits.payload = long_view_payload
+            view._controller.edits.open_document(long_view_payload)
             assert view._controller.edits.records(view._term_basis) is not None
             review_started.clear()
             seg_task = asyncio.ensure_future(

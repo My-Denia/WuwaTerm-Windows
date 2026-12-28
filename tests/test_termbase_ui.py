@@ -890,9 +890,7 @@ def test_same_source_segments_do_not_share_a_baseline_and_replace_path_still_off
         raw = view._payload["target"]
         start = raw.index("Dark Coast")
         changed = raw[:start] + "Black Shores" + raw[start + len("Dark Coast"):]
-        value = view._draft_snapshot()
-        value["target"] = changed
-        view._apply_edit(value, edits=[("target", start, start + len("Dark Coast"), len("Black Shores"))])
+        view._apply_edit({"target": changed}, edits=[("target", start, start + len("Dark Coast"), len("Black Shores"))])
         view._refresh_segments()
         view.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
@@ -988,7 +986,7 @@ def test_termbase_dialog_save_and_preview_callback_and_wrong_document_guard(qapp
         old_identity = view._current_manuscript_identity()
 
         # 1. Editing the same draft bumps revision -> old identity rejected.
-        edited = dict(view._draft_snapshot(), target="Sub: First edited.\n\nSub: Second.")
+        edited = {"target": "Sub: First edited.\n\nSub: Second."}
         outcome = view._controller.edits.apply_edit(edited)
         view._finish(outcome, editors=True)
         assert view._open_termbase_entry_preview(captured[0], expected_identity=old_identity) is None

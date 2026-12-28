@@ -148,6 +148,6 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         if document.source != view._payload["source"] or not view.target_edit.can_display(document.target):
             view.preview.display(None)
             return False
-        view._apply_target(document, edits, join=join)
+        view._apply_edit({"target": document.target}, edits=edits, landing=document, join=join)
         view._save_recovery_snapshot()
         return True
