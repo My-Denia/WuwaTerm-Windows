@@ -102,7 +102,7 @@ from ..termbase import (
     extract_term_promotion_candidate,
 )
 from . import review_states
-from .components import Banner, ChevronComboBox, TranslationPreview
+from .components import Banner, ChevronComboBox, ElidedLabel, TranslationPreview
 from .pairing import PairingDialog
 from .entity_profiles_dialog import EntityProfilesDialog
 from .editor_widget import LosslessEditor
@@ -118,7 +118,6 @@ from .review_tracks import (
     SegmentsTrackWidget,
     SubtitleQaCard,
     TermsTrackWidget,
-    _ElidedDocumentLabel,
     _ElidingButton,
 )
 from .scroll_sync import ScrollSync, monotonic_anchors
@@ -597,10 +596,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         toolbar = QHBoxLayout(self.toolbar)
         toolbar.setContentsMargins(24, 10, 16, 10)
         toolbar.setSpacing(5)
-        self.document_label = _ElidedDocumentLabel(self.toolbar)
+        self.document_label = ElidedLabel(self.toolbar, mode=Qt.TextElideMode.ElideMiddle)
         self.document_label.setObjectName("contextTitle")
         self.document_label.setMinimumWidth(44)
-        self.document_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(self.document_label, 1)
         for button, name, description in (
             (self.new_button, "file-plus", strings.MANUSCRIPT_NEW),
@@ -666,14 +664,16 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             header.setObjectName("editorHeader")
             header_layout = QHBoxLayout(header)
             header_layout.setContentsMargins(24, 10, 16, 4)
-            label = QLabel(text, header)
+            # A draft heading must not move the splitter and reflow both reading positions.
+            label = ElidedLabel(header)
+            label.setMinimumWidth(56)
+            label.set_full_text(text)
             label.setBuddy(editor)
             if editor is self.source_edit:
                 self.source_header_label = label
             else:
                 self.target_header_label = label
-            header_layout.addWidget(label)
-            header_layout.addStretch(1)
+            header_layout.addWidget(label, 1)
             if editor is self.target_edit:
                 self.pair_button = QPushButton("调整对应", header)
                 self.pair_button.setObjectName("commandButton")
@@ -3107,9 +3107,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             and not self._controller.reviews.structure_running() and not self._controller.reviews.structure_known_unavailable()))
         self._update_ambiguous_actions()
         source_language, target_language = (("EN", "ZH") if self._payload["direction"] == "zh" else ("ZH", "EN"))
-        self.source_header_label.setText(f"{strings.INPUT_LABEL} · {source_language}")
+        self.source_header_label.set_full_text(f"{strings.INPUT_LABEL} · {source_language}")
         if self.preview.isHidden():
-            self.target_header_label.setText(f"{strings.RESULT_LABEL} · {target_language}")
+            self.target_header_label.set_full_text(f"{strings.RESULT_LABEL} · {target_language}")
         self.limit_label.setVisible(self._long_now())
         dirty = self.document_dirty
         self.document_label.set_full_text(self.document_title + (" *" if dirty else ""))

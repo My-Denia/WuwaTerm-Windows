@@ -37,7 +37,6 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -51,6 +50,7 @@ from ..services.streaming import DocumentText
 from .components import (
     ChevronComboBox,
     Banner,
+    ElidedLabel,
     FieldError,
     KindBadge,
     NO_REQUEST,
@@ -99,49 +99,6 @@ _KIND_LABELS = {
 # only badge shape the stylesheet draws in the warn hue - a hollow ring - and
 # that is the shape the design assigns to this warning.
 _MISS_BADGE_KIND = "fuzzy"
-
-
-class _ElidedValueLabel(QLabel):
-    """A label that shortens its text in the middle and keeps the whole of it.
-
-    Used for the request id, where the two ends are what an owner reads back
-    to an operator and the middle is filler. The untruncated value stays
-    reachable through the tooltip and through `full_text`, so nothing that is
-    shortened on screen is actually lost.
-    """
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._full_text = ""
-        # Ignored, not Preferred: the label must be allowed to be narrower
-        # than its text, which is the only condition under which eliding does
-        # anything at all.
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-
-    def full_text(self) -> str:
-        """The value before it was shortened to fit."""
-        return self._full_text
-
-    def set_full_text(self, text: str) -> None:
-        self._full_text = text
-        self.setToolTip(text)
-        self._apply_elide()
-
-    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt's name
-        super().resizeEvent(event)
-        self._apply_elide()
-
-    def _apply_elide(self) -> None:
-        metrics = self.fontMetrics()
-        available = max(self.width(), 0)
-        if available <= 0:
-            self.setText(self._full_text)
-            return
-        self.setText(
-            metrics.elidedText(
-                self._full_text, Qt.TextElideMode.ElideMiddle, available
-            )
-        )
 
 
 class TranslateView(QWidget):
@@ -231,7 +188,7 @@ class TranslateView(QWidget):
         self.miss_note.setWordWrap(True)
         self.miss_note.setVisible(False)
 
-        self.request_id_label = _ElidedValueLabel(self)
+        self.request_id_label = ElidedLabel(self, mode=Qt.TextElideMode.ElideMiddle)
         self.request_id_label.setObjectName("captionText")
         self.request_id_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
@@ -253,7 +210,9 @@ class TranslateView(QWidget):
 
         input_label = QLabel(strings.INPUT_LABEL, self)
         direction_label = QLabel(strings.DIRECTION_LABEL, self)
-        self.result_label = QLabel(strings.RESULT_LABEL, self)
+        self.result_label = ElidedLabel(self)
+        self.result_label.setMinimumWidth(56)
+        self.result_label.set_full_text(strings.RESULT_LABEL)
         # A label placed NEXT TO a control is not attached to it: assistive
         # technology reads the two as unrelated, so the editor still announces
         # itself as an unnamed text area. `setBuddy` is the association, and it
@@ -305,8 +264,7 @@ class TranslateView(QWidget):
             header_row = QHBoxLayout(header)
             header_row.setContentsMargins(14, 5, 14, 5)
             header_row.addStrut(34)  # a header button's height, so both editors start level
-            header_row.addWidget(label)
-            header_row.addStretch(1)
+            header_row.addWidget(label, 1)
             if editor is self.result_edit:
                 header_row.addWidget(self.kind_badge)
                 header_row.addWidget(self.miss_badge)

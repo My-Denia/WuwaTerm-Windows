@@ -1222,8 +1222,13 @@ def test_batch_fill_keeps_the_reading_place_between_drafts(qapp, scrolled: str) 
 
 
 @pytest.mark.parametrize("ending", ["finish", "pause"])
-def test_a_blank_translation_keeps_the_reading_line_when_it_is_written(qapp, ending: str) -> None:
+def test_a_blank_translation_keeps_the_reading_line_when_it_is_written(qapp, ending: str, preserve_theme) -> None:
     from PySide6.QtCore import QPoint
+    from wuwaterm_client import theme
+
+    # A wider draft heading used to squeeze the source pane, triggering scroll
+    # sync again when the preview handed its place back to the editor.
+    theme.apply_theme(qapp, "light", zoom=150 if ending == "pause" else 100)
 
     def translated(piece: int) -> str:  # every word differs, so a line of text names its place
         return " ".join(f"w{piece}.{i}" for i in range(250))
@@ -1274,12 +1279,14 @@ def test_a_blank_translation_keeps_the_reading_line_when_it_is_written(qapp, end
         bar.setSliderPosition(bar.value() + 1)
         await events()
         reading, source = top_text(view.preview), view.source_edit.verticalScrollBar().value()
+        widths = view.editor_splitter.sizes()
         if ending == "pause":
             view.cancel_button.click()
         else:
             release.set()
             await settle(view)
         await events()
+        assert view.editor_splitter.sizes() == widths
         assert view.preview.isHidden() and top_text(view.target_edit) == reading
         assert view.source_edit.verticalScrollBar().value() == source
         release.set()
