@@ -148,15 +148,15 @@ class ConsistencyDraftSnapshot:
     document: Document = field(compare=False)
     direction: Direction
     revision: tuple[object, int]
-    rows: Sequence[dict] = field(compare=False, repr=False)
 
     @cached_property
     def segments(self) -> list[ConsistencySegment]:
         doc = self.document
+        if not doc.info["linked"]:
+            return []
         return [
-            ConsistencySegment(i, doc.source[a:b], doc.target[x:y], a, b, x, y, row["protected"])
-            for i, row in enumerate(self.rows) if row["trusted"]
-            for a, b in (row["source"],) for x, y in (row["target"],)
+            ConsistencySegment(i, doc.source[a:b], doc.target[x:y], a, b, x, y, protected)
+            for i, (a, b), (x, y), protected in doc.snapshot.review_links()
         ]
 
 
