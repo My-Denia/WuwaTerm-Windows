@@ -648,20 +648,27 @@ def test_cancelling_mid_segment_keeps_the_stored_results_and_stops_the_loop() ->
 
 # -- one translation run -----------------------------------------------------
 
-def test_a_whole_manuscript_run_writes_every_piece_as_one_edit() -> None:
+@pytest.mark.parametrize("echo", [False, True])
+def test_a_whole_manuscript_run_writes_every_piece_as_one_edit(echo: bool) -> None:
     async def scenario() -> None:
         controller, client, host = make(FakeClient(), translation_draft())
 
+        # The default test double only adds brackets. Punctuation alone
+        # should leave a long returned passage available for review.
+        if not echo:
+            client.translation = lambda call: TranslationResult(f"[{call['text'].replace('段', 'P')}]")
         controller.translator.start_translation()
         assert controller.translator.translate_state == "waiting"
         await settle(controller)
 
         assert [call["text"] for call in client.translation_calls] == CORES
-        assert controller.edits.payload["target"] == written(4)
+        expected = written(4) if echo else written(4).replace("段", "P")
+        assert controller.edits.payload["target"] == expected
         assert len(host.writes) == 4
         assert len(controller.edits.history.undo) == 1
         assert controller.translator.translate_state == "idle" and controller.translator.translate_run is None
-        assert host.completed == [0]
+        assert bool(controller.edits.ownership.info.get("unchanged")) == echo
+        assert host.completed == ([] if echo else [0])
     asyncio.run(scenario())
 
 
