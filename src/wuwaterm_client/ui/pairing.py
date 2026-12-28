@@ -113,13 +113,8 @@ class PairingDialog(QDialog):
     def render(self):
         previous = getattr(self, "lanes", None)
         self.document = doc = self.edits.ownership
-        self.lanes = doc.query("layout")
-        left, right = self.lanes
-        self.proposals = sum(c["kind"] == "proposal" for c in left)
+        self.lanes, self.proposals, self.together, self.attention = doc.snapshot.pairing()
         self.buttons["confirm"].setText(f"按顺序确认 {self.proposals} 对")
-        self.together = len(left) == len(right) and all(c["other"] == i for i, c in enumerate(left))
-        self.attention = [(0, i) for i, c in enumerate(left) if c["kind"] in ("changed", "uncertain", "proposal")]
-        self.attention.extend((1, i) for i, c in enumerate(right) if c["kind"] == "loose")
         self.buttons["next"].setText(f"下一处待核对（{len(self.attention)}）")
         self.buttons["next"].setShortcut(QKeySequence("F4"))
         self.buttons["next"].setVisible(bool(self.attention))
@@ -130,10 +125,7 @@ class PairingDialog(QDialog):
             top = previous[side][row]["span"][0] if previous and row >= 0 else None
             with QSignalBlocker(body.selectionModel()):
                 body.model().display(lane, text)
-            if top is None:
-                first = next((i for i, c in enumerate(lane) if c["kind"] not in ("linked", "omitted")), None)
-            else:
-                first = next((i for i, c in enumerate(lane) if c["span"][1] > top), None)
+            first = lane.first_row(top)
             if first is not None:
                 body.scrollTo(body.model().index(first), QTableView.ScrollHint.PositionAtTop)
         self.refresh()
