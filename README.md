@@ -18,7 +18,11 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ## 版本与接口兼容
 
-本仓库的 Windows 客户端版本为 **1.1.1**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
+本仓库的 Windows 客户端版本为 **1.1.2**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
+
+### [1.1.2 的变化](releases/1.1.2.md)
+
+长稿校订可以跟着同一个名字逐处对照原译文。「调整对应」能直接选用预览中的部分文字。重启前可以看到所选 Core 随附的网页版本。便携版内置 Core 1.0.8、本地网页 1.1.2 和桌面编辑内核 0.4.15。
 
 ### [1.1.1 的变化](releases/1.1.1.md)
 
@@ -120,7 +124,7 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ### 接口与稿件格式
 
-[跨产品契约](contracts/sources.json) 固定 Core 和 Web 的源码提交与文件摘要。本地控制协议为 `local-v1`，共享文本内核为 `0.4.0`（原生 wheel `0.4.10`）。客户端仅在用户显式开启「发送个人参考」（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考。Core 根据当前稿件和「翻译和检查时沿用前面段落的译名和你的处理」设置选择上文、译名和人物档案。
+[跨产品契约](contracts/sources.json) 固定 Core 和 Web 的源码提交与文件摘要。本地控制协议为 `local-v1`，共享文本内核为 `0.4.0`（原生 wheel `0.4.15`）。客户端仅在用户显式开启「发送个人参考」（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考。Core 根据当前稿件和「翻译和检查时沿用前面段落的译名和你的处理」设置选择上文、译名和人物档案。
 
 单机直连模式通过本机 HTTP 接口查词、翻译与检查，只有需要模型的步骤会请求你在引导或设置里填写的 LLM 端点。远程模式下，这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
 `GET /v1/meta` 回复里的 `api_version` 字段。稿件检查还需要服务端支持 `review-v2`。AI 检查和翻译
@@ -134,11 +138,11 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 可从 [WuwaTerm Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载便携压缩包及同次发布的 `SHA256SUMS`；也可按下文自行构建。
 
-1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.1.1-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
+1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.1.2-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
 2. 核对校验和，再解压：
 
 ```powershell
-Get-FileHash .\WuwaTerm-1.1.1-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\WuwaTerm-1.1.2-windows-x64.zip -Algorithm SHA256
 ```
 
    将输出与 `SHA256SUMS` 中该文件的哈希比对，不一致时不要解压。
@@ -176,13 +180,13 @@ Get-FileHash .\WuwaTerm-1.1.1-windows-x64.zip -Algorithm SHA256
 
 以下步骤适用于 Windows 0.21.0 及之后的便携版；v0.20.0 及更早版本没有这个入口。
 
-1. 在单机直连模式打开「设置 → 本地词库与 Core」。对照「正在运行」「内置版本」和「下次启动」，确认当前版本的来源和重启后的选择。
-2. 点「检查更新」查看 GitHub 上提供 Windows 包的 Core 正式版。选好版本后点「安装所选版本」。客户端会先检查接口、词库和知识库的兼容性，再下载并校验文件。下载期间可关闭设置继续编辑。离线或下载、校验失败时保留原选择。这里只检查 Core，Windows 整包的新版请到 [Releases 页](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载。
+1. 在单机直连模式打开「设置 → 本地词库与 Core」。「正在运行」显示当前连接的 Core。「下次启动」显示重启后的选择及其随附的网页版本。单独指定的网页目录不受影响。「桌面编辑器」显示 Windows 客户端和编辑内核的实际版本。
+2. 点「检查更新」查看 GitHub 上提供 Windows 包的 Core 正式版。确认所需版本后点「安装所选版本」。降级时请手动选择旧版本。客户端会先检查接口、词库和知识库的兼容性，再下载并校验文件。下载期间可关闭设置继续编辑。离线或下载、校验失败时保留原选择。这里只检查 Core，Windows 整包的新版请到 [Releases 页](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载。
 3. 看到「已保存选择」后，保存稿件，退出并重新打开客户端。新版本首次启动时会验证版本号和原有词库、知识库的可用性。验证失败会自动回到上次确认可用的版本或内置版本。
 
 如果已下载的版本反复校验失败，先恢复内置、退出客户端，把对应版本目录移到备份位置，再打开客户端重新安装。不要移走词库、稿件或设置。
 
-要手动切换，可点「恢复内置」，有上一版本时也可点「回退到 <版本号>」。选择会立即保存，下次启动客户端时生效。恢复内置会保留已下载的版本。版本文件和选择记录分别保存在 `%LOCALAPPDATA%\WuwaTerm\core-versions\` 和 `%LOCALAPPDATA%\WuwaTerm\core-selection.json`。
+手动切换时，「恢复内置」和「回退到」按钮会标出目标版本。选择会立即保存，下次启动客户端时生效。恢复内置会保留已下载的版本。版本文件和选择记录分别保存在 `%LOCALAPPDATA%\WuwaTerm\core-versions\` 和 `%LOCALAPPDATA%\WuwaTerm\core-selection.json`。
 
 整包升级保留独立 Core 的选择。启动时先试用待确认版本，再选已确认版本。版本号与内置相同时优先用内置副本。曾启动失败、缺失或不兼容的独立候选会跳过。没有可用候选时运行内置版本。词库更新取决于正在运行的 Core。
 
@@ -190,7 +194,7 @@ Get-FileHash .\WuwaTerm-1.1.1-windows-x64.zip -Algorithm SHA256
 
 ## 它能做什么
 
-以下介绍 Windows 1.1.1 的功能。旧版支持范围请查看对应的发布说明。
+以下介绍 Windows 1.1.2 的功能。旧版支持范围请查看对应的发布说明。
 
 - **两种运行模式**：单机直连模式（默认）用本地 Core 和 `%APPDATA%\WuwaTerm\data\` 下的本地词库在本机查词、翻译与检查，只把需要模型的步骤发往你自己填写的 LLM API；远程模式通过 HTTP API 连接自托管的 Core 服务器。两种模式可在工作台内热切换，本地稿件与本机数据不随切换丢失。单机模式可在「设置 → 本地词库与 Core」检查、安装与切换兼容的 Core 版本，失败时回退到上次确认版本或内置版本。
 
