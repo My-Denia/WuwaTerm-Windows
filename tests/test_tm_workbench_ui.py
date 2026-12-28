@@ -3692,7 +3692,7 @@ def test_confirm_uses_ownership_pairing_across_splits_mismatches_and_single_newl
     from wuwaterm_client.document import ownership as ow
 
     def translated_doc(src: str, tgt: str) -> ow.Document:
-        doc = ow.mark(ow.plan(ow.Document.reopen(src, "", None)), 1)
+        doc = ow.mark(ow.Document.reopen(src, "", None), 1)
         for (sa, sb), (ta, tb) in zip(_test_paragraphs(src), _test_paragraphs(tgt)):
             doc = ow.land(doc, 1, src, sa, sb, tgt[ta:tb])
         return doc
@@ -3767,7 +3767,7 @@ def test_large_document_adopt_lands_in_place_and_context_matches_before_and_afte
     paras = [f"第{i:03d}段：" + ("声骸共鸣测试文本" * 58) for i in range(120)]
     src = "\n\n".join(paras)
     sp = _test_paragraphs(src)
-    doc = ow.mark(ow.plan(ow.Document.reopen(src, "", None)), 1)
+    doc = ow.mark(ow.Document.reopen(src, "", None), 1)
     for i, (sa, sb) in enumerate(sp):
         if not 56 <= i <= 60:
             doc = ow.land(doc, 1, src, sa, sb, f"Para {i:03d}: translation text.")
@@ -3951,14 +3951,14 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
             doc = ow.Document.seed("S0\n\nS2", "T02a\n\nT02b\n\nT02c", [{"start": 0, "end": 6, "left": 0, "right": 16}])
             doc = ow.edit(doc, "source", 3, 3, "\nS1\n")
             with pytest.raises(ValueError):
-                ow.mark(ow.plan(doc), 1, [(4, 6)], over=(5, 5))
+                ow.mark(doc, 1, [(4, 6)], over=(5, 5))
             memory.add(doc.source, "MEM0", "en", origin="human_confirmed")
         elif case == "5c":
             # S0 / S_MID / S2 with T02 / T_MID: S0 and S2 share T02 while S_MID -> T_MID sits between in source.
             doc = ow.Document.seed("S0\n\nS2", "T02", [{"start": 0, "end": 6, "left": 0, "right": 3}])
             doc = ow.edit(doc, "source", 3, 3, "\nS_MID\n")
             with pytest.raises(ValueError):
-                ow.mark(ow.plan(doc), 1, [(4, 9)], over=(len(doc.target), len(doc.target)))
+                ow.mark(doc, 1, [(4, 9)], over=(len(doc.target), len(doc.target)))
             memory.add(doc.source, "MEM0", "en", origin="human_confirmed")
         else:
             # S0 / NEW / S2 with T02: untranslated NEW sits between S0 and S2.
@@ -4020,7 +4020,7 @@ def test_realign_over_interleaved_translation_preserves_unrelated_links(qapp, tm
     target = "A1.\nA2.\nA3.\n\nB.\n\nC.\n\nD. Dee."
 
     def machine_doc() -> ow.Document:
-        doc = ow.mark(ow.plan(ow.Document.reopen(source, "")), "r1")
+        doc = ow.mark(ow.Document.reopen(source, ""), "r1")
         pos = 0
         for sp, tp in zip(source.split("\n\n"), target.split("\n\n")):
             a = source.index(sp, pos)

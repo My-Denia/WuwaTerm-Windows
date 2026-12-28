@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QApplication, QPushButton
 from wuwaterm_client import consistency_lqa, strings
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.document.edit_store import ownership_of
-from wuwaterm_client.document.ownership import plan, untranslated_spans
+from wuwaterm_client.document.ownership import plan
 from wuwaterm_client.manuscript import empty_workfile
 from wuwaterm_client.recovery import load_recovery
 from wuwaterm_client.segmentation import SEGMENT_LIMIT
@@ -1426,11 +1426,12 @@ def test_a_crash_draft_does_not_call_newly_typed_text_translated(qapp, tmp_path,
     cursor.insertText("Gamma brand new.\n")
     restored = restored_from_draft(view, Transport(), tmp_path)
     source = restored._payload["source"]
-    waiting = untranslated_spans(restored._controller.edits.ownership)
+    progress = restored._controller.edits.ownership.planned
+    waiting = [(s.start, s.end) for s in progress.pending] + list(map(tuple, progress.unresolved))
     if divided:
         assert [source[a:b] for a, b in waiting] == ["Gamma brand new."]
     else:
-        assert not restored._controller.edits.ownership.planned.done
+        assert not progress.done
         assert "Gamma brand new." in source[slice(*waiting[0])]
     assert restored._payload["target"] == target
     view.close()

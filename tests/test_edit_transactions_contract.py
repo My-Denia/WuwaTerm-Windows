@@ -8,7 +8,7 @@ import pytest
 
 from wuwaterm_client import document_controller as dc
 from wuwaterm_client import document_edits as de
-from wuwaterm_client.document.ownership import land, mark, plan
+from wuwaterm_client.document.ownership import land, mark
 from wuwaterm_client.manuscript import empty_workfile
 
 
@@ -61,7 +61,7 @@ def test_editor_transactions_keep_only_proven_relationships(fixture):
             store.set_direction(tx["direction"])
         elif tx["kind"] == "fill":
             span = tx["pair_source"]
-            posted = mark(plan(original), 1)
+            posted = mark(original, 1)
             answer = land(posted, 1, draft["source"], span["start"], span["end"], tx["insert"])
             assert answer is not None, case["id"]
             store.apply_edit(dict(store.draft_snapshot(), target=answer.target), landing=answer)
