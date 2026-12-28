@@ -3644,36 +3644,33 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self.matches_lookup_context(context) and context.editor_view_state is not None:
             self._restore_editor_state(context.editor_view_state)
 
-    def _collision_status_keys(self, personal_entries, scan, official, *, schedule: bool):
+    def _scan_collisions(self, personal_entries, scan, official, *, schedule: bool):
+        if not scan.issues:
+            return {}
         direction = self._payload["direction"]
-        statuses = {state: set() for state in ("checking", "failed", "blocked", "unready")}
-        if scan.issues:
-            rules = {clqa._collision_key(e["source"]) for e in personal_entries if e["direction"] == direction}
-            queries = []
-            for issue in scan.issues:
-                key = clqa._collision_key(issue.source)
-                if clqa.find_official_term_collision(issue.source, direction, official):
-                    statuses["blocked"].add(key)
-                elif key in rules:
-                    state = self._official_collision_state(issue.source, direction)
-                    if state == "unscheduled":
-                        queries.append((issue.source, direction))
-                        state = "checking"
-                    if state in statuses:
-                        statuses[state].add(key)
-            if schedule and queries:
-                self._check_terms(queries)
-        return tuple(frozenset(keys) for keys in statuses.values())
+        rules = {clqa._collision_key(e["source"]) for e in personal_entries if e["direction"] == direction}
+        blocked = {}
+        queries = []
+        for issue in scan.issues:
+            key = clqa._collision_key(issue.source)
+            if key in blocked:
+                continue
+            if term := clqa.find_official_term_collision(issue.source, direction, official):
+                blocked[key] = term
+            elif key in rules:
+                state = self._official_collision_state(issue.source, direction)
+                if state == "unscheduled":
+                    queries.append((issue.source, direction))
+                if state != "checked":
+                    blocked[key] = state
+        if schedule and queries:
+            self._check_terms(queries)
+        return blocked
 
     @staticmethod
     def _collision_state_notice(state: str, source_label: str) -> str | None:
-        if state in ("checking", "unscheduled"):
-            return strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.format(source=source_label)
-        if state == "unready":
-            return strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY.format(source=source_label)
-        if state == "failed":
-            return strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=source_label)
-        return None
+        template = strings.MANUSCRIPT_CONSISTENCY_WARNINGS.get(state)
+        return template.format(source=source_label) if template else None
 
     def retry_official_collision_check(self, source: str | None = None) -> None:
         if getattr(self._api_client, "core_down", False):
@@ -3746,24 +3743,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 if scan.issues
                 else strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_NONE
             )
-        pending_collision_keys, failed_collision_keys, blocked_collision_keys, unready_collision_keys = (
-            self._collision_status_keys(
-                personal_entries,
-                scan=scan,
-                official=official,
-                schedule=schedule_lookup,
-            )
-        )
         self.consistency_card.render_scan(
             scan,
             on_unify=self._open_consistency_preview,
             on_jump=self._jump_to_span,
             feedback_text=self._consistency_feedback,
             enabled=not self._translating(),
-            pending_collision_keys=pending_collision_keys,
-            failed_collision_keys=failed_collision_keys,
-            blocked_collision_keys=blocked_collision_keys,
-            unready_collision_keys=unready_collision_keys,
+            collisions=self._scan_collisions(personal_entries, scan, official, schedule=schedule_lookup),
             on_retry_collision=self.retry_official_collision_check,
             draft_snapshot=snapshot,
         )
@@ -3781,9 +3767,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                     _span_mapping(target_span), pulse=True
                 )
                 if source_span is not None:
-                    self.source_edit.select_raw_span(
-                        _span_mapping(source_span), move_cursor=False
-                    )
+                    located = self.source_edit.select_raw_span(_span_mapping(source_span)) and located
                 else:
                     self.source_edit.setExtraSelections([])
             elif source_span is not None:

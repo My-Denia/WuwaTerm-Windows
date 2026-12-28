@@ -9,7 +9,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QPushButton, QSpinBox  # noqa: E402
 
 from wuwaterm_client import consistency_lqa as clqa  # noqa: E402
 from wuwaterm_client import strings  # noqa: E402
@@ -92,8 +92,58 @@ def test_grouped_speaker_jump_does_not_land_on_an_earlier_mention(qapp):
         landed = []
         for button in jumps:
             button.click()
-            landed.append(view.target_edit.raw_selection())
-        assert sorted(landed) == [(16, 21), (30, 34)]
+            landed.append((view.source_edit.raw_selection(), view.target_edit.raw_selection()))
+        assert sorted(landed) == [((9, 10), (16, 21)), ((16, 17), (30, 34))]
+        assert view.target_edit.raw_text() == target
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+def test_review_chooses_any_name_and_occurrence_without_building_every_card(qapp):
+    names = ["故人" + chr(0x4e01 + i) for i in range(48)]
+    source = "\n\n".join(f"{name}：来吧。" for name in names for _ in range(9))
+    target = "\n\n".join((["Rover: Here."] + ["Traveller: Here."] * 8) * len(names))
+    payload = dict(empty_workfile(), source=source, target=target, direction="en")
+    view = ManuscriptView(ApiClient(None))
+    try:
+        view._replace_document(payload, None, _paired(payload))
+        host = view.consistency_card.issues_host
+        picker = host.findChild(QComboBox)
+        assert picker.count() == len(names)
+        picker.setCurrentText(names[-1])
+        number = host.findChild(QSpinBox)
+        assert number.maximum() == 8
+        assert len(host.findChildren(QPushButton)) <= 5
+        number.setValue(8)
+        assert view.target_edit.raw_selection()[0] == target.rindex("Traveller")
+        assert view.source_edit.raw_selection()[0] == source.rindex(names[-1])
+        last = next(button for button in host.findChildren(QPushButton)
+                    if button.text() == strings.MANUSCRIPT_CONSISTENCY_JUMP_SEGMENT.format(n=432))
+        view._refresh_consistency_lqa()
+        assert host.findChild(QComboBox).currentText() == names[-1]
+        assert not last.isEnabled()
+        view.consistency_card.invalidate_actions()
+        view.target_edit.set_raw_cursor_offset(0)
+        host.findChild(QSpinBox).setValue(4)
+        assert view.target_edit.raw_selection() is None and view.target_edit.raw_cursor_offset() == 0
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+def test_review_distinguishes_repeated_speakers_inside_one_translation_unit(qapp):
+    source = "心：一。\r\n心：二。\r\n心：三。"
+    target = "Heart: One.\r\nHsin: Two.\r\nHeart: Three."
+    doc = Document.seed(source, target, [dict(start=0, end=len(source), left=0, right=len(target))])
+    view = ManuscriptView(ApiClient(None))
+    try:
+        view._replace_document(dict(empty_workfile(), source=source, target=target, direction="en"), None, doc)
+        number = view.consistency_card.issues_host.findChild(QSpinBox)
+        assert number.maximum() == 2
+        number.setValue(2)
+        assert view.source_edit.raw_selection()[0] == source.rindex("心")
+        assert view.target_edit.raw_selection()[0] == target.rindex("Heart")
         assert view.target_edit.raw_text() == target
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
@@ -226,9 +276,11 @@ def test_async_collision_four_state_machine_revision_swap_and_cancel(qapp, tmp_p
             assert client.calls == [("rev-1", (("Skyward", "zh"),))]
             checking_btns = [
                 b for b in view.consistency_card.findChildren(QPushButton)
-                if b.text() == strings.MANUSCRIPT_CONSISTENCY_APPLY_CHECKING
+                if b.text() == strings.MANUSCRIPT_CONSISTENCY_APPLY_GLOSSARY.format(target="天际")
             ]
             assert len(checking_btns) == 1 and not checking_btns[0].isEnabled()
+            assert any(lbl.text() == strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.format(source="Skyward")
+                       for lbl in view.consistency_card.findChildren(QLabel))
 
             client.gate.set()
             await task1
@@ -427,7 +479,7 @@ def test_coexisting_variant_and_personal_rule_share_collision_gate_across_checki
                 if b.text() == strings.MANUSCRIPT_CONSISTENCY_RETRY_COLLISION
             ]
             assert unify_btns and all(not b.isEnabled() for b in unify_btns)
-            assert retry_btns and all(b.isEnabled() for b in retry_btns)
+            assert len(retry_btns) == 1 and retry_btns[0].isEnabled()
 
             for req in (variant_req, glossary_req):
                 p_fail = view._open_consistency_preview(req, "秧秧", "Yanyang")
@@ -455,6 +507,10 @@ def test_coexisting_variant_and_personal_rule_share_collision_gate_across_checki
                 strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source="秧秧") in lbl.text()
                 for lbl in view.consistency_card.findChildren(QLabel)
             )
+
+            assert [lbl.text() for lbl in view.consistency_card.findChildren(QLabel)
+                    if "Yangyang" in lbl.text()] == [
+                strings.MANUSCRIPT_CONSISTENCY_CANDIDATE.format(zh="秧秧", en="Yangyang")]
 
             for req in (variant_req, glossary_req):
                 p_blk = view._open_consistency_preview(req, "秧秧", "Yanyang")
@@ -636,6 +692,7 @@ def test_preview_invalidates_on_draft_edit_and_rechecks_cleanly(qapp, tmp_path) 
         view._finish(outcome, editors=True)
         assert not view.consistency_card.preview_apply_button.isEnabled()
         assert strings.MANUSCRIPT_CONSISTENCY_PREVIEW_STALE in view.consistency_card.preview_notice.text()
+        assert not view.consistency_card.preview_items_host.isEnabled()
 
         # Even forcing _apply_active_consistency_preview refuses to write.
         view._apply_active_consistency_preview((0, 1))
