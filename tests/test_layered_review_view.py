@@ -230,10 +230,10 @@ def test_layer_two_folds_low_confidence_and_leaves_out_what_layer_one_shows(qapp
         # An obsolete structure view cannot suppress a finding while pairing is pending.
         view._controller.edits.open_document(dict(view._payload))
         assert view._controller.reviews.visible_issues()[1] == 0
-        assert view._controller.cached_pairs() is None
+        assert view._controller.edits.cached_pairs() is None
         # Nothing was decided or saved by leaving an issue out.
         assert view._payload.get("semantic_decisions", []) == []
-        assert not view.document_dirty or view._payload["semantic_history"]
+        assert not view.document_dirty or view._controller.reviews.file_payload()["semantic_history"]
     asyncio.run(scenario())
 
 
@@ -434,11 +434,11 @@ def test_long_manuscripts_resolve_an_ambiguous_name_as_a_segment_choice(qapp) ->
         view._start_review()
         await settle(view)
         # Every later 椿 of the second segment is ambiguous; none is a term group.
-        assert view._ambiguous and all(ref is not None and ref[0] == 1 for _, ref in view._ambiguous)
-        assert all("椿" != g["surface"] or g["count"] == 1 for g in view._term_groups_data)
+        assert view._terms.ambiguous and all(ref is not None and ref[0] == 1 for _, ref in view._terms.ambiguous)
+        assert all("椿" != g["surface"] or g["count"] == 1 for g in view._terms.groups)
         view.ambiguous_toggle.click()
         view.ambiguous_list.setCurrentRow(0)
-        finding, ref = view._ambiguous[0]
+        finding, ref = view._terms.ambiguous[0]
         assert view.ambiguous_list.item(0).text().startswith(
             strings.MANUSCRIPT_AMBIGUOUS_ITEM.format(text="椿", number=2))
         view.ambiguous_ignore_button.click()

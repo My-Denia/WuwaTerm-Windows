@@ -11,14 +11,14 @@ U+FDD1 become a newline anywhere).
 from __future__ import annotations
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QMimeData, Qt
 from PySide6.QtGui import QInputMethodEvent, QKeyEvent, QTextCharFormat
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.manuscript import empty_workfile
-from wuwaterm_client.ui.editor_widget import LosslessEditor, _is_safe_bmp
+from wuwaterm_client.ui.editor_widget import LosslessEditor
 from wuwaterm_client.ui.manuscript_view import ManuscriptView
 
 # One sample per character and position: leading, interior and trailing, because
@@ -55,8 +55,8 @@ def test_a_character_qt_rewrites_is_refused_where_it_is_rewritten(qapp, text: st
 
 @pytest.mark.parametrize("text", [
     "今汐站在今州城头",
-    "a\r\nb",          # CRLF, mapped by _display_map
-    "a\xa0b",          # NBSP, mapped by _display_map
+    "a\r\nb",          # CRLF, mapped by _display
+    "a\xa0b",          # NBSP, mapped by _display
     "line\n\nbreak",
     "😀 emoji",
     "",
@@ -79,6 +79,33 @@ def test_a_caret_and_its_composition_stay_with_their_paragraph_when_one_is_inser
     editor.set_raw_text("P1 one.\n\nP2 two.\n\nP4 four.", keep_view=True)
     assert editor.textCursor().position() == editor.toPlainText().index("P4")
     assert editor.textCursor().block().layout().preeditAreaText() == "zhong"
+
+
+def test_writing_the_other_side_preserves_a_selection_being_composed(qapp) -> None:
+    view = ManuscriptView(ApiClient(None))
+    source = "甲\r\n乙😀\xa0遇到今汐。🌙"
+    view._replace_document(dict(empty_workfile(), source=source, target="A", direction="en"))
+    editor = view.source_edit
+    try:
+        assert editor.select_raw_span({"start": 3, "end": 5, "text": "乙😀"})
+        QApplication.sendEvent(editor, QInputMethodEvent("piao", []))
+        view._apply_edit({**view._draft_snapshot(), "target": "Another"}, edits=[("target", 0, 1, 7)])
+        assert editor.textCursor().position() == 2
+        assert editor.textCursor().block().layout().preeditAreaText() == "piao"
+        for part, more in (("漂", "bo"), ("泊", "zhe"), ("者", "")):
+            event = QInputMethodEvent(more, [])
+            event.setCommitString(part)
+            QApplication.sendEvent(editor, event)
+        expected = "甲\r\n漂泊者\xa0遇到今汐。🌙"
+        assert editor.raw_text() == view._payload["source"] == expected
+        assert view._controller.edits.ownership.query("text", side="source") == expected
+        view.undo_button.click()
+        assert editor.raw_text() == source and view.target_edit.raw_text() == "Another"
+        view.redo_button.click()
+        assert editor.raw_text() == expected
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
 
 
 def test_undoing_a_deletion_that_started_with_a_byte_order_mark_keeps_screen_and_manuscript_together(qapp) -> None:
@@ -106,11 +133,9 @@ def test_undoing_a_deletion_that_started_with_a_byte_order_mark_keeps_screen_and
         view.close()
 
 
-def test_fast_bmp_typing_backspace_and_fallback_stay_exact(qapp) -> None:
-    """Fast BMP edit path handles typing/backspace without toPlainText and falls back on astral/CRLF."""
+def test_native_typing_backspace_and_format_changes_stay_exact(qapp) -> None:
     editor = LosslessEditor()
     editor.set_raw_text("第一段。\n\n第二段。")
-    assert editor._safe_bmp
     cur = editor.textCursor()
     cur.setPosition(3)
     editor.setTextCursor(cur)
@@ -120,15 +145,10 @@ def test_fast_bmp_typing_backspace_and_fallback_stay_exact(qapp) -> None:
     QTest.keyClick(editor, Qt.Key.Key_Backspace)
     assert editor.raw_text() == editor.toPlainText() == "第一段。\n\n第二段。"
     assert editor.last_edit == (3, 4, 0)
-    # Astral emoji drops out of BMP fast path and recovers once removed.
     editor.insertPlainText("😀")
-    assert not editor._safe_bmp
     assert editor.raw_text() == editor.toPlainText() == "第一段😀。\n\n第二段。"
     QTest.keyClick(editor, Qt.Key.Key_Backspace)
-    assert editor._safe_bmp
     assert editor.raw_text() == editor.toPlainText() == "第一段。\n\n第二段。"
-    # CR is display-mapped to LF and must not pass _is_safe_bmp.
-    assert not _is_safe_bmp("a\rb") and not _is_safe_bmp("a\r\nb")
     # Format-only changes or replacing text with itself must not emit rawChanged or alter last_edit.
     editor.set_raw_text("hello world")
     editor.last_edit = None
@@ -145,12 +165,47 @@ def test_fast_bmp_typing_backspace_and_fallback_stay_exact(qapp) -> None:
     assert fired == [] and editor.last_edit is None
 
 
+def test_local_edits_keep_raw_whitespace_without_rereading_the_document(qapp, monkeypatch) -> None:
+    editor = LosslessEditor()
+    raw = "甲\r\n🙂乙\xa0🌙\r\n丙"
+    editor.set_raw_text(raw)
+    reads = []
+    read = editor.toPlainText
+    monkeypatch.setattr(editor, "toPlainText", lambda: reads.append(True) or read())
+    editor.set_raw_cursor_offset(4)
+    QTest.keyClick(editor, Qt.Key.Key_A)
+    assert editor.raw_text() == raw[:4] + "a" + raw[4:]
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+    assert editor.raw_text() == raw
+    assert editor.select_raw_span({"start": 4, "end": 7, "text": "乙\xa0🌙"})
+    assert editor.createMimeDataFromSelection().text() == "乙\xa0🌙"
+    data = QMimeData()
+    data.setText("🧪\r\n新")
+    editor.insertFromMimeData(data)
+    assert editor.raw_text() == "甲\r\n🙂🧪\r\n新\r\n丙"
+    assert editor.last_edit == (4, 7, 4)
+    assert editor.select_raw_span({"start": 7, "end": 11, "text": "新\r\n丙"})
+    assert editor.selected_raw_text() == "新\r\n丙"
+    assert reads == []
+    assert read() == "甲\n🙂🧪\n新\n丙"
+
+
+def test_overlap_of_unchanged_edges_is_safe_when_the_raw_characters_agree(qapp) -> None:
+    editor = LosslessEditor()
+    editor.set_raw_text("f\xa0 🌙\r\nfl🌟里")
+    editor.selectAll()
+    editor.textCursor().insertText("fl🌟里")
+    assert editor.raw_text() == editor.toPlainText() == "fl🌟里"
+
+
 def test_mixed_line_ends_and_adjacent_astral_characters_keep_exact_selection(qapp):
     editor = LosslessEditor()
     for raw in ("壹\r\n🐉🐉今汐", "🐉甲\r\n乙🐉今汐", "今汐"):
         editor.set_raw_text(raw, keep_view=True)
         shown = raw.replace("\r\n", "\n")
-        valid = {len(shown[:i].encode("utf-16-le")) // 2: i for i in range(len(shown) + 1)}
+        valid = {len(raw[:i].replace("\r\n", "\n").encode("utf-16-le")) // 2: i
+                 for i in range(len(raw) + 1) if not i or raw[i-1:i+1] != "\r\n"}
+        assert editor.toPlainText() == shown
         for pos in range(max(valid) + 2):
             assert editor._boundary_at(pos) == valid.get(pos)
         start = raw.index("今汐")

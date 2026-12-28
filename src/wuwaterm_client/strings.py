@@ -763,6 +763,8 @@ MANUSCRIPT_SEGMENTS_NOTE = "长稿按段检查，原文和译文每段各限 1,8
 MANUSCRIPT_SEGMENT_ITEM = "第 {number} 段 · {status}（原文 {source} 字，译文 {target} 字）"
 MANUSCRIPT_SEGMENT_STATUS = {
     "reviewed": "已检查",
+    "screened": "已筛查",
+    "incomplete_supplement": "AI 补查未完成",
     "saved": "已保存，待确认",
     "stale": "需重新检查",
     "pending": "未检查",
@@ -1157,11 +1159,15 @@ MANUSCRIPT_TARGET_REASONS = {
 }
 MANUSCRIPT_TARGET_TOOLTIP = "优先关注 P{priority}：{reasons}"
 MANUSCRIPT_SEGMENT_TARGET_MARK = " · 优先 P{priority}"
-MANUSCRIPT_SEGMENT_TARGET_CLEAN = " · 无风险触发"
-MANUSCRIPT_REPAIR_PREVIEW = "预检修复"
-MANUSCRIPT_REPAIR_PREVIEW_RUNNING = "正在预检候选修复…"
-MANUSCRIPT_REPAIR_PREVIEW_SAFE = "预检通过（可安全应用，需人工确认）"
-MANUSCRIPT_REPAIR_PREVIEW_UNSAFE = "预检未通过（存在风险，已阻止应用）"
+MANUSCRIPT_SEMANTIC_SCREENED = "{count} 段只有规则筛查结果。"
+MANUSCRIPT_SUPPLEMENT_INCOMPLETE = "{count} 段 AI 补查未完成，可以再次补查。"
+MANUSCRIPT_CHECK_SCREENED = "用 AI 补查这 {count} 段"
+MANUSCRIPT_REPAIR_PREVIEW = "核对替换影响"
+MANUSCRIPT_REPAIR_PREVIEW_UNAVAILABLE = "当前服务无法预检，请对照原文确认。"
+MANUSCRIPT_REPAIR_PREVIEW_LIMIT = "这处替换超出预检范围，请缩短选区或译文。"
+MANUSCRIPT_REPAIR_PREVIEW_RUNNING = "正在核对…"
+MANUSCRIPT_REPAIR_PREVIEW_SAFE = "未发现新增的结构或术语问题。请核对句意后采纳。"
+MANUSCRIPT_REPAIR_PREVIEW_UNSAFE = "这项替换有风险。请调整译文或换个候选。"
 MANUSCRIPT_REPAIR_PREVIEW_NEW_L1 = "新增结构问题：{rules}"
 MANUSCRIPT_REPAIR_PREVIEW_RESOLVED_L1 = "修复结构问题：{rules}"
 MANUSCRIPT_REPAIR_PREVIEW_ATTRIBUTION = "数值归属疑似错配已消除"
@@ -1214,8 +1220,12 @@ MANUSCRIPT_TERM_SAVED_NOTE = "已保存，还没按当前词典检查"
 MANUSCRIPT_TERM_GROUP_STATUS_SAVED = MANUSCRIPT_SEGMENT_STATUS["saved"]
 MANUSCRIPT_TERM_GROUP_HEADER = "> {surface}（{count} 处） · {status}\n   {distribution}"
 MANUSCRIPT_TERM_GROUP_UNVERIFIED = "另有 {count} 段需重新检查：{segments}"
-MANUSCRIPT_TERM_OCCURRENCE_ROW = "#{segment} · {summary}\n原文：{source_context}\n译文：{target_context}"
-MANUSCRIPT_TERM_OCCURRENCE_TOOLTIP = "第 {segment} 段 · {summary}\n原文上下文：{source_context}\n译文上下文：{target_context}"
+MANUSCRIPT_TERM_HIT = "译文"
+MANUSCRIPT_TERM_PAIRED = "对应段落"
+MANUSCRIPT_TERM_WINDOW = "检查范围摘录"
+MANUSCRIPT_TERM_PAIRED_NOTE = "已定位到对应段落，未找到具体译词。"
+MANUSCRIPT_TERM_OCCURRENCE_ROW = "#{segment} · {summary}\n原文：{source_context}\n{target_label}：{target_context}"
+MANUSCRIPT_TERM_OCCURRENCE_TOOLTIP = "第 {segment} 段 · {summary}\n原文上下文：{source_context}\n{target_label}：{target_context}"
 MANUSCRIPT_TERM_TARGET_MISS = "未命中"
 MANUSCRIPT_TERM_DISTRIBUTION_ITEM = "{label} ×{count}"
 MANUSCRIPT_TERM_FILTER_EMPTY = "当前筛选条件下没有匹配的术语条目。"
@@ -1853,6 +1863,12 @@ CONFIRM_FORGET_LLM_KEY_MESSAGE = "要从这台计算机上删除当前模型端�
 
 CORE_CATEGORY = "本地词库与 Core"
 CORE_TITLE = "本地 Core"
+CORE_EDITOR = "桌面编辑器"
+CORE_EDITOR_VERSION = "Windows {version} · 内核 {kernel}"
+CORE_EDITOR_LINK = (
+    '<br>已有更新的内核。编辑器随 <a href="https://github.com/My-Denia/WuwaTerm-Windows/releases/latest">'
+    'Windows 客户端</a> 更新。'
+)
 CORE_RUNNING = "正在运行"
 CORE_BUILTIN = "内置版本"
 CORE_NEXT = "下次启动"
@@ -1870,7 +1886,7 @@ CORE_INSTALLED_SUFFIX = "（已安装）"
 CORE_INSTALL = "安装所选版本"
 CORE_RESTORE = "恢复内置"
 CORE_ROLLBACK = "回退到 {version}"
-CORE_UNCHECKED = "尚未检查更新。版本选择会立即保存，下次启动客户端时生效。"
+CORE_UNCHECKED = "更换 Core 将在下次启动时生效。桌面编辑器单独更新。"
 CORE_CHECKING = "正在检查 Windows 版 Core…"
 CORE_LATEST = "最新 Windows 版 Core 为 {version}。安装时校验兼容性，下次启动客户端时生效。"
 CORE_NO_RELEASES = "暂未找到可选的 Windows 版 Core。"

@@ -17,18 +17,22 @@ Offsets are Unicode scalar indices into the whole manuscript side. Report
 offsets are relative to the segment core that was sent and are converted once,
 on arrival, by adding the core start.
 
-Pure Python: no Qt, no HTTP.
+No Qt or HTTP. The native document maps all ranges for an edited side at once.
 """
 from __future__ import annotations
 
 import copy
 import functools
-import hashlib
 import json
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 from . import semantic
+from .document.ownership import review_positions
+from .semantic import occurrence_tuple, text_revision as revision
+
+if TYPE_CHECKING:
+    from .targeted_review import TargetedRepairPreviewResult, TargetedReviewTarget
 
 DECIDED = ("accepted", "adjusted", "ignored")
 # Display states, derived on demand from the decisions in the payload.
@@ -37,31 +41,6 @@ STATE_NEEDS_RECONFIRM = "needs_reconfirm"
 STATE_STALE = "stale"
 STATE_IGNORED_CARRIED = "ignored_carried"
 UNHANDLED = (STATE_PENDING, STATE_NEEDS_RECONFIRM, STATE_STALE)
-
-
-def revision(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _shift(start: int, end: int, p: int, old_end: int, new_end: int) -> tuple[int, int, bool]:
-    """Move ``[start, end)`` across the edit ``[p, old_end) -> [p, new_end)``.
-
-    Returns the new range and whether the edit overlapped it. An insertion at
-    either boundary does not overlap; one strictly inside does.
-    """
-    if end <= p and not (start == end == p):
-        return start, end, False
-    if start >= old_end:
-        delta = new_end - old_end
-        return start + delta, end + delta, False
-    return start, end, True
-
-
-def shift_span(span: dict | None, p: int, old_end: int, new_end: int) -> tuple[dict | None, bool]:
-    if span is None:
-        return None, False
-    start, end, hit = _shift(span["start"], span["end"], p, old_end, new_end)
-    return {"start": start, "end": end, "text": span["text"]}, hit
 
 
 def span_live(span: dict | None, text: str) -> bool:
@@ -102,6 +81,9 @@ class LiveIssue:
     # dropped by the reuse rule, contract changed). Not part of any snapshot,
     # so undo and redo can never make such an issue actionable again.
     basis_lost: bool = False
+    # Evidence belongs to this occurrence. Keep at most one answer per
+    # offered wording, only for the exact local request it checked.
+    previews: dict[str, tuple[tuple, TargetedRepairPreviewResult | str]] = field(default_factory=dict)
 
     @property
     def id(self) -> str:
@@ -133,11 +115,10 @@ class SegmentResult:
     sent_target: str
     source_core: tuple[int, int]   # current positions of the sent cores
     target_core: tuple[int, int]
-    hard_cut: bool
     report: dict[str, Any] | None
-    index: int = 0
     issues: list[LiveIssue] = field(default_factory=list)
     invalid: bool = False
+    imported: bool = False
 
     def current(self, source: str, target: str) -> bool:
         (a, b), (c, d) = self.source_core, self.target_core
@@ -154,48 +135,44 @@ class Session:
 
     def __init__(self) -> None:
         self.results: list[SegmentResult] = []
-        # The pair whose request is in flight; edits move it like a result.
-        self.pending: SegmentResult | None = None
-        # Bumped by every change to what this session holds. A reader that caches
-        # something derived from these results cannot see an in-place edit or a
-        # re-used object address otherwise: only a counter always moves.
-        self.version: int = 0
+        # Indices are relative to current windows. Missing means not screened.
+        # None is a negative deterministic screen, never an AI report.
+        self.targets: dict[int, TargetedReviewTarget | None] = {}
+        self.failures: dict[int, str] = {}
 
     def clear(self) -> None:
         self.results.clear()
-        self.pending = None
-        self.version += 1
+        self.targets.clear()
+        self.failures.clear()
 
     # -- edits -----------------------------------------------------------
-    def apply_edit(self, side: str, start: int, old_end: int, new_len: int,
-                   exempt: LiveIssue | None = None) -> None:
-        """One replacement the editor or the workbench actually performed.
-
-        ``exempt`` is the issue whose own accept or adjust made this edit.
-        """
-        p, new_end = start, start + new_len
-        source_side = side == "source"
-        for result in self.results + ([self.pending] if self.pending is not None else []):
-            core = result.source_core if source_side else result.target_core
-            a, b, hit = _shift(core[0], core[1], p, old_end, new_end)
-            if source_side:
-                result.source_core = (a, b)
-            else:
-                result.target_core = (a, b)
-            result.invalid = result.invalid or hit
-            for issue in result.issues:
-                keys = ("source_span",) if source_side else ("target_span", "suggestion_span")
-                for key in keys:
-                    span, hit = shift_span(getattr(issue, key), p, old_end, new_end)
-                    setattr(issue, key, span)
-                    if hit and issue is not exempt:
-                        issue.invalid = True
-        self.version += 1
+    def apply_edits(self, side: str, edits: list[tuple[int, int, int]], exempt: LiveIssue | None = None) -> None:
+        """Move live suggestions with their text. An issue cannot invalidate its own acceptance."""
+        if not self.results:
+            return
+        core = side + "_core"
+        keys = ("source_span",) if side == "source" else ("target_span", "suggestion_span")
+        spans = [(issue, key, span) for result in self.results for issue in result.issues for key in keys
+                 if (span := getattr(issue, key)) is not None]
+        ranges = [getattr(result, core) for result in self.results]
+        ranges.extend((s["start"], s["end"]) for _, _, s in spans)
+        positions = iter(review_positions(edits, ranges))
+        for result in self.results:
+            a, b, hit = next(positions)
+            setattr(result, core, (a, b))
+            result.invalid |= hit
+        for issue, key, span in spans:
+            a, b, hit = next(positions)
+            if hit:
+                if issue is not exempt:
+                    issue.invalid = True
+            elif a != span["start"]:
+                setattr(issue, key, {**span, "start": a, "end": b})
 
     def snapshot(self) -> dict:
         """Positions and validity, so undo can restore them with the text."""
         state: dict[int, Any] = {}
-        for result in self.results + ([self.pending] if self.pending is not None else []):
+        for result in self.results:
             state[id(result)] = (result, result.source_core, result.target_core, result.invalid)
             for issue in result.issues:
                 state[id(issue)] = (issue, issue.source_span, issue.target_span, issue.suggestion_span, issue.invalid)
@@ -203,7 +180,7 @@ class Session:
 
     def restore(self, state: dict) -> None:
         """Objects created after the snapshot cannot be mapped back: invalid."""
-        for result in self.results + ([self.pending] if self.pending is not None else []):
+        for result in self.results:
             saved = state.get(id(result))
             if saved is None or saved[0] is not result:
                 result.invalid = True
@@ -217,21 +194,31 @@ class Session:
                     issue.invalid = True
                 else:
                     _, issue.source_span, issue.target_span, issue.suggestion_span, issue.invalid = kept
-        self.version += 1
 
     # -- results ---------------------------------------------------------
     def add(self, result: SegmentResult) -> None:
         self.results.append(result)
         self.results.sort(key=lambda r: r.source_core)
-        self.version += 1
 
-    def rebuild(self, pairs, source: str, target: str, basis: "Basis") -> None:
-        """Apply the segment reuse rule (see ``Basis``) to every cached result."""
-        kept = []
+    def live_results(self, pairs, source: str, target: str):
+        """The editor moves ranges. Resolve each current window once, including its new ordinal."""
+        ready = {p.source.core_start: p for p in pairs if p.status == "ready"}
         for result in self.results:
-            if not any(p.status == "ready" and result.matches(p, source, target) for p in pairs):
-                continue
-            if result.report is not None and not (basis.semantic_required and semantic_part_valid(result)):
+            pair = ready.get(result.source_core[0])
+            if pair is not None and result.matches(pair, source, target):
+                yield pair, result
+
+    def reviewed(self, pairs, source: str, target: str) -> set[int]:
+        """Only complete, fresh model reports count towards AI coverage."""
+        return {pair.index for pair, result in self.live_results(pairs, source, target) if semantic_part_valid(result)}
+
+    def rebuild(self, pairs, source: str, target: str, *, semantic: bool) -> None:
+        """Keep exact current ranges. Invalidate decisions' supporting reports
+        when the server no longer offers semantic review."""
+        kept = []
+        for _, result in self.live_results(pairs, source, target):
+            if (result.report is not None and not result.imported
+                    and not (semantic and semantic_part_valid(result))):
                 # No longer a usable semantic result (for example the server
                 # stopped listing semantic-review-v1): its issues stay visible
                 # as needing reconfirmation, never actionable; decisions stay.
@@ -241,7 +228,6 @@ class Session:
             if result.report is not None or result.issues:
                 kept.append(result)
         self.results = kept
-        self.version += 1
 
     def result_for(self, pair, source: str, target: str) -> SegmentResult | None:
         if pair.status != "ready":
@@ -251,38 +237,14 @@ class Session:
                 return result
         return None
 
-    def issues(self) -> list[LiveIssue]:
-        return [issue for result in self.results for issue in result.issues]
+    def screened_clean(self, pair) -> bool:
+        return pair.index in self.targets and self.targets[pair.index] is None
 
+    def issues(self, *, fresh_only: bool = False) -> list[LiveIssue]:
+        return [issue for result in self.results if not (fresh_only and result.imported) for issue in result.issues]
 
-@dataclass(frozen=True)
-class Basis:
-    """What a semantic segment result must have been produced under to be reused.
-
-    SEMANTIC SEGMENT REUSE RULE (the one place it is defined; README quotes
-    it): a cached semantic result (semantic report, failure or note, or the
-    answer to a request in flight) is used only when
-
-    1. its core ranges equal those of a current *ready* pair exactly, and
-       both sides' texts at those ranges are the ones that were sent (text
-       version) and no edit has overlapped them since; and
-    2. its basis equals the current basis: the Core capabilities (when the
-       server lists semantic-review-v1 a segment is complete only with a
-       complete semantic report; when it does not, no semantic report is
-       reused) and the contract version (semantic-review-v1).
-
-    At the start of every run the plan is rebuilt from the current pairing
-    and everything else is dropped. Decisions are not segment results: they
-    stay in the manuscript and follow the occurrence rules. Long-manuscript
-    term results follow the segment record reuse rule in
-    ``segment_records`` instead; they live in the manuscript itself.
-    """
-
-    semantic_required: bool        # the server lists semantic-review-v1
-
-    def needs(self, result: "SegmentResult | None") -> bool:
-        """Whether one ready pair needs a semantic request."""
-        return self.semantic_required and (result is None or not semantic_part_valid(result))
+    def report_for(self, issue: LiveIssue) -> SegmentResult | None:
+        return next((r for r in self.results if issue in r.issues), None)
 
 
 # COORDINATE RULE (alongside the reuse rule above; one place):
@@ -292,7 +254,7 @@ class Basis:
 #   ``make_decision``, ``_matches_decision``). These never change.
 # * Every position comparison uses current coordinates: ``LiveIssue``
 #   ``source_span``/``target_span``/``suggestion_span`` and the result cores,
-#   which edits shift (``Session.apply_edit``) and undo/redo restore
+#   which edits shift (``Session.apply_edits``) and undo/redo restore
 #   (``Session.snapshot``/``restore``). Re-review compares recovered decision
 #   spans with ``_current_view`` of each issue; highlighting, liveness and
 #   accept/adjust use the current spans.
@@ -300,7 +262,7 @@ class Basis:
 # belong to (recovered with ``recover_span`` first).
 
 def semantic_part_valid(result: SegmentResult) -> bool:
-    return (result.report is not None and result.report["status"] == "complete"
+    return (not result.imported and result.report is not None and result.report["status"] == "complete"
             and result.report["review_version"] == semantic.REVIEW_VERSION)
 
 
@@ -349,6 +311,8 @@ def reconcile(decisions: list[dict], texts: dict[str, str], source: str, target:
     """
     from .manuscript import recover_span
 
+    if not decisions:
+        return []
     source_revision, target_revision = revision(source), revision(target)
 
     def text_for(rev: str, current: str, current_rev: str) -> str | None:
@@ -454,14 +418,6 @@ def _current_view(issue: LiveIssue) -> dict:
 
 def _key(decision: dict) -> str:
     return json.dumps(decision, sort_keys=True, ensure_ascii=False)
-
-
-def occurrence_tuple(decision: dict) -> tuple:
-    """The occurrence identity as a tuple (same fields as Web ``occurrenceKey``)."""
-    def bounds(span):
-        return None if span is None else (span["start"], span["end"])
-    return (decision["category"], decision["source_revision"], decision["target_revision"],
-            bounds(decision["source_span"]), bounds(decision["target_span"]))
 
 
 def _matches_decision(issue: LiveIssue, decision: dict) -> bool:
@@ -620,6 +576,8 @@ def semantic_texts_for(decisions: list[dict], known: dict[str, str], source: str
                        limit: int = 16) -> list[dict]:
     """Web ``buildSemanticTexts``: the verified old texts that ``ignored``
     decisions need beyond the current texts, newest decisions first kept."""
+    if not decisions:
+        return []
     current = {revision(source), revision(target)}
     wanted: list[str] = []
     for decision in reversed(decisions):

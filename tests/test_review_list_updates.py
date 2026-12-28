@@ -286,7 +286,7 @@ def test_add_remove_findings_touches_only_the_rows_it_changed(qapp) -> None:
         view._controller.reviews.capabilities = frozenset()
         view._term_basis = basis
         view._replace_document(payload)
-        view._records()
+        view._controller.edits.records(view._term_basis)
         view._show_track(0)
         index = view.term_filter_combo.findData("all")
         if index >= 0:
@@ -296,7 +296,7 @@ def test_add_remove_findings_touches_only_the_rows_it_changed(qapp) -> None:
 
         findings_spy.reset()
         groups_spy.reset()
-        view._put_parts(parts)
+        view._controller.edits.put_parts(parts)
         view._show_segment_term_report()
         qapp.processEvents()
 
@@ -315,7 +315,7 @@ def test_add_remove_findings_touches_only_the_rows_it_changed(qapp) -> None:
         # The same edit coming back is a no-op for the models.
         findings_spy.reset()
         groups_spy.reset()
-        view._put_parts(base_parts)
+        view._controller.edits.put_parts(base_parts)
         view._show_segment_term_report()
         qapp.processEvents()
         restored = findings_spy.snapshot()
@@ -339,14 +339,7 @@ def test_add_remove_findings_touches_only_the_rows_it_changed(qapp) -> None:
         qapp.processEvents()
 
 
-def test_a_segment_status_is_rebuilt_when_a_counter_it_is_keyed_on_moves(qapp) -> None:
-    """The status cache must be keyed on both change counters.
-
-    Neither half of the state shows up in object identity: session results are
-    edited in place and the failure map is written in place, so a cache keyed only
-    on object addresses and lengths looks unchanged across both and a pair already
-    asked about keeps answering from before the change.
-    """
+def test_segment_status_tracks_in_place_failures_without_a_second_cache(qapp) -> None:
     from wuwaterm_client.api import ApiClient
     from wuwaterm_client.ui.manuscript_view import ManuscriptView
 
@@ -361,33 +354,15 @@ def test_a_segment_status_is_rebuilt_when_a_counter_it_is_keyed_on_moves(qapp) -
         # recorded failure that decides this pair's status.
         view._term_basis = None
         view._replace_document(payload)
-        pairs = view._current_pairs()
-        key = view._segment_key(pairs[0])
+        pairs = view._controller.edits.current_pairs()
+        key = pairs[0].index
 
-        # Asked once with no failure: that answer is now cached for this pair.
         assert view._segment_status(pairs[0]) == "saved"
-        length_before = len(view._segment_failures)
-
-        # Written in place, into the same dict, at the same length.
-        view._segment_failures[key] = "failed"
-        assert len(view._segment_failures) == length_before + 1
-        view._controller.reviews.segment_failures_version += 1
+        view._session.failures[key] = "failed"
         assert view._segment_status(pairs[0]) == "failed"
 
-        # Removed in place, back to the same length, and back to the answer.
-        view._segment_failures.pop(key, None)
-        view._controller.reviews.segment_failures_version += 1
+        view._session.failures.pop(key, None)
         assert view._segment_status(pairs[0]) == "saved"
-
-        # The session's counter is part of the same key: an edit inside the
-        # session must put the version the key was built from out of date.
-        view._segment_status(pairs[0])
-        version = view._controller.session.version
-        assert view._segment_status_vals[5] == version
-        view._controller.session.apply_edit("target", 0, 0, 5)
-        assert view._controller.session.version > version
-        view._segment_status(pairs[0])
-        assert view._segment_status_vals[5] == view._controller.session.version
     finally:
         view._derived_timer.stop()
         view._caret_timer.stop()

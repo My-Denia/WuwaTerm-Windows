@@ -1734,8 +1734,10 @@ def test_core_install_survives_settings_close_without_switching_the_running_core
     selected = "1.1.0"
     release = asyncio.Event()
 
+    monkeypatch.setattr(core_updates, "editor_kernel_version", lambda: "0.4.9")
+
     async def available():
-        return tuple(core_updates.CoreVersion(v, "v" + v) for v in ("1.3.0", "1.2.0"))
+        return tuple(core_updates.CoreVersion(v, "v" + v, "0.4.10") for v in ("1.3.0", "1.2.0"))
 
     async def install(version):
         nonlocal selected
@@ -1760,8 +1762,10 @@ def test_core_install_survives_settings_close_without_switching_the_running_core
         dialog = SettingsDialog(config, host, dictionary_bootstrap=feed)
         dialog.category_buttons[3].click()
         card = dialog.core_settings
+        assert "0.4.9" in card.editor.text() and "href" not in card.editor.text()
         card.check.click()
         await card.actions.task
+        assert "WuwaTerm-Windows/releases/latest" in card.editor.text()
         card.versions.setCurrentIndex(1)
         card.install.click()
         dialog.reject()
@@ -1774,6 +1778,7 @@ def test_core_install_survives_settings_close_without_switching_the_running_core
         await card.actions.task
         assert "1.2.0" in card.next_start.text()
         assert "1.1.0" in card.running.text()
+        assert "0.4.9" in card.editor.text() and "0.4.10" not in card.editor.text()
         assert card.restore.isVisibleTo(reopened)
         assert not card.progress.is_running()
         reopened.reject()

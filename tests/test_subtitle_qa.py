@@ -274,7 +274,7 @@ def test_proofsheet_notes_include_current_structure_check_and_drop_stale_ones(
             assert view._controller.reviews.structure.phase == "done"
 
         asyncio.run(run_structure())
-        assert view._controller.reviews.structure_views(view._current_pairs())[0].flagged
+        assert view._controller.reviews.structure_views(view._controller.edits.current_pairs())[0].flagged
 
         first = tmp_path / "structure.csv"
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (str(first), ""))
@@ -286,7 +286,7 @@ def test_proofsheet_notes_include_current_structure_check_and_drop_stale_ones(
         # Editing the target invalidates that segment's structure result, so
         # its old note must not travel into the next sheet.
         _set_target(view, "The price is 100 yuan.\n\nJinhsi")
-        assert view._controller.reviews.structure_views(view._current_pairs())[0].result is None
+        assert view._controller.reviews.structure_views(view._controller.edits.current_pairs())[0].result is None
         second = tmp_path / "structure-edited.csv"
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (str(second), ""))
         assert view.export_proofsheet()

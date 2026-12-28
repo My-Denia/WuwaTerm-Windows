@@ -1,58 +1,18 @@
-"""Single authoritative dictionary provenance service (pure Python).
-
-Consolidates live ``GET /v1/meta``, ``GET /v1/dictionary``, and ``POST /v1/reviews``
-dictionary provenance arbitration into one stateful service with monotonic request
-sequencing. Previously, both ``ManuscriptView`` and ``DocumentRunController`` kept
-parallel copies of these fields and synchronised them ad-hoc; this service is now
-the sole source of truth.
-"""
+"""Resolve live dictionary evidence for translation memory in the open workbench."""
 from __future__ import annotations
 
-import copy
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from typing import Any, Protocol
 
 from .. import semantic
 from .. import translation_memory as tm
 from ..errors import ERROR_CANCELLED, ClientError
 
-IDENTITY_FRESH = "fresh"
-IDENTITY_UNSUPPORTED = "unsupported"
-IDENTITY_FAILED = "failed"
-IDENTITY_SUPERSEDED = "superseded"
-
-
 class DictionaryIdentity(Protocol):
     """One ``GET /v1/dictionary`` answer, as far as provenance reads it."""
 
     revision: str
     source_game_version: str | None
-
-
-class MetaSnapshot(Protocol):
-    """One ``GET /v1/meta`` answer, as far as provenance reads it."""
-
-    schema_version: str
-    source_commit: str
-    term_count: int
-    source_game_version: str | None
-
-
-@dataclass(frozen=True)
-class MetaUpdateOutcome:
-    changed: bool = False
-    reset_capabilities: bool = False
-
-
-@dataclass(frozen=True)
-class ReviewDictionaryOutcome:
-    changed: bool = False
-    request_meta_refresh: bool = False
-
-
-def normalized_game_version(value: object) -> str | None:
-    return tm.normalize_provenance_value(value)
 
 
 def dictionary_matches_meta(dictionary: Mapping[str, Any], meta: Any) -> bool:
@@ -71,8 +31,8 @@ def identity_matches_meta(identity: Any, meta: Any) -> bool:
         getattr(identity, "schema_version", None) == meta.schema_version
         and getattr(identity, "source_commit", None) == meta.source_commit
         and getattr(identity, "term_count", None) == meta.term_count
-        and normalized_game_version(getattr(identity, "source_game_version", None))
-        == normalized_game_version(getattr(meta, "source_game_version", None))
+        and tm.normalize_provenance_value(getattr(identity, "source_game_version", None))
+        == tm.normalize_provenance_value(getattr(meta, "source_game_version", None))
     )
 
 
@@ -92,7 +52,6 @@ class DictionaryProvenanceService:
         self.live_review_dictionary: dict[str, Any] | None = None
         self.dictionary_request_seq = 0
         self.applied_dictionary_seq = 0
-        self.identity_probe_state: str | None = None
 
     def set_callbacks(
         self,
@@ -150,20 +109,16 @@ class DictionaryProvenanceService:
 
     def apply_identity(self, identity: DictionaryIdentity | None, *, seq: int | None = None) -> bool:
         """Install an identity answer unless a newer request already decided it."""
-        if seq is not None and seq < self.applied_dictionary_seq:
+        if seq is None:
+            seq = self.begin_identity_request()
+        if seq < self.applied_dictionary_seq:
             return False
-        self.applied_dictionary_seq = max(
-            self.applied_dictionary_seq,
-            self.dictionary_request_seq if seq is None else seq,
-        )
+        self.applied_dictionary_seq = seq
         self._write_service_dictionary(identity)
         return True
 
-    def set_service_dictionary(self, identity: DictionaryIdentity | None) -> None:
-        self.apply_identity(identity, seq=self.begin_identity_request())
-
-    def set_service_meta(self, meta: Any | None) -> MetaUpdateOutcome:
-        """Update live ``GET /v1/meta`` and retire conflicting cached identity/review state."""
+    def set_service_meta(self, meta: Any | None) -> bool:
+        """Retire conflicting statements. Return whether the capabilities must be refreshed."""
         if meta is None:
             changed = (
                 self.service_meta is not None
@@ -175,7 +130,7 @@ class DictionaryProvenanceService:
             changed = self.forget_service_dictionary() or changed
             if changed:
                 self._notify_changed()
-            return MetaUpdateOutcome(changed=changed, reset_capabilities=False)
+            return False
 
         previous_meta = self.service_meta
         changed = previous_meta != meta
@@ -198,14 +153,14 @@ class DictionaryProvenanceService:
                 previous_meta.schema_version != meta.schema_version
                 or previous_meta.source_commit != meta.source_commit
                 or previous_meta.term_count != meta.term_count
-                or normalized_game_version(previous_meta.source_game_version)
-                != normalized_game_version(meta.source_game_version)
+                or tm.normalize_provenance_value(previous_meta.source_game_version)
+                != tm.normalize_provenance_value(meta.source_game_version)
             )
         ):
             self.retire_requests()
         if changed:
             self._notify_changed()
-        return MetaUpdateOutcome(changed=changed, reset_capabilities=reset_capabilities)
+        return reset_capabilities
 
     def clear_live_provenance(self, *, seq: int | None = None) -> bool:
         """Forget both live statements about the served dictionary unless superseded."""
@@ -220,42 +175,26 @@ class DictionaryProvenanceService:
         self._notify_changed()
         return True
 
-    def record_live_review_dictionary(self, dictionary: Mapping[str, Any] | None) -> ReviewDictionaryOutcome:
-        """Record dictionary metadata returned by a live ``POST /v1/reviews`` call."""
+    def record_live_review_dictionary(self, dictionary: Mapping[str, Any] | None) -> None:
+        """A live review can contradict earlier evidence. Repeated confirmations need no UI refresh."""
         if not isinstance(dictionary, Mapping):
-            return ReviewDictionaryOutcome(changed=False, request_meta_refresh=False)
-        recorded = copy.deepcopy(dict(dictionary))
-        identity = self.service_dictionary
-        if identity is not None:
-            review_revision = tm.normalize_provenance_value(recorded.get("revision"))
-            if review_revision is not None and review_revision != identity.revision:
-                self.live_review_dictionary = None
-                self.forget_service_dictionary()
-                self._notify_meta_refresh()
-                self._notify_changed()
-                return ReviewDictionaryOutcome(changed=True, request_meta_refresh=True)
-        if self.service_meta is not None and not dictionary_matches_meta(recorded, self.service_meta):
+            return
+        revision = tm.normalize_provenance_value(dictionary.get("revision"))
+        if self.service_dictionary and revision and revision != self.service_dictionary.revision:
+            self.clear_live_provenance()
+            self._notify_meta_refresh()
+        elif self.service_meta and not dictionary_matches_meta(dictionary, self.service_meta):
             self.live_review_dictionary = None
             self.retire_requests()
             self._notify_meta_refresh()
             self._notify_changed()
-            return ReviewDictionaryOutcome(changed=True, request_meta_refresh=True)
-        self.live_review_dictionary = recorded
-        self._notify_changed()
-        return ReviewDictionaryOutcome(changed=True, request_meta_refresh=False)
+        elif dictionary != self.live_review_dictionary:
+            self.live_review_dictionary = dict(dictionary)
+            self._notify_changed()
 
-    def reset_for_endpoint_change(self) -> None:
+    def reset(self) -> None:
         self.service_meta = None
-        self.live_review_dictionary = None
-        self.forget_service_dictionary()
-        self.identity_probe_state = None
-        self._notify_changed()
-
-    def reset_for_credential_change(self) -> None:
-        self.service_meta = None
-        self.live_review_dictionary = None
-        self.forget_service_dictionary()
-        self._notify_changed()
+        self.clear_live_provenance()
 
     def terms_db_revision(self) -> str | None:
         """The verified live dictionary revision (fail-closed)."""
@@ -274,13 +213,13 @@ class DictionaryProvenanceService:
         """The live game version from identity, meta, or live review dictionary."""
         identity = self.service_dictionary
         if identity is not None:
-            return normalized_game_version(getattr(identity, "source_game_version", None))
+            return tm.normalize_provenance_value(getattr(identity, "source_game_version", None))
         if self.service_meta is not None:
-            return normalized_game_version(getattr(self.service_meta, "source_game_version", None))
+            return tm.normalize_provenance_value(getattr(self.service_meta, "source_game_version", None))
         dictionary = self.live_review_dictionary
         if isinstance(dictionary, dict):
             for key in ("game_version", "source_game_version"):
-                version = normalized_game_version(dictionary.get(key))
+                version = tm.normalize_provenance_value(dictionary.get(key))
                 if version is not None:
                     return version
         return None
@@ -292,54 +231,36 @@ class DictionaryProvenanceService:
         self,
         api_client: Any,
         *,
-        is_configured: bool,
         on_capabilities: Callable[[frozenset[str]], None],
-        begin_request: Callable[[], int | None] | None = None,
-        apply_identity: Callable[..., bool] | None = None,
-        clear_provenance: Callable[..., bool] | None = None,
+        current: Callable[[], bool],
     ) -> DictionaryIdentity | None:
-        """Probe ``/v1/capabilities`` and ``/v1/dictionary`` with monotonic sequencing."""
-        self.identity_probe_state = None
-        if not is_configured:
-            return None
-        getter = getattr(api_client, "get_dictionary", None)
-        _begin = begin_request or self.begin_identity_request
-        _apply = apply_identity or self.apply_identity
-        _clear = clear_provenance or self.clear_live_provenance
-        seq = _begin()
+        """Resolve foreground and background requests against the same live statements.
+
+        Missing capability or a 404 keeps the review fallback. An unreadable
+        identity drops both statements. A cancelled or retired request cannot
+        clear a newer answer, publish capabilities, or contact a new service.
+        """
+        seq = self.begin_identity_request()
+        identity = capabilities = None
         try:
             capabilities = await api_client.get_capabilities()
+            if not current():
+                return None
+            if semantic.CAPABILITY_DICTIONARY_IDENTITY in capabilities:
+                # Order dictionary replies by the actual dictionary request,
+                # not the capability lookup that preceded it.
+                seq = self.begin_identity_request()
+                identity = await api_client.get_dictionary()
+        except Exception as exc:
+            if not current() or (isinstance(exc, ClientError) and exc.code == ERROR_CANCELLED):
+                return None
+            applied = self.clear_live_provenance(seq=seq)
+        else:
+            if not current():
+                return None
+            applied = self.apply_identity(identity, seq=seq)
+        if not applied:
+            return None
+        if capabilities is not None:
             on_capabilities(capabilities)
-            if semantic.CAPABILITY_DICTIONARY_IDENTITY not in capabilities or not callable(getter):
-                if not _apply(None, seq=seq):
-                    self.identity_probe_state = IDENTITY_SUPERSEDED
-                    return None
-                self.identity_probe_state = IDENTITY_UNSUPPORTED
-                return None
-            seq = _begin()
-            identity = await getter()
-        except ClientError as exc:
-            if exc.code == ERROR_CANCELLED:
-                return None
-            if not _clear(seq=seq):
-                self.identity_probe_state = IDENTITY_SUPERSEDED
-                return None
-            self.identity_probe_state = IDENTITY_FAILED
-            return None
-        except Exception:  # noqa: BLE001 - fail-closed probe
-            if not _clear(seq=seq):
-                self.identity_probe_state = IDENTITY_SUPERSEDED
-                return None
-            self.identity_probe_state = IDENTITY_FAILED
-            return None
-        if identity is None:
-            if not _apply(None, seq=seq):
-                self.identity_probe_state = IDENTITY_SUPERSEDED
-                return None
-            self.identity_probe_state = IDENTITY_UNSUPPORTED
-            return None
-        if not _apply(identity, seq=seq):
-            self.identity_probe_state = IDENTITY_SUPERSEDED
-            return None
-        self.identity_probe_state = IDENTITY_FRESH
         return identity

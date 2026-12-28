@@ -1,88 +1,48 @@
-"""Synchronized vertical scrolling of the source and target editors.
-
-When the owner scrolls one editor, the other follows so the passage at the top
-of one stays beside its translation in the other. The mapping goes through
-anchors - pairs of raw offsets ``(source, target)`` where the two texts are
-known to correspond, the starts of the paired segments - and interpolates
-between the two anchors around the top line. Without anchors (a pairing not
-computed yet, or one that is not monotonic) it falls back to the scroll ratio.
-
-Three things keep it from fighting the owner:
-
-* a reentrancy lock: the follower's own scroll signal never syncs back;
-* ``suspended()``: commands that position both editors themselves (undo,
-  selecting a finding, restoring a work position) do so without the first
-  scroll dragging the second editor somewhere else;
-* ``paused``: while it says so (an input-method composition is open), neither
-  editor moves the other, so a composition and its candidate window stay put
-  and the undo step records where both editors were when it began;
-* a switch, on by default, that the owner can turn off.
-
-The editors only need two methods, ``raw_offset_at_top()`` and
-``scroll_to_raw_offset(offset)``; one without them is synced by ratio.
+"""Qt maps the visible line inside a linked passage. Only the owning
+document can supply the counterpart, including one moved out of order.
+Unlinked drafts can follow line numbers or scrollbar fractions for
+reading without creating a translation relationship.
 """
 from __future__ import annotations
 
-import bisect
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from operator import itemgetter
 
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtWidgets import QPlainTextEdit
 
-Anchors = Sequence[tuple[int, int]]
-
-
-def monotonic_anchors(anchors: Anchors | None) -> list[tuple[int, int]] | None:
-    """``anchors`` sorted, deduplicated and checked: both coordinates must never
-    go down, or the mapping between them is not a function."""
-    if not anchors:
-        return None
-    points = []
-    for point in anchors:
-        if points:
-            if point == points[-1]:
-                continue
-            if any(a > b for a, b in zip(points[-1], point)):
-                return None
-        points.append(point)
-    return points
+from ..document.ownership import Document
+from .editor_widget import LosslessEditor
 
 
-def map_offset(anchors: list[tuple[int, int]], offset: int, *, forward: bool, editors=None) -> int:
-    """The offset on the other side that corresponds to ``offset``.
+def map_offset(origin: LosslessEditor, follower: LosslessEditor, offset: int, bounds) -> int | None:
+    """Qt already indexes each line, including the ones outside the viewport."""
+    if bounds is None:
+        if origin.blockCount() != follower.blockCount():
+            return None
+        a, b = 0, len(origin.raw_text())
+        c, d = 0, len(follower.raw_text())
+    else:
+        (a, b), (c, d) = bounds
+    if offset <= a:
+        return c
+    if offset >= b:
+        return d
 
-    ``forward`` maps source offsets to target offsets; otherwise the reverse.
-    Between two anchors the position is interpolated linearly; outside them it
-    is the nearest anchor (the anchors end with the two texts' ends).
-    """
-    x, y = (0, 1) if forward else (1, 0)
-    i = bisect.bisect_right(anchors, offset, key=itemgetter(x)) - 1
-    if i < 0 or i == len(anchors) - 1:
-        return anchors[max(0, i)][y]
-    a, b = anchors[i][x], anchors[i + 1][x]
-    c, d = anchors[i][y], anchors[i + 1][y]
-    if editors and a < offset and c < d:
-        # A long model answer can cover many paragraphs. Qt already indexes
-        # visible blocks. Use their relative position only for scrolling.
-        origin, follower = editors
+    def block(editor, at):
+        return editor.document().findBlock(editor.position_of_raw_offset(at)).blockNumber()
 
-        def block(editor, at):
-            return editor.document().findBlock(editor.position_of_raw_offset(at)).blockNumber()
+    first = block(origin, a)
+    lines = block(origin, b) - first
+    if lines and lines == block(follower, d) - block(follower, c):
+        delta = block(origin, offset) - first
 
-        first = block(origin, a)
-        lines = block(origin, b) - first
-        if lines and lines == block(follower, d) - block(follower, c):
-            delta = block(origin, offset) - first
+        def line(editor, n, start, end):
+            row = editor.document().findBlockByNumber(n)
+            return (max(start, editor.raw_offset_at_position(row.position())),
+                    min(end, editor.raw_offset_at_position(row.position() + row.length() - 1)))
 
-            def bounds(editor, n, start, end):
-                line = editor.document().findBlockByNumber(n)
-                return (max(start, editor.raw_offset_at_position(line.position())),
-                        min(end, editor.raw_offset_at_position(line.position() + line.length() - 1)))
-
-            a, b = bounds(origin, first + delta, a, b)
-            c, d = bounds(follower, block(follower, c) + delta, c, d)
+        a, b = line(origin, first + delta, a, b)
+        c, d = line(follower, block(follower, c) + delta, c, d)
     return c if b <= a else round(c + (offset - a) * (d - c) / (b - a))
 
 
@@ -91,13 +51,12 @@ class ScrollSync(QObject):
 
     toggled = Signal(bool)
 
-    def __init__(self, source: QPlainTextEdit, target: QPlainTextEdit,
-                 anchors: Callable[[], Anchors | None] | None = None,
+    def __init__(self, source: LosslessEditor, target: LosslessEditor, document: Callable[[], Document],
                  parent: QObject | None = None, *, paused: Callable[[], bool] | None = None) -> None:
         super().__init__(parent)
         self._source = source
         self._target = target
-        self._anchors = anchors or (lambda: None)
+        self._document = document
         self._paused = paused or (lambda: False)
         self._enabled = True
         self._lock = False
@@ -129,7 +88,7 @@ class ScrollSync(QObject):
             self._suspended -= 1
 
     # -- following ---------------------------------------------------------
-    def _follow(self, origin: QPlainTextEdit) -> None:
+    def _follow(self, origin: LosslessEditor) -> None:
         if not self._enabled or self._lock or self._suspended:
             return
         follower = self._target if origin is self._source else self._source
@@ -140,27 +99,21 @@ class ScrollSync(QObject):
             return
         self._lock = True
         try:
-            if not self._by_anchor(origin, follower):
+            top = origin.raw_offset_at_top()
+            if top is None:
+                return
+            doc = self._document()
+            bounds = doc.query("reading", side=origin.side, at=top) if doc.info["linked"] else None
+            position = map_offset(origin, follower, top, bounds)
+            if position is None:
                 self._by_ratio(origin, follower)
+            else:
+                follower.scroll_to_raw_offset(position)
         finally:
             self._lock = False
 
-    def _by_anchor(self, origin: QPlainTextEdit, follower: QPlainTextEdit) -> bool:
-        top = getattr(origin, "raw_offset_at_top", None)
-        scroll = getattr(follower, "scroll_to_raw_offset", None)
-        if top is None or scroll is None:
-            return False
-        anchors = self._anchors()
-        if anchors is None or len(anchors) < 2:
-            return False
-        offset = top()
-        if offset is None:
-            return False
-        scroll(map_offset(anchors, offset, forward=origin is self._source, editors=(origin, follower)))
-        return True
-
     @staticmethod
-    def _by_ratio(origin: QPlainTextEdit, follower: QPlainTextEdit) -> None:
+    def _by_ratio(origin: LosslessEditor, follower: LosslessEditor) -> None:
         source_bar, follower_bar = origin.verticalScrollBar(), follower.verticalScrollBar()
         span = source_bar.maximum() - source_bar.minimum()
         ratio = 0.0 if span <= 0 else (source_bar.value() - source_bar.minimum()) / span

@@ -119,10 +119,10 @@ class DocumentRunController:
         self.api_client = api_client
         self.host = host
         self.provenance = DictionaryProvenanceService()
-        self._session = sessions.Session()
+        self.session = sessions.Session()
         self.edits = DocumentEditStore(
-            self._session,
-            editor_state_provider=lambda: self.host.editor_state(),
+            self.session,
+            editor_state_provider=host.editor_state,
             on_direction_changed=self._clear_semantic_if_active,
             clock=clock,
         )
@@ -130,15 +130,15 @@ class DocumentRunController:
             get_api_client=lambda: self.api_client,
             host=host,
             edits=self.edits,
-            session=self._session,
-            record_live_review_dictionary=self.record_live_review_dictionary,
+            session=self.session,
+            record_live_review_dictionary=self.provenance.record_live_review_dictionary,
         )
         self.translator = TranslationRunner(
             get_api_client=lambda: self.api_client,
             host=host,
             edits=self.edits,
             translation_memory=translation_memory,
-            tm_provenance=self._tm_provenance,
+            tm_provenance=self.provenance.tm_provenance,
             refresh_identity=self.refresh_live_dictionary_identity,
             set_capabilities=self._set_capabilities,
             structure_known_unavailable=self.reviews.structure_known_unavailable,
@@ -148,12 +148,10 @@ class DocumentRunController:
 
     def _clear_semantic_if_active(self) -> bool:
         if (
-            self._session.results
+            self.session.results
             or self.reviews.semantic_running()
-            or self.reviews.targeted_checked_keys
-            or self.reviews.target_selection
-            or self.reviews.repair_previews
-            or self.reviews.repair_preview_errors
+            or self.session.targets
+            or self.session.failures
             or self.reviews.repair_preview_running()
         ):
             self.reviews.clear_semantic()
@@ -166,86 +164,15 @@ class DocumentRunController:
         if callable(notifier):
             notifier(capabilities)
 
-    @property
-    def live_dictionary_identity(self) -> DictionaryIdentity | None:
-        return self.provenance.service_dictionary
-
-    @live_dictionary_identity.setter
-    def live_dictionary_identity(self, value: DictionaryIdentity | None) -> None:
-        self.provenance.service_dictionary = value
-
-    @property
-    def session(self) -> sessions.Session:
-        return self._session
-
-    # -- alignment & document queries ---------------------------------------
-
-    def current_pairs(self) -> list[Any]:
-        return self.edits.current_pairs()
-
-    def cached_pairs(self) -> list[Any] | None:
-        return self.edits.cached_pairs()
-
-    def segment_key(self, pair: Any) -> tuple[Any, ...]:
-        return self.edits.segment_key(pair)
-
-    def long_now(self) -> bool:
-        return self.edits.long_now()
-
-    def records(self) -> list[dict[str, Any]] | None:
-        return self.edits.records(self.reviews.term_basis)
-
-    # -- provenance delegation (single DictionaryProvenanceService) ---------
-
-    def record_live_review_dictionary(self, dictionary: Mapping[str, Any] | None) -> None:
-        recorder = getattr(self.host, "record_live_review_dictionary", None)
-        if callable(recorder):
-            recorder(dictionary)
-            return
-        self.provenance.record_live_review_dictionary(dictionary)
-
-    def record_live_dictionary_identity(self, identity: DictionaryIdentity | None) -> None:
-        self.provenance.service_dictionary = identity
-        setter = getattr(self.host, "set_service_dictionary", None)
-        if callable(setter):
-            setter(identity)
-
-    def _apply_dictionary_identity(self, identity: DictionaryIdentity | None, *, seq: int | None = None) -> bool:
-        applier = getattr(self.host, "apply_dictionary_identity", None)
-        if callable(applier):
-            if applier(identity, seq=seq) is False:
-                return False
-            self.provenance.service_dictionary = identity
-            return True
-        return self.provenance.apply_identity(identity, seq=seq)
-
-    def _begin_identity_request(self) -> int | None:
-        beginner = getattr(self.host, "begin_dictionary_identity_request", None)
-        if callable(beginner):
-            return beginner()
-        return self.provenance.begin_identity_request()
-
-    def clear_live_provenance(self, *, seq: int | None = None) -> bool:
-        clearer = getattr(self.host, "clear_live_provenance", None)
-        if callable(clearer):
-            applied = clearer() if seq is None else clearer(seq=seq)
-            if applied is False:
-                return False
-            self.provenance.live_review_dictionary = None
-            self.provenance.service_dictionary = None
-            return True
-        return self.provenance.clear_live_provenance(seq=seq)
-
     async def refresh_live_dictionary_identity(self) -> DictionaryIdentity | None:
+        if not self.translator.client_configured():
+            return None
+        client, generation = self.api_client, self.translator.translate_generation
         identity = await self.provenance.refresh_live_dictionary_identity(
-            self.api_client,
-            is_configured=self.translator.client_configured(),
-            on_capabilities=self._set_capabilities,
-            begin_request=self._begin_identity_request,
-            apply_identity=self._apply_dictionary_identity,
-            clear_provenance=self.clear_live_provenance,
+            client, on_capabilities=self._set_capabilities,
+            current=lambda: self.api_client is client and generation == self.translator.translate_generation,
         )
-        if getattr(self.api_client, "core_down", False):
+        if self.api_client is client and generation == self.translator.translate_generation and getattr(client, "core_down", False):
             # This probe was the press's one launch; the press ends here.
             self.translator.stop_translation()
             self.host.report_status(message_for(ERROR_CORE_START_FAILED))
@@ -253,7 +180,7 @@ class DocumentRunController:
         return identity
 
     def invalidate_provenance_for_credential_change(self) -> None:
-        self.provenance.reset_for_credential_change()
+        self.provenance.reset()
         if self.translator.translating():
             self.translator.stop_translation()
             getattr(self.host, "show_translation_preview", lambda _: None)(None)
@@ -261,14 +188,6 @@ class DocumentRunController:
         self.reviews.cancel_pending()
         self.reviews.cancel_repair_preview()
         self.reviews.stop_semantic("paused" if self.reviews.semantic_running() else None)
-
-    def _tm_provenance(self) -> tuple[str | None, str | None]:
-        getter = getattr(self.host, "tm_provenance", None)
-        if callable(getter):
-            return getter()
-        return self.provenance.tm_provenance()
-
-    # -- edit store delegation ----------------------------------------------
 
     def _commit_consistency_plan(
         self,
