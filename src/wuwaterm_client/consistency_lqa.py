@@ -3,7 +3,7 @@
 Delegates cross-segment variant scanning, personal-glossary drift detection,
 official-collision blocking, and deterministic patch planning to the shared
 Core Rust text kernel (``_wuwaterm_text_kernel``: ``lqa_scan_v1_json``,
-``lqa_plan_v1_json``, ``anchor_extract_v1_json``).
+``lqa_plan_v1_json``).
 
 Pure Python + native kernel: no Qt, no HTTP. All offsets are Unicode scalars.
 """
@@ -73,7 +73,7 @@ class DocSpan:
 
 
 @dataclass(frozen=True)
-class RenderingVariantOccurrence:
+class Occurrence:
     segment_index: int
     source_span: DocSpan | None
     target_span: DocSpan | None
@@ -85,7 +85,7 @@ class RenderingVariant:
     display: str
     count: int
     segment_indices: tuple[int, ...]
-    occurrences: tuple[RenderingVariantOccurrence, ...]
+    occurrences: tuple[Occurrence, ...]
 
 
 @dataclass(frozen=True)
@@ -99,13 +99,6 @@ class SourceInconsistencyIssue:
 
 
 @dataclass(frozen=True)
-class PersonalDriftSegment:
-    segment_index: int
-    source_span: DocSpan | None
-    target_span: DocSpan | None
-
-
-@dataclass(frozen=True)
 class PersonalDriftIssue:
     kind: Literal["personal_glossary_drift"]
     id: str
@@ -115,7 +108,7 @@ class PersonalDriftIssue:
     expected_target: str
     entry_kind: PersonalRuleKind
     segment_indices: tuple[int, ...]
-    segments: tuple[PersonalDriftSegment, ...]
+    segments: tuple[Occurrence, ...]
 
 
 ConsistencyIssue = SourceInconsistencyIssue | PersonalDriftIssue
@@ -602,7 +595,7 @@ def scan_consistency_lqa(
         issue_segs: set[int] = set()
         first = None
         for tkey, info in sorted(vmap.items(), key=lambda kv: (-kv[1]["count"], kv[1]["first_segment"], kv[0])):
-            occs: list[RenderingVariantOccurrence] = []
+            occs: list[Occurrence] = []
             seg_ids: set[int] = set()
             for pos, a, b, x, y in info["positions"]:
                 item = segments[pos]
@@ -610,7 +603,7 @@ def scan_consistency_lqa(
                 seg_ids.add(item.index)
                 if first is None or (pos, a) < first[:2]:
                     first = (pos, a, sent["source"][a:b])
-                occs.append(RenderingVariantOccurrence(
+                occs.append(Occurrence(
                     segment_index=item.index,
                     source_span=_observed_span(item.source_start, item.source, sent["source"], a, b),
                     target_span=_observed_span(item.target_start, item.target, sent["target"], x, y),
@@ -635,13 +628,13 @@ def scan_consistency_lqa(
         if not (0 <= idx < len(rules_meta)) or not pos_list:
             continue
         rule = rules_meta[idx]
-        drift_segs: list[PersonalDriftSegment] = []
+        drift_segs: list[Occurrence] = []
         seg_ids: list[int] = []
         for pos in pos_list:
             if 0 <= int(pos) < len(segments):
                 seg_item = segments[int(pos)]
                 seg_ids.append(seg_item.index)
-                drift_segs.append(PersonalDriftSegment(
+                drift_segs.append(Occurrence(
                     segment_index=seg_item.index,
                     source_span=_locate_doc_span(seg_item.source_start, seg_item.source, rule.source),
                     target_span=_locate_doc_span(seg_item.target_start, seg_item.target, ""),
