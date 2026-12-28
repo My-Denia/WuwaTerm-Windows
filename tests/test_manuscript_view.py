@@ -3938,16 +3938,19 @@ def test_check_one_pair_then_follow_a_crossed_link_without_selecting_both_sides(
             QTest.keyClick(panel.lists[0], key, modifiers)
             assert clicked.count() or clicked.wait(1000)
 
+        def selection():
+            return [[i.row() for i in body.selectedIndexes()] for body in panel.lists]
+
         shortcut("next", Qt.Key.Key_F4)
-        assert panel.selected == [[0], []]
+        assert selection() == [[0], []]
         panel.buttons["clear"].click()
         shortcut("next", Qt.Key.Key_F4)
-        assert panel.selected == [[0], []]
+        assert selection() == [[0], []]
         assert panel.buttons["align"].text() == "确认这一对"
         shortcut("align", Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
         assert panel.lanes[0][0]["kind"] == "linked"
         shortcut("next", Qt.Key.Key_F4)
-        assert panel.selected == [[1], []]
+        assert selection() == [[1], []]
         right = panel.lists[1]
         right.setCurrentIndex(right.model().index(2))
         panel.buttons["align"].click()
@@ -3960,6 +3963,46 @@ def test_check_one_pair_then_follow_a_crossed_link_without_selecting_both_sides(
         assert view.target_edit.raw_selection() == (target.rindex("Jinhsi"), len(target))
         view._undo_replace()
         assert view._controller.edits.ownership.query("layout")[0][1]["kind"] == "proposal"
+        assert (view.source_edit.raw_text(), view.target_edit.raw_text()) == (source, target)
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_pair_one_highlight_to_the_displayed_partner_and_keep_every_character(qapp, side):
+    from wuwaterm_client.ui.pairing import PairingDialog
+
+    view = ManuscriptView(ApiClient(None))
+    try:
+        source = "甲🙂中\r\n\r\n乙🌙末"
+        target = "one🌙A\r\n\r\ntwo🌙end"
+        view._replace_document(dict(empty_workfile(), source=source, target=target, direction="en"))
+        view._show_pairing()
+        panel = view.findChild(PairingDialog)
+        qapp.processEvents()
+        body = panel.lists[side]
+        body.setCurrentIndex(body.model().index(1))
+        QTest.keyClick(body, Qt.Key.Key_Up, Qt.KeyboardModifier.ShiftModifier)
+        assert panel.previews[side].raw_text() == (source, target)[side]
+        assert not panel.buttons["align"].isVisible()
+        body.setCurrentIndex(body.model().index(1))
+        assert not panel.lists[1 - side].selectionModel().hasSelection()
+        assert "预览第 2 段" in panel.labels[1 - side].text()
+        preview = panel.previews[side]
+        cur = preview.textCursor()
+        cur.setPosition(preview.position_of_raw_offset((1, 3)[side]))
+        cur.setPosition(preview.position_of_raw_offset((2, 4)[side]), QTextCursor.MoveMode.KeepAnchor)
+        preview.setTextCursor(cur)
+        assert preview.selected_raw_text() == "🌙"
+        assert panel.buttons["align"].isVisible()
+        panel.buttons["align"].click()
+        trusted = [u for u in panel.document.query("memory") if u["trusted"]]
+        assert len(trusted) == 1
+        assert source[slice(*trusted[0]["source"])] == ("🌙", "乙🌙末")[side]
+        assert target[slice(*trusted[0]["target"])] == ("two🌙end", "🌙")[side]
+        panel.buttons["undo"].click()
+        assert panel.document is panel.initial
         assert (view.source_edit.raw_text(), view.target_edit.raw_text()) == (source, target)
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
@@ -4006,7 +4049,7 @@ def test_preview_can_pair_two_fragments_without_losing_the_rest_or_the_first_sel
         assert panel.document.query("memory") == units
         panel.lists[0].setCurrentIndex(panel.lists[0].model().index(0))
         panel.buttons["clear"].click()
-        assert not any(panel.selected)
+        assert not any(body.selectionModel().hasSelection() for body in panel.lists)
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
