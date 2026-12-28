@@ -148,6 +148,7 @@ class InspectorPanelMixin:
         details.addWidget(self.entity_profiles_bar)
         self.prompt_references_panel = PromptReferencesPanel(inspector_body, compact=True, expanded=True)
         self.prompt_references_panel.clear_requested.connect(self._clear_prompt_references)
+        self.prompt_references_panel.clear_requested.connect(self._refresh_my_terms)
         self.prompt_references_panel.scope_changed.connect(self._on_prompt_ref_scope_changed)
         details.addWidget(self.prompt_references_panel)
         self.knowledge_panel = KnowledgePanel(
