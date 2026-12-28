@@ -74,6 +74,32 @@ def test_termbase_dialog_and_my_terms_panel_show_non_blocking_official_collision
         dialog.close()
 
 
+def test_grouped_speaker_jump_does_not_land_on_an_earlier_mention(qapp):
+    source = "🌓我听到心了。\r\n心：来了。\r\n心：再会。"
+    target = "🌓I heard Hsin.\r\nHeart: Here.\r\nHsin: Bye."
+    doc = Document.seed(source, target, [dict(start=0, end=len(source), left=0, right=len(target))])
+    view = ManuscriptView(ApiClient(None))
+    try:
+        view._replace_document(dict(empty_workfile(), source=source, target=target, direction="en"), None, doc)
+        issue, = view._consistency_scan.inconsistencies
+        expected = {"Heart": (9, 16), "Hsin": (16, 30)}
+        for variant in issue.variants:
+            occurrence, = variant.occurrences
+            assert (occurrence.source_span.start, occurrence.target_span.start) == expected[variant.display]
+        jumps = [b for b in view.consistency_card.findChildren(QPushButton)
+                 if b.text() == strings.MANUSCRIPT_CONSISTENCY_JUMP_SEGMENT.format(n=1)]
+        assert len(jumps) == 2
+        landed = []
+        for button in jumps:
+            button.click()
+            landed.append(view.target_edit.raw_selection())
+        assert sorted(landed) == [(16, 21), (30, 34)]
+        assert view.target_edit.raw_text() == target
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
 def test_manuscript_view_consistency_card_unify_jump_and_single_step_undo(qapp, tmp_path) -> None:
     store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-14T00:00:00Z")
     view = ManuscriptView(_dummy_client(), termbase_store=store)

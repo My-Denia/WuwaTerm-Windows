@@ -204,17 +204,15 @@ class DocumentEditStore:
         """Commit the decision against the exact snapshot the author inspected."""
         if shown is not self.ownership:
             return None
-        if action == "confirm":
-            pairs = shown.planned.proposed
-            if not pairs:
-                return None
-        elif source:
-            pairs = [{"source": dict(start=source[0], end=source[1]),
-                      "target": dict(start=target[0], end=target[1]) if target and action in ("align", "order") else None}]
-        else:
-            return None
         try:
-            snapshot = realign(shown, pairs, action=action)
+            if action == "confirm":
+                snapshot = shown.change("confirm_order")
+            elif source:
+                pairs = [{"source": dict(start=source[0], end=source[1]),
+                          "target": dict(start=target[0], end=target[1]) if target and action in ("align", "order") else None}]
+                snapshot = realign(shown, pairs, action=action)
+            else:
+                return None
         except ValueError:
             return None
         # The texts can be identical on both sides of a re-pairing.
