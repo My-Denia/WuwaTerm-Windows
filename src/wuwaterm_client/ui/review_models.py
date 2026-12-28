@@ -56,7 +56,6 @@ class ReviewRow:
     selectable: bool = True
     filter_keys: frozenset[str] = frozenset({"all"})
     row_id: Hashable | None = None
-    group_id: Hashable | None = None
 
     def resolved_tooltip(self) -> str:
         if self.state is None:
@@ -226,6 +225,8 @@ class ReviewListModel(QAbstractListModel):
         if not index.isValid() or not 0 <= index.row() < len(self._rows):
             return None
         row = self._rows[index.row()]
+        if role == AUX_ROLE:
+            return row.aux_data
         if role == Qt.ItemDataRole.DisplayRole:
             return row.text
         if role == Qt.ItemDataRole.DecorationRole:
@@ -238,8 +239,6 @@ class ReviewListModel(QAbstractListModel):
             )
         if role == Qt.ItemDataRole.UserRole:
             return row.user_data
-        if role == AUX_ROLE:
-            return row.aux_data
         return None
 
     def flags(self, index: QModelIndex) -> Qt.ItemFlag:
@@ -355,7 +354,7 @@ class CachedRowDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option, index: QModelIndex) -> QSize:  # noqa: N802
         view = self.parent()
-        if not isinstance(view, QListView):
+        if not isinstance(view, QListView) or view.uniformItemSizes():
             return super().sizeHint(option, index)
         text = index.data(Qt.ItemDataRole.DisplayRole)
         if not isinstance(text, str) or not text:

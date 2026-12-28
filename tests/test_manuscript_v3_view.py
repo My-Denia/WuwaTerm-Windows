@@ -155,7 +155,8 @@ def choose(view: ManuscriptView, segment: int, occurrence: int, option: int = 0)
     """Pick ``option`` (a candidate, or the last: not a term) at a finding of ``segment``."""
     view._show_track(TRACK_TERMS)
     rows = [row for row, p in enumerate(view._terms.places) if p["ref"][0] == segment]
-    view.findings.setCurrentRow(rows[occurrence])
+    assert view.select_finding_index(rows[occurrence])
+    assert view.current_finding_index() == rows[occurrence]
     view.choice_combo.setCurrentIndex(option)
     assert view.choice_button.isEnabled()
     view.choice_button.click()
