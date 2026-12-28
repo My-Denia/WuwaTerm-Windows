@@ -716,21 +716,28 @@ class ReviewCoordinator:
         payload = self._edits.payload
         return structure.plan(self._edits.current_pairs(), payload["source"], payload["target"])
 
-    def visible_issues(self) -> tuple[list[sessions.LiveIssue], int]:
-        """Only a structure result for the current pair can cover an open issue."""
+    def visible_issues(self) -> tuple[list[tuple[sessions.LiveIssue, str]], int]:
+        """Read each issue once against the same text and decision set.
+
+        Only current structure results can cover open semantic issues. This
+        projection is for display. Commands always check the live issue again.
+        """
         issues = self.session.issues()
+        if not issues:
+            return [], 0
         pairs = self._edits.cached_pairs()
-        if not issues or not pairs or not self.structure.results:
-            return list(issues), 0
-        views = self.structure_views(pairs)
+        views = self.structure_views(pairs) if pairs and self.structure.results else ()
+        index = self._edits.decision_index()
+        source, target = self._edits.payload["source"], self._edits.payload["target"]
         listed = []
         for issue in issues:
-            if self.issue_state(issue) in sessions.UNHANDLED:
-                index = issue_pair_index(issue, pairs)
-                view = views[index] if index is not None and index < len(views) else None
+            state = sessions.state_of(issue, index, source, target)
+            if views and state in sessions.UNHANDLED:
+                position = issue_pair_index(issue, pairs)
+                view = views[position] if position is not None and position < len(views) else None
                 if structure.covered_by(issue.issue["category"], issue.source_span, issue.target_span, view):
                     continue
-            listed.append(issue)
+            listed.append((issue, state))
         return listed, len(issues) - len(listed)
 
     def structure_views(self, pairs: Sequence[Any] | None = None) -> list[structure.View]:

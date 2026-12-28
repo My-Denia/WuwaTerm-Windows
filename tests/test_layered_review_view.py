@@ -580,7 +580,7 @@ def test_layer_two_handled_low_confidence_only_keeps_handled_toggle_reachable(qa
             assert view.semantic_list.count() == 1
             view.semantic_list.setCurrentRow(0)
             view.ignore_button.click()
-            assert view._issue_state(only_rows := view._layer2_listed[0]) == "ignored"
+            assert view._issue_state(only_rows := view._session.issues()[0]) == "ignored"
             assert not view.low_toggle.isVisibleTo(view)
             assert view.handled_toggle.isVisibleTo(view)
             assert view.handled_toggle.text() == strings.MANUSCRIPT_L2_HANDLED_SHOW.format(count=1)
