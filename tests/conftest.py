@@ -26,6 +26,7 @@ def preserve_theme(qapp, monkeypatch):
 
     previous_stylesheet = qapp.styleSheet()
     monkeypatch.setattr(theme, "_preference", theme._preference)
+    monkeypatch.setattr(theme, "_zoom", theme._zoom)
     yield
     qapp.setStyleSheet(previous_stylesheet)
 
