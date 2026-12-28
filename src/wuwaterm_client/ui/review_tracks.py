@@ -35,7 +35,7 @@ from .. import structured_formats as sf
 from . import review_states
 from .components import ChevronComboBox, set_dynamic_property
 from .icons import icon
-from .review_models import ModelListView, ReviewRow
+from .review_models import AUX_ROLE, ModelListView, ReviewRow
 from .term_report_view import TERM_FILTER_LABELS
 
 
@@ -133,7 +133,7 @@ class LayersCardWidget(QFrame):
 
 
 class TermsTrackWidget(QWidget):
-    """Term review sub-track: grouped/ordered ModelListViews, ambiguous names, details & replace."""
+    """Inspect one occurrence in the manuscript or grouped by term."""
 
     def __init__(
         self,
@@ -151,7 +151,7 @@ class TermsTrackWidget(QWidget):
         self.terms_note = QLabel(strings.MANUSCRIPT_TERMS_NOTE, self)
         self.terms_note.setObjectName("secondaryText")
         self.terms_note.setWordWrap(True)
-        term_details.addWidget(self.terms_note)
+        self.terms_note.setTextFormat(Qt.TextFormat.PlainText)
 
         self.term_toolbar = QWidget(self)
         self.term_toolbar.setObjectName("inspectorBody")
@@ -180,18 +180,30 @@ class TermsTrackWidget(QWidget):
         self.term_toolbar.hide()
         term_details.addWidget(self.term_toolbar)
 
-        self.term_groups = ModelListView(self)
-        self.term_groups.setMinimumHeight(140)
-        self.term_groups.setMaximumHeight(175)
-        self.term_groups.setAccessibleName(strings.MANUSCRIPT_INSPECTOR_TITLE)
-        self.term_groups.hide()
-        term_details.addWidget(self.term_groups)
-
         self.findings = ModelListView(self)
-        self.findings.setMinimumHeight(76)
-        self.findings.setMaximumHeight(220)
+        self.findings.proxy_model.setSortRole(AUX_ROLE)
+        self.findings.setUniformItemSizes(True)
+        self.findings.setWordWrap(False)
+        self.findings.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.findings.setMinimumHeight(140)
+        self.findings.setMaximumHeight(190)
+        self.findings.setToolTip(strings.MANUSCRIPT_TERMS_NOTE)
         self.findings.setAccessibleName(strings.MANUSCRIPT_INSPECTOR_TITLE)
         term_details.addWidget(self.findings)
+        self.replacement_area = QWidget(self)
+        self.replacement_area.setObjectName("inspectorBody")
+        replacement = QHBoxLayout(self.replacement_area)
+        replacement.setContentsMargins(0, 0, 0, 0)
+        self.replacement_edit = QLineEdit(self.replacement_area)
+        self.replacement_edit.setAccessibleName(strings.MANUSCRIPT_REPLACEMENT)
+        self.replacement_edit.setPlaceholderText(strings.MANUSCRIPT_REPLACEMENT_HINT)
+        self.replace_button = QPushButton(strings.MANUSCRIPT_REPLACE, self.replacement_area)
+        replacement.addWidget(self.replacement_edit, 1)
+        replacement.addWidget(self.replace_button)
+        self.replacement_area.hide()
+        term_details.addWidget(self.replacement_area)
+
+        term_details.addWidget(self.terms_note)
 
         self.ambiguous_toggle = _ElidingButton(parent=self)
         self.ambiguous_toggle.setObjectName("commandButton")
@@ -248,6 +260,7 @@ class TermsTrackWidget(QWidget):
         self.finding_title = QLabel(strings.MANUSCRIPT_FINDING_PROMPT, self)
         self.finding_title.setObjectName("findingTitle")
         self.finding_title.setWordWrap(True)
+        self.finding_title.setTextFormat(Qt.TextFormat.PlainText)
         pair.addWidget(self.finding_title)
         self.inspector_hint = QLabel(self)
         self.inspector_hint.setObjectName("secondaryText")
@@ -284,6 +297,7 @@ class TermsTrackWidget(QWidget):
         self.finding_positions.setWordWrap(True)
         self.candidates_label = QLabel(self)
         self.candidates_label.setWordWrap(True)
+        self.candidates_label.setTextFormat(Qt.TextFormat.PlainText)
         term_details.addWidget(self.candidates_label)
 
         self.choice_area = QWidget(self)
@@ -321,40 +335,20 @@ class TermsTrackWidget(QWidget):
         self.lookup_button = _ElidingButton(strings.NAV_ITEM_TERMS, self)
         self.lookup_button.setIcon(icon("external-link"))
         self.lookup_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-        self.replace_toggle = _ElidingButton(strings.MANUSCRIPT_REPLACE, self)
-        self.replace_toggle.setCheckable(True)
-        self.replace_toggle.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-        term_actions = QHBoxLayout()
-        term_actions.setSpacing(6)
-        term_actions.addWidget(self.replace_toggle)
-        term_actions.addWidget(self.lookup_button)
-        term_actions.addStretch(1)
-        term_details.addLayout(term_actions)
-
         self.promote_term_button = _ElidingButton(promote_label, self)
         self.promote_term_button.setToolTip(promote_tooltip)
         self.promote_term_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.promote_term_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-        term_details.addWidget(self.promote_term_button, 0, Qt.AlignmentFlag.AlignLeft)
+        term_actions = QHBoxLayout()
+        term_actions.addWidget(self.lookup_button)
+        term_actions.addWidget(self.promote_term_button)
+        term_actions.addStretch(1)
+        term_details.addLayout(term_actions)
 
         self.manual_edit_label = QLabel(strings.MANUSCRIPT_MANUAL_EDIT, self)
         self.manual_edit_label.setWordWrap(True)
         term_details.addWidget(self.manual_edit_label)
 
-        self.replacement_area = QWidget(self)
-        self.replacement_area.setObjectName("inspectorBody")
-        replacement = QVBoxLayout(self.replacement_area)
-        replacement.setContentsMargins(0, 0, 0, 0)
-        replacement_label = QLabel(strings.MANUSCRIPT_REPLACEMENT, self.replacement_area)
-        self.replacement_edit = QLineEdit(self.replacement_area)
-        self.replacement_edit.setPlaceholderText(strings.MANUSCRIPT_REPLACEMENT_HINT)
-        replacement_label.setBuddy(self.replacement_edit)
-        self.replace_button = QPushButton(strings.MANUSCRIPT_REPLACE, self.replacement_area)
-        replacement.addWidget(replacement_label)
-        replacement.addWidget(self.replacement_edit)
-        replacement.addWidget(self.replace_button)
-        self.replace_toggle.toggled.connect(self.replacement_area.setVisible)
-        term_details.addWidget(self.replacement_area)
         term_details.addStretch(1)
 
 

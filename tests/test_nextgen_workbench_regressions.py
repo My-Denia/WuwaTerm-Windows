@@ -203,17 +203,15 @@ def test_review_list_model_and_view_stable_row_id_and_proxy_mapping(qapp) -> Non
     listing = ModelListView()
     try:
         rows = [
-            ReviewRow(text="Row A", row_id=("doc", 0, 2, 0), group_id=("group", "A"), filter_keys=frozenset({"all"})),
+            ReviewRow(text="Row A", row_id=("doc", 0, 2, 0), filter_keys=frozenset({"all"})),
             ReviewRow(
                 text="Row B",
                 row_id=("doc", 5, 7, 0),
-                group_id=("group", "B"),
                 filter_keys=frozenset({"all", "focus"}),
             ),
             ReviewRow(
                 text="Row C",
                 row_id=("doc", 9, 11, 0),
-                group_id=("group", "C"),
                 filter_keys=frozenset({"all", "focus"}),
             ),
         ]
@@ -228,7 +226,6 @@ def test_review_list_model_and_view_stable_row_id_and_proxy_mapping(qapp) -> Non
         extra = ReviewRow(
             text="Row D",
             row_id=("doc", 12, 15, 0),
-            group_id=("group", "D"),
             filter_keys=frozenset({"all", "focus"}),
         )
         listing.addItem(extra)
@@ -238,7 +235,6 @@ def test_review_list_model_and_view_stable_row_id_and_proxy_mapping(qapp) -> Non
             ReviewRow(
                 text="Row C2",
                 row_id=("doc", 9, 11, 1),
-                group_id=("group", "C"),
                 filter_keys=frozenset({"all", "focus"}),
             ),
         )

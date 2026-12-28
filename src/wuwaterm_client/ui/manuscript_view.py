@@ -20,7 +20,7 @@ from pathlib import Path
 from dataclasses import replace
 from typing import Any
 
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
@@ -104,7 +104,7 @@ from .find_bar import FindReplaceBar
 from .icons import icon
 from .context_popover import inspect_selection
 from .inspector_panel import InspectorPanelMixin, PRECEDENTS_DEFAULT_ON as PRECEDENTS_DEFAULT_ON
-from .review_models import AUX_ROLE, ModelListView, ReviewRow
+from .review_models import ModelListView, ReviewRow
 from .review_tracks import (
     ConsistencyLqaCard,
     LayersCardWidget,
@@ -309,8 +309,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # Term inspector view mode ("grouped" default in long mode, "order" in short)
         # and status filter ("unhandled" default hiding confirmed noise).
         self._term_view_override: str | None = None
-        self._term_filter: str = _DEFAULT_TERM_FILTER
-        self._syncing_term_selection = False
         # The save-failure list shows history choices instead of conflicts.
         self._history_removal = False
         # Layer 1 rows listed: (pair index, finding with whole-text spans), and
@@ -435,9 +433,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.term_view_combo.currentIndexChanged.connect(self._on_term_view_changed)
         self.term_filter_combo = self._terms_track.term_filter_combo
         self.term_filter_combo.currentIndexChanged.connect(self._on_term_filter_changed)
-        self.term_groups = self._terms_track.term_groups
-        self.term_groups.currentRowChanged.connect(self._on_group_row_changed)
-        self.term_groups.itemClicked.connect(self._on_group_item_clicked)
         self.findings = self._terms_track.findings
         self.findings.currentRowChanged.connect(self._on_finding_row_changed)
         self.ambiguous_toggle = self._terms_track.ambiguous_toggle
@@ -473,13 +468,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.choice_state = self._terms_track.choice_state
         self.lookup_button = self._terms_track.lookup_button
         self.lookup_button.clicked.connect(self._request_lookup)
-        self.replace_toggle = self._terms_track.replace_toggle
         self.promote_term_button = self._terms_track.promote_term_button
         self.promote_term_button.clicked.connect(self._promote_from_term_finding)
         self.manual_edit_label = self._terms_track.manual_edit_label
         self.replacement_area = self._terms_track.replacement_area
         self.replacement_edit = self._terms_track.replacement_edit
-        self.replacement_edit.textChanged.connect(self._update_controls)
+        self.replacement_edit.textChanged.connect(self._update_replacement)
         self.replace_button = self._terms_track.replace_button
         self.replace_button.clicked.connect(self._replace_one)
 
@@ -1118,18 +1112,22 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _follow_caret(self) -> None:
         """Show where the caret is, in the lists beside the editors.
 
-        The segment row, the term finding and the semantic issue at the caret
-        become the current rows, and their details are shown. Nothing here
+        Follow only the current track and its details. Nothing here
         selects text, moves a caret or takes the focus: the owner keeps typing.
         """
         if not (self.source_edit._ime_active or self.target_edit._ime_active):
             side = self._caret_side
             offset = self._caret_offset(side)
-            pairs = self._controller.edits.cached_pairs()
-            if pairs:
+            # The segment selection also owns the memory panel and write
+            # target. Keep the cursor in sync even on another track.
+            if pairs := self._controller.edits.cached_pairs():
                 self._highlight_segment_row(pairs, self._pair_index_at(pairs, side, offset))
-            self._highlight_finding_at(side, offset)
-            self._highlight_issue_at(side, offset)
+            if not self.inspector.isHidden():
+                track = self.track_stack.currentIndex()
+                if track == TRACK_TERMS:
+                    self._highlight_finding_at(side, offset)
+                elif track == TRACK_SEMANTIC:
+                    self._highlight_issue_at(side, offset)
             # The memory panel is not a row of the segment list: when the terms
             # track is the one showing, nothing above would refresh it.
             self._refresh_tm_panel(following=True)
@@ -1145,6 +1143,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.segment_list.setCurrentRow(index)
         finally:
             self._refreshing_lists = False
+        if not self._showing_segments():
+            return
         self.segment_list.scrollToItem(self.segment_list.item(index))
         self._render_segment(self._current_segment(), refresh_memory=False)
         self._update_tracks()
@@ -1169,13 +1169,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                       if self._span_holds(finding.get(key), offset) and self.is_finding_visible(i)), -1)
         if index < 0:
             return
-        self.findings.blockSignals(True)
-        self.select_finding_index(index)
-        self.findings.blockSignals(False)
-        proxy_row = self.findings.proxy_row_for_source(index)
-        if proxy_row >= 0:
-            self.findings.scrollToItem(self.findings.item(proxy_row))
-        self._sync_group_row_to_finding(index)
+        with QSignalBlocker(self.findings):
+            self.select_finding_index(index)
+        self.findings.scrollTo(self.findings.currentIndex())
         self._render_finding(index)
         # What _select_finding does besides locating: the replacement offered
         # is this finding's own, never the previous one's.
@@ -1245,14 +1241,16 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         or needs a check, located in both editors."""
         if not self._input_ready():
             return
-        findings = self._report["findings"] if self._report is not None else []
-        problems = [i for i, finding in enumerate(findings)
-                    if finding["verdict"] in ("confirmed_conflict", "needs_review")]
+        problems = [p["finding_index"] for p in self._terms.places
+                    if p["attention"] in ("pending", "conflict")
+                    and p["verdict"] in ("confirmed_conflict", "needs_review")] if self._terms else []
         if not problems:
             self.status_label.setText(strings.MANUSCRIPT_NO_TERM_PROBLEMS)
             return
-        self._show_track(TRACK_TERMS)
         current = self.current_finding_index()
+        if self.inspector.isHidden():
+            self.set_inspector_visible(True)
+        self._show_track(TRACK_TERMS)
         if step > 0:
             row = next((i for i in problems if i > current), problems[0])
         else:
@@ -2257,7 +2255,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         elif track == TRACK_SEGMENTS:
             current, total = self.segment_list.currentRow(), len(self._segment_rows)
         else:
-            current, total = self.current_finding_index(), term_total
+            current, total = self.findings.currentRow(), self.findings.count()
         self.finding_count.setText(strings.MANUSCRIPT_FINDING_COUNT.format(
             current=current + 1 if 0 <= current < total else 0, total=total))
 
@@ -2311,6 +2309,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """Compute deferred inspector-only cards once the sidebar becomes visible."""
         if not hasattr(self, "inspector") or self.inspector.isHidden():
             return
+        if (self._terms is not None and not self.findings.source_model.rowCount()
+                and (self._terms.places or (self._terms.ambiguous and not self.ambiguous_list.count()))):
+            self._show_term_rows(quiet=True)
         if self._structure_dirty:
             self._controller.edits.current_pairs()
             self._render_structure()
@@ -2325,8 +2326,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.inspector_button.setIconSize(QSize(18, 18))
         self.inspector_button.setToolTip(description)
         self.inspector_button.setAccessibleName(description)
-
-    # -- finding & group identity helpers ---------------------------------------
 
     def current_finding_index(self) -> int:
         """Business finding index of the currently selected findings row, or -1."""
@@ -2347,111 +2346,30 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _on_finding_row_changed(self, proxy_row: int) -> None:
         self._select_finding(self.findings.source_row_for_proxy(proxy_row))
 
-    def _finding_index_for_group_row(self, row: ReviewRow | None) -> int:
-        if row is None or row.user_data is None:
-            return -1
-        return self.findings.source_model.row_for_id(row.user_data)
-
     def _effective_term_view(self) -> str:
         if self._term_view_override is not None:
             return self._term_view_override
         return "grouped" if self._controller.edits.long_now() else "order"
 
-    def _update_term_list_visibility(self) -> None:
-        total = len(self._report["findings"]) if self._report is not None else 0
-        self.term_toolbar.setVisible(total > 0)
-        if total == 0:
-            self.findings.hide()
-            self.term_groups.hide()
-            return
-        mode = self._effective_term_view()
-        group_has = any(
-            self._finding_index_for_group_row(self.term_groups.row_at_proxy(r)) >= 0
-            for r in range(self.term_groups.count())
-        )
-        order_has = self.findings.count() > 0
-        show_groups = mode == "grouped" and group_has
-        show_order = mode == "order" and order_has
-        # Asked of the widgets, not of a field that mirrors them: a report cleared
-        # and reloaded between two calls would leave a mirror saying the list was
-        # already visible, and its rows would never be measured.
-        was_groups = not self.term_groups.isHidden()
-        was_order = not self.findings.isHidden()
-        self.term_groups.setVisible(show_groups)
-        self.findings.setVisible(show_order)
-        # Re-laying out a list re-measures its rows through the delegate. This runs
-        # on every finding render, so only a list that just appeared is laid out.
-        if show_groups and not was_groups:
-            self.term_groups.scheduleDelayedItemsLayout()
-        elif show_order and not was_order:
-            self.findings.scheduleDelayedItemsLayout()
+    def _on_term_view_changed(self) -> None:
+        self._term_view_override = self.term_view_combo.currentData()
+        self._refresh_term_list(quiet=True, preferred_index=self.current_finding_index())
 
-    def _on_term_view_changed(self, _index: int = -1) -> None:
-        if self._syncing_term_selection:
-            return
-        data = self.term_view_combo.currentData()
-        if data in ("grouped", "order"):
-            self._term_view_override = data
-        self._refresh_term_lists(quiet=False, preferred_index=self.current_finding_index())
-
-    def _on_term_filter_changed(self, _index: int = -1) -> None:
-        if self._syncing_term_selection:
-            return
-        data = self.term_filter_combo.currentData()
-        if isinstance(data, str):
-            self._term_filter = data
-        self._refresh_term_lists(quiet=False, preferred_index=self.current_finding_index())
-
-    def _on_group_item_clicked(self, item) -> None:
-        if self._syncing_term_selection or not self._input_ready():
-            return
-        if item.data(Qt.ItemDataRole.UserRole) is None:
-            first_row_id = item.data(AUX_ROLE)
-            if first_row_id is not None:
-                self.term_groups.select_row_id(first_row_id)
-
-    def _on_group_row_changed(self, group_row: int) -> None:
-        if self._syncing_term_selection:
-            return
-        row = self.term_groups.row_at_proxy(group_row)
-        finding_index = self._finding_index_for_group_row(row)
-        if finding_index < 0:
-            return
-        self._syncing_term_selection = True
-        try:
-            if self.current_finding_index() != finding_index:
-                if not self.select_finding_index(finding_index):
-                    self._select_finding(finding_index)
-            else:
-                self._select_finding(finding_index)
-        finally:
-            self._syncing_term_selection = False
-
-    def _sync_group_row_to_finding(self, finding_index: int) -> None:
-        target_row = -1
-        row = self.findings.source_model.row_at(finding_index)
-        if row is not None and row.row_id is not None and row.group_id is not None:
-            target_row = self.term_groups.proxy_row_for_id(("group_occ", row.group_id, row.row_id))
-        self.term_groups.blockSignals(True)
-        self.term_groups.setCurrentRow(target_row)
-        self.term_groups.blockSignals(False)
+    def _on_term_filter_changed(self) -> None:
+        self._refresh_term_list(preferred_index=self.current_finding_index())
 
     def _render_finding(self, index: int) -> None:
         report = self._report
         finding = report["findings"][index] if report is not None and 0 <= index < len(report["findings"]) else None
         total = len(report["findings"]) if report is not None else 0
-        self.finding_count.setText(strings.MANUSCRIPT_FINDING_COUNT.format(
-            current=index + 1 if finding is not None else 0, total=total))
-        self._update_term_list_visibility()
+        self._show_distribution(index)
         self._render_inspector_hint()
         self._render_choice(index if finding is not None else -1)
         if finding is None:
-            if not self.findings.isHidden() or not self.term_groups.isHidden():
+            if self.findings.count():
                 prompt = strings.MANUSCRIPT_FINDING_PROMPT
-            elif total and self._term_filter == "unhandled":
-                hidden = sum("confirmed" in row.filter_keys for row in self.findings.source_model._rows)
-                prompt = (strings.MANUSCRIPT_TERM_FILTER_UNHANDLED_EMPTY.format(count=hidden)
-                          if hidden else strings.MANUSCRIPT_TERM_FILTER_EMPTY)
+            elif total and self.term_filter_combo.currentData() == "unhandled":
+                prompt = strings.MANUSCRIPT_TERM_FILTER_UNHANDLED_EMPTY.format(count=total)
             elif total:
                 prompt = strings.MANUSCRIPT_TERM_FILTER_EMPTY
             elif report is not None:
@@ -2470,8 +2388,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.lookup_button.hide()
             self.promote_term_button.hide()
             self.manual_edit_label.hide()
-            self.replace_toggle.hide()
-            self.replace_toggle.setChecked(False)
             self.replacement_area.hide()
             return
         source = finding.get("source_span") or {}
@@ -2479,7 +2395,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         verdict = finding["verdict"]
         reason = finding.get("reason") if verdict == "not_evaluated" else None
         self.finding_verdict.show()
-        self.finding_title.setTextFormat(Qt.TextFormat.PlainText)
         self.finding_title.setText(source.get("text", ""))
         # A saved result is not this session's verification: the badge names the
         # check this place waits for instead of a verdict nothing has confirmed.
@@ -2523,7 +2438,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         elif ref is None and report is not None and report.get("truncated"):
             notes.append(strings.MANUSCRIPT_DOCUMENT_TERMS_TRUNCATED.format(
                 count=len(report["findings"])))
-        self.candidates_label.setTextFormat(Qt.TextFormat.PlainText)
         if pairs or notes:
             self.candidates_label.setText("\n".join([strings.MANUSCRIPT_CANDIDATES, *pairs, *notes]))
             self.candidates_label.show()
@@ -2535,9 +2449,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         reliable = self.target_edit.matches_span(target)
         skip_manual_notice = verdict == "not_evaluated" and reason in ("not_a_term", "ordinary_word")
         self.manual_edit_label.setVisible(not reliable and not skip_manual_notice)
-        self.replace_toggle.setChecked(False)
-        self.replace_toggle.setVisible(reliable and verdict not in ("verified_constraint", "not_evaluated"))
-        self.replacement_area.hide()
+        self.replacement_area.setVisible(reliable and verdict not in ("verified_constraint", "not_evaluated"))
 
     @staticmethod
     def _candidate_text(item: dict) -> str:
@@ -2871,20 +2783,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.pair_button.setVisible(bool(self._payload["source"]))
         self.pair_button.setEnabled(not busy and not composing)
         self.findings.setEnabled(not composing)
-        self.term_groups.setEnabled(not composing)
         self.term_view_combo.setEnabled(not composing)
         self.term_filter_combo.setEnabled(not composing)
         self.lookup_button.setEnabled(not composing)
         self.inspect_button.setEnabled(not composing)
         self.promote_term_button.setEnabled(not composing)
         self.promote_editor_button.setEnabled(not composing)
-        self.replace_toggle.setEnabled(not composing)
         if hasattr(self, "find_bar") and self.find_bar.isVisible() and not self.find_bar.suppress_refresh:
             self.find_bar.update_controls()
-        index = self.current_finding_index()
-        has_target = (self._report is not None and 0 <= index < len(self._report["findings"])
-                      and self.target_edit.matches_span(self._report["findings"][index].get("target_span")))
-        self.replace_button.setEnabled(bool(has_target and self.replacement_edit.text() and not composing))
+        self._update_replacement()
         self.undo_button.setEnabled(self._controller.edits.can_undo() and not composing)
         self.redo_button.setEnabled(self._controller.edits.can_redo() and not composing)
         self.remove_choice_button.setEnabled(0 <= self.conflict_list.currentRow() < len(self._conflict_indexes))
@@ -3555,10 +3462,18 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.preview.display(None)
         self._controller.translator.start_translation(single_segment=True)
 
+    def _update_replacement(self) -> None:
+        index = self.current_finding_index()
+        span = self._report["findings"][index].get("target_span") if self._report and 0 <= index < len(self._report["findings"]) else None
+        value = self.replacement_edit.text()
+        self.replace_button.setEnabled(bool(value and span and value != span.get("text")
+                                            and not self.source_edit._ime_active and not self.target_edit._ime_active
+                                            and self.target_edit.matches_span(span)))
+
     def _preview_term_choice(self, option: int) -> None:
         """Only a user activation can suggest a replacement. Keep any typed revision."""
         index = self.current_finding_index()
-        if (self.replace_toggle.isHidden() or self.replacement_edit.isModified()
+        if (self.replacement_area.isHidden() or self.replacement_edit.isModified()
                 or self._report is None or not 0 <= index < len(self._report["findings"])):
             return
         finding = self._report["findings"][index]
@@ -3567,7 +3482,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         chosen = self.choice_combo.itemData(option)
         offer = next((c[self._payload["direction"]] for c in finding["candidates"] if c["candidate_id"] == chosen), "")
         self.replacement_edit.setText(offer)
-        self.replace_toggle.setChecked(bool(offer))
 
     def _offer_replacement(self, index: int) -> None:
         finding = self._report["findings"][index] if self._report is not None and 0 <= index < len(self._report["findings"]) else None
@@ -3585,7 +3499,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._select_finding(index)
 
     def _select_finding(self, index: int) -> None:
-        self._sync_group_row_to_finding(index)
         self._render_finding(index)
         if self._report is None or not 0 <= index < len(self._report["findings"]):
             self._update_controls()
@@ -3614,7 +3527,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(strings.MANUSCRIPT_PARTIAL_LOCATION)
             return
         replacement = self.replacement_edit.text()
-        if not replacement:
+        if not replacement or replacement == span["text"]:
             return
         raw = self._payload["target"]
         changed = raw[:span["start"]] + replacement + raw[span["end"]:]
@@ -5366,9 +5279,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._clear_prompt_references()
         self._conflict_mode = self._history_removal = False
         self._term_view_override = None
-        self._term_filter = _DEFAULT_TERM_FILTER
-        self.findings.set_filter_key(self._term_filter)
-        self.term_groups.set_filter_key(self._term_filter)
+        with QSignalBlocker(self.term_filter_combo):
+            self.term_filter_combo.setCurrentIndex(self.term_filter_combo.findData(_DEFAULT_TERM_FILTER))
         self._review_position = (None, None, -1)
         self._offer_replacement(-1)
         self.handled_toggle.blockSignals(True)
