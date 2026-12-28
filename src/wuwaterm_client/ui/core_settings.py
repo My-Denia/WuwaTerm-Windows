@@ -117,11 +117,9 @@ class CoreSettings(QFrame):
         form.setHorizontalSpacing(16)
         form.setVerticalSpacing(6)
         self.running = QLabel(self)
-        self.builtin = QLabel(self)
         self.next_start = QLabel(self)
         for label, value in (
             (strings.CORE_RUNNING, self.running),
-            (strings.CORE_BUILTIN, self.builtin),
             (strings.CORE_NEXT, self.next_start),
         ):
             value.setTextFormat(Qt.TextFormat.PlainText)
@@ -155,6 +153,7 @@ class CoreSettings(QFrame):
         self.install.clicked.connect(
             lambda: self.actions.start(service, self.versions.currentData())
         )
+        self.versions.setPlaceholderText(strings.CORE_VERSIONS)
         self.versions.currentIndexChanged.connect(self._enable_install)
         install_row = QHBoxLayout()
         install_row.addWidget(self.versions, 1)
@@ -162,7 +161,7 @@ class CoreSettings(QFrame):
         layout.addLayout(install_row)
 
         self.rollback = QPushButton(self)
-        self.restore = QPushButton(strings.CORE_RESTORE, self)
+        self.restore = QPushButton(self)
         self.rollback.clicked.connect(
             lambda: self.actions.select(service, builtin=False)
         )
@@ -177,13 +176,7 @@ class CoreSettings(QFrame):
         self.refresh()
 
     def _enable_install(self) -> None:
-        version = self.versions.currentData()
-        self.install.setEnabled(
-            self.versions.isEnabled()
-            and self.actions.task is None
-            and version is not None
-            and version not in (self._next_version, self._builtin_version)
-        )
+        self.install.setEnabled(self.versions.isEnabled() and self.versions.currentIndex() >= 0)
 
     def refresh_running(self) -> None:
         # Dictionary downloads publish frequent progress events. Only revisit
@@ -209,14 +202,12 @@ class CoreSettings(QFrame):
         self._show_live_version()
         state = self.service.state(list_installed=bool(self.actions.versions))
         upcoming = state.upcoming
-        self._next_version = upcoming.version
-        self._builtin_version = state.builtin_version
-        self.builtin.setText(state.builtin_version or strings.STATUS_UNKNOWN_VALUE)
-        self.next_start.setText(
-            f"{upcoming.version}（{strings.CORE_ORIGINS[upcoming.origin]}）"
-            if upcoming.version
-            else strings.CORE_ORIGINS[upcoming.origin]
-        )
+        next_label = strings.CORE_ORIGINS[upcoming.origin]
+        if upcoming.version:
+            next_label = f"{upcoming.version}（{next_label}）"
+            if bundled := upcoming.bundled_web_version():
+                next_label += strings.CORE_BUNDLED_WEB.format(version=bundled)
+        self.next_start.setText(next_label)
         label = strings.CORE_EDITOR_VERSION.format(
             version=__version__, kernel=self.kernel or strings.STATUS_UNKNOWN_VALUE
         )
@@ -251,28 +242,31 @@ class CoreSettings(QFrame):
         selected = self.versions.currentData()
         self.versions.clear()
         for release in self.actions.versions:
+            if release.version in (upcoming.version, state.builtin_version):
+                continue
             label = release.tag
-            if release.version == state.builtin_version:
-                label += strings.CORE_BUILTIN_SUFFIX
-            elif release.version in state.installed_versions:
+            if release.version in state.installed_versions:
                 label += strings.CORE_INSTALLED_SUFFIX
             self.versions.addItem(label, release.version)
-        if selected and self.versions.findData(selected) >= 0:
-            self.versions.setCurrentIndex(self.versions.findData(selected))
+        # Never preselect a downgrade after filtering out the current release.
+        if not (selected or busy or state.selection.pending) and self.actions.versions and upcoming.version:
+            latest = self.actions.versions[0].version
+            if core_updates.version_key(latest) > core_updates.version_key(upcoming.version):
+                selected = latest
+        self.versions.setCurrentIndex(self.versions.findData(selected) if selected else -1)
         for control in (self.versions, self.install):
             control.setVisible(managed and self.versions.count() > 0)
         self.versions.setEnabled(managed and not busy)
         self._enable_install()
-        self.rollback.setVisible(managed and state.selection.previous is not None)
-        self.rollback.setText(
-            strings.CORE_ROLLBACK.format(version=state.selection.previous)
+        selection = state.selection
+        restore = managed and (selection.confirmed is not None or selection.pending is not None)
+        self.restore.setText(strings.CORE_RESTORE.format(version=state.builtin_version))
+        self.restore.setVisible(restore)
+        previous = selection.previous
+        self.rollback.setVisible(
+            managed and previous is not None and previous != upcoming.version
+            and not (restore and previous == state.builtin_version)
         )
-        self.restore.setVisible(
-            managed
-            and (
-                state.selection.confirmed is not None
-                or state.selection.pending is not None
-            )
-        )
+        self.rollback.setText(strings.CORE_ROLLBACK.format(version=previous))
         self.rollback.setEnabled(managed and not busy)
         self.restore.setEnabled(managed and not busy)

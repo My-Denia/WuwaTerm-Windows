@@ -169,7 +169,7 @@ def _qt_translation_datas():
 
 QT_TRANSLATION_DATAS = _qt_translation_datas()
 
-# The editor imports only the two wheel leaves and their package initializer.
+# Import the editor leaves and the existing stdlib-only Web stamp reader.
 # Keep source-mode builders and application imports out of the GUI executable.
 import wuwaterm
 
@@ -177,7 +177,7 @@ CORE_ROOT = Path(wuwaterm.__file__).resolve().parent
 SOURCE_ONLY = [
     "wuwaterm." + path.stem for path in CORE_ROOT.iterdir()
     if (path.suffix == ".py" or path.is_dir())
-    and path.stem not in {"__init__", "constants", "native_kernel", "document_anchor"}
+    and path.stem not in {"__init__", "constants", "native_kernel", "document_anchor", "workbench_archive"}
 ]
 
 a = Analysis(
