@@ -104,12 +104,12 @@ class TermReportMixin:
                     title += " · " + strings.MANUSCRIPT_TERM_TARGET_MISS
                 segment = place["segment_number"]
                 rows[place["finding_index"]] = ReviewRow(
-                    text=f"{title}\n#{segment} · {summary}",
+                    text=f"#{segment}  {title}\n{summary} · {place['source_context']}",
                     tooltip=strings.MANUSCRIPT_TERM_OCCURRENCE_TOOLTIP.format(
                         segment=segment, summary=summary, target_label=target_label,
                         source_context=place["source_context"], target_context=place["target_context"]),
                     state=review_states.for_verdict(place["verdict"], saved=saved, recheck=stale),
-                    user_data=fid, aux_data=rank, filter_keys=keys, row_id=fid,
+                    user_data=fid, group=rank, filter_keys=keys, row_id=fid,
                 )
         with QSignalBlocker(self.findings):
             self.findings.apply_rows(rows)
@@ -155,7 +155,7 @@ class TermReportMixin:
     def _show_distribution(self, index: int) -> None:
         """Keep the selected term's other renderings visible as the reader scrolls."""
         row = self.findings.source_model.row_at(index)
-        group = self._terms.groups[row.aux_data] if self._terms and row is not None else None
+        group = self._terms.groups[row.group] if self._terms and row is not None else None
         if group is None:
             self.finding_title.setToolTip("")
             self.terms_note.setToolTip("")
@@ -163,7 +163,7 @@ class TermReportMixin:
             self.terms_note.setVisible(self._report is None)
             return
         unchecked = group["unverified_segments"]
-        self.terms_note.setVisible(group["count"] > 1 or bool(unchecked) or bool(group["saved_count"]))
+        self.terms_note.setVisible(len(group["distribution"]) > 1 or bool(unchecked) or bool(group["saved_count"]))
         header = strings.MANUSCRIPT_TERM_GROUP_HEADER.format(
             surface=group["surface"], count=group["count"], status=self._group_status_label(group),
             distribution=group["distribution_text"],
