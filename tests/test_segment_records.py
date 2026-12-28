@@ -574,8 +574,8 @@ def _short_after_edit() -> tuple[dict, sr.Parts]:
 
 def test_leaving_long_mode_moves_every_choice_to_history() -> None:
     edited, parts = _short_after_edit()
-    assert not sr.long_mode(edited["source"], edited["target"])
-    normalized = sr.normalize(edited, pairs_of(edited))
+    # The document supplies no review windows on returning to a single request.
+    normalized = sr.normalize(edited, [])
     hashes = [sr.content_hash(edited["source"][r["source_start"]:r["source_end"]]) for r in parts.segments]
     assert normalized.segments == [] and normalized.progress == {"current": None, "completed": []}
     assert [(e["source_hash"], e["source_span"]["text"]) for e in normalized.history] == [
@@ -591,9 +591,9 @@ def test_more_than_512_history_entries_fail_with_the_code() -> None:
              "candidate": None, "offered": []}
     full = {**edited, "segment_choice_history": [entry] * 511}
     with pytest.raises(manuscript.WorkfileError) as error:
-        sr.normalize(full, pairs_of(full))
+        sr.normalize(full, [])
     assert error.value.code == "workfile_too_many_entries"
-    assert len(sr.normalize(full, pairs_of(full), check_limits=False).history) == 513
+    assert len(sr.normalize(full, [], check_limits=False).history) == 513
 
 
 # ---- saved results: a reopened manuscript before its live basis check ----

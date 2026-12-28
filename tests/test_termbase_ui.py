@@ -22,7 +22,7 @@ from wuwaterm_client.api import ApiClient
 from wuwaterm_client.config import ClientConfig
 from wuwaterm_client.manuscript import empty_workfile
 from wuwaterm_client.ui.main_window import MainWindow
-from wuwaterm_client.ui.manuscript_view import ManuscriptView
+from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, ManuscriptView
 from wuwaterm_client.ui.termbase_dialog import MyTermsPanel, TermbaseDialog, refusal_text
 
 STAMP = "2026-11-25T00:00:00Z"
@@ -341,7 +341,7 @@ def make_view(store: tb.TermbaseStore, requests: list | None = None) -> Manuscri
 def install(view: ManuscriptView, source: str, target: str, direction: str) -> None:
     value = empty_workfile()
     value.update(source=source, target=target, direction=direction)
-    view._set_payload(value)
+    view._replace_document(value)
     view._refresh_my_terms()
 
 
@@ -660,7 +660,10 @@ def _install_and_edit(view: ManuscriptView, source: str, machine: str, edited: s
     """
     value = empty_workfile()
     value.update(source=source, target=machine, direction="en")
-    view._replace_document(value, None)
+    from wuwaterm_client.document.ownership import Document
+    doc = Document.seed(source, machine, [
+        dict(start=0, end=len(source), left=0, right=len(machine), drafted=True)])
+    view._replace_document(value, None, read=doc)
     view.target_edit.selectAll()
     view.target_edit.insertPlainText(edited)
     view._refresh_tm_panel()
@@ -848,13 +851,18 @@ def _two_segment_tm_view(store: tb.TermbaseStore, memory: tm.TranslationMemory):
     target = machine + "\n\n" + "乙" * 2100 + "\n\n" + machine
     value = empty_workfile()
     value.update(source=source, target=target, direction="en")
-    view._replace_document(value, None)
+    from wuwaterm_client.document.ownership import Document, plan
+    pairs = plan(Document.reopen(source, target)).proposed
+    read = Document.seed(source, target, [
+        dict(start=r["source"]["start"], end=r["source"]["end"], left=r["target"]["start"],
+             right=r["target"]["end"], drafted=True) for r in pairs])
+    view._replace_document(value, None, read=read)
+    view._show_track(TRACK_SEGMENTS)
     assert view.segment_list.count() == 3
     return view, seg_source, machine
 
 
 def test_same_source_segments_do_not_share_a_baseline_and_replace_path_still_offers(qapp, store, tmp_path) -> None:
-    from wuwaterm_client.document_edits import remap_splice
 
     memory = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
     view, seg_source, machine = _two_segment_tm_view(store, memory)
@@ -884,12 +892,9 @@ def test_same_source_segments_do_not_share_a_baseline_and_replace_path_still_off
         raw = view._payload["target"]
         start = raw.index("Dark Coast")
         changed = raw[:start] + "Black Shores" + raw[start + len("Dark Coast"):]
-        remap = remap_splice(view._payload["alignments"], "target", view._payload["source"], changed,
-                             start, start + len("Dark Coast"), len("Black Shores"))
         value = view._draft_snapshot()
         value["target"] = changed
-        value["alignments"] = remap.alignments
-        view._apply_edit(value, edits=[("target", start, start + len("Dark Coast"), len("Black Shores"))], remap=remap)
+        view._apply_edit(value, edits=[("target", start, start + len("Dark Coast"), len("Black Shores"))])
         view._refresh_segments()
         view.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
@@ -919,12 +924,11 @@ def test_single_segment_machine_write_does_not_wash_another_segments_baseline(qa
         changed = raw[:start2] + replacement + raw[start2 + len(machine):]
         adapter = _WorkbenchHostAdapter(view)
         from wuwaterm_client.document.ownership import replace_pair
-        from wuwaterm_client.document_edits import AlignmentRemap
         doc = view._controller.edits.ownership
         landed = replace_pair(doc, doc.source.rindex(seg_source), len(doc.source), start2, start2 + len(machine), replacement)
         assert landed.target == changed
         assert adapter.apply_target_edits(
-            landed, [("target", start2, start2 + len(machine), len(replacement))], remap=AlignmentRemap(None))
+            landed, [("target", start2, start2 + len(machine), len(replacement))])
         # Undoing the run restores the original owner. Confirming its unchanged
         # text must not offer the inverse of the machine edit as a personal term.
         view._undo_replace()

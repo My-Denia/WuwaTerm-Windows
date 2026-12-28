@@ -40,6 +40,12 @@ TERM_FILTER_KEYS = tuple(TERM_FILTER_LABELS)
 class TermReportMixin:
     """The terms tab: a report's findings, groups and status filters."""
 
+    def _finding_position(self):
+        index = self.current_finding_index()
+        if index < 0:
+            return self._review_position
+        return self.findings.current_row_id(), self._finding_record(index), index
+
     def _show_term_report(self, report: dict, *, state: str = "current", refs: list | None = None,
                           recheck: list | None = None, saved: list | None = None,
                           ambiguous: list | None = None) -> None:
@@ -60,10 +66,8 @@ class TermReportMixin:
             self._ambiguous = [(finding, None) for finding in held]
         else:
             self._ambiguous = list(ambiguous or [])
+        prev_row_id, prev_ref, fallback_index = self._finding_position()
         prev_index = self.current_finding_index()
-        prev_row_id = self.findings.current_row_id() if prev_index >= 0 else self._quiet_row_id
-        prev_ref = self._finding_record(prev_index) if prev_index >= 0 else self._quiet_ref
-        fallback_index = prev_index if prev_index >= 0 else self._quiet_fallback_index
         # Rebuilt from the records (after an edit, an action or a segment of a
         # run): the list keeps its place without locating anything, so the
         # caret and the status line stay as they are.
@@ -84,7 +88,7 @@ class TermReportMixin:
             groups = sr.group_term_occurrences(
                 records or [], self._current_pairs(),
                 self._payload["source"], self._payload["target"], self._payload["direction"],
-                alignments=self._payload["alignments"], basis=self._term_basis,
+                alignments=self._controller.edits.review_rows(), basis=self._term_basis,
                 features=self._controller.reviews.review_features(), file_features=self._payload.get("review_features"),
             )
         else:
@@ -198,7 +202,7 @@ class TermReportMixin:
 
     def _build_document_term_groups(self, report: dict) -> list[dict]:
         """Group findings of a short/document-mode report with the same rules."""
-        return _build_doc_term_groups(self._payload, report, review_state=self._review_state)
+        return _build_doc_term_groups(self._controller.edits.review_payload(), report, review_state=self._review_state)
 
     def _group_status_label(self, group: dict) -> str:
         """The group header's status word. A saved result's basis is not the live

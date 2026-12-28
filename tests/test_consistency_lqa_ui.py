@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton  # noqa: E402
 from wuwaterm_client import consistency_lqa as clqa  # noqa: E402
 from wuwaterm_client import strings  # noqa: E402
 from wuwaterm_client import termbase as tb  # noqa: E402
+from wuwaterm_client.document.ownership import Document, plan  # noqa: E402
 from wuwaterm_client.api import ApiClient, TermMatch  # noqa: E402
 from wuwaterm_client.config import ClientConfig  # noqa: E402
 from wuwaterm_client.errors import ClientError  # noqa: E402
@@ -29,6 +30,14 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
+def _paired(payload):
+    """Open the links the translator already accepted before proofreading."""
+    doc = Document.reopen(payload["source"], payload["target"], payload.get("alignments"))
+    if not payload.get("alignments") and plan(doc).proposed:
+        doc = Document.reopen(doc.source, doc.target, plan(doc).proposed)
+    return doc.restore(payload.get("paragraph_protection"))
+
+
 def _dummy_client() -> ApiClient:
     async def handler(_request):  # pragma: no cover
         raise AssertionError("no network call expected")
@@ -39,7 +48,7 @@ def _dummy_client() -> ApiClient:
 def test_termbase_dialog_and_my_terms_panel_show_non_blocking_official_collision_hints(qapp, tmp_path) -> None:
     store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-14T00:00:00Z")
     store.add(source="星声", target="星之声", direction="en", kind="preferred_term")
-    official = [clqa.KnownOfficialTerm(zh="星声", en="Astrite")]
+    official = clqa.build_official_term_index([clqa.KnownOfficialTerm(zh="星声", en="Astrite")])
 
     panel = MyTermsPanel(store, official_terms=official)
     panel.set_context("消耗星声进行唤取。", "en")
@@ -73,7 +82,7 @@ def test_manuscript_view_consistency_card_unify_jump_and_single_step_undo(qapp, 
         tgt = "Yangyang: Look over here.\n\nYanyang: Follow me quickly.\n\nYanyang: Wait for me."
         payload = empty_workfile()
         payload.update(source=src, target=tgt, direction="en")
-        view._replace_document(payload, None)
+        view._replace_document(payload, None, _paired(payload))
 
         assert not view.consistency_card.isHidden()
         assert view.consistency_overview.text() == strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=1)
@@ -122,7 +131,7 @@ def test_terms_view_lookup_matches_feed_official_hints_and_clear_on_doc_switch(q
         )
         payload = empty_workfile()
         payload.update(source="共鸣回路", target="Forte Circuit", direction="en")
-        win.manuscript_view._replace_document(payload, None)
+        win.manuscript_view._replace_document(payload, None, _paired(payload))
         win.terms_view.official_matches_updated.emit(
             (TermMatch(zh="共鸣回路", en="Forte Circuit", category="core_term", score=1.0, reason="exact"),)
         )
@@ -130,7 +139,7 @@ def test_terms_view_lookup_matches_feed_official_hints_and_clear_on_doc_switch(q
 
         payload2 = empty_workfile()
         payload2.update(source="共鸣回路", target="Other", direction="en")
-        win.manuscript_view._replace_document(payload2, None)
+        win.manuscript_view._replace_document(payload2, None, _paired(payload2))
         win.manuscript_view._refresh_my_terms()
         assert strings.TERMBASE_OFFICIAL_COLLISION_BADGE not in "\n".join(win.manuscript_view.my_terms.hit_texts())
     finally:
@@ -142,6 +151,9 @@ def test_terms_view_lookup_matches_feed_official_hints_and_clear_on_doc_switch(q
 def test_async_collision_four_state_machine_revision_swap_and_cancel(qapp, tmp_path) -> None:
     store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-14T00:00:00Z")
     entry_id = store.add(source="Skyward", target="天际", direction="zh", kind="preferred_term")["id"]
+
+    store.add(source="Private entry", target="稿件里没有这个词", direction="zh", kind="preferred_term")
+    store.add(source="词", target="Word", direction="en", kind="preferred_term")
 
     class _BatchClient:
         def __init__(self) -> None:
@@ -180,11 +192,12 @@ def test_async_collision_four_state_machine_revision_swap_and_cancel(qapp, tmp_p
             payload = empty_workfile()
             payload.update(source="Skyward: Watch out.", target="苍穹：小心。", direction="zh")
             client.gate = asyncio.Event()
-            view._replace_document(payload, None)
+            view._replace_document(payload, None, _paired(payload))
             task1 = view._official_collision_task
             assert task1 is not None
             await asyncio.sleep(0)
             assert view._official_collision_state("Skyward", "zh") == "checking"
+            assert client.calls == [("rev-1", (("Skyward", "zh"),))]
             checking_btns = [
                 b for b in view.consistency_card.findChildren(QPushButton)
                 if b.text() == strings.MANUSCRIPT_CONSISTENCY_APPLY_CHECKING
@@ -280,12 +293,14 @@ def test_async_collision_four_state_machine_revision_swap_and_cancel(qapp, tmp_p
             await asyncio.sleep(0)
             payload2 = empty_workfile()
             payload2.update(source="Other text.", target="另一段。", direction="zh")
-            view._replace_document(payload2, None)
+            view._replace_document(payload2, None, _paired(payload2))
             gate_v5.set()
             await in_flight
             if view._official_collision_task is not None:
                 await view._official_collision_task
             assert view.target_edit.raw_text() == "另一段。"
+            assert view._official_collision_task is None
+            assert all(queries == (("Skyward", "zh"),) for _, queries in client.calls)
         finally:
             view.cancel_background_work(clear_recovery_draft=True)
             view.close()
@@ -350,7 +365,7 @@ def test_coexisting_variant_and_personal_rule_share_collision_gate_across_checki
 
             # 1. checking state: BOTH variant unify and personal glossary buttons disabled; direct calls blocked.
             client.gate = asyncio.Event()
-            view._replace_document(payload, None)
+            view._replace_document(payload, None, _paired(payload))
             in_flight = view._official_collision_task
             assert in_flight is not None
             await asyncio.sleep(0)
@@ -439,7 +454,7 @@ def test_stale_button_in_debounce_window_cannot_modify_newly_added_segment(qapp,
         tgt = "Yangyang: Look over here.\n\nYanyang: Follow me."
         payload = empty_workfile()
         payload.update(source=src, target=tgt, direction="en")
-        view._replace_document(payload, None)
+        view._replace_document(payload, None, _paired(payload))
 
         old_btn = next(
             b for b in view.consistency_card.findChildren(QPushButton)
@@ -474,7 +489,7 @@ def test_stale_button_in_debounce_window_cannot_modify_newly_added_segment(qapp,
 def test_save_and_preview_12_patch_batch_partial_uncheck_single_undo_and_skips(qapp, tmp_path) -> None:
     """12 applicable patches + 1 protected + 1 not_found: partial uncheck applies only selected
     in one EditHistory step, one Ctrl+Z restores draft while keeping saved personal term."""
-    from wuwaterm_client.manuscript import paragraph_hash
+    import hashlib
 
     store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-15T00:00:00Z")
     view = ManuscriptView(_dummy_client(), termbase_store=store)
@@ -494,12 +509,12 @@ def test_save_and_preview_12_patch_batch_partial_uncheck_single_undo_and_skips(q
         payload.update(source=src, target=tgt, direction="en")
         payload["paragraph_protection"] = [{
             "target_index": 12,
-            "target_hash": paragraph_hash("Carry: Protected line."),
+            "target_hash": hashlib.sha256(b"Carry: Protected line.").hexdigest(),
             "origin": "manual",
             "source_hash": None,
             "direction": None,
         }]
-        view._replace_document(payload, None)
+        view._replace_document(payload, None, _paired(payload))
 
         entry = store.add(source="主C", target="main DPS", direction="en", kind="preferred_term")
         preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
@@ -552,7 +567,7 @@ def test_preview_official_collision_blocks_even_official_rendering_and_guides_to
         tgt = "Resonator: Look here.\n\nResonater: Follow me."
         payload = empty_workfile()
         payload.update(source=src, target=tgt, direction="en")
-        view._replace_document(payload, None)
+        view._replace_document(payload, None, _paired(payload))
         view.set_lookup_official_matches(
             (TermMatch(zh="共鸣者", en="Resonator", category="core_term", score=1.0, reason="exact"),)
         )
@@ -583,7 +598,7 @@ def test_preview_invalidates_on_draft_edit_and_rechecks_cleanly(qapp, tmp_path) 
         tgt = "Carry: Look here.\n\nCarry: Follow me."
         payload = empty_workfile()
         payload.update(source=src, target=tgt, direction="en")
-        view._replace_document(payload, None)
+        view._replace_document(payload, None, _paired(payload))
         entry = store.add(source="主C", target="main DPS", direction="en", kind="preferred_term")
 
         preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
@@ -600,11 +615,11 @@ def test_preview_invalidates_on_draft_edit_and_rechecks_cleanly(qapp, tmp_path) 
         view._apply_active_consistency_preview((0, 1))
         assert view.target_edit.raw_text() == "Carry: Look here!\n\nCarry: Follow me."
 
-        # Recheck rebuilds fresh preview bound to the new revision and allows apply.
+        # Rechecking may only replace the other occurrence. The edit protected the first.
         view.consistency_card.preview_recheck_button.click()
         assert view.consistency_card.preview_apply_button.isEnabled()
         view.consistency_card.preview_apply_button.click()
-        assert view.target_edit.raw_text() == "main DPS: Look here!\n\nmain DPS: Follow me."
+        assert view.target_edit.raw_text() == "Carry: Look here!\n\nmain DPS: Follow me."
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
@@ -710,7 +725,7 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
                     }
                 ],
             )
-            view._replace_document(payload, None)
+            view._replace_document(payload, None, _paired(payload))
             view.precedents_check.setChecked(True)
             from wuwaterm_client import semantic_session as _sessions
             assert _sessions.precedent_candidates(view._payload, view._current_pairs()), (
@@ -937,7 +952,7 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
                     }
                 ],
             )
-            view._replace_document(payload, None)
+            view._replace_document(payload, None, _paired(payload))
             view.precedents_check.setChecked(True)
             from wuwaterm_client import semantic_session as _sessions
             assert _sessions.precedent_candidates(view._payload, view._current_pairs()), (
@@ -992,7 +1007,7 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
             assert len(mid_src) <= 2000 and len(mid_tgt) <= 2000
             mid_payload = empty_workfile()
             mid_payload.update(source=mid_src, target=mid_tgt, direction="en")
-            view._replace_document(mid_payload, None)
+            view._replace_document(mid_payload, None, _paired(mid_payload))
             mid_preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
             assert mid_preview is not None
             view.consistency_card._preview_checkboxes[0].setChecked(False)
@@ -1029,7 +1044,7 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
             semantic_payloads.clear()
             plain_payload = empty_workfile()
             plain_payload.update(source="主C：段一。\n\n主C：段二。", target="Carry: One.\n\nCarry: Two.", direction="en")
-            view._replace_document(plain_payload, None)
+            view._replace_document(plain_payload, None, _paired(plain_payload))
             plain_preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
             assert plain_preview is not None
             view.consistency_card._preview_checkboxes[1].setChecked(False)
@@ -1085,7 +1100,7 @@ def test_preview_pending_and_failed_collision_blocks_apply_and_recovers_on_reche
         try:
             payload = empty_workfile()
             payload.update(source="主C：准备爆发。", target="Carry: Ready.", direction="en")
-            view._replace_document(payload, None)
+            view._replace_document(payload, None, _paired(payload))
             entry = store.add(source="主C", target="main DPS", direction="en", kind="preferred_term")
 
             # 1. Pending collision check disables apply in preview.
@@ -1158,7 +1173,7 @@ def test_unready_local_dictionary_blocks_preview_apply_until_ready_and_unknown_s
         try:
             payload = empty_workfile()
             payload.update(source="主C：准备爆发。", target="Carry: Ready.", direction="en")
-            view._replace_document(payload, None)
+            view._replace_document(payload, None, _paired(payload))
             entry = store.add(source="主C", target="main DPS", direction="en", kind="preferred_term")
             view._refresh_my_terms()
 
@@ -1205,7 +1220,7 @@ def test_official_collision_preview_without_occurrences_blocks_and_hides_skip_de
         tgt = "Yangyang: Look here.\n\nYangyang: Follow me."
         payload = empty_workfile()
         payload.update(source=src, target=tgt, direction="en")
-        view._replace_document(payload, None)
+        view._replace_document(payload, None, _paired(payload))
         view.set_lookup_official_matches(
             (TermMatch(zh="共鸣者", en="Resonator", category="core_term", score=1.0, reason="exact"),)
         )
@@ -1240,7 +1255,7 @@ def test_official_collision_preview_lists_only_the_segment_that_mentions_the_ter
         tgt = "\n\n".join([*unrelated_tgt, "Resonater: Look here."])
         payload = empty_workfile()
         payload.update(source=src, target=tgt, direction="en")
-        view._replace_document(payload, None)
+        view._replace_document(payload, None, _paired(payload))
         view.set_lookup_official_matches(
             (TermMatch(zh="共鸣者", en="Resonator", category="core_term", score=1.0, reason="exact"),)
         )
@@ -1276,9 +1291,9 @@ def test_hidden_inspector_defers_its_cards_until_opened(
     calls: list[tuple[str, str]] = []
     real_scan = clqa.scan_consistency_lqa
 
-    def counting_scan(source, target, *args, **kwargs):
-        calls.append((source, target))
-        return real_scan(source, target, *args, **kwargs)
+    def counting_scan(snapshot, *args, **kwargs):
+        calls.append((snapshot.document.source, snapshot.document.target))
+        return real_scan(snapshot, *args, **kwargs)
 
     monkeypatch.setattr(clqa, "scan_consistency_lqa", counting_scan)
     try:
@@ -1287,7 +1302,7 @@ def test_hidden_inspector_defers_its_cards_until_opened(
         tgt = "Yangyang: Look over here.\n\nYanyang: Follow me quickly.\n\nYanyang: Wait for me."
         payload = empty_workfile()
         payload.update(source=src, target=tgt, direction="en")
-        view._replace_document(payload, None)
+        view._replace_document(payload, None, _paired(payload))
         view._refresh_derived()
         assert calls == []
 
@@ -1320,7 +1335,7 @@ def test_lazy_preview_batches_preserve_selection_select_all_none_and_apply_undo(
         tgt = "\n\n".join(tgt_lines)
         payload = empty_workfile()
         payload.update(source=src, target=tgt, direction="en")
-        view._replace_document(payload, None)
+        view._replace_document(payload, None, _paired(payload))
         view.resize(1100, 800)
         view.show()
         qapp.processEvents()

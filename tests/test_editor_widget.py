@@ -86,7 +86,7 @@ def test_undoing_a_deletion_that_started_with_a_byte_order_mark_keeps_screen_and
     view = ManuscriptView(ApiClient("https://example.invalid", token_provider=lambda: "t"))
     value = empty_workfile()
     value.update(source="今汐站在这里。", target="Jinhsi \ufeffstood here.", direction="en")
-    view._set_payload(value)
+    view._replace_document(value)
     editor = view.target_edit
     try:
         cursor = editor.textCursor()

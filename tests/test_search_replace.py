@@ -4,7 +4,6 @@ from __future__ import annotations
 import pytest
 
 from wuwaterm_client.document_controller import DocumentRunController
-from wuwaterm_client.document_edits import remap_splice
 from wuwaterm_client.manuscript import empty_workfile
 from wuwaterm_client.search_replace import (
     SearchMatch,
@@ -140,7 +139,8 @@ def test_single_replace_and_scoped_replace_preserve_edit_history_and_alignments(
     doc = empty_workfile()
     doc.update(source=source, target=target, direction="en", alignments=alignments)
     controller = DocumentRunController(_DummyApi(), _DummyHost())
-    controller.edits.restore_draft(doc)
+    controller.edits.open_document(doc)
+    ids = [u["id"] for u in controller.edits.ownership.query("memory")]
 
     ctrl = SearchReplaceController()
     ctrl.query = "Camelia"
@@ -153,25 +153,17 @@ def test_single_replace_and_scoped_replace_preserve_edit_history_and_alignments(
 
     # Single-occurrence replace on match 0 only
     res1 = replace_match(controller.edits.payload["target"], matches[0], "Camellya")
-    remap1 = remap_splice(
-        controller.edits.payload["alignments"], "target", controller.edits.payload["source"], res1.text,
-        res1.edit[1], res1.edit[2], res1.edit[3],
-    )
     draft1 = controller.edits.draft_snapshot()
     draft1["target"] = res1.text
-    draft1["alignments"] = remap1.alignments
-    outcome1 = controller.edits.apply_edit(draft1, edits=[res1.edit], remap=remap1)
+    outcome1 = controller.edits.apply_edit(draft1, edits=[res1.edit])
     assert outcome1.committed
-    assert outcome1.invalidated == 0
+    assert [u["id"] for u in controller.edits.ownership.query("memory") if u["trusted"]] == ids
     assert controller.edits.payload["target"].startswith("Camellya at tower.")
     # Other occurrences untouched
     assert controller.edits.payload["target"].count("Camelia") == 2
 
     # Scoped segment replace on segment 1 only
-    seg1_range = (
-        controller.edits.payload["alignments"][1]["target"]["start"],
-        controller.edits.payload["alignments"][1]["target"]["end"],
-    )
+    seg1_range = tuple(controller.edits.ownership.query("memory")[1]["target"])
     res2 = replace_in_segment(
         controller.edits.payload["target"],
         "Camelia",
@@ -181,16 +173,11 @@ def test_single_replace_and_scoped_replace_preserve_edit_history_and_alignments(
         segment_index=1,
     )
     assert res2 is not None and res2.replaced_count == 2
-    remap2 = remap_splice(
-        controller.edits.payload["alignments"], "target", controller.edits.payload["source"], res2.text,
-        res2.edit[1], res2.edit[2], res2.edit[3],
-    )
     draft2 = controller.edits.draft_snapshot()
     draft2["target"] = res2.text
-    draft2["alignments"] = remap2.alignments
-    outcome2 = controller.edits.apply_edit(draft2, edits=[res2.edit], remap=remap2)
+    outcome2 = controller.edits.apply_edit(draft2, edits=list(res2.edits))
     assert outcome2.committed
-    assert outcome2.invalidated == 0
+    assert [u["id"] for u in controller.edits.ownership.query("memory") if u["trusted"]] == ids
     assert controller.edits.payload["target"] == "Camellya at tower.\n\nCamellya walked. Camellya stopped."
 
     # Undo reverses scoped replace in one step, then single replace in one step.
@@ -198,7 +185,7 @@ def test_single_replace_and_scoped_replace_preserve_edit_history_and_alignments(
     assert controller.edits.payload["target"].count("Camelia") == 2
     assert controller.undo() is not None
     assert controller.edits.payload["target"] == target
-    assert controller.edits.payload["alignments"] == alignments
+    assert controller.edits.ownership.query('legacy') == alignments
 
     # Redo reapplies cleanly.
     assert controller.redo() is not None

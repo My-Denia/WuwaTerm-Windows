@@ -47,11 +47,11 @@ def _view(source: str = SOURCE, target: str = TARGET, *, alignments=None) -> Man
     view = ManuscriptView(ApiClient(None))
     value = empty_workfile()
     value.update(source=source, target=target, direction="en", alignments=alignments)
-    view._set_payload(value)
+    view._replace_document(value)
     # As if opened from a file (a long one already holds its segment records):
     # nothing unsaved, so any edit would show.
     view._records()
-    view._saved_payload = copy.deepcopy(view._payload)
+    view._controller.edits.mark_saved()
     view._update_controls()
     view.resize(1200, 760)
     view.show()
@@ -406,7 +406,7 @@ def test_the_status_bar_counts_the_manuscript_switches_scroll_sync_and_opens_the
         window.show()
         value = empty_workfile()
         value.update(source="甲 乙\n\n丙", target="One two\n\nThree", direction="en")
-        window.manuscript_view._set_payload(value)
+        window.manuscript_view._replace_document(value)
         text = window.document_stats_label.full_text()
         assert strings.STATUS_BAR_CHARS.format(source="3", target="11") in text
         # Default mode is direct: uninitialized local dictionary reports its direct status.
@@ -428,7 +428,7 @@ def test_the_status_bar_counts_the_manuscript_switches_scroll_sync_and_opens_the
         assert window.document_stats_label.isHidden() and window.scroll_sync_button.isHidden()
     finally:
         window.manuscript_view._controller.edits.document_revision = 0
-        window.manuscript_view._saved_payload = window.manuscript_view._payload
+        window.manuscript_view._controller.edits.mark_saved()
         window.close()
 
 
@@ -449,23 +449,18 @@ def test_the_shortcut_sheet_lists_exactly_the_shortcuts_that_are_registered(qapp
         window.close()
 
 
-# -- session list in the recovery draft ---------------------------------------------------
-
-def test_the_recovery_draft_carries_the_session_list_beside_the_workfile(tmp_path) -> None:
-    item = {"original_index": 1, "reason": "source_emptied",
-            "entry": {"source": {"start": 6, "end": 10, "text": "Beta"}, "target": {"start": 2, "end": 3, "text": "乙"}}}
+def test_recovery_retains_the_manuscript_without_reviving_retired_invalidation_lists(tmp_path) -> None:
     payload = empty_workfile()
-    payload.update(source="Alpha  Gamma", target="甲 乙 丙", direction="en", alignments=[])
+    payload.update(source="Alpha  Gamma", target="甲 乙 丙", direction="en")
     path = tmp_path / "draft.json"
-    save_recovery(path, payload, alignment_invalidations=[item, {"reason": "bogus"}])
-    envelope = json.loads(path.read_text(encoding="utf-8"))
-    assert envelope["alignment_invalidations"] == [item]
-    assert "invalidat" not in envelope["workfile_json"]
-    state = load_recovery(path)
-    assert state.alignment_invalidations == (item,)
     save_recovery(path, payload)
+    envelope = json.loads(path.read_text(encoding="utf-8"))
+    envelope["alignment_invalidations"] = [{"reason": "source_emptied", "original_index": 1}]
+    path.write_text(json.dumps(envelope), encoding="utf-8")
+    state = load_recovery(path)
+    assert state.payload == payload
+    save_recovery(path, state.payload)
     assert "alignment_invalidations" not in json.loads(path.read_text(encoding="utf-8"))
-    assert load_recovery(path).alignment_invalidations == ()
 
 
 # -- undo steps the workbench commands make ------------------------------------------------

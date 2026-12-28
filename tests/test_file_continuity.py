@@ -27,8 +27,7 @@ def _view(source: str = "src", target: str = "tgt") -> ManuscriptView:
     view = ManuscriptView(ApiClient(None))
     value = empty_workfile()
     value.update(source=source, target=target, direction="zh")
-    view._set_payload(value)
-    view._saved_payload = json.loads(json.dumps(view._payload))
+    view._replace_document(value)
     return view
 
 

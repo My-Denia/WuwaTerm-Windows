@@ -561,7 +561,7 @@ def _load(window, source: str, target: str, direction: str = "en") -> None:
     value = empty_workfile()
     value.update(source=source, target=target, direction=direction)
     view._set_payload(value)
-    view._saved_payload = dict(view._payload)
+    view._controller.edits.mark_saved()
     view._update_controls()
 
 
@@ -738,11 +738,11 @@ def _srt_qa_window(source_srt: str, target: str):
     )
     view._replace_document(value, None)
     view.set_inspector_visible(True)
-    view._workspace.mark_structured(parsed.envelope)
+    view._structured = parsed.envelope
     view._payload["format_envelope"] = format_envelope_payload(parsed.envelope)
     view._set_review_state("none")
     view._refresh_derived()
-    view._saved_payload = dict(view._payload)
+    view._controller.edits.mark_saved()
     view._update_controls()
     QApplication.processEvents()
     scroll = view.inspector.findChild(QScrollArea)
@@ -796,7 +796,7 @@ def _term_correction_preview():
         source="主C", target="main DPS", direction="en", kind="preferred_term"
     )
     view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
-    view._saved_payload = dict(view._payload)
+    view._controller.edits.mark_saved()
     QApplication.processEvents()
     scroll = view.inspector.findChild(QScrollArea)
     if scroll is not None:
@@ -817,7 +817,7 @@ def _term_correction_applied_review():
     if 1 in view.consistency_card._preview_checkboxes:
         view.consistency_card._preview_checkboxes[1].setChecked(False)
     view.consistency_card.preview_apply_button.click()
-    view._saved_payload = dict(view._payload)
+    view._controller.edits.mark_saved()
     QApplication.processEvents()
     scroll = view.inspector.findChild(QScrollArea)
     if scroll is not None:
@@ -1091,7 +1091,7 @@ def _states(semantic: bool):
         view._show_track(TRACK_TERMS)
         path = Path(os.environ["APPDATA"]) / "saved-reopen.json"
         save_workfile(path, view._payload)
-        view._saved_payload = dict(view._payload)
+        view._controller.edits.mark_saved()
         if not view.open_path(path):
             raise AssertionError("the written workfile did not open again")
         QApplication.processEvents()
@@ -1225,7 +1225,7 @@ def _capture(app, build, path: Path) -> bool:
               else f"failed to save {sheet_path}")
         sheet.close()
     if hasattr(window, "manuscript_view"):
-        window.manuscript_view._saved_payload = window.manuscript_view._payload
+        window.manuscript_view._controller.edits.mark_saved()
     window.close()
     window.deleteLater()
     app.processEvents()

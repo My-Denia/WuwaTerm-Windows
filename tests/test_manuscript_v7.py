@@ -436,10 +436,9 @@ def test_web_v8_fixtures_match_web_on_both_sides(contract_source) -> None:
         assert theirs["code"] == win["error"], win["file"]
 
 
-def test_v8_unanswered_missing_question_interchanges_with_web(contract_source) -> None:
-    """A v8 manuscript saved with an unanswered missing-paragraph question does
-    not auto-pair on either side and asks about the exact same missing stretch."""
-    from wuwaterm_client.document.ownership import Document, edit, numbered, plan
+def test_v8_unclaimed_passages_interchange_with_web(contract_source) -> None:
+    """The same unpaired text remains available for a decision on either platform."""
+    from wuwaterm_client.document.ownership import Document, edit, plan
     from wuwaterm_client.document.state import decode, encode
 
     web = contract_source("web")
@@ -447,25 +446,13 @@ def test_v8_unanswered_missing_question_interchanges_with_web(contract_source) -
 
     source = "甲。\n\n乙。\n\n丙。\n\n丁。"
     target = "a.\n\nb."
-    expected_question = {
-        "paragraphs": [[0, 2], [4, 6], [8, 10], [12, 14]],
-        "translated": 2,
-        "unit": "paragraph",
-        "numbers": [1, 2, 3, 4],
-    }
-
     doc = edit(Document.seed(source, ""), "target", 0, 0, target)
     win_before = plan(doc)
     assert win_before.done == [] and win_before.pending == []
-    assert len(win_before.short) == 1
-    q = win_before.short[0]
-    unit, numbers = numbered(source, q)
-    assert {
-        "paragraphs": [list(span) for span in q.paragraphs],
-        "translated": q.translated,
-        "unit": unit,
-        "numbers": list(numbers),
-    } == expected_question
+    layout = doc.query("layout")
+    assert [r["span"] for r in layout[0]] == [[0, 2], [4, 6], [8, 10], [12, 14]]
+    assert [r["span"] for r in layout[1]] == [[0, 2], [4, 6]]
+    assert all(cell["other"] is None for lane in layout for cell in lane)
 
     payload = manuscript.empty_workfile()
     payload.update(
@@ -480,28 +467,23 @@ def test_v8_unanswered_missing_question_interchanges_with_web(contract_source) -
     program = """
       import { readFileSync } from 'node:fs';
       import { parseWorkfile, serializeWorkfile } from './lib/manuscript.js';
-      import { numbered, plan } from './lib/ownership.ts';
+      import { plan } from './lib/ownership.ts';
       import { decodeState, encodeState } from './lib/ownership-state.ts';
       const { winFile } = JSON.parse(readFileSync(0, 'utf8'));
       const parsed = parseWorkfile(winFile);
       const found = decodeState(parsed.translation_state, parsed.source, parsed.target);
       if (!found) throw new Error('Web failed to decode translation_state');
-      const planned = plan(found.document);
-      const short = planned.short.map(item => ({
-        paragraphs: item.paragraphs.map(([a, b]) => [a, b]),
-        translated: item.translated,
-        ...numbered(parsed.source, item),
-      }));
+      const planned = plan(found);
       const webFile = serializeWorkfile({
         ...parsed,
-        translation_state: encodeState(found.document, found.inferred, false),
+        translation_state: encodeState(found, false),
       });
       process.stdout.write(JSON.stringify({
         format: parsed.format,
         inferred: found.inferred,
         done: planned.done,
         pending: planned.pending,
-        short,
+        layout: found.query({ op: 'layout' }),
         webFile,
       }));
     """
@@ -513,9 +495,9 @@ def test_v8_unanswered_missing_question_interchanges_with_web(contract_source) -
     )
     web_out = json.loads(result.stdout)
     assert web_out["format"] == V8
-    assert web_out["inferred"] is False
+    assert web_out["inferred"] is doc.inferred
     assert web_out["done"] == [] and web_out["pending"] == []
-    assert web_out["short"] == [expected_question]
+    assert web_out["layout"] == layout
     assert web_out["webFile"] == win_file
 
     # Round-trip back from Web's v8 file into Windows.
@@ -524,15 +506,7 @@ def test_v8_unanswered_missing_question_interchanges_with_web(contract_source) -
     decoded = decode(reopened["translation_state"], reopened["source"], reopened["target"])
     assert decoded is not None
     back_doc = decoded
-    assert back_doc.inferred is False
+    assert back_doc.inferred is doc.inferred
     win_after = plan(back_doc)
     assert win_after.done == [] and win_after.pending == []
-    assert len(win_after.short) == 1
-    q2 = win_after.short[0]
-    unit2, numbers2 = numbered(reopened["source"], q2)
-    assert {
-        "paragraphs": [list(span) for span in q2.paragraphs],
-        "translated": q2.translated,
-        "unit": unit2,
-        "numbers": list(numbers2),
-    } == expected_question
+    assert back_doc.query('layout') == layout

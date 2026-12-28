@@ -102,8 +102,7 @@ def make_view(server: Server, source: str, target: str) -> ManuscriptView:
     view = ManuscriptView(client)
     value = empty_workfile()
     value.update(source=source, target=target)
-    view._set_payload(value)
-    view._saved_payload = view._payload.copy()
+    view._replace_document(value)
     view._update_controls()
     view._refresh_derived()
     return view
@@ -229,7 +228,7 @@ def test_layer_two_folds_low_confidence_and_leaves_out_what_layer_one_shows(qapp
         assert view.low_toggle.text() == strings.MANUSCRIPT_L2_LOW_HIDE.format(count=1)
         assert view.l2_note.isHidden()
         # An obsolete structure view cannot suppress a finding while pairing is pending.
-        view._controller.alignment.invalidate()
+        view._controller.edits.open_document(dict(view._payload))
         assert view._controller.reviews.visible_issues()[1] == 0
         assert view._controller.cached_pairs() is None
         # Nothing was decided or saved by leaving an issue out.
@@ -320,8 +319,7 @@ def test_closing_the_window_cancels_a_structure_check_in_flight(
         view = ManuscriptView(client)
         value = empty_workfile()
         value.update(source=NUMBER_SOURCE, target=NUMBER_TARGET)
-        view._set_payload(value)
-        view._saved_payload = view._payload.copy()
+        view._replace_document(value)
         view._refresh_derived()
         controller = view._controller
         view.l1_run_button.click()
@@ -525,7 +523,7 @@ def test_every_layer_open_never_widens_the_inspector(qapp, scheme, font_scale) -
         assert view.l1_list.maximumHeight() == max(view.l1_list.minimumHeight(), rows + 2 * view.l1_list.frameWidth())
         # A button short of room keeps its whole text for readers.
         assert view.terms_track_button.accessibleName() == view.terms_track_button.text()
-        view._saved_payload = view._payload
+        view._controller.edits.mark_saved()
         view.close()
 
     previous_sheet, previous_font = qapp.styleSheet(), qapp.font()

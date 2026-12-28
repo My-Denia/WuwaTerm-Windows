@@ -10,11 +10,11 @@ import pytest
 
 from wuwaterm_client import strings
 from wuwaterm_client import structured_formats as sf
+from wuwaterm_client.document.ownership import Document, plan, realign
 from wuwaterm_client.manuscript import empty_workfile, serialize_workfile
 from wuwaterm_client.services.workspace_io import (
     MAX_IMPORT_BYTES,
     STRUCTURED_SUFFIXES,
-    WorkspaceState,
     _bounded_segment_notes,
     atomic_write_bytes,
     build_proofsheet_export,
@@ -75,27 +75,9 @@ def test_read_json_import_classifies_key_value_workfile_oversized_and_errors(tmp
     assert error == strings.STRUCTURED_ERRORS["structured_no_segments"]
 
 
-def test_workspace_state_structured_lifecycle_and_atomic_write_failure_preserves_old_file(
+def test_atomic_write_failure_preserves_old_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    envelope = sf.parse_structured_json('{"hero": "今汐"}').envelope
-    state = WorkspaceState()
-    state.mark_saved(Path("draft.json"), empty_workfile())
-    state.mark_structured(envelope)
-    assert state.structured is envelope and state.path is None
-
-    state.mark_saved(Path("draft.json"), empty_workfile())
-    assert state.structured is envelope
-
-    for reset in (
-        lambda: state.mark_opened(Path("other.json"), empty_workfile()),
-        lambda: state.mark_new(empty_workfile()),
-        lambda: state.mark_recovered(None),
-    ):
-        state.mark_structured(envelope)
-        reset()
-        assert state.structured is None
-
     dest = tmp_path / "exported.json"
     dest.write_bytes(b"original-bytes")
 
@@ -108,25 +90,27 @@ def test_workspace_state_structured_lifecycle_and_atomic_write_failure_preserves
     assert dest.read_bytes() == b"original-bytes"
     assert [p.name for p in tmp_path.iterdir()] == ["exported.json"]
 
-    # Export still fails closed when paragraphs drift.
-    payload = empty_workfile()
-    payload.update(source="今汐", target="A\n\nB", direction="zh", alignments=None)
+
+
+def test_unpaired_import_refuses_structured_export() -> None:
+    envelope = sf.parse_srt("1\n00:00:01,000 --> 00:00:03,000\n今汐\n", "ep01.srt").envelope
+    doc = Document.reopen("今汐", "A\n\nB")
     with pytest.raises(sf.StructuredFormatError) as raised:
-        build_structured_export(payload, envelope)
+        build_structured_export(doc, envelope)
     assert raised.value.code == "structured_export_alignment_mismatch"
 
 
 def test_build_proofsheet_export_picks_csv_or_tsv_by_extension_and_bounds_notes(tmp_path: Path) -> None:
     srt = "1\n00:00:01,000 --> 00:00:03,000\n今汐\n"
     envelope = sf.parse_srt(srt, "ep01.srt").envelope
-    payload = empty_workfile()
-    payload.update(source="今汐", target="Jinhsi", direction="en")
+    imported = Document.reopen("今汐", "Jinhsi")
+    doc = realign(imported, plan(imported).proposed, action="confirm")
     assert proofsheet_destination_settings("episode.csv") == (",", True)
     assert proofsheet_destination_settings("episode.TSV") == ("\t", False)
     assert proofsheet_destination_settings("episode") == (",", True)
 
     csv_bytes, csv_name = build_proofsheet_export(
-        payload, envelope, destination=tmp_path / "out.csv",
+        doc, envelope, destination=tmp_path / "out.csv",
         segment_notes={0: "确认术语", 5: "越界备注忽略"},
         header_locale="zh",
         qa_config={"preset": "cjk_standard"},
@@ -139,7 +123,7 @@ def test_build_proofsheet_export_picks_csv_or_tsv_by_extension_and_bounds_notes(
     assert ",2.000,今汐,Jinhsi,translated,3.000,6,1,," in csv_text
 
     tsv_bytes, tsv_name = build_proofsheet_export(
-        payload, envelope, destination=tmp_path / "out.TSV"
+        doc, envelope, destination=tmp_path / "out.TSV"
     )
     assert tsv_name == "ep01-proofsheet.tsv"
     assert not tsv_bytes.startswith(b"\xef\xbb\xbf")
@@ -163,7 +147,7 @@ def test_build_proofsheet_export_picks_csv_or_tsv_by_extension_and_bounds_notes(
     assert len(_bounded_segment_notes({i: "n" for i in range(600)}, 1000)) == 512
 
     # A draft that no longer maps onto the skeleton fails closed.
-    payload["target"] = "A\n\nB"
+    doc = Document.reopen("今汐", "A\n\nB")
     with pytest.raises(sf.StructuredFormatError) as raised:
-        build_proofsheet_export(payload, envelope, destination="out.csv")
+        build_proofsheet_export(doc, envelope, destination="out.csv")
     assert raised.value.code == "structured_export_alignment_mismatch"
