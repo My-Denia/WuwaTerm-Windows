@@ -35,7 +35,7 @@ from .. import structured_formats as sf
 from . import review_states
 from .components import ChevronComboBox, ChevronSpinBox, set_dynamic_property
 from .icons import icon
-from .review_models import AUX_ROLE, ModelListView, ReviewRow
+from .review_models import GROUP_ORDER_ROLE, ModelListView, ReviewRow
 from .term_report_view import TERM_FILTER_LABELS
 
 
@@ -180,13 +180,11 @@ class TermsTrackWidget(QWidget):
         self.term_toolbar.hide()
         term_details.addWidget(self.term_toolbar)
 
-        self.findings = ModelListView(self)
-        self.findings.proxy_model.setSortRole(AUX_ROLE)
+        self.findings = ModelListView(self, fit_rows=3)
+        self.findings.proxy_model.setSortRole(GROUP_ORDER_ROLE)
         self.findings.setUniformItemSizes(True)
         self.findings.setWordWrap(False)
         self.findings.setTextElideMode(Qt.TextElideMode.ElideRight)
-        self.findings.setMinimumHeight(140)
-        self.findings.setMaximumHeight(190)
         self.findings.setToolTip(strings.MANUSCRIPT_TERMS_NOTE)
         self.findings.setAccessibleName(strings.MANUSCRIPT_INSPECTOR_TITLE)
         term_details.addWidget(self.findings)
@@ -201,9 +199,7 @@ class TermsTrackWidget(QWidget):
         replacement.addWidget(self.replacement_edit, 1)
         replacement.addWidget(self.replace_button)
         self.replacement_area.hide()
-        term_details.addWidget(self.replacement_area)
-
-        term_details.addWidget(self.terms_note)
+        self.replacement_edit.returnPressed.connect(self.replace_button.click)
 
         self.ambiguous_toggle = _ElidingButton(parent=self)
         self.ambiguous_toggle.setObjectName("commandButton")
@@ -281,6 +277,7 @@ class TermsTrackWidget(QWidget):
         summary.addWidget(self.finding_verdict, 0, Qt.AlignmentFlag.AlignTop)
         term_details.addLayout(summary)
         term_details.addWidget(self.finding_pair)
+        term_details.addWidget(self.replacement_area)
 
         self.finding_reason = QLabel(self)
         self.finding_reason.setObjectName("secondaryText")
@@ -305,32 +302,33 @@ class TermsTrackWidget(QWidget):
         choice_layout = QVBoxLayout(self.choice_area)
         choice_layout.setContentsMargins(0, 0, 0, 0)
         choice_layout.setSpacing(6)
-        choice_label = QLabel(strings.MANUSCRIPT_TERM_CHOICE_LABEL, self.choice_area)
         self.choice_combo = ChevronComboBox(self.choice_area)
         self.choice_combo.setAccessibleName(strings.MANUSCRIPT_TERM_CHOICE_LABEL)
+        self.choice_combo.currentTextChanged.connect(self.choice_combo.setToolTip)
         self.choice_combo.setSizeAdjustPolicy(ChevronComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.choice_combo.setMinimumContentsLength(8)
         self.choice_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        choice_label.setBuddy(self.choice_combo)
         self.choice_button = _ElidingButton(strings.MANUSCRIPT_TERM_CHOICE_RECORD, self.choice_area)
         self.unchoice_button = _ElidingButton(strings.MANUSCRIPT_TERM_CHOICE_REMOVE, self.choice_area)
         choice_buttons = QHBoxLayout()
         choice_buttons.setSpacing(6)
+        choice_buttons.addWidget(self.choice_combo, 1)
         for button in (self.choice_button, self.unchoice_button):
             button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-            choice_buttons.addWidget(button)
-        choice_buttons.addStretch(1)
+        choice_buttons.addWidget(self.choice_button)
         self.choice_state = QLabel(self.choice_area)
         self.choice_state.setObjectName("secondaryText")
         self.choice_state.setTextFormat(Qt.TextFormat.PlainText)
         self.choice_state.setWordWrap(True)
-        choice_layout.addWidget(choice_label)
-        choice_layout.addWidget(self.choice_combo)
+        self.choice_button.setToolTip(strings.MANUSCRIPT_TERM_CHOICE_NONE)
+        self.choice_button.setAccessibleDescription(strings.MANUSCRIPT_TERM_CHOICE_NONE)
         choice_layout.addLayout(choice_buttons)
         choice_layout.addWidget(self.choice_state)
+        choice_layout.addWidget(self.unchoice_button, 0, Qt.AlignmentFlag.AlignLeft)
         self.choice_area.hide()
         term_details.addWidget(self.choice_area)
+        term_details.addWidget(self.terms_note)
 
         self.lookup_button = _ElidingButton(strings.NAV_ITEM_TERMS, self)
         self.lookup_button.setIcon(icon("external-link"))

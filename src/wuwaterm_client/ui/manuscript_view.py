@@ -96,12 +96,13 @@ from ..termbase import (
     extract_term_promotion_candidate,
 )
 from . import review_states
-from .components import Banner, ChevronComboBox, ElidedLabel, TranslationPreview
+from .components import Banner, ChevronComboBox, ElidedLabel, TranslationPreview, set_dynamic_property
 from .pairing import PairingDialog
 from .entity_profiles_dialog import EntityProfilesDialog
 from .editor_widget import LosslessEditor
 from .find_bar import FindReplaceBar
 from .icons import icon
+from .knowledge_panel import category_display_label
 from .context_popover import inspect_selection
 from .inspector_panel import InspectorPanelMixin, PRECEDENTS_DEFAULT_ON as PRECEDENTS_DEFAULT_ON
 from .review_models import ModelListView, ReviewRow
@@ -1224,6 +1225,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                     else bisect.bisect_left(problems, current) - 1) % len(problems)
         self._reveal_finding(problems[position])
         self.inspector_scroll.ensureWidgetVisible(self.findings, 0, 8)
+        if self.choice_button.isVisible():
+            self.inspector_scroll.ensureWidgetVisible(self.choice_button, 0, 6)
+        elif self.replacement_edit.isVisible():
+            self.inspector_scroll.ensureWidgetVisible(self.replacement_edit, 0, 6)
         self.status_label.setText(strings.MANUSCRIPT_TERM_PROBLEM_AT.format(
             current=position + 1, count=len(problems)) + " · " + self.status_label.text())
 
@@ -1561,10 +1566,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.semantic_progress.setText(text)
         if self.review_status.isHidden():
             self.review_status.show()
-        if self.review_status.property("tone") != tone:
-            self.review_status.setProperty("tone", tone)
-            self.review_status.style().unpolish(self.review_status)
-            self.review_status.style().polish(self.review_status)
+        set_dynamic_property(self.review_status, "tone", tone)
         show_bar = bar is not None and bar[1] > 0
         if show_bar:
             self.review_progress.setMaximum(bar[1])
@@ -2209,6 +2211,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        # Keep the current context and its replacement visible in short windows.
+        rows = 2 if event.size().height() < 650 else 3
+        if rows != self.findings.fit_rows:
+            self.findings.fit_rows = rows
+            self.findings.fit_height()
         compact = event.size().width() < 900
         # Short workspaces need the available height for both editing areas.
         # On a narrow but tall workspace, stacking still offers wider lines.
@@ -2234,8 +2241,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._inspector_requested = visible
         self.inspector.setVisible(self._inspector_requested)
         if self._inspector_requested:
-            self.work_splitter.setSizes([max(1, self.width() - 300), 300])
             self._flush_deferred_inspector_refresh()
+            # Finish the pending reflow before a shortcut locates text in
+            # both panes. Qt also retains the reader's chosen panel width.
+            self.work_splitter.refresh()
         self._update_inspector_button()
 
     def _flush_deferred_inspector_refresh(self) -> None:
@@ -2301,8 +2310,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._show_position()
         self._show_distribution(index)
         self._render_inspector_hint()
-        self._render_choice(index if finding is not None else -1)
         if finding is None:
+            self.choice_area.hide()
             self._update_replacement()
             if self.findings.count():
                 prompt = strings.MANUSCRIPT_FINDING_PROMPT
@@ -2328,25 +2337,20 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.manual_edit_label.hide()
             self.replacement_area.hide()
             return
-        source = finding.get("source_span") or {}
-        target = finding.get("target_span")
-        verdict = finding["verdict"]
+        place = self._terms.places[index]
+        source, target = place["source_span"], place["target_span"]
+        verdict = place["verdict"]
         reason = finding.get("reason") if verdict == "not_evaluated" else None
         self.finding_verdict.show()
         self.finding_title.setText(source.get("text", ""))
         # A saved result is not this session's verification: the badge names the
         # check this place waits for instead of a verdict nothing has confirmed.
-        freshness = self._terms.places[index]["freshness"]
-        saved_result = freshness == "saved"
-        self.finding_verdict.setText(strings.MANUSCRIPT_TERM_GROUP_STATUS_SAVED if saved_result
-                                     else sr.localized_verdict_label(verdict, reason))
-        recheck = freshness == "stale"
-        self.finding_verdict.setProperty("reviewState", review_states.for_verdict(
-            verdict, saved=saved_result, recheck=recheck))
-        self.finding_verdict.style().unpolish(self.finding_verdict)
-        self.finding_verdict.style().polish(self.finding_verdict)
-        self.finding_pair.setText(target["text"] if isinstance(target, dict) and isinstance(target.get("text"), str) else "")
-        self.finding_pair.setVisible(bool(self.finding_pair.text()))
+        saved = place["freshness"] == "saved"
+        self.finding_verdict.setText(strings.MANUSCRIPT_TERM_GROUP_STATUS_SAVED if saved else place["verdict_label"])
+        state = self.findings.source_model.row_at(index).state
+        set_dynamic_property(self.finding_verdict, "reviewState", state)
+        self.finding_pair.setText(place["target_context"] if target else "")
+        self.finding_pair.setVisible(bool(target))
         if reason:
             self.finding_reason.setText(sr.localized_not_evaluated_detail(reason) or "")
             self.finding_reason.setVisible(bool(self.finding_reason.text()))
@@ -2361,14 +2365,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 positions.append(strings.MANUSCRIPT_POSITION.format(side=side, start=span["start"] + 1, end=span["end"]))
         self.finding_positions.setText("\n".join(positions))
         candidates = finding["candidates"]
-        # The current pair and the picker already show an exact, single match.
-        same = (not self.choice_area.isHidden() and len(candidates) == 1
-                and candidates[0][self._payload["direction"]] == self.finding_pair.text()
-                and candidates[0]["zh" if self._payload["direction"] == "en" else "en"] == source.get("text"))
-        pairs = [] if same else [self._candidate_text(item) for item in candidates]
+        ref = place["ref"]
+        # Long reviews already have an interactive candidate list. Short
+        # reports show the same evidence directly, without a choice action.
+        self.choice_area.setVisible(bool(ref and candidates))
+        if ref and candidates:
+            self._render_choice(place["choice"], candidates)
+        pairs = [] if ref and self._term_basis is not None else [self._candidate_text(item) for item in candidates]
         # Choices stay open on what is shown; the notes say what is not.
         notes = [strings.MANUSCRIPT_CANDIDATES_TRUNCATED] if finding["candidates_truncated"] else []
-        ref = self._finding_record(index)
         record = self._payload["segments"][ref[0]] if ref is not None else None
         if record is not None and record["result"] is not None and record["result"]["truncated"]:
             notes.append(strings.MANUSCRIPT_SEGMENT_TERMS_TRUNCATED.format(
@@ -2392,16 +2397,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     @staticmethod
     def _candidate_text(item: dict) -> str:
-        categories = {"core_term": strings.CATEGORY_LABEL_CORE_TERM,
-                      "resonator": strings.CATEGORY_LABEL_RESONATOR,
-                      "weapon": strings.CATEGORY_LABEL_WEAPON,
-                      "echo": strings.CATEGORY_LABEL_ECHO,
-                      "skill": strings.CATEGORY_LABEL_SKILL,
-                      "sonata_effect": strings.CATEGORY_LABEL_SONATA_EFFECT,
-                      "location": strings.CATEGORY_LABEL_LOCATION,
-                      "item": strings.CATEGORY_LABEL_ITEM,
-                      "speaker": strings.CATEGORY_LABEL_SPEAKER}
-        return f'{item["zh"]} ↔ {item["en"]} · {categories.get(item["category"], item["category"])}'
+        return f'{item["zh"]} ↔ {item["en"]} · {category_display_label(item["category"])}'
 
     def _describe_choice(self, choice: dict) -> str:
         if choice["choice"] == sr.OFFICIAL_PAIR:
@@ -2420,45 +2416,35 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return self._terms.places[index]["choice"]
         return None
 
-    def _render_choice(self, index: int) -> None:
-        """The owner's choice at this finding: an official candidate or not a term."""
-        report = self._report
-        ref = self._finding_record(index)
-        if ref is None or report is None or not report["findings"][index]["candidates"]:
-            self.choice_area.hide()
-            return
-        finding = report["findings"][index]
-        choice = self._choice_at(index)
-        self.choice_combo.blockSignals(True)
+    def _render_choice(self, choice, candidates) -> None:
+        # Only activated (a user action) can offer a replacement.
         self.choice_combo.clear()
-        for item in finding["candidates"]:
-            self.choice_combo.addItem(self._candidate_text(item), item["candidate_id"])
+        for item in candidates:
+            label = self._candidate_text(item)
+            self.choice_combo.addItem(label, item["candidate_id"])
+            self.choice_combo.setItemData(self.choice_combo.count() - 1, label, Qt.ItemDataRole.ToolTipRole)
         self.choice_combo.addItem(strings.MANUSCRIPT_CHOICE_NOT_TERM, "")
-        selected = 0
         if choice is not None:
-            ids = [item["candidate_id"] for item in finding["candidates"]]
-            if choice["choice"] == sr.NOT_A_TERM:
-                selected = len(ids)
-            elif choice["candidate"]["candidate_id"] in ids:
-                selected = ids.index(choice["candidate"]["candidate_id"])
-        self.choice_combo.setCurrentIndex(selected)
-        self.choice_combo.blockSignals(False)
+            selected = "" if choice["choice"] == sr.NOT_A_TERM else choice["candidate"]["candidate_id"]
+            self.choice_combo.setCurrentIndex(max(0, self.choice_combo.findData(selected)))
         if self._term_basis is None:
             state = strings.MANUSCRIPT_TERM_CHOICE_WAIT
         elif choice is None:
-            state = strings.MANUSCRIPT_TERM_CHOICE_NONE
+            state = ""
         elif choice["confirmed"]:
             state = strings.MANUSCRIPT_TERM_CHOICE_CHOSEN.format(choice=self._describe_choice(choice))
         else:
             state = strings.MANUSCRIPT_TERM_CHOICE_UNCONFIRMED.format(choice=self._describe_choice(choice))
         self.choice_state.setText(state)
+        self.choice_state.setVisible(bool(state))
         self.choice_button.setText(strings.MANUSCRIPT_TERM_CHOICE_RECONFIRM if choice is not None
                                    and not choice["confirmed"] else strings.MANUSCRIPT_TERM_CHOICE_RECORD)
         self.unchoice_button.setVisible(choice is not None)
-        self.choice_area.show()
         self._update_choice_actions()
 
     def _update_choice_actions(self) -> None:
+        if self.choice_area.isHidden():
+            return
         composing = self.source_edit._ime_active or self.target_edit._ime_active
         index = self.current_finding_index()
         # Choices are made against a checked result: not before the session's first check.
@@ -3455,11 +3441,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.replacement_edit.setText(offer)
 
     def _offer_replacement(self, index: int) -> None:
-        finding = self._report["findings"][index] if self._report is not None and 0 <= index < len(self._report["findings"]) else None
-        candidates = finding["candidates"] if finding is not None else ()
+        finding = self._report["findings"][index]
+        candidates = finding["candidates"]
         offer = candidates[0][self._payload["direction"]] if len(candidates) == 1 else ""
-        owner = (self.findings.current_row_id(), str((finding.get("source_span") or {}).get("text") or ""), offer) if finding is not None else None
-        if owner != self._replacement_owner or owner is None:
+        owner = (self.findings.current_row_id(), finding["source_span"]["text"], offer)
+        if owner != self._replacement_owner:
             self._replacement_owner = owner
             with QSignalBlocker(self.replacement_edit):
                 self.replacement_edit.setText(offer)
@@ -5245,7 +5231,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         with QSignalBlocker(self.term_filter_combo):
             self.term_filter_combo.setCurrentIndex(self.term_filter_combo.findData(_DEFAULT_TERM_FILTER))
         self._review_position = (None, None, -1)
-        self._offer_replacement(-1)
+        self._replacement_owner = None
+        self.replacement_edit.clear()
         self.handled_toggle.blockSignals(True)
         self.handled_toggle.setChecked(False)
         self.handled_toggle.blockSignals(False)

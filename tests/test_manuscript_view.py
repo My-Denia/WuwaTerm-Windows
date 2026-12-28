@@ -2698,7 +2698,7 @@ def test_term_filter_switching_uses_proxy_without_model_reset_or_set_row_hidden(
         assert len(view._terms.groups) == 4
         for rank, group in enumerate(view._terms.groups):
             rows = [view.findings.source_model.row_at(p["finding_index"]) for p in group["occurrences"]]
-            assert all(row.aux_data == rank and "all" in row.filter_keys for row in rows)
+            assert all(row.group == rank and "all" in row.filter_keys for row in rows)
             assert len({row.filter_keys for row in rows}) == 1
 
         resets: list[str] = []
@@ -2714,6 +2714,11 @@ def test_term_filter_switching_uses_proxy_without_model_reset_or_set_row_hidden(
         monkeypatch.setattr(view.findings, "set_rows", forbid_set_rows)
         monkeypatch.setattr(view.findings, "setRowHidden", forbid_set_row_hidden)
 
+        # Results arrive in batches. Later occurrences never jump ahead of
+        # earlier ones in the same group, even before the first filter change.
+        rows = [view.findings.source_row_for_proxy(i) for i in range(view.findings.count())]
+        assert rows == sorted(rows, key=lambda i: (view.findings.source_model.row_at(i).group, i))
+
         # Cycle across all filter keys in grouped mode and order mode with zero modelReset.
         for mode in ("grouped", "order"):
             view.term_view_combo.setCurrentIndex(view.term_view_combo.findData(mode))
@@ -2723,6 +2728,11 @@ def test_term_filter_switching_uses_proxy_without_model_reset_or_set_row_hidden(
                 qapp.processEvents()
                 assert resets == [], f"unexpected reset under mode={mode}, filter={key}: {resets}"
                 assert view.findings.count() > 0
+                visible = [view.findings.source_row_for_proxy(i) for i in range(view.findings.count())]
+                if mode == "grouped":
+                    assert visible == sorted(visible, key=lambda i: (view.findings.source_model.row_at(i).group, i))
+                else:
+                    assert visible == sorted(visible)
 
         # When current finding is filtered out, existing rule selects the first matching item.
         view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
@@ -3479,8 +3489,19 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
                 assert v2.finding_title.text() == "椿"
                 assert v2.replacement_edit.text() == "Camellya"
                 if press_f7:
+                    # Opening the inspector rewraps the two columns. A correct
+                    # selection can still end up outside the new viewport.
+                    v2.resize(970, 640)
+                    v2.work_splitter.setSizes([680, 283])
+                    qapp.processEvents()
+                    old_width = v2.work_splitter.sizes()[1]
+                    v2.set_inspector_visible(False)
+                    qapp.processEvents()
                     v2._step_term_problem(1)
                     qapp.processEvents()
+                    assert v2.work_splitter.sizes()[1] == old_width
+                    for editor in (v2.source_edit, v2.target_edit):
+                        assert editor.viewport().rect().intersects(editor.cursorRect())
                     assert v2.finding_title.text() == "椿"
                     assert v2.replacement_edit.text() == "Camellya"
 
@@ -3744,7 +3765,8 @@ def test_picked_term_previews_only_the_selected_occurrence_and_preserves_typing(
         combo.setCurrentIndex(0)
         combo.activated.emit(0)
         assert view.replacement_edit.text() == "Custom"
-        view.replace_button.click()
+        assert "Old" in view.finding_pair.text()
+        QTest.keyClick(view.replacement_edit, Qt.Key.Key_Return)
         assert view.target_edit.raw_text() == target.replace("Old 1", "Custom 1")
         view._undo_replace()
         assert view.target_edit.raw_text() == target
