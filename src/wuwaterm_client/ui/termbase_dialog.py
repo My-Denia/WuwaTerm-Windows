@@ -17,10 +17,10 @@ and takes no part in machine translation, term locking or review.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -105,8 +105,7 @@ class MyTermsPanel(QFrame):
         store: tb.TermbaseStore,
         parent: QWidget | None = None,
         *,
-        official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, object]] | None = None,
-        official_lookup: Callable[[str, str], clqa.KnownOfficialTerm | None] | None = None,
+        official_terms: clqa.OfficialTermIndex | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("termbasePanel")
@@ -114,10 +113,7 @@ class MyTermsPanel(QFrame):
         self._text = ""
         self._direction = "en"
         self._matches = tb.TermbaseMatches((), False)
-        self._official_terms = clqa.build_official_term_index(official_terms) if (
-            official_terms is not None and not isinstance(official_terms, clqa.OfficialTermIndex)
-        ) else official_terms
-        self._official_lookup = official_lookup
+        self._official_terms = official_terms
 
         self.title_label = QLabel(strings.TERMBASE_TITLE, self)
         self.title_label.setObjectName("sectionTitle")
@@ -215,40 +211,17 @@ class MyTermsPanel(QFrame):
         self._direction = direction if direction in tb.TERMBASE_DIRECTION_VALUES else "en"
         self.refresh()
 
-    def set_official_terms(
-        self,
-        official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, object]] | None,
-        official_lookup: Callable[[str, str], clqa.KnownOfficialTerm | None] | None = None,
-    ) -> None:
-        self._official_terms = clqa.build_official_term_index(official_terms) if (
-            official_terms is not None and not isinstance(official_terms, clqa.OfficialTermIndex)
-        ) else official_terms
-        self._official_lookup = official_lookup
-        self.refresh()
-
     def set_context_and_official_terms(
         self,
         text: str,
         direction: str,
-        official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, object]] | None,
-        official_lookup: Callable[[str, str], clqa.KnownOfficialTerm | None] | None = None,
+        official_terms: clqa.OfficialTermIndex | None,
     ) -> None:
         """Update context and official collision state together with a single panel rebuild."""
         self._text = text
         self._direction = direction if direction in tb.TERMBASE_DIRECTION_VALUES else "en"
-        self._official_terms = clqa.build_official_term_index(official_terms) if (
-            official_terms is not None and not isinstance(official_terms, clqa.OfficialTermIndex)
-        ) else official_terms
-        self._official_lookup = official_lookup
+        self._official_terms = official_terms
         self.refresh()
-
-    def _find_collision(self, source: str, direction: str) -> clqa.KnownOfficialTerm | None:
-        hit = clqa.find_official_term_collision(source, direction, self._official_terms)
-        if hit is not None:
-            return hit
-        if self._official_lookup is not None:
-            return self._official_lookup(source, direction)
-        return None
 
     def refresh(self) -> None:
         entries = self._store.entries
@@ -305,7 +278,7 @@ class MyTermsPanel(QFrame):
         detail.setWordWrap(True)
         lines.addWidget(main)
         lines.addWidget(detail)
-        collision = self._find_collision(entry["source"], entry["direction"])
+        collision = clqa.find_official_term_collision(entry["source"], entry["direction"], self._official_terms)
         if collision is not None:
             official_target = clqa.official_target_for_direction(collision, entry["direction"])
             collision_text = (
@@ -339,18 +312,14 @@ class TermbaseDialog(QDialog):
         store: tb.TermbaseStore,
         parent: QWidget | None = None,
         *,
-        official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, object]] | None = None,
-        official_lookup: Callable[[str, str], clqa.KnownOfficialTerm | None] | None = None,
+        official_terms: clqa.OfficialTermIndex | None = None,
         official_query_requester: Callable[[str, str], None] | None = None,
         on_save_and_preview: Callable[[tb.TermbaseEntry], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._store = store
         self._editing: str | None = None
-        self._official_terms = clqa.build_official_term_index(official_terms) if (
-            official_terms is not None and not isinstance(official_terms, clqa.OfficialTermIndex)
-        ) else official_terms
-        self._official_lookup = official_lookup
+        self._official_terms = official_terms
         self._official_query_requester = official_query_requester
         self._on_save_and_preview = on_save_and_preview
         self._colliding_entries: dict[str, str] = {}
@@ -434,10 +403,10 @@ class TermbaseDialog(QDialog):
         self.form_collision_hint.setWordWrap(True)
         self.form_collision_hint.hide()
         self.form_error = FieldError(self)
-        self.source_edit.textChanged.connect(lambda _text: self._update_form_collision_hint(trigger_query=True))
-        self.direction_combo.currentIndexChanged.connect(
-            lambda _idx: self._update_form_collision_hint(trigger_query=True)
-        )
+        self._lookup = QTimer(self, singleShot=True, interval=250)
+        self._lookup.timeout.connect(self._check_current_term)
+        self.source_edit.textChanged.connect(self._update_form_collision_hint)
+        self.direction_combo.currentIndexChanged.connect(self._update_form_collision_hint)
 
         def labelled(text: str, field: QWidget) -> QWidget:
             host = QWidget(self)
@@ -548,26 +517,15 @@ class TermbaseDialog(QDialog):
 
     def set_official_terms(
         self,
-        official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, object]] | None,
-        official_lookup: Callable[[str, str], clqa.KnownOfficialTerm | None] | None = None,
+        official_terms: clqa.OfficialTermIndex | None,
     ) -> None:
-        self._official_terms = clqa.build_official_term_index(official_terms) if (
-            official_terms is not None and not isinstance(official_terms, clqa.OfficialTermIndex)
-        ) else official_terms
-        self._official_lookup = official_lookup
-        self._reload_rows(select_id=self._selected_id())
-        self._update_form_collision_hint(trigger_query=False)
-
-    def _find_collision(self, source: str, direction: str) -> clqa.KnownOfficialTerm | None:
-        hit = clqa.find_official_term_collision(source, direction, self._official_terms)
-        if hit is not None:
-            return hit
-        if self._official_lookup is not None:
-            return self._official_lookup(source, direction)
-        return None
+        if self._official_terms != official_terms:
+            self._official_terms = official_terms
+            self._reload_rows(select_id=self._selected_id())
+        self._update_form_collision_hint()
 
     def _collision_message(self, source: str, direction: str) -> str:
-        collision = self._find_collision(source, direction)
+        collision = clqa.find_official_term_collision(source, direction, self._official_terms)
         if collision is None:
             return ""
         official_target = clqa.official_target_for_direction(collision, direction)
@@ -575,18 +533,19 @@ class TermbaseDialog(QDialog):
             return strings.TERMBASE_OFFICIAL_COLLISION_NOTE_WITH_TARGET.format(official=official_target)
         return strings.TERMBASE_OFFICIAL_COLLISION_NOTE
 
-    def _update_form_collision_hint(self, *, trigger_query: bool = False) -> None:
+    def _check_current_term(self) -> None:
+        if self.isVisible() and self._official_query_requester is not None:
+            self._official_query_requester(self.source_edit.text().strip(), self.direction_combo.currentData())
+
+    def _update_form_collision_hint(self) -> None:
+        self._lookup.stop()
         source = self.source_edit.text().strip()
         direction = self.direction_combo.currentData()
-        msg = self._collision_message(source, direction) if source and direction in tb.TERMBASE_DIRECTION_VALUES else ""
-        if msg:
-            self.form_collision_hint.setText(msg)
-            self.form_collision_hint.show()
-        else:
-            if trigger_query and source and direction in tb.TERMBASE_DIRECTION_VALUES and self._official_query_requester is not None:
-                self._official_query_requester(source, direction)
-            self.form_collision_hint.clear()
-            self.form_collision_hint.hide()
+        msg = self._collision_message(source, direction) if source else ""
+        self.form_collision_hint.setText(msg)
+        self.form_collision_hint.setVisible(bool(msg))
+        if source and not msg and self._official_query_requester and direction in tb.TERMBASE_DIRECTION_VALUES:
+            self._lookup.start()
 
     def _update_list_collision_hint(self) -> None:
         selected_id = self._selected_id()

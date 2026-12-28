@@ -17,13 +17,14 @@ from collections import Counter
 from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
+from dataclasses import replace
 from typing import Any
 
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QPushButton,
+    QMenu, QMessageBox, QPushButton,
     QSizePolicy, QSplitter, QVBoxLayout, QWidget,
 )
 
@@ -41,29 +42,24 @@ from ..config import MAX_PANEL_WIDTH, MIN_PANEL_WIDTH
 from ..errors import ClientError
 from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
-from ..document.ownership import Document, numbered, partial_correspondence, release
-from ..document.protection import (
-    listed_protection, paragraph_protection_of, protected_paragraphs,
-)
-from ..document.state import decode, encode
+from ..document.ownership import Document, translation_of
+from ..document.state import encode
 from ..document_controller import DocumentRunController
 from ..document_edits import (
-    NOTICE_ALL, NOTICE_PARTIAL, REASON_FAILED, REASON_FULL, REASON_NOT_APPLICABLE, REASON_RECONFIRM,
-    REASON_REJECTED, REASON_STALE, REASON_UNSAFE_REPAIR, AlignmentRemap, CommandOutcome, EditOutcome,
-    copy_payload as _copy_payload, normalize_semantic as _normalize_semantic,
-    remap_splice,
+    REASON_FAILED, REASON_FULL, REASON_NOT_APPLICABLE, REASON_RECONFIRM,
+    REASON_REJECTED, REASON_STALE, REASON_UNSAFE_REPAIR, CommandOutcome, EditOutcome,
 )
 from ..manuscript import (
     MAX_PROTECTED_PARAGRAPHS, MAX_SEGMENT_CHOICE_HISTORY, WorkfileError, choice_conflict_groups,
     empty_workfile, is_ambiguous_mention, load_workfile,
-    parse_workfile,
-    sanitize_duplicate_choices, save_workfile, serialize_workfile, _paragraphs as _manuscript_paragraphs,
+    sanitize_duplicate_choices, save_workfile,
 )
 from ..recovery import (LEGACY_DRAFT_NAME, DraftOffer, DraftWriter, RecoveryState, claim_draft,
                         offer_draft, remove_draft, save_recovery)
 from ..search_replace import SearchReplaceController
 from ..segmentation import (
-    SEGMENT_LIMIT, STATUS_NEEDS_MANUAL_SPLIT, STATUS_READY, STATUS_UNTRANSLATED,
+    SEGMENT_LIMIT, STATUS_NEEDS_MANUAL_SPLIT, STATUS_READY, STATUS_UNPAIRED_TARGET, STATUS_UNTRANSLATED,
+    _core, _paragraph_ranges,
 )
 from ..services.dictionary_bootstrap import STATE_ERROR
 from ..services.provenance_service import (
@@ -72,17 +68,13 @@ from ..services.provenance_service import (
     normalized_game_version as _normalized_game_version,
 )
 from ..services.translation_runner import blank as _blank
-from ..services.review_coordinator import (
-    DOCUMENT_REVIEW_LIMIT as _DOCUMENT_REVIEW_LIMIT,
-    offset_span as _offset,
-)
+from ..services.review_coordinator import offset_span as _offset
 from ..services.workspace_io import (
     COMPATIBLE_COPY_V5,
     COMPATIBLE_COPY_V6,
     MAX_IMPORT_BYTES,
     STRUCTURED_SUFFIXES as _STRUCTURED_SUFFIXES,
     TEXT_SUFFIXES as _TEXT_SUFFIXES,
-    WorkspaceState,
     atomic_write_bytes,
     build_proofsheet_export,
     build_prose_export,
@@ -110,7 +102,8 @@ from ..termbase import (
     extract_term_promotion_candidate,
 )
 from . import review_states
-from .components import Banner, ChevronComboBox, ChevronSpinBox, TranslationPreview
+from .components import Banner, ChevronComboBox, TranslationPreview
+from .pairing import PairingDialog
 from .entity_profiles_dialog import EntityProfilesDialog
 from .editor_widget import LosslessEditor
 from .find_bar import FindReplaceBar
@@ -128,7 +121,7 @@ from .review_tracks import (
     _ElidedDocumentLabel,
     _ElidingButton,
 )
-from .scroll_sync import ScrollSync
+from .scroll_sync import ScrollSync, monotonic_anchors
 from .structured_columns_dialog import StructuredColumnsDialog
 from .term_report_view import TermReportMixin
 from .termbase_dialog import TermbaseDialog, refusal_text as termbase_refusal_text
@@ -159,8 +152,6 @@ _DEFAULT_TERM_FILTER = "unhandled"
 # What a finding of a long manuscript still needs, by its record's state.
 _RECHECK_STATES = ("stale", "pending", "failed", "not_reviewed", "needs_manual_split", "untranslated",
                    "unpaired_target")
-# Pairing verdicts a translation in flight has not settled yet.
-_TRANSLATION_PENDING_STATES = (STATUS_NEEDS_MANUAL_SPLIT,)
 # Tries in a row without the draft's lock before the person is told.
 _DRAFT_MISSES_TOLD = 3
 
@@ -258,23 +249,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # read-only style references; they reach no file, and only the
         # person's own confirmation puts text into the memory.
         self._translation_memory = translation_memory
-        self._tm_fill_plan: list[tuple[int, int, str, int, int]] = []
-        # Pre-edit target text per segment source core, for offering one clean
-        # lexical change into the personal termbase after a TM confirmation.
-        # Captured when a document replaces the open one and after a run writes
-        # a target; refreshed to the confirmed text on every confirmation.
+        # Offers are scoped to a confirmed edit of the current unit.
         self._tm_promote_candidate: TermPromotionCandidate | None = None
         self._tm_promote_segment: tuple[int, str] | None = None
-        self._my_terms_timer = QTimer(self)
-        self._my_terms_timer.setSingleShot(True)
-        self._my_terms_timer.setInterval(300)
-        self._my_terms_timer.timeout.connect(self._refresh_my_terms)
-        # The memory lookup wakes on the same pause as the terms: a caret only
-        # passing through a segment does not query it.
-        self._tm_timer = QTimer(self)
-        self._tm_timer.setSingleShot(True)
-        self._tm_timer.setInterval(300)
-        self._tm_timer.timeout.connect(self._refresh_tm_panel)
         self._drafts = DraftWriter()
         self._draft_lock = None  # held while this window's draft is on disk
         self._draft_misses = 0
@@ -297,10 +274,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             on_changed=self._on_provenance_changed,
             on_meta_refresh_requested=self.serviceMetaRefreshRequested.emit,
         )
-        self._workspace = WorkspaceState(self._payload)
-        self._saved_ownership: Document | None = self._controller.edits.ownership
-        self._controller.edits.protecting = self._protecting
-        self._protected_cache: tuple[Document, bool, set[int]] | None = None
+        self._path: Path | None = None
+        self._structured: sf.StructuredEnvelope | None = None
         self._report: dict | None = None
         self._updating = False
         # Document history excludes report snapshots, saved baseline and path:
@@ -317,7 +292,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._pending_issue_id: str | None = None
         self._restore_serial = 0
         self.setAcceptDrops(True)
-        self._compact = False
+        self._compact = None
         self._inspector_requested = True
         self._issue_rows: list[sessions.LiveIssue] = []
         self._row_texts: list[str] = []
@@ -337,12 +312,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._derived_timer.setSingleShot(True)
         self._derived_timer.setInterval(300)
         self._derived_timer.timeout.connect(self._refresh_derived)
-        # So does reading which paragraphs go together; the next edit reads it again for nothing.
-        self._missing_timer = QTimer(self)
-        self._missing_timer.setSingleShot(True)
-        self._missing_timer.setInterval(300)
-        self._missing_timer.timeout.connect(self._ask_missing)
-        self._asked_of: Document | None = None
         # The selected segment: written to progress.current only on save, so
         # navigating never makes the manuscript look edited.
         self._segment_cursor: int | None = None
@@ -355,17 +324,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._finding_refs: list[tuple[int, int, int]] = []
         self._finding_recheck: list[bool] = []
         self._finding_saved: list[bool] = []
-        self._quiet_row_id: Hashable | None = None
+        self._review_position = (None, None, -1)
         self._replacement_owner: tuple[Hashable | None, str, str] | None = None
-        self._quiet_fallback_index = -1
-        self._quiet_ref: tuple[int, int, int] | None = None
         # Term inspector view mode ("grouped" default in long mode, "order" in short)
         # and status filter ("unhandled" default hiding confirmed noise).
         self._term_view_override: str | None = None
         self._term_filter: str = _DEFAULT_TERM_FILTER
         self._term_groups_data: list[dict] = []
         self._syncing_term_selection = False
-        self._mismatch_prompt_active = False
         # The save-failure list shows history choices instead of conflicts.
         self._history_removal = False
         # Ambiguous one-character names (ambiguous_mention) of the listed
@@ -390,30 +356,19 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._search_controller = SearchReplaceController()
         # Ephemeral in-memory prompt references (never written to manuscript files).
         self._document_prompt_ref: knowledge.PromptReferenceRecord | None = None
-        self._segment_prompt_refs: dict[int, knowledge.PromptReferenceRecord] = {}
+        self._segment_prompt_refs: dict[str, knowledge.PromptReferenceRecord] = {}
         self._prompt_ref_scope: str = "document"
-        # Document reports checked in this session (the Web's "trusted"): only
-        # these can be current; any other history came from a file.
-        self._session_snapshots: list[dict] = []
-        # Bumped by every completed Layer 2 rebuild; _after_edit compares it so
-        # one keystroke rebuilds the same rows once, not twice.
-        self._semantic_refresh_seq = 0
         self._lookup_official_matches: tuple = ()
         self._document_token: int = 1
         self._consistency_scan: clqa.ConsistencyScanResult = clqa.EMPTY_CONSISTENCY_SCAN
         self._consistency_feedback: str = ""
-        self._last_applied_review_segments: tuple[int, ...] = ()
-        self._last_applied_revision: int | None = None
-        self._last_applied_doc_token: int | None = None
-        self._official_collision_revision: str | None = None
-        self._official_collision_cache: dict[tuple[str, str], clqa.KnownOfficialTerm | None] = {}
-        self._official_collision_pending: set[tuple[str, str]] = set()
-        self._official_collision_failed: set[tuple[str, str]] = set()
-        self._official_collision_extra_queries: dict[tuple[str, str], str] = {}
-        self._last_form_collision_query: tuple[str, str] | None = None
+        self._changed_review: tuple[object, tuple[int, ...]] | None = None
+        self._collision_source: oc.OfficialCollisionSource | None = None
+        # One answer per surface and direction, scoped to the current dictionary.
+        # None is a checked absence. An absent key has never been checked.
+        self._collisions: dict[tuple[str, str], clqa.KnownOfficialTerm | None | str] = {}
         self._official_collision_task: asyncio.Task[Any] | None = None
         self._collision_reconnect: asyncio.Task[None] | None = None
-        self._official_collision_generation: int = 0
         self._active_termbase_dialog: TermbaseDialog | None = None
 
     def _build_editors(self) -> None:
@@ -489,12 +444,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.review_button.clicked.connect(self._start_review)
         self.cancel_button = QPushButton(strings.CANCEL_BUTTON, self)
         self.cancel_button.clicked.connect(self._cancel_review)
-        self.auto_align_button = QPushButton(strings.MANUSCRIPT_AUTO_ALIGN, self)
         # A report is a read-only snapshot for reading or sharing, never a
         # manuscript: it is written as Markdown and cannot be opened to resume.
         self.export_report_button = QPushButton(strings.MANUSCRIPT_EXPORT_REPORT, self)
         self.export_report_button.clicked.connect(self.export_report)
-        self.auto_align_button.clicked.connect(self._use_auto_alignment)
 
     def _build_term_track(self) -> None:
         """The terms tab and the widget aliases its rows are read from."""
@@ -690,7 +643,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         toolbar.addWidget(self.cancel_button)
         self.inspector_button = QPushButton(self.toolbar)
         self.inspector_button.setObjectName("commandButton")
-        self.inspector_button.setText(strings.MANUSCRIPT_RESOURCES)
         self.inspector_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.inspector_button.clicked.connect(self._toggle_inspector)
         toolbar.addWidget(self.inspector_button)
@@ -700,8 +652,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._page_layout.addWidget(self.recovery_banner)
         self.llm_hint_banner = Banner(self)
         self._page_layout.addWidget(self.llm_hint_banner)
-        self.missing_banner = Banner(self)
-        self._page_layout.addWidget(self.missing_banner)
 
         self.editor_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.editor_splitter.setChildrenCollapsible(False)
@@ -725,6 +675,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             header_layout.addWidget(label)
             header_layout.addStretch(1)
             if editor is self.target_edit:
+                self.pair_button = QPushButton("调整对应", header)
+                self.pair_button.setObjectName("commandButton")
+                self.pair_button.setAccessibleName("调整对应")
+                self.pair_button.setIcon(icon("link-2"))
+                self.pair_button.setToolTip("选中两侧相应的文字即可配对。可以跨段选择。")
+                menu = QMenu(self.pair_button)
+                menu.aboutToShow.connect(lambda: self._pair_menu(menu, navigation=True))
+                self.pair_button.setMenu(menu)
+                header_layout.addWidget(self.pair_button)
                 header_layout.addWidget(self.promote_editor_button)
             else:
                 header_layout.addWidget(self.inspect_button)
@@ -762,11 +721,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.work_splitter.setStretchFactor(0, 1)
         self.work_splitter.setStretchFactor(1, 0)
         self.work_splitter.setSizes([1000, 300])
-        workspace = QWidget(self)
-        workspace_layout = QHBoxLayout(workspace)
-        workspace_layout.setContentsMargins(0, 0, 0, 0)
-        workspace_layout.addWidget(self.work_splitter)
-        self._page_layout.addWidget(workspace, 1)
+        # The inspector can collapse on resize. Its minimum size must not
+        # dictate the first window size before Qt sends that resize event.
+        self.work_splitter.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self._page_layout.addWidget(self.work_splitter, 1)
 
         footer_layout = QHBoxLayout()
         footer_layout.setContentsMargins(18, 0, 18, 0)
@@ -866,24 +824,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     @property
     def _translate_state(self) -> str:
         return self._controller.translator.translate_state
-
-    # Workspace & provenance single-source-of-truth delegators (no duplicated fields).
-    @property
-    def _path(self) -> Path | None:
-        return self._workspace.path
-
-    @_path.setter
-    def _path(self, value: Path | None) -> None:
-        self._workspace.path = value
-
-    @property
-    def _saved_payload(self) -> dict:
-        return self._workspace.saved_payload
-
-    @_saved_payload.setter
-    def _saved_payload(self, value: dict) -> None:
-        self._workspace.saved_payload = value
-        self._saved_ownership = self._controller.edits.ownership if value == self._payload else None
 
     @property
     def _service_meta(self) -> MetaResult | None:
@@ -996,6 +936,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.l2_overview = card.l2_overview
         self.consistency_overview = card.consistency_overview
         self.consistency_card = ConsistencyLqaCard(self)
+        self.consistency_card.review_changed_button.clicked.connect(self._review_last_applied_consistency_segments)
         self.subtitle_qa_card = SubtitleQaCard(self)
         self.subtitle_qa_card.presetChanged.connect(self._on_subtitle_qa_preset_changed)
         self.subtitle_qa_card.exportRequested.connect(lambda: self.export_proofsheet())
@@ -1008,12 +949,18 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(strings.MANUSCRIPT_L1_RUNNING)
             self._controller.reviews.note_structure_progress(strings.MANUSCRIPT_L1_RUNNING)
 
-    def _render_structure(self) -> None:
+    def _render_structure(self, *, text_changed: bool = False) -> None:
         """The Layer 1 card from the controller's session state. Results follow
         the text: one whose cores changed is no longer listed, and while the
         pairing of a fresh edit is pending nothing old is shown."""
         controller = self._controller
         state = controller.reviews.structure
+        # Both lists read the same current session. Changes to coverage also
+        # affect folded semantic issues, even without a visible row.
+        if text_changed or self._covered_count or (state.results and self._session.issues()):
+            self._refresh_semantic()
+        else:
+            self._render_layer_overview()
         running = controller.reviews.structure_running()
         pairs = self._cached_pairs()
         if pairs is None:
@@ -1106,11 +1053,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.l1_list.blockSignals(False)
         self.l1_list.setVisible(bool(rows) and not unavailable)
         self.l1_list.fit_height()
-        self._render_layer_overview()
-        if self._covered_count or (state.results and self._session.issues()):
-            # What Layer 1 covers decides which semantic issues are listed,
-            # folded low-confidence ones included (they are not in _issue_rows).
-            self._refresh_semantic()
 
     def _select_l1_row(self, row: int) -> None:
         """Locate a Layer 1 finding: its span, or the whole segment when the
@@ -1161,7 +1103,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             ("Ctrl+Shift+I", self._ignore_current),
             ("Ctrl+Shift+R", self._start_review),
             ("Ctrl+Shift+T", self._translate),
-            ("Ctrl+Shift+M", self._jump_first_mismatch),
+            ("Ctrl+Shift+M", self._show_pairing),
             ("Alt+Up", lambda: self._jump_segment(-1)),
             ("Alt+Down", lambda: self._jump_segment(1)),
             ("Alt+Left", lambda: self._focus_editor("source")),
@@ -1195,26 +1137,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         return self.track_stack.currentIndex() == TRACK_SEGMENTS
 
     # -- keyboard navigation, scroll sync and caret following ----------------
-    def _scroll_anchors(self) -> list[tuple[int, int]] | None:
-        """Where the two texts correspond: the start of every paired segment
-        and both ends. None until the pairing of the current text exists
-        (pairing is never forced from a scroll).
-
-        While source is left untranslated, the translated lines themselves say
-        where they are, and nothing is guessed past the last of them."""
-        ownership = self._controller.edits.ownership
-        if self._scrolled[0] is not ownership:  # asked at every scroll step
-            self._scrolled = (ownership, partial_correspondence(ownership))
-        points = self._scrolled[1]
-        if points and (ownership.source, ownership.target) == (self._payload["source"], self._payload["target"]):
-            return points
-        pairs = self._cached_pairs()
+    def _scroll_anchors(self):
+        edits = self._controller.edits
+        pairs = edits.current_pairs() if edits.ownership.info["linked"] else edits.cached_pairs()
         if not pairs:
             return None
-        points = [(0, 0)]
-        points.extend((pair.source.start, pair.target.start) for pair in pairs)
-        points.append((len(self._payload["source"]), len(self._payload["target"])))
-        return points
+        if self._scrolled[0] is not pairs:
+            self._scrolled = pairs, monotonic_anchors(edits.scroll_points())
+        return self._scrolled[1]
 
     @staticmethod
     def _pair_index_at(pairs: list, side: str, offset: int) -> int:
@@ -1506,14 +1436,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._show_segment_term_report()
         if self.track_stack.currentIndex() == TRACK_SEGMENTS:
             self._refresh_segments()
-        self._render_mismatch_prompt()
         self._render_structure()
-        # After an edit the terms refresh is due too and ends in this same scan:
-        # run that one now rather than scan twice.
-        if self._my_terms_timer.isActive():
-            self._refresh_my_terms()
-        else:
-            self._refresh_consistency_lqa()
+        self._refresh_my_terms()
         self._refresh_subtitle_qa()
         self._update_tracks()
         self._render_semantic_progress()
@@ -1544,17 +1468,16 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         return self._controller.records()
 
     def _term_state(self, record: dict) -> str:
-        return self._controller.reviews.record_views.get(record, self._payload, self._term_basis,
-                                                 self._controller.reviews.review_features()).state
+        return self._controller.reviews.record_view(record).state
 
     def _has_results(self) -> bool:
         return bool(self._session.results) or any(r["status"] != "pending" for r in self._payload.get("segments") or ())
 
     def _segment_status(self, pair) -> str:
         if pair.status != STATUS_READY:
-            if pair.status in _TRANSLATION_PENDING_STATES and self._translating():
-                # The target is still being written: this pair's verdict says
-                # nothing yet, and the run ends by pairing it properly.
+            if pair.status == STATUS_UNTRANSLATED and self._controller.translator.covers(
+                pair.source.core_start, pair.source.core_end
+            ):
                 return "translating"
             return pair.status
         records = self._records()
@@ -1570,7 +1493,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # ``Session``, and a freed object's address can come back on a new one, so
         # both sessions carry a version counter that only ever moves.
         refs = (records, self._report, self._term_basis,
-                payload["source"], payload["target"], payload.get("alignments"))
+                self._controller.edits.ownership.revision)
         vals = (
             self._review_state,
             self._capabilities,
@@ -1729,7 +1652,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._render_issue(self._current_issue())
         self._render_semantic_progress()
         self._render_layer_overview()
-        self._semantic_refresh_seq += 1
 
     def _review_filter_changed(self, _open: bool) -> None:
         self._refresh_semantic()
@@ -2407,6 +2329,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 if end > start:
                     editor.select_raw_span(dict(start=start, end=end, text=self._payload[editor.side][start:end]))
                 else:
+                    editor.set_raw_cursor_offset(editor.raw_cursor_offset())
                     editor.setExtraSelections([])
 
     def _segments_track_text(self) -> str:
@@ -2465,20 +2388,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     @property
     def document_dirty(self) -> bool:
-        if self._payload != self._saved_payload:
-            return True
-        doc = self._controller.edits.ownership
-        if doc is self._saved_ownership:
-            return False
-        if self._saved_ownership is not None and (
-            doc.inferred != self._saved_ownership.inferred or doc.src != self._saved_ownership.src
-        ):
-            return True
-        saved = self._saved_payload.get("paragraph_protection") or []
-        if paragraph_protection_of(doc, self._protecting()) == saved:
-            self._saved_ownership = doc
-            return False
-        return True
+        return self._controller.edits.dirty
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -2491,6 +2401,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.editor_splitter.setOrientation(orientation)
         if compact != self._compact:
             self._compact = compact
+            self.pair_button.setText("" if compact else "调整对应")
             # On a small workspace make room for the manuscript. The action
             # remains available so the inspector can be opened deliberately.
             self.inspector.setVisible(False if compact else self._inspector_requested)
@@ -3122,7 +3033,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 self.lookup_requested.emit(term)
 
     def _sync_primary_cta(self) -> None:
-        translate_primary = _blank(self._payload["target"]) or self._translate_state in ("paused", "failed")
+        translate_primary = self._controller.edits.ownership.info["pending"] or not self._payload["target"] or self._translate_state in ("paused", "failed")
         changed = False
         for button, target_name in (
             (self.translate_button, "primaryButton" if translate_primary else "commandButton"),
@@ -3153,9 +3064,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.cancel_button.setText(strings.MANUSCRIPT_REVIEW_PAUSE if self._semantic_running() or self._translating()
                                    else strings.CANCEL_BUTTON)
         ready = self._translate_ready()
-        self.translate_button.setEnabled(ready or (
-            isinstance(self._api_client, DirectClient) and not self._api_client.is_configured
-            and not busy and not composing and not _blank(self._payload["source"])
+        self.translate_button.setEnabled(not busy and not composing and (
+            self._controller.edits.ownership.needs_pairing or ready
+            or isinstance(self._api_client, DirectClient) and not _blank(self._payload["source"])
         ))
         self.translate_segment_button.setEnabled(ready)
         if hasattr(self, "retrieval_bar"):
@@ -3163,17 +3074,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if hasattr(self, "knowledge_panel") and self.knowledge_panel._task is None:
             self.knowledge_panel._sync_controls()
         self._render_translate_offer()
-        if self._controller.edits.ownership is not self._asked_of or busy:
-            self._missing_timer.start()
-            if busy:
-                self.missing_banner.clear()
-        self.auto_align_button.setEnabled(self._payload["alignments"] is not None)
+        self.pair_button.setVisible(bool(self._payload["source"]))
+        self.pair_button.setEnabled(not busy and not composing)
         self.findings.setEnabled(not composing)
         self.term_groups.setEnabled(not composing)
         self.term_view_combo.setEnabled(not composing)
         self.term_filter_combo.setEnabled(not composing)
-        self.jump_mismatch_button.setEnabled(not composing)
-        self._render_mismatch_prompt()
         self.lookup_button.setEnabled(not composing)
         self.inspect_button.setEnabled(not composing)
         self.promote_term_button.setEnabled(not composing)
@@ -3204,7 +3110,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.source_header_label.setText(f"{strings.INPUT_LABEL} · {source_language}")
         if self.preview.isHidden():
             self.target_header_label.setText(f"{strings.RESULT_LABEL} · {target_language}")
-        self.limit_label.setVisible(any(len(self._payload[key]) > _DOCUMENT_REVIEW_LIMIT for key in ("source", "target")))
+        self.limit_label.setVisible(self._long_now())
         dirty = self.document_dirty
         self.document_label.set_full_text(self.document_title + (" *" if dirty else ""))
         state = (self._path, dirty, self._controller.edits.document_revision, self._payload["direction"])
@@ -3315,15 +3221,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """
         self._hide_tm_promote_bar()
         self._consistency_feedback = ""
-        self._last_applied_review_segments = ()
-        self._last_applied_revision = None
-        self._last_applied_doc_token = None
+        self._changed_review = None
         if hasattr(self, "consistency_card"):
             self.consistency_card.invalidate_actions()
-            self.consistency_card.set_review_changed_action(0, enabled=False, on_click=None)
+            self.consistency_card.set_review_changed_action(0)
         srt_draft = (
-            self._workspace.structured is not None
-            and self._workspace.structured.kind == "srt"
+            self._structured is not None
+            and self._structured.kind == "srt"
         )
         if srt_draft and hasattr(self, "subtitle_qa_card"):
             self._subtitle_qa_report = None
@@ -3332,66 +3236,29 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(strings.MANUSCRIPT_SEMANTIC_DIRECTION_CHANGED)
         if outcome.review_inputs_changed:
             self._invalidate_report(update_controls=False)
-        notice = self._alignment_notice_text(outcome)
-        if notice:
-            self.status_label.setText(notice)
         if self._conflict_mode:
             self._refresh_conflicts()
-        # Layer 1 results follow the text: an edited segment's result goes at once.
-        # Rendering that card refreshes Layer 2 itself when it may have changed
-        # what Layer 1 covers, so the rows are built once per edit, not twice:
-        # a second rebuild of the same rows costs a sort and a full row compare
-        # and changes nothing.
-        refreshes = self._semantic_refresh_seq
-        self._render_structure()
-        if self._semantic_refresh_seq == refreshes:
-            self._refresh_semantic()
-        if self.track_stack.currentIndex() == TRACK_SEGMENTS or srt_draft:
-            self._derived_timer.start()
+        self._render_structure(text_changed=True)
+        self._derived_timer.start()
         self._update_controls()
         if hasattr(self, "find_bar") and self.find_bar.isVisible() and not self.find_bar.suppress_refresh:
             self.find_bar.refresh_matches(preserve_current=True)
         # The status bar's counts follow on the next pause, not every keystroke.
         self._caret_timer.start()
-        self._my_terms_timer.start()
-        self._tm_timer.start()
-        # An earlier reuse count described text this edit just replaced.
-        self._tm_fill_plan = []
+        if self.tm_panel.summary:
+            self.tm_panel.clear_reuse()
         self._render_prompt_references()
 
-    def _alignment_notice_text(self, outcome: EditOutcome) -> str:
-        """What an edit did to the explicit alignments, in the workbench's words.
-
-        Only the entries an edit crossed or whose source it deleted are
-        invalidated; an entry whose translation it deleted keeps its source
-        anchor so the segment can be translated again. Undo restores both.
-        """
-        parts = []
-        if outcome.alignment_notice == NOTICE_ALL:
-            parts.append(strings.MANUSCRIPT_ALIGNMENTS_CLEARED)
-        elif outcome.alignment_notice == NOTICE_PARTIAL:
-            parts.append(strings.MANUSCRIPT_ALIGNMENTS_PARTIAL.format(invalidated=outcome.invalidated,
-                                                                      kept=outcome.kept))
-        if outcome.emptied_targets:
-            parts.append(strings.MANUSCRIPT_ALIGNMENTS_TARGET_EMPTIED.format(count=outcome.emptied_targets))
-        if not parts:
-            return ""
-        recheck = self._controller.alignment.records_with_input_change(self._payload, self._payload["alignments"])
-        if recheck:
-            parts.append(strings.MANUSCRIPT_TERM_RECHECK_COUNT.format(count=recheck))
-        return "".join(parts)
-
-    def _apply_target(self, document: Document, edits: list, remap: AlignmentRemap, *, join: int | None = None) -> None:
+    def _apply_target(self, document: Document, edits: list, *, join: int | None = None) -> None:
         value = self._draft_snapshot()
-        value.update(target=document.target, alignments=remap.alignments)
-        self._apply_edit(value, edits=edits, remap=remap, landing=document, join=join)
+        value["target"] = document.target
+        self._apply_edit(value, edits=edits, landing=document, join=join)
 
     def _apply_edit(self, value: dict, *, editors_already_updated: bool = False, edits: list | None = None,
-                    remap: AlignmentRemap | None = None, alignment_reset: bool = False, preserve_origin: bool = False,
                     landing: Document | None = None, join: int | None = None) -> None:
         outcome = self._controller.edits.apply_edit(
-            value, view_state=self._editor_state(), edits=edits, remap=remap, alignment_reset=alignment_reset,
-            preserve_origin=preserve_origin, landing=landing, join=join,
+            value, view_state=self._editor_state(), edits=edits,
+            landing=landing, join=join,
         )
         self._finish(outcome, editors=not editors_already_updated)
 
@@ -3426,23 +3293,19 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return False
         return True
 
-    def _cancel_pending(self) -> None:
-        """Drop the document review in flight; its answer is no longer wanted."""
-        self._controller.reviews.cancel_pending()
-
     def cancel_background_work(self, *, clear_recovery_draft: bool = False) -> None:
         """Stop every request this view started (window close)."""
         self._clear_transient_views()
-        self._missing_timer.blockSignals(True)  # a run stopped here still refreshes the controls, which start it again
+
         self._recovery_timer.stop()
         self._draft_job = None
         if clear_recovery_draft:
             self._clear_recovery_draft()
         self._release_offer()
-        self._cancel_pending()
+        self._controller.reviews.cancel_pending()
         self._stop_semantic()
         self._stop_translation()
-        self._reset_official_collision_state(clear_cache=False, clear_extra=True)
+        self._reset_collisions()
         # A Layer 1 check or repair preview in flight would otherwise answer into a closed view.
         self._controller.reviews.cancel_structure_check()
         self._controller.reviews.cancel_repair_preview()
@@ -3499,7 +3362,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _restore_recovery_draft(self, state: RecoveryState) -> None:
         if state.payload is None:
             return
-        payload = _copy_payload(state.payload)
+        payload = dict(state.payload)
+        if state.translation_state is not None:
+            payload["translation_state"] = state.translation_state
         if not self.source_edit.can_display(payload["source"]) or not self.target_edit.can_display(payload["target"]):
             self.status_label.setText(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
             return
@@ -3507,24 +3372,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if offered and not self.confirm_discard():
             return
         self.recovery_banner.clear()
-        read = (None if state.translation_state is None
-                else decode(state.translation_state, payload["source"], payload["target"]))
-        if read is not None and state.alignments is not None:
-            payload["alignments"] = state.alignments
-        self._replace_document(payload, (payload.get("progress") or {}).get("current"), read)
-        self._controller.reviews.reset_known_texts(payload)
-        self._controller.edits.restore_invalidations(state.alignment_invalidations)
-        structured, v6_notice = self._adopt_v6_state(payload)
-        self._workspace.mark_recovered(state.source_path, structured)
-        self._saved_ownership = None
-        self._records()
-        self._refresh_subtitle_qa()
-        self._set_review_state("history" if payload["history"] else "none")
-        self._show_segment_term_report()
-        unreadable = state.translation_state is not None and read is None
-        self.status_label.setText((v6_notice or strings.RECOVERY_RESTORED_STATUS)
-                                  + (strings.MANUSCRIPT_STATE_UNREADABLE if unreadable else ""))
-        self._update_controls()
+        self._replace_document(payload, Path(state.source_path) if state.source_path else None, recovered=True)
         if offered:
             self._take_draft()
         else:
@@ -3609,10 +3457,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 return False
             # Take what may change while this thread goes on; the writer encodes,
             # serializes and syncs. The ownership document is never altered.
-            low = self._controller.translator.alignments_for_file(stateless=True)
             try:
                 snapshot = prepare_recovery_snapshot(
-                    {**self._payload, "alignments": low},
+                    self._payload,
                     self._controller.reviews.semantic_texts,
                     segment_cursor=self._segment_cursor,
                 )
@@ -3621,17 +3468,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 return False
             write = partial(
                 save_recovery, self._recovery_path, snapshot, source_path=self._path,
-                alignment_invalidations=copy.deepcopy(list(self._controller.edits.alignment_invalidations)),
-                alignments=copy.deepcopy(self._payload["alignments"]))
-            ownership, protecting = self._controller.edits.ownership, self._protecting()
+            )
+            ownership = self._controller.edits.ownership
 
             def write_draft() -> None:
                 state = encode(ownership)
-                protection, state = listed_protection(
-                    paragraph_protection_of(ownership, protecting),
-                    state, snapshot["source"], snapshot["target"],
-                )
-                if protection and len(protection) <= MAX_PROTECTED_PARAGRAPHS:
+                snapshot["alignments"] = ownership.query("legacy")
+                protection = ownership.protection(listed=True)
+                if protection:
                     snapshot["paragraph_protection"] = protection
                 else:
                     snapshot.pop("paragraph_protection", None)
@@ -3654,11 +3498,19 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _invalidate_report(self, *, update_controls: bool = True) -> None:
         previous = self._review_state
-        self._cancel_pending()
-        current_index = self.current_finding_index()
-        self._quiet_row_id = self.findings.current_row_id()
-        self._quiet_fallback_index = current_index
-        self._quiet_ref = self._finding_record(current_index)
+        self._controller.reviews.cancel_pending()
+        # A caret highlight can be left by any track, even without a report.
+        self.source_edit.setExtraSelections([])
+        self.target_edit.setExtraSelections([])
+        if previous in ("current", "stale", "saved"):
+            state = "stale"
+        elif previous == "reviewing":
+            state = "stopped"
+        else:
+            state = "history" if self._payload["history"] else "none"
+        if self._report is None and state == previous:
+            return
+        self._review_position = self._finding_position()
         self._report = None
         self._finding_refs, self._finding_recheck, self._finding_saved = [], [], []
         self._term_groups_data = []
@@ -3672,15 +3524,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.term_groups.clear()
         self.term_toolbar.hide()
         self.term_groups.hide()
-        if previous in ("current", "stale", "saved"):
-            state = "stale"
-        elif previous == "reviewing":
-            state = "stopped"
-        else:
-            state = "history" if self._payload["history"] else "none"
         self._set_review_state(state)
-        self.source_edit.setExtraSelections([])
-        self.target_edit.setExtraSelections([])
         if update_controls:
             self._update_controls()
 
@@ -3690,20 +3534,18 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._update_controls()
 
     def _clear_transient_views(self):
-        self._missing_timer.stop()
-        self._asked_of = None
-        self.missing_banner.clear()
-        release()
         self.preview.display(None)
+        for picker in self.findChildren(PairingDialog):
+            picker.reject()
         if self.context_dialog is not None:
             self.context_dialog.reject()
 
     def reset_for_endpoint_change(self) -> None:
         self._clear_transient_views()
         self.clear_llm_hint_banner()
-        self._invalidate_report()
+        self._invalidate_report(update_controls=False)
         self._stop_translation()
-        self._clear_semantic()
+        self._controller.reviews.reset_session()
         self._capabilities = None
         self._clear_prompt_references()
         if hasattr(self, "knowledge_panel"):
@@ -3711,23 +3553,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._controller.provenance.reset_for_endpoint_change()
         # Another service: its dictionary generation and every answer cached
         # against it are void, and an in-flight check must not land here.
-        self._official_collision_revision = None
-        self._reset_official_collision_state(clear_cache=True, clear_extra=True)
+        self._reset_collisions()
         # Another service: its basis is unknown until its first check.
-        self._reset_term_session(self._segment_cursor)
+        self._refresh_segments()
+        self._render_structure(text_changed=True)
         if isinstance(self._api_client, DirectClient):
             self.status_label.setText(strings.MANUSCRIPT_LOCAL_RECHECK if self._payload["target"] else "")
         else:
             self.status_label.setText(strings.MANUSCRIPT_ENDPOINT_CHANGED)
         self._update_controls()
-
-    def _reset_term_session(self, cursor: int | None) -> None:
-        """A new document or service: no term basis yet, so nothing saved is current."""
-        self._controller.reviews.reset_term_session()
-        self._segment_cursor = cursor if isinstance(cursor, int) else None
-        self._pending_segment_row = None
-        self.segment_list.setCurrentRow(-1)
-        self._render_structure()
 
     def _direction_changed(self) -> None:
         if not self._updating:
@@ -3753,8 +3587,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if editor.last_edit_view is not None:
             view_state[side] = editor.last_edit_view
         outcome = self._controller.edits.edit_text(
-            side, text, edit=reported, view_state=view_state,
-            composing=editor.composition_continues, hand=editor.last_edit_hand,
+            side, text, edit=reported, view_state=view_state, transfer=editor.transfer, pasted=editor.pasting,
+            composing=editor.composition_continues,
         )
         self._finish(outcome, editors=False)
 
@@ -3766,47 +3600,53 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.set_inspector_visible(True)
         self._controller.reviews.start_review()
 
-    def _pair_menu(self, menu) -> None:
-        if self._busy() or self._protecting():
+    def _pair_menu(self, menu: QMenu, *, navigation: bool = False) -> None:
+        if navigation:
+            menu.clear()
+        if self._busy() or self.source_edit._ime_active or self.target_edit._ime_active:
             return
-        spans = []
-        for editor in (self.source_edit, self.target_edit):
-            cursor = editor.textCursor()
-            if not cursor.hasSelection() or editor._ime_active:
-                return
-            spans.append((editor.raw_offset_at_position(cursor.selectionStart()),
-                          editor.raw_offset_at_position(cursor.selectionEnd())))
         edits = self._controller.edits
-        shown = edits.ownership
-        paired = edits.pair_selection(*spans)
-        if paired is None:
+        shown, revision = edits.ownership, edits.document_revision
+
+        def current():
+            return (shown is edits.ownership and revision == edits.document_revision
+                    and not self._busy() and self._input_ready())
+
+        def selection(editor):
+            span = editor.raw_selection()
+            if span and editor.raw_text()[slice(*span)].strip():
+                return span
+
+        source, target = selection(self.source_edit), selection(self.target_edit)
+        if navigation:
+            menu.addAction("对照检查…", self._show_pairing)
+            progress = shown.planned
+            for title, spans in (("下一处待确认", progress.unresolved), ("下一处已跳过", progress.omitted)):
+                if not spans:
+                    continue
+                offset = source[1] if source else self.source_edit.raw_cursor_offset()
+                span = next((s for s in spans if s[0] >= offset), spans[0])
+
+                def locate(_checked=False, span=span):
+                    if current():
+                        self._select_ranges(span, (0, 0))
+                        self.source_edit.setFocus()
+
+                menu.addAction(f"{title}（{len(spans)}）").triggered.connect(locate)
+            if menu.actions():
+                menu.addSeparator()
+        if not source:
+            if navigation:
+                menu.addAction("请先选中原文，可跨段选择").setEnabled(False)
             return
 
-        def confirm() -> None:
-            if edits.ownership is shown and not self._busy() and self._input_ready():
-                edits.answer(paired)
-                self._finish(EditOutcome(committed=True, review_inputs_changed=True), editors=False)
-                self.status_label.setText("已将两侧选区配对，可撤销。")
-
-        menu.addAction("将两侧选区配对").triggered.connect(confirm)
-
-    def _use_auto_alignment(self) -> None:
-        if self._payload["alignments"] is None or not self._input_ready():
-            return
-        recheck = self._controller.alignment.records_with_input_change(self._payload, None)
-        value = self._draft_snapshot()
-        value["alignments"] = None
-        edits = self._controller.edits
-        landing = edits.automatic()
-        kept = bool(value["source"].strip() and value["target"].strip()) and landing is edits.ownership
-        self._apply_edit(value, editors_already_updated=True, alignment_reset=True, landing=landing)
-        if kept:
-            self.status_label.setText(strings.MANUSCRIPT_AUTO_ALIGN_KEPT)
-        elif recheck:
-            self.status_label.setText(strings.MANUSCRIPT_AUTO_ALIGN_RECHECK.format(count=recheck))
-        else:
-            self.status_label.setText(strings.MANUSCRIPT_AUTO_ALIGN_SET)
-        self._update_controls()
+        for kind, label in (("align", "将两侧选区配对"), ("order", "按顺序逐段配对"),
+                            ("release", "解除所选对应"), ("pending", "留待翻译"), ("omit", "跳过所选原文")):
+            if kind in ("align", "order") and not target:
+                if navigation and kind == "align":
+                    menu.addAction("选中对应的译文即可配对").setEnabled(False)
+                continue
+            menu.addAction(label).triggered.connect(partial(self._pair_selection, shown, kind, source, target))
 
     def _show_segment_term_report(self) -> None:
         """Long manuscripts: one display report from every segment record whose
@@ -3816,7 +3656,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         records = self._records()
         if records is None:
             return
-        payload = self._payload
+        payload = self._controller.edits.review_payload()
         source, target, basis = payload["source"], payload["target"], self._term_basis
         findings, refs, recheck, saved_flags, ambiguous = [], [], [], [], []
         evaluated = not_evaluated = shown = scoped_shown = 0
@@ -3890,10 +3730,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """Hard stop of the segmented run; results already stored stay."""
         self._controller.reviews.stop_semantic(state)
 
-    def _clear_semantic(self) -> None:
-        """A new document, direction or service: no semantic result survives."""
-        self._controller.reviews.clear_semantic()
-
     def _basis(self) -> sessions.Basis:
         """The current basis of the semantic reuse rule (``sessions.Basis``)."""
         return self._controller.reviews.basis()
@@ -3927,7 +3763,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             strings.MANUSCRIPT_TRANSLATE_RESUME if self._controller.translator.has_resumable_remainder() else None
         )
         button = self.translate_button
-        label = button_offer or strings.MANUSCRIPT_TRANSLATE
+        label = button_offer or ("核对对应" if self._controller.edits.ownership.needs_pairing else strings.MANUSCRIPT_TRANSLATE)
         button.setText(label)
         button.setToolTip(f"{label}（Ctrl+Shift+T）")
         button.setAccessibleName(label)
@@ -3951,92 +3787,47 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         never overwrite text the owner already has."""
         if not self._input_ready() or self._busy():
             return
+        runner = self._controller.translator
+        if self._controller.edits.ownership.needs_pairing and runner.resumable() is None:
+            self._show_pairing()
+            return
         if isinstance(self._api_client, DirectClient) and not self._api_client.is_configured:
             if not _blank(self._payload["source"]):
                 self._show_dictionary_hint()
             return
         if self._translate_ready():
-            if self._ask_missing():
-                self.missing_banner.focus_action()  # only its own buttons answer
-                return
             self.preview.display(None)
-            self._controller.translator.start_translation()
+            runner.start_translation()
 
-    def _ask_missing(self) -> bool:
-        """Ask which paragraphs the translation lacks, while that is not known.
-        Nothing is sent before the person answers."""
-        self._missing_timer.stop()
-        self._asked_of = self._controller.edits.ownership
-        short = self._controller.translator.question()
-        if short is None:
-            shown = self._asked_of
-            edits = self._controller.edits
-            if not self._busy() and (pairs := edits.proposed_pairs()):
-                def locate(number: int) -> None:
-                    if number and shown is edits.ownership and not self._busy() and self._input_ready():
-                        self._select_ranges(*pairs[number - 1])
-
-                position = ChevronSpinBox(self)
-                position.setAccessibleName(strings.MANUSCRIPT_COMPARE_ORDER)
-                position.setSpecialValueText(strings.MANUSCRIPT_COMPARE_ORDER)
-                position.setRange(0, len(pairs))
-                position.setKeyboardTracking(False)
-                position.valueChanged.connect(locate)
-
-                def confirm() -> None:
-                    if self._input_ready() and not self._busy() and edits.confirm_order(shown):
-                        self.missing_banner.clear()
-                        self._finish(EditOutcome(committed=True), editors=False)
-
-                self.missing_banner.show_message(
-                    strings.MANUSCRIPT_CHECK_ORDER.format(count=len(pairs)), SEVERITY_INFO, fields=(position,),
-                    primary=True, actions=((strings.MANUSCRIPT_CONFIRM_ORDER, confirm),))
-                return False
-            self.missing_banner.clear()
-            return False
-        source = self._payload["source"]
-        kind, numbers = numbered(source, short)
-        unit = strings.MANUSCRIPT_MISSING_UNIT[kind]
-
-        every = len(short.paragraphs) - short.translated
-        ask = strings.MANUSCRIPT_MISSING_ASK.format(first=numbers[0], last=numbers[-1], unit=unit, count=short.translated)
-
-        def others() -> None:
-            start, count = ChevronComboBox(self), ChevronSpinBox(self)
-            start.setAccessibleName(strings.MANUSCRIPT_MISSING_START.format(unit=unit))
-            start.setSizeAdjustPolicy(start.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-            start.setMinimumContentsLength(12)
-            start.addItems([f"{number} {' '.join(source[a:min(b, a + 16)].split())}"
-                            for (a, b), number in zip(short.paragraphs[:short.translated], numbers)])
-            count.setAccessibleName(strings.MANUSCRIPT_MISSING_COUNT.format(unit=unit))
-            count.setRange(1, every)
-            words = [QLabel(text, self) for text in strings.MANUSCRIPT_MISSING_CHOOSE.format(
-                start="\n", count="\n", unit=unit).split("\n")]
-            self.missing_banner.show_message(
-                ask + strings.MANUSCRIPT_MISSING_WHOLE.format(count=len(numbers), unit=unit), SEVERITY_INFO,
-                primary=True, fields=(words[0], start, words[1], count, words[2]), actions=(
-                    (strings.MANUSCRIPT_TRANSLATE_CONTINUE, lambda: self._answer_missing(
-                        (short.paragraphs[start.currentIndex()][0], count.value()))),
-                ))
-            start.setFocus()
-
-        self.missing_banner.show_message(
-            ask, SEVERITY_INFO, primary=True, actions=(
-                (strings.MANUSCRIPT_MISSING_LAST.format(number=numbers[short.translated], unit=unit),
-                 lambda: self._answer_missing((short.paragraphs[short.translated][0], every))),
-                (strings.MANUSCRIPT_MISSING_OTHER.format(some=strings.MANUSCRIPT_MISSING_SOME[every > 1], unit=unit), others),
-            ))
-        return True
-
-    def _answer_missing(self, missing: tuple[int, int]) -> None:
-        if not self._input_ready() or not self._translate_ready():
+    def _show_pairing(self):
+        if self._busy() or not self._input_ready():
             return
-        if self._controller.edits.ownership is not self._asked_of:
-            self._ask_missing()  # edited since: what was asked may no longer hold
+        PairingDialog(self, self._controller.edits, self._translate_ready(), self._pair_selection).open()
+
+    def _pair_selection(self, shown, action, source, target):
+        edits = self._controller.edits
+        if shown is not edits.ownership or self._busy() or not self._input_ready():
             return
-        self.missing_banner.clear()
-        self.preview.display(None)
-        self._controller.translator.answer(missing)
+        if action == "translate":
+            if source and self._translate_ready():
+                self.preview.display(None)
+                self._controller.translator.translate_range(*source)
+            return
+        if action == "locate":
+            self._select_ranges(source or (0, 0), target or (0, 0))
+            (self.source_edit if source else self.target_edit).setFocus()
+            return
+        if action in ("undo", "redo"):
+            self._step_history(undo=action == "undo")
+            return edits.ownership
+        result = edits.record_alignment(shown, action, source, target, view_state=self._editor_state())
+        if result is None:
+            self.status_label.setText("请选中两侧数量相同的完整段落，或选择配成一组。")
+            return
+        self._finish(result, editors=False)
+        self.status_label.setText({"release": "已解除对应，两侧文字均保留", "pending": "所选原文已列为待译",
+                                   "omit": "续译时将跳过所选原文"}.get(action, "已确认对应关系") + "，可撤销。")
+        return edits.ownership
 
     def _confirm_retranslate_protected(self, count: int) -> bool:
         box = QMessageBox(self)
@@ -4055,13 +3846,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _translate_range(self, whole: bool) -> None:
         if not self._translate_ready():
             return
-        start, end = 0, len(self._payload["source"])
-        if not whole:
-            cursor = self.source_edit.textCursor()
-            start = self.source_edit.raw_offset_at_position(cursor.selectionStart())
-            end = self.source_edit.raw_offset_at_position(cursor.selectionEnd())
+        span = (0, len(self._payload["source"])) if whole else self.source_edit.raw_selection()
+        if not span:
+            return
         self.preview.display(None)
-        self._controller.translator.translate_range(start, end)
+        start, end = span
+        self._controller.translator.translate_range(start, end, whole=whole)
 
     def _translate_segment(self) -> None:
         """Translate the selected untranslated segment or re-translate a ready one."""
@@ -4069,45 +3859,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return
         self.preview.display(None)
         self._controller.translator.start_translation(single_segment=True)
-
-    def _render_mismatch_prompt(self) -> None:
-        if not self._mismatch_prompt_active:
-            if not self.mismatch_banner.isHidden():
-                self.mismatch_banner.hide()
-            return
-        pairs = self._cached_pairs()
-        if pairs is None:
-            pairs = self._current_pairs()
-        count = sum(1 for p in pairs if p.status == STATUS_NEEDS_MANUAL_SPLIT)
-        if count <= 0:
-            self._mismatch_prompt_active = False
-            self.mismatch_banner.hide()
-            return
-        self.mismatch_label.setText(strings.MANUSCRIPT_TRANSLATED_MISMATCH.format(count=count))
-        if self.mismatch_banner.isHidden():
-            self.mismatch_banner.show()
-
-    def _jump_first_mismatch(self) -> None:
-        if not self._input_ready():
-            return
-        pairs = self._current_pairs()
-        target_pair = next((p for p in pairs if p.status == STATUS_NEEDS_MANUAL_SPLIT), None)
-        if target_pair is None:
-            self._mismatch_prompt_active = False
-            self.mismatch_banner.hide()
-            self.status_label.setText(strings.MANUSCRIPT_NO_PENDING_SEGMENT)
-            return
-        if self.inspector.isHidden():
-            self.set_inspector_visible(True)
-        self._show_track(TRACK_SEGMENTS)
-        if self.segment_list.currentRow() == target_pair.index:
-            self._segment_cursor = target_pair.index
-            self._render_segment(target_pair)
-            self._update_tracks()
-            self._select_cores(target_pair)
-        else:
-            self.segment_list.setCurrentRow(target_pair.index)
-        self.status_label.setText(strings.MANUSCRIPT_MISMATCH_JUMPED.format(number=target_pair.index + 1))
 
     def _preview_term_choice(self, option: int) -> None:
         """Only a user activation can suggest a replacement. Keep any typed revision."""
@@ -4172,12 +3923,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return
         value = self._draft_snapshot()
         value["target"] = changed
-        remap = remap_splice(value["alignments"], "target", value["source"], changed,
-                             span["start"], span["end"], len(replacement))
-        value["alignments"] = remap.alignments
         edits = [("target", span["start"], span["end"], len(replacement))]
-        self._apply_edit(value, edits=edits, remap=remap)
-        self._controller.edits.remember_rendering(edits)
+        self._apply_edit(value, edits=edits)
         self.status_label.setText(strings.MANUSCRIPT_REPLACED)
         self._update_controls()
 
@@ -4204,15 +3951,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 self._restore_editor_state(outcome.entry.view)
         finally:
             self.find_bar.suppress_refresh = False
-        self._consistency_feedback = ""
-        if not self._my_terms_timer.isActive():  # else the refresh now due ends in this scan
-            self._refresh_consistency_lqa()
         if hasattr(self, "find_bar") and self.find_bar.isVisible():
             self.find_bar.refresh_matches(preserve_current=True)
-
-    def _set_payload(self, value: dict, *, read: Document | None = None) -> None:
-        self._controller.edits.open_document(_normalize_semantic(_copy_payload(value)), read)
-        self._show_payload(keep_view=False)
 
     def _show_payload(self, *, keep_view: bool) -> None:
         value = self._payload
@@ -4224,245 +3964,79 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.direction_combo.setCurrentIndex(self.direction_combo.findData(value["direction"]))
         finally:
             self._updating = False
-        self._hide_tm_promote_bar()
-        # Programmatic replacements bypass typing signals. Keep caret tracking deferred.
-        self.workbenchStatusChanged.emit()
-        self._caret_timer.start()
-        self._my_terms_timer.start()
-        self._tm_timer.start()
-        self._tm_fill_plan = []
 
     def set_lookup_official_matches(self, matches) -> None:
         self._lookup_official_matches = tuple(matches or ())
         if hasattr(self, "my_terms"):
             self._refresh_my_terms()
 
-    def _official_collision_capability(self) -> tuple[bool, bool, str | None]:
-        """Return ``(uses_dictionary_lookup, ready, revision)`` for official collision checks.
+    def _reset_collisions(self) -> None:
+        for task in (self._collision_reconnect, self._official_collision_task):
+            if task is not None:
+                task.cancel()
+        self._collision_reconnect = self._official_collision_task = None
+        self._collisions.clear()
 
-        The attached client owns the decision: it knows its own mode and the
-        capability the service advertised, so a server without the endpoint
-        keeps the session index (``uses_dictionary_lookup=False``) and a
-        managed or direct dictionary reports its own readiness. When the
-        dictionary is the source and it is not ready, collisions must block
-        automatic propagation rather than pass as collision-free.
-        """
+    def _dictionary(self) -> oc.OfficialCollisionSource:
         source = self._api_client.official_collision_source()
-        return source.uses_dictionary, source.ready, source.revision
-
-    def _reset_official_collision_state(self, *, clear_cache: bool, clear_extra: bool) -> None:
-        self._official_collision_generation += 1
-        self._official_collision_pending.clear()
-        self._official_collision_failed.clear()
-        if clear_cache:
-            self._official_collision_cache.clear()
-        if clear_extra:
-            # A new dictionary invalidates lookups, including when a restart
-            # publishes it. Only leaving this document or service ends the retry.
-            if self._collision_reconnect is not None:
-                self._collision_reconnect.cancel()
-                self._collision_reconnect = None
-            self._official_collision_extra_queries.clear()
-            self._last_form_collision_query = None
-        task = self._official_collision_task
-        self._official_collision_task = None
-        if task is not None and not task.done():
-            task.cancel()
-
-    def _sync_official_collision_state(self) -> tuple[bool, str | None]:
-        _, ready, revision = self._official_collision_capability()
-        revision_changed = revision != self._official_collision_revision
-        became_unready = (not ready) and bool(
-            self._official_collision_cache
-            or self._official_collision_failed
-            or self._official_collision_pending
-        )
-        if revision_changed or became_unready:
-            self._official_collision_revision = revision
-            self._reset_official_collision_state(clear_cache=True, clear_extra=False)
-        return ready, revision
+        if source != self._collision_source:
+            self._collision_source = source
+            self._collisions.clear()
+            if self._official_collision_task is not None:
+                self._official_collision_task.cancel()
+                self._official_collision_task = None
+        return source
 
     def _official_collision_state(self, source: str, direction: str) -> str:
-        uses_local, ready, _ = self._official_collision_capability()
-        self._sync_official_collision_state()
-        if direction not in ("en", "zh") or not uses_local:
+        dictionary = self._dictionary()
+        if not dictionary.uses_dictionary or direction not in ("en", "zh"):
             return "checked"
-        if not ready:
+        if not dictionary.ready:
             return "unready"
-        key = clqa._collision_key(source)
-        if not key:
-            return "checked"
-        cache_key = (key, direction)
-        if cache_key in self._official_collision_cache:
-            return "checked"
-        if cache_key in self._official_collision_pending:
-            return "checking"
-        if cache_key in self._official_collision_failed:
-            return "failed"
-        return "unscheduled"
+        result = self._collisions.get((clqa._collision_key(source), direction), "unscheduled")
+        return result if isinstance(result, str) else "checked"
 
-    def _cached_official_collision(self, source: str, direction: str) -> clqa.KnownOfficialTerm | None:
-        ready, _ = self._sync_official_collision_state()
-        if not ready or direction not in ("en", "zh"):
-            return None
-        key = clqa._collision_key(source)
-        if not key:
-            return None
-        return self._official_collision_cache.get((key, direction))
-
-    def _schedule_pending_official_collisions(
-        self,
-        expected_revision: str | None,
-        personal_entries=None,
-    ) -> bool:
-        queries: list[tuple[str, str]] = [
-            (
-                str((entry.get("source") if isinstance(entry, Mapping) else getattr(entry, "source", "")) or ""),
-                str((entry.get("direction") if isinstance(entry, Mapping) else getattr(entry, "direction", "")) or ""),
-            )
-            for entry in (personal_entries or ())
-        ]
-        queries.extend(
-            (clean_source, direction)
-            for (_, direction), clean_source in self._official_collision_extra_queries.items()
-        )
-        return self._schedule_official_collision_batch(expected_revision, queries)
-
-    def _request_official_collision(self, source: str, direction: str) -> None:
-        clean_source = source.strip()
-        key = clqa._collision_key(clean_source)
-        if not key or direction not in ("en", "zh"):
-            self._last_form_collision_query = None
+    def _check_terms(self, queries) -> None:
+        """Only terms used in this draft or requested in the open editor."""
+        dictionary = self._dictionary()
+        if not dictionary.ready or self._official_collision_task is not None:
             return
-        ready, revision = self._sync_official_collision_state()
-        if not ready:
-            return
-        cache_key = (key, direction)
-        changed_query = cache_key != self._last_form_collision_query
-        self._last_form_collision_query = cache_key
-        # Passive same-term refills never clear failed state; only genuine form changes do.
-        if changed_query:
-            self._official_collision_failed.discard(cache_key)
-        if (
-            cache_key in self._official_collision_cache
-            or cache_key in self._official_collision_pending
-            or cache_key in self._official_collision_failed
-        ):
-            return
-        self._official_collision_extra_queries[cache_key] = clean_source
-        self._schedule_official_collision_batch(revision, ((clean_source, direction),))
-
-    def _schedule_official_collision_batch(
-        self,
-        expected_revision: str | None,
-        candidate_queries: Sequence[tuple[str, str]],
-    ) -> bool:
-        if not candidate_queries:
-            return False
-        if self._official_collision_task is not None and not self._official_collision_task.done():
-            return False
-        missing: list[tuple[str, str]] = []
-        pending_keys: set[tuple[str, str]] = set()
-        for raw_source, direction in candidate_queries:
-            clean_source = str(raw_source or "").strip()
-            key = clqa._collision_key(clean_source)
-            if not key or direction not in ("en", "zh"):
-                continue
-            cache_key = (key, direction)
-            if (
-                cache_key in pending_keys
-                or cache_key in self._official_collision_cache
-                or cache_key in self._official_collision_pending
-                or cache_key in self._official_collision_failed
-            ):
-                continue
-            pending_keys.add(cache_key)
-            missing.append((clean_source, direction))
+        missing = {(clqa._collision_key(s), d): (s, d) for s, d in queries if s and d in ("en", "zh")}
+        for key in list(missing):
+            if key in self._collisions or not key[0]:
+                del missing[key]
         if not missing:
-            return False
+            return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            return False
-        self._official_collision_pending.update(pending_keys)
-        expected_generation = self._official_collision_generation
+            return
 
-        async def _run() -> None:
-            failed = False
-            returned_revision: str | None = None
-            hits: Mapping[tuple[str, str], Any] = {}
+        async def lookup() -> None:
             try:
-                returned_revision, hits = await self._api_client.lookup_official_collisions(
-                    tuple(missing)
-                )
+                revision, hits = await self._api_client.lookup_official_collisions(tuple(missing.values()))
+                if revision is not None and revision != dictionary.revision:
+                    hits = None
             except asyncio.CancelledError:
                 return
             except (ClientError, OSError):
-                failed = True
-            finally:
-                if self._official_collision_generation == expected_generation:
-                    self._official_collision_pending.difference_update(pending_keys)
-                    if self._official_collision_task is task:
-                        self._official_collision_task = None
-
-            # Check generation and dictionary revision uniformly BEFORE committing either failure or success.
-            if self._official_collision_generation != expected_generation:
+                hits = None
+            if self._official_collision_task is not asyncio.current_task():
                 return
-            now_ready, now_revision = self._sync_official_collision_state()
-            if not now_ready:
-                self._on_official_collision_state_changed()
-                return
-            revision_changed = now_revision != expected_revision
-            stale_returned_rev = (not failed) and (returned_revision is not None and returned_revision != now_revision)
-            if revision_changed or stale_returned_rev:
-                if revision_changed:
-                    personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
-                    self._schedule_pending_official_collisions(now_revision, personal_entries)
-                    self._on_official_collision_state_changed()
-                return
+            self._official_collision_task = None
+            if self._dictionary() == dictionary:
+                for key, query in missing.items():
+                    if hits is None:
+                        self._collisions[key] = "failed"
+                    else:
+                        hit = hits.get(query)
+                        self._collisions[key] = clqa.KnownOfficialTerm(**hit) if hit else None
+            # Re-read current demand. A document change or a new dictionary
+            # must not send queued terms from an earlier draft.
+            self._on_official_collision_state_changed()
 
-            if failed:
-                self._official_collision_failed.update(pending_keys)
-                personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
-                self._schedule_pending_official_collisions(now_revision, personal_entries)
-                self._on_official_collision_state_changed()
-                return
-
-            changed = False
-            for clean_source, direction in missing:
-                key = clqa._collision_key(clean_source)
-                if not key:
-                    continue
-                cache_key = (key, direction)
-                self._official_collision_failed.discard(cache_key)
-                self._official_collision_extra_queries.pop(cache_key, None)
-                raw_hit = hits.get((clean_source, direction))
-                if isinstance(raw_hit, clqa.KnownOfficialTerm):
-                    cached_hit: clqa.KnownOfficialTerm | None = raw_hit
-                elif isinstance(raw_hit, Mapping):
-                    cached_hit = clqa.KnownOfficialTerm(
-                        zh=str(raw_hit.get("zh") or ""),
-                        en=str(raw_hit.get("en") or ""),
-                        source=str(raw_hit.get("source") or clean_source),
-                        direction=direction,
-                    )
-                else:
-                    cached_hit = None
-                if (
-                    cache_key not in self._official_collision_cache
-                    or self._official_collision_cache.get(cache_key) != cached_hit
-                ):
-                    self._official_collision_cache[cache_key] = cached_hit
-                    changed = True
-
-            personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
-            scheduled_more = self._schedule_pending_official_collisions(now_revision, personal_entries)
-            if changed or scheduled_more:
-                self._on_official_collision_state_changed()
-
-        task = loop.create_task(_run())
-        self._official_collision_task = task
-        return True
+        self._collisions.update(dict.fromkeys(missing, "checking"))
+        self._official_collision_task = loop.create_task(lookup())
 
     @property
     def document_token(self) -> int:
@@ -4521,84 +4095,26 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self.matches_lookup_context(context) and context.editor_view_state is not None:
             self._restore_editor_state(context.editor_view_state)
 
-    def _protecting(self) -> bool:
-        return self._workspace.structured is not None
-
-    def _current_protected_segments(self) -> set[int]:
-        doc = self._controller.edits.ownership
-        protecting = self._protecting()
-        cached = self._protected_cache
-        if cached is not None and cached[0] is doc and cached[1] is protecting:
-            return cached[2]
-        result = protected_paragraphs(doc, protecting)
-        self._protected_cache = (doc, protecting, result)
-        return result
-
-    def _current_consistency_snapshot(self) -> clqa.ConsistencyDraftSnapshot:
-        return clqa.make_draft_snapshot(
-            self._payload["source"],
-            self._payload["target"],
-            str(self._payload.get("direction") or ""),
-            self._payload.get("alignments"),
-            document_revision=self._controller.edits.document_revision,
-            document_token=self._document_token,
-            protected_segments=self._current_protected_segments(),
-        )
-
-    def _has_personal_rule_for_source(self, source: str, direction: str, personal_entries) -> bool:
-        target_key = clqa._collision_key(source)
-        if not target_key or direction not in ("en", "zh"):
-            return False
-        for entry in personal_entries or ():
-            e_dir = entry.get("direction") if isinstance(entry, Mapping) else getattr(entry, "direction", "")
-            if e_dir != direction:
-                continue
-            src = entry.get("source") if isinstance(entry, Mapping) else getattr(entry, "source", "")
-            if clqa._collision_key(str(src or "")) == target_key:
-                return True
-        return False
-
-    def _collision_status_keys(
-        self,
-        personal_entries=None,
-        *,
-        scan: clqa.ConsistencyScanResult | None = None,
-        official: clqa.OfficialTermIndex | None = None,
-    ) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
-        direction = self._payload.get("direction")
-        if direction not in ("en", "zh"):
-            return frozenset(), frozenset(), frozenset(), frozenset()
-        pending: set[str] = set()
-        failed: set[str] = set()
-        blocked: set[str] = set()
-        unready: set[str] = set()
-        for entry in personal_entries or ():
-            e_dir = entry.get("direction") if isinstance(entry, Mapping) else getattr(entry, "direction", "")
-            if e_dir != direction:
-                continue
-            src = str((entry.get("source") if isinstance(entry, Mapping) else getattr(entry, "source", "")) or "")
-            key = clqa._collision_key(src)
-            if not key:
-                continue
-            if official is not None and clqa.find_official_term_collision(src, direction, official) is not None:
-                blocked.add(key)
-                continue
-            state = self._official_collision_state(src, direction)
-            if state == "checked":
-                if self._official_collision_cache.get((key, direction)) is not None:
-                    blocked.add(key)
-            elif state == "unready":
-                unready.add(key)
-            elif state == "failed":
-                failed.add(key)
-            else:
-                pending.add(key)
-        if scan is not None and official is not None:
+    def _collision_status_keys(self, personal_entries, scan, official, *, schedule: bool):
+        direction = self._payload["direction"]
+        statuses = {state: set() for state in ("checking", "failed", "blocked", "unready")}
+        if scan.issues:
+            rules = {clqa._collision_key(e["source"]) for e in personal_entries if e["direction"] == direction}
+            queries = []
             for issue in scan.issues:
                 key = clqa._collision_key(issue.source)
-                if key and clqa.find_official_term_collision(issue.source, direction, official) is not None:
-                    blocked.add(key)
-        return frozenset(pending), frozenset(failed), frozenset(blocked), frozenset(unready)
+                if clqa.find_official_term_collision(issue.source, direction, official):
+                    statuses["blocked"].add(key)
+                elif key in rules:
+                    state = self._official_collision_state(issue.source, direction)
+                    if state == "unscheduled":
+                        queries.append((issue.source, direction))
+                        state = "checking"
+                    if state in statuses:
+                        statuses[state].add(key)
+            if schedule and queries:
+                self._check_terms(queries)
+        return tuple(frozenset(keys) for keys in statuses.values())
 
     @staticmethod
     def _collision_state_notice(state: str, source_label: str) -> str | None:
@@ -4609,19 +4125,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if state == "failed":
             return strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=source_label)
         return None
-
-    def _clear_collision_status_feedback(self) -> None:
-        if not self._consistency_feedback:
-            return
-        checking_prefix = strings.MANUSCRIPT_CONSISTENCY_COLLISION_CHECKING.split("{source}", 1)[0]
-        failed_suffix = strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.split("{source}", 1)[-1]
-        unready_prefix = strings.MANUSCRIPT_CONSISTENCY_COLLISION_UNREADY.split("{source}", 1)[0]
-        if (
-            self._consistency_feedback.startswith(checking_prefix)
-            or self._consistency_feedback.endswith(failed_suffix)
-            or self._consistency_feedback.startswith(unready_prefix)
-        ):
-            self._consistency_feedback = ""
 
     def retry_official_collision_check(self, source: str | None = None) -> None:
         if getattr(self._api_client, "core_down", False):
@@ -4642,58 +4145,26 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if self._collision_reconnect is None:
                 self._collision_reconnect = asyncio.create_task(reconnect())
             return
-        ready, _ = self._sync_official_collision_state()
-        if ready:
-            if source is None:
-                self._official_collision_failed.clear()
-            else:
-                key = clqa._collision_key(source)
-                direction = self._payload.get("direction")
-                if key and direction in ("en", "zh"):
-                    self._official_collision_failed.discard((key, direction))
-                elif key:
-                    for d in ("en", "zh"):
-                        self._official_collision_failed.discard((key, d))
-        self._clear_collision_status_feedback()
+        for key, answer in list(self._collisions.items()):
+            if answer == "failed" and (not source or key == (clqa._collision_key(source), self._payload["direction"])):
+                del self._collisions[key]
         self._refresh_my_terms()
 
     def _on_official_collision_state_changed(self) -> None:
-        personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
-        official = self._collect_official_terms(personal_entries, schedule=False)
-        self._clear_collision_status_feedback()
-        if hasattr(self, "my_terms"):
-            self.my_terms.set_context_and_official_terms(
-                self._payload["source"],
-                self._payload["direction"],
-                official,
-                self._cached_official_collision,
-            )
-        self._refresh_consistency_lqa(official=official, schedule_lookup=False)
-        if self._active_termbase_dialog is not None:
-            self._active_termbase_dialog.set_official_terms(official, self._cached_official_collision)
+        self._refresh_my_terms(completed=True)
 
-    def _collect_official_terms(
-        self,
-        personal_entries=None,
-        *,
-        schedule: bool = True,
-    ) -> clqa.OfficialTermIndex:
+    def _collect_official_terms(self) -> clqa.OfficialTermIndex:
+        self._dictionary()
         reports = list(self._payload.get("history") or ())
         if self._report is not None:
             reports.append({"direction": self._payload.get("direction"), "report": self._report})
-        ready, revision = self._sync_official_collision_state()
-        extra_terms: list[clqa.KnownOfficialTerm] = []
-        if ready:
-            for cached_hit in self._official_collision_cache.values():
-                if cached_hit is not None:
-                    extra_terms.append(cached_hit)
-            if schedule:
-                self._schedule_pending_official_collisions(revision, personal_entries)
+        extra_terms = [term for term in self._collisions.values() if isinstance(term, clqa.KnownOfficialTerm)]
         return clqa.collect_session_official_terms(
             reports=reports,
             segments=self._payload.get("segments"),
             document_prompt_ref=self._document_prompt_ref,
-            segment_prompt_refs=self._segment_prompt_refs,
+            segment_prompt_refs=({key: self._segment_prompt_refs[key] for key in self._controller.edits.current_receipts()
+                                  if key in self._segment_prompt_refs} if self._segment_prompt_refs else None),
             lookup_matches=self._lookup_official_matches,
             extra_terms=extra_terms,
         )
@@ -4714,23 +4185,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._consistency_lqa_dirty = False
         personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
         if official is None:
-            official = self._collect_official_terms(personal_entries, schedule=schedule_lookup)
+            official = self._collect_official_terms()
         direction = self._payload.get("direction")
-        protected = self._current_protected_segments()
-        if direction not in ("en", "zh"):
-            scan = clqa.EMPTY_CONSISTENCY_SCAN
-        else:
-            scan = clqa.scan_consistency_lqa(
-                self._payload["source"],
-                self._payload["target"],
-                direction,
-                alignments=self._payload.get("alignments"),
-                personal_terms=personal_entries,
-                official_terms=official,
-                protected_segments=protected,
-            )
+        snapshot = self._controller.consistency_snapshot() if direction in ("en", "zh") else None
+        scan = (clqa.scan_consistency_lqa(snapshot, personal_terms=personal_entries, official_terms=official)
+                if snapshot else clqa.EMPTY_CONSISTENCY_SCAN)
         self._consistency_scan = scan
-        snapshot = self._current_consistency_snapshot() if scan.issues else None
         if hasattr(self, "consistency_overview"):
             self.consistency_overview.setText(
                 strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=len(scan.issues))
@@ -4742,6 +4202,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 personal_entries,
                 scan=scan,
                 official=official,
+                schedule=schedule_lookup,
             )
         )
         self.consistency_card.render_scan(
@@ -4758,7 +4219,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             draft_snapshot=snapshot,
         )
         self._sync_review_changed_button()
-        self._sync_active_consistency_preview(personal_entries=personal_entries, official=official)
+        self._sync_active_consistency_preview(official)
 
     def _jump_to_span(
         self, source_span: clqa.DocSpan | Mapping[str, Any] | None,
@@ -4783,53 +4244,24 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 self.target_edit.setExtraSelections([])
         self.status_label.setText(strings.MANUSCRIPT_LOCATED if located else strings.MANUSCRIPT_PARTIAL_LOCATION)
 
-    @staticmethod
-    def _paragraph_core_spans(text: str) -> list[dict[str, Any]]:
-        return [
-            {"start": int(paragraph["core_start"]), "end": int(paragraph["core_end"]),
-             "text": str(paragraph["text"])}
-            for paragraph in _manuscript_paragraphs(text)
-            if paragraph["core_end"] > paragraph["core_start"]
-        ]
-
     def _jump_to_subtitle_finding(self, finding: sf.SubtitleQaFinding) -> None:
-        """Jump to the cue a subtitle QA finding describes through the shared span highlight."""
+        """The validated subtitle slot is a file position, not a memory pair."""
         slot = finding.slot_start
-        source_span = target_span = None
-        if slot is not None:
-            alignment_hit = False
-            alignments = self._payload.get("alignments")
-            if isinstance(alignments, list) and 0 <= slot < len(alignments):
-                entry = alignments[slot]
-                if isinstance(entry, Mapping):
-                    alignment_hit = True
-                    for side, key in ((entry.get("source"), "source"), (entry.get("target"), "target")):
-                        if not isinstance(side, Mapping):
-                            continue
-                        try:
-                            span = {"start": int(side["start"]), "end": int(side["end"]),
-                                    "text": str(side["text"])}
-                        except (KeyError, TypeError, ValueError):
-                            continue
-                        if key == "source":
-                            source_span = span
-                        else:
-                            target_span = span
-            if not alignment_hit:
-                spans_by_side = (
-                    ("source", self._paragraph_core_spans(self._payload["source"])),
-                    ("target", self._paragraph_core_spans(self._payload["target"])),
-                )
-                for name, spans in spans_by_side:
-                    if 0 <= slot < len(spans):
-                        if name == "source" and source_span is None:
-                            source_span = spans[slot]
-                        elif name == "target" and target_span is None:
-                            target_span = spans[slot]
-        if source_span is None and target_span is None:
+        if slot is None or slot < 0:
             self.status_label.setText(strings.MANUSCRIPT_PARTIAL_LOCATION)
             return
-        self._jump_to_span(source_span, target_span)
+        doc = self._controller.edits.ownership
+        ranges = _paragraph_ranges(doc.source)
+        if slot >= len(ranges):
+            self.status_label.setText(strings.MANUSCRIPT_PARTIAL_LOCATION)
+            return
+        a, b = _core(doc.source, *ranges[slot])
+        link = translation_of(doc, a, b)
+        target = None
+        if link:
+            x, y = link
+            target = dict(start=x, end=y, text=doc.target[x:y])
+        self._jump_to_span(dict(start=a, end=b, text=doc.source[a:b]), target)
 
     def _effective_subtitle_qa_preset(self) -> str:
         if self._subtitle_qa_preset in (
@@ -4848,7 +4280,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """Run the deterministic subtitle QA for an SRT draft and render the card."""
         if not hasattr(self, "subtitle_qa_card"):
             return
-        envelope = self._workspace.structured
+        envelope = self._structured
         if envelope is None or envelope.kind != "srt":
             self._subtitle_qa_report = None
             self.subtitle_qa_card.clear()
@@ -4860,7 +4292,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 self._payload["target"],
                 preset=preset,
                 source_text=self._payload["source"],
-                alignments=self._payload.get("alignments"),
+                alignments=self._controller.edits.ownership.query("slots"),
                 report_untranslated=True,
             )
         except sf.StructuredFormatError as exc:
@@ -4950,122 +4382,40 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return "checked"
         needs_collision_gate = (
             request.kind == "personal_glossary_drift"
-            or self._has_personal_rule_for_source(request.source, direction, personal_entries)
+            or any(e["direction"] == direction and clqa._collision_key(e["source"]) == clqa._collision_key(request.source)
+                   for e in personal_entries)
         )
         if not needs_collision_gate:
             return "checked"
         state = self._official_collision_state(request.source, direction)
         if state == "unscheduled":
-            self._collect_official_terms(personal_entries, schedule=True)
+            self._check_terms([(request.source, direction)])
             state = self._official_collision_state(request.source, direction)
         return state
 
-    def _entry_still_matches_preview(
-        self,
-        preview: clqa.ConsistencyPropagationPreview,
-        personal_entries,
-    ) -> bool:
-        req = preview.request
-        if req.kind != "personal_glossary_drift":
-            return True
-        req_skey = clqa._source_key(req.source)
-        for entry in personal_entries or ():
-            if entry.get("direction") != preview.snapshot.direction:
-                continue
-            if req.entry_id and entry.get("id") != req.entry_id:
-                continue
-            if clqa._source_key(str(entry.get("source") or "")) != req_skey:
-                continue
-            kind = entry.get("kind")
-            raw_target = str(entry.get("target") or "").strip()
-            expected = str(entry.get("source") or "").strip() if kind == "do_not_translate" else raw_target
-            if kind == req.entry_kind and expected == req.expected_target:
-                return True
-        return False
+    def _changed_review_targets(self) -> tuple[int, ...]:
+        if self._changed_review and self._changed_review[0] is self._controller.edits.ownership.revision:
+            return self._changed_review[1]
+        return ()
 
     def _review_changed_covers_whole_document(self) -> bool:
-        ready_pairs = [pair for pair in self._current_pairs() if pair.status == STATUS_READY]
-        return len(ready_pairs) <= 1
+        return sum(pair.status == STATUS_READY for pair in self._current_pairs()) <= 1
 
     def _sync_review_changed_button(self) -> None:
-        if not hasattr(self, "consistency_card"):
-            return
-        valid = (
-            bool(self._last_applied_review_segments)
-            and self._last_applied_doc_token == self._document_token
-            and self._last_applied_revision == self._controller.edits.document_revision
-        )
-        if not valid:
-            self._last_applied_review_segments = ()
-            self._last_applied_revision = None
-            self._last_applied_doc_token = None
-            self.consistency_card.set_review_changed_action(0, enabled=False, on_click=None)
-            return
-        whole_document = self._review_changed_covers_whole_document()
-        can_review = bool(self._api_client.is_configured and not self._busy())
-        tooltip = (
-            (
-                strings.MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE_TOOLTIP
-                if whole_document
-                else strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_TOOLTIP.format(
-                    n=len(self._last_applied_review_segments)
-                )
+        if hasattr(self, "consistency_card"):
+            targets = self._changed_review_targets()
+            self.consistency_card.set_review_changed_action(
+                len(targets),
+                enabled=self._api_client.is_configured and not self._busy(),
+                tooltip="" if self._api_client.is_configured else strings.TOOLTIP_NEEDS_ENDPOINT,
+                whole_document=bool(targets) and self._review_changed_covers_whole_document(),
             )
-            if self._api_client.is_configured
-            else strings.TOOLTIP_NEEDS_ENDPOINT
-        )
-        self.consistency_card.set_review_changed_action(
-            len(self._last_applied_review_segments),
-            enabled=can_review,
-            on_click=self._review_last_applied_consistency_segments,
-            tooltip=tooltip,
-            whole_document=whole_document,
-        )
 
-    def _sync_active_consistency_preview(
-        self,
-        *,
-        personal_entries,
-        official: clqa.OfficialTermIndex,
-    ) -> None:
-        if not hasattr(self, "consistency_card"):
-            return
+    def _sync_active_consistency_preview(self, official: clqa.OfficialTermIndex) -> None:
         preview = self.consistency_card.active_preview
-        if preview is None:
-            return
-        current_snapshot = self._current_consistency_snapshot()
-        if preview.stale or current_snapshot != preview.snapshot or not self._entry_still_matches_preview(
-            preview, personal_entries
-        ):
-            self.consistency_card.mark_preview_stale()
-            return
-        unchecked = self.consistency_card.unchecked_preview_segments()
-        direction = self._payload.get("direction")
-        if direction not in ("en", "zh"):
-            return
-        collision_state = self._collision_gate_state_for_request(
-            preview.request, direction, personal_entries, official
-        )
-        refreshed = self._controller.preview_consistency_fix(
-            preview.request,
-            source_label=preview.source_label,
-            target_label=preview.target_label,
-            personal_terms=personal_entries,
-            official_terms=official,
-            protected_segments=self._current_protected_segments(),
-            document_token=self._document_token,
-            collision_state=collision_state,
-        )
-        if refreshed is not None:
-            self.consistency_card.render_preview(
-                refreshed,
-                enabled=not self._translating(),
-                on_apply=self._apply_active_consistency_preview,
-                on_recheck=self._recheck_active_consistency_preview,
-                on_cancel=self._cancel_active_consistency_preview,
-                on_jump=self._jump_to_span,
-                on_goto_official=lambda s=refreshed.source_label: self._goto_official_term_finding(s),
-                unchecked_segments=unchecked,
+        if preview is not None and not preview.stale:
+            self._open_consistency_preview(
+                preview.request, preview.source_label, preview.target_label, refresh=official,
             )
 
     def _open_consistency_preview(
@@ -5074,42 +4424,41 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         source_label: str,
         target_label: str,
         *,
-        unchecked_segments: Collection[int] = (),
+        refresh: clqa.OfficialTermIndex | None = None,
     ) -> clqa.ConsistencyPropagationPreview | None:
-        if not self._input_ready() or self._translating():
-            return None
-        current_snapshot = self._current_consistency_snapshot()
-        if request.expected_snapshot is not None and request.expected_snapshot != current_snapshot:
-            feedback = strings.MANUSCRIPT_CONSISTENCY_STALE
-            self._consistency_feedback = feedback
-            self._refresh_consistency_lqa(schedule_lookup=False, force=True)
-            self.status_label.setText(feedback)
+        if refresh is None and (not self._input_ready() or self._translating()):
             return None
         personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
-        official = self._collect_official_terms(personal_entries)
+        official = self._collect_official_terms() if refresh is None else refresh
         direction = self._payload.get("direction")
         if direction not in ("en", "zh"):
             return None
         collision_state = self._collision_gate_state_for_request(
             request, direction, personal_entries, official
         )
-        protected = self._current_protected_segments()
         preview = self._controller.preview_consistency_fix(
             request,
             source_label=source_label,
             target_label=target_label,
             personal_terms=personal_entries,
             official_terms=official,
-            protected_segments=protected,
-            document_token=self._document_token,
             collision_state=collision_state,
         )
         if preview is None:
             return None
+        if preview.stale:
+            if refresh is not None:
+                self.consistency_card.mark_preview_stale()
+            else:
+                self._consistency_feedback = strings.MANUSCRIPT_CONSISTENCY_STALE
+                self._refresh_consistency_lqa(schedule_lookup=False, force=True)
+                self.status_label.setText(self._consistency_feedback)
+            return None
         notice_override = ""
         if request.kind == "personal_glossary_drift" and request.entry_kind == "avoid":
             notice_override = strings.MANUSCRIPT_CONSISTENCY_PREVIEW_AVOID_BLOCK.format(source=source_label)
-        self.set_inspector_visible(True)
+        if refresh is None:
+            self.set_inspector_visible(True)
         self.consistency_card.render_preview(
             preview,
             enabled=not self._translating(),
@@ -5118,9 +4467,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             on_cancel=self._cancel_active_consistency_preview,
             on_jump=self._jump_to_span,
             on_goto_official=lambda s=preview.source_label: self._goto_official_term_finding(s),
-            unchecked_segments=unchecked_segments,
+            unchecked_segments=self.consistency_card.unchecked_preview_segments() if refresh is not None else (),
             notice_override=notice_override,
         )
+        if refresh is not None:
+            return preview
         if preview.official_collision is not None:
             self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=source_label))
         elif preview.truncated:
@@ -5156,7 +4507,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             expected_target=expected_target,
             entry_kind=kind,  # type: ignore[arg-type]
             segment_indices=None,
-            expected_snapshot=self._current_consistency_snapshot(),
+            expected_snapshot=self._controller.consistency_snapshot(),
         )
         return self._open_consistency_preview(request, source, expected_target)
 
@@ -5169,17 +4520,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             state = self._official_collision_state(preview.request.source, direction)
             if state == "failed":
                 self.retry_official_collision_check(preview.request.source)
-        fresh_request = clqa.ConsistencyPropagationRequest(
-            kind=preview.request.kind,
-            source=preview.request.source,
-            chosen_target=preview.request.chosen_target,
-            entry_id=preview.request.entry_id,
-            raw_target=preview.request.raw_target,
-            expected_target=preview.request.expected_target,
-            entry_kind=preview.request.entry_kind,
-            segment_indices=preview.request.segment_indices,
-            expected_snapshot=self._current_consistency_snapshot(),
-        )
+        fresh_request = replace(preview.request, expected_snapshot=self._controller.consistency_snapshot())
         self._open_consistency_preview(fresh_request, preview.source_label, preview.target_label)
 
     def _cancel_active_consistency_preview(self) -> None:
@@ -5204,28 +4545,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         preview = self.consistency_card.active_preview
         if preview is None or not self._input_ready() or self._translating():
             return
-        if preview.snapshot.document_token is not None and preview.snapshot.document_token != self._document_token:
-            self._cancel_active_consistency_preview()
-            return
         personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
-        official = self._collect_official_terms(personal_entries)
+        official = self._collect_official_terms()
         direction = self._payload.get("direction")
         if direction not in ("en", "zh"):
-            return
-        current_snapshot = self._current_consistency_snapshot()
-        if (
-            preview.stale
-            or current_snapshot != preview.snapshot
-            or not self._entry_still_matches_preview(preview, personal_entries)
-        ):
-            self.consistency_card.mark_preview_stale()
-            self.status_label.setText(strings.MANUSCRIPT_CONSISTENCY_PREVIEW_STALE)
-            return
-        if clqa.find_official_term_collision(preview.request.source, direction, official) is not None:
-            feedback = strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=preview.source_label)
-            self._consistency_feedback = feedback
-            self._sync_active_consistency_preview(personal_entries=personal_entries, official=official)
-            self.status_label.setText(feedback)
             return
         collision_state = self._collision_gate_state_for_request(
             preview.request, direction, personal_entries, official
@@ -5234,8 +4557,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             feedback = self._collision_state_notice(collision_state, preview.source_label) or (
                 strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source=preview.source_label)
             )
-            self._consistency_feedback = feedback
-            self._sync_active_consistency_preview(personal_entries=personal_entries, official=official)
+            self._sync_active_consistency_preview(official)
             self.status_label.setText(feedback)
             return
 
@@ -5244,10 +4566,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             selected_segments,
             personal_terms=personal_entries,
             official_terms=official,
-            protected_segments=self._current_protected_segments(),
-            document_token=self._document_token,
             can_display=self.target_edit.can_display,
-            structured_envelope=self._workspace.structured,
+            structured_envelope=self._structured,
             view_state=self._editor_state(),
         )
         if result.rejected:
@@ -5295,20 +4615,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.consistency_card.clear_preview()
         if edit_outcome.committed:
             self._finish(edit_outcome, editors=True)
-            self._controller.edits.remember_rendering(result.edits)
             self._save_recovery_snapshot()
             self._update_controls()
-        mapped_review_pairs = clqa.map_lqa_segments_to_review_pairs(
-            self._payload["source"],
-            self._payload["target"],
-            applied_lqa_segments=result.applied_segments,
-            applied_target_spans=tuple((start, end) for _seg, start, end in result.post_target_spans),
-            alignments=self._payload.get("alignments"),
-            pairs=self._current_pairs(),
+        self._changed_review = (
+            self._controller.edits.ownership.revision,
+            clqa.map_lqa_segments_to_review_pairs(self._current_pairs(), result.post_target_spans),
         )
-        self._last_applied_review_segments = mapped_review_pairs
-        self._last_applied_revision = self._controller.edits.document_revision
-        self._last_applied_doc_token = self._document_token
         self._consistency_feedback = feedback
         self._refresh_consistency_lqa()
         self.status_label.setText(feedback)
@@ -5317,21 +4629,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """Explicit on-demand scoped re-review for segments changed by the last batch apply."""
         if not self._input_ready() or self._busy() or not self._api_client.is_configured:
             return False
-        if (
-            not self._last_applied_review_segments
-            or self._last_applied_doc_token != self._document_token
-            or self._last_applied_revision != self._controller.edits.document_revision
-        ):
+        targets = self._changed_review_targets()
+        if not targets:
             self._sync_review_changed_button()
             return False
         whole_document = self._review_changed_covers_whole_document()
-        targets = self._last_applied_review_segments
         started = self._controller.reviews.start_scoped_review(targets)
         if not started:
             return False
-        self._last_applied_review_segments = ()
-        self._last_applied_revision = None
-        self._last_applied_doc_token = None
+        self._changed_review = None
         self._sync_review_changed_button()
         self.status_label.setText(
             strings.MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE_STARTED
@@ -5340,21 +4646,17 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         )
         return True
 
-    def _refresh_my_terms(self) -> None:
+    def _refresh_my_terms(self, *, completed=False) -> None:
         """The person's own terms found in the source text now on screen."""
-        self._my_terms_timer.stop()
-        personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
-        official = self._collect_official_terms(personal_entries)
-        self.my_terms.set_context_and_official_terms(
-            self._payload["source"],
-            self._payload["direction"],
-            official,
-            self._cached_official_collision,
-        )
-        # A derived refresh still to come ends in this same scan. Windows may
-        # fire the two timers in either order.
-        if not self._derived_timer.isActive():
-            self._refresh_consistency_lqa(official=official, schedule_lookup=False)
+        official = self._collect_official_terms()
+        self.my_terms.set_context_and_official_terms(self._payload["source"], self._payload["direction"], official)
+        queries = [(hit.entry["source"], hit.entry["direction"]) for hit in self.my_terms.matches.matches]
+        if queries:
+            self._check_terms(queries)
+        if self._active_termbase_dialog is not None:
+            self._active_termbase_dialog.set_official_terms(official)
+        if completed or not self._derived_timer.isActive():
+            self._refresh_consistency_lqa(official=official)
 
     def show_termbase_dialog(
         self,
@@ -5367,8 +4669,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         note: str = "",
     ) -> None:
         """Manage the termbase; the list of hits follows every change."""
-        personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
-        official = self._collect_official_terms(personal_entries)
+        official = self._collect_official_terms()
         origin_identity = self._current_manuscript_identity()
         preview_entry: list[TermbaseEntry] = []
 
@@ -5381,8 +4682,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._termbase_store,
             self,
             official_terms=official,
-            official_lookup=self._cached_official_collision,
-            official_query_requester=self._request_official_collision,
+            official_query_requester=lambda s, d: self._check_terms([(s, d)]),
             on_save_and_preview=_capture_preview_entry,
         )
         if source or target or direction is not None or kind is not None or note:
@@ -5403,8 +4703,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         finally:
             if self._active_termbase_dialog is dialog:
                 self._active_termbase_dialog = None
-            self._official_collision_extra_queries.clear()
-            self._last_form_collision_query = None
         self._refresh_my_terms()
         if preview_entry and self._current_manuscript_identity() == origin_identity:
             self._open_termbase_entry_preview(preview_entry[-1], expected_identity=origin_identity)
@@ -5452,8 +4750,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._controller.invalidate_provenance_for_credential_change()
         # The credential names which dictionary answers, not just which
         # server: cached official-term results belong to the old one.
-        self._official_collision_revision = None
-        self._reset_official_collision_state(clear_cache=True, clear_extra=True)
+        self._reset_collisions()
         self._capabilities = None
         self._clear_prompt_references()
         if hasattr(self, "knowledge_panel"):
@@ -5466,28 +4763,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """Apply externally fetched server capabilities to the workbench."""
         previous = self._capabilities
         self._capabilities = capabilities
-        # A capability can arrive after the first collection (a remote probe
-        # answers later): full-dictionary collision checking turns on then,
-        # so the terms already in this manuscript have to be checked instead
-        # of staying on the session index.
-        if (
-            capabilities is not None
-            and oc.CAPABILITY_OFFICIAL_TERM_COLLISIONS in capabilities
-            and (
-                previous is None
-                or oc.CAPABILITY_OFFICIAL_TERM_COLLISIONS not in previous
-            )
-        ):
-            ready, revision = self._sync_official_collision_state()
-            if ready:
-                personal_entries = (
-                    self._termbase_store.entries
-                    if self._termbase_store.usable
-                    else ()
-                )
-                self._schedule_pending_official_collisions(
-                    revision, personal_entries
-                )
+        if previous != capabilities and ((capabilities or frozenset()) ^ (previous or frozenset())) & {
+            oc.CAPABILITY_OFFICIAL_TERM_COLLISIONS
+        }:
             self._on_official_collision_state_changed()
         self._update_controls()
 
@@ -5527,19 +4805,20 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if selected:
             self.knowledge_panel.prefill(selected, expand=True, submit=False)
 
-    def _active_segment_index(self) -> int | None:
-        pairs = self._current_pairs()
-        if not pairs:
+    def _active_reference(self):
+        if not self._segment_prompt_refs:
             return None
-        pair = self._current_segment()
-        if pair is not None:
-            return pair.index
-        side = self._caret_side
-        return self._pair_index_at(pairs, side, self._caret_offset(side))
+        pair = self._active_segment_pair()
+        if pair is None or pair.status != STATUS_READY:
+            return None
+        record = self._segment_prompt_refs.get(pair.record["receipt"])
+        if record and record.segment_index != pair.index:
+            return replace(record, segment_index=pair.index)
+        return record
 
     def _record_prompt_references(self, record: knowledge.PromptReferenceRecord) -> None:
-        if record.scope == "segment" and record.segment_index is not None:
-            self._segment_prompt_refs[record.segment_index] = record
+        if record.scope == "segment" and record.receipt:
+            self._segment_prompt_refs[record.receipt] = record
             self._prompt_ref_scope = "segment"
         else:
             self._document_prompt_ref = record
@@ -5566,12 +4845,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _render_prompt_references(self) -> None:
         if not hasattr(self, "prompt_references_panel"):
             return
-        active_seg_idx = self._active_segment_index() if self._segment_prompt_refs else None
-        seg_record = (
-            self._segment_prompt_refs.get(active_seg_idx)
-            if active_seg_idx is not None
-            else None
-        )
+        seg_record = self._active_reference()
         doc_record = self._document_prompt_ref
 
         if self._prompt_ref_scope == "segment" and seg_record is not None:
@@ -5589,26 +4863,18 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
         self.prompt_references_panel.set_scope_options(
             has_document=doc_record is not None,
-            segment_index=active_seg_idx if seg_record is not None else None,
+            segment_index=seg_record.segment_index if seg_record is not None else None,
             active_scope=active_scope,
         )
         if chosen is None:
             self.prompt_references_panel.clear_record()
             return
         if chosen.scope == "segment":
-            pairs = self._current_pairs()
-            idx = chosen.segment_index
-            if idx is not None and 0 <= idx < len(pairs):
-                pair = pairs[idx]
-                seg_src = self._payload["source"][pair.source.core_start:pair.source.core_end]
-                seg_tgt = self._payload["target"][pair.target.core_start:pair.target.core_end]
-                stale = chosen.is_stale(
-                    source_text=seg_src,
-                    target_text=seg_tgt,
-                    document_revision=None,
-                )
-            else:
-                stale = True
+            pair = self._active_segment_pair()
+            stale = chosen.is_stale(
+                source_text=self._payload["source"][pair.source.core_start:pair.source.core_end],
+                target_text=self._payload["target"][pair.target.core_start:pair.target.core_end],
+            )
         else:
             stale = chosen.is_stale(
                 source_text=self._payload["source"],
@@ -5622,10 +4888,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _game_version(self) -> str | None:
         return self._controller.provenance.game_version()
-
-    def _memory_pairs(self) -> list:
-        """Paragraph/alignment-granularity pairs for TM lookup, reuse and confirmation."""
-        return self._controller.edits.memory_pairs()
 
     def _active_memory_triple(self):
         """``(pair, prev_source, next_source)`` for the selected row when it
@@ -5686,12 +4948,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self._tm_promote_candidate is not None and self._tm_promote_segment_identity() != self._tm_promote_segment:
             self._hide_tm_promote_bar()
         active = self._active_segment_context()
-        if following and not self._tm_timer.isActive() and active == self.tm_panel.active:
+        if following and active == self.tm_panel.active:
             self._render_prompt_references()
             return
-        self._tm_timer.stop()
-        # A fill plan belongs to the text it counted; a refresh is a new reading.
-        self._tm_fill_plan = []
         self.tm_panel.set_context(active)
         self._render_prompt_references()
 
@@ -5724,13 +4983,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if target_span is None:
             self.status_label.setText(strings.TM_PANEL_APPLY_NO_SEGMENT if pair is None else strings.TM_PANEL_APPLY_NOT_PAIRED)
             return
-        text = match.entry.target_text
-        start, end = target_span if target_span else (pair.target.core_start, pair.target.core_start)
-        landing, edits, remap = self._controller.edits.adoption([(start, end, text, pair.source.start, pair.source.end)])
+        if self._active_segment_context() != self.tm_panel.active:
+            self._refresh_tm_panel()
+            return
+        span = pair.source.core_start, pair.source.core_end
+        landing, edits = self._controller.edits.adoption([(span, target_span or None, match.entry.target_text)])
         if not self.target_edit.can_display(landing.target):
             self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
             return
-        self._apply_target(landing, edits, remap)
+        self._apply_target(landing, edits)
         if match.needs_recheck:
             self.status_label.setText(strings.TM_PANEL_APPLIED_RECHECK.format(
                 reasons="、".join(stale_labels(match.stale_reasons))))
@@ -5763,6 +5024,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if pair is None or active is None:
             self.status_label.setText(strings.TM_PANEL_CONFIRM_NO_SEGMENT)
             return
+        if pair.status == STATUS_NEEDS_MANUAL_SPLIT:
+            self.status_label.setText(strings.TM_PANEL_CONFIRM_NOT_READY)
+            return
         if not active.source.strip() or not active.target.strip():
             self.status_label.setText(strings.TM_PANEL_CONFIRM_EMPTY)
             return
@@ -5771,8 +5035,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return
 
         def apply_confirmed_protection() -> None:
-            if self._controller.confirm_protection(
-                [(pair.target.core_start, pair.target.core_end, active.source)],
+            if self._controller.edits.confirm(
+                pair,
                 active.direction,
                 view_state=self._editor_state(),
             ):
@@ -5810,10 +5074,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(strings.TM_PANEL_CONFIRM_FAILED.format(reason=tm_refusal_text(error)))
             self._refresh_tm_panel()
             return
+        before = pair.record["previous"]
         apply_confirmed_protection()
         self._refresh_tm_panel()
         self.status_label.setText(strings.TM_PANEL_CONFIRMED.format(count=entry.use_count))
-        self._offer_term_promotion(active, pair)
+        self._offer_term_promotion(active, pair.index, before)
 
     # -- one-click promotion of a confirmed edit into the personal termbase ----
 
@@ -5836,12 +5101,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 seen.add(key)
                 references.append(key)
 
-        records = []
-        review_idx = self._active_segment_index()
-        if review_idx is not None:
-            records.append(self._segment_prompt_refs.get(review_idx))
-        records.append(self._document_prompt_ref)
-        for record in records:
+        whole = self._document_prompt_ref
+        for record in (self._active_reference(), whole if whole and whole.source_text == active.source else None):
             if record is None or record.references is None:
                 continue
             for item in record.references.items:
@@ -5856,14 +5117,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                     offer(source_text, target_text)
         return references
 
-    def _offer_term_promotion(self, active: ActiveSegment, pair) -> None:
+    def _offer_term_promotion(self, active: ActiveSegment, index: int, before: str | None) -> None:
         """After a successful confirmation, offer one clean lexical save.
 
         Runs after the panel refresh, so the refresh's own cleanup cannot hide
         the bar it is about to show. The confirmed text becomes the new
         baseline either way: confirming the same text again offers nothing.
         """
-        before = self._controller.edits.confirmed_rendering(pair)
         store = self._termbase_store
         if before is None or store is None or not store.usable:
             return
@@ -5878,7 +5138,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if candidate is None:
             return
         self._tm_promote_candidate = candidate
-        self._tm_promote_segment = (pair.index, active.source)
+        self._tm_promote_segment = (index, active.source)
         if candidate.action == "update":
             self.tm_promote_label.setText(strings.TM_PROMOTE_HINT_UPDATE.format(
                 source=candidate.source, target=candidate.target))
@@ -5944,13 +5204,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         template = strings.TM_PROMOTE_DONE_UPDATE if updated else strings.TM_PROMOTE_DONE_ADD
         self.status_label.setText(template.format(source=candidate.source, target=candidate.target))
 
-    def _classify_reuse(self, sources: list[str]) -> list[tm.TmSegmentClassification | None]:
-        assert self._translation_memory is not None
-        return tm.classify_manuscript(
-            self._translation_memory, sources, self._payload["direction"],
-            self._terms_db_revision(), self._game_version(),
-        )
-
     def _check_memory_reuse(self) -> None:
         """Count what the memory offers for the current pairing. Reads the memory only.
 
@@ -5962,17 +5215,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if problem is not None:
             self.status_label.setText(problem)
             return
-        pairs = self._memory_pairs()
-        if not pairs:
-            self.status_label.setText(strings.TM_PANEL_CHECK_EMPTY)
-            return
-        source = self._payload["source"]
-        sources = [source[pair.source.core_start:pair.source.core_end] for pair in pairs]
-        if all(not text.strip() for text in sources):
-            self.status_label.setText(strings.TM_PANEL_CHECK_NO_SOURCE)
-            return
         try:
-            classes = self._classify_reuse(sources)
+            classes, matches = self._controller.translator.memory_offers(self._terms_db_revision(), self._game_version())
+            unpaired = sum(p.status == STATUS_UNPAIRED_TARGET for p in self._current_pairs())
+            if not classes and not unpaired:
+                self.status_label.setText(strings.TM_PANEL_CHECK_EMPTY)
+                return
         except (tm.TmError, OSError) as error:
             self.status_label.setText(strings.TM_PANEL_UNUSABLE.format(reason=tm_refusal_text(error)))
             return
@@ -5985,41 +5233,24 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if item.status in (tm.TM_STATUS_EXACT_FRESH, tm.TM_STATUS_STALE_OR_NUMERIC_REFERENCE)
         )
         unmatched = len(classified) - fresh - stale
-        skipped = len(classes) - len(classified)
-        self._tm_fill_plan = []
-        # Only a segment with no translation at all: filling one that has
-        # text would replace somebody's work without them choosing it.
-        for item, pair in zip(classes, pairs):
-            if item is None or item.status != tm.TM_STATUS_CONTEXT_EXACT_FRESH:
-                continue
-            if self._controller.edits.replaceable_target(pair) != ():
-                continue
-            text = item.match.entry.target_text if item.match is not None else ""
-            if text.strip():
-                self._tm_fill_plan.append((pair.target.core_start, pair.target.core_end, text,
-                                           pair.source.start, pair.source.end))
-        self.tm_panel.show_reuse(ReuseSummary(fresh=fresh, stale=stale, unmatched=unmatched,
-                                              fillable=len(self._tm_fill_plan), skipped=skipped))
-        note = strings.TM_PANEL_CHECK_SUMMARY.format(fresh=fresh, stale=stale, unmatched=unmatched)
-        if skipped:
-            note += strings.TM_PANEL_CHECK_SKIPPED.format(n=skipped, max=tm.SOURCE_SCALARS[1])
-        self.status_label.setText(note)
+        skipped = len(classes) - len(classified) + unpaired
+        self.tm_panel.show_reuse(ReuseSummary(fresh, stale, unmatched, tuple(matches), skipped))
+        self.status_label.setText(self.tm_panel.reuse_label.text())
 
     def _fill_from_memory(self) -> None:
         """Fill the empty targets the reuse check certified, as one undoable edit."""
         if not self._input_ready():
             return
-        if not self._tm_fill_plan:
+        summary = self.tm_panel.summary
+        if not summary or not summary.matches:
             self.status_label.setText(strings.TM_PANEL_CHECK_NOTHING)
             return
-        plan = self._tm_fill_plan
-        landing, edits, remap = self._controller.edits.adoption(plan)
+        plan = summary.matches
+        landing, edits = self._controller.edits.adoption(plan)
         if not self.target_edit.can_display(landing.target):
             self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
             return
-        self._apply_target(landing, edits, remap)
-        self._tm_fill_plan = []
-        self.tm_panel.clear_reuse()
+        self._apply_target(landing, edits)
         l1_started = self._controller.reviews.start_structure_check(restart=True)
         if l1_started:
             progress = strings.TM_PANEL_CHECK_FILLED_CHECKING.format(n=len(plan))
@@ -6293,13 +5524,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._records()
         copy = compatible_copy_payload(self._payload, target)
         copy, checks_left_out = sr.with_file_parts(copy, segment_cursor=self._segment_cursor)
-        copy["alignments"] = self._controller.translator.alignments_for_file(stateless=True)
+        copy["alignments"] = self._controller.edits.ownership.query("legacy")
         # The copy follows the saved text: its semantic texts and, for the v6
         # target, its protection are the ones the open document would write.
         if "semantic_decisions" in copy:
             copy["semantic_texts"] = self._semantic_texts(copy)
         if target == COMPATIBLE_COPY_V6:
-            protection = paragraph_protection_of(self._controller.edits.ownership, self._protecting())
+            protection = self._controller.edits.ownership.protection()
             if len(protection) > MAX_PROTECTED_PARAGRAPHS:
                 self.status_label.setText(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_V6_TOO_MANY_PROTECTED)
                 return False
@@ -6308,11 +5539,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             else:
                 copy.pop("paragraph_protection", None)
         try:
-            # One serialization: it is also what the format is read from, and
-            # the bytes written are exactly those (up to 44 MiB of manuscript).
-            content = serialize_workfile(copy)
-            written_format = parse_workfile(content)["format"]
-            atomic_write_bytes(destination, content.encode("utf-8"))
+            written_format = save_workfile(destination, copy)["format"]
         except (WorkfileError, OSError) as exc:
             self.status_label.setText(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_FAILED.format(reason=str(exc)))
             return False
@@ -6349,37 +5576,29 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if not name:
                 return False
             path = Path(name)
-        if "semantic_decisions" in self._payload:
-            self._payload["semantic_texts"] = self._semantic_texts(self._payload)
         # Records follow the text being saved; the selected segment becomes
         # progress.current only now, so navigating alone never looked edited.
         self._records()
         payload = self._payload
         parts = sr.parts_of(payload)
         cursor = self._segment_cursor
-        # v6: anchor the protection and the skeleton on a copy, so a failed save
-        # (over a cap, a duplicate choice) leaves the open draft exactly as it
-        # was. The memory state changes only after the file is written.
-        to_write = _copy_payload(payload)
-        to_write["alignments"] = self._controller.translator.alignments_for_file()
+        # Project file-only fields without touching the live draft on failure.
         edits = self._controller.edits
+        to_write = dict(payload, alignments=edits.ownership.query("legacy"))
+        if "semantic_decisions" in payload:
+            to_write["semantic_texts"] = self._semantic_texts(payload)
         state = encode(edits.ownership, draft=False)
-        protection, state = listed_protection(
-            paragraph_protection_of(edits.ownership, self._protecting()),
-            state,
-            to_write["source"],
-            to_write["target"],
-        )
+        protection = edits.ownership.protection(listed=True)
         to_write["translation_state"] = state
         if protection:
             to_write["paragraph_protection"] = protection
         else:
             to_write.pop("paragraph_protection", None)
-        if self._workspace.structured is not None:
-            to_write["format_envelope"] = format_envelope_payload(self._workspace.structured)
+        if self._structured is not None:
+            to_write["format_envelope"] = format_envelope_payload(self._structured)
         try:
             written, adopted_parts, features, checks_left_out = save_manuscript_file(
-                path, to_write, segment_cursor=cursor, writer=save_workfile
+                path, to_write, segment_cursor=cursor
             )
         except WorkfileError as exc:
             if exc.code == "workfile_duplicate_choices":
@@ -6398,9 +5617,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if parts.segments and cursor is not None and 0 <= cursor < len(parts.segments):
             self._put_parts(sr.set_current(parts, cursor))
         for key in ("semantic_decisions", "semantic_texts", "semantic_history", "format_envelope",
-                    "paragraph_protection", "entity_profiles"):
-            # An empty one of these three is the same file state as no key.
-            empty = key in ("format_envelope", "paragraph_protection", "entity_profiles") and not written.get(key)
+                    "entity_profiles"):
+            empty = key in ("format_envelope", "entity_profiles") and not written.get(key)
             if key in written and not empty:
                 self._payload[key] = written[key]
             else:
@@ -6413,8 +5631,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._put_parts(adopted_parts)
         self._conflict_mode = False
         self._refresh_conflicts()
-        self._workspace.mark_saved(path, self._payload)
-        self._saved_ownership = self._controller.edits.ownership
+        self._path = path
+        self._controller.edits.mark_saved()
         self._recovery_timer.stop()
         self._clear_recovery_draft()
         self.status_label.setText(
@@ -6456,40 +5674,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         except (OSError, WorkfileError, ValueError) as exc:
             self.status_label.setText(strings.MANUSCRIPT_OPEN_FAILED.format(reason=str(exc)))
             return False
-        stated = "translation_state" in value  # only v8 has it, and there null is damage
-        state = value.pop("translation_state", None)
-        read = None if state is None else decode(state, value["source"], value["target"])
-        self._replace_document(value, (value.get("progress") or {}).get("current"), read)
-        # The loaded texts are the versions on-file decisions usually refer to;
-        # keep them so an edit before the next review does not lose them.
-        self._controller.reviews.reset_known_texts(value)
-        # A file this client wrote normalizes to itself; anything else is
-        # mapped now, before the baseline, so opening never looks edited.
-        self._records()
-        structured, v6_notice = self._adopt_v6_state(value)
-        self._workspace.mark_opened(Path(name), self._payload, structured)
-        self._saved_ownership = self._controller.edits.ownership
-        self._refresh_subtitle_qa()
-        self._recovery_timer.stop()
-        self._clear_recovery_draft()
-        self._set_review_state("history" if value["history"] else "none")
-        # Saved segment results show as saved: nothing is sent until a review.
-        self._show_segment_term_report()
-        unreadable = strings.MANUSCRIPT_STATE_UNREADABLE if stated and read is None else ""
-        self.status_label.setText((v6_notice or strings.MANUSCRIPT_OPENED) + unreadable)
-        self._update_controls()
+        self._replace_document(value, Path(name))
         self.documentOpened.emit(name)
         return True
 
-    def _adopt_v6_state(self, value: dict) -> tuple[sf.StructuredEnvelope | None, str | None]:
-        """Restore the structured file only if its skeleton still matches the texts."""
-        if not self._payload.get("entity_profiles"):
-            # An empty v7 list and an absent key are the same file state; the
-            # draft keeps only the non-empty one, so an undo never leaves the
-            # document looking edited against a baseline that held [] (the v6
-            # protection below is normalized the same way).
-            self._payload.pop("entity_profiles", None)
-        stored = value.get("format_envelope")
+    def _restore_structure(self) -> tuple[sf.StructuredEnvelope | None, str | None]:
+        """Only keep a reproducible skeleton alongside the two editable texts."""
+        stored = self._payload.get("format_envelope")
         if stored is None:
             return None, None
         parsed, _reason = restore_structured_envelope(stored)
@@ -6507,48 +5698,32 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def new_document(self, _checked: bool = False) -> bool:
         if not self.confirm_discard():
             return False
-        value = empty_workfile()
-        self._replace_document(value, None)
-        self._controller.reviews.reset_known_texts()
-        self._workspace.mark_new(_copy_payload(value))
-        self._saved_ownership = self._controller.edits.ownership
-        self._refresh_subtitle_qa()
-        self._recovery_timer.stop()
-        self._clear_recovery_draft()
-        self._set_review_state("none")
-        self._update_controls()
+        self._replace_document(empty_workfile(), None)
         return True
 
-    def _replace_document(self, value: dict, cursor: int | None,
-                          read: Document | None = None) -> None:
-        """Leave the open manuscript and hold ``value`` in its place: the one
-        way opening and New replace the whole document."""
+    def _replace_document(self, value: dict, path: Path | None = None, read: Document | None = None,
+                          *, recovered: bool = False, imported: sf.StructuredEnvelope | None = None) -> None:
+        """Install a new, opened, recovered or imported document before projecting any rows."""
         self.documentLeaving.emit()
         self._clear_transient_views()
         self._document_token += 1
-        self._last_applied_review_segments = ()
-        self._last_applied_revision = None
-        self._last_applied_doc_token = None
+        self._changed_review = None
         if hasattr(self, "consistency_card"):
             self.consistency_card.clear_preview()
-            self.consistency_card.set_review_changed_action(0, enabled=False, on_click=None)
+            self.consistency_card.set_review_changed_action(0)
         self._pending_issue_id = None
         self._restore_serial += 1
-        self._invalidate_report()
+        self._invalidate_report(update_controls=False)
         self._stop_translation()
-        self._clear_semantic()
+        self._controller.reviews.reset_session()
         self._clear_prompt_references()
-        self._controller.edits.clear_history()
         self._conflict_mode = self._history_removal = False
-        self._mismatch_prompt_active = False
         self._term_view_override = None
         self._term_filter = _DEFAULT_TERM_FILTER
         self.findings.set_filter_key(self._term_filter)
         self.term_groups.set_filter_key(self._term_filter)
-        self._quiet_row_id = None
+        self._review_position = (None, None, -1)
         self._offer_replacement(-1)
-        self._quiet_fallback_index = -1
-        self._quiet_ref = None
         self.handled_toggle.blockSignals(True)
         self.handled_toggle.setChecked(False)
         self.handled_toggle.blockSignals(False)
@@ -6558,43 +5733,62 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._search_controller.clear()
         self._refresh_conflicts()
         self._lookup_official_matches = ()
-        self._official_collision_extra_queries.clear()
-        self._reset_official_collision_state(clear_cache=False, clear_extra=True)
-        self._set_payload(value, read=read)
-        # Opening or clearing a document has not moved the caret: cancel the
-        # follow timer started by _set_payload so a restored progress.current
-        # (or None) is not overwritten by caret offset 0, and update counts now.
+        self._reset_collisions()
+        self._path = path
+        edits = self._controller.edits
+        unreadable = edits.open_document(value, read)
+        self._show_payload(keep_view=False)
+        self._controller.reviews.reset_known_texts(value)
+        if imported is not None:
+            self._structured = replace(imported, import_revision=edits.ownership.revision)
+            self._payload["format_envelope"] = format_envelope_payload(imported)
+            notice = None
+        else:
+            self._structured, notice = self._restore_structure()
+
+        # Resolve sparse progress before showing the new rows. The programmatic
+        # caret move at offset zero is not a change of the user's reading place.
         self._caret_timer.stop()
+        self._derived_timer.stop()
+        self._hide_tm_promote_bar()
         self._caret_side = "source"
-        self._reset_term_session(None)
-        if cursor is not None:
-            # Map a sparse file's progress.current to its segment index before
-            # the list builds, so a >512-segment file selects the saved row.
-            self._records()
-            restored = (self._payload.get("progress") or {}).get("current")
-            self._segment_cursor = restored if isinstance(restored, int) else None
-        self._session_snapshots = []
-        # Clearing the runs above listed the outgoing manuscript's segments,
-        # and an open caches the new pairing, so no refresh would follow: a
-        # stale row selected its old offsets in the new text and marked its
-        # index. Rebuilt after the cursor reset, so progress.current is the
-        # row selected, never the old one.
-        self._refresh_segments()
+        self._pending_segment_row = None
+        self.segment_list.setCurrentRow(-1)
+        self._current_pairs()
+        self._records()
+        self._segment_cursor = (self._payload.get("progress") or {}).get("current")
+        if self._showing_segments() or self._segment_cursor is not None:
+            self._refresh_segments()
+        else:
+            self._segment_rows = []
+            self.segment_list.clear()
+            self._refresh_tm_panel()
+        self._render_structure(text_changed=True)
         self._consistency_feedback = ""
-        self._refresh_consistency_lqa()
         self._subtitle_qa_report = None
-        if hasattr(self, "subtitle_qa_card"):
-            self.subtitle_qa_card.reset()
-        self._controller.edits.remember_rendering()
+        self.subtitle_qa_card.reset()
+        self._refresh_subtitle_qa()
+        self._set_review_state("history" if value["history"] else "none")
+        if path or recovered:
+            self._show_segment_term_report()
+            label = notice or (strings.RECOVERY_RESTORED_STATUS if recovered else strings.MANUSCRIPT_OPENED)
+            self.status_label.setText(label + (strings.MANUSCRIPT_STATE_UNREADABLE if unreadable else ""))
+        self._refresh_my_terms()
+        if not recovered:
+            if imported is None:
+                edits.mark_saved()
+            self._recovery_timer.stop()
+            self._clear_recovery_draft()
+        self._update_controls()
         self.workbenchStatusChanged.emit()
 
     # -- report export ----------------------------------------------------------
     def _report_input(self) -> dict:
         """What the Markdown report shows, with the Web export's meanings."""
         return build_report_input(
-            payload=self._payload,
+            payload=self._controller.edits.review_payload(),
             review_state=self._review_state,
-            session_snapshots=self._session_snapshots,
+            session_snapshots=self._controller.edits.trusted_snapshots,
             long_mode=self._long_now(),
             records=self._records(),
             term_state_fn=self._term_state,
@@ -6797,21 +5991,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             direction=self._payload["direction"],
             alignments=parsed.alignments,
         )
-        self._replace_document(value, None)
-        self._controller.reviews.reset_known_texts(value)
-        # Nothing of this import is on disk yet, so the draft counts as unsaved:
-        # leaving the workbench asks before it is thrown away.
-        self._saved_payload = empty_workfile()
-        self._workspace.mark_structured(parsed.envelope)
-        # The skeleton is part of the unsaved draft now: a recovery snapshot and
-        # the next save both carry it, and switching columns replaces it.
-        self._payload["format_envelope"] = format_envelope_payload(parsed.envelope)
-        self._refresh_subtitle_qa()
-        self._recovery_timer.stop()
-        self._clear_recovery_draft()
-        self._set_review_state("none")
+        cells = Document.seed(parsed.source, parsed.target, parsed.cell_pairs) if parsed.cell_pairs else None
+        self._replace_document(value, None, cells, imported=parsed.envelope)
         self.status_label.setText(notice)
-        self._update_controls()
         return True
 
     def export_structured(self, _checked: bool = False) -> bool:
@@ -6823,12 +6005,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """
         if not self._input_ready():
             return False
-        envelope = self._workspace.structured
+        envelope = self._structured
         if envelope is None:
             self.status_label.setText(strings.MANUSCRIPT_EXPORT_STRUCTURED_NONE)
             return False
         try:
-            content, suggested = build_structured_export(self._payload, envelope)
+            content, suggested = build_structured_export(self._controller.edits.ownership, envelope)
         except sf.StructuredFormatError as exc:
             self.status_label.setText(
                 strings.MANUSCRIPT_EXPORT_STRUCTURED_FAILED.format(reason=structured_error_text(exc.code))
@@ -6866,7 +6048,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """
         if not self._input_ready():
             return False
-        envelope = self._workspace.structured
+        envelope = self._structured
         if envelope is None:
             self.status_label.setText(strings.MANUSCRIPT_PROOFSHEET_NONE)
             return False
@@ -6878,7 +6060,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         notes = self._proofsheet_segment_notes(envelope)
         try:
             default_content, suggested = build_proofsheet_export(
-                self._payload,
+                self._controller.edits.ownership,
                 envelope,
                 destination="proofsheet.csv",
                 segment_notes=notes,
@@ -6903,7 +6085,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         try:
             if destination.suffix.lower() == ".tsv":
                 content, _ = build_proofsheet_export(
-                    self._payload,
+                    self._controller.edits.ownership,
                     envelope,
                     destination=destination,
                     segment_notes=notes,
@@ -6931,7 +6113,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """Re-read the imported table under another source/target column pair."""
         if not self._input_ready():
             return False
-        envelope = self._workspace.structured
+        envelope = self._structured
         if envelope is None or not envelope.is_table:
             self.status_label.setText(strings.STRUCTURED_COLUMNS_NOT_TABLE)
             return False
@@ -6973,12 +6155,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """
         records = self._payload.get("segments") or ()
         return bool(
-            self._payload["source"] != envelope.initial_source
-            or self._payload["target"] != envelope.initial_target
+            self._controller.edits.ownership.revision is not envelope.import_revision
             or self._payload["choices"]
             or self._payload["history"]
             or self._decisions()
-            or self._payload.get("paragraph_protection")
             or self._payload.get("entity_profiles")
             or any(record.get("result") is not None for record in records)
         )
@@ -7003,8 +6183,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """Parts of this source already translated on another page."""
         self._controller.translator.take_translation(segments)
 
-    def _replace_side(self, side: str, text: str, *, pasted: bool = False) -> bool:
-        """Replace one whole side as a single undoable edit. Follow existing lines when replacing a translation."""
+    def _replace_side(self, side: str, text: str) -> bool:
+        """One undoable import. Text alone cannot transfer links from the old side."""
         editor = self.target_edit if side == "target" else self.source_edit
         if not editor.can_display(text):
             self.status_label.setText(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
@@ -7012,8 +6192,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self._payload[side] == text:
             self.status_label.setText(strings.IMPORT_UNCHANGED)
             return False
-        self._finish(self._controller.edits.replace_side(side, text, pasted=pasted), editors=True)
-        self._controller.edits.remember_rendering()
+        self._finish(self._controller.edits.replace_side(side, text), editors=True)
         self.status_label.setText(strings.IMPORT_REPLACED[side])
         return True
 
@@ -7045,7 +6224,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if not text:
             self.status_label.setText(strings.CLIPBOARD_EMPTY)
             return False
-        return self._replace_side(side, text, pasted=True)
+        return self._replace_side(side, text)
 
     def copy_target(self) -> bool:
         text = self.target_edit.raw_text()

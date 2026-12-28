@@ -7,6 +7,7 @@ user state; nothing touches the real ``%APPDATA%`` or a user file.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -38,13 +39,12 @@ def qapp():
 def install(view: ManuscriptView, source: str = "今汐", target: str = "Jinhsi", **extra) -> None:
     value = empty_workfile()
     value.update(source=source, target=target, direction="zh", **extra)
-    view._set_payload(value)
-    view._saved_payload = view._payload.copy()
+    view._replace_document(value)
     view._update_controls()
 
 
 def protection_for(target: str) -> dict:
-    return {"target_index": 0, "target_hash": manuscript.paragraph_hash(target),
+    return {"target_index": 0, "target_hash": hashlib.sha256(target.encode()).hexdigest(),
             "origin": "manual", "source_hash": None, "direction": None}
 
 
@@ -138,7 +138,7 @@ def test_opening_a_v7_file_restores_profiles_and_a_v6_file_resets_them(qapp, tmp
     assert not view.document_dirty
     assert view.open_path(v6_path)
     assert "entity_profiles" not in view._payload
-    assert view._payload["paragraph_protection"]
+    assert view._controller.edits.ownership.query("protection", count=True)
 
 
 def test_opening_a_bad_v7_file_keeps_the_open_manuscript_and_its_profiles(qapp, tmp_path: Path) -> None:
@@ -260,8 +260,7 @@ def test_a_structured_switch_sees_entity_profiles_as_work(qapp) -> None:
 
     view = ManuscriptView(ApiClient(None))
     install(view)
-    envelope = SimpleNamespace(initial_source=view._payload["source"],
-                               initial_target=view._payload["target"])
+    envelope = SimpleNamespace(import_revision=view._controller.edits.ownership.revision)
     assert not view._structured_switch_loses_work(envelope)
     view._payload["entity_profiles"] = [dict(PROFILE)]
     assert view._structured_switch_loses_work(envelope)

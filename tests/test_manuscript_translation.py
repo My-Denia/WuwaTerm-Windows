@@ -16,14 +16,13 @@ from PySide6.QtWidgets import QApplication, QPushButton
 
 from wuwaterm_client import consistency_lqa, strings
 from wuwaterm_client.api import ApiClient
-from wuwaterm_client.document import ownership
 from wuwaterm_client.document.edit_store import ownership_of
 from wuwaterm_client.document.ownership import plan, untranslated_spans
 from wuwaterm_client.manuscript import empty_workfile
 from wuwaterm_client.recovery import load_recovery
 from wuwaterm_client.segmentation import SEGMENT_LIMIT
 from segment_fixture import segment_text
-from wuwaterm_client.ui.components import ChevronSpinBox
+from wuwaterm_client.ui.pairing import PairingDialog
 from wuwaterm_client.ui.editor_widget import scroll_to_position
 from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, ManuscriptView
 
@@ -110,8 +109,7 @@ def make_view(transport: Transport, source: str = SOURCE, target: str = "", alig
     value.update(source=source, target=target, direction="en")
     if alignments is not None:
         value["alignments"] = alignments
-    view._set_payload(value)
-    view._saved_payload = view._payload.copy()
+    view._replace_document(value)
     view._update_controls()
     return view
 
@@ -138,6 +136,32 @@ def failed_text(index: int, done: int) -> str:
         index=index, total=len(PIECES), done=done, reason=strings.ERROR_MSG_INTERNAL)
 
 
+def test_whole_retranslation_is_atomic_even_on_late_failure_and_retry(qapp):
+    async def scenario():
+        transport = Transport(fail={3: failure()})
+        old = "Edited first.\n\nEdited ending."
+        view = make_view(transport, target=old)
+        view._confirm_retranslate_protected = lambda _: True
+        store = view._controller.edits
+        before = store.ownership
+        view._translate_range(True)
+        await settle(view)
+        assert view._translate_state == "failed"
+        assert store.ownership is before and view.target_edit.raw_text() == old
+        assert not store.history.undo
+        assert "原译文已保留" in view.status_label.text()
+        view.translate_button.click()
+        await settle(view)
+        assert [item["text"] for item in transport.sent] == CORES[:3] + CORES[2:]
+        assert transport.requests[-1]["scope"][0]["start"] == PIECES[2].start
+        assert view.target_edit.raw_text() == written(4)
+        assert len(store.history.undo) == 1
+        view._undo_replace()
+        assert store.ownership is before and view.target_edit.raw_text() == old
+        view.close()
+    asyncio.run(scenario())
+
+
 def test_a_failure_at_piece_three_keeps_pieces_one_and_two_and_a_retry_resumes_there(qapp) -> None:
     async def scenario():
         reference, reference_sent = await uninterrupted()
@@ -162,7 +186,8 @@ def test_a_failure_at_piece_three_keeps_pieces_one_and_two_and_a_retry_resumes_t
         gate.set()
         await settle(view)
         first, resumed = transport.requests
-        assert first["scope"] == resumed["scope"] == [{"start": 0, "end": len(SOURCE)}]
+        assert first["scope"] == [{"start": 0, "end": len(SOURCE)}]
+        assert resumed["scope"] == [{"start": PIECES[2].start, "end": len(SOURCE)}]
         assert [(r["start"], r["end"]) for r in resumed["done"]] == [(p.start, p.end) for p in PIECES[:2]]
         assert transport.sent[3]["text"] == CORES[2] and transport.sent[3] == reference_sent[2]
         assert [b["text"] for b in transport.sent] == CORES[:3] + CORES[2:]
@@ -305,8 +330,18 @@ def test_editing_after_a_failure_recomputes_remaining_paragraphs(qapp, side) -> 
         ime = QInputMethodEvent()
         ime.setCommitString("丁")
         QApplication.sendEvent(editor, ime)
-        assert view._translate_state == "idle" and view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RESUME
+        assert view._translate_state == "idle"
         assert view.status_label.text() != failed_text(3, 2)
+        if side == "target":
+            assert view.translate_button.text() == "核对对应"
+            view._translate()
+            picker = view.findChild(PairingDialog)
+            assert picker.isVisible() and len(transport.sent) == 3
+            for lane in picker.lists:
+                lane.setCurrentIndex(lane.model().index(2))
+            picker.choose("align")
+            picker.accept()
+        assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RESUME
         view._translate()
         await settle(view)
         if side == "target":
@@ -388,13 +423,11 @@ def test_a_failed_single_segment_is_offered_again(qapp) -> None:
     asyncio.run(scenario())
 
 
-def test_my359_post_translation_mismatch_warns_and_jumps_to_first_needs_manual_split(qapp) -> None:
-    """When translated output produces a paragraph/sentence mismatch over the
-    segment limit, warn explicitly with count and jump to the first mismatch."""
+def test_review_splits_a_long_answer_without_changing_its_source_unit(qapp) -> None:
+    """A review window isn't a translation unit. A long answer can use several."""
     p1 = "今汐在今州城主持议事。" * 100
     # Paragraph 2 has <= 1,800 Chinese scalars (1 piece, 2 sentences), while its
-    # English translation exceeds 1,800 scalars and splits into 3 sentences ->
-    # paragraph 1 stays ready (index 0) and paragraph 2 becomes needs_manual_split (index 1).
+    # English translation exceeds 1,800 scalars and splits into 3 sentences.
     p2 = ("椿静静站在红椿蕊树下，" * 60) + "等候今州来信。" + ("声骸的频率仍在回响，" * 60) + "夜色渐深。"
     source = f"{p1}\n\n{p2}"
 
@@ -419,27 +452,19 @@ def test_my359_post_translation_mismatch_warns_and_jumps_to_first_needs_manual_s
         try:
             value = empty_workfile()
             value.update(source=source, target="", direction="en")
-            view._set_payload(value)
+            view._replace_document(value)
             view._update_controls()
             view._translate()
             await settle(view)
             qapp.processEvents()
 
             pairs = view._current_pairs()
-            mismatch_indices = [p.index for p in pairs if p.status == "needs_manual_split"]
-            assert mismatch_indices == [1]
-            expected_msg = strings.MANUSCRIPT_TRANSLATED_MISMATCH.format(count=1)
-            assert view.status_label.text() == expected_msg
-            assert view.mismatch_banner.isVisible()
-            assert view.mismatch_label.text() == expected_msg
-            assert view.jump_mismatch_button.isVisible() and view.jump_mismatch_button.isEnabled()
-
-            view.jump_mismatch_button.click()
-            qapp.processEvents()
-            assert view.track_stack.currentIndex() == TRACK_SEGMENTS
-            assert view.segment_list.currentRow() == 1
-            assert view.status_label.text() == strings.MANUSCRIPT_MISMATCH_JUMPED.format(number=2)
-            assert view.source_edit.textCursor().selectionStart() == pairs[1].source.core_start
+            assert len(pairs) > 2 and all(p.status == "ready" for p in pairs)
+            assert all(p.source.core_end - p.source.core_start <= SEGMENT_LIMIT and
+                       p.target.core_end - p.target.core_start <= SEGMENT_LIMIT for p in pairs)
+            owned = view._controller.edits.ownership
+            assert len(owned.planned.done) == 1 and not owned.planned.unresolved
+            assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATED
         finally:
             view.close()
             await client.aclose()
@@ -448,12 +473,7 @@ def test_my359_post_translation_mismatch_warns_and_jumps_to_first_needs_manual_s
 
 
 def test_a_resumed_run_does_not_report_pairs_it_cannot_judge_yet(qapp) -> None:
-    """A whole-manuscript run writes its pieces when it ends, so a paused run
-    leaves a partly translated target: one paragraph against four. Continuing
-    it keeps that mismatch for as long as the run lasts, and every segment used
-    to read "需要手动切分" while it worked - a verdict that was about to stop
-    being true by itself. The rows are refreshed by the run, not by the test.
-    """
+    """A paused stream retains exact completed and pending ranges."""
     async def scenario():
         pause, resume = asyncio.Event(), asyncio.Event()
         transport = Transport(gate={2: pause, 3: resume})
@@ -471,19 +491,17 @@ def test_a_resumed_run_does_not_report_pairs_it_cannot_judge_yet(qapp) -> None:
                 await asyncio.sleep(0)
             assert view._payload["target"] == written(1)
             assert not view._translating()
-            # The stop wrote one piece, so the real verdict is already back.
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["needs_manual_split"] in view.segment_list.item(0).text()
+            assert [p.status for p in view._current_pairs()] == ["ready"] + ["untranslated"] * 3
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["untranslated"] in view.segment_list.item(1).text()
 
             view.translate_button.click()
             await transport.reached(3)
             assert view._translating()
             pairs = view._current_pairs()
-            assert [pair.status for pair in pairs] == ["needs_manual_split"]
-            assert [view._segment_status(pair) for pair in pairs] == ["translating"]
-            row = view.segment_list.item(0).text()
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["translating"] in row
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["needs_manual_split"] not in row
-            view.segment_list.setCurrentRow(0)
+            assert [pair.status for pair in pairs] == ["ready"] + ["untranslated"] * 3
+            assert [view._segment_status(pair) for pair in pairs[1:]] == ["translating"] * 3
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["translating"] in view.segment_list.item(2).text()
+            view.segment_list.setCurrentRow(2)
             qapp.processEvents()
             assert view.segment_hint.text() == strings.MANUSCRIPT_SEGMENT_HINT["translating"]
 
@@ -530,10 +548,10 @@ def test_a_failed_run_that_writes_nothing_puts_the_real_verdict_back(qapp) -> No
             assert view._translate_state == "failed"
             assert view._payload["target"] == before, "the failed piece wrote nothing"
             pairs = view._current_pairs()
-            assert [pair.status for pair in pairs] == ["needs_manual_split"]
-            assert [view._segment_status(pair) for pair in pairs] == ["needs_manual_split"]
-            row = view.segment_list.item(0).text()
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["needs_manual_split"] in row
+            assert [pair.status for pair in pairs] == ["ready"] + ["untranslated"] * 3
+            assert all(view._segment_status(pair) == "untranslated" for pair in pairs[1:])
+            row = view.segment_list.item(1).text()
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["untranslated"] in row
             assert strings.MANUSCRIPT_SEGMENT_STATUS["translating"] not in row
         finally:
             view.close()
@@ -573,8 +591,7 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
         try:
             value = empty_workfile()
             value.update(source=source, target=target, direction="en", alignments=alignments)
-            view._set_payload(value)
-            view._saved_payload = value.copy()
+            view._replace_document(value)
             view._update_controls()
             assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RESUME
 
@@ -583,9 +600,9 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
             t2 = f"[{p2}]"
             t3 = f"[{p3}]"
             assert view._payload["target"] == f"{target}\n\n{t2}\n\n{t3}"
-            assert len(view._payload["alignments"]) == 3
-            assert view._payload["alignments"][1]["target"]["text"] == t2
-            assert view._payload["alignments"][2]["target"]["text"] == t3
+            assert len(view._controller.edits.ownership.query("legacy")) == 3
+            assert view._controller.edits.ownership.query("legacy")[1]["target"]["text"] == t2
+            assert view._controller.edits.ownership.query("legacy")[2]["target"]["text"] == t3
             # Immediate recovery snapshot written on dirty translation.
             view._drafts.wait()
             assert load_recovery(rec_path).status == "valid"
@@ -596,16 +613,20 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
             qapp.processEvents()
             assert view.translate_segment_button.isVisible()
             assert view.translate_segment_button.text() == strings.MANUSCRIPT_RETRANSLATE_SEGMENT
+            # This translation came from a file. Replacing it needs consent.
+            consent = []
+            view._confirm_retranslate_protected = lambda n: consent.append(n) or True
             view.translate_segment_button.click()
             await settle(view)
+            assert len(consent) == 1
             t1 = f"[{p1}]"
             assert view._payload["target"] == f"{t1}\n\n{t2}\n\n{t3}"
-            assert view._payload["alignments"][0]["target"]["text"] == t1
-            assert view._payload["alignments"][1]["target"]["text"] == t2
+            assert view._controller.edits.ownership.query("legacy")[0]["target"]["text"] == t1
+            assert view._controller.edits.ownership.query("legacy")[1]["target"]["text"] == t2
             view._undo_replace()
             assert view._payload["target"] == f"{target}\n\n{t2}\n\n{t3}"
-            assert view._payload["alignments"][0]["target"]["text"] == target
-            assert view._payload["alignments"][1]["target"]["text"] == t2
+            assert view._controller.edits.ownership.query("legacy")[0]["target"]["text"] == target
+            assert view._controller.edits.ownership.query("legacy")[1]["target"]["text"] == t2
         finally:
             view.close()
 
@@ -684,20 +705,24 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
                     {"source": {"start": len(p_a) + 2, "end": len(rep_src), "text": p_b}, "target": {"start": len(t_a) + 2, "end": len(rep_tgt), "text": t_b}},
                 ],
             )
-            rep_view._set_payload(rep_payload)
-            rep_view._report = {
-                "findings": [{"target_span": {"start": 0, "end": 7, "text": "Someone"}}],
-            }
-            rep_view.findings.addItem("f0")
-            rep_view.findings.setCurrentRow(0)
+            rep_view._replace_document(rep_payload)
+            from test_manuscript_view import _segment_report
+            rep_view._show_term_report(_segment_report(rep_src, rep_tgt, [{
+                "id": "0:2:今汐", "rule_id": "term", "verdict": "confirmed_conflict",
+                "source_span": {"start": 0, "end": 2, "text": "今汐"},
+                "target_span": {"start": 0, "end": 7, "text": "Someone"},
+                "candidates": [{"zh": "今汐", "en": "Jinhsi", "category": "resonator", "sources": [], "candidate_id": "b" * 64}],
+                "candidates_truncated": False,
+            }]))
+            assert rep_view.select_finding_index(0)
             rep_view.replacement_edit.setText("Jinhsi")
             rep_view._replace_one()
             t_a_new = "Jinhsi." + "x" * 980
             assert rep_view._payload["target"] == f"{t_a_new}\n\n{t_b}"
-            assert rep_view._payload["alignments"][0]["target"]["text"] == t_a_new
-            assert rep_view._payload["alignments"][1]["target"]["text"] == t_b
+            assert rep_view._controller.edits.ownership.query("legacy")[0]["target"]["text"] == t_a_new
+            assert rep_view._controller.edits.ownership.query("legacy")[1]["target"]["text"] == t_b
             rep_view._undo_replace()
-            assert rep_view._payload["alignments"][0]["target"]["text"] == t_a
+            assert rep_view._controller.edits.ownership.query("legacy")[0]["target"]["text"] == t_a
 
             # _save_recovery_snapshot never raises WorkfileError (even with invalid choices).
             rep_view._payload["choices"] = [{"source": "bad"}]  # type: ignore[list-item]
@@ -778,7 +803,15 @@ def test_interrupted_second_piece_keeps_only_checked_prefix(qapp, pause) -> None
 def test_failed_segment_retranslation_reveals_original_without_undo(qapp) -> None:
     stream = InterruptedDraft()
     original = "\n\n".join(line * 100 for line in ("First line.", "Second line."))
-    view = make_view(stream, source="\n\n".join(CORES[:2]), target=original)
+    src = "\n\n".join(CORES[:2])
+    from wuwaterm_client.document.ownership import Document
+    from wuwaterm_client.segmentation import _core, _paragraph_ranges
+    view = make_view(stream, source=src, target=original)
+    doc = Document.seed(src, original, [
+        dict(start=a, end=b, left=x, right=y, drafted=True)
+        for s, t in zip(_paragraph_ranges(src), _paragraph_ranges(original))
+        for a, b in [_core(src, *s)] for x, y in [_core(original, *t)]])
+    view._replace_document(dict(empty_workfile(), source=src, target=original, direction="en"), None, doc)
     view.show()
 
     async def run():
@@ -805,28 +838,27 @@ def test_failed_segment_retranslation_reveals_original_without_undo(qapp) -> Non
 
 def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(qapp) -> None:
     """Single-segment retranslation via the button prompts on edited/confirmed text,
-    skips prompts on pure machine or untouched legacy pairs, aborts if the manuscript
-    changes while the dialog is open, and real-editor edits that make paragraph counts
-    equal surface the ``counted`` notice once on translate."""
+    skips prompts on pure machine, aborts on edits during a modal decision and
+    refuses to replace unconfirmed text merely because the counts agree."""
     from PySide6.QtGui import QTextCursor
 
     from wuwaterm_client import manuscript
-    from wuwaterm_client.document import ownership as ow, protection as pr
+    from wuwaterm_client.document import ownership as ow
 
     src = "\n\n".join(CORES[:2])
     t0, t1 = "Alpha " * 160, "Beta " * 160
     tgt = f"{t0.strip()}\n\n{t1.strip()}"
-    doc = ow.mark(ow.plan(ow.Document.reopen(src, "", None)), 1)
-    for (sa, sb), (ta, tb) in zip(ow._paragraphs(src), ow._paragraphs(tgt)):
-        doc = ow.land(doc, 1, src, sa, sb, tgt[ta:tb])
+    doc = ow.Document.seed(src, tgt, [
+        dict(start=0, end=len(CORES[0]), left=0, right=len(t0.strip()), drafted=True),
+        dict(start=len(CORES[0]) + 2, end=len(src), left=len(t0.strip()) + 2, right=len(tgt), drafted=True),
+    ])
 
     view = make_view(Transport())
     view.show()
     try:
         wf = manuscript.empty_workfile()
         wf.update(source=doc.source, target=doc.target, direction="en")
-        view._replace_document(wf, None)
-        view._controller.edits.ownership = doc
+        view._replace_document(wf, None, doc)
 
         # Edit segment 0 through the real target editor; segment 1 stays pure machine.
         cur = view.target_edit.textCursor()
@@ -872,17 +904,12 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         assert asked == [1, 1] and len(launched) == 1
 
         # 4. Confirming segment 1 makes the same button click prompt and respect cancel.
-        p1 = view._current_pairs()[1]
-        view._controller.edits.ownership = pr.confirm_protection(
-            view._controller.edits.ownership,
-            True,
-            [(p1.target.core_start, p1.target.core_end, view._payload["source"][p1.source.core_start:p1.source.core_end])],
-            "en",
-        )
+        edits = view._controller.edits
+        assert edits.confirm(edits.active_memory_context(None, 1)[0], "en")
         view.translate_segment_button.click()
         assert asked == [1, 1, 1] and len(launched) == 1
 
-        # 5. Untouched paired old file (no state) launches without prompting.
+        # 5. A file without a confirmed link never authorises a replacement.
         wf_old = manuscript.empty_workfile()
         wf_old.update(source=src, target=tgt, direction="en")
         view._replace_document(wf_old, None)
@@ -892,10 +919,13 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         view.segment_list.setCurrentRow(0)
         view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
         view.translate_segment_button.click()
-        assert asked == [] and len(launched) == 1
+        assert not asked and not launched
+        assert view._controller.edits.record_alignment(view._controller.edits.ownership, "confirm")
+        view._refresh_segments()
+        view.translate_segment_button.click()
+        assert asked == [1] and not launched
 
-        # 6. Counts equal only after an insertion: pressing translate surfaces `counted` once,
-        #    and cancelling a retranslate preserves `counted`.
+        # 6. Equal counts after an insertion propose a check, not a replacement.
         def load_counted_doc() -> None:
             wf_cnt = manuscript.empty_workfile()
             wf_cnt.update(source="甲。\n\n乙。\n\n丙。", target="", direction="en")
@@ -911,24 +941,22 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         launched.clear()
         view._translate()
         assert not launched
-        assert "段落增删过后，两边段数才一样。" in view.status_label.text()
+        assert len(ow.plan(view._controller.edits.ownership).proposed) == 3
         view._translate()
-        assert "段落增删过后" not in view.status_label.text()
+        assert not launched and len(ow.plan(view._controller.edits.ownership).unresolved) == 1
 
         load_counted_doc()
         asked.clear()
         launched.clear()
         view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
         view._controller.translator.translate_range(0, 2)
-        assert asked == [0] and not launched
-        assert strings.MANUSCRIPT_RETRANSLATE_PROTECTED_CANCELLED in view.status_label.text()
-        assert "段落增删过后，两边段数才一样。" in view.status_label.text()
+        assert not asked and not launched
+        assert ow.plan(view._controller.edits.ownership).unresolved
 
         # 7. Failed single-segment retranslate -> confirm segment -> retry prompts, cancels, and clears cursor.
         wf_retry = manuscript.empty_workfile()
         wf_retry.update(source=doc.source, target=doc.target, direction="en")
-        view._replace_document(wf_retry, None)
-        view._controller.edits.ownership = doc
+        view._replace_document(wf_retry, None, doc)
         view._show_track(TRACK_SEGMENTS)
         view._refresh_segments()
         view.segment_list.setCurrentRow(1)
@@ -940,13 +968,8 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         failed_run = launched.pop()
         view._controller.translator.translation_stopped(failed_run, "failed", "boom")
         assert view._controller.translator.resumable() is failed_run
-        p1 = view._current_pairs()[1]
-        view._controller.edits.ownership = pr.confirm_protection(
-            view._controller.edits.ownership,
-            False,
-            [(p1.target.core_start, p1.target.core_end, view._payload["source"][p1.source.core_start:p1.source.core_end])],
-            "en",
-        )
+        edits = view._controller.edits
+        assert edits.confirm(edits.active_memory_context(None, 1)[0], "en")
         view._translate()
         assert asked == [1] and not launched
         assert view.status_label.text() == strings.MANUSCRIPT_RETRANSLATE_PROTECTED_CANCELLED
@@ -957,7 +980,7 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         wf_paste = manuscript.empty_workfile()
         wf_paste.update(source="甲。\n\n乙。", target="", direction="en")
         view._replace_document(wf_paste, None)
-        assert view._replace_side("target", "A.\n\nB.", pasted=True)
+        assert view._replace_side("target", "A.\n\nB.")
         asked.clear()
         launched.clear()
         view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
@@ -967,9 +990,9 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         view.source_edit.setTextCursor(scur)
         view._translate_range(False)
         view._translate_range(True)
-        assert asked == [0, 0] and not launched
+        assert asked == [0] and not launched
 
-        # 9. Repro B & undo after auto-align: failed selection/segment retranslate clears cursor on next press.
+        # 9. Undo after re-pairing: failed selection/segment retranslate clears cursor on next press.
         s_three = "\n\n".join(ch * 1200 + "。" for ch in "甲乙丙")
         t_three = "A.\n\nB.\n\nC."
         al_three = [
@@ -981,7 +1004,9 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
             wf_undo.update(source=s_three, target=t_three, direction="en", alignments=al_three)
             view._replace_document(wf_undo, None)
             view._update_controls()
-            view.auto_align_button.click()
+            edits = view._controller.edits
+            edits.record_alignment(edits.ownership, "align", (0, 1201), (0, 2))
+            view._confirm_retranslate_protected = lambda _n: True
             assert view._payload["alignments"] is None
             launched.clear()
             if mode == "selection":
@@ -1001,7 +1026,10 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
             assert view._controller.translator.resumable() is run
             assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RETRY
             view._undo_replace()
-            assert view._payload["alignments"] == al_three
+            rows = view._controller.edits.ownership.query("memory")
+            assert [(row["source"], row["target"]) for row in rows if row["trusted"]] == [
+                ([0, 2404], [0, 2]), ([2406, 3607], [4, 10])
+            ]
             launched.clear()
             view._translate()
             assert not launched
@@ -1304,19 +1332,38 @@ def test_a_growing_draft_stays_on_screen_until_the_reader_pages_away(qapp, keys_
         view.close()
 
 
-def test_a_crash_draft_does_not_call_newly_typed_text_translated(qapp, tmp_path) -> None:
+def divide_answer(view):
+    view._show_pairing()
+    picker = view.findChild(PairingDialog)
+    source = picker.lists[0]
+    source.setCurrentIndex(source.model().index(0))
+    split = next(b for b in picker.findChildren(QPushButton) if b.text().startswith("按段拆成"))
+    assert split.isVisible()
+    split.click()
+    picker.accept()
+
+
+@pytest.mark.parametrize("divided", [True, False])
+def test_a_crash_draft_does_not_call_newly_typed_text_translated(qapp, tmp_path, divided) -> None:
     source, target = "Alpha line one.\nBeta line two.\n", "甲一行。\n乙二行。\n"
     view = make_view(Transport(), source=source, target=target, alignments=[{
         "source": {"start": 0, "end": len(source) - 1, "text": source[:-1]},
         "target": {"start": 0, "end": len(target) - 1, "text": target[:-1]},
     }])
+    if divided:
+        divide_answer(view)
     cursor = view.source_edit.textCursor()
     cursor.setPosition(len("Alpha line one.\n"))
     cursor.insertText("Gamma brand new.\n")
     restored = restored_from_draft(view, Transport(), tmp_path)
     source = restored._payload["source"]
     waiting = untranslated_spans(restored._controller.edits.ownership)
-    assert [source[a:b] for a, b in waiting] == ["Gamma brand new."]
+    if divided:
+        assert [source[a:b] for a, b in waiting] == ["Gamma brand new."]
+    else:
+        assert not restored._controller.edits.ownership.planned.done
+        assert "Gamma brand new." in source[slice(*waiting[0])]
+    assert restored._payload["target"] == target
     view.close()
     restored.close()
 
@@ -1345,6 +1392,7 @@ async def translated_view(source: str) -> tuple[Transport, ManuscriptView]:
 def test_a_recovered_draft_translates_only_the_paragraph_whose_translation_was_deleted(qapp, tmp_path) -> None:
     async def scenario():
         _, view = await translated_view(THREE)
+        divide_answer(view)
         cursor = view.target_edit.textCursor()
         cursor.setPosition(view._payload["target"].index("乙段。"))
         cursor.setPosition(cursor.position() + len("乙段。"), QTextCursor.MoveMode.KeepAnchor)
@@ -1389,76 +1437,70 @@ def test_a_recovered_draft_knows_which_line_translates_which(qapp, tmp_path, rea
     asyncio.run(scenario())
 
 
-def test_which_paragraphs_a_translation_lacks_is_asked_before_anything_is_sent(qapp) -> None:
+@pytest.mark.parametrize("index,sent,target", [
+    (0, "乙段。\n\n丙段。", "Kept.\n\n[乙段。\n\n丙段。]"),
+    (2, "甲段。\n\n乙段。", "[甲段。\n\n乙段。]\n\nKept."),
+])
+def test_user_can_locate_an_import_before_resuming_only_the_remainder(qapp, index, sent, target):
     async def scenario():
         transport = Transport()
         view = make_view(transport, source=THREE, target="Kept.")
-        for last, sent, target in (
-            (True, "乙段。\n\n丙段。", "Kept.\n\n[乙段。\n\n丙段。]"),
-            (False, "甲段。\n\n乙段。", "[甲段。\n\n乙段。]\n\nKept."),
-        ):
-            transport.sent.clear()
-            view._ask_missing()
-            assert view.missing_banner.message_text == "原文第 1–3 段，译文只有 1 段。"
+        try:
+            view._translate()
+            qapp.processEvents()
+            picker = view.findChild(PairingDialog)
+            assert picker and picker.isVisible() and not transport.requests
+            for lane, i in zip(picker.lists, (index, 0)):
+                lane.setCurrentIndex(lane.model().index(i))
+            next(b for b in picker.findChildren(QPushButton) if b.text() == "配成一组").click()
+            picker.accept()
             assert not transport.requests
-            if not last:  # not the last ones: from which paragraph and how many are chosen apart
-                view.missing_banner.findChildren(QPushButton, "secondaryButton")[0].click()
-                assert not transport.requests
-                view.missing_banner.findChild(ChevronSpinBox).setValue(2)
-            view.missing_banner.findChild(QPushButton, "primaryButton").click()
-            await settle(view)
-            assert [item["text"] for item in transport.sent] == [sent]
-            assert view._payload["target"] == target and not view.missing_banner.is_showing()
-            view._undo_replace()  # the answer goes with what it translated
-            assert view._payload["target"] == "Kept."
-            transport.requests.clear()
-        # Pressing translate is not an answer, however often; the first button is.
-        for _ in range(2):
+            paired = view._controller.edits.ownership
+            assert len(plan(paired).done) == 1
             view._translate()
             await settle(view)
-            assert view.missing_banner.is_showing() and not transport.requests
-        view.missing_banner.findChild(QPushButton, "primaryButton").click()
-        await settle(view)
-        assert view._payload["target"] == "Kept.\n\n[乙段。\n\n丙段。]"
-        view.close()
+            assert [item["text"] for item in transport.sent] == [sent]
+            assert view._payload["target"] == target
+            view._undo_replace()
+            assert view._payload["target"] == "Kept."
+            assert plan(view._controller.edits.ownership).done == plan(paired).done
+            view._undo_replace()
+            assert plan(view._controller.edits.ownership).unresolved
+        finally:
+            await view._api_client.aclose()
+            view.close()
 
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("leave, asks_again", [
-    (lambda view: view.new_document(), True), (lambda view: view.cancel_background_work(), False),
-], ids=["new", "closed"])
-def test_a_question_goes_with_the_manuscript_it_is_about(qapp, leave, asks_again) -> None:
-    async def scenario():
-        view = make_view(Transport(), source=THREE, target="Kept.")
-        view._ask_missing()
-        view._missing_timer.start()
-        leave(view)
-        assert not view.missing_banner.is_showing() and view._asked_of is None
-        assert view._missing_timer.isActive() is asks_again  # of what is open now, if anything is
-        assert ownership._pressed is None or ownership._pressed[0] is view._controller.edits.ownership
-        view.close()
-
-    asyncio.run(scenario())
+@pytest.mark.parametrize("leave", [lambda view: view.new_document(), lambda view: view.cancel_background_work()],
+                         ids=["new", "closed"])
+def test_pairing_picker_leaves_with_the_manuscript(qapp, leave):
+    view = make_view(Transport(), source=THREE, target="Kept.")
+    view._show_pairing()
+    picker = view.findChild(PairingDialog)
+    assert picker and picker.isVisible()
+    leave(view)
+    assert not picker.isVisible()
+    view.close()
 
 
 def test_a_translation_stopped_by_closing_asks_nothing_afterwards(qapp) -> None:
     async def scenario():
         view = make_view(Transport(), source=THREE)
-        view._missing_timer.setInterval(0)
         view._translate()
         await asyncio.sleep(0)
         view.cancel_background_work()
         for _ in range(20):
             await asyncio.sleep(0.001)
             qapp.processEvents()
-        assert view._asked_of is None
+        assert view.findChild(PairingDialog) is None
         view.close()
 
     asyncio.run(scenario())
 
 
-def test_a_pasted_source_translates_the_changed_line_again_and_the_added_one(qapp) -> None:
+def test_a_pasted_whole_source_does_not_inherit_pairs_until_confirmed(qapp) -> None:
     async def scenario():
         transport, view = await translated_view(THREE)
         before = len(transport.sent)
@@ -1466,9 +1508,15 @@ def test_a_pasted_source_translates_the_changed_line_again_and_the_added_one(qap
         view.paste_as("source")
         view._translate()
         await settle(view)
-        assert [item["text"] for item in transport.sent[before:]] == ["改过的段。", "丁段。"]
-        assert "[改过的段。]" in view._payload["target"] and "[乙段。]" not in view._payload["target"]
-        assert "原文" not in view.status_label.text()  # it was translated again: nothing left to say
+        assert not transport.sent[before:]
+        picker = view.findChild(PairingDialog)
+        assert picker.isVisible() and len(picker.lanes[0]) == 4
+        assert not view._controller.edits.ownership.planned.done
+        assert "乙段。" in view._payload["target"]
+        picker.reject()
+        view._undo_replace()
+        assert view._payload["source"] == THREE
+        assert len(view._controller.edits.ownership.planned.done) == 1
         view.close()
 
     asyncio.run(scenario())
@@ -1477,6 +1525,7 @@ def test_a_pasted_source_translates_the_changed_line_again_and_the_added_one(qap
 def test_nothing_is_said_of_a_rewritten_line_once_its_selection_is_translated_again(qapp) -> None:
     async def scenario():
         _, view = await translated_view(THREE)
+        divide_answer(view)
         cursor = view.target_edit.textCursor()
         cursor.setPosition(view._payload["target"].index("乙段。") + len("乙段。"))
         cursor.insertText(" mine")  # a person's translation: only the notice may answer
@@ -1485,7 +1534,9 @@ def test_nothing_is_said_of_a_rewritten_line_once_its_selection_is_translated_ag
         cursor.insertText("改")
         view._translate()
         await settle(view)
-        assert "原文已改写" in view.status_label.text()
+        picker = next(d for d in view.findChildren(PairingDialog) if d.isVisible())
+        assert picker.lanes[0][1]["kind"] == "changed"
+        picker.reject()
         cursor = view.source_edit.textCursor()
         cursor.setPosition(view._payload["source"].index("乙改段"))
         cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
@@ -1502,7 +1553,25 @@ def test_nothing_is_said_of_a_rewritten_line_once_its_selection_is_translated_ag
     asyncio.run(scenario())
 
 
-def test_typing_where_a_unit_is_about_to_be_written_keeps_the_rest_of_its_answer(qapp) -> None:
+async def pair_first_and_continue(view, transport):
+    assert view._payload["target"] == "mine"
+    assert view._controller.edits.ownership.planned.unresolved
+    assert len(transport.sent) == 1
+    assert view.translate_button.text() == "核对对应"
+    assert view.status_label.text() == strings.MANUSCRIPT_REVIEW_PAIRING
+    view._translate()
+    picker = view.findChild(PairingDialog)
+    for lane in picker.lists:
+        lane.setCurrentIndex(lane.model().index(0))
+    picker.choose("align")
+    picker.accept()
+    assert len(transport.sent) == 1
+    view._translate()
+    await settle(view)
+    return [item["text"] for item in transport.sent[1:]]
+
+
+def test_typing_during_a_grouped_reply_requires_pairing_before_resuming(qapp) -> None:
     async def scenario():
         gate = asyncio.Event()
         transport = Transport(gate={1: gate})
@@ -1512,16 +1581,14 @@ def test_typing_where_a_unit_is_about_to_be_written_keeps_the_rest_of_its_answer
         QTest.keyClicks(view.target_edit, "mine")
         gate.set()
         await settle(view)
-        target = view._payload["target"]
-        assert "mine" in target and "乙段。" in target and "丙段。" in target and "甲段。" not in target
-        assert len(transport.sent) == 1 and view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
-        assert "按你写的译文处理" in view.status_label.text()
+        assert await pair_first_and_continue(view, transport) == ["乙段。\n\n丙段。"]
+        assert view._payload["target"] == "mine\n\n[乙段。\n\n丙段。]"
         view.close()
 
     asyncio.run(scenario())
 
 
-def test_a_unit_typed_over_while_on_its_way_does_not_stop_the_run(qapp) -> None:
+def test_unassigned_target_during_translation_keeps_the_other_sources_available(qapp) -> None:
     async def scenario():
         gate = asyncio.Event()
         transport = Transport(gate={1: gate}, answers={1: "one\ntwo"})  # a line more than the source has
@@ -1531,6 +1598,7 @@ def test_a_unit_typed_over_while_on_its_way_does_not_stop_the_run(qapp) -> None:
         QTest.keyClicks(view.target_edit, "mine")  # all of the first unit
         gate.set()
         await settle(view)
+        assert await pair_first_and_continue(view, transport) == CORES[1:]
         target = view._payload["target"]
         assert target.startswith("mine") and "two" not in target
         assert [f"[{core}]" in target for core in CORES] == [False, True, True, True]
@@ -1550,7 +1618,8 @@ def test_a_paragraph_left_by_typing_keeps_its_indentation(qapp) -> None:
         QTest.keyClicks(view.target_edit, "mine")
         gate.set()
         await settle(view)
-        assert view._payload["target"] == "mine\n\n\u3000\u3000乙二。]"
+        assert await pair_first_and_continue(view, transport) == ["乙二。"]
+        assert view._payload["target"] == "mine\n\n\u3000\u3000[乙二。]"
         view.close()
 
     asyncio.run(scenario())
@@ -1587,14 +1656,10 @@ def test_scrolling_a_half_translated_manuscript_keeps_the_two_sides_on_the_same_
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("derived, terms", [(300, 360), (360, 300)])
-def test_one_edit_scans_the_terms_once(qapp, monkeypatch, derived, terms) -> None:
+def test_one_edit_scans_the_terms_once(qapp, monkeypatch, tmp_path) -> None:
     async def scenario():
         _, view = await translated_view("Alpha one.\nBeta one.")
         QTest.qWait(700)  # past what the translation itself left to do
-        # Windows may fire two timers of one length in either order.
-        view._derived_timer.setInterval(derived)
-        view._my_terms_timer.setInterval(terms)
         scans, scan = [], consistency_lqa.scan_consistency_lqa
         monkeypatch.setattr(consistency_lqa, "scan_consistency_lqa",
                             lambda *args, **kwargs: scans.append(1) or scan(*args, **kwargs))
@@ -1606,6 +1671,15 @@ def test_one_edit_scans_the_terms_once(qapp, monkeypatch, derived, terms) -> Non
             step()
             QTest.qWait(700)
             assert len(scans) == 1
+
+        # Reopening before a scheduled refresh must not scan the new file twice.
+        view._path = tmp_path / "review.json"
+        assert view.save_document()
+        view._derived_timer.start()
+        scans.clear()
+        assert view.open_path(view._path)
+        QTest.qWait(700)
+        assert len(scans) == 1
         view.close()
 
     asyncio.run(scenario())
@@ -2014,17 +2088,15 @@ def test_source_edits_and_undo_while_translating_keep_unchanged_and_protect_huma
     asyncio.run(scenario())
 
 
-def test_pasted_short_translation_during_run_stops_to_ask_while_typed_pairs(qapp) -> None:
-    """#804: typing paragraph by paragraph answers the first waiting paragraphs
-    without asking, whereas pasting a short translation during an active run
-    stops the run to ask instead of silently misaligning."""
+def test_partial_target_requires_confirmation_whether_typed_or_pasted(qapp):
     async def scenario():
-        # 1. Typed one paragraph by hand before translating -> pairs with para 1 without asking.
         transport = Transport()
         view = make_view(transport, source=THREE)
         try:
             QTest.keyClicks(view.target_edit, "Typed first.")
-            assert view._controller.translator.question() is None
+            assert view._controller.edits.ownership.needs_pairing
+            edits = view._controller.edits
+            edits.record_alignment(edits.ownership, "align", (0, 3), (0, len("Typed first.")))
             view._translate()
             await settle(view)
             assert [item["text"] for item in transport.sent] == ["乙段。\n\n丙段。"]
@@ -2045,7 +2117,7 @@ def test_pasted_short_translation_during_run_stops_to_ask_while_typed_pairs(qapp
             gate.set()
             await settle(view_p)
             assert view_p._payload["target"] == "Pasted one."
-            assert view_p._controller.translator.question() is not None
+            assert view_p._controller.edits.ownership.needs_pairing
         finally:
             await view_p._api_client.aclose()
             view_p.close()

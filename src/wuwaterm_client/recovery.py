@@ -11,10 +11,7 @@ window that is gone. A window that restores one takes over its file and lock.
 
 The workfile inside is in a format without translation state, so that an older
 version can still restore the texts. Beside it the envelope carries
-``translation_state`` (``document/state.py``), ``alignments`` when the workfile
-may not hold the session's own, and the session list of alignments edits
-invalidated (``alignment_invalidations``). All are session state, never part of
-the manuscript.
+`translation_state` for clients that understand stable translation units.
 """
 
 from __future__ import annotations
@@ -33,7 +30,6 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from wuwaterm_client import config, gc_pause, manuscript
-from wuwaterm_client.document_edits import MAX_SESSION_INVALIDATIONS, valid_invalidation
 
 RECOVERY_FORMAT = "wuwaterm-recovery-v1"
 RECOVERY_DIR_NAME = "recovery"
@@ -97,8 +93,6 @@ def _write_envelope(handle: Any, envelope: Mapping[str, Any]) -> None:
                         continue
                 handle.write(_dump_compact(tval).encode("utf-8"))
             handle.write(b"}")
-        elif key == "alignments" and isinstance(value, Sequence) and len(value) > _ITEM_LIST_CHUNK:
-            _write_json_list(handle, value, _ITEM_LIST_CHUNK)
         else:
             handle.write(_dump_compact(value).encode("utf-8"))
     handle.write(b"}\n")
@@ -112,11 +106,7 @@ class RecoveryState:
     source_path: str | None = None
     dropped_conflicting_choices: int = 0
     error: str | None = None
-    alignment_invalidations: tuple[dict[str, Any], ...] = ()
     translation_state: Any = None
-    # The session's alignments when the workfile leaves them out: only true
-    # beside a translation state that can be read.
-    alignments: list[dict[str, Any]] | None = None
 
 
 def default_recovery_path(base_dir: Path | None = None) -> Path:
@@ -265,13 +255,9 @@ def save_recovery(
     payload: Mapping[str, Any],
     *,
     source_path: Path | str | None = None,
-    alignment_invalidations: Sequence[Mapping[str, Any]] = (),
-    alignments: list[dict[str, Any]] | None = None,
     translation_state: Mapping[str, Any] | None = None,
 ) -> None:
-    """Atomically write ``payload`` (serialized as v1-v7 workfile) to ``path``,
-    with the session state beside it: ``alignments`` are the session's own,
-    which ``payload`` may leave out."""
+    """Write the compatibility workfile and exact unit snapshot atomically."""
     dropped_conflicts = 0
     try:
         workfile_json = manuscript.serialize_workfile(payload)
@@ -287,11 +273,6 @@ def save_recovery(
         "dropped_conflicting_choices": dropped_conflicts,
         "workfile_json": workfile_json,
     }
-    invalidations = [dict(item) for item in alignment_invalidations if valid_invalidation(item)]
-    if invalidations:
-        envelope["alignment_invalidations"] = invalidations[-MAX_SESSION_INVALIDATIONS:]
-    if alignments is not None and alignments != payload.get("alignments"):
-        envelope["alignments"] = alignments
     if translation_state is not None:
         envelope["translation_state"] = translation_state
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -324,9 +305,6 @@ def load_recovery(path: Path) -> RecoveryState:
         if not isinstance(workfile_json, str):
             return RecoveryState(status="corrupt", error="missing workfile payload")
         payload = manuscript.parse_workfile(workfile_json)
-        held = data.get("alignments")
-        if held is not None and not manuscript.valid_alignments(held, payload["source"], payload["target"]):
-            held = None
         saved_at = data.get("saved_at")
         source_path = data.get("source_path")
         dropped_raw = data.get("dropped_conflicting_choices", 0)
@@ -335,19 +313,13 @@ def load_recovery(path: Path) -> RecoveryState:
             if isinstance(dropped_raw, int) and not isinstance(dropped_raw, bool) and dropped_raw >= 0
             else 0
         )
-        listed = data.get("alignment_invalidations", [])
-        invalidations = tuple(
-            item for item in (listed if isinstance(listed, list) else []) if valid_invalidation(item)
-        )[-MAX_SESSION_INVALIDATIONS:]
         return RecoveryState(
             status="valid",
             payload=payload,
             saved_at=saved_at if isinstance(saved_at, str) else None,
             source_path=source_path if isinstance(source_path, str) else None,
             dropped_conflicting_choices=dropped,
-            alignment_invalidations=invalidations,
             translation_state=data.get("translation_state"),
-            alignments=held,
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, manuscript.WorkfileError, ValueError, TypeError) as exc:
         return RecoveryState(status="corrupt", error=str(exc))

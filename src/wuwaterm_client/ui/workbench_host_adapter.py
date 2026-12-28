@@ -18,7 +18,6 @@ from .. import strings
 from ..api import DictionaryIdentityResult
 from ..document.ownership import Document
 from ..document_controller import WorkbenchHost
-from ..document_edits import AlignmentRemap
 
 if TYPE_CHECKING:  # the view imports this module, so only the annotation needs it
     from .manuscript_view import ManuscriptView
@@ -43,9 +42,6 @@ class _WorkbenchHostAdapter(WorkbenchHost):
 
     def refresh_semantic(self) -> None:
         self._view._refresh_semantic()
-
-    def refresh_segments(self) -> None:
-        self._view._refresh_segments()
 
     def refresh_segments_if_shown(self) -> None:
         if self._view._showing_segments():
@@ -99,16 +95,12 @@ class _WorkbenchHostAdapter(WorkbenchHost):
     def report_translation_complete(self, mismatched: int, note: str = "") -> None:
         view = self._view
         view.preview.display(None)
-        view._mismatch_prompt_active = bool(mismatched)
         view.status_label.setText((strings.MANUSCRIPT_TRANSLATED_MISMATCH.format(count=mismatched) if mismatched
                                    else strings.MANUSCRIPT_TRANSLATED) + note)
         view._update_controls()
 
     def render_structure(self) -> None:
         self._view._render_structure()
-
-    def trust_review_snapshot(self, snapshot: dict) -> None:
-        self._view._session_snapshots.append(snapshot)
 
     def precedents_selected(self) -> bool:
         return self._view.precedents_check.isChecked()
@@ -153,14 +145,13 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         document: Document,
         edits: list[tuple[Any, ...]],
         *,
-        remap: AlignmentRemap,
         join: int | None = None,
     ) -> bool:
         view = self._view
         if document.source != view._payload["source"] or not view.target_edit.can_display(document.target):
             view.preview.display(None)
             return False
-        view._apply_target(document, edits, remap, join=join)
+        view._apply_target(document, edits, join=join)
         view._save_recovery_snapshot()
         return True
 

@@ -870,6 +870,7 @@ class PromptReferenceRecord:
     source_text: str
     target_text: str
     document_revision: int | None = None
+    receipt: str | None = None
 
     def is_stale(
         self,

@@ -657,7 +657,6 @@ class ConsistencyLqaCard(QFrame):
         self.review_changed_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.review_changed_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         self.review_changed_button.setEnabled(False)
-        self.review_changed_button.clicked.connect(self._on_review_changed_clicked)
         review_changed_row.addWidget(self.review_changed_button)
         review_changed_row.addStretch(1)
         self.review_changed_host.hide()
@@ -822,8 +821,6 @@ class ConsistencyLqaCard(QFrame):
         self._on_preview_recheck: Callable[[], None] | None = None
         self._on_preview_cancel: Callable[[], None] | None = None
         self._on_preview_goto_official: Callable[[], None] | None = None
-        self._on_review_changed: Callable[[], None] | None = None
-        self._review_changed_count: int = 0
         self._has_scan_content: bool = False
 
         self.hide()
@@ -892,7 +889,7 @@ class ConsistencyLqaCard(QFrame):
         visible = (
             self._has_scan_content
             or self.active_preview is not None
-            or self._review_changed_count > 0
+            or not self.review_changed_host.isHidden()
         )
         self.setVisible(visible)
 
@@ -900,35 +897,28 @@ class ConsistencyLqaCard(QFrame):
         self,
         count: int,
         *,
-        enabled: bool,
-        on_click: Callable[[], None] | None,
+        enabled: bool = False,
         tooltip: str = "",
         whole_document: bool = False,
     ) -> None:
-        self._review_changed_count = max(0, int(count))
-        self._on_review_changed = on_click
-        if self._review_changed_count > 0:
+        if count > 0:
             self.review_changed_button.setText(
                 strings.MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE
                 if whole_document
-                else strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED.format(n=self._review_changed_count)
+                else strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED.format(n=count)
             )
             default_tooltip = (
                 strings.MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE_TOOLTIP
                 if whole_document
-                else strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_TOOLTIP.format(n=self._review_changed_count)
+                else strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED_TOOLTIP.format(n=count)
             )
             self.review_changed_button.setToolTip(tooltip or default_tooltip)
-            self.review_changed_button.setEnabled(enabled and on_click is not None)
+            self.review_changed_button.setEnabled(enabled)
             self.review_changed_host.show()
         else:
             self.review_changed_button.setEnabled(False)
             self.review_changed_host.hide()
         self._sync_visibility()
-
-    def _on_review_changed_clicked(self) -> None:
-        if self._on_review_changed is not None:
-            self._on_review_changed()
 
     _PREVIEW_BATCH_SIZE = 40
 

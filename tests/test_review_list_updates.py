@@ -285,7 +285,7 @@ def test_add_remove_findings_touches_only_the_rows_it_changed(qapp) -> None:
     try:
         view._controller.reviews.capabilities = frozenset()
         view._term_basis = basis
-        view._set_payload(payload)
+        view._replace_document(payload)
         view._records()
         view._show_track(0)
         index = view.term_filter_combo.findData("all")
@@ -360,7 +360,7 @@ def test_a_segment_status_is_rebuilt_when_a_counter_it_is_keyed_on_moves(qapp) -
         # Before the session's first check: records read as saved, so it is a
         # recorded failure that decides this pair's status.
         view._term_basis = None
-        view._set_payload(payload)
+        view._replace_document(payload)
         pairs = view._current_pairs()
         key = view._segment_key(pairs[0])
 

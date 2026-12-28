@@ -15,7 +15,6 @@ from .. import segment_records as sr
 from .. import semantic, strings, structure
 from .. import semantic_session as sessions
 from .. import targeted_review as tr
-from ..document.alignment_state import AlignmentState
 from ..document.edit_store import DocumentEditStore
 from ..document_edits import (
     REASON_FULL,
@@ -27,8 +26,6 @@ from ..document_edits import (
     CommandOutcome,
     copy_payload,
     normalize_semantic,
-    remap_for_free_edit,
-    remap_splice,
 )
 from ..errors import (
     ERROR_CANCELLED,
@@ -55,7 +52,6 @@ from ..manuscript import (
 )
 from ..segmentation import STATUS_NEEDS_MANUAL_SPLIT, STATUS_READY
 
-DOCUMENT_REVIEW_LIMIT = 2000
 QUOTA_CODES = frozenset({ERROR_RATE_LIMITED, ERROR_LLM_BUDGET_EXHAUSTED})
 FATAL_CODES = frozenset({
     ERROR_UNAUTHORIZED,
@@ -169,14 +165,12 @@ class ReviewCoordinator:
         get_api_client: Callable[[], Any],
         host: Any,
         edits: DocumentEditStore,
-        alignment: AlignmentState,
         session: sessions.Session,
         record_live_review_dictionary: Callable[[Mapping[str, Any] | None], None],
     ) -> None:
         self._get_api_client = get_api_client
         self.host = host
         self._edits = edits
-        self._alignment = alignment
         self.session = session
         self._record_live_review_dictionary = record_live_review_dictionary
 
@@ -247,12 +241,12 @@ class ReviewCoordinator:
     def target_info_for(self, pair: Any) -> tr.TargetedReviewTarget | None:
         if not self.target_selection:
             return None
-        return self.target_selection.get(self._alignment.segment_key(pair, self._edits.payload))
+        return self.target_selection.get(self._edits.segment_key(pair))
 
     def segment_target_skipped(self, pair: Any) -> bool:
         if not self.targeted_checked_keys:
             return False
-        key = self._alignment.segment_key(pair, self._edits.payload)
+        key = self._edits.segment_key(pair)
         return key in self.targeted_checked_keys and key not in self.target_selection
 
     def segment_review_status(self, pair: Any, term: str, failure: str | None) -> str:
@@ -286,20 +280,13 @@ class ReviewCoordinator:
             if text is not None:
                 self.known_texts.setdefault(sessions.revision(text), text)
 
-    def reset_term_session(self) -> None:
+    def reset_session(self) -> None:
+        """Discard results for an outgoing document or service before rendering the new one."""
+        self.clear_semantic()
         self.term_basis = None
         self._edits.reset_session_tracking()
-        self._alignment.invalidate()
         self.cancel_structure_check()
         self.structure = structure.State()
-        self.cancel_repair_preview()
-        self.target_selection.clear()
-        self.targeted_checked_keys.clear()
-        self.targeted_state_version += 1
-        self.repair_previews.clear()
-        self.repair_preview_errors.clear()
-        self.scoped_pair_indices = None
-        self.report_scope_indices = None
 
     def issue_state(self, issue: sessions.LiveIssue) -> str:
         payload = self._edits.payload
@@ -336,7 +323,7 @@ class ReviewCoordinator:
         source, target, direction = payload["source"], payload["target"], payload["direction"]
         if direction not in tr.DIRECTIONS or not sessions.span_live(span, target):
             return None
-        pairs = self._alignment.current_pairs(payload)
+        pairs = self._edits.current_pairs()
         chosen_pair = None
         if 0 <= issue.segment_index < len(pairs):
             cand = pairs[issue.segment_index]
@@ -550,20 +537,8 @@ class ReviewCoordinator:
         decisions = sessions.with_decision(self._edits.decisions(), issue, record)
         value = self._edits.draft_snapshot()
         value["semantic_decisions"] = decisions
-        remap = None
         if target is not None:
-            before_target = value["target"]
-            value["target"] = target
-            if replaced is not None:
-                remap = remap_splice(
-                    value["alignments"], "target", value["source"], target,
-                    replaced["start"], replaced["end"], len(applied_text or ""),
-                )
-            else:
-                remap = remap_for_free_edit(
-                    value["alignments"], "target", value["source"], before_target, value["source"], target
-                )
-            value["alignments"] = remap.alignments
+            value.update(target=target, alignments=None)
         candidate = copy_payload(self._edits.payload)
         candidate.update(copy_payload(value))
         candidate.setdefault("semantic_history", [])
@@ -577,7 +552,7 @@ class ReviewCoordinator:
         return CommandOutcome(
             True,
             edit=self._edits.apply_edit(
-                value, edits=edits, exempt=issue, remap=remap, preserve_origin=decision == "accepted"
+                value, edits=edits, exempt=issue
             ),
         )
 
@@ -653,49 +628,34 @@ class ReviewCoordinator:
             task.cancel()
 
     def start_review(self) -> None:
-        self.cancel_pending()
-        self.stop_semantic()
-        self.scoped_pair_indices = None
-        self.report_scope_indices = None
-        generation = self.generation
-        payload = self._edits.payload
-        source, target, direction = payload["source"], payload["target"], payload["direction"]
-        alignments = copy.deepcopy(payload["alignments"])
-        self.host.clear_report()
-        self.segment_failures.clear()
-        self.segment_failures_version += 1
-        self.semantic_state = "none"
-        self.set_review_state("reviewing")
-        self.task = asyncio.ensure_future(self.run_review(generation, source, target, direction, alignments))
-        self.task.add_done_callback(lambda task: self.task_finished(task, generation))
-        self.host.update_controls()
+        self._start_review(None)
 
     def start_scoped_review(self, pair_indices: Collection[int]) -> bool:
-        """Explicitly re-review only the mapped review pair indices (never auto-triggered)."""
-        payload = self._edits.payload
-        pairs = self._alignment.current_pairs(payload)
+        """Explicitly re-review only the mapped review pair indices."""
         wanted = {int(i) for i in pair_indices if not isinstance(i, bool)}
-        valid = frozenset(
-            pair.index for pair in pairs if pair.status == STATUS_READY and pair.index in wanted
-        )
+        valid = frozenset(p.index for p in self._edits.current_pairs() if p.status == STATUS_READY and p.index in wanted)
         if not valid:
             return False
+        self._start_review(valid)
+        return True
+
+    def _start_review(self, scope: frozenset[int] | None) -> None:
         self.cancel_pending()
         self.stop_semantic()
-        self.scoped_pair_indices = valid
-        self.report_scope_indices = valid
+        self.scoped_pair_indices = scope
+        self.report_scope_indices = scope
         generation = self.generation
-        source, target, direction = payload["source"], payload["target"], payload["direction"]
-        alignments = copy.deepcopy(payload["alignments"])
+        payload = self._edits.review_payload()
         self.host.clear_report()
         self.segment_failures.clear()
         self.segment_failures_version += 1
         self.semantic_state = "none"
         self.set_review_state("reviewing")
-        self.task = asyncio.ensure_future(self.run_review(generation, source, target, direction, alignments))
+        self.task = asyncio.ensure_future(self.run_review(
+            generation, payload["source"], payload["target"], payload["direction"], payload["alignments"],
+        ))
         self.task.add_done_callback(lambda task: self.task_finished(task, generation))
         self.host.update_controls()
-        return True
 
     async def run_review(
         self,
@@ -720,8 +680,8 @@ class ReviewCoordinator:
         if generation != self.generation:
             return
         self.capabilities = capabilities
-        document = len(source) <= DOCUMENT_REVIEW_LIMIT and len(target) <= DOCUMENT_REVIEW_LIMIT
-        pairs = self._alignment.current_pairs(self._edits.payload)
+        document = not self._edits.long_now()
+        pairs = self._edits.current_pairs()
         scoped_document_subset = (
             document
             and self.scoped_pair_indices is not None
@@ -766,7 +726,7 @@ class ReviewCoordinator:
         if not scoped:
             return False
         payload = self._edits.payload
-        all_pairs = self._alignment.current_pairs(payload)
+        all_pairs = self._edits.current_pairs()
         pairs = [
             pair
             for pair in all_pairs
@@ -904,7 +864,6 @@ class ReviewCoordinator:
             return False
         self._edits.payload = candidate
         self._edits.trusted_snapshots.append(copy.deepcopy(snapshot))
-        self.host.trust_review_snapshot(snapshot)
         self._edits.document_revision += 1
         self.set_review_state("current", request_id=report["request_id"])
         self.host.show_term_report(report)
@@ -927,12 +886,12 @@ class ReviewCoordinator:
 
     def structure_plan(self) -> tuple[list[Any], list[dict[str, Any]], list[str]]:
         payload = self._edits.payload
-        return structure.plan(self._alignment.current_pairs(payload), payload["source"], payload["target"])
+        return structure.plan(self._edits.current_pairs(), payload["source"], payload["target"])
 
     def visible_issues(self) -> tuple[list[sessions.LiveIssue], int]:
         """Only a structure result for the current pair can cover an open issue."""
         issues = self.session.issues()
-        pairs = self._alignment.cached_pairs(self._edits.payload)
+        pairs = self._edits.cached_pairs()
         if not issues or not pairs or not self.structure.results:
             return list(issues), 0
         views = self.structure_views(pairs)
@@ -948,7 +907,7 @@ class ReviewCoordinator:
 
     def structure_views(self, pairs: Sequence[Any] | None = None) -> list[structure.View]:
         payload = self._edits.payload
-        resolved = self._alignment.current_pairs(payload) if pairs is None else pairs
+        resolved = self._edits.current_pairs() if pairs is None else pairs
         return structure.views(resolved, payload["source"], payload["target"], self.structure)
 
     def cancel_structure_check(self) -> None:
@@ -990,15 +949,8 @@ class ReviewCoordinator:
         self.host.render_structure()
         return True
 
-    def _structure_snapshot(self) -> tuple[str, str, str, str, int]:
-        payload = self._edits.payload
-        return (
-            payload["source"],
-            payload["target"],
-            payload["direction"],
-            repr(payload["alignments"]),
-            self._edits.document_revision,
-        )
+    def _structure_snapshot(self):
+        return self._edits.ownership, self._edits.document_revision
 
     async def run_structure_check(self, generation: int) -> None:
         status_note: str | None = None
@@ -1054,7 +1006,7 @@ class ReviewCoordinator:
                 self._structure_progress_status = None
                 self.host.render_structure()
                 if status_note is not None:
-                    pairs = self._alignment.current_pairs(self._edits.payload)
+                    pairs = self._edits.current_pairs()
                     mismatched = sum(1 for p in pairs if p.status == STATUS_NEEDS_MANUAL_SPLIT)
                     if mismatched > 0:
                         status_note += strings.MANUSCRIPT_TRANSLATE_TM_MISMATCH_NOTE.format(count=mismatched)
@@ -1102,8 +1054,6 @@ class ReviewCoordinator:
         self.repair_preview_errors.clear()
         self.scoped_pair_indices = None
         self.report_scope_indices = None
-        self.host.refresh_semantic()
-        self.host.refresh_segments()
 
     def semantic_finished(self, task: asyncio.Task, generation: int) -> None:
         if generation != self.semantic_generation:
@@ -1119,15 +1069,18 @@ class ReviewCoordinator:
         self.host.refresh_segments_if_shown()
         self.host.update_controls()
 
+    def record_view(self, record: Mapping) -> sr.RecordView:
+        return self.record_views.get(record, self._edits.review_payload(), self.term_basis, self.review_features())
+
     def next_review(self, attempted: set[Any]) -> sr.NextReview | None:
-        payload = self._edits.payload
-        pairs = self._alignment.current_pairs(payload)
+        pairs = self._edits.current_pairs()
         terms = self.term_mode == "segments" and self._edits.records(self.term_basis) is not None
+        payload = self._edits.review_payload()
         effective_attempted: set[Any] = set(attempted)
         if self.scoped_pair_indices is not None:
             for pair in pairs:
                 if pair.index not in self.scoped_pair_indices:
-                    effective_attempted.add(self._alignment.segment_key(pair, payload))
+                    effective_attempted.add(self._edits.segment_key(pair))
         if not self.targeted_checked_keys:
             return sr.next_review(
                 payload,
@@ -1143,7 +1096,7 @@ class ReviewCoordinator:
         source, target = payload["source"], payload["target"]
         features = self.review_features()
         semantic_basis = self.basis()
-        skip = {i for i, pair in enumerate(pairs) if self._alignment.segment_key(pair, payload) in effective_attempted}
+        skip = {i for i, pair in enumerate(pairs) if self._edits.segment_key(pair) in effective_attempted}
         plan = (
             sr.term_plan(payload, pairs, self.term_basis, skip, self.record_views, features)
             if terms
@@ -1154,14 +1107,14 @@ class ReviewCoordinator:
         def _needs_semantic(pair: Any) -> bool:
             if pair.status != STATUS_READY or not semantic_basis.needs(self.session.result_for(pair, source, target)):
                 return False
-            key = self._alignment.segment_key(pair, payload)
+            key = self._edits.segment_key(pair)
             return key not in self.targeted_checked_keys or key in self.target_selection
 
         semantic_candidates: list[tuple[int, int]] = []
         for idx, pair in enumerate(pairs):
             if idx in skip or not _needs_semantic(pair):
                 continue
-            key = self._alignment.segment_key(pair, payload)
+            key = self._edits.segment_key(pair)
             target_info = self.target_selection.get(key)
             semantic_candidates.append((target_info.priority if target_info is not None else 999, idx))
         if semantic_candidates:
@@ -1181,16 +1134,16 @@ class ReviewCoordinator:
         payload = self._edits.payload
         source, target = payload["source"], payload["target"]
         return next(
-            (p for p in self._alignment.current_pairs(payload) if p.status == STATUS_READY and result.matches(p, source, target)),
+            (p for p in self._edits.current_pairs() if p.status == STATUS_READY and result.matches(p, source, target)),
             None,
         )
 
     def rebuild_plan(self) -> None:
         payload = self._edits.payload
         source, target = payload["source"], payload["target"]
-        pairs = self._alignment.current_pairs(payload)
+        pairs = self._edits.current_pairs()
         self.session.rebuild(pairs, source, target, self.basis())
-        keys = {self._alignment.segment_key(p, payload) for p in pairs if p.status == STATUS_READY}
+        keys = {self._edits.segment_key(p) for p in pairs if p.status == STATUS_READY}
         self.segment_failures = {k: v for k, v in self.segment_failures.items() if k in keys}
         self.segment_failures_version += 1
         self.segment_notes = {k: v for k, v in self.segment_notes.items() if k in keys}
@@ -1200,7 +1153,7 @@ class ReviewCoordinator:
 
     async def check_term(self, index: int, generation: int) -> ClientError | str | None:
         features = self.review_features()
-        request = sr.plan_request(self._edits.payload, index, self.term_basis, features=features)
+        request = sr.plan_request(self._edits.review_payload(), index, self.term_basis, features=features)
         fell_back = False
 
         def still_there() -> bool:
@@ -1236,14 +1189,14 @@ class ReviewCoordinator:
                     if not still_there():
                         return "changed"
                     request = sr.plan_request(
-                        self._edits.payload, index, self.term_basis, allow_resolutions=False, features=features
+                        self._edits.review_payload(), index, self.term_basis, allow_resolutions=False, features=features
                     )
                     continue
                 return exc
             if generation != self.semantic_generation:
                 return "changed"
             self._record_live_review_dictionary(report.get("dictionary") if isinstance(report, Mapping) else None)
-            applied = sr.apply_response(self._edits.payload, request, report, self.term_basis)
+            applied = sr.apply_response(self._edits.review_payload(), request, report, self.term_basis)
             self.term_basis = applied.basis
             self._edits.put_parts(applied.parts)
             self._edits.document_revision += 1
@@ -1253,7 +1206,7 @@ class ReviewCoordinator:
                 return "not_storable"
             if not applied.again:
                 return None
-            request = sr.plan_request(self._edits.payload, index, self.term_basis, features=features)
+            request = sr.plan_request(self._edits.review_payload(), index, self.term_basis, features=features)
         return None
 
     async def _select_review_targets(self, generation: int) -> ClientError | None:
@@ -1266,7 +1219,7 @@ class ReviewCoordinator:
         source, target, direction = payload["source"], payload["target"], payload["direction"]
         if direction not in tr.DIRECTIONS:
             return None
-        pairs = self._alignment.current_pairs(payload)
+        pairs = self._edits.current_pairs()
         semantic_basis = self.basis()
         candidates: list[tuple[str, tuple[Any, ...], str, str]] = []
         for pair in pairs:
@@ -1276,7 +1229,7 @@ class ReviewCoordinator:
                 continue
             if not semantic_basis.needs(self.session.result_for(pair, source, target)):
                 continue
-            key = self._alignment.segment_key(pair, payload)
+            key = self._edits.segment_key(pair)
             if key in self.targeted_checked_keys:
                 continue
             candidates.append((f"s{pair.index}", key, key[4], key[5]))
@@ -1336,10 +1289,10 @@ class ReviewCoordinator:
             if next_review is None:
                 break
             payload = self._edits.payload
-            pairs = self._alignment.current_pairs(payload)
+            pairs = self._edits.current_pairs()
             pair = pairs[next_review.index]
             source, target, direction = payload["source"], payload["target"], payload["direction"]
-            key = self._alignment.segment_key(pair, payload)
+            key = self._edits.segment_key(pair)
             attempted.add(key)
             if not pair_is_sendable(pair, source, target):
                 self.segment_failures[key] = "needs_manual_split"
@@ -1356,7 +1309,7 @@ class ReviewCoordinator:
                 index=pair.index,
             )
             if self.scoped_pair_indices is None:
-                before = self._alignment.context_for(payload, pair)
+                before = self._edits.context_for(pair)
                 precedents = (
                     semantic.select_precedents(
                         sessions.precedent_candidates(payload, pairs),
@@ -1368,7 +1321,7 @@ class ReviewCoordinator:
                 )
             else:
                 before = (
-                    self._alignment.context_for(payload, pair)
+                    self._edits.context_for(pair)
                     if pair.index > 0 and (pair.index - 1) in self.scoped_pair_indices
                     else None
                 )
@@ -1407,7 +1360,7 @@ class ReviewCoordinator:
             pending, self.session.pending = self.session.pending, None
             target_pair = self.ready_pair_for(pending) if pending is not None else None
             if target_pair is not None:
-                key = self._alignment.segment_key(target_pair, self._edits.payload)
+                key = self._edits.segment_key(target_pair)
                 if report is not None:
                     self.store_semantic(target_pair, pending, report, direction)
             if error is not None:
@@ -1476,7 +1429,7 @@ class ReviewCoordinator:
                 index=pair.index,
             )
             self.session.add(result)
-        key = self._alignment.segment_key(pair, payload)
+        key = self._edits.segment_key(pair)
         result.report, result.index = report, pair.index
         result.issues = sessions.live_issues_from_report(
             report,

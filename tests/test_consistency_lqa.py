@@ -17,14 +17,22 @@ import pytest
 from wuwaterm_client import consistency_lqa as clqa
 from wuwaterm_client import structured_formats as sf
 from wuwaterm_client.document_controller import DocumentRunController
+from wuwaterm_client.document.ownership import Document, plan as unit_plan
 from wuwaterm_client.manuscript import empty_workfile
 
 
-def _controller(source: str, target: str, direction: str = "en") -> DocumentRunController:
+def _controller(source: str, target: str, direction: str = "en", *, rows=None, protected=()) -> DocumentRunController:
     ctrl = DocumentRunController(SimpleNamespace(), SimpleNamespace(editor_state=lambda: {}))
     payload = empty_workfile()
     payload.update(source=source, target=target, direction=direction)
-    ctrl.edits.payload = payload
+    doc = Document.reopen(source, target, rows)
+    if not rows:
+        doc = Document.reopen(doc.source, doc.target, unit_plan(doc).proposed)
+    if protected:
+        ids = [m["id"] for i, m in enumerate(doc.query("memory")) if i in protected]
+        assert len(ids) == len(protected)
+        doc = doc.change("approve", ids=ids, direction="zh-en" if direction == "en" else "en-zh")
+    ctrl.edits.open_document(payload, doc)
     ctrl.reviews.reset_known_texts(payload)
     return ctrl
 
@@ -32,7 +40,7 @@ def _controller(source: str, target: str, direction: str = "en") -> DocumentRunC
 def test_scan_and_single_step_undoable_propagation_via_pyo3() -> None:
     src = "秧秧：请看这里。\n\n秧秧：快跟我来。\n\n秧秧：等等我。"
     tgt = "Yangyang: Look over here.\n\nYanyang: Follow me.\n\nYanyang: Wait for me."
-    scan = clqa.scan_consistency_lqa(src, tgt, "en")
+    scan = clqa.scan_consistency_lqa(_controller(src, tgt).consistency_snapshot())
     assert not scan.truncated
     assert len(scan.inconsistencies) == 1
     issue = scan.inconsistencies[0]
@@ -45,9 +53,9 @@ def test_scan_and_single_step_undoable_propagation_via_pyo3() -> None:
         source="秧秧",
         chosen_target="Yangyang",
     )
-    preview = ctrl.preview_consistency_fix(req, document_token=1)
+    preview = ctrl.preview_consistency_fix(req)
     assert preview is not None and [item.patch.segment_index for item in preview.items] == [1, 2]
-    res, outcome = ctrl.apply_consistency_preview(preview, (1, 2), document_token=1)
+    res, outcome = ctrl.apply_consistency_preview(preview, (1, 2))
     assert res.applied == 2 and res.skipped == 0 and res.applied_segments == (1, 2)
     assert outcome.committed
     assert ctrl.edits.payload["target"] == "Yangyang: Look over here.\n\nYangyang: Follow me.\n\nYangyang: Wait for me."
@@ -64,14 +72,14 @@ def test_dnt_requires_source_surface_and_official_collision_blocks_drift_and_pro
     dnt_rule = clqa.PersonalTermRule(
         id="tb-dnt", source="Rose", target="玫瑰", direction="zh", kind="do_not_translate"
     )
-    scan = clqa.scan_consistency_lqa("Rose: Hello.", "玫瑰：你好。", "zh", personal_terms=[dnt_rule])
+    scan = clqa.scan_consistency_lqa(_controller("Rose: Hello.", "玫瑰：你好。", "zh").consistency_snapshot(), personal_terms=[dnt_rule])
     assert len(scan.glossary_drifts) == 1
     assert scan.glossary_drifts[0].expected_target == "Rose"
 
     # Official collision suppresses drift and blocks propagation with official_collision.
     official = clqa.build_official_term_index([clqa.KnownOfficialTerm(zh="玫瑰", en="Rose")])
     blocked_scan = clqa.scan_consistency_lqa(
-        "Rose: Hello.", "玫瑰：你好。", "zh", personal_terms=[dnt_rule], official_terms=official
+        _controller("Rose: Hello.", "玫瑰：你好。", "zh").consistency_snapshot(), personal_terms=[dnt_rule], official_terms=official
     )
     assert blocked_scan.glossary_drifts == ()
     assert blocked_scan.collisions == (0,)
@@ -85,10 +93,10 @@ def test_dnt_requires_source_surface_and_official_collision_blocks_drift_and_pro
         expected_target="Rose",
         entry_kind="do_not_translate",
     )
-    preview = ctrl.preview_consistency_fix(req, personal_terms=[dnt_rule], official_terms=official, document_token=1)
+    preview = ctrl.preview_consistency_fix(req, personal_terms=[dnt_rule], official_terms=official)
     assert preview is not None and preview.official_collision is not None and preview.items == ()
     res, outcome = ctrl.apply_consistency_preview(
-        preview, (0,), personal_terms=[dnt_rule], official_terms=official, document_token=1
+        preview, (0,), personal_terms=[dnt_rule], official_terms=official
     )
     assert res.applied == 0 and not outcome.committed
     assert any(s.reason == "official_collision" for s in res.skipped_segments)
@@ -110,11 +118,11 @@ def test_stale_rule_protected_segment_and_structured_guard_never_push_undo() -> 
         entry_kind="preferred_term",
     )
     ctrl = _controller(src, tgt, "zh")
-    preview_stale = ctrl.preview_consistency_fix(stale_req, personal_terms=[live_rule], document_token=1)
+    preview_stale = ctrl.preview_consistency_fix(stale_req, personal_terms=[live_rule])
     assert preview_stale is not None and preview_stale.items == ()
     assert any(s.reason == "stale_selection" for s in preview_stale.skipped_segments)
     res_stale, out_stale = ctrl.apply_consistency_preview(
-        preview_stale, (0,), personal_terms=[live_rule], document_token=1
+        preview_stale, (0,), personal_terms=[live_rule]
     )
     assert res_stale.applied == 0 and not out_stale.committed and not ctrl.edits.can_undo()
     assert any(s.reason == "stale_selection" for s in res_stale.skipped_segments)
@@ -128,25 +136,26 @@ def test_stale_rule_protected_segment_and_structured_guard_never_push_undo() -> 
         expected_target="天际",
         entry_kind="preferred_term",
     )
+    ctrl = _controller(src, tgt, "zh", protected={0})
     preview_prot = ctrl.preview_consistency_fix(
-        live_req, personal_terms=[live_rule], protected_segments=(0,), document_token=1
+        live_req, personal_terms=[live_rule]
     )
     assert preview_prot is not None and preview_prot.items == ()
     assert any(s.reason == "protected" for s in preview_prot.skipped_segments)
     res_prot, out_prot = ctrl.apply_consistency_preview(
-        preview_prot, (0,), personal_terms=[live_rule], protected_segments=(0,), document_token=1
+        preview_prot, (0,), personal_terms=[live_rule]
     )
     assert res_prot.applied == 0 and not out_prot.committed and not ctrl.edits.can_undo()
 
+    ctrl = _controller(src, tgt, "zh")
     # Structured envelope guard rejects edits that violate displayability or slot integrity.
     parsed_srt = sf.parse_srt("1\n00:00:01,000 --> 00:00:02,000\nSkyward: Watch out.\n", "line.srt")
-    preview_live = ctrl.preview_consistency_fix(live_req, personal_terms=[live_rule], document_token=1)
+    preview_live = ctrl.preview_consistency_fix(live_req, personal_terms=[live_rule])
     assert preview_live is not None and [item.patch.segment_index for item in preview_live.items] == [0]
     res_rej, out_rej = ctrl.apply_consistency_preview(
         preview_live,
         (0,),
         personal_terms=[live_rule],
-        document_token=1,
         can_display=lambda _text: False,
         structured_envelope=parsed_srt.envelope,
     )
@@ -157,7 +166,6 @@ def test_stale_rule_protected_segment_and_structured_guard_never_push_undo() -> 
         preview_live,
         (0,),
         personal_terms=[live_rule],
-        document_token=1,
         structured_envelope=parsed_srt.envelope,
     )
     assert res_ok.applied == 1 and out_ok.committed and ctrl.edits.payload["target"] == "天际：小心。"
@@ -172,11 +180,9 @@ def test_stale_expected_snapshot_is_rejected_without_touching_draft_or_undo() ->
         source="秧秧",
         chosen_target="Yangyang",
         segment_indices=(0, 1),
-        expected_snapshot=clqa.make_draft_snapshot(
-            src, tgt, "en", None, document_revision=ctrl.edits.document_revision, document_token=1
-        ),
+        expected_snapshot=ctrl.consistency_snapshot(),
     )
-    old_preview = ctrl.preview_consistency_fix(old_req, document_token=1)
+    old_preview = ctrl.preview_consistency_fix(old_req)
     assert old_preview is not None and [item.patch.segment_index for item in old_preview.items] == [1]
 
     # Simulate an edit adding a new inconsistent segment after the preview rendered.
@@ -187,12 +193,12 @@ def test_stale_expected_snapshot_is_rejected_without_touching_draft_or_undo() ->
     ctrl.edits.document_revision += 1
 
     plan = clqa.plan_consistency_propagation(
-        new_src, new_tgt, "en", old_req, document_revision=ctrl.edits.document_revision, document_token=1
+        ctrl.consistency_snapshot(), old_req
     )
     assert plan.patches == ()
     assert any(s.reason == "stale_selection" for s in plan.skipped_segments)
 
-    res, outcome = ctrl.apply_consistency_preview(old_preview, (1,), document_token=1)
+    res, outcome = ctrl.apply_consistency_preview(old_preview, (1,))
     assert res.applied == 0 and not outcome.committed
     assert any(s.reason == "stale_selection" for s in res.skipped_segments)
     assert ctrl.edits.payload["target"] == new_tgt
@@ -217,17 +223,17 @@ def test_protected_segments_are_skipped_by_propagation() -> None:
     """A v6-protected paragraph is never overwritten by a one-click unification."""
     src = "秧秧：请看这里。\n\n秧秧：快跟我来。\n\n秧秧：等等我。"
     tgt = "Yangyang: Look over here.\n\nYanyang: Follow me.\n\nYanyang: Wait for me."
-    ctrl = _controller(src, tgt, "en")
+    ctrl = _controller(src, tgt, "en", protected={1})
     req = clqa.ConsistencyPropagationRequest(
         kind="source_rendering_inconsistency",
         source="秧秧",
         chosen_target="Yangyang",
     )
-    preview = ctrl.preview_consistency_fix(req, protected_segments={1}, document_token=1)
+    preview = ctrl.preview_consistency_fix(req)
     assert preview is not None
     assert [item.patch.segment_index for item in preview.items] == [2]
     assert any(item.segment_index == 1 and item.reason == "protected" for item in preview.skipped_segments)
-    res, outcome = ctrl.apply_consistency_preview(preview, (2,), protected_segments={1}, document_token=1)
+    res, outcome = ctrl.apply_consistency_preview(preview, (2,))
     assert 1 not in res.applied_segments
     assert res.applied_segments == (2,)
     assert outcome.committed
@@ -259,13 +265,15 @@ def test_explicit_cross_paragraph_alignment_maps_protected_target_paragraphs_acc
     rule = clqa.PersonalTermRule(
         id="tb-1", source="主C", target="main DPS", direction="en", kind="preferred_term"
     )
-    segments = clqa.extract_consistency_segments(
-        src, tgt, alignments=alignments, protected_segments={1}
-    )
+    import hashlib
+    ctrl = _controller(src, tgt, rows=alignments)
+    ctrl.edits.ownership = ctrl.edits.ownership.restore([{
+        "target_index": 1, "target_hash": hashlib.sha256(b"Protected line one.").hexdigest(),
+        "source_hash": None, "direction": None, "origin": "manual",
+    }])
+    segments = ctrl.consistency_snapshot().segments
     assert [(s.index, s.protected) for s in segments] == [(0, True), (1, False)]
 
-    ctrl = _controller(src, tgt, "en")
-    ctrl.edits.payload["alignments"] = alignments
     req = clqa.ConsistencyPropagationRequest(
         kind="personal_glossary_drift",
         source="主C",
@@ -275,7 +283,7 @@ def test_explicit_cross_paragraph_alignment_maps_protected_target_paragraphs_acc
         entry_kind="preferred_term",
     )
     preview = ctrl.preview_consistency_fix(
-        req, personal_terms=[rule], protected_segments={1}, document_token=1
+        req, personal_terms=[rule]
     )
     assert preview is not None
     assert [item.patch.segment_index for item in preview.items] == [1]
@@ -284,17 +292,23 @@ def test_explicit_cross_paragraph_alignment_maps_protected_target_paragraphs_acc
 
     # Attempting to expand selection to protected segment 0 is rejected without touching draft.
     res_bad, out_bad = ctrl.apply_consistency_preview(
-        preview, (0, 1), personal_terms=[rule], protected_segments={1}, document_token=1
+        preview, (0, 1), personal_terms=[rule]
     )
     assert res_bad.applied == 0 and not out_bad.committed and not ctrl.edits.can_undo()
 
     # Applying only the checked applicable segment 1 updates P2 and preserves P0+P1.
     res_ok, out_ok = ctrl.apply_consistency_preview(
-        preview, (1,), personal_terms=[rule], protected_segments={1}, document_token=1
+        preview, (1,), personal_terms=[rule]
     )
     assert res_ok.applied == 1 and res_ok.applied_segments == (1,) and out_ok.committed
     assert "Carry: Line zero.\n\nProtected line one." in ctrl.edits.payload["target"]
     assert "main DPS: Line two." in ctrl.edits.payload["target"]
+
+
+def _mapped(src, tgt, indices):
+    ctrl = _controller(src, tgt)
+    spans = [(s.index, s.target_start, s.target_end) for s in ctrl.consistency_snapshot().segments if s.index in indices]
+    return clqa.map_lqa_segments_to_review_pairs(ctrl.edits.current_pairs(), spans)
 
 
 def test_map_lqa_segments_to_review_pairs_and_over_512_segments_apply_and_undo() -> None:
@@ -302,8 +316,7 @@ def test_map_lqa_segments_to_review_pairs_and_over_512_segments_apply_and_undo()
     # 12 short paragraphs fit into 1 segmentation pair in short mode.
     src_12 = "\n\n".join(f"主C：段落 {i}。" for i in range(12))
     tgt_12 = "\n\n".join(f"Carry: Para {i}." for i in range(12))
-    mapped = clqa.map_lqa_segments_to_review_pairs(
-        src_12, tgt_12, applied_lqa_segments=(1, 4, 9)
+    mapped = _mapped(src_12, tgt_12, (1, 4, 9)
     )
     assert mapped == (0,)
 
@@ -312,8 +325,7 @@ def test_map_lqa_segments_to_review_pairs_and_over_512_segments_apply_and_undo()
     filler_t = "This is a long paragraph body used to force separate review segments. " * 25
     long_src = "\n\n".join(f"主C：{i} {filler_s}" for i in range(4))
     long_tgt = "\n\n".join(f"Carry: {i} {filler_t}" for i in range(4))
-    long_mapped = clqa.map_lqa_segments_to_review_pairs(
-        long_src, long_tgt, applied_lqa_segments=(1, 3)
+    long_mapped = _mapped(long_src, long_tgt, (1, 3)
     )
     assert len(long_mapped) == 2
     assert 0 not in long_mapped
@@ -324,14 +336,11 @@ def test_map_lqa_segments_to_review_pairs_and_over_512_segments_apply_and_undo()
     rule = clqa.PersonalTermRule(
         id="tb-1", source="主C", target="main DPS", direction="en", kind="preferred_term"
     )
-    protected = {513}
-    scan = clqa.scan_consistency_lqa(
-        src_515, tgt_515, "en", personal_terms=[rule], protected_segments=protected
-    )
+    ctrl = _controller(src_515, tgt_515, protected={513})
+    scan = clqa.scan_consistency_lqa(ctrl.consistency_snapshot(), personal_terms=[rule])
     assert not scan.truncated and scan.scanned_segments == 515
     assert scan.glossary_drifts and 514 in scan.glossary_drifts[0].segment_indices
 
-    ctrl = _controller(src_515, tgt_515, "en")
     req = clqa.ConsistencyPropagationRequest(
         kind="personal_glossary_drift",
         source="主C",
@@ -341,7 +350,7 @@ def test_map_lqa_segments_to_review_pairs_and_over_512_segments_apply_and_undo()
         entry_kind="preferred_term",
     )
     preview = ctrl.preview_consistency_fix(
-        req, personal_terms=[rule], protected_segments=protected, document_token=1
+        req, personal_terms=[rule]
     )
     assert preview is not None and not preview.truncated and len(preview.items) == 514
     assert any(s.segment_index == 513 and s.reason == "protected" for s in preview.skipped_segments)
@@ -349,7 +358,7 @@ def test_map_lqa_segments_to_review_pairs_and_over_512_segments_apply_and_undo()
     assert 512 in selected and 514 in selected and 513 not in selected
 
     res, outcome = ctrl.apply_consistency_preview(
-        preview, selected, personal_terms=[rule], protected_segments=protected, document_token=1
+        preview, selected, personal_terms=[rule]
     )
     assert res.applied == 514 and not res.truncated and outcome.committed and ctrl.edits.can_undo()
     lines = ctrl.edits.payload["target"].split("\n\n")
@@ -372,14 +381,13 @@ def test_map_lqa_segments_to_review_pairs_and_over_512_segments_apply_and_undo()
         truncated=True,
     )
     res_t, out_t = ctrl.apply_consistency_preview(
-        truncated_preview, (0,), personal_terms=[rule], document_token=1
+        truncated_preview, (0,), personal_terms=[rule]
     )
     assert res_t.applied == 0 and res_t.truncated is True and not out_t.committed and not ctrl.edits.can_undo()
 
 
 def test_explicit_alignment_batch_apply_and_single_undo_restores_text_and_alignments() -> None:
     """Batch applying across explicit alignments shifts subsequent target spans and one undo restores both."""
-    import copy
 
     src = "主C：第一段。\n\n主C：第二段。"
     tgt = "Carry: First segment.\n\nCarry: Second segment."
@@ -400,8 +408,7 @@ def test_explicit_alignment_batch_apply_and_single_undo_restores_text_and_alignm
     rule = clqa.PersonalTermRule(
         id="tb-align", source="主C", target="main DPS", direction="en", kind="preferred_term"
     )
-    ctrl = _controller(src, tgt, "en")
-    ctrl.edits.payload["alignments"] = copy.deepcopy(original_alignments)
+    ctrl = _controller(src, tgt, rows=original_alignments)
     req = clqa.ConsistencyPropagationRequest(
         kind="personal_glossary_drift",
         source="主C",
@@ -410,14 +417,14 @@ def test_explicit_alignment_batch_apply_and_single_undo_restores_text_and_alignm
         expected_target="main DPS",
         entry_kind="preferred_term",
     )
-    preview = ctrl.preview_consistency_fix(req, personal_terms=[rule], document_token=7)
+    preview = ctrl.preview_consistency_fix(req, personal_terms=[rule])
     assert preview is not None and [item.patch.segment_index for item in preview.items] == [0, 1]
 
-    res, outcome = ctrl.apply_consistency_preview(preview, (0, 1), personal_terms=[rule], document_token=7)
+    res, outcome = ctrl.apply_consistency_preview(preview, (0, 1), personal_terms=[rule])
     assert res.applied == 2 and outcome.committed and ctrl.edits.can_undo()
     expected_tgt = "main DPS: First segment.\n\nmain DPS: Second segment."
     assert ctrl.edits.payload["target"] == expected_tgt
-    new_align = ctrl.edits.payload["alignments"]
+    new_align = ctrl.edits.ownership.query("legacy")
     assert new_align[0]["target"] == {
         "start": 0,
         "end": len("main DPS: First segment."),
@@ -434,17 +441,15 @@ def test_explicit_alignment_batch_apply_and_single_undo_restores_text_and_alignm
     undone = ctrl.undo()
     assert undone is not None
     assert ctrl.edits.payload["target"] == tgt
-    assert ctrl.edits.payload["alignments"] == original_alignments
+    assert ctrl.edits.ownership.query("legacy") == original_alignments
     assert not ctrl.edits.can_undo()
 
 
 def test_map_lqa_segments_to_review_pairs_handles_empty_and_unmatched_inputs() -> None:
-    assert clqa.map_lqa_segments_to_review_pairs("", "", applied_lqa_segments=()) == ()
-    assert clqa.map_lqa_segments_to_review_pairs("主C：一。", "Carry: One.", applied_lqa_segments=()) == ()
-    assert clqa.map_lqa_segments_to_review_pairs("主C：一。", "Carry: One.", applied_lqa_segments=(99,)) == ()
-    assert clqa.map_lqa_segments_to_review_pairs(
-        "", "", applied_lqa_segments=(0,), applied_target_spans=((0, 5),)
-    ) == ()
+    assert _mapped("", "", ()) == ()
+    assert _mapped("主C：一。", "Carry: One.", ()) == ()
+    assert _mapped("主C：一。", "Carry: One.", (99,)) == ()
+    assert clqa.map_lqa_segments_to_review_pairs([], [(0, 0, 5)]) == ()
 
 
 def _segmented_draft(count: int, last_source: str, last_target: str) -> tuple[str, str]:
@@ -475,7 +480,7 @@ def test_only_segments_mentioning_the_term_appear_in_official_collision_skips() 
     req = _official_collision_request()
 
     preview = clqa.build_consistency_preview(
-        src, tgt, "en", req, personal_terms=[rule], official_terms=official, protected_segments=(0,)
+        _controller(src, tgt, protected={0}).consistency_snapshot(), req, personal_terms=[rule], official_terms=official
     )
     assert preview.items == ()
     assert preview.official_collision is not None
@@ -485,7 +490,7 @@ def test_only_segments_mentioning_the_term_appear_in_official_collision_skips() 
     ]
 
     plan = clqa.plan_consistency_propagation(
-        src, tgt, "en", req, personal_terms=[rule], official_terms=official, protected_segments=(0,)
+        _controller(src, tgt, protected={0}).consistency_snapshot(), req, personal_terms=[rule], official_terms=official
     )
     assert plan.patches == ()
     assert [(s.segment_index, s.reason) for s in plan.skipped_segments] == [
@@ -503,14 +508,14 @@ def test_official_collision_without_any_occurrence_still_blocks_and_reports_no_s
     req = _official_collision_request()
 
     preview = clqa.build_consistency_preview(
-        src, tgt, "en", req, personal_terms=[rule], official_terms=official
+        _controller(src, tgt).consistency_snapshot(), req, personal_terms=[rule], official_terms=official
     )
     assert preview.official_collision is not None
     assert preview.items == ()
     assert preview.skipped_segments == ()
 
     plan = clqa.plan_consistency_propagation(
-        src, tgt, "en", req, personal_terms=[rule], official_terms=official
+        _controller(src, tgt).consistency_snapshot(), req, personal_terms=[rule], official_terms=official
     )
     assert plan.patches == ()
     assert plan.skipped_segments == ()
@@ -530,7 +535,7 @@ def test_ascii_term_boundary_excludes_category_when_planning_cat() -> None:
         expected_target="猫",
         entry_kind="preferred_term",
     )
-    plan = clqa.plan_consistency_propagation(src, tgt, "en", req, personal_terms=[rule])
+    plan = clqa.plan_consistency_propagation(_controller(src, tgt).consistency_snapshot(), req, personal_terms=[rule])
     assert plan.patches == ()
     # "category" is not a mention of "cat", so only the real hit is planned.
     assert [s.segment_index for s in plan.skipped_segments] == [1]
@@ -553,7 +558,7 @@ def test_explicit_segment_indices_still_reach_the_kernel_unfiltered() -> None:
         segment_indices=(0, 3),
     )
     plan = clqa.plan_consistency_propagation(
-        src, tgt, "en", req, personal_terms=[rule], official_terms=official
+        _controller(src, tgt).consistency_snapshot(), req, personal_terms=[rule], official_terms=official
     )
     assert plan.patches == ()
     assert [(s.segment_index, s.reason) for s in plan.skipped_segments] == [
@@ -583,9 +588,9 @@ def test_clean_control_text_strips_nul_and_lone_surrogates_in_fast_lqa_scan() ->
         id="tb-ctrl", source="主C", target="main DPS", direction="en", kind="preferred_term"
     )
     scan = clqa.scan_consistency_lqa(
-        "主\u0000C：第一段。\n\n普通\u0000段落。",
+        _controller("主\u0000C：第一段。\n\n普通\u0000段落。",
         "Carry: First segment.\n\nPlain paragraph.",
-        "en",
+        "en").consistency_snapshot(),
         personal_terms=[rule],
     )
     assert scan.scanned_segments == 2

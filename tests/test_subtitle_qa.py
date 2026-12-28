@@ -65,6 +65,9 @@ def _import_srt(view: ManuscriptView, tmp_path: Path, text: str, name: str = "ep
 
 def _set_target(view: ManuscriptView, target: str) -> None:
     assert view._replace_side("target", target)
+    edits = view._controller.edits
+    if edits.ownership.planned.proposed:
+        assert edits.record_alignment(edits.ownership, "confirm")
     view._refresh_derived()
 
 
@@ -300,13 +303,8 @@ def test_subtitle_qa_jump_does_not_highlight_another_cue_when_aligned_target_is_
     try:
         _import_srt(view, tmp_path, SRT_CLEAN)
         _set_target(view, "Jinhsi\n\nChangli")
-        view._payload["alignments"] = [
-            {"source": {"start": 0, "end": 2, "text": "今汐"}, "target": None},
-            {
-                "source": {"start": 4, "end": 6, "text": "长离"},
-                "target": {"start": 8, "end": 15, "text": "Changli"},
-            },
-        ]
+        edits = view._controller.edits
+        edits.record_alignment(edits.ownership, action="release", source=(0, 2))
         finding = sf.SubtitleQaFinding(
             cue_index=0, slot_start=0, start_ms=1000, end_ms=3000,
             code="untranslated_cue", severity="warning",
@@ -330,7 +328,8 @@ def test_subtitle_qa_invalidates_stale_alerts_and_jumps_before_debounced_refresh
         assert "全部通过" in card.summary_label.text()
         assert card.summary_label.property("pass") is True
 
-        assert view._replace_side("target", "Short")
+        view.target_edit.selectAll()
+        view.target_edit.insertPlainText("Short")
         assert view._subtitle_qa_report is None
         assert card._report is None and card._findings == ()
         assert card.findings_list.count() == 0 and card.findings_list.isHidden()

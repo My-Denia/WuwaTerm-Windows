@@ -149,7 +149,7 @@ def test_a_new_document_drops_the_structure_results() -> None:
         controller.reviews.start_structure_check()
         await settle(controller)
         assert controller.reviews.structure.results
-        controller.reviews.reset_term_session()
+        controller.reviews.reset_session()
         assert controller.reviews.structure.results == {} and controller.reviews.structure.phase == "idle"
     asyncio.run(scenario())
 
@@ -161,9 +161,12 @@ def test_a_document_check_asks_for_the_feature_and_sends_this_sessions_choice() 
         client = FakeClient(capabilities=(AMB,))
         client.term = ambiguous_report
         controller, client, _host = make(client, short_payload())
+        edits = controller.edits
+        edits.record_alignment(edits.ownership, "align", (0, len(SHORT_SOURCE)), (0, len(SHORT_TARGET)))
         controller.reviews.start_review()
         await settle(controller)
         first = client.review_calls[0]
+        assert first["alignments"][0]["source"]["text"] == SHORT_SOURCE
         assert first["features"] == (AMB,) and first["resolutions"] is None
         finding = controller.edits.payload["history"][-1]["report"]["findings"][0]
         assert finding["reason"] == "ambiguous_mention"
@@ -194,6 +197,8 @@ def test_a_document_check_asks_for_the_feature_and_sends_this_sessions_choice() 
         assert controller.edits.payload["choices"] == []
         controller.redo()
         assert controller.edits.is_session_choice(controller.edits.payload["choices"][0])
+        edits.record_alignment(edits.ownership, action="release", source=(0, len(SHORT_SOURCE)))
+        assert edits.document_resolutions() == ([], None)
     asyncio.run(scenario())
 
 
@@ -339,7 +344,7 @@ def test_the_pairing_label_reaches_the_records() -> None:
                              for i in (0, 2)]
     controller, _client, _host = make(FakeClient(), payload)
     records = controller.records()
-    assert controller.alignment.pairs_version == GAP_SEGMENTATION_VERSION
+    assert controller.edits.pairs_version == GAP_SEGMENTATION_VERSION
     assert [p.status for p in controller.current_pairs()] == ["ready", "needs_manual_split", "ready"]
     assert {r["segmentation_version"] for r in records} == {"segmentation-v1-gaps"}
     assert json.loads(serialize_workfile(controller.edits.payload))["format"] == WORKFILE_FORMAT_V5
@@ -602,14 +607,12 @@ def test_direction_change_clears_clean_targeted_cache_and_stale_preview_is_disca
 
 
 def test_rejected_links_do_not_fall_back_to_ready_pairs() -> None:
-    from wuwaterm_client.document.alignment_state import AlignmentState
-
-    state = AlignmentState()
-    payload = dict(source="A\n\nB", target="甲\n\n乙", alignments=[
+    payload = {**empty_workfile(), "source": "A\n\nB", "target": "甲\n\n乙", "alignments": [
         {"source": dict(start=0, end=1, text="B"), "target": dict(start=0, end=1, text="甲")},
-    ])
-    assert [pair.status for pair in state.current_pairs(payload)] == ["needs_manual_split"]
-    payload["alignments"] = None
-    assert state.cached_pairs(payload) is None
-    pairs = state.current_pairs(payload)
-    assert state.cached_pairs(payload) is pairs and all(pair.status == "ready" for pair in pairs)
+    ]}
+    controller, _, _ = make(FakeClient(), payload)
+    assert [p.status for p in controller.current_pairs()] == ["needs_manual_split"]
+    controller.edits.open_document({**payload, "alignments": None})
+    assert controller.cached_pairs() is None
+    pairs = controller.current_pairs()
+    assert controller.cached_pairs() is pairs and all(p.status == "ready" for p in pairs)

@@ -72,8 +72,7 @@ class StructuredFormatEnvelope:
     source_col_index: int | None = None
     target_col_index: int | None = None
     appended_target_header: str = ""
-    initial_source: str = ""
-    initial_target: str = ""
+    import_revision: object | None = None
     srt_metrics: tuple[dict[str, Any], ...] | None = None
 
     @property
@@ -99,6 +98,7 @@ class ParsedStructured:
     source: str
     target: str
     alignments: list[dict[str, Any]] | None
+    cell_pairs: list[dict[str, int]] | None = None
 
 
 @dataclass(frozen=True)
@@ -325,8 +325,6 @@ def _parse_via_kernel(
         source_col_index=source_col,
         target_col_index=target_col,
         appended_target_header=str(data.get("appended_target_header") or ""),
-        initial_source=source_text,
-        initial_target=target_text,
         srt_metrics=srt_metrics,
     )
     return ParsedStructured(
@@ -334,6 +332,7 @@ def _parse_via_kernel(
         source=source_text,
         target=target_text,
         alignments=alignments,
+        cell_pairs=data.get("cell_pairs"),
     )
 
 
@@ -396,7 +395,7 @@ def export_structured_document(
     target_text: str,
     *,
     source_text: str | None = None,
-    alignments: Sequence[Mapping[str, Any]] | None = None,
+    alignments: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
     bilingual: bool = False,
     bilingual_order: str = "target-first",
     include_srt_metrics: bool = False,
@@ -420,7 +419,7 @@ def export_structured_document(
     if source_text is not None:
         request["source"] = source_text
     if alignments is not None:
-        request["alignments"] = list(alignments)
+        request["alignments"] = alignments
     data = _call_formats("formats_export_v1", request)
     raw_metrics = data.get("srt_metrics")
     srt_metrics = tuple(dict(item) for item in raw_metrics) if isinstance(raw_metrics, list) else None
@@ -440,7 +439,7 @@ def validate_structured_target_slots(
     target_text: str,
     *,
     source_text: str | None = None,
-    alignments: Sequence[Mapping[str, Any]] | None = None,
+    alignments: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
 ) -> bool:
     """Return True when ``target_text`` preserves ``envelope`` slots, hashes, and SRT boundaries."""
     try:
@@ -461,7 +460,7 @@ def validate_structured_target_slots(
         if source_text is not None:
             request["source"] = source_text
         if alignments is not None:
-            request["alignments"] = list(alignments)
+            request["alignments"] = alignments
         data = _call_formats("formats_validate_slots_v1", request)
         return bool(data.get("valid"))
     except StructuredFormatError:
@@ -474,7 +473,7 @@ def run_srt_qa(
     *,
     preset: str,
     source_text: str | None = None,
-    alignments: Sequence[Mapping[str, Any]] | None = None,
+    alignments: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
     thresholds: Mapping[str, Any] | None = None,
     report_untranslated: bool = False,
 ) -> SubtitleQaReport:
@@ -503,7 +502,7 @@ def run_srt_qa(
     if source_text is not None:
         request["source"] = source_text
     if alignments is not None:
-        request["alignments"] = list(alignments)
+        request["alignments"] = alignments
     if thresholds is not None:
         request["thresholds"] = _validate_thresholds(thresholds)
     data = _call_formats("formats_srt_qa_v1", request)
@@ -536,7 +535,7 @@ def export_proofsheet(
     target_text: str,
     *,
     source_text: str | None = None,
-    alignments: Sequence[Mapping[str, Any]] | None = None,
+    alignments: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
     segment_notes: Mapping[int, str] | None = None,
     delimiter: str = ",",
     include_bom: bool | None = None,
@@ -573,7 +572,7 @@ def export_proofsheet(
     if source_text is not None:
         request["source"] = source_text
     if alignments is not None:
-        request["alignments"] = list(alignments)
+        request["alignments"] = alignments
     if segment_notes is not None:
         if not isinstance(segment_notes, Mapping):
             raise StructuredFormatError("structured_invalid_request")

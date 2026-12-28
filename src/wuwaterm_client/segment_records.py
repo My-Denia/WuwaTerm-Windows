@@ -87,7 +87,6 @@ from .segmentation import STATUS_READY, _sentence_pieces, pair_is_sendable
 from . import semantic_session as sessions
 from .semantic_session import _shift
 
-LONG_MODE_SCALARS = 2000  # long mode: either side has more scalars than this
 RULE_VERSION = "review-v2"
 TERM_PAIR_RULE = "review.term_pair"
 COVERAGE_RULES = ("review.term_pair", "review.sentence_meaning")
@@ -144,10 +143,6 @@ def with_parts(payload: Mapping[str, Any], parts: Parts) -> dict:
     return value
 
 
-def long_mode(source: str, target: str) -> bool:
-    return len(source) > LONG_MODE_SCALARS or len(target) > LONG_MODE_SCALARS
-
-
 # ---- content and request inputs (SPEC "Terms", "Segment request") ----
 
 def content_hash(core: str) -> str:
@@ -177,6 +172,8 @@ def alignment_list(alignments: Sequence[Mapping] | None, source: str, target: st
         clipped_target = None if item["target"] is None else clip(item["target"], target_core, target)
         if clipped_source is None or (item["target"] is not None and clipped_target is None):
             continue
+        if len(out) == 64:
+            raise ValueError("review window exceeds the alignment limit")
         out.append({"source": clipped_source, "target": clipped_target})
     return out
 
@@ -856,7 +853,7 @@ def normalize(payload: Mapping[str, Any], pairs: Sequence, basis: Mapping | None
     ``workfile_too_many_entries``; without it they are kept, and saving fails
     with that code."""
     source, target, direction = payload["source"], payload["target"], payload["direction"]
-    if not long_mode(source, target):
+    if not pairs:
         return without_records(payload, check_limits=check_limits)
     if check_limits and len(pairs) > MAX_SEGMENTS:
         raise manuscript._too_many()
