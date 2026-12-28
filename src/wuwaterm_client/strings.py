@@ -1867,11 +1867,11 @@ CORE_TITLE = "本地 Core"
 CORE_EDITOR = "桌面编辑器"
 CORE_EDITOR_VERSION = "Windows {version} · 内核 {kernel}"
 CORE_EDITOR_LINK = (
-    '<br>已有更新的内核。编辑器随 <a href="https://github.com/My-Denia/WuwaTerm-Windows/releases/latest">'
-    'Windows 客户端</a> 更新。'
+    '<br>新内核随 <a href="https://github.com/My-Denia/WuwaTerm-Windows/releases/latest">'
+    'Windows 客户端</a> 单独更新。'
 )
 CORE_RUNNING = "正在运行"
-CORE_BUILTIN = "内置版本"
+CORE_BUNDLED_WEB = " · 随附网页 {version}"
 CORE_NEXT = "下次启动"
 CORE_OFFLINE = "未连接"
 CORE_ORIGINS = {"builtin": "内置", "selected": "独立安装", "external": "外部管理", "source": "源码"}
@@ -1882,10 +1882,9 @@ CORE_UNMANAGED = {
 CORE_MISSING_BUILTIN = "无法识别内置 Core，请检查客户端安装。"
 CORE_CHECK = "检查更新"
 CORE_VERSIONS = "可选版本"
-CORE_BUILTIN_SUFFIX = "（内置）"
 CORE_INSTALLED_SUFFIX = "（已安装）"
 CORE_INSTALL = "安装所选版本"
-CORE_RESTORE = "恢复内置"
+CORE_RESTORE = "恢复内置 {version}"
 CORE_ROLLBACK = "回退到 {version}"
 CORE_UNCHECKED = "更换 Core 将在下次启动时生效。桌面编辑器单独更新。"
 CORE_CHECKING = "正在检查 Windows 版 Core…"
