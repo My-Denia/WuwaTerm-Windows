@@ -92,8 +92,12 @@ class Document:
         return _plan(self)
 
     @property
+    def resumable(self) -> bool:
+        return self.info["resumable"]
+
+    @property
     def needs_pairing(self) -> bool:
-        return bool(self.info["pending"] and self.target and not self.planned.pending and self.planned.unresolved)
+        return bool(self.target and self.info["pending"] and not self.resumable)
 
     def protection(self, *, listed=False):
         """Compatibility field for v6 files. New decisions live on the units."""
@@ -144,7 +148,6 @@ class Notice(NamedTuple):
 
 
 class Plan(NamedTuple):
-    document: Document
     pending: list[Slot]
     notices: list[Notice]
     done: list[dict]
@@ -155,23 +158,14 @@ class Plan(NamedTuple):
 
 def _plan(doc, split=False):
     p = doc.query("plan", split=split)
-    return Plan(doc, [Slot(r["start"], r["end"], r["at"], tuple(r["replace"]) if r.get("replace") else None)
-                      for r in p["pending"]],
+    return Plan([Slot(r["start"], r["end"], r["at"], tuple(r["replace"]) if r.get("replace") else None)
+                 for r in p["pending"]],
                 [Notice(**n) for n in p["notices"]], p["done"],
                 p["unresolved"], p["proposed"], p["omitted"])
 
 
 def plan(doc, *, split=False):
     return _plan(doc, True) if split else doc.planned
-
-
-def untranslated_spans(doc):
-    p = plan(doc)
-    return [(s.start, s.end) for s in p.pending] + list(map(tuple, p.unresolved))
-
-
-def untranslated(doc):
-    return doc.info["pending"] and bool(plan(doc).pending)
 
 
 def translations_of(doc, spans):
@@ -188,10 +182,10 @@ def realign(doc, alignments, *, action="align"):
     return doc.change("align", pairs=alignments, action=action)
 
 
-def mark(result, request, ranges=None, *, over=None):
+def mark(doc, request, ranges=None, *, over=None):
     if request is None:
         raise ValueError("missing request identity")
-    return result.document.change("mark", token=request, ranges=ranges, over=over)
+    return doc.change("mark", token=request, ranges=ranges, over=over)
 
 
 def asked(doc, request):

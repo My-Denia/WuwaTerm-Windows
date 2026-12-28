@@ -11,8 +11,8 @@ Replaces O(N) QListWidget `.clear() + addItem()` rebuilds and uncached
 """
 from __future__ import annotations
 
-from collections.abc import Hashable, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Hashable, Iterator, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from PySide6.QtCore import (
@@ -56,7 +56,6 @@ class ReviewRow:
     selectable: bool = True
     filter_keys: frozenset[str] = frozenset({"all"})
     row_id: Hashable | None = None
-    group_id: Hashable | None = None
 
     def resolved_tooltip(self) -> str:
         if self.state is None:
@@ -193,39 +192,15 @@ class ReviewListModel(QAbstractListModel):
                 changed_indices.append(idx)
         self._emit_changed_ranges(changed_indices)
 
-    def clear(self) -> None:
-        if not self._rows:
-            return
-        self.beginResetModel()
-        self._rows = []
-        self._row_id_to_index.clear()
-        self.endResetModel()
-
-    def append_rows(self, rows: Sequence[ReviewRow]) -> None:
-        if not rows:
-            return
-        start = len(self._rows)
-        self.beginInsertRows(QModelIndex(), start, start + len(rows) - 1)
-        self._rows.extend(rows)
-        for offset, row in enumerate(rows):
-            if row.row_id is not None:
-                self._row_id_to_index.setdefault(row.row_id, start + offset)
-        self.endInsertRows()
-
-    def update_row(self, row: int, item: ReviewRow) -> None:
-        if not 0 <= row < len(self._rows):
-            return
-        previous = self._rows[row]
-        self._rows[row] = item
-        if previous.row_id != item.row_id:
-            self._rebuild_id_index()
-        idx = self.index(row, 0)
-        self.dataChanged.emit(idx, idx)
+    def __iter__(self) -> Iterator[ReviewRow]:
+        return iter(self._rows)
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
         if not index.isValid() or not 0 <= index.row() < len(self._rows):
             return None
         row = self._rows[index.row()]
+        if role == AUX_ROLE:
+            return row.aux_data
         if role == Qt.ItemDataRole.DisplayRole:
             return row.text
         if role == Qt.ItemDataRole.DecorationRole:
@@ -238,8 +213,6 @@ class ReviewListModel(QAbstractListModel):
             )
         if role == Qt.ItemDataRole.UserRole:
             return row.user_data
-        if role == AUX_ROLE:
-            return row.aux_data
         return None
 
     def flags(self, index: QModelIndex) -> Qt.ItemFlag:
@@ -355,7 +328,7 @@ class CachedRowDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option, index: QModelIndex) -> QSize:  # noqa: N802
         view = self.parent()
-        if not isinstance(view, QListView):
+        if not isinstance(view, QListView) or view.uniformItemSizes():
             return super().sizeHint(option, index)
         text = index.data(Qt.ItemDataRole.DisplayRole)
         if not isinstance(text, str) or not text:
@@ -377,54 +350,10 @@ class CachedRowDelegate(QStyledItemDelegate):
             painter.restore()
 
 
-class _ModelRowProxy:
-    """Lightweight value accessor over one row of a ModelListView."""
-
-    __slots__ = ("_view", "_row")
-
-    def __init__(self, view: "ModelListView", row: int) -> None:
-        self._view = view
-        self._row = row
-
-    def _index(self) -> QModelIndex:
-        return self._view.model().index(self._row, 0)
-
-    def text(self) -> str:
-        val = self._index().data(Qt.ItemDataRole.DisplayRole)
-        return val if isinstance(val, str) else ""
-
-    def toolTip(self) -> str:  # noqa: N802
-        val = self._index().data(Qt.ItemDataRole.ToolTipRole)
-        return val if isinstance(val, str) else ""
-
-    def icon(self) -> QIcon:
-        val = self._index().data(Qt.ItemDataRole.DecorationRole)
-        return val if isinstance(val, QIcon) else QIcon()
-
-    def data(self, role: int = Qt.ItemDataRole.UserRole) -> Any:
-        return self._index().data(role)
-
-    def flags(self) -> Qt.ItemFlag:
-        return self._view.model().flags(self._index())
-
-    def setText(self, text: str) -> None:  # noqa: N802
-        src_row = self._view._source_row(self._row)
-        existing = self._view.source_model.row_at(src_row)
-        if existing is not None:
-            self._view.source_model.update_row(src_row, replace(existing, text=text))
-
-    def setToolTip(self, tooltip: str) -> None:  # noqa: N802
-        src_row = self._view._source_row(self._row)
-        existing = self._view.source_model.row_at(src_row)
-        if existing is not None:
-            self._view.source_model.update_row(src_row, replace(existing, tooltip=tooltip))
-
-
 class ModelListView(QListView):
     """QListView backed by ReviewListModel + ReviewFilterProxyModel + CachedRowDelegate."""
 
     currentRowChanged = Signal(int)
-    itemClicked = Signal(object)
 
     def __init__(self, parent: QWidget | None = None, *, fit_rows: int | None = None) -> None:
         super().__init__(parent)
@@ -445,7 +374,6 @@ class ModelListView(QListView):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollMode(QListView.ScrollMode.ScrollPerPixel)
         self.selectionModel().currentChanged.connect(self._on_current_changed)
-        self.clicked.connect(self._on_clicked)
         self.proxy_model.rowsAboutToBeRemoved.connect(self._on_proxy_about_to_change)
         self.proxy_model.rowsAboutToBeInserted.connect(self._on_proxy_about_to_change)
         self.proxy_model.modelAboutToBeReset.connect(self._on_proxy_about_to_change)
@@ -467,9 +395,6 @@ class ModelListView(QListView):
             return -1
         src = self.proxy_model.mapToSource(idx)
         return src.row() if src.isValid() else -1
-
-    def _source_row(self, proxy_row: int) -> int:
-        return self.source_row_for_proxy(proxy_row)
 
     def proxy_row_for_source(self, source_row: int) -> int:
         if self._is_identity_proxy():
@@ -558,10 +483,6 @@ class ModelListView(QListView):
         if row != self._emitted_row:
             self._emitted_row = row
             self.currentRowChanged.emit(row)
-
-    def _on_clicked(self, index: QModelIndex) -> None:
-        if index.isValid():
-            self.itemClicked.emit(_ModelRowProxy(self, index.row()))
 
     def _capture_scroll_anchor(self) -> tuple[Hashable | None, int, int, bool]:
         sb = self.verticalScrollBar()
@@ -656,9 +577,6 @@ class ModelListView(QListView):
         if final_row != prev_emitted and not self.signalsBlocked():
             self.currentRowChanged.emit(final_row)
 
-    def update_row(self, row: int, item: ReviewRow) -> None:
-        self.source_model.update_row(row, item)
-
     def set_filter_key(self, key: str | None) -> None:
         normalized = None if key in (None, "all") else key
         if normalized == self.proxy_model.filter_key():
@@ -686,7 +604,7 @@ class ModelListView(QListView):
         if final_row != prev_emitted and not self.signalsBlocked():
             self.currentRowChanged.emit(final_row)
 
-    # -- Convenience row API (compatible with existing view & test callers) -
+    # -- Selection ---------------------------------------------------------
 
     def count(self) -> int:
         return self.proxy_model.rowCount()
@@ -717,42 +635,11 @@ class ModelListView(QListView):
                 self._emitted_row = -1
                 self.currentRowChanged.emit(-1)
 
-    def item(self, row: int) -> _ModelRowProxy | None:
-        if not 0 <= row < self.count():
-            return None
-        return _ModelRowProxy(self, row)
-
-    def scrollToItem(self, item: _ModelRowProxy | None) -> None:  # noqa: N802
-        if item is None:
-            return
-        idx = self.proxy_model.index(item._row, 0)
-        if idx.isValid():
-            self.scrollTo(idx)
-
-    def visualItemRect(self, item: _ModelRowProxy | None) -> QRect:  # noqa: N802
-        if item is None:
-            return QRect()
-        idx = self.proxy_model.index(item._row, 0)
-        if not idx.isValid():
-            return QRect()
-        return self.visualRect(idx)
-
     def clear(self) -> None:
         had_current = self._emitted_row != -1 or self.currentRow() != -1
         self.set_rows(())
         if had_current and not self.signalsBlocked():
             self.currentRowChanged.emit(-1)
-
-    def addItem(self, item: str | ReviewRow) -> None:  # noqa: N802
-        row = item if isinstance(item, ReviewRow) else ReviewRow(text=str(item))
-        self.source_model.append_rows((row,))
-        if self.fit_rows:
-            self.fit_height()
-
-    def addItems(self, texts: Sequence[str]) -> None:  # noqa: N802
-        self.source_model.append_rows([ReviewRow(text=str(t)) for t in texts])
-        if self.fit_rows:
-            self.fit_height()
 
     def sizeHintForRow(self, row: int) -> int:  # noqa: N802
         if not 0 <= row < self.count():

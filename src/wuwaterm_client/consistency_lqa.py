@@ -3,7 +3,7 @@
 Delegates cross-segment variant scanning, personal-glossary drift detection,
 official-collision blocking, and deterministic patch planning to the shared
 Core Rust text kernel (``_wuwaterm_text_kernel``: ``lqa_scan_v1_json``,
-``lqa_plan_v1_json``, ``anchor_extract_v1_json``).
+``lqa_plan_v1_json``).
 
 Pure Python + native kernel: no Qt, no HTTP. All offsets are Unicode scalars.
 """
@@ -73,7 +73,7 @@ class DocSpan:
 
 
 @dataclass(frozen=True)
-class RenderingVariantOccurrence:
+class Occurrence:
     segment_index: int
     source_span: DocSpan | None
     target_span: DocSpan | None
@@ -85,7 +85,7 @@ class RenderingVariant:
     display: str
     count: int
     segment_indices: tuple[int, ...]
-    occurrences: tuple[RenderingVariantOccurrence, ...]
+    occurrences: tuple[Occurrence, ...]
 
 
 @dataclass(frozen=True)
@@ -99,13 +99,6 @@ class SourceInconsistencyIssue:
 
 
 @dataclass(frozen=True)
-class PersonalDriftSegment:
-    segment_index: int
-    source_span: DocSpan | None
-    target_span: DocSpan | None
-
-
-@dataclass(frozen=True)
 class PersonalDriftIssue:
     kind: Literal["personal_glossary_drift"]
     id: str
@@ -115,7 +108,7 @@ class PersonalDriftIssue:
     expected_target: str
     entry_kind: PersonalRuleKind
     segment_indices: tuple[int, ...]
-    segments: tuple[PersonalDriftSegment, ...]
+    segments: tuple[Occurrence, ...]
 
 
 ConsistencyIssue = SourceInconsistencyIssue | PersonalDriftIssue
@@ -148,15 +141,15 @@ class ConsistencyDraftSnapshot:
     document: Document = field(compare=False)
     direction: Direction
     revision: tuple[object, int]
-    rows: Mapping[int, dict] = field(compare=False, repr=False)
 
     @cached_property
     def segments(self) -> list[ConsistencySegment]:
         doc = self.document
+        if not doc.info["linked"]:
+            return []
         return [
-            ConsistencySegment(i, doc.source[a:b], doc.target[x:y], a, b, x, y, row["protected"])
-            for i, row in self.rows.items()
-            for a, b in (row["source"],) for x, y in (row["target"],)
+            ConsistencySegment(i, doc.source[a:b], doc.target[x:y], a, b, x, y, protected)
+            for i, (a, b), (x, y), protected in doc.snapshot.review_links()
         ]
 
 
@@ -269,12 +262,6 @@ def clean_control_text(text: str) -> str:
 
 def _source_key(text: str) -> str:
     return " ".join(clean_control_text(text).split()).lower()
-
-
-def _target_key(text: str) -> str:
-    cleaned = clean_control_text(text)
-    stripped = "".join(" " if unicodedata.category(ch)[0] in ("P", "S") else ch for ch in cleaned)
-    return _source_key(stripped) or _source_key(cleaned)
 
 
 def _collision_key(surface: str) -> str:
@@ -395,8 +382,7 @@ def collect_session_official_terms(
     *,
     reports: Sequence[Mapping[str, Any]] | None = None,
     segments: Sequence[Mapping[str, Any]] | None = None,
-    document_prompt_ref: Any = None,
-    segment_prompt_refs: Mapping[str, Any] | None = None,
+    prompt_records: Iterable[Any] = (),
     lookup_matches: Iterable[Any] | None = None,
     extra_terms: Iterable[KnownOfficialTerm | Mapping[str, Any]] | None = None,
 ) -> OfficialTermIndex:
@@ -432,8 +418,8 @@ def collect_session_official_terms(
                 if isinstance(cand, Mapping):
                     collected.append(KnownOfficialTerm(zh=str(cand.get("zh") or ""), en=str(cand.get("en") or "")))
 
-    def _push_ref(record: Any) -> None:
-        refs = _attr_or_key(record, "references") if record is not None else None
+    for record in prompt_records:
+        refs = _attr_or_key(record, "references")
         for item in (_attr_or_key(refs, "items") or () if refs is not None else ()):
             if str(_attr_or_key(item, "kind", "") or "") not in ("locked_term", "dictionary_reference"):
                 continue
@@ -445,9 +431,6 @@ def collect_session_official_terms(
                 d = "en" if (zh and k == _collision_key(zh)) else "zh" if (en and k == _collision_key(en)) else ("en" if _has_han(src) else "zh")
             collected.append(KnownOfficialTerm(zh=zh, en=en, source=src, direction=d))
 
-    _push_ref(document_prompt_ref)
-    for key in sorted(segment_prompt_refs or ()):
-        _push_ref(segment_prompt_refs[key])  # type: ignore[index]
     for match in lookup_matches or ():
         zh, en = str(_attr_or_key(match, "zh", "") or ""), str(_attr_or_key(match, "en", "") or "")
         if zh or en:
@@ -567,12 +550,12 @@ def _locate_doc_span(seg_start: int, text: str, needle: str) -> DocSpan | None:
     return DocSpan(seg_start, seg_start + len(text), text)
 
 
-def _extract_segment_pairs(segments: Sequence[ConsistencySegment]) -> list[list[tuple[str, str]]]:
-    req = {"segments": [{"source_text": clean_control_text(s.source), "target_text": clean_control_text(s.target)} for s in segments]}
-    resp = json.loads(_native_kernel().anchor_extract_v1_json(json.dumps(req, ensure_ascii=False)))
-    if not resp.get("ok"):
-        return [[] for _ in segments]
-    return [[(str(p[0]), str(p[1])) for p in item.get("renderings") or ()] for item in resp["data"]]
+def _observed_span(base: int, raw: str, sent: str, start: int, end: int) -> DocSpan:
+    # If sanitizing a paste moved the offsets, highlight the original
+    # passage rather than a different word at the cleaned position.
+    if raw != sent:
+        return DocSpan(base, base + len(raw), raw)
+    return DocSpan(base + start, base + end, raw[start:end])
 
 
 def scan_consistency_lqa(
@@ -587,6 +570,7 @@ def scan_consistency_lqa(
         if not segments:
             return EMPTY_CONSISTENCY_SCAN
         snapshot, rules_meta, _ = _prepare_snapshot(segments, draft.direction, personal_terms, official_terms)
+        snapshot["include_positions"] = True
         scanned_count = len(segments)
         resp = json.loads(
             _native_kernel().lqa_scan_v1_json(
@@ -599,56 +583,36 @@ def scan_consistency_lqa(
     truncated = bool(data.get("truncated"))
     collisions = tuple(int(i) for i in (data.get("collisions") or ()))
 
-    raw_variants: Mapping[str, Mapping[str, Mapping[str, Any]]] = data.get("variants") or {}
-    conflicting_keys = {sk: vm for sk, vm in raw_variants.items() if isinstance(vm, Mapping) and len(vm) >= 2}
-
-    per_seg_pairs = _extract_segment_pairs(segments) if conflicting_keys else []
-    pairs_by_skey: dict[str, list[tuple[int, str, str]]] = {}
-    for pos, pairs in enumerate(per_seg_pairs):
-        for s_surf, t_surf in pairs:
-            skey = _source_key(s_surf)
-            if skey in conflicting_keys:
-                pairs_by_skey.setdefault(skey, []).append((pos, s_surf, t_surf))
-
     inconsistencies: list[SourceInconsistencyIssue] = []
-    for skey, vmap in sorted(conflicting_keys.items()):
-        display_source = skey
-        occ_by_target: dict[str, list[tuple[int, str, str]]] = {}
-        for pos, s_surf, t_surf in pairs_by_skey.get(skey, ()):
-            if display_source == skey:
-                display_source = s_surf
-            occ_by_target.setdefault(_target_key(t_surf), []).append((pos, s_surf, t_surf))
+    for skey, vmap in sorted(data["variants"].items()):
+        if len(vmap) < 2:
+            continue
         variants: list[RenderingVariant] = []
         issue_segs: set[int] = set()
-        for tkey, info in sorted(vmap.items(), key=lambda kv: (-int(kv[1]["count"]), int(kv[1]["first_segment"]), kv[0])):
-            disp = str(info["target"])
-            first_pos = int(info["first_segment"])
-            matched = occ_by_target.get(tkey) or []
-            if not any(p == first_pos for p, _, _ in matched) and 0 <= first_pos < len(segments):
-                matched = [(first_pos, display_source, disp), *matched]
-            occs: list[RenderingVariantOccurrence] = []
-            seg_ids: list[int] = []
-            seen_pos: set[int] = set()
-            for pos, s_surf, t_surf in matched:
-                if pos in seen_pos or not (0 <= pos < len(segments)):
-                    continue
-                seen_pos.add(pos)
-                seg_item = segments[pos]
-                seg_ids.append(seg_item.index)
-                issue_segs.add(seg_item.index)
-                occs.append(RenderingVariantOccurrence(
-                    segment_index=seg_item.index,
-                    source_span=_locate_doc_span(seg_item.source_start, seg_item.source, s_surf),
-                    target_span=_locate_doc_span(seg_item.target_start, seg_item.target, t_surf),
+        first = None
+        for tkey, info in sorted(vmap.items(), key=lambda kv: (-kv[1]["count"], kv[1]["first_segment"], kv[0])):
+            occs: list[Occurrence] = []
+            seg_ids: set[int] = set()
+            for pos, a, b, x, y in info["positions"]:
+                item = segments[pos]
+                sent = snapshot["segments"][pos]
+                seg_ids.add(item.index)
+                if first is None or (pos, a) < first[:2]:
+                    first = (pos, a, sent["source"][a:b])
+                occs.append(Occurrence(
+                    segment_index=item.index,
+                    source_span=_observed_span(item.source_start, item.source, sent["source"], a, b),
+                    target_span=_observed_span(item.target_start, item.target, sent["target"], x, y),
                 ))
+            issue_segs.update(seg_ids)
             variants.append(RenderingVariant(
-                key=tkey, display=disp, count=int(info["count"]),
+                key=tkey, display=info["target"], count=info["count"],
                 segment_indices=tuple(sorted(seg_ids)), occurrences=tuple(occs),
             ))
         inconsistencies.append(SourceInconsistencyIssue(
             kind="source_rendering_inconsistency",
             id=f"inconsistency:{skey}",
-            source=display_source,
+            source=first[2],
             source_key=skey,
             variants=tuple(variants),
             segment_indices=tuple(sorted(issue_segs)),
@@ -660,13 +624,13 @@ def scan_consistency_lqa(
         if not (0 <= idx < len(rules_meta)) or not pos_list:
             continue
         rule = rules_meta[idx]
-        drift_segs: list[PersonalDriftSegment] = []
+        drift_segs: list[Occurrence] = []
         seg_ids: list[int] = []
         for pos in pos_list:
             if 0 <= int(pos) < len(segments):
                 seg_item = segments[int(pos)]
                 seg_ids.append(seg_item.index)
-                drift_segs.append(PersonalDriftSegment(
+                drift_segs.append(Occurrence(
                     segment_index=seg_item.index,
                     source_span=_locate_doc_span(seg_item.source_start, seg_item.source, rule.source),
                     target_span=_locate_doc_span(seg_item.target_start, seg_item.target, ""),

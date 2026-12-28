@@ -65,13 +65,6 @@ def for_verdict(verdict: str | None, *, saved: bool = False, recheck: bool = Fal
     }.get(verdict or "", UNEVALUATED)
 
 
-def for_group(status: str, *, saved: bool = False) -> str:
-    """A term group's status (``segment_records.group_status``)."""
-    if saved and status == "pending":
-        return STALE
-    return {"confirmed": VERIFIED, "inconsistent": CONFLICT, "pending": NEEDS_CHECK}.get(status, UNEVALUATED)
-
-
 def for_segment(status: str) -> str:
     """A segment row's state (``strings.MANUSCRIPT_SEGMENT_STATUS`` keys)."""
     return {

@@ -843,7 +843,6 @@ def test_missing_target_span_is_manual_and_lookup_uses_real_source(qapp) -> None
             qapp.processEvents()
             assert view.findings.currentRow() == 0
             assert view.manual_edit_label.isVisible()
-            assert not view.replace_toggle.isVisible()
             assert not view.replacement_area.isVisible()
             assert not view.replace_button.isEnabled()
             assert "term" in view.finding_title.text()
@@ -878,11 +877,8 @@ def test_replacement_action_requires_a_located_nonverified_finding(qapp, verdict
             await asyncio.sleep(0)
             qapp.processEvents()
             assert not view.manual_edit_label.isVisible()
-            assert view.replace_toggle.isVisible() == (verdict == "confirmed_conflict")
-            assert not view.replacement_area.isVisible()
+            assert view.replacement_area.isVisible() == (verdict == "confirmed_conflict")
             if verdict == "confirmed_conflict":
-                view.replace_toggle.click()
-                assert view.replacement_area.isVisible()
                 assert view.replace_button.isEnabled()
         finally:
             view.close()
@@ -978,20 +974,20 @@ def test_current_report_survives_preedit_cancel_with_correct_locations(qapp, sid
         request_id = view.request_id_label.text()
         generation = view._controller.reviews.generation
         report_label = view.report_label.text()
-        items = [view.findings.item(i).text() for i in range(view.findings.count())]
+        items = [view.findings.model().index(i, 0).data() for i in range(view.findings.count())]
         assert view.replace_button.isEnabled() and view.undo_button.isEnabled() and view.redo_button.isEnabled()
         for widget in (editor, reference):
             QCoreApplication.sendEvent(widget, QInputMethodEvent("ni", []))
         assert view._review_state == "current" and view._report == response
         assert view._payload == before and view._controller.reviews.generation == generation
         assert view.request_id_label.text() == request_id and view.report_label.text() == report_label
-        assert [view.findings.item(i).text() for i in range(view.findings.count())] == items
+        assert [view.findings.model().index(i, 0).data() for i in range(view.findings.count())] == items
         assert not view.findings.isEnabled() and not view.replace_button.isEnabled()
         assert not view.review_button.isEnabled() and not view.undo_button.isEnabled() and not view.redo_button.isEnabled()
         assert highlight(editor) == []
         assert highlight(other) == original_highlights[1 if side == "source" else 0]
         QTest.mouseClick(view.findings.viewport(), Qt.MouseButton.LeftButton,
-                         pos=view.findings.visualItemRect(view.findings.item(1)).center())
+                         pos=view.findings.visualRect(view.findings.model().index(1, 0)).center())
         assert view.findings.currentRow() == 0 and editor._ime_active
 
         for widget in (editor, reference):
@@ -1142,8 +1138,8 @@ def test_conflicting_imported_choices_require_explicit_undoable_removal(qapp, tm
     assert view.save_document() is False
     assert "无法保存" in view.status_label.text() and path.read_bytes() == before_bytes
     assert view.conflict_list.count() == 2
-    assert "不是术语" in view.conflict_list.item(0).text()
-    assert "原文" in view.conflict_list.item(1).text()
+    assert "不是术语" in view.conflict_list.model().index(0, 0).data()
+    assert "原文" in view.conflict_list.model().index(1, 0).data()
     view.conflict_list.setCurrentRow(1)
     view.remove_choice_button.click()
     assert view._payload["choices"] == [first] and view._payload["history"] == value["history"]
@@ -1419,8 +1415,8 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             view._show_track(TRACK_SEGMENTS)
             assert view._review_state == "none"
             assert view._progress()[:2] == (0, 1)
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["pending"] in view.segment_list.item(0).text()
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["reviewed"] not in view.segment_list.item(0).text()
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["pending"] in view.segment_list.model().index(0, 0).data()
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["reviewed"] not in view.segment_list.model().index(0, 0).data()
 
             # 2) "current": reviewed ("已审"), progress 1/1
             view._start_review()
@@ -1429,7 +1425,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             view._refresh_segments()
             assert view._review_state == "current"
             assert view._progress()[:2] == (1, 1)
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["reviewed"] in view.segment_list.item(0).text()
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["reviewed"] in view.segment_list.model().index(0, 0).data()
 
             # Save with history so we can test "history" state on reopen
             saved_file = tmp_path / "short_history.json"
@@ -1444,7 +1440,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             view._refresh_segments()
             assert view._review_state == "stale"
             assert view._progress()[:2] == (0, 1)
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["stale"] in view.segment_list.item(0).text()
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["stale"] in view.segment_list.model().index(0, 0).data()
 
             # 4) "history" (reopened file with saved history report, unverified in session): pending ("待审"), 0/1
             view._controller.edits.mark_saved()
@@ -1453,7 +1449,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             view._refresh_segments()
             assert view._review_state == "history"
             assert view._progress()[:2] == (0, 1)
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["pending"] in view.segment_list.item(0).text()
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["pending"] in view.segment_list.model().index(0, 0).data()
 
             # 5) "error" (failed review request): failed ("未完成"), progress 0/1
             fail_next = True
@@ -1463,7 +1459,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             view._refresh_segments()
             assert view._review_state == "error"
             assert view._progress()[:2] == (0, 1)
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["failed"] in view.segment_list.item(0).text()
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["failed"] in view.segment_list.model().index(0, 0).data()
         finally:
             await client.aclose()
 
@@ -1574,11 +1570,14 @@ def test_long_manuscript_term_groups_filters_reasons_choice_and_single_occurrenc
 
             # Grouped view is default in long mode!
             assert view.term_view_combo.currentData() == "grouped"
-            assert view.term_groups.isVisible() and not view.findings.isVisible()
-            rows_text = [view.term_groups.item(r).text() for r in range(view.term_groups.count())]
-            assert any("椿（2 处）" in t and "Camellya ×1 · Camelia ×1" in t for t in rows_text)
-            assert any("红椿蕊（1 处）" in t for t in rows_text)
-            assert any("香椿（1 处）" in t and "未评估" in t for t in rows_text)
+            assert view.findings.isVisible()
+            rows_text = [view.findings.model().index(r, 0).data() for r in range(view.findings.count())]
+            assert len(rows_text) == 4
+            assert any("红椿蕊" in t for t in rows_text)
+            assert any("香椿" in t and "普通词义" in t for t in rows_text)
+            assert view.select_finding_index(0)
+            assert "椿 · 2 处" in view.terms_note.text()
+            assert "Camellya ×1 · Camelia ×1" in view.terms_note.text()
 
             # Filter by not_evaluated -> selects 香椿 and displays localized ordinary_word explanation
             view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("not_evaluated"))
@@ -1588,14 +1587,14 @@ def test_long_manuscript_term_groups_filters_reasons_choice_and_single_occurrenc
             assert view.finding_reason.isVisible()
             assert strings.MANUSCRIPT_NOT_EVALUATED_DETAIL["ordinary_word"] == view.finding_reason.text()
 
-            # Reset filter to "all", select segment #2's "椿 -> Camelia" occurrence in term_groups
+            # Reset filter to "all", select segment #2's "椿 -> Camelia" occurrence in the result list
             view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
             qapp.processEvents()
             camelia_row = next(
-                r for r in range(view.term_groups.count())
-                if "#2" in view.term_groups.item(r).text() and "Camelia" in view.term_groups.item(r).text()
+                r for r in range(view.findings.count())
+                if "#2" in view.findings.model().index(r, 0).data() and "Camelia" in view.findings.model().index(r, 0).data()
             )
-            view.term_groups.setCurrentRow(camelia_row)
+            view.findings.setCurrentRow(camelia_row)
             qapp.processEvents()
 
             # Highlights exact segment #2 source/target spans and binds choice + single-occurrence replace
@@ -1711,10 +1710,10 @@ def test_pending_filter_shows_an_inconsistent_group_that_holds_a_place_to_check(
 
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("pending"))
         qapp.processEvents()
-        rows = [view.term_groups.item(r).text() for r in range(view.term_groups.count())]
+        rows = [view.findings.model().index(r, 0).data() for r in range(view.findings.count())]
         assert rows, "the 待处理 filter must not be empty while a 待确认 place exists"
         assert strings.MANUSCRIPT_TERM_FILTER_EMPTY not in view.finding_title.text()
-        assert any("椿（2 处）" in row for row in rows)
+        assert len(rows) == 2 and "椿 · 2 处" in view.terms_note.text()
         assert any(strings.MANUSCRIPT_VERDICT_NEEDS_REVIEW in row and "#2" in row for row in rows)
     finally:
         view.close()
@@ -1752,7 +1751,7 @@ def test_replacing_one_occurrence_never_leaves_a_header_claiming_the_term_is_set
         assert [g["count"] for g in view._terms.groups] == [2]
         # Default "仅看未处理" filter hides confirmed groups until switched to "all".
         assert view.term_filter_combo.currentData() == "unhandled"
-        assert view.term_groups.count() == 0
+        assert view.findings.count() == 0
         assert view.finding_title.text() == strings.MANUSCRIPT_TERM_FILTER_UNHANDLED_EMPTY.format(count=2)
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
         qapp.processEvents()
@@ -1765,9 +1764,9 @@ def test_replacing_one_occurrence_never_leaves_a_header_claiming_the_term_is_set
         qapp.processEvents()
         assert strings.MANUSCRIPT_SEGMENTS_FINISHED.format(count=2) in view.semantic_progress.text()
 
-        target_row = next(r for r in range(view.term_groups.count())
-                          if "#2" in view.term_groups.item(r).text())
-        view.term_groups.setCurrentRow(target_row)
+        target_row = next(r for r in range(view.findings.count())
+                          if "#2" in view.findings.model().index(r, 0).data())
+        view.findings.setCurrentRow(target_row)
         qapp.processEvents()
         view.replacement_edit.setText("Calibrator")
         view._replace_one()
@@ -1780,13 +1779,12 @@ def test_replacing_one_occurrence_never_leaves_a_header_claiming_the_term_is_set
         assert parts.segments[1]["status"] == "pending"
         assert all(record["status"] == "done" for i, record in enumerate(parts.segments) if i != 1)
 
-        rows = [view.term_groups.item(r).text() for r in range(view.term_groups.count())]
-        headers = [row for row in rows if row.startswith(">")]
-        assert len(headers) == 1, rows
-        # The header may not call the term settled while segment #2 owes a check.
-        assert strings.MANUSCRIPT_TERM_GROUP_STATUS["confirmed"] not in headers[0], headers[0]
-        assert strings.MANUSCRIPT_TERM_FILTER_PENDING in headers[0], headers[0]
-        assert strings.MANUSCRIPT_TERM_GROUP_UNVERIFIED.format(count=1, segments="#2") in headers[0], headers[0]
+        # The remaining occurrence must show the missing check in its group.
+        assert view.findings.count() == 1 and view.terms_note.isVisible()
+        header = view.terms_note.text()
+        assert strings.MANUSCRIPT_TERM_GROUP_STATUS["confirmed"] not in header
+        assert strings.MANUSCRIPT_TERM_FILTER_PENDING in header
+        assert strings.MANUSCRIPT_TERM_GROUP_UNVERIFIED.format(count=1, segments="#2") in header
 
         status = view.semantic_progress.text()
         assert strings.MANUSCRIPT_SEGMENTS_FINISHED.format(count=2) not in status
@@ -1827,8 +1825,8 @@ def _one_place_term_handler(candidate: dict, *, verdict: str, matcher: dict,
 
 
 def _term_rows(view) -> tuple[list[str], list[str]]:
-    rows = [view.term_groups.item(r).text() for r in range(view.term_groups.count())]
-    return [row for row in rows if row.startswith(">")], [row for row in rows if row.startswith("#")]
+    rows = [view.findings.model().index(r, 0).data() for r in range(view.findings.count())]
+    return [view.finding_title.toolTip()], rows
 
 
 def _run_review(view) -> None:
@@ -1867,7 +1865,7 @@ def test_a_reopened_saved_manuscript_shows_its_terms_as_pending_not_confirmed(qa
     try:
         # 1) Checked basis: the place is verified (hidden under default "unhandled", shown under "all").
         assert view._term_basis is not None
-        assert view.term_groups.count() == 0
+        assert view.findings.count() == 0
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
         qapp.processEvents()
         headers, places = _term_rows(view)
@@ -1886,7 +1884,7 @@ def test_a_reopened_saved_manuscript_shows_its_terms_as_pending_not_confirmed(qa
         headers, places = _term_rows(view)
         assert len(headers) == 1 and len(places) == 1, headers + places
         assert group["saved_count"] == 1
-        assert "椿（1 处）" in headers[0] and "Camellya ×1" in headers[0]
+        assert "椿 · 1 处" in headers[0] and "Camellya ×1" in headers[0]
         assert strings.MANUSCRIPT_TERM_GROUP_STATUS_SAVED in headers[0], headers[0]
         assert strings.MANUSCRIPT_TERM_SAVED_NOTE in headers[0], headers[0]
         assert strings.MANUSCRIPT_TERM_GROUP_STATUS["confirmed"] not in headers[0], headers[0]
@@ -1896,7 +1894,7 @@ def test_a_reopened_saved_manuscript_shows_its_terms_as_pending_not_confirmed(qa
         # The 已确认 filter cannot reach it; 待处理 must, or the places would vanish.
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("confirmed"))
         qapp.processEvents()
-        assert view.term_groups.count() == 0
+        assert view.findings.count() == 0
         assert view.finding_title.text() == strings.MANUSCRIPT_TERM_FILTER_EMPTY
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("pending"))
         qapp.processEvents()
@@ -1909,8 +1907,8 @@ def test_a_reopened_saved_manuscript_shows_its_terms_as_pending_not_confirmed(qa
         qapp.processEvents()
         view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
         qapp.processEvents()
-        assert view.findings.isVisible() and not view.term_groups.isVisible()
-        row_text = view.findings.item(0).text()
+        assert view.findings.isVisible()
+        row_text = view.findings.model().index(0, 0).data()
         assert "Camellya" in row_text and strings.MANUSCRIPT_TERM_SAVED_NOTE in row_text, row_text
         assert strings.MANUSCRIPT_VERDICT_VERIFIED not in row_text, row_text
         # The occurrence detail names the check, not 术语通过.
@@ -1923,7 +1921,7 @@ def test_a_reopened_saved_manuscript_shows_its_terms_as_pending_not_confirmed(qa
         headers, places = _term_rows(view)
         assert strings.MANUSCRIPT_TERM_GROUP_STATUS["confirmed"] in headers[0], headers[0]
         assert strings.MANUSCRIPT_TERM_SAVED_NOTE not in headers[0]
-        row_text = view.findings.item(0).text()
+        row_text = view.findings.model().index(0, 0).data()
         assert strings.MANUSCRIPT_VERDICT_VERIFIED in row_text and strings.MANUSCRIPT_TERM_SAVED_NOTE not in row_text
         assert view.finding_verdict.text() == strings.MANUSCRIPT_VERDICT_VERIFIED
 
@@ -1937,7 +1935,7 @@ def test_a_reopened_saved_manuscript_shows_its_terms_as_pending_not_confirmed(qa
         assert strings.MANUSCRIPT_TERM_SAVED_NOTE not in headers[0]
         assert strings.MANUSCRIPT_FINDING_RECHECK in places[0] and strings.MANUSCRIPT_VERDICT_VERIFIED in places[0], places[0]
         # The same place in order view carries 需重新检查 next to the saved verdict.
-        row_text = view.findings.item(0).text()
+        row_text = view.findings.model().index(0, 0).data()
         assert strings.MANUSCRIPT_FINDING_RECHECK in row_text, row_text
         assert strings.MANUSCRIPT_TERM_SAVED_NOTE not in row_text, row_text
     finally:
@@ -1997,7 +1995,7 @@ def test_a_saved_not_a_term_choice_is_recorded_but_never_confirmed_before_the_ch
 
         view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
         qapp.processEvents()
-        row_text = view.findings.item(0).text()
+        row_text = view.findings.model().index(0, 0).data()
         assert strings.MANUSCRIPT_TERM_SAVED_NOTE in row_text, row_text
         assert "未评估（已标记为非术语）" not in row_text, row_text
         assert "已记录选择" in row_text, row_text
@@ -2371,12 +2369,6 @@ def test_long_manuscript_finding_row_ids_stable_after_prepending_paragraph(qapp)
         assert row0_before.row_id is not None and row1_before.row_id is not None
         assert row0_before.row_id != view._report["findings"][0]["id"]
         assert row1_before.row_id != view._report["findings"][1]["id"]
-        group_ids_before = {
-            view.term_groups.source_model.row_at(r).row_id
-            for r in range(view.term_groups.source_model.rowCount())
-            if view.term_groups.source_model.row_at(r).user_data is not None
-        }
-
         # Select second finding (p2's 椿) before prepending a new paragraph.
         assert view.select_finding_index(1)
         assert view.current_finding_index() == 1
@@ -2413,17 +2405,7 @@ def test_long_manuscript_finding_row_ids_stable_after_prepending_paragraph(qapp)
         assert row_p0 is not None and row_p1 is not None and row_p2 is not None
         assert row_p1.row_id == row0_before.row_id
         assert row_p2.row_id == row1_before.row_id
-        assert row_p1.group_id == row0_before.group_id
-        assert row_p2.group_id == row1_before.group_id
         assert row_p0.row_id not in {row_p1.row_id, row_p2.row_id}
-
-        # Group occurrence row_ids for p1 and p2 remain identical after prepending.
-        group_ids_after = {
-            view.term_groups.source_model.row_at(r).row_id
-            for r in range(view.term_groups.source_model.rowCount())
-            if view.term_groups.source_model.row_at(r).user_data is not None
-        }
-        assert group_ids_before.issubset(group_ids_after)
 
         # Quiet refresh across _invalidate_report preserves the selected finding by stable row_id (now index 2).
         assert view.current_finding_index() == 2
@@ -2448,12 +2430,7 @@ def test_identical_paragraphs_and_duplicate_document_findings_have_unique_row_id
         assert view.findings.source_model.row_for_id(r0.row_id) == 0
         assert view.findings.source_model.row_for_id(r1.row_id) == 1
 
-        occ_ids = [
-            view.term_groups.source_model.row_at(r).row_id
-            for r in range(view.term_groups.source_model.rowCount())
-            if view.term_groups.source_model.row_at(r).user_data is not None
-        ]
-        assert len(occ_ids) == 2 and len(set(occ_ids)) == 2
+        assert view.findings.proxy_row_for_id(r0.row_id) != view.findings.proxy_row_for_id(r1.row_id)
     finally:
         view.close()
         asyncio.run(client.aclose())
@@ -2518,9 +2495,12 @@ def test_proxy_filtered_findings_decisions_and_actions_target_selected_finding(q
         # Switch to order view and temporarily enable proxy filtering so proxy row 0 maps to source row 1 (finding 1).
         view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
         qapp.processEvents()
-        row1 = view.findings.source_model.row_at(1)
-        assert row1 is not None
-        view.findings.update_row(1, replace(row1, filter_keys=frozenset({"all", "proxy_only_second"})))
+        def focus_second():
+            rows = list(view.findings.source_model)
+            rows[1] = replace(rows[1], filter_keys=frozenset({"all", "proxy_only_second"}))
+            view.findings.apply_rows(rows)
+
+        focus_second()
         view.findings.set_filter_key("proxy_only_second")
         assert view.findings.count() == 1
         assert view.findings.source_row_for_proxy(0) == 1
@@ -2541,9 +2521,9 @@ def test_proxy_filtered_findings_decisions_and_actions_target_selected_finding(q
         view._request_lookup()
         assert looked_up == ["椿"]
 
-        # Track count and caret following use business finding index, not proxy row 0.
+        # Count the visible matches. Caret following still uses the original finding.
         view._update_tracks()
-        assert "2 / 2" in view.finding_count.text()
+        assert "1 / 1" in view.finding_count.text()
         finding1_span = view._report["findings"][1]["source_span"]
         view._highlight_finding_at("source", finding1_span["start"])
         assert view.findings.currentRow() == 0
@@ -2565,9 +2545,7 @@ def test_proxy_filtered_findings_decisions_and_actions_target_selected_finding(q
         assert len(view._payload["segments"][1]["choices"]) == 1
 
         # Re-apply proxy filter (filtering out source row 0) to verify unchoose and replace also target finding 1.
-        row1_after = view.findings.source_model.row_at(1)
-        assert row1_after is not None
-        view.findings.update_row(1, replace(row1_after, filter_keys=frozenset({"all", "proxy_only_second"})))
+        focus_second()
         view.findings.set_filter_key(None)
         view.findings.set_filter_key("proxy_only_second")
         assert view.findings.count() == 1
@@ -2580,9 +2558,7 @@ def test_proxy_filtered_findings_decisions_and_actions_target_selected_finding(q
         assert len(view._payload["segments"][0]["choices"]) == 0
         assert len(view._payload["segments"][1]["choices"]) == 0
 
-        row1_replace = view.findings.source_model.row_at(1)
-        assert row1_replace is not None
-        view.findings.update_row(1, replace(row1_replace, filter_keys=frozenset({"all", "proxy_only_second"})))
+        focus_second()
         view.findings.set_filter_key(None)
         view.findings.set_filter_key("proxy_only_second")
         assert view.select_finding_index(1)
@@ -2595,47 +2571,28 @@ def test_proxy_filtered_findings_decisions_and_actions_target_selected_finding(q
         asyncio.run(client.aclose())
 
 
-def test_group_header_aux_data_stores_first_row_id_and_jumps_to_first_occurrence(qapp) -> None:
-    from dataclasses import replace
-    from wuwaterm_client.ui.review_models import AUX_ROLE
-
-    p1_s = "庭院深处，枝头垂着红椿蕊。" + "风声轻拂古道。" * 140
-    p1_t = "Deep in the courtyard, Red Petal hung from the branch. " + "Wind brushed the old road. " * 45
-    p2_s = "雨后清晨，椿静静走过回廊。" + "露水落在青石上。" * 140
-    p2_t = "After the morning rain, Camelia walked through the hall. " + "Dew fell on the stone. " * 45
-
-    (client, view), _handler = _make_d1_long_manuscript_scenario(qapp, [p1_s, p2_s], [p1_t, p2_t])
+def test_switching_order_keeps_the_exact_selected_term_and_manual_replacement(qapp) -> None:
+    client, view = _make_d2_multi_status_scenario(qapp)
     try:
-        # Two groups: [header0, occ0, header1, occ1].
-        assert view.term_groups.source_model.rowCount() == 4
-        h0 = view.term_groups.source_model.row_at(0)
-        o0 = view.term_groups.source_model.row_at(1)
-        h1 = view.term_groups.source_model.row_at(2)
-        o1 = view.term_groups.source_model.row_at(3)
-        assert h0 is not None and o0 is not None and h1 is not None and o1 is not None
-        assert h0.aux_data == o0.row_id and not isinstance(h0.aux_data, int)
-        assert h1.aux_data == o1.row_id and not isinstance(h1.aux_data, int)
-        assert h0.group_id == o0.group_id and h1.group_id == o1.group_id
-        assert h0.group_id != h1.group_id
-
-        # Temporarily proxy-filter term_groups to hide group 0 so group 1 shifts from source rows (2, 3) to proxy rows (0, 1).
-        view.term_groups.update_row(2, replace(h1, filter_keys=frozenset({"all", "second_group"})))
-        view.term_groups.update_row(3, replace(o1, filter_keys=frozenset({"all", "second_group"})))
-        view.term_groups.set_filter_key("second_group")
-        assert view.term_groups.count() == 2
-        header_proxy_item = view.term_groups.item(0)
-        assert header_proxy_item is not None
-        assert header_proxy_item.data(AUX_ROLE) == o1.row_id
-
-        # Clicking group 1's header jumps to group 1's first occurrence (proxy row 1, source row 3) and selects its finding.
-        view.term_groups.setCurrentRow(-1)
-        view._on_group_item_clicked(header_proxy_item)
-        qapp.processEvents()
-        assert view.term_groups.currentRow() == 1
-        assert view.term_groups.current_row_id() == o1.row_id
-        # The row's payload is its position by identity (its finding row id), not an
-        # index: an added or removed finding ahead of it must not rewrite it.
-        assert view.current_finding_index() == view.findings.source_model.row_for_id(o1.row_id[2])
+        view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
+        assert view.select_finding_index(3)
+        fid = view.findings.current_row_id()
+        view.replacement_edit.setText("My choice")
+        source = view.source_edit.raw_selection()
+        target = view.target_edit.raw_selection()
+        for mode in ("order", "grouped"):
+            view.term_view_combo.setCurrentIndex(view.term_view_combo.findData(mode))
+            qapp.processEvents()
+            assert view.findings.current_row_id() == fid
+            assert view.findings.current_source_row() == 3
+            assert view.findings.count() == len(view._report["findings"])
+            assert view.replacement_edit.text() == "My choice"
+            assert view.source_edit.raw_selection() == source and view.target_edit.raw_selection() == target
+            shown = [view.findings.source_row_for_proxy(i) for i in range(view.findings.count())]
+            expected = [p["finding_index"] for g in view._terms.groups for p in g["occurrences"]]
+            assert shown == (expected if mode == "grouped" else list(range(len(expected))))
+            assert "椿 · 2 处" in view.terms_note.text()
+            assert "原文上下文" in view.findings.current_row_data().tooltip
     finally:
         view.close()
         asyncio.run(client.aclose())
@@ -2736,27 +2693,17 @@ def test_term_filter_switching_uses_proxy_without_model_reset_or_set_row_hidden(
 ) -> None:
     client, view = _make_d2_multi_status_scenario(qapp)
     try:
-        # Source models hold ALL rows with complete filter_keys; rows in the same group share identical filter_keys.
+        # One occurrence per row. Status filters include every member of the group.
         assert view.findings.source_model.rowCount() == 5
-        by_group: dict[object, list[frozenset[str]]] = {}
-        for r in range(view.term_groups.source_model.rowCount()):
-            row = view.term_groups.source_model.row_at(r)
-            assert row is not None and row.group_id is not None
-            assert "all" in row.filter_keys
-            by_group.setdefault(row.group_id, []).append(row.filter_keys)
-        assert len(by_group) == 4
-        for keys_list in by_group.values():
-            assert len(set(keys_list)) == 1
-        for r in range(view.findings.source_model.rowCount()):
-            frow = view.findings.source_model.row_at(r)
-            assert frow is not None and frow.group_id in by_group
-            assert frow.filter_keys == by_group[frow.group_id][0]
+        assert len(view._terms.groups) == 4
+        for rank, group in enumerate(view._terms.groups):
+            rows = [view.findings.source_model.row_at(p["finding_index"]) for p in group["occurrences"]]
+            assert all(row.aux_data == rank and "all" in row.filter_keys for row in rows)
+            assert len({row.filter_keys for row in rows}) == 1
 
         resets: list[str] = []
         view.findings.source_model.modelReset.connect(lambda: resets.append("findings.src"))
         view.findings.proxy_model.modelReset.connect(lambda: resets.append("findings.proxy"))
-        view.term_groups.source_model.modelReset.connect(lambda: resets.append("groups.src"))
-        view.term_groups.proxy_model.modelReset.connect(lambda: resets.append("groups.proxy"))
 
         def forbid_set_rows(*_a, **_kw):
             raise AssertionError("filter switch must not call set_rows()")
@@ -2765,9 +2712,7 @@ def test_term_filter_switching_uses_proxy_without_model_reset_or_set_row_hidden(
             raise AssertionError("filter switch must not call setRowHidden()")
 
         monkeypatch.setattr(view.findings, "set_rows", forbid_set_rows)
-        monkeypatch.setattr(view.term_groups, "set_rows", forbid_set_rows)
         monkeypatch.setattr(view.findings, "setRowHidden", forbid_set_row_hidden)
-        monkeypatch.setattr(view.term_groups, "setRowHidden", forbid_set_row_hidden)
 
         # Cycle across all filter keys in grouped mode and order mode with zero modelReset.
         for mode in ("grouped", "order"):
@@ -2778,7 +2723,6 @@ def test_term_filter_switching_uses_proxy_without_model_reset_or_set_row_hidden(
                 qapp.processEvents()
                 assert resets == [], f"unexpected reset under mode={mode}, filter={key}: {resets}"
                 assert view.findings.count() > 0
-                assert view.term_groups.count() > 0
 
         # When current finding is filtered out, existing rule selects the first matching item.
         view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
@@ -2820,124 +2764,65 @@ def test_single_decision_updates_all_affected_rows_in_same_term_group_incrementa
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
         qapp.processEvents()
 
-        # Find the 椿 group (header + 2 occurrences: finding 2 in seg 2, finding 3 in seg 3).
-        cam_rows_before = [
-            view.term_groups.source_model.row_at(r)
-            for r in range(view.term_groups.source_model.rowCount())
-            if view.term_groups.source_model.row_at(r).group_id is not None
-            and view.term_groups.source_model.row_at(r).group_id[1] == "椿"
-        ]
-        assert len(cam_rows_before) == 3  # 1 header + 2 occurrences
-        assert all("inconsistent" in row.filter_keys for row in cam_rows_before)
+        def cam_rows():
+            group = next(g for g in view._terms.groups if g["surface"] == "椿")
+            return [view.findings.source_model.row_at(p["finding_index"]) for p in group["occurrences"]]
 
-        resets: list[str] = []
-        view.findings.source_model.modelReset.connect(lambda: resets.append("findings.src"))
-        view.term_groups.source_model.modelReset.connect(lambda: resets.append("groups.src"))
-
-        # Select segment 2's 椿 (finding 2) and record a decision -> header & occurrences refresh without reset.
+        rows = cam_rows()
+        assert len(rows) == 2 and all("inconsistent" in row.filter_keys for row in rows)
+        resets = []
+        view.findings.source_model.modelReset.connect(lambda: resets.append(1))
         assert view.select_finding_index(2)
         view.choice_combo.setCurrentIndex(0)
         view.choice_button.click()
         qapp.processEvents()
         assert resets == []
-
-        cam_rows_after_choice = [
-            view.term_groups.source_model.row_at(r)
-            for r in range(view.term_groups.source_model.rowCount())
-            if view.term_groups.source_model.row_at(r).group_id is not None
-            and view.term_groups.source_model.row_at(r).group_id[1] == "椿"
-        ]
-        assert len(cam_rows_after_choice) == 3
-        # Choice text appears on the decided occurrence, and every row in the group shares updated filter_keys.
-        assert strings.MANUSCRIPT_FINDING_CHOSEN in cam_rows_after_choice[1].text
-        assert len({row.filter_keys for row in cam_rows_after_choice}) == 1
-        assert view.findings.source_model.row_at(2).filter_keys == cam_rows_after_choice[0].filter_keys
-        assert view.findings.source_model.row_at(3).filter_keys == cam_rows_after_choice[0].filter_keys
-
-        # Replacing segment 2's Camelia -> Camellya edits segment 2 (making seg 2 unverified),
-        # so the 椿 group header AND sibling finding 3 both update (header gains unverified note; group leaves inconsistent).
-        view._replace_one()
+        chosen, other = cam_rows()
+        assert strings.MANUSCRIPT_FINDING_CHOSEN in chosen.text
+        assert strings.MANUSCRIPT_FINDING_CHOSEN not in other.text
+        assert chosen.filter_keys == other.filter_keys
+        assert view.replacement_area.isVisible()
+        view.replace_button.click()
         qapp.processEvents()
         view._refresh_derived()
         qapp.processEvents()
-        cam_rows_after_replace = [
-            view.term_groups.source_model.row_at(r)
-            for r in range(view.term_groups.source_model.rowCount())
-            if view.term_groups.source_model.row_at(r).group_id is not None
-            and view.term_groups.source_model.row_at(r).group_id[1] == "椿"
-        ]
-        assert len(cam_rows_after_replace) == 2  # header + remaining seg 3 occurrence
-        assert "#3" in cam_rows_after_replace[0].text
-        assert "inconsistent" not in cam_rows_after_replace[0].filter_keys
-        assert "pending" in cam_rows_after_replace[0].filter_keys
-        # Sibling occurrence row and its finding row share the exact updated group filter_keys.
-        assert cam_rows_after_replace[1].filter_keys == cam_rows_after_replace[0].filter_keys
-        sibling_finding_idx = view._finding_index_for_group_row(cam_rows_after_replace[1])
-        assert view.findings.source_model.row_at(sibling_finding_idx).filter_keys == cam_rows_after_replace[0].filter_keys
-
-        # Undo restores both occurrences and the inconsistent filter_key across the group.
+        sibling, = cam_rows()
+        assert sibling.row_id == other.row_id
+        assert "inconsistent" not in sibling.filter_keys and "pending" in sibling.filter_keys
+        assert view.findings.select_row_id(sibling.row_id)
+        assert "#3" in view.terms_note.text()
         view._undo_replace()
         qapp.processEvents()
         view._refresh_derived()
         qapp.processEvents()
-        cam_rows_after_undo = [
-            view.term_groups.source_model.row_at(r)
-            for r in range(view.term_groups.source_model.rowCount())
-            if view.term_groups.source_model.row_at(r).group_id is not None
-            and view.term_groups.source_model.row_at(r).group_id[1] == "椿"
-        ]
-        assert len(cam_rows_after_undo) == 3
-        assert all("inconsistent" in row.filter_keys for row in cam_rows_after_undo)
+        restored = cam_rows()
+        assert len(restored) == 2 and all("inconsistent" in row.filter_keys for row in restored)
     finally:
         view.close()
         asyncio.run(client.aclose())
 
 
-def test_term_group_header_height_expands_on_incremental_multiline_update(qapp) -> None:
-    p1_s = "庭院深处，枝头垂着红椿蕊。" + "风声轻拂古道。" * 140
-    p1_t = "Deep in the courtyard, Red Petal hung from the branch. " + "Wind brushed the old road. " * 45
-    p2_s = "雨后清晨，椿静静走过回廊。" + "露水落在青石上。" * 140
-    p2_t = "After the morning rain, Camelia walked through the hall. " + "Dew fell on the stone. " * 45
-
-    (client, view), _handler = _make_d1_long_manuscript_scenario(qapp, [p1_s, p2_s], [p1_t, p2_t])
+def test_group_summary_updates_without_moving_or_resizing_occurrences(qapp) -> None:
+    client, view = _make_d2_multi_status_scenario(qapp)
     try:
         view.resize(1280, 760)
         view.show()
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
+        assert view.select_finding_index(2)
         qapp.processEvents()
-
-        # Both groups stay in identical order when switching to saved basis, so apply_rows emits dataChanged only.
-        header_proxy_before = next(
-            r for r in range(view.term_groups.count())
-            if view.term_groups.row_at_proxy(r).user_data is None
-            and view.term_groups.row_at_proxy(r).group_id[1] == "红椿蕊"
-        )
-        rect_before = view.term_groups.visualRect(view.term_groups.proxy_model.index(header_proxy_before, 0))
-
-        resets: list[int] = []
-        data_changes: list[tuple[int, int]] = []
-        view.term_groups.source_model.modelReset.connect(lambda: resets.append(1))
-        view.term_groups.proxy_model.modelReset.connect(lambda: resets.append(1))
-        view.term_groups.source_model.dataChanged.connect(
-            lambda tl, br, *_a: data_changes.append((tl.row(), br.row()))
-        )
+        listing = view.findings
+        selected = listing.current_row_id()
+        height = listing.visualRect(listing.currentIndex()).height()
+        resets, changes = [], []
+        listing.source_model.modelReset.connect(lambda: resets.append(1))
+        listing.source_model.dataChanged.connect(lambda *args: changes.append(1))
         view._term_basis = None
         view._show_segment_term_report()
         qapp.processEvents()
-        assert resets == []
-        assert data_changes
-
-        header_proxy_after = next(
-            r for r in range(view.term_groups.count())
-            if view.term_groups.row_at_proxy(r).user_data is None
-            and view.term_groups.row_at_proxy(r).group_id[1] == "红椿蕊"
-        )
-        rect_after = view.term_groups.visualRect(view.term_groups.proxy_model.index(header_proxy_after, 0))
-        occ_rect_after = view.term_groups.visualRect(view.term_groups.proxy_model.index(header_proxy_after + 1, 0))
-        hint_after = view.term_groups.sizeHintForRow(header_proxy_after)
-        assert rect_after.height() > rect_before.height()
-        assert rect_after.height() >= hint_after
-        assert occ_rect_after.top() >= rect_after.bottom() + 1
+        assert not resets and changes
+        assert listing.current_row_id() == selected and listing.visualRect(listing.currentIndex()).height() == height
+        assert view.terms_note.isVisible() and "已保存" in view.terms_note.text()
+        assert listing.viewport().height() >= 2 * height > 0
     finally:
         view.close()
         asyncio.run(client.aclose())
@@ -3553,8 +3438,7 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
             assert view.current_finding_index() == expected_idx
             assert view.finding_title.text() == term
             assert view.replacement_edit.text() == expected_replacement
-            group_row = view.term_groups.row_at_proxy(view.term_groups.currentRow())
-            assert view._finding_index_for_group_row(group_row) == expected_idx
+            assert view.findings.current_row_id() == view._terms.places[expected_idx]["row_id"]
 
         # Hidden confirmed finding ('今汐', index 0) must expand the filter to 'all' instead of landing on '红椿蕊'.
         view._goto_official_term_finding("今汐")
@@ -3565,8 +3449,7 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
         assert view.replacement_edit.text() == "Jinhsi"
         assert view.source_edit.selected_raw_text() == "今汐"
         assert view.target_edit.selected_raw_text() == "Jinhsi"
-        group_row = view.term_groups.row_at_proxy(view.term_groups.currentRow())
-        assert view._finding_index_for_group_row(group_row) == 0
+        assert view.findings.current_row_id() == view._terms.places[0]["row_id"]
 
         # Replacing the first unhandled finding and re-checking quietly advances
         # selection to the next finding ('椿'); both direct Replace and F7 -> Replace
@@ -3854,7 +3737,7 @@ def test_picked_term_previews_only_the_selected_occurrence_and_preserves_typing(
         assert combo.count() == 3 and not view.replacement_edit.text()
         combo.setCurrentIndex(1)
         combo.activated.emit(1)
-        assert view.replacement_edit.text() == "Bravo" and view.replace_toggle.isChecked()
+        assert view.replacement_edit.text() == "Bravo" and not view.replacement_area.isHidden()
         assert view.target_edit.raw_text() == target
         view.replacement_edit.selectAll()
         QTest.keyClicks(view.replacement_edit, "Custom")
@@ -4055,16 +3938,19 @@ def test_check_one_pair_then_follow_a_crossed_link_without_selecting_both_sides(
             QTest.keyClick(panel.lists[0], key, modifiers)
             assert clicked.count() or clicked.wait(1000)
 
+        def selection():
+            return [[i.row() for i in body.selectedIndexes()] for body in panel.lists]
+
         shortcut("next", Qt.Key.Key_F4)
-        assert panel.selected == [[0], []]
+        assert selection() == [[0], []]
         panel.buttons["clear"].click()
         shortcut("next", Qt.Key.Key_F4)
-        assert panel.selected == [[0], []]
+        assert selection() == [[0], []]
         assert panel.buttons["align"].text() == "确认这一对"
         shortcut("align", Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
         assert panel.lanes[0][0]["kind"] == "linked"
         shortcut("next", Qt.Key.Key_F4)
-        assert panel.selected == [[1], []]
+        assert selection() == [[1], []]
         right = panel.lists[1]
         right.setCurrentIndex(right.model().index(2))
         panel.buttons["align"].click()
@@ -4077,6 +3963,46 @@ def test_check_one_pair_then_follow_a_crossed_link_without_selecting_both_sides(
         assert view.target_edit.raw_selection() == (target.rindex("Jinhsi"), len(target))
         view._undo_replace()
         assert view._controller.edits.ownership.query("layout")[0][1]["kind"] == "proposal"
+        assert (view.source_edit.raw_text(), view.target_edit.raw_text()) == (source, target)
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_pair_one_highlight_to_the_displayed_partner_and_keep_every_character(qapp, side):
+    from wuwaterm_client.ui.pairing import PairingDialog
+
+    view = ManuscriptView(ApiClient(None))
+    try:
+        source = "甲🙂中\r\n\r\n乙🌙末"
+        target = "one🌙A\r\n\r\ntwo🌙end"
+        view._replace_document(dict(empty_workfile(), source=source, target=target, direction="en"))
+        view._show_pairing()
+        panel = view.findChild(PairingDialog)
+        qapp.processEvents()
+        body = panel.lists[side]
+        body.setCurrentIndex(body.model().index(1))
+        QTest.keyClick(body, Qt.Key.Key_Up, Qt.KeyboardModifier.ShiftModifier)
+        assert panel.previews[side].raw_text() == (source, target)[side]
+        assert not panel.buttons["align"].isVisible()
+        body.setCurrentIndex(body.model().index(1))
+        assert not panel.lists[1 - side].selectionModel().hasSelection()
+        assert "预览第 2 段" in panel.labels[1 - side].text()
+        preview = panel.previews[side]
+        cur = preview.textCursor()
+        cur.setPosition(preview.position_of_raw_offset((1, 3)[side]))
+        cur.setPosition(preview.position_of_raw_offset((2, 4)[side]), QTextCursor.MoveMode.KeepAnchor)
+        preview.setTextCursor(cur)
+        assert preview.selected_raw_text() == "🌙"
+        assert panel.buttons["align"].isVisible()
+        panel.buttons["align"].click()
+        trusted = [u for u in panel.document.query("memory") if u["trusted"]]
+        assert len(trusted) == 1
+        assert source[slice(*trusted[0]["source"])] == ("🌙", "乙🌙末")[side]
+        assert target[slice(*trusted[0]["target"])] == ("two🌙end", "🌙")[side]
+        panel.buttons["undo"].click()
+        assert panel.document is panel.initial
         assert (view.source_edit.raw_text(), view.target_edit.raw_text()) == (source, target)
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
@@ -4123,7 +4049,7 @@ def test_preview_can_pair_two_fragments_without_losing_the_rest_or_the_first_sel
         assert panel.document.query("memory") == units
         panel.lists[0].setCurrentIndex(panel.lists[0].model().index(0))
         panel.buttons["clear"].click()
-        assert not any(panel.selected)
+        assert not any(body.selectionModel().hasSelection() for body in panel.lists)
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()

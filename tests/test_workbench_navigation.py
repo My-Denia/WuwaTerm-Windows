@@ -199,17 +199,24 @@ def _term_report(source: str, target: str, verdicts: list[str]) -> dict:
             "findings": findings, "truncated": False}
 
 
-def test_f7_steps_through_conflicts_and_checks_only_and_wraps(qapp) -> None:
+def test_f7_steps_through_conflicts_and_checks_only_and_wraps(qapp, monkeypatch) -> None:
     view = _view()
     try:
         verdicts = ["verified_constraint", "confirmed_conflict", "not_evaluated", "needs_review", "verified_constraint"]
         view._show_term_report(_term_report(SOURCE, TARGET, verdicts))
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
+        view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
         view.findings.setCurrentRow(0)
         view.source_edit.setFocus()
         QApplication.processEvents()
+        report_renders = []
+        monkeypatch.setattr(view, "_render_review_state", lambda: report_renders.append(True))
+        scroll = view.inspector_scroll
+        scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
         QTest.keyClick(view.source_edit, Qt.Key.Key_F7)
         assert view.findings.currentRow() == 1
+        assert scroll.viewport().rect().intersects(view.findings.rect().translated(
+            view.findings.mapTo(scroll.viewport(), view.findings.rect().topLeft())))
         assert view.current_finding_index() == 1
         QTest.keyClick(view.source_edit, Qt.Key.Key_F7)
         assert view.findings.currentRow() == 3
@@ -236,6 +243,38 @@ def test_f7_steps_through_conflicts_and_checks_only_and_wraps(qapp) -> None:
         QTest.keyClick(view.source_edit, Qt.Key.Key_F7)
         assert view.current_finding_index() == 3
         assert view.findings.currentRow() == 2
+        assert not report_renders
+    finally:
+        view.close()
+
+
+def test_closed_inspector_keeps_only_latest_report_until_navigation(qapp, monkeypatch) -> None:
+    view = _view()
+    try:
+        listing = view.findings
+        built = []
+        apply = listing.apply_rows
+
+        def render(rows):
+            built.append(len(rows))
+            return apply(rows)
+
+        monkeypatch.setattr(listing, "apply_rows", render)
+        view.set_inspector_visible(False)
+        view._show_term_report(_term_report(SOURCE, TARGET, ["needs_review"]))
+        report = _term_report(SOURCE, TARGET, ["verified_constraint", "confirmed_conflict"])
+        view._show_term_report(report)
+        assert not built and not listing.source_model.rowCount()
+        assert len(view._report["findings"]) == 2
+        view._step_term_problem(1)
+        assert not view.inspector.isHidden() and built == [2]
+        assert view.current_finding_index() == 1
+        view.set_inspector_visible(False)
+        view._show_term_report(report)
+        assert not listing.source_model.rowCount()
+        view.set_inspector_visible(True)
+        view.set_inspector_visible(True)
+        assert built == [2, 2] and view.current_finding_index() == 1
     finally:
         view.close()
 
@@ -381,20 +420,22 @@ def test_every_row_carries_one_of_the_five_states_and_a_saved_result_is_never_ve
     try:
         view._show_track(TRACK_SEGMENTS)
         assert view.segment_list.count() == 8
-        assert all(view.segment_list.item(i).data(review_states.STATE_ROLE) in review_states.STATES
+        assert all(view.segment_list.model().index(i, 0).data(review_states.STATE_ROLE) in review_states.STATES
                    for i in range(view.segment_list.count()))
         report = _term_report(SOURCE, TARGET, ["verified_constraint", "confirmed_conflict"])
         view._show_term_report(report, state="saved")
-        states = [view.findings.item(i).data(review_states.STATE_ROLE) for i in range(2)]
+        states = [view.findings.model().index(i, 0).data(review_states.STATE_ROLE) for i in range(2)]
         assert states == [review_states.STALE, review_states.STALE]
-        assert not view.findings.item(0).icon().isNull()
-        assert view.findings.item(0).toolTip().startswith(strings.REVIEW_STATE_STALE)
+        assert not view.findings.model().index(0, 0).data(Qt.ItemDataRole.DecorationRole).isNull()
+        assert view.findings.model().index(0, 0).data(Qt.ItemDataRole.ToolTipRole).startswith(strings.REVIEW_STATE_STALE)
         view.findings.setCurrentRow(0)
         assert view.finding_verdict.property("reviewState") == review_states.STALE
         view._show_term_report(report)
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
-        states = [view.findings.item(i).data(review_states.STATE_ROLE) for i in range(2)]
-        assert states == [review_states.VERIFIED, review_states.CONFLICT]
+        states = [view.findings.model().index(i, 0).data(review_states.STATE_ROLE) for i in range(2)]
+        assert states == [review_states.CONFLICT, review_states.VERIFIED]
+        view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
+        assert [view.findings.model().index(i, 0).data(review_states.STATE_ROLE) for i in range(2)] == [review_states.VERIFIED, review_states.CONFLICT]
     finally:
         view.close()
 
@@ -405,8 +446,6 @@ def test_the_five_states_map_every_source_vocabulary() -> None:
     assert review_states.for_verdict("confirmed_conflict") == review_states.CONFLICT
     assert review_states.for_verdict("needs_review") == review_states.NEEDS_CHECK
     assert review_states.for_verdict("not_evaluated") == review_states.UNEVALUATED
-    assert review_states.for_group("inconsistent") == review_states.CONFLICT
-    assert review_states.for_group("pending", saved=True) == review_states.STALE
     assert review_states.for_segment("reviewed") == review_states.VERIFIED
     assert review_states.for_segment("stale") == review_states.STALE
     assert review_states.for_segment("untranslated") == review_states.UNEVALUATED

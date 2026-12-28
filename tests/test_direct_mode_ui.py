@@ -1778,6 +1778,11 @@ def test_core_install_survives_settings_close_without_switching_the_running_core
         await card.actions.task
         assert "1.2.0" in card.next_start.text()
         assert "1.1.0" in card.running.text()
+        assert "1.0.0" in card.restore.text()
+        assert card.versions.findData("1.2.0") == -1
+        assert not card.install.isEnabled()
+        card.versions.setCurrentIndex(0)
+        assert card.install.isEnabled()
         assert "0.4.9" in card.editor.text() and "0.4.10" not in card.editor.text()
         assert card.restore.isVisibleTo(reopened)
         assert not card.progress.is_running()
@@ -1828,6 +1833,11 @@ def test_core_restore_is_offered_for_a_pending_only_choice(
             ),
             encoding="utf-8",
         )
+        (root / "web").mkdir()
+        (root / "web" / "workbench.json").write_text(json.dumps({
+            "format": "wuwaterm-workbench-v1", "api_version": "v1", "local_control_version": "local-v1",
+            "version": "2.1.0" if root == runtime else "2.0.1",
+        }), encoding="utf-8")
     # A first install has no confirmed runtime, only a pending trial.
     core_updates.write_selection(
         core_updates.CoreSelection(pending="1.2.0"),
@@ -1851,7 +1861,17 @@ def test_core_restore_is_offered_for_a_pending_only_choice(
         dialog.category_buttons[3].click()
         card = dialog.core_settings
         assert card.restore.isVisibleTo(dialog)
+        card.actions.versions = tuple(
+            core_updates.CoreVersion(v, "v" + v) for v in ("1.2.0", "1.0.0", "0.9.0")
+        )
+        card.refresh()
+        assert card.versions.count() == 1 and card.versions.itemData(0) == "0.9.0"
+        assert card.versions.currentIndex() == -1 and not card.install.isEnabled()
+        assert "2.1.0" in card.next_start.text() and "2.0.1" not in card.next_start.text()
+        assert "1.0.0" in card.restore.text()
         card.restore.click()
+        assert "2.0.1" in card.next_start.text() and "2.1.0" not in card.next_start.text()
+        assert card.versions.currentData() == "1.2.0" and card.install.isEnabled()
         record = core_updates.read_selection(core_updates.selection_path(tmp_path))
         assert record.pending is None
         assert record.confirmed is None
