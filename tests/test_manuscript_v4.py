@@ -1,4 +1,4 @@
-"""Manuscript v4 contract (``wuwaterm-manuscript-v4``) and ``group_term_occurrences``.
+"""Manuscript v4 contract (``wuwaterm-manuscript-v4``) and ``term_review``.
 
 Pure Python: requires neither PySide6 nor keyring, and uses only synthetic /
 public Wuthering Waves game terms.
@@ -531,6 +531,11 @@ def test_segment_records_runtime_supports_128_choices_and_preserves_reason() -> 
     assert json.loads(manuscript.serialize_workfile(payload))["format"] == manuscript.WORKFILE_FORMAT_V4
 
 
+def _groups(records, pairs, source, target, direction, *, basis):
+    payload = {"segments": records, "source": source, "target": target, "direction": direction, "alignments": None}
+    return sr.term_review(sr.Document.open(source, target), payload, pairs, basis=basis).groups
+
+
 def test_group_term_occurrences_homographs_plural_merge_and_snippets() -> None:
     # ZH -> EN homographs: 椿 (character) vs 红椿蕊 (item) vs 香椿 (ordinary_word) + 今汐 (confirmed)
     s1 = "庭院深处，椿静静注视着枝头的红椿蕊。今汐在城楼远望。" + "声骸低鸣。" * 180
@@ -593,13 +598,13 @@ def test_group_term_occurrences_homographs_plural_merge_and_snippets() -> None:
         ]),
     ]
 
-    groups = sr.group_term_occurrences(records, pairs, source, target, "en", basis=BASIS)
+    groups = _groups(records, pairs, source, target, "en", basis=BASIS)
     by_surface = {g["surface"]: g for g in groups}
     assert set(by_surface) == {"椿", "红椿蕊", "香椿", "今汐"}
 
     cam = by_surface["椿"]
     assert cam["count"] == 3
-    assert cam["segments"] == [1, 2, 3]
+    assert [o["segment_number"] for o in cam["occurrences"]] == [1, 2, 3]
     assert cam["distribution_text"] == "Camellya ×2 · 未命中 ×1"
     assert cam["status"] == "inconsistent"
     # Missed occurrence (#3) still gets a compact target sentence excerpt.
@@ -641,11 +646,11 @@ def test_group_term_occurrences_homographs_plural_merge_and_snippets() -> None:
         r["direction"] = "zh"
         en_records.append(r)
 
-    en_groups = sr.group_term_occurrences(en_records, [], en_s, zh_t, "zh", basis=BASIS)
+    en_groups = _groups(en_records, [], en_s, zh_t, "zh", basis=BASIS)
     assert len(en_groups) == 1
     tuner_grp = en_groups[0]
     assert tuner_grp["surface"] == "Tuner"
-    assert tuner_grp["surfaces"] == ["Tuner", "Tuners"]
+    assert list(dict.fromkeys(o["surface"] for o in tuner_grp["occurrences"])) == ["Tuner", "Tuners"]
     assert tuner_grp["count"] == 3
     assert tuner_grp["distribution_text"] == "调谐器 ×2 · 调音师 ×1"
     assert tuner_grp["status"] == "inconsistent"
@@ -800,7 +805,7 @@ def test_group_filter_matches_a_place_whatever_the_group_status_is() -> None:
               "candidates": [_cand("椿", "Camellya")], "candidates_truncated": False}],
         )
 
-    groups = sr.group_term_occurrences(
+    groups = _groups(
         [rec(0, "verified_constraint", "Camellya"), rec(1, "needs_review", "Camelia")],
         pairs, source, target, "en", basis=BASIS,
     )
@@ -837,7 +842,7 @@ def test_a_group_is_never_confirmed_while_a_ready_segment_owes_a_check() -> None
                            (pairs[0].target.core_start, pairs[0].target.core_end), [finding])
 
     # Only segment 1 has a record: segment 2 is ready but unchecked.
-    groups = sr.group_term_occurrences([done], pairs, source, target, "en", basis=BASIS)
+    groups = _groups([done], pairs, source, target, "en", basis=BASIS)
     group = groups[0]
     assert group["status"] == "pending", group
     assert group["unverified_segments"] == [2]
@@ -853,7 +858,7 @@ def test_a_group_is_never_confirmed_while_a_ready_segment_owes_a_check() -> None
                                           source[pairs[1].source.core_start:pairs[1].source.core_end].index("调谐器") + 3],
                                "target": [target[pairs[1].target.core_start:pairs[1].target.core_end].index("Tuner"),
                                           target[pairs[1].target.core_start:pairs[1].target.core_end].index("Tuner") + 5]}])
-    settled = sr.group_term_occurrences([done, second], pairs, source, target, "en", basis=BASIS)[0]
+    settled = _groups([done, second], pairs, source, target, "en", basis=BASIS)[0]
     assert settled["status"] == "confirmed", settled
     assert settled["unverified_segments"] == []
     assert sr.group_matches_filter(settled, "confirmed")

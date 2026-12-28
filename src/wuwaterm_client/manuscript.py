@@ -44,7 +44,7 @@ from pathlib import Path
 from .file_io import atomic_write_bytes
 from typing import Any, NotRequired, TypedDict
 
-from .semantic import CATEGORIES, REVIEW_VERSION, valid_semantic_report
+from .semantic import CATEGORIES, REVIEW_VERSION, occurrence_key, valid_semantic_report
 
 WORKFILE_FORMAT = "wuwaterm-manuscript-v1"
 WORKFILE_FORMAT_V2 = "wuwaterm-manuscript-v2"
@@ -471,14 +471,6 @@ def _decision(value: Any) -> bool:
     if spans[0] is None and spans[1] is None:
         return False
     return all(span is None or _decision_span(span) for span in spans)
-
-
-def occurrence_key(decision: Mapping[str, Any]) -> str:
-    """One decision per reported occurrence (Web ``occurrenceKey``)."""
-    def bounds(span):
-        return None if span is None else [span["start"], span["end"]]
-    return json.dumps([decision["category"], decision["source_revision"], decision["target_revision"],
-                       bounds(decision["source_span"]), bounds(decision["target_span"])], separators=(",", ":"))
 
 
 def _semantic_text(value: Any, text_limit: int) -> bool:

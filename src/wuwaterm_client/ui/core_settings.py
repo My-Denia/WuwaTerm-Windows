@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import core_updates, strings
+from .. import __version__, core_updates, strings
 from ..managed_client import ManagedDictionary
 from .components import ChevronComboBox, ProgressLine
 
@@ -127,6 +127,13 @@ class CoreSettings(QFrame):
             value.setTextFormat(Qt.TextFormat.PlainText)
             value.setWordWrap(True)
             form.addRow(label, value)
+        self.kernel = core_updates.editor_kernel_version()
+        self.editor = QLabel(self)
+        self.editor.setTextFormat(Qt.TextFormat.RichText)
+        self.editor.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.editor.setOpenExternalLinks(True)
+        self.editor.setWordWrap(True)
+        form.addRow(strings.CORE_EDITOR, self.editor)
         layout.addLayout(form)
 
         self.notice = QLabel(self)
@@ -210,6 +217,12 @@ class CoreSettings(QFrame):
             if upcoming.version
             else strings.CORE_ORIGINS[upcoming.origin]
         )
+        label = strings.CORE_EDITOR_VERSION.format(
+            version=__version__, kernel=self.kernel or strings.STATUS_UNKNOWN_VALUE
+        )
+        if self.kernel and self.actions.versions and self.actions.versions[0].offers_newer_kernel(self.kernel):
+            label += strings.CORE_EDITOR_LINK
+        self.editor.setText(label)
         managed = choice.origin in ("builtin", "selected") and bool(
             state.builtin_version
         )

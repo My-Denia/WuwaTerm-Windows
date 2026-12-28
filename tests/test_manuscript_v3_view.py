@@ -123,6 +123,10 @@ def make_view(core: Core, source: str = SOURCE, target: str = TARGET) -> Manuscr
 
 async def review(view: ManuscriptView) -> None:
     view._start_review()
+    await settle_review(view)
+
+
+async def settle_review(view: ManuscriptView) -> None:
     for _ in range(200):
         tasks = [t for t in (view._controller.reviews.task, view._controller.reviews.semantic_task) if t is not None and not t.done()]
         if not tasks:
@@ -144,13 +148,13 @@ def reopen(view: ManuscriptView, path, core: Core) -> ManuscriptView:
 
 
 def statuses(view: ManuscriptView) -> list[str]:
-    return [view._segment_status(pair) for pair in view._current_pairs()]
+    return [view._segment_status(pair) for pair in view._controller.edits.current_pairs()]
 
 
 def choose(view: ManuscriptView, segment: int, occurrence: int, option: int = 0) -> None:
     """Pick ``option`` (a candidate, or the last: not a term) at a finding of ``segment``."""
     view._show_track(TRACK_TERMS)
-    rows = [row for row, ref in enumerate(view._finding_refs) if ref[0] == segment]
+    rows = [row for row, p in enumerate(view._terms.places) if p["ref"][0] == segment]
     view.findings.setCurrentRow(rows[occurrence])
     view.choice_combo.setCurrentIndex(option)
     assert view.choice_button.isEnabled()
@@ -217,7 +221,7 @@ def test_a_choice_goes_out_as_a_resolution_and_is_not_raised_again_after_reopeni
                                               "dictionary_revision": core.revision, "matcher_revision": core.matcher}
         reopened = reopen(view, tmp_path / "chosen.json", core)
         await review(reopened)
-        row = next(row for row, ref in enumerate(reopened._finding_refs) if ref == (1, 0, 2))
+        row = next(row for row, p in enumerate(reopened._terms.places) if p["ref"] == (1, 0, 2))
         assert reopened._report["findings"][row]["verdict"] == "verified_constraint"
         assert strings.MANUSCRIPT_VERDICT_CONFLICT not in reopened.findings.item(row).text()
     asyncio.run(scenario())
@@ -462,6 +466,46 @@ class HeldCore(Core):
         return Core.__call__(self, request)
 
 
+@pytest.mark.parametrize("edit,finished", [
+    ("insert", {1, 3}), ("remove", {1}), ("rewrite", {2}),
+])
+def test_scoped_review_stays_with_the_requested_copies(qapp, edit, finished):
+    async def scenario():
+        core = HeldCore()
+        core.capabilities = ("semantic-review-v1",)
+        core.issues = lambda _s, _t: []
+        core.gate.clear()
+        source, target = "甲术。" + "文" * 1065, "Alpha." + "x" * 1035
+        view = make_view(core, "\n\n".join([source] * 3), "\n\n".join([target] * 3))
+        reviews = view._controller.reviews
+        assert reviews.start_scoped_review({0, 2})
+        for _ in range(200):
+            if reviews.checking is not None:
+                break
+            await asyncio.sleep(0)
+        assert reviews.checking() == 0
+        for editor, text in ((view.source_edit, source), (view.target_edit, target)):
+            if edit == "insert":
+                type_at(editor, 0, text + "\n\n")
+            elif edit == "remove":
+                cursor = editor.textCursor()
+                cursor.setPosition(0)
+                cursor.setPosition(len(text) + 2, cursor.MoveMode.KeepAnchor)
+                cursor.removeSelectedText()
+            else:
+                type_at(editor, 6, "X")
+        view._refresh_derived()
+        assert reviews.checking() == (1 if edit == "insert" else None)
+        core.gate.set()
+        await settle_review(view)
+        assert len(core.sent()) == 2
+        assert len(core.sent("/v1/semantic-reviews")) == len(finished)
+        assert {i for i, state in enumerate(statuses(view)) if state == "reviewed"} == finished
+        assert reviews.report_scope_indices == finished
+        view.close()
+    asyncio.run(scenario())
+
+
 def test_the_running_label_names_the_segment_in_flight_not_the_count_plus_one(qapp) -> None:
     async def scenario():
         core = HeldCore()
@@ -474,7 +518,7 @@ def test_the_running_label_names_the_segment_in_flight_not_the_count_plus_one(qa
         before = len(core.sent())
         view._start_review()
         for _ in range(500):
-            if view._session.pending is not None:
+            if view._controller.reviews.checking is not None:
                 break
             await asyncio.sleep(0)
         view._render_semantic_progress()
@@ -581,13 +625,13 @@ def test_a_truncated_segment_says_it_has_more_findings_and_still_takes_choices(q
         select_segment(view, 1)
         assert note in view.segment_hint.text()
         view._show_track(TRACK_TERMS)
-        row = next(r for r, ref in enumerate(view._finding_refs) if ref[0] == 1)
+        row = next(r for r, p in enumerate(view._terms.places) if p["ref"][0] == 1)
         view.findings.setCurrentRow(row)
         notes = view.candidates_label.text()
         assert strings.MANUSCRIPT_CANDIDATES_TRUNCATED in notes and note in notes
         choose(view, 1, 0)  # the shown finding still takes a choice
         assert [c["confirmed"] for c in view._payload["segments"][1]["choices"]] == [True]
-        other = next(r for r, ref in enumerate(view._finding_refs) if ref[0] == 0)
+        other = next(r for r, p in enumerate(view._terms.places) if p["ref"][0] == 0)
         view.findings.setCurrentRow(other)
         assert note not in view.candidates_label.text()
     asyncio.run(scenario())
@@ -680,7 +724,7 @@ def test_a_segment_jump_shows_the_start_of_a_segment_taller_than_the_editor(qapp
     view.show()
     qapp.processEvents()
     view._refresh_derived()
-    pairs = view._current_pairs()
+    pairs = view._controller.edits.current_pairs()
 
     def at(editor, position: int):
         cursor = QTextCursor(editor.document())
@@ -788,7 +832,7 @@ def test_opening_another_long_manuscript_lists_its_segments_and_marks_the_one_se
             "\n\n".join(f"Section {i:02d} ".ljust(400, "y") for i in range(5)))
 
     def assert_lists(view: ManuscriptView, count: int) -> None:
-        pairs, records = view._current_pairs(), view._records()
+        pairs, records = view._controller.edits.current_pairs(), view._controller.edits.records(view._term_basis)
         assert len(pairs) == count
         assert [view.segment_list.item(row).text() for row in range(view.segment_list.count())] == [
             strings.MANUSCRIPT_SEGMENT_ITEM.format(
@@ -812,7 +856,7 @@ def test_opening_another_long_manuscript_lists_its_segments_and_marks_the_one_se
         for name, count in (("five.json", 5), ("three.json", 3)):
             assert view.open_path(tmp_path / name)
             assert_lists(view, count)
-        pair = view._current_pairs()[1]
+        pair = view._controller.edits.current_pairs()[1]
         assert view.segment_list.currentRow() != 1
         view.segment_list.setCurrentRow(1)  # as a click: no track switch that would rebuild the list
         for editor, region in ((view.source_edit, pair.source), (view.target_edit, pair.target)):
@@ -841,14 +885,14 @@ def test_a_row_listed_before_an_undo_into_long_mode_does_nothing_until_the_list_
         view._show_track(TRACK_SEGMENTS)
         assert view._replace_side("source", "\n\n".join(f"甲术段{i:02d}" + "文" * 100 for i in range(6)))
         view._refresh_derived()
-        assert not view._long_now() and view.segment_list.count() > 1
+        assert not view._controller.edits.long_now() and view.segment_list.count() > 1
         view._undo_replace()
-        assert view._long_now() and view.segment_list.currentRow() != 1
+        assert view._controller.edits.long_now() and view.segment_list.currentRow() != 1
         view.segment_list.setCurrentRow(1)  # within the debounce: the short text's row
         assert not view.finish_button.isEnabled()
         assert not view.source_edit.textCursor().hasSelection() and not view.target_edit.textCursor().hasSelection()
         view._refresh_derived()
-        pair = view._current_pairs()[1]
+        pair = view._controller.edits.current_pairs()[1]
         view.segment_list.setCurrentRow(0)
         view.segment_list.setCurrentRow(1)
         for editor, region in ((view.source_edit, pair.source), (view.target_edit, pair.target)):
@@ -878,7 +922,7 @@ def test_a_row_clicked_before_the_list_follows_an_edit_is_the_selected_segment_a
         view.segment_list.setCurrentRow(2)  # within the debounce
         view._refresh_derived()
         assert view.segment_list.currentRow() == 2
-        pair = view._current_pairs()[2]
+        pair = view._controller.edits.current_pairs()[2]
         for editor, region in ((view.source_edit, pair.source), (view.target_edit, pair.target)):
             cursor = editor.textCursor()
             assert (cursor.selectionStart(), cursor.selectionEnd()) == (region.core_start, region.core_end), editor.side
@@ -940,7 +984,7 @@ def test_noop_save_after_opening_preserves_null_progress_current(qapp, tmp_path,
             # highlight another segment must not record a persisted cursor.
             view._show_track(TRACK_SEGMENTS)
             assert view._segment_cursor is None
-            pairs = view._current_pairs()
+            pairs = view._controller.edits.current_pairs()
             view.target_edit.setFocus()
             view.target_edit.set_raw_cursor_offset(pairs[2].target.core_start + 5)
             QTest.qWait(400)
@@ -989,7 +1033,7 @@ def test_noop_save_after_opening_preserves_existing_progress_current(qapp, tmp_p
 
             # Caret-following to segment 1 visually tracks the caret without
             # overwriting the saved progress.current=2 on track switch or save.
-            pairs = view._current_pairs()
+            pairs = view._controller.edits.current_pairs()
             view.source_edit.setFocus()
             view.source_edit.set_raw_cursor_offset(pairs[1].source.core_start + 5)
             QTest.qWait(400)

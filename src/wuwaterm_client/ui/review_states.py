@@ -80,6 +80,7 @@ def for_segment(status: str) -> str:
         "stale": STALE,
         "failed": NEEDS_CHECK,
         "not_reviewed": NEEDS_CHECK,
+        "incomplete_supplement": NEEDS_CHECK,
         "needs_manual_split": NEEDS_CHECK,
         "unpaired_target": NEEDS_CHECK,
     }.get(status, UNEVALUATED)

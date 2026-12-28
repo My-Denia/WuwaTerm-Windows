@@ -18,7 +18,11 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ## 版本与接口兼容
 
-本仓库的 Windows 客户端版本为 **1.1.0**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
+本仓库的 Windows 客户端版本为 **1.1.1**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
+
+### [1.1.1 的变化](releases/1.1.1.md)
+
+重译一段时，可以继续改其他段。遇到重复句，回复只会回到选中的那一处。编辑器版本可在「设置 → 本地词库与 Core」查看。更新桌面编辑器请下载 Windows 版。这个版本内置 Core 1.0.7 和本地网页 1.1.1。
 
 ### [1.1.0 的变化](releases/1.1.0.md)
 
@@ -116,7 +120,7 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ### 接口与稿件格式
 
-[跨产品契约](contracts/sources.json) 固定 Core 和 Web 的源码提交与文件摘要。本地控制协议为 `local-v1`，共享文本内核为 `0.4.0`（原生 wheel `0.4.8`）。客户端仅在用户显式开启「发送个人参考」（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考。Core 根据当前稿件和「翻译和检查时沿用前面段落的译名和你的处理」设置选择上文、译名和人物档案。
+[跨产品契约](contracts/sources.json) 固定 Core 和 Web 的源码提交与文件摘要。本地控制协议为 `local-v1`，共享文本内核为 `0.4.0`（原生 wheel `0.4.10`）。客户端仅在用户显式开启「发送个人参考」（默认关闭）且服务端列出 `user-memory-context-v1` 时才附带个人术语与已确认记忆参考。Core 根据当前稿件和「翻译和检查时沿用前面段落的译名和你的处理」设置选择上文、译名和人物档案。
 
 单机直连模式通过本机 HTTP 接口查词、翻译与检查，只有需要模型的步骤会请求你在引导或设置里填写的 LLM 端点。远程模式下，这个客户端说的是 HTTP 接口的 **`v1`** 版本 —— 也就是 `/v1/*` 这组路径,以及
 `GET /v1/meta` 回复里的 `api_version` 字段。稿件检查还需要服务端支持 `review-v2`。AI 检查和翻译
@@ -130,11 +134,11 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 可从 [WuwaTerm Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载便携压缩包及同次发布的 `SHA256SUMS`；也可按下文自行构建。
 
-1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.1.0-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
+1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.1.1-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
 2. 核对校验和，再解压：
 
 ```powershell
-Get-FileHash .\WuwaTerm-1.1.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\WuwaTerm-1.1.1-windows-x64.zip -Algorithm SHA256
 ```
 
    将输出与 `SHA256SUMS` 中该文件的哈希比对，不一致时不要解压。
@@ -186,7 +190,7 @@ Get-FileHash .\WuwaTerm-1.1.0-windows-x64.zip -Algorithm SHA256
 
 ## 它能做什么
 
-以下介绍 Windows 1.1.0 的功能。旧版支持范围请查看对应的发布说明。
+以下介绍 Windows 1.1.1 的功能。旧版支持范围请查看对应的发布说明。
 
 - **两种运行模式**：单机直连模式（默认）用本地 Core 和 `%APPDATA%\WuwaTerm\data\` 下的本地词库在本机查词、翻译与检查，只把需要模型的步骤发往你自己填写的 LLM API；远程模式通过 HTTP API 连接自托管的 Core 服务器。两种模式可在工作台内热切换，本地稿件与本机数据不随切换丢失。单机模式可在「设置 → 本地词库与 Core」检查、安装与切换兼容的 Core 版本，失败时回退到上次确认版本或内置版本。
 
@@ -356,7 +360,9 @@ AI 检查是实验性功能。远程服务器默认不开启,自托管可以显�
 它的两侧位置与当前某个可发送的配对完全一致,且那里的文字仍是当初发送的版本、其间没有被编辑;
 它的依据与现在完全一致,包括服务端是否提供 AI 检查(提供时必须有完整的 AI 检查报告才算完成)以及
 合同版本(`semantic-review-v1`)。每次检查开始时按当前配对重建计划,其余结果一律丢弃;疑点的
-处理记录不随之丢弃,仍按出现位置规则处理。代码中的唯一来源是 `semantic_session.Basis`。
+处理记录仍按出现位置保留。分段进度和请求计划共用 `semantic_session.Session.reviewed`。
+服务支持优先筛查时，没有触发规则的段落只显示“仅筛查”，不计入 AI 已查数量。
+需要检查这些段落时，点“用 AI 补查”。它只发送当前仍待补查的段落，不会重跑术语检查或筛查。
 
 长稿的逐段术语结果另有规则,代码中的唯一来源是 `segment_records`:结果保存在稿件里,只有同时
 满足四点才直接沿用,不再发请求:记录状态是"已完成";该段两侧正文的哈希与保存时一致;译文方向和

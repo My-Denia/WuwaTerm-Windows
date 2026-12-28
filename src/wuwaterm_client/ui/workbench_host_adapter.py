@@ -10,12 +10,10 @@ by the controller, so the runs stay testable without a widget.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from .. import knowledge
 from .. import strings
-from ..api import DictionaryIdentityResult
 from ..document.ownership import Document
 from ..document_controller import WorkbenchHost
 
@@ -70,8 +68,7 @@ class _WorkbenchHostAdapter(WorkbenchHost):
             self._view._render_finding(-1)
 
     def clear_report(self) -> None:
-        self._view._report = None
-        self._view.findings.clear()
+        self._view._clear_term_rows()
 
     def show_translation_preview(self, text: str | None, start: int = 0, end: int = 0, *, prefix="", suffix="") -> None:
         if text is None:
@@ -154,23 +151,3 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         view._apply_target(document, edits, join=join)
         view._save_recovery_snapshot()
         return True
-
-    def tm_provenance(self) -> tuple[str | None, str | None]:
-        return self._view._terms_db_revision(), self._view._game_version()
-
-    def record_live_review_dictionary(self, dictionary: Mapping[str, Any] | None) -> None:
-        self._view._record_live_review_dictionary(dictionary)
-
-    def begin_dictionary_identity_request(self) -> int:
-        return self._view.begin_dictionary_identity_request()
-
-    def apply_dictionary_identity(
-        self, identity: "DictionaryIdentityResult | None", *, seq: int | None = None
-    ) -> bool:
-        return self._view.apply_dictionary_identity(identity, seq=seq)
-
-    def set_service_dictionary(self, identity: "DictionaryIdentityResult | None") -> None:
-        self._view.set_service_dictionary(identity)
-
-    def clear_live_provenance(self, *, seq: int | None = None) -> bool:
-        return self._view.clear_live_provenance(seq=seq)

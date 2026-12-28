@@ -33,7 +33,6 @@ from wuwaterm_client import strings
 from wuwaterm_client import translation_memory as tm
 from wuwaterm_client.api import ApiClient, DictionaryIdentityResult, MetaResult
 from wuwaterm_client.config import ClientConfig
-from wuwaterm_client.services.provenance_service import IDENTITY_FAILED, IDENTITY_FRESH, IDENTITY_SUPERSEDED
 from wuwaterm_client.manuscript import empty_workfile, load_workfile
 from wuwaterm_client.semantic_session import SegmentResult
 from wuwaterm_client.ui.main_window import MainWindow
@@ -110,7 +109,7 @@ def test_the_panel_lists_the_confirmed_pair_for_the_segment_at_the_caret(qapp, m
                terms_db_revision=REVISION)
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
-        view._record_live_review_dictionary({"revision": REVISION})
+        view.provenance.record_live_review_dictionary({"revision": REVISION})
         install(view, source, target, alignments=alignments)
         view.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
@@ -161,7 +160,7 @@ def test_an_entry_confirmed_under_another_dictionary_says_the_revision_moved(qap
         view._refresh_tm_panel()
         assert strings.TM_STALE_TERMS not in first_hit_text(view.tm_panel)
         # The live review dictionary names REVISION; the entry says another.
-        view._record_live_review_dictionary({"revision": REVISION})
+        view.provenance.record_live_review_dictionary({"revision": REVISION})
         assert strings.TM_STALE_TERMS in first_hit_text(view.tm_panel)
     finally:
         view.close()
@@ -173,7 +172,7 @@ def test_adopting_a_candidate_is_one_edit_that_ctrl_z_takes_back(qapp, memory) -
                terms_db_revision=REVISION)
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
-        view._record_live_review_dictionary({"revision": REVISION})
+        view.provenance.record_live_review_dictionary({"revision": REVISION})
         install(view, source, target, alignments=alignments)
         view.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
@@ -311,9 +310,9 @@ def test_confirm_button_stores_and_protects_only_caret_paragraph_in_short_and_al
 
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
-        view._record_live_review_dictionary({"revision": REVISION})
+        view.provenance.record_live_review_dictionary({"revision": REVISION})
         assert view.open_path(path)
-        assert len(view._current_pairs()) == 1
+        assert len(view._controller.edits.current_pairs()) == 1
         caret = view._controller.edits.memory_units()[2]["target"][0] + 1
         view._caret_side = "target"
         view.target_edit.set_raw_cursor_offset(caret)
@@ -363,7 +362,7 @@ def test_confirm_button_stores_and_protects_only_caret_paragraph_in_short_and_al
         prompts: list[int] = []
         launched: list[tuple] = []
         view._confirm_retranslate_protected = lambda n: (prompts.append(n), False)[1]
-        view._controller.translator._launch = lambda run: launched.append((run.scope, run.replacement))
+        view._controller.translator._launch = lambda run: launched.append(run)
         s_spans = view._controller.edits.memory_units()
         view._controller.translator.translate_range(*s_spans[2]["source"])
         assert prompts == [1] and not launched
@@ -438,9 +437,9 @@ def test_confirm_button_protects_single_paragraph_in_long_draft_and_hits_tm_reus
 
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
-        view._record_live_review_dictionary({"revision": REVISION})
+        view.provenance.record_live_review_dictionary({"revision": REVISION})
         assert view.open_path(path)
-        assert len(view._current_pairs()) >= 2
+        assert len(view._controller.edits.current_pairs()) >= 2
         view._caret_side = "target"
         view.target_edit.set_raw_cursor_offset(view._controller.edits.memory_units()[20]["target"][0] + 1)
         view._follow_caret()
@@ -463,7 +462,7 @@ def test_confirm_button_protects_single_paragraph_in_long_draft_and_hits_tm_reus
     # Another unaligned draft hits the per-paragraph entry in both panel lookup and reuse check.
     view2 = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
-        view2._record_live_review_dictionary({"revision": REVISION})
+        view2.provenance.record_live_review_dictionary({"revision": REVISION})
         install(view2, source, "", list_segments=False)
         view2._caret_side = "source"
         view2.source_edit.set_raw_cursor_offset(view2._controller.edits.memory_units()[20]["source"][0] + 1)
@@ -484,7 +483,7 @@ def test_a_segment_with_only_a_translation_is_not_read_as_a_broken_memory(qapp, 
     memory.add("First line.", "首句。", "en", origin="human_confirmed", terms_db_revision=REVISION)
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
-        view._record_live_review_dictionary({"revision": REVISION})
+        view.provenance.record_live_review_dictionary({"revision": REVISION})
         install(view, source, target, alignments=alignments)
         view.segment_list.setCurrentRow(1)
         view._refresh_tm_panel()
@@ -525,7 +524,7 @@ def test_consecutive_untranslated_segments_are_filled_in_document_order(qapp, me
                    terms_db_revision=REVISION)
         view = ManuscriptView(ApiClient(None), translation_memory=memory)
         try:
-            view._record_live_review_dictionary({"revision": REVISION})
+            view.provenance.record_live_review_dictionary({"revision": REVISION})
             install(view, source, target, alignments=alignments)
             view._check_memory_reuse()
             assert view.tm_panel.summary.fillable == 2
@@ -537,7 +536,7 @@ def test_consecutive_untranslated_segments_are_filled_in_document_order(qapp, me
             filled = view._controller.edits.ownership.query("legacy")
             assert [entry["target"]["text"] for entry in filled] == ["甲句。", "zulu.", "alpha."]
             assert all(entry["target"] is not None for entry in filled)
-            assert "needs_manual_split" not in [pair.status for pair in view._current_pairs()]
+            assert "needs_manual_split" not in [pair.status for pair in view._controller.edits.current_pairs()]
             # One edit step: undo puts the single translated paragraph back.
             view.target_edit.setFocus()
             QTest.keyClick(view.target_edit, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
@@ -564,9 +563,9 @@ def test_filling_keeps_every_reviewed_segment_span_on_its_own_text(qapp, memory)
                    origin="human_confirmed", terms_db_revision=REVISION)
         view = ManuscriptView(ApiClient(None), translation_memory=memory)
         try:
-            view._record_live_review_dictionary({"revision": REVISION})
+            view.provenance.record_live_review_dictionary({"revision": REVISION})
             install(view, source, target, alignments=alignments)
-            pairs = view._current_pairs()
+            pairs = view._controller.edits.current_pairs()
             assert [pair.status for pair in pairs] == [
                 "ready", "untranslated", "ready", "untranslated", "ready"]
             results = []
@@ -577,7 +576,7 @@ def test_filling_keeps_every_reviewed_segment_span_on_its_own_text(qapp, memory)
                     sent_target=target[pair.target.core_start:pair.target.core_end],
                     source_core=(pair.source.core_start, pair.source.core_end),
                     target_core=(pair.target.core_start, pair.target.core_end),
-                    hard_cut=pair.hard_cut, report=None, index=index)
+                    report=None)
                 view._controller.session.add(result)
                 results.append(result)
             view._check_memory_reuse()
@@ -618,7 +617,7 @@ def test_adopting_a_candidate_fills_an_untranslated_segment_into_its_alignment(q
         filled = view._payload["target"]
         assert filled.endswith("乙句。") and filled.startswith("甲句。")
         view._refresh_derived()
-        assert "needs_manual_split" not in [pair.status for pair in view._current_pairs()]
+        assert "needs_manual_split" not in [pair.status for pair in view._controller.edits.current_pairs()]
         assert "乙句。" in view._payload["target"]
     finally:
         view.close()
@@ -744,7 +743,7 @@ def test_the_reuse_check_classifies_the_segments_it_can_read(qapp, memory) -> No
     memory.add("Gamma line.", "丙句。", "en", origin="human_confirmed", terms_db_revision=REVISION)
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
-        view._record_live_review_dictionary({"revision": REVISION})
+        view.provenance.record_live_review_dictionary({"revision": REVISION})
         install(view, "\n\n".join(["Alpha line.", "字" * (limit + 1), "Gamma line."]), "")
         classes, _ = view._controller.translator.memory_offers(REVISION, None)
         # The unreadable middle segment is skipped; the others are still read,
@@ -822,7 +821,7 @@ def test_the_revision_comes_from_live_review_only_never_from_historical_report_o
         view.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
         # Nothing has named a live revision yet, so nothing can be out of date.
-        assert view._terms_db_revision() is None
+        assert view.provenance.terms_db_revision() is None
         assert strings.TM_STALE_TERMS not in first_hit_text(view.tm_panel)
         report = {
             "request_id": "example", "source_revision": "a" * 64, "target_revision": "b" * 64,
@@ -837,12 +836,12 @@ def test_the_revision_comes_from_live_review_only_never_from_historical_report_o
         view._term_basis = {"rule_version": "review-v2", "matcher_revision": "c" * 64,
                             "dictionary": {"schema_version": "1", "source_commit": "d" * 40,
                                            "term_count": 1, "revision": OTHER_REVISION}}
-        assert view._terms_db_revision() is None
+        assert view.provenance.terms_db_revision() is None
         assert view.tm_panel.matches[0].freshness == tm.TM_FRESHNESS_UNKNOWN
 
         # A live /v1/reviews dictionary updates provenance and refreshes the panel at once.
-        view._record_live_review_dictionary(report["dictionary"])
-        assert view._terms_db_revision() == OTHER_REVISION
+        view.provenance.record_live_review_dictionary(report["dictionary"])
+        assert view.provenance.terms_db_revision() == OTHER_REVISION
         assert strings.TM_STALE_TERMS in first_hit_text(view.tm_panel)
     finally:
         view.close()
@@ -894,7 +893,7 @@ def test_the_reuse_check_counts_fresh_stale_and_unmatched_segments(qapp, memory)
                    terms_db_revision=REVISION)
         view = ManuscriptView(ApiClient(None), translation_memory=memory)
         try:
-            view._record_live_review_dictionary({"revision": REVISION})
+            view.provenance.record_live_review_dictionary({"revision": REVISION})
             install(view, source, target, alignments=alignments)
             view._check_memory_reuse()
             summary = view.tm_panel.summary
@@ -935,7 +934,7 @@ def test_the_reuse_check_writes_nothing_while_it_counts(qapp, memory) -> None:
                terms_db_revision=REVISION)
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
-        view._record_live_review_dictionary({"revision": REVISION})
+        view.provenance.record_live_review_dictionary({"revision": REVISION})
         install(view, source, target, alignments=alignments)
         before = (len(memory), view._payload["target"], view.document_dirty)
         view._check_memory_reuse()
@@ -962,7 +961,7 @@ def test_homograph_encore_with_different_context_is_reference_only_never_batch_f
     ])
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
-        view._record_live_review_dictionary({"revision": REVISION, "game_version": "3.7.0"})
+        view.provenance.record_live_review_dictionary({"revision": REVISION, "game_version": "3.7.0"})
         install(view, source, target, alignments=alignments)
         view._check_memory_reuse()
         summary = view.tm_panel.summary
@@ -1003,7 +1002,7 @@ def test_provenance_unknown_shows_badge_and_never_enters_trusted_fill(qapp, memo
     memory.add("Second line.", "乙句。", "en", prev_source="First line.", origin="human_confirmed")
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
-        view._record_live_review_dictionary({"revision": REVISION, "source_commit": "c" * 40})
+        view.provenance.record_live_review_dictionary({"revision": REVISION, "source_commit": "c" * 40})
         install(view, source, target, alignments=alignments)
         view.segment_list.setCurrentRow(1)
         view._refresh_tm_panel()
@@ -1036,12 +1035,12 @@ def test_reconfirming_with_source_commit_only_preserves_existing_game_version_an
     try:
         # Live review dictionary has source_commit but no explicit game_version -> _game_version() must be None.
         view._term_basis = {"dictionary": {"revision": REVISION, "source_commit": "c" * 40}}
-        view._record_live_review_dictionary({"revision": OTHER_REVISION, "source_commit": "d" * 40})
+        view.provenance.record_live_review_dictionary({"revision": OTHER_REVISION, "source_commit": "d" * 40})
         install(view, source, target, alignments=alignments)
-        assert view._game_version() is None
+        assert view.provenance.game_version() is None
         # Live review dictionary takes precedence over stale _term_basis in both view and controller.
-        assert view._terms_db_revision() == OTHER_REVISION
-        assert view._controller._tm_provenance() == (OTHER_REVISION, None)
+        assert view.provenance.terms_db_revision() == OTHER_REVISION
+        assert view.provenance.tm_provenance() == (OTHER_REVISION, None)
 
         view.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
@@ -1063,7 +1062,7 @@ def test_overlong_neighbour_never_grants_context_exact_in_panel_or_reuse_check(q
     memory.add(short, "首句。", "en", origin="human_confirmed", terms_db_revision=REVISION)
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
-        view._record_live_review_dictionary({"revision": REVISION})
+        view.provenance.record_live_review_dictionary({"revision": REVISION})
         install(view, source, target, alignments=alignments)
         view.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
@@ -1098,7 +1097,7 @@ def test_fill_from_memory_triggers_layer_one_structure_check_and_restarts_inflig
         )
         view = ManuscriptView(client, translation_memory=memory)
         try:
-            view._record_live_review_dictionary({"revision": REVISION, "source_commit": source_commit})
+            view.provenance.record_live_review_dictionary({"revision": REVISION, "source_commit": source_commit})
             install(view, source, target, alignments=alignments)
             # Start an in-flight Layer 1 check before filling; _fill_from_memory must restart it.
             assert view._controller.reviews.start_structure_check() is True
@@ -1141,7 +1140,7 @@ def test_confirming_segment_beside_overlong_neighbour_stores_no_context(qapp, me
     )
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
-        view._record_live_review_dictionary({"revision": REVISION})
+        view.provenance.record_live_review_dictionary({"revision": REVISION})
         install(view, source, target, alignments=alignments)
         view.segment_list.setCurrentRow(1)
         active = view._active_segment_context()
@@ -1185,7 +1184,7 @@ def test_undoing_fill_during_inflight_layer_one_does_not_report_zero_checked(
         client = ApiClient("https://example.invalid")
         view = ManuscriptView(client, translation_memory=memory)
         try:
-            view._record_live_review_dictionary({"revision": REVISION})
+            view.provenance.record_live_review_dictionary({"revision": REVISION})
             install(view, source, target, alignments=alignments)
             view._check_memory_reuse()
             view._fill_from_memory()
@@ -1226,7 +1225,7 @@ def test_editing_during_inflight_layer_one_clears_running_status_when_stale_resp
         client = ApiClient("https://example.invalid")
         view = ManuscriptView(client, translation_memory=memory)
         try:
-            view._record_live_review_dictionary({"revision": REVISION})
+            view.provenance.record_live_review_dictionary({"revision": REVISION})
             install(view, source, target, alignments=alignments)
             view._check_memory_reuse()
             view._fill_from_memory()
@@ -1269,7 +1268,7 @@ def test_undoing_fill_during_inflight_layer_one_failure_keeps_undo_status(
         client = ApiClient("https://example.invalid")
         view = ManuscriptView(client, translation_memory=memory)
         try:
-            view._record_live_review_dictionary({"revision": REVISION})
+            view.provenance.record_live_review_dictionary({"revision": REVISION})
             install(view, source, target, alignments=alignments)
             view._check_memory_reuse()
             view._fill_from_memory()
@@ -1384,9 +1383,9 @@ def test_historical_workfile_revision_never_counts_as_live_service_provenance(qa
     try:
         assert view.open_path(workfile_path) is True
         # Even if a historical report is held/inspected on the view, live revision stays None.
-        view._report = view._payload["history"][-1]["report"]
-        assert view._terms_db_revision() is None
-        assert view._controller._tm_provenance() == (None, None)
+        view._show_term_report(view._payload["history"][-1]["report"])
+        assert view.provenance.terms_db_revision() is None
+        assert view.provenance.tm_provenance() == (None, None)
 
         view._show_track(TRACK_SEGMENTS)
         view.segment_list.setCurrentRow(1)
@@ -1433,7 +1432,7 @@ def test_live_meta_game_version_change_marks_old_entries_known_stale_before_revi
         view.set_service_meta(
             MetaResult.from_json(_meta_payload(source_commit="b" * 40, term_count=55, source_game_version="3.7.0"))
         )
-        assert view._controller._tm_provenance() == (None, "3.7.0")
+        assert view.provenance.tm_provenance() == (None, "3.7.0")
 
         view._show_track(TRACK_SEGMENTS)
         view.segment_list.setCurrentRow(1)
@@ -1475,7 +1474,7 @@ def test_live_meta_dictionary_fingerprint_change_invalidates_live_review_diction
     try:
         initial_meta = _meta_payload(schema_version="1", source_commit="a" * 40, term_count=42, source_game_version="3.7.0")
         view.set_service_meta(MetaResult.from_json(initial_meta))
-        view._record_live_review_dictionary({
+        view.provenance.record_live_review_dictionary({
             "schema_version": "1",
             "source_commit": "a" * 40,
             "term_count": 42,
@@ -1488,8 +1487,8 @@ def test_live_meta_dictionary_fingerprint_change_invalidates_live_review_diction
 
         updated_meta = {**initial_meta, **changed_field}
         view.set_service_meta(MetaResult.from_json(updated_meta))
-        assert view._live_review_dictionary is None
-        assert view._terms_db_revision() is None
+        assert view.provenance.live_review_dictionary is None
+        assert view.provenance.terms_db_revision() is None
         assert view.tm_panel.matches[0].freshness == tm.TM_FRESHNESS_UNKNOWN
     finally:
         view.close()
@@ -1549,7 +1548,7 @@ def test_startup_silent_meta_and_live_review_end_to_end_tm_confirm_and_reuse(
             assert "/v1/meta" in asked
             assert window._meta is not None
             assert window._meta.source_game_version == "3.7.0"
-            assert window.manuscript_view._controller._tm_provenance() == (None, "3.7.0")
+            assert window.manuscript_view.provenance.tm_provenance() == (None, "3.7.0")
 
             # Run live document /v1/reviews in this session.
             view = window.manuscript_view
@@ -1562,7 +1561,7 @@ def test_startup_silent_meta_and_live_review_end_to_end_tm_confirm_and_reuse(
             await asyncio.wait_for(view._controller.reviews.task, timeout=2.0)
             await asyncio.sleep(0)
 
-            assert view._controller._tm_provenance() == (REVISION, "3.7.0")
+            assert view.provenance.tm_provenance() == (REVISION, "3.7.0")
             view.segment_list.setCurrentRow(0)
             view._refresh_tm_panel()
             view.tm_panel.confirm_button.click()
@@ -1600,16 +1599,17 @@ def test_startup_silent_meta_and_live_review_end_to_end_tm_confirm_and_reuse(
             long_target = "甲长段。\n\n乙长段。"
             long_align = alignments_for(long_source, long_target, [(long_seg0, "甲长段。"), (long_seg1, "乙长段。")])
             view.set_service_meta(None)
-            assert view._terms_db_revision() is None
+            assert view.provenance.terms_db_revision() is None
             view.set_service_meta(
                 MetaResult.from_json(_meta_payload(
                     schema_version="1", source_commit=commit, term_count=42, source_game_version="3.7.0",
                 ))
             )
             install(view, long_source, long_target, alignments=long_align)
-            err = await view._controller.reviews.check_term(0, view._controller.reviews.semantic_generation)
+            err = await view._controller.reviews.check_term(
+                0, view._controller.reviews.semantic_generation, view._controller.edits.review_locations())
             assert err is None
-            assert view._controller._tm_provenance() == (REVISION, "3.7.0")
+            assert view.provenance.tm_provenance() == (REVISION, "3.7.0")
         finally:
             await client.aclose()
             window.manuscript_view._controller.edits.mark_saved()
@@ -1668,16 +1668,16 @@ def test_endpoint_change_clears_live_provenance_and_blocks_late_old_meta_reply(
             await asyncio.sleep(0)
             if window.status_view._task is not None:
                 await asyncio.wait_for(window.status_view._task, timeout=2.0)
-            assert window.manuscript_view._game_version() == "3.6.0"
+            assert window.manuscript_view.provenance.game_version() == "3.6.0"
 
             # Record live review provenance on old endpoint.
-            window.manuscript_view._record_live_review_dictionary({
+            window.manuscript_view.provenance.record_live_review_dictionary({
                 "schema_version": "1",
                 "source_commit": "1" * 40,
                 "term_count": 10,
                 "revision": REVISION,
             })
-            assert window.manuscript_view._terms_db_revision() == REVISION
+            assert window.manuscript_view.provenance.terms_db_revision() == REVISION
 
             # Start a slow manual meta refresh on old endpoint, then switch to new endpoint mid-flight.
             window.status_view._on_refresh_clicked()
@@ -1709,17 +1709,17 @@ def test_endpoint_change_clears_live_provenance_and_blocks_late_old_meta_reply(
 
             window._apply_settings(ClientConfig(base_url="https://new.example.invalid"))
             assert window._meta is None
-            assert window.manuscript_view._service_meta is None
-            assert window.manuscript_view._live_review_dictionary is None
-            assert window.manuscript_view._controller._tm_provenance() == (None, None)
+            assert window.manuscript_view.provenance.service_meta is None
+            assert window.manuscript_view.provenance.live_review_dictionary is None
+            assert window.manuscript_view.provenance.tm_provenance() == (None, None)
 
             # Release the slow old-endpoint response; generation guard must drop it before new endpoint answers.
             release_old_meta.set()
             if old_task is not None:
                 await asyncio.gather(old_task, return_exceptions=True)
             assert window._meta is None
-            assert window.manuscript_view._service_meta is None
-            assert window.manuscript_view._controller._tm_provenance() == (None, None)
+            assert window.manuscript_view.provenance.service_meta is None
+            assert window.manuscript_view.provenance.tm_provenance() == (None, None)
 
             # Now allow the new endpoint's silent /v1/meta to complete.
             await asyncio.wait_for(new_meta_started.wait(), timeout=2.0)
@@ -1728,7 +1728,7 @@ def test_endpoint_change_clears_live_provenance_and_blocks_late_old_meta_reply(
                 await asyncio.wait_for(window.status_view._task, timeout=2.0)
             assert window._meta is not None
             assert window._meta.source_game_version == "3.8.0"
-            assert window.manuscript_view._controller._tm_provenance() == (None, "3.8.0")
+            assert window.manuscript_view.provenance.tm_provenance() == (None, "3.8.0")
 
             # Removing the credential via Settings also clears live provenance immediately.
             from PySide6.QtWidgets import QDialog
@@ -1748,8 +1748,8 @@ def test_endpoint_change_clears_live_provenance_and_blocks_late_old_meta_reply(
             monkeypatch.setattr(main_window_module, "SettingsDialog", _CredentialClearedDialog)
             window._on_settings_clicked()
             assert window._meta is None
-            assert window.manuscript_view._service_meta is None
-            assert window.manuscript_view._controller._tm_provenance() == (None, None)
+            assert window.manuscript_view.provenance.service_meta is None
+            assert window.manuscript_view.provenance.tm_provenance() == (None, None)
         finally:
             await client.aclose()
             window.manuscript_view._controller.edits.mark_saved()
@@ -1815,7 +1815,7 @@ def test_late_old_review_after_newer_meta_and_503_refetch_preserves_meta_and_blo
             await asyncio.sleep(0)
             if window.status_view._task is not None:
                 await asyncio.wait_for(window.status_view._task, timeout=2.0)
-            assert window.manuscript_view._game_version() == "3.7.0"
+            assert window.manuscript_view.provenance.game_version() == "3.7.0"
 
             view = window.manuscript_view
             view.set_inspector_visible(True)
@@ -1835,9 +1835,9 @@ def test_late_old_review_after_newer_meta_and_503_refetch_preserves_meta_and_blo
             # Refetch failed with 503, yet 3.7.0 is preserved and old dictionary is rejected.
             assert meta_calls >= 2
             assert window._meta is not None and window._meta.source_game_version == "3.7.0"
-            assert view._service_meta is not None and view._service_meta.source_game_version == "3.7.0"
-            assert view._live_review_dictionary is None
-            assert view._controller._tm_provenance() == (None, "3.7.0")
+            assert view.provenance.service_meta is not None and view.provenance.service_meta.source_game_version == "3.7.0"
+            assert view.provenance.live_review_dictionary is None
+            assert view.provenance.tm_provenance() == (None, "3.7.0")
 
             view.segment_list.setCurrentRow(1)
             view._refresh_tm_panel()
@@ -1909,7 +1909,7 @@ def test_same_origin_token_replacement_advances_review_generations_and_blocks_in
             await asyncio.sleep(0)
             if window.status_view._task is not None:
                 await asyncio.wait_for(window.status_view._task, timeout=2.0)
-            assert window.manuscript_view._game_version() == "3.6.0"
+            assert window.manuscript_view.provenance.game_version() == "3.6.0"
 
             view = window.manuscript_view
             source, target, alignments = two_segments()
@@ -1931,10 +1931,11 @@ def test_same_origin_token_replacement_advances_review_generations_and_blocks_in
                 direction="en",
             )
             view._controller.edits.payload = long_view_payload
-            assert view._controller.records() is not None
+            assert view._controller.edits.records(view._term_basis) is not None
             review_started.clear()
             seg_task = asyncio.ensure_future(
-                view._controller.reviews.check_term(0, view._controller.reviews.semantic_generation)
+                view._controller.reviews.check_term(
+                0, view._controller.reviews.semantic_generation, view._controller.edits.review_locations())
             )
             await asyncio.wait_for(review_started.wait(), timeout=2.0)
 
@@ -1957,8 +1958,8 @@ def test_same_origin_token_replacement_advances_review_generations_and_blocks_in
             window._on_settings_clicked()
 
             assert window._meta is None
-            assert view._service_meta is None
-            assert view._live_review_dictionary is None
+            assert view.provenance.service_meta is None
+            assert view.provenance.live_review_dictionary is None
             assert view._controller.reviews.generation > doc_gen_before
             assert view._controller.reviews.semantic_generation > seg_gen_before
             assert window.status_view._generation > meta_gen_before
@@ -1972,7 +1973,7 @@ def test_same_origin_token_replacement_advances_review_generations_and_blocks_in
             if window.status_view._task is not None:
                 await asyncio.wait_for(window.status_view._task, timeout=2.0)
 
-            assert view._live_review_dictionary is None
+            assert view.provenance.live_review_dictionary is None
             assert window._meta is not None and window._meta.source_game_version == "3.7.0"
             assert meta_tokens[-1] == "Bearer tok-B"
         finally:
@@ -2050,7 +2051,7 @@ def test_invalid_game_version_with_nul_or_surrogate_never_breaks_healthy_tm(qapp
                terms_db_revision=REVISION)
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
-        view._record_live_review_dictionary({"revision": REVISION})
+        view.provenance.record_live_review_dictionary({"revision": REVISION})
         install(view, source, target, alignments=alignments)
         view.segment_list.setCurrentRow(0)
 
@@ -2066,7 +2067,7 @@ def test_invalid_game_version_with_nul_or_surrogate_never_breaks_healthy_tm(qapp
                 request_id="req-bad-gv",
                 source_game_version=bad_version,
             ))
-            assert view._game_version() is None
+            assert view.provenance.game_version() is None
             view._refresh_tm_panel()
             assert strings.TM_PANEL_UNUSABLE.split("{")[0] not in view.tm_panel.notice_label.text()
             view._check_memory_reuse()
@@ -2184,7 +2185,7 @@ def test_settings_dialog_credential_change_is_origin_scoped_and_immediate(
                 "term_count": window._meta.term_count,
                 "profile": window._meta.source_profile,
             }
-            view._record_live_review_dictionary(live_dict)
+            view.provenance.record_live_review_dictionary(live_dict)
 
             # Start an in-flight review on active origin https://a.example.
             view._start_review()
@@ -2206,8 +2207,8 @@ def test_settings_dialog_credential_change_is_origin_scoped_and_immediate(
 
             assert window.api_client.current_origin == "https://a.example"
             assert window._meta is not None and window._meta.source_game_version == "3.7.0"
-            assert view._service_meta is not None
-            assert view._live_review_dictionary == live_dict
+            assert view.provenance.service_meta is not None
+            assert view.provenance.live_review_dictionary == live_dict
             assert view._controller.reviews.generation == gen_before
 
             release_review.set()
@@ -2229,8 +2230,8 @@ def test_settings_dialog_credential_change_is_origin_scoped_and_immediate(
                 next_token = "tok-a2"
                 dlg._on_enter_token_clicked()
                 seen_inside_exec["meta_is_none"] = window._meta is None
-                seen_inside_exec["service_meta_is_none"] = view._service_meta is None
-                seen_inside_exec["live_dict_is_none"] = view._live_review_dictionary is None
+                seen_inside_exec["service_meta_is_none"] = view.provenance.service_meta is None
+                seen_inside_exec["live_dict_is_none"] = view.provenance.live_review_dictionary is None
                 seen_inside_exec["gen_bumped"] = view._controller.reviews.generation > gen_before_2
                 return QDialog.DialogCode.Rejected
 
@@ -2318,15 +2319,15 @@ def test_the_served_dictionary_identity_is_live_provenance_without_a_review(qapp
         try:
             source, target, alignments = two_segments()
             install(view, source, target, alignments=alignments)
-            assert view._terms_db_revision() is None, "nothing has verified a dictionary yet"
+            assert view.provenance.terms_db_revision() is None, "nothing has verified a dictionary yet"
 
             view._controller.translator.start_translation()
             await _settle_translation(view)
 
             assert asked.count("/v1/dictionary") == 1, f"the identity was not fetched once: {asked}"
             assert "/v1/reviews" not in asked, "a review was spent to learn the revision"
-            assert view._terms_db_revision() == REVISION
-            assert view._game_version() == "3.7.0"
+            assert view.provenance.terms_db_revision() == REVISION
+            assert view.provenance.game_version() == "3.7.0"
             assert asked.count("/v1/documents/translations") == 0, "the confirmed segment cost a model call"
             assert view._payload["target"] == "甲句。乙句。", view._payload["target"]
             assert view._controller.translator.last_tm_translation_summary["reused_segments"] == 1
@@ -2345,7 +2346,7 @@ def test_a_confirmation_records_the_served_dictionary_identity(qapp, memory) -> 
     try:
         source, target, alignments = two_segments()
         install(view, source, target, alignments=alignments)
-        view.set_service_dictionary(DictionaryIdentityResult(
+        view.provenance.apply_identity(DictionaryIdentityResult(
             revision=REVISION, schema_version="1", source_commit="a" * 40,
             source_game_version="3.7.0", term_count=42, request_id="req-dictionary",
         ))
@@ -2399,14 +2400,14 @@ def test_a_dictionary_edit_with_the_same_meta_tuple_still_makes_entries_stale(qa
             view.set_service_meta(MetaResult.from_json(_meta_payload(
                 schema_version="1", source_commit="a" * 40, term_count=42, source_game_version="3.7.0",
             )))
-            view.set_service_dictionary(DictionaryIdentityResult(
+            view.provenance.apply_identity(DictionaryIdentityResult(
                 revision=OTHER_REVISION, schema_version="1", source_commit="a" * 40,
                 source_game_version="3.7.0", term_count=42, request_id="req-dictionary",
             ))
             view.segment_list.setCurrentRow(1)
             view._refresh_tm_panel()
 
-            assert view._terms_db_revision() == OTHER_REVISION
+            assert view.provenance.terms_db_revision() == OTHER_REVISION
             assert [match.freshness for match in view.tm_panel.matches] == [tm.TM_FRESHNESS_STALE], (
                 "an entry confirmed under another dictionary was treated as fresh"
             )
@@ -2452,7 +2453,7 @@ def test_a_server_without_the_capability_keeps_the_meta_and_review_path(qapp, me
             assert view._controller.reviews.task is not None
             await asyncio.wait_for(view._controller.reviews.task, timeout=2.0)
 
-            assert view._terms_db_revision() == REVISION
+            assert view.provenance.terms_db_revision() == REVISION
             assert asked.count("/v1/dictionary") == 0
         finally:
             await client.aclose()
@@ -2472,16 +2473,16 @@ def test_the_live_identity_is_cleared_by_every_reset(qapp, memory) -> None:
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
         for reset in (
-            lambda: view.set_service_dictionary(None),
+            lambda: view.provenance.apply_identity(None),
             lambda: view.set_service_meta(None),
             view.reset_for_credential_change,
             view.reset_for_endpoint_change,
         ):
-            view.set_service_dictionary(identity)
-            assert view._terms_db_revision() == REVISION
+            view.provenance.apply_identity(identity)
+            assert view.provenance.terms_db_revision() == REVISION
             reset()
-            assert view._controller.provenance.service_dictionary is None, reset
-            assert view._terms_db_revision() is None, reset
+            assert view.provenance.service_dictionary is None, reset
+            assert view.provenance.terms_db_revision() is None, reset
     finally:
         view.close()
 
@@ -2500,26 +2501,26 @@ def test_a_review_dictionary_against_another_dictionary_is_dropped(qapp, memory)
     requested: list[int] = []
     view.serviceMetaRefreshRequested.connect(lambda: requested.append(1))
     try:
-        view.set_service_dictionary(identity)
-        view._record_live_review_dictionary(review_dictionary)
+        view.provenance.apply_identity(identity)
+        view.provenance.record_live_review_dictionary(review_dictionary)
 
         # A review is served LATER than the identity, so its disagreement means
         # the cached revision may be the superseded one: neither statement is
         # kept, and reuse stays off until a refresh settles it.
-        assert view._live_review_dictionary is None, "a stale review basis was adopted"
-        assert view._controller.provenance.service_dictionary is None, "a possibly superseded identity stayed authoritative"
+        assert view.provenance.live_review_dictionary is None, "a stale review basis was adopted"
+        assert view.provenance.service_dictionary is None, "a possibly superseded identity stayed authoritative"
         assert requested, "nothing asked for a refresh"
-        assert view._terms_db_revision() is None
-        assert view._controller._tm_provenance() == (None, None), "a superseded revision was still reported"
+        assert view.provenance.terms_db_revision() is None
+        assert view.provenance.tm_provenance() == (None, None), "a superseded revision was still reported"
 
         # The other order: a review was recorded first and the identity arrives after.
-        view.set_service_dictionary(None)
-        view._record_live_review_dictionary({"schema_version": "1", "source_commit": "a" * 40,
+        view.provenance.apply_identity(None)
+        view.provenance.record_live_review_dictionary({"schema_version": "1", "source_commit": "a" * 40,
                                              "term_count": 42, "revision": OTHER_REVISION})
-        assert view._live_review_dictionary is not None
-        view.set_service_dictionary(identity)
-        assert view._live_review_dictionary is None
-        assert view._terms_db_revision() == REVISION
+        assert view.provenance.live_review_dictionary is not None
+        view.provenance.apply_identity(identity)
+        assert view.provenance.live_review_dictionary is None
+        assert view.provenance.terms_db_revision() == REVISION
     finally:
         view.close()
 
@@ -2570,9 +2571,9 @@ def test_the_window_fetches_the_identity_with_the_meta_and_clears_it_on_failure(
 
             view = window.manuscript_view
             assert asked.count("/v1/dictionary") == 1
-            assert view._controller.provenance.service_dictionary is not None
-            assert view._terms_db_revision() == REVISION
-            assert view._game_version() == "3.7.0"
+            assert view.provenance.service_dictionary is not None
+            assert view.provenance.terms_db_revision() == REVISION
+            assert view.provenance.game_version() == "3.7.0"
 
             state["dictionary_fails"] = True
             window.status_view._on_refresh_clicked()
@@ -2582,8 +2583,8 @@ def test_the_window_fetches_the_identity_with_the_meta_and_clears_it_on_failure(
                 await asyncio.wait_for(window._dictionary_task, timeout=2.0)
 
             assert asked.count("/v1/dictionary") == 2
-            assert view._controller.provenance.service_dictionary is None, "a failed refresh kept the previous identity"
-            assert view._terms_db_revision() is None
+            assert view.provenance.service_dictionary is None, "a failed refresh kept the previous identity"
+            assert view.provenance.terms_db_revision() is None
         finally:
             await client.aclose()
             window.manuscript_view._controller.edits.mark_saved()
@@ -2690,21 +2691,21 @@ def test_a_meta_refresh_that_names_another_dictionary_drops_the_identity(qapp, m
         view.set_service_meta(MetaResult.from_json(_meta_payload(
             schema_version="1", source_commit="a" * 40, term_count=42, source_game_version="3.7.0",
         )))
-        view.set_service_dictionary(identity)
-        assert view._terms_db_revision() == REVISION
+        view.provenance.apply_identity(identity)
+        assert view.provenance.terms_db_revision() == REVISION
 
         # Same dictionary state: the identity still describes it.
         view.set_service_meta(MetaResult.from_json(_meta_payload(
             schema_version="1", source_commit="a" * 40, term_count=42, source_game_version="3.7.0",
         )))
-        assert view._terms_db_revision() == REVISION
+        assert view.provenance.terms_db_revision() == REVISION
 
         # Another dictionary: the cached revision is not knowledge any more.
         view.set_service_meta(MetaResult.from_json(_meta_payload(
             schema_version="1", source_commit="b" * 40, term_count=43, source_game_version="3.8.0",
         )))
-        assert view._controller.provenance.service_dictionary is None
-        assert view._terms_db_revision() is None
+        assert view.provenance.service_dictionary is None
+        assert view.provenance.terms_db_revision() is None
     finally:
         view.close()
 
@@ -2774,15 +2775,15 @@ def test_a_newer_meta_drops_the_identity_answer_that_was_already_in_flight(
                 await asyncio.wait_for(window._dictionary_task, timeout=2.0)
 
             view = window.manuscript_view
-            assert view._controller.provenance.service_dictionary is not None
-            assert view._controller.provenance.service_dictionary.revision == OTHER_REVISION
+            assert view.provenance.service_dictionary is not None
+            assert view.provenance.service_dictionary.revision == OTHER_REVISION
 
             # The old answer arrives late; it must not replace the newer one.
             held.set()
             await asyncio.gather(first_request, return_exceptions=True)
             await asyncio.sleep(0)
-            assert view._controller.provenance.service_dictionary is not None
-            assert view._controller.provenance.service_dictionary.revision == OTHER_REVISION, "the superseded revision came back"
+            assert view.provenance.service_dictionary is not None
+            assert view.provenance.service_dictionary.revision == OTHER_REVISION, "the superseded revision came back"
         finally:
             held.set()
             await client.aclose()
@@ -2880,18 +2881,18 @@ def test_a_failed_dictionary_answer_does_not_reuse_the_cached_review_basis(qapp,
         try:
             source, target, alignments = two_segments()
             install(view, source, target, alignments=alignments)
-            view._record_live_review_dictionary({
+            view.provenance.record_live_review_dictionary({
                 "schema_version": "1", "source_commit": "a" * 40, "term_count": 42, "revision": rev,
             })
-            assert view._terms_db_revision() == rev
+            assert view.provenance.terms_db_revision() == rev
 
             view._controller.translator.start_translation()
             await _settle_translation(view)
 
             assert asked.count("/v1/documents/translations") == 1, "the review basis was reused after a failed probe"
             assert "乙句。" not in view._payload["target"]
-            assert view._live_review_dictionary is None
-            assert view._terms_db_revision() is None
+            assert view.provenance.live_review_dictionary is None
+            assert view.provenance.terms_db_revision() is None
         finally:
             await client.aclose()
             view.close()
@@ -2918,16 +2919,16 @@ def test_a_game_version_only_meta_change_drops_the_identity(qapp, memory) -> Non
         view.set_service_meta(MetaResult.from_json(_meta_payload(
             schema_version="1", source_commit="a" * 40, term_count=42, source_game_version="3.7.0",
         )))
-        view.set_service_dictionary(identity)
-        assert view._game_version() == "3.7.0"
+        view.provenance.apply_identity(identity)
+        assert view.provenance.game_version() == "3.7.0"
 
         view.set_service_meta(MetaResult.from_json(_meta_payload(
             schema_version="1", source_commit="a" * 40, term_count=42, source_game_version="3.8.0",
         )))
 
-        assert view._controller.provenance.service_dictionary is None, "the identity outlived a game version change"
-        assert view._terms_db_revision() is None
-        assert view._game_version() == "3.8.0"
+        assert view.provenance.service_dictionary is None, "the identity outlived a game version change"
+        assert view.provenance.terms_db_revision() is None
+        assert view.provenance.game_version() == "3.8.0"
     finally:
         view.close()
 
@@ -2973,7 +2974,7 @@ def test_switching_to_an_endpoint_without_a_credential_asks_it_nothing(
                 await asyncio.wait_for(window.status_view._task, timeout=2.0)
             if window._dictionary_task is not None:
                 await asyncio.wait_for(window._dictionary_task, timeout=2.0)
-            assert window.manuscript_view._controller.provenance.service_dictionary is not None
+            assert window.manuscript_view.provenance.service_dictionary is not None
             asked.clear()
 
             # The new address has no token of its own.
@@ -2983,7 +2984,7 @@ def test_switching_to_an_endpoint_without_a_credential_asks_it_nothing(
 
             assert window._dictionary_task is None, "a probe was started for the new address"
             assert [entry for entry in asked if entry.startswith("b.example")] == [], asked
-            assert window.manuscript_view._controller.provenance.service_dictionary is None
+            assert window.manuscript_view.provenance.service_dictionary is None
         finally:
             await client.aclose()
             window.manuscript_view._controller.edits.mark_saved()
@@ -3043,18 +3044,18 @@ def test_a_press_probe_outranks_a_background_identity_answer_already_in_flight(
 
             # What a 翻译 press does when its own probe answers first.
             view = window.manuscript_view
-            view._controller.record_live_dictionary_identity(DictionaryIdentityResult(
+            view.provenance.apply_identity(DictionaryIdentityResult(
                 revision=newer, schema_version="1", source_commit="a" * 40,
                 source_game_version="3.7.0", term_count=42, request_id="req-press",
             ))
-            assert view._terms_db_revision() == newer
+            assert view.provenance.terms_db_revision() == newer
 
             held.set()
             await asyncio.gather(background, return_exceptions=True)
             await asyncio.sleep(0)
 
-            assert view._terms_db_revision() == newer, "the older background answer won"
-            assert view._controller.provenance.service_dictionary.revision == newer
+            assert view.provenance.terms_db_revision() == newer, "the older background answer won"
+            assert view.provenance.service_dictionary.revision == newer
         finally:
             held.set()
             await client.aclose()
@@ -3084,16 +3085,16 @@ def test_a_review_contradicting_both_revision_and_metadata_clears_the_identity(q
         view.set_service_meta(MetaResult.from_json(_meta_payload(
             schema_version="1", source_commit="a" * 40, term_count=42, source_game_version="3.7.0",
         )))
-        view.set_service_dictionary(identity)
+        view.provenance.apply_identity(identity)
 
         # Another revision AND another tuple in the same review answer.
-        view._record_live_review_dictionary({"schema_version": "2", "source_commit": "b" * 40,
+        view.provenance.record_live_review_dictionary({"schema_version": "2", "source_commit": "b" * 40,
                                              "term_count": 43, "revision": OTHER_REVISION})
 
-        assert view._controller.provenance.service_dictionary is None, "an identity the review contradicted stayed installed"
-        assert view._live_review_dictionary is None
+        assert view.provenance.service_dictionary is None, "an identity the review contradicted stayed installed"
+        assert view.provenance.live_review_dictionary is None
         assert requested, "nothing asked for a refresh"
-        assert view._terms_db_revision() is None
+        assert view.provenance.terms_db_revision() is None
     finally:
         view.close()
 
@@ -3114,35 +3115,35 @@ def test_every_identity_reset_moves_the_statement_epoch(qapp, memory) -> None:
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
         # Cold start: clear_live_provenance advances both sequences even when empty.
-        cold_seq = view.begin_dictionary_identity_request()
-        assert view._controller.provenance.service_dictionary is None and view._live_review_dictionary is None
-        assert view.clear_live_provenance() is True
-        assert view._controller.provenance.dictionary_request_seq > cold_seq
-        assert view._controller.provenance.applied_dictionary_seq == view._controller.provenance.dictionary_request_seq
-        assert view.apply_dictionary_identity(identity, seq=cold_seq) is False
-        assert view._controller.provenance.service_dictionary is None
+        cold_seq = view.provenance.begin_identity_request()
+        assert view.provenance.service_dictionary is None and view.provenance.live_review_dictionary is None
+        assert view.provenance.clear_live_provenance() is True
+        assert view.provenance.dictionary_request_seq > cold_seq
+        assert view.provenance.applied_dictionary_seq == view.provenance.dictionary_request_seq
+        assert view.provenance.apply_identity(identity, seq=cold_seq) is False
+        assert view.provenance.service_dictionary is None
 
         for reset in (
-            lambda: view.set_service_dictionary(None),
-            lambda: view.clear_live_provenance(),
+            lambda: view.provenance.apply_identity(None),
+            lambda: view.provenance.clear_live_provenance(),
             lambda: view.set_service_meta(None),
             lambda: view.set_service_meta(MetaResult.from_json(_meta_payload(
                 schema_version="2", source_commit="b" * 40, term_count=43, source_game_version="3.8.0"))),
-            lambda: view._record_live_review_dictionary(
+            lambda: view.provenance.record_live_review_dictionary(
                 {"schema_version": "2", "source_commit": "b" * 40, "term_count": 43,
                  "revision": OTHER_REVISION}),
             view.reset_for_credential_change,
             view.reset_for_endpoint_change,
         ):
-            view.set_service_dictionary(identity)
-            stale_seq = view.begin_dictionary_identity_request()
-            before_applied = view._controller.provenance.applied_dictionary_seq
+            view.provenance.apply_identity(identity)
+            stale_seq = view.provenance.begin_identity_request()
+            before_applied = view.provenance.applied_dictionary_seq
             reset()
-            assert view._controller.provenance.service_dictionary is None, reset
-            assert view._controller.provenance.applied_dictionary_seq > before_applied, ("a reset left _applied_dictionary_seq behind", reset)
-            assert view._controller.provenance.applied_dictionary_seq == view._controller.provenance.dictionary_request_seq, reset
-            assert view.apply_dictionary_identity(identity, seq=stale_seq) is False, reset
-            assert view._controller.provenance.service_dictionary is None, reset
+            assert view.provenance.service_dictionary is None, reset
+            assert view.provenance.applied_dictionary_seq > before_applied, ("a reset left _applied_dictionary_seq behind", reset)
+            assert view.provenance.applied_dictionary_seq == view.provenance.dictionary_request_seq, reset
+            assert view.provenance.apply_identity(identity, seq=stale_seq) is False, reset
+            assert view.provenance.service_dictionary is None, reset
     finally:
         view.close()
 
@@ -3197,7 +3198,7 @@ def test_a_background_answer_cannot_resurrect_what_a_failed_press_cleared(
             if window._dictionary_task is not None:
                 await asyncio.wait_for(window._dictionary_task, timeout=2.0)
             view = window.manuscript_view
-            assert view._controller.provenance.service_dictionary is not None, "fixture failed: no identity installed"
+            assert view.provenance.service_dictionary is not None, "fixture failed: no identity installed"
 
             # A second background refresh, whose answer will be held.
             state["holding"] = True
@@ -3211,7 +3212,7 @@ def test_a_background_answer_cannot_resurrect_what_a_failed_press_cleared(
             # The press's own probe cannot read the dictionary.
             state["fail_press"] = True
             assert await view._controller.refresh_live_dictionary_identity() is None
-            assert view._controller.provenance.service_dictionary is None, "fixture failed: the failed probe kept the identity"
+            assert view.provenance.service_dictionary is None, "fixture failed: the failed probe kept the identity"
 
             # The older background answer arrives now.
             release.set()
@@ -3219,8 +3220,8 @@ def test_a_background_answer_cannot_resurrect_what_a_failed_press_cleared(
                 await asyncio.gather(background, return_exceptions=True)
             await asyncio.sleep(0)
 
-            assert view._controller.provenance.service_dictionary is None, "a superseded background answer restored the identity"
-            assert view._terms_db_revision() is None
+            assert view.provenance.service_dictionary is None, "a superseded background answer restored the identity"
+            assert view.provenance.terms_db_revision() is None
         finally:
             release.set()
             await client.aclose()
@@ -3299,17 +3300,16 @@ def test_foreground_started_first_is_rejected_when_newer_background_finishes_fir
                 await asyncio.wait_for(window.status_view._task, timeout=2.0)
             if window._dictionary_task is not None:
                 await asyncio.wait_for(window._dictionary_task, timeout=2.0)
-            assert view._controller.provenance.service_dictionary is not None
-            assert view._controller.provenance.service_dictionary.revision == OTHER_REVISION
+            assert view.provenance.service_dictionary is not None
+            assert view.provenance.service_dictionary.revision == OTHER_REVISION
 
             # 3. Foreground finishes late with A: must be rejected and not reused.
             fg_release.set()
             await _settle_translation(view)
 
-            assert view._controller.provenance.identity_probe_state == IDENTITY_SUPERSEDED
-            assert view._controller.provenance.service_dictionary is not None
-            assert view._controller.provenance.service_dictionary.revision == OTHER_REVISION
-            assert view._terms_db_revision() == OTHER_REVISION
+            assert view.provenance.service_dictionary is not None
+            assert view.provenance.service_dictionary.revision == OTHER_REVISION
+            assert view.provenance.terms_db_revision() == OTHER_REVISION
             assert translate_calls, "superseded revision A was reused"
         finally:
             fg_release.set()
@@ -3398,17 +3398,16 @@ def test_background_started_first_does_not_drop_newer_foreground(
             bg_release.set()
             if background is not None:
                 await asyncio.wait_for(background, timeout=2.0)
-            assert view._controller.provenance.service_dictionary is not None
-            assert view._controller.provenance.service_dictionary.revision == REVISION
+            assert view.provenance.service_dictionary is not None
+            assert view.provenance.service_dictionary.revision == REVISION
 
             # 4. Foreground finishes second with B: must install and win.
             fg_release.set()
             await _settle_translation(view)
 
-            assert view._controller.provenance.identity_probe_state == IDENTITY_FRESH
-            assert view._controller.provenance.service_dictionary is not None
-            assert view._controller.provenance.service_dictionary.revision == OTHER_REVISION
-            assert view._terms_db_revision() == OTHER_REVISION
+            assert view.provenance.service_dictionary is not None
+            assert view.provenance.service_dictionary.revision == OTHER_REVISION
+            assert view.provenance.terms_db_revision() == OTHER_REVISION
             assert translate_calls == [], "newer revision B was dropped instead of reusing confirmed segment"
         finally:
             bg_release.set()
@@ -3465,16 +3464,15 @@ def test_cold_start_foreground_503_rejects_late_background_identity(
             await asyncio.wait_for(bg_started.wait(), timeout=2.0)
             background = window._dictionary_task
             view = window.manuscript_view
-            assert view._controller.provenance.service_dictionary is None
-            assert view._live_review_dictionary is None
+            assert view.provenance.service_dictionary is None
+            assert view.provenance.live_review_dictionary is None
 
             # Foreground starts second (seq=2) and hits 503 on cold start.
             state["fail_fg"] = True
             assert await view._controller.refresh_live_dictionary_identity() is None
-            assert view._controller.provenance.identity_probe_state == IDENTITY_FAILED
-            assert view._controller.provenance.service_dictionary is None
-            assert view._live_review_dictionary is None
-            assert view._terms_db_revision() is None
+            assert view.provenance.service_dictionary is None
+            assert view.provenance.live_review_dictionary is None
+            assert view.provenance.terms_db_revision() is None
 
             # Late Background A (seq=1) arrives now and must be rejected.
             bg_release.set()
@@ -3482,9 +3480,9 @@ def test_cold_start_foreground_503_rejects_late_background_identity(
                 await asyncio.gather(background, return_exceptions=True)
             await asyncio.sleep(0)
 
-            assert view._controller.provenance.service_dictionary is None
-            assert view._live_review_dictionary is None
-            assert view._terms_db_revision() is None
+            assert view.provenance.service_dictionary is None
+            assert view.provenance.live_review_dictionary is None
+            assert view.provenance.terms_db_revision() is None
         finally:
             bg_release.set()
             await client.aclose()
@@ -3573,16 +3571,15 @@ def test_earlier_background_503_does_not_retire_in_flight_newer_foreground(
             bg_release.set()
             if background is not None:
                 await asyncio.wait_for(background, timeout=2.0)
-            assert view._controller.provenance.service_dictionary is None
+            assert view.provenance.service_dictionary is None
 
             # 4. Newer foreground returns B and reuses B's TM with 0 model calls.
             fg_release.set()
             await _settle_translation(view)
 
-            assert view._controller.provenance.identity_probe_state == IDENTITY_FRESH
-            assert view._controller.provenance.service_dictionary is not None
-            assert view._controller.provenance.service_dictionary.revision == OTHER_REVISION
-            assert view._terms_db_revision() == OTHER_REVISION
+            assert view.provenance.service_dictionary is not None
+            assert view.provenance.service_dictionary.revision == OTHER_REVISION
+            assert view.provenance.terms_db_revision() == OTHER_REVISION
             assert view._payload["target"] == "甲句。乙句。"
             assert translate_calls == [], "in-flight newer foreground was retired by earlier background 503"
         finally:
@@ -3666,18 +3663,17 @@ def test_foreground_waiting_on_capabilities_gets_fresh_seq_for_dictionary_and_wi
                 await asyncio.wait_for(window.status_view._task, timeout=2.0)
             if window._dictionary_task is not None:
                 await asyncio.wait_for(window._dictionary_task, timeout=2.0)
-            assert view._controller.provenance.service_dictionary is not None
-            assert view._controller.provenance.service_dictionary.revision == REVISION
+            assert view.provenance.service_dictionary is not None
+            assert view.provenance.service_dictionary.revision == REVISION
 
             # 3. Foreground resumes, fetches /v1/dictionary with a fresh seq, installs B over A.
             state["mode"] = "fg"
             fg_caps_release.set()
             await _settle_translation(view)
 
-            assert view._controller.provenance.identity_probe_state == IDENTITY_FRESH
-            assert view._controller.provenance.service_dictionary is not None
-            assert view._controller.provenance.service_dictionary.revision == OTHER_REVISION
-            assert view._terms_db_revision() == OTHER_REVISION
+            assert view.provenance.service_dictionary is not None
+            assert view.provenance.service_dictionary.revision == OTHER_REVISION
+            assert view.provenance.terms_db_revision() == OTHER_REVISION
             # Both sentences sit on one source line, so their translations do too.
             assert view._payload["target"] == "甲句。 [MT:Second line.]"
             assert [sent.strip() for sent in translate_calls] == ["Second line."]
@@ -3955,14 +3951,14 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
             doc = ow.Document.seed("S0\n\nS2", "T02a\n\nT02b\n\nT02c", [{"start": 0, "end": 6, "left": 0, "right": 16}])
             doc = ow.edit(doc, "source", 3, 3, "\nS1\n")
             with pytest.raises(ValueError):
-                ow.replace_pair(doc, 4, 6, 5, 5, "\nT1\n")
+                ow.mark(ow.plan(doc), 1, [(4, 6)], over=(5, 5))
             memory.add(doc.source, "MEM0", "en", origin="human_confirmed")
         elif case == "5c":
             # S0 / S_MID / S2 with T02 / T_MID: S0 and S2 share T02 while S_MID -> T_MID sits between in source.
             doc = ow.Document.seed("S0\n\nS2", "T02", [{"start": 0, "end": 6, "left": 0, "right": 3}])
             doc = ow.edit(doc, "source", 3, 3, "\nS_MID\n")
             with pytest.raises(ValueError):
-                ow.replace_pair(doc, 4, 9, len(doc.target), len(doc.target), "\n\nT_MID")
+                ow.mark(ow.plan(doc), 1, [(4, 9)], over=(len(doc.target), len(doc.target)))
             memory.add(doc.source, "MEM0", "en", origin="human_confirmed")
         else:
             # S0 / NEW / S2 with T02: untranslated NEW sits between S0 and S2.

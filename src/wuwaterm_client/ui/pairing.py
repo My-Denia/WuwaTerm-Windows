@@ -1,5 +1,5 @@
 """Compare native units in each editor's reading order. The editor owns undo."""
-from PySide6.QtCore import QPoint, QSignalBlocker, QStringListModel, Qt
+from PySide6.QtCore import QItemSelectionModel, QPoint, QSignalBlocker, QStringListModel, Qt
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QListView, QPushButton, QVBoxLayout
 
@@ -20,9 +20,11 @@ class PairingDialog(QDialog):
         layout = QVBoxLayout(self)
         tools = QHBoxLayout()
         layout.addLayout(tools)
+        guide = QHBoxLayout()
         self.intro = QLabel(self)
         self.intro.setWordWrap(True)
-        layout.addWidget(self.intro)
+        guide.addWidget(self.intro, 1)
+        layout.addLayout(guide)
         columns = QHBoxLayout()
         layout.addLayout(columns, 1)
         self.lists, self.labels, self.previews = [], [], []
@@ -54,12 +56,17 @@ class PairingDialog(QDialog):
             body.selectionModel().selectionChanged.connect(self.refresh)
             body.doubleClicked.connect(lambda: self.choose("locate"))
 
+        for side, body in enumerate(self.lists):
+            other = self.lists[1 - side].verticalScrollBar()
+            body.verticalScrollBar().valueChanged.connect(
+                lambda value, bar=other: bar.setValue(value) if self.together else None)
+
         choices = QHBoxLayout()
         choices.addStretch()
         layout.addLayout(choices)
         self.buttons = {}
         for key, text in (("undo", "撤销"), ("redo", "重做"), ("locate", "定位正文"), ("clear", "取消选择"),
-                          ("close", "完成"), ("confirm", ""), ("translate", ""), ("divide", ""),
+                          ("close", "完成"), ("next", ""), ("confirm", ""), ("translate", ""), ("divide", ""),
                           ("release", "解除对应"), ("pending", "留待翻译"), ("omit", "跳过选段"),
                           ("order", "按顺序配对"), ("align", "配成一组")):
             if key == "locate":
@@ -68,8 +75,9 @@ class PairingDialog(QDialog):
             button.setAutoDefault(False)
             button.clicked.connect(lambda checked=False, k=key: self.choose(k))
             self.buttons[key] = button
-            (tools if key in ("undo", "redo", "locate", "clear", "close") else choices).addWidget(button)
-        self.buttons["align"].setShortcut(QKeySequence("Ctrl+Return"))
+            row = guide if key == "next" else tools if key in ("undo", "redo", "locate", "clear", "close") else choices
+            row.addWidget(button)
+        self.buttons["next"].setToolTip("定位下一处待核对的原文或未对应的译文（F4）")
         self.buttons["align"].setToolTip("配对当前选中的文字（Ctrl+Enter）")
         self.buttons["undo"].setShortcut(QKeySequence.StandardKey.Undo)
         self.buttons["redo"].setShortcut(QKeySequence.StandardKey.Redo)
@@ -79,6 +87,13 @@ class PairingDialog(QDialog):
         previous = getattr(self, "lanes", None)
         self.document = doc = self.edits.ownership
         self.lanes = doc.query("layout")
+        left, right = self.lanes
+        self.together = len(left) == len(right) and all(c["other"] == i for i, c in enumerate(left))
+        self.attention = [(0, i) for i, c in enumerate(left) if c["kind"] in ("changed", "uncertain", "proposal")]
+        self.attention.extend((1, i) for i, c in enumerate(right) if c["kind"] == "loose")
+        self.buttons["next"].setText(f"下一处待核对（{len(self.attention)}）")
+        self.buttons["next"].setShortcut(QKeySequence("F4"))
+        self.buttons["next"].setVisible(bool(self.attention))
         for side, body in enumerate(self.lists):
             lane = self.lanes[side]
             text = (doc.source, doc.target)[side]
@@ -91,7 +106,6 @@ class PairingDialog(QDialog):
                 number = "" if other is None else f" ↔ {other + 1}"
                 snippet = " ".join(text[a:min(b, a + 120)].split())
                 preview.append(f"{i}　{LABELS[cell['kind']]}{number}　{snippet}")
-            self.labels[side].setText(f"{body.accessibleName()} · {len(lane)}")
             with QSignalBlocker(body.selectionModel()):
                 body.model().setStringList(preview)
             if top is None:
@@ -107,10 +121,16 @@ class PairingDialog(QDialog):
         doc = self.document
         for side, preview in enumerate(self.previews):
             span = self.span(side)
+            lane, body = self.lanes[side], self.lists[side]
+            label = f"{body.accessibleName()} · {len(lane)}"
             if not span and len(self.selected[1 - side]) == 1:
                 other = self.lanes[1 - side][self.selected[1 - side][0]]["other"]
                 if other is not None:
-                    span = tuple(self.lanes[side][other]["span"])
+                    span = tuple(lane[other]["span"])
+                    label += f"　预览第 {other + 1} 段"
+                    if not self.together:
+                        body.scrollTo(body.model().index(other))
+            self.labels[side].setText(label)
             preview.setVisible(any(self.selected))
             # Choosing a row on the other side must preserve this selection.
             if span != self.displayed[side]:
@@ -125,9 +145,14 @@ class PairingDialog(QDialog):
         a, b = (len(rows) or int(selected) for rows, selected in zip(self.selected, cut))
         doc, btn = self.document, self.buttons
         cell = self.lanes[0][self.selected[0][0]] if not partial and a == 1 and not b else None
+        # The second preview is shown only when the kernel names a partner.
+        peer = not partial and a + b == 1 and all(self.displayed)
+        selected = cell if a else self.lanes[1][self.selected[1][0]] if peer else None
+        confirm = peer and selected["kind"] in ("proposal", "changed")
         n = len(doc.planned.proposed)
         self.intro.setText("分别选择原文和译文，按住 Shift 可连选。双击可定位正文。" if not a and not b
                            else "仅使用划选的部分。未划选的一侧将使用所选整段。" if partial
+                           else "核对下方两段。要重新配对，可在另一列选段。" if peer
                            else f"已选原文 {a} 段、译文 {b} 段。可在预览中划选一部分。")
         btn["undo"].setEnabled(doc is not self.initial and self.edits.can_undo())
         btn["redo"].setEnabled(self.edits.can_redo())
@@ -135,8 +160,9 @@ class PairingDialog(QDialog):
         btn["confirm"].setVisible(bool(n and not a and not b))
         btn["locate"].setVisible(bool(a or b))
         btn["clear"].setVisible(bool(a or b))
-        btn["align"].setText("配对选区" if partial else "配成一组")
-        btn["align"].setVisible(bool(a and b))
+        btn["align"].setText("确认这一对" if confirm else "配对选区" if partial else "配成一组")
+        btn["align"].setShortcut(QKeySequence("Ctrl+Return"))
+        btn["align"].setVisible(bool(a and b) or confirm)
         btn["order"].setVisible(not partial and a == b and a > 1)
         btn["translate"].setVisible(bool(self.can_translate and cell and not partial
                                          and cell["kind"] in ("linked", "changed", "pending")))
@@ -165,6 +191,15 @@ class PairingDialog(QDialog):
         if action == "close":
             self.accept()
             return
+        if action == "next" and self.attention:
+            at = next((i for i, (side, row) in enumerate(self.attention) if row in self.selected[side]), -1)
+            side, row = self.attention[(at + 1) % len(self.attention)]
+            body = self.lists[side]
+            self.lists[1 - side].clearSelection()
+            body.selectionModel().setCurrentIndex(body.model().index(row), QItemSelectionModel.SelectionFlag.ClearAndSelect)
+            body.scrollTo(body.currentIndex())
+            body.setFocus()
+            return
         if action == "clear":
             for view in self.lists:
                 view.clearSelection()
@@ -174,12 +209,16 @@ class PairingDialog(QDialog):
         except ValueError:
             self.intro.setText("请在预览中选中要配对的文字，空白处不能单独配对。")
             return
+        if action in ("align", "locate") and not any(p.textCursor().hasSelection() for p in self.previews):
+            source, target = self.displayed
         if action == "divide":
             other = self.lanes[0][self.selected[0][0]]["other"]
             target = tuple(self.lanes[1][other]["span"])
             action = "order"
         after = self.apply(self.document, action, source, target)
-        if after is None or action == "confirm":
+        if after is self.document and action not in ("undo", "redo"):
+            self.intro.setText("请选择两侧数量相同的完整段落，或选择配成一组。")
+        elif after is None or action == "confirm":
             self.accept()
         else:
             self.render()

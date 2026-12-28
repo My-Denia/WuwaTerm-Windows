@@ -23,6 +23,7 @@ from wuwaterm_client import semantic_session as sessions
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.manuscript import empty_workfile, load_workfile
 from wuwaterm_client.segmentation import SEGMENT_LIMIT
+from wuwaterm_client.services.workspace_io import build_report_input
 from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, TRACK_SEMANTIC, ManuscriptView
 
 HEX = "c" * 64
@@ -54,7 +55,11 @@ def issue(source: str, target: str, *, category="negation_change", confidence="m
     if replace is not None and withheld is None:
         suggestion = {"target_span": span(target, replace), "replacement": replacement, "term_effect": "none"}
     return {
-        "id": hashlib.sha256(f"id{seed}{source}{target}".encode()).hexdigest()[:32],
+        "id": digest(json.dumps([
+            category, digest(source), digest(target),
+            [source_span["start"], source_span["end"]] if source_span else None,
+            [target_span["start"], target_span["end"]] if target_span else None,
+        ], separators=(",", ":")))[:32],
         "fingerprint": hashlib.sha256(f"fp{seed}{category}{source_quote}{target_quote}".encode()).hexdigest()[:32],
         "category": category, "origin": "model", "confidence": confidence,
         "source_span": source_span, "target_span": target_span,
@@ -155,6 +160,60 @@ def two_issues(source, target):
     ]
 
 
+@pytest.mark.parametrize("failure", [None, 500, 401, 429, "not_reviewed"])
+def test_negative_screen_does_not_claim_model_coverage_or_require_another_term_check(qapp, failure) -> None:
+    from wuwaterm_client import targeted_review as tr
+
+    class Screen(Server):
+        def __call__(self, request):
+            if request.url.path == "/v1/reviews/targets":
+                body = json.loads(request.content)
+                self.requests.append((request.url.path, body))
+                return httpx.Response(200, json={
+                    "request_id": "scan", "targets_version": tr.TARGETS_VERSION,
+                    "segments_checked": len(body["segments"]), "reasons": list(tr.TARGET_REASONS), "targets": [],
+                })
+            return super().__call__(request)
+
+    async def scenario():
+        server = Screen(capabilities=("semantic-review-v1", tr.CAPABILITY_TARGETED_REVIEW))
+        view = make_view(server, SOURCE, TARGET)
+        view.review_button.click()
+        await settle(view)
+        assert not server.sent("/v1/semantic-reviews")
+        assert view._progress()[:2] == (0, 1)
+        assert strings.MANUSCRIPT_SEMANTIC_SCREENED.format(count=1) in view.semantic_progress.text()
+        assert not view.check_screened_button.isHidden()
+        assert build_report_input(view._controller)["semantic"]["segments"] == {"total": 1, "reviewed": 0}
+        if failure == "not_reviewed":
+            server.semantic_errors.append(httpx.Response(200, json=semantic_report(SOURCE, TARGET, status=failure)))
+        elif failure:
+            code = {500: "internal", 401: "unauthorized", 429: "rate_limited"}[failure]
+            server.semantic_errors.append(httpx.Response(
+                failure, json={"error": {"code": code, "message": "x"}, "request_id": "e"}))
+        view.check_screened_button.click()
+        view.check_screened_button.click()
+        await settle(view)
+        if failure:
+            assert view._progress()[:2] == (0, 1)
+            assert not view.check_screened_button.isHidden()
+            assert strings.MANUSCRIPT_SEMANTIC_SCREENED.format(count=1) not in view.semantic_progress.text()
+            if failure in (500, "not_reviewed"):
+                assert strings.MANUSCRIPT_SUPPLEMENT_INCOMPLETE.format(count=1) in view.semantic_progress.text()
+            assert build_report_input(view._controller)["semantic"]["segments"] == {"total": 1, "reviewed": 0}
+            view.check_screened_button.click()
+            await settle(view)
+        assert server.paths() == [
+            "/v1/capabilities", "/v1/reviews", "/v1/reviews/targets",
+            *(["/v1/semantic-reviews"] * (2 if failure else 1)),
+        ]
+        assert view._progress()[:2] == (1, 1)
+        assert view.check_screened_button.isHidden()
+        assert build_report_input(view._controller)["semantic"]["segments"] == {"total": 1, "reviewed": 1}
+        assert not view._controller.reviews.check_screened()
+    asyncio.run(scenario())
+
+
 def test_empty_capabilities_keep_the_term_review_only(qapp) -> None:
     async def scenario():
         server = Server(capabilities=())
@@ -186,13 +245,13 @@ def test_long_manuscript_without_semantic_shows_neutral_segment_progress(qapp, m
         done, total, _ = view._progress()
         assert done == total >= 2
         visited = []
-        status = view._segment_status
+        status = view._controller.reviews.segment_statuses
 
-        def counted(pair):
-            visited.append(pair.index)
-            return status(pair)
+        def counted(pairs):
+            visited.extend(p.index for p in pairs)
+            return status(pairs)
 
-        monkeypatch.setattr(view, "_segment_status", counted)
+        monkeypatch.setattr(view._controller.reviews, "segment_statuses", counted)
         view._update_controls()
         assert len(set(visited)) == len(visited) == total
         assert view.semantic_progress.text() == strings.MANUSCRIPT_SEGMENTS_PROGRESS.format(done=done, total=total)
@@ -232,7 +291,7 @@ def test_tracks_stay_apart_and_issues_express_uncertainty(qapp) -> None:
         assert strings.MANUSCRIPT_SEMANTIC_NOTE in view.semantic_note.text()
         assert view.issue_rationale.textFormat() == Qt.TextFormat.PlainText
         assert view.target_edit.textCursor().selectedText() == "second day"
-        [snapshot] = view._payload["semantic_history"]
+        [snapshot] = view._controller.reviews.file_payload()["semantic_history"]
         assert (snapshot["source"], snapshot["target"]) == (SOURCE, TARGET)
         assert snapshot["segments"][0]["report"]["request_id"] == "semantic"
     asyncio.run(scenario())
@@ -264,7 +323,7 @@ def test_accept_advances_and_undo_redo_restore_text_and_decision(qapp) -> None:
         assert view._review_state == review_state, "ignoring changes no text and leaves the term report alone"
         view._undo_replace()
         view._undo_replace()
-        assert view._payload["target"] == TARGET and view._payload["semantic_decisions"] == []
+        assert view._payload["target"] == TARGET and view._controller.reviews.file_payload()["semantic_decisions"] == []
         states = [view._issue_state(i) for i in view._issue_rows]
         assert states == ["pending", "pending"]
         view._redo_edit()
@@ -323,7 +382,7 @@ def test_a_truncated_span_is_never_executed(qapp) -> None:
         view._start_review()
         await settle(view)
         assert view._session.issues() == []
-        assert view._segment_failures, "the malformed report is reported as a failed segment"
+        assert view._session.failures, "the malformed report is reported as a failed segment"
 
         # Layer 2: an in-memory issue whose recorded text no longer matches.
         def honest(s, t):
@@ -345,7 +404,7 @@ def test_a_truncated_span_is_never_executed(qapp) -> None:
         assert len(view._payload["target"]) != len(target) + 40
         with pytest.raises(semantic.StaleSpan):
             semantic.apply_span(target, live.suggestion_span, replacement)
-        assert view._payload["semantic_decisions"] == []
+        assert view._controller.reviews.file_payload()["semantic_decisions"] == []
     asyncio.run(scenario())
 
 
@@ -549,7 +608,7 @@ def test_quota_pauses_with_progress_and_continue_skips_done_segments(qapp) -> No
     asyncio.run(scenario())
 
 
-def test_a_segment_edited_while_its_request_is_in_flight_is_reviewed_again(qapp) -> None:
+def test_an_inflight_edit_waits_for_explicit_review_of_the_new_text(qapp) -> None:
     gate = asyncio.Event()
 
     async def scenario():
@@ -579,7 +638,13 @@ def test_a_segment_edited_while_its_request_is_in_flight_is_reviewed_again(qapp)
         assert view._semantic_running(), "an edit does not cancel the model run"
         gate.set()
         await settle(view)
+        assert seen == [TARGET]
+        assert view._payload["target"] == TARGET + " Done"
+        assert not view._session.issues() and view._progress()[:2] == (0, 1)
+        view._start_review()
+        await settle(view)
         assert seen == [TARGET, TARGET + " Done"]
+        assert view._session.issues()
         assert all(i.target_span is None or view._payload["target"][i.target_span["start"]:i.target_span["end"]]
                    == i.target_span["text"] for i in view._session.issues())
     asyncio.run(scenario())
@@ -632,7 +697,7 @@ def test_precedents_go_with_translation_and_review_by_default_and_can_be_turned_
     source = ("第一句。" * 300) + "\n\n" + ("第二句。" * 300)
     precedent = {"surface": "第一句", "choice": "not_a_term", "rendering": None, "snippet": "第一句。",
                  "anchor": {"segment_index": 0, "source_start": 0, "source_end": 3}, "scope": "occurrence"}
-    monkeypatch.setattr(sessions, "precedent_candidates", lambda payload, pairs: [(3, dict(precedent))])
+    monkeypatch.setattr(sessions, "precedent_candidates", lambda payload, pairs, *, clamp_to_pair=False: [(3, dict(precedent))])
 
     async def scenario():
         for checked in (True, False):
@@ -664,7 +729,7 @@ def test_reviewing_an_unchanged_long_manuscript_again_keeps_its_term_results(qap
         view._start_review()
         await settle(view)
         sent = len(server.sent("/v1/reviews"))
-        ready = [pair for pair in view._current_pairs() if pair.status == "ready"]
+        ready = [pair for pair in view._controller.edits.current_pairs() if pair.status == "ready"]
         assert sent == len(ready) > 1 and view._review_state == "current"
         view._start_review()
         await settle(view)
@@ -706,7 +771,7 @@ def test_identical_paragraphs_are_each_reviewed_once(qapp) -> None:
         for capabilities in (("semantic-review-v1",), ()):
             server = Server(capabilities=capabilities, issues=repeated_issues)
             view = make_view(server, REPEATED_SOURCE, REPEATED_TARGET)
-            assert len([p for p in view._current_pairs() if p.status == "ready"]) == 3
+            assert len([p for p in view._controller.edits.current_pairs() if p.status == "ready"]) == 3
             view._start_review()
             await settle(view)
             assert view._progress()[:2] == (3, 3)
@@ -826,7 +891,7 @@ def test_saving_a_long_manuscript_over_1_mib_keeps_memory_and_file_in_step(qapp,
         view = make_view(Server(), source, target)
         view._start_review()
         await settle(view)
-        assert view._payload["semantic_history"][0]["segments"]
+        assert view._controller.reviews.file_payload()["semantic_history"][0]["segments"]
         view._path = tmp_path / "trimmed.json"
         assert view.save_document()
         written = load_workfile(view._path)
@@ -849,7 +914,7 @@ def test_a_failed_semantic_segment_keeps_its_term_results_and_retries_only_the_m
         view = make_view(server, LONG_SOURCE, LONG_TARGET)
         view._start_review()
         await settle(view)
-        ready = [p for p in view._current_pairs() if p.status == "ready"]
+        ready = [p for p in view._controller.edits.current_pairs() if p.status == "ready"]
         terms = len(server.sent("/v1/reviews"))
         assert terms == len(ready), "every segment's term review was kept"
         assert view._review_state == "current"
@@ -917,7 +982,7 @@ def test_growing_into_segmented_review_requests_every_missing_term_report(qapp) 
         view.target_edit.insertPlainText("\n\n" + "Three. " * 250)
         view._start_review()
         await settle(view)
-        ready = [p for p in view._current_pairs() if p.status == "ready"]
+        ready = [p for p in view._controller.edits.current_pairs() if p.status == "ready"]
         assert view._term_mode == "segments"
         assert len(server.sent("/v1/reviews")) == 1 + len(ready), "every segment gets a term report"
         assert len(server.sent("/v1/semantic-reviews")) == 2 + 1, "only the new segment goes to the model"
@@ -943,7 +1008,7 @@ def test_confirming_proposed_pairs_redoes_cached_segment_term_reviews(qapp) -> N
     asyncio.run(scenario())
 
 
-# -- the segment reuse rule (sessions.Basis) --------------------------------
+# -- the segment reuse rule --------------------------------
 
 
 def test_an_edit_that_merges_two_segments_leaves_no_duplicate_issues(qapp) -> None:
@@ -959,13 +1024,13 @@ def test_an_edit_that_merges_two_segments_leaves_no_duplicate_issues(qapp) -> No
         view = make_view(server, source, target)
         view._start_review()
         await settle(view)
-        assert len(view._current_pairs()) == 2 and len(view._session.issues()) == 2
+        assert len(view._controller.edits.current_pairs()) == 2 and len(view._session.issues()) == 2
         cursor = view.source_edit.textCursor()
         cursor.setPosition(0)
         cursor.setPosition(300, QTextCursor.MoveMode.KeepAnchor)
         view.source_edit.setTextCursor(cursor)
         cursor.removeSelectedText()
-        assert [p.status for p in view._current_pairs()] == ["ready"], "the edit merged the pairs"
+        assert [p.status for p in view._controller.edits.current_pairs()] == ["ready"], "the edit merged the pairs"
         view._start_review()
         await settle(view)
         assert len(view._session.results) == 1
@@ -981,7 +1046,7 @@ def test_term_only_segments_get_a_semantic_request_once_the_server_offers_it(qap
         view._start_review()
         await settle(view)
         terms = len(server.sent("/v1/reviews"))
-        ready = [p for p in view._current_pairs() if p.status == "ready"]
+        ready = [p for p in view._controller.edits.current_pairs() if p.status == "ready"]
         assert server.sent("/v1/semantic-reviews") == [] and view._progress()[:2] == (len(ready), len(ready))
         server.capabilities = ("semantic-review-v1",)
         view._start_review()
@@ -1035,6 +1100,47 @@ def _prepend(editor, text: str) -> None:
     cursor.setPosition(0)
     editor.setTextCursor(cursor)
     editor.insertPlainText(text)
+
+
+def test_open_shows_saved_occurrences_without_requesting_or_crediting_a_new_check(qapp, tmp_path, monkeypatch):
+    async def scenario():
+        view = make_view(Server(issues=two_issues), SOURCE, TARGET)
+        view._start_review()
+        await settle(view)
+        view._show_track(TRACK_SEMANTIC)
+        view.semantic_list.setCurrentRow(1)
+        view.ignore_button.click()
+        path = view._path = tmp_path / "history.json"
+        assert view.save_document()
+        saved = path.read_bytes()
+        server = Server(issues=two_issues)
+        opened = _reopen(path, server, monkeypatch)
+        opened._show_track(TRACK_SEMANTIC)
+        opened.semantic_list.setCurrentRow(0)
+        assert opened.issue_notice.text() == strings.MANUSCRIPT_HISTORY
+        assert [opened._issue_state(i) for i in opened._session.issues()] == ["pending", "ignored"]
+        assert build_report_input(opened._controller)["semantic"]["segments"] == {"total": 1, "reviewed": 0}
+        assert not opened.document_dirty and opened.save_document()
+        assert path.read_bytes() == saved
+        assert not server.sent("/v1/semantic-reviews")
+        opened._start_review()
+        await settle(opened)
+        assert len(server.sent("/v1/semantic-reviews")) == 1
+        assert build_report_input(opened._controller)["semantic"]["segments"]["reviewed"] == 1
+        assert [opened._issue_state(i) for i in opened._session.issues()] == ["pending", "ignored_carried"]
+
+        older = json.loads(saved)
+        segment = older["semantic_history"][-1]["segments"][0]
+        segment["segment_index"] = 7
+        path.write_text(json.dumps(older), encoding="utf-8")
+        moved = _reopen(path, server, monkeypatch)
+        assert [i.segment_index for i in moved._session.issues()] == [0, 0]
+        segment["report"]["issues"][0]["id"] = "f" * 32
+        path.write_text(json.dumps(older), encoding="utf-8")
+        invalid = _reopen(path, server, monkeypatch)
+        assert not invalid._session.issues() and invalid._payload["target"] == TARGET
+        assert len(invalid._decisions()) == 1 and len(server.sent("/v1/semantic-reviews")) == 1
+    asyncio.run(scenario())
 
 
 def test_a_carried_ignore_survives_an_earlier_edit_and_a_re_review(qapp, tmp_path, monkeypatch) -> None:
@@ -1103,7 +1209,7 @@ def test_an_ignore_never_carries_to_another_occurrence_through_original_coordina
         _prepend(reopened.target_edit, "C" * 1200 + "\n\n")
         reopened._start_review()
         await settle(reopened)
-        assert len(reopened._current_pairs()) == 3 and len(server.sent("/v1/semantic-reviews")) == 3
+        assert len(reopened._controller.edits.current_pairs()) == 3 and len(server.sent("/v1/semantic-reviews")) == 3
         assert reopened._issue_state(live) == "needs_reconfirm"
         assert reopened.semantic_track_button.text() == strings.MANUSCRIPT_TRACK_SEMANTIC.format(count=1)
     asyncio.run(scenario())
@@ -1131,7 +1237,7 @@ def test_alignments_with_surrounding_whitespace_reach_the_segment_term_requests(
         view._start_review()
         await settle(view)
         sent = server.sent("/v1/reviews")
-        assert [p.status for p in view._current_pairs()] == ["ready", "ready"] and len(sent) == 2
+        assert [p.status for p in view._controller.edits.current_pairs()] == ["ready", "ready"] and len(sent) == 2
         for body in sent:
             [item] = body["alignments"]
             assert item["source"] == _span(body["source"], 0, 1200)
@@ -1139,24 +1245,41 @@ def test_alignments_with_surrounding_whitespace_reach_the_segment_term_requests(
     asyncio.run(scenario())
 
 
-def test_alignment_spans_are_clipped_to_the_core_or_left_out() -> None:
-    from wuwaterm_client.segment_records import alignment_list
+def test_cannot_reuse_a_positional_check_after_confirming_the_same_text(qapp):
+    view = make_view(Server(capabilities=()), "今汐🙂。\n\n漂泊者。", "Jinhsi🙂.\n\nRover.")
+    edits = view._controller.edits
+    try:
+        before = edits.current_pairs()
+        where = edits.review_locations()
+        assert where() == {0: 0}
+        view._pair_selection(edits.ownership, "confirm", None, None)
+        assert edits.current_pairs() == before
+        assert len(edits.review_rows()) == 2
+        assert where() == {}
+        view._undo_replace()
+        assert where() == {0: 0}
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
 
-    first, second = ((2, 1202), (1, 1201)), ((1204, 2404), (1203, 2403))
-    # Crossing the core boundary: the part inside each core is kept.
-    rows = [{"source": _span(ALIGNED_SOURCE, 1000, 1500),
-                                    "target": _span(ALIGNED_TARGET, 1100, 1300)}]
-    assert alignment_list(rows, ALIGNED_SOURCE, ALIGNED_TARGET, *first) == [{"source": _span(ALIGNED_SOURCE[2:1202], 998, 1200),
-                                             "target": _span(ALIGNED_TARGET[1:1201], 1099, 1200)}]
-    assert alignment_list(rows, ALIGNED_SOURCE, ALIGNED_TARGET, *second) == [{"source": _span(ALIGNED_SOURCE[1204:2404], 0, 296),
-                                              "target": _span(ALIGNED_TARGET[1203:2403], 0, 97)}]
-    # Entirely outside one side's core: the whole alignment is left out there.
-    rows = [{"source": _span(ALIGNED_SOURCE, 1300, 1400),
-                                    "target": _span(ALIGNED_TARGET, 100, 200)},
-                                   {"source": _span(ALIGNED_SOURCE, 1500, 1600), "target": None}]
-    assert alignment_list(rows, ALIGNED_SOURCE, ALIGNED_TARGET, *first) == []
-    assert alignment_list(rows, ALIGNED_SOURCE, ALIGNED_TARGET, *second) == [{"source": _span(ALIGNED_SOURCE[1204:2404], 296, 396),
-                                              "target": None}]
+
+def test_split_alignment_uses_each_request_local_core(qapp) -> None:
+    async def scenario():
+        server = Server(capabilities=())
+        source, target = "漂泊者🙂。" * 610, "Rover🙂. " * 610
+        target = target.rstrip()
+        view = make_view(server, source, target)
+        view._replace_document({**view._payload, "alignments": [
+            {"source": _span(source, 0, len(source)), "target": _span(target, 0, len(target))}
+        ]})
+        view._start_review()
+        await settle(view)
+        sent = server.sent("/v1/reviews")
+        assert len(sent) > 1
+        for body in sent:
+            assert body["alignments"] == [{"source": _span(body["source"], 0, len(body["source"])),
+                                          "target": _span(body["target"], 0, len(body["target"]))}]
+    asyncio.run(scenario())
 
 
 def test_a_workfile_with_float_alignment_offsets_reviews_in_segments(qapp, tmp_path, monkeypatch) -> None:
@@ -1174,7 +1297,7 @@ def test_a_workfile_with_float_alignment_offsets_reviews_in_segments(qapp, tmp_p
     async def scenario():
         server = Server(capabilities=())
         view = _reopen(path, server, monkeypatch)
-        assert type(view._controller.edits.review_rows()[0]["source"]["end"]) is int
+        assert type(view._controller.edits.review_windows()[0][0][1]) is int
         view._start_review()
         await settle(view)
         assert view._semantic_state == "done"
@@ -1284,7 +1407,7 @@ def _many_issues_view(n_segments: int = 64, per_segment: int = 16, n_decisions: 
         start = seg * 1002
         result = sessions.SegmentResult(
             sent_source=para_s, sent_target=para_t, source_core=(start, start + 1000),
-            target_core=(start, start + 1000), hard_cut=False, index=seg,
+            target_core=(start, start + 1000),
             report={"status": "complete", "review_version": "semantic-review-v1"})
         for k in range(per_segment):
             at = start + k * 50

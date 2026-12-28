@@ -458,7 +458,7 @@ def test_review_splits_a_long_answer_without_changing_its_source_unit(qapp) -> N
             await settle(view)
             qapp.processEvents()
 
-            pairs = view._current_pairs()
+            pairs = view._controller.edits.current_pairs()
             assert len(pairs) > 2 and all(p.status == "ready" for p in pairs)
             assert all(p.source.core_end - p.source.core_start <= SEGMENT_LIMIT and
                        p.target.core_end - p.target.core_start <= SEGMENT_LIMIT for p in pairs)
@@ -491,13 +491,13 @@ def test_a_resumed_run_does_not_report_pairs_it_cannot_judge_yet(qapp) -> None:
                 await asyncio.sleep(0)
             assert view._payload["target"] == written(1)
             assert not view._translating()
-            assert [p.status for p in view._current_pairs()] == ["ready"] + ["untranslated"] * 3
+            assert [p.status for p in view._controller.edits.current_pairs()] == ["ready"] + ["untranslated"] * 3
             assert strings.MANUSCRIPT_SEGMENT_STATUS["untranslated"] in view.segment_list.item(1).text()
 
             view.translate_button.click()
             await transport.reached(3)
             assert view._translating()
-            pairs = view._current_pairs()
+            pairs = view._controller.edits.current_pairs()
             assert [pair.status for pair in pairs] == ["ready"] + ["untranslated"] * 3
             assert [view._segment_status(pair) for pair in pairs[1:]] == ["translating"] * 3
             assert strings.MANUSCRIPT_SEGMENT_STATUS["translating"] in view.segment_list.item(2).text()
@@ -509,7 +509,7 @@ def test_a_resumed_run_does_not_report_pairs_it_cannot_judge_yet(qapp) -> None:
             await settle(view)
             qapp.processEvents()
             # The run finished, so the pairing is judged again for real.
-            pairs = view._current_pairs()
+            pairs = view._controller.edits.current_pairs()
             assert [pair.status for pair in pairs] == ["ready", "ready", "ready", "ready"]
             assert "translating" not in [view._segment_status(pair) for pair in pairs]
             assert strings.MANUSCRIPT_SEGMENT_STATUS["translating"] not in view.segment_list.item(0).text()
@@ -547,7 +547,7 @@ def test_a_failed_run_that_writes_nothing_puts_the_real_verdict_back(qapp) -> No
 
             assert view._translate_state == "failed"
             assert view._payload["target"] == before, "the failed piece wrote nothing"
-            pairs = view._current_pairs()
+            pairs = view._controller.edits.current_pairs()
             assert [pair.status for pair in pairs] == ["ready"] + ["untranslated"] * 3
             assert all(view._segment_status(pair) == "untranslated" for pair in pairs[1:])
             row = view.segment_list.item(1).text()
@@ -798,6 +798,68 @@ def test_interrupted_second_piece_keeps_only_checked_prefix(qapp, pause) -> None
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
+
+
+def test_late_retranslation_respects_the_live_occurrence_and_fresh_approval(qapp):
+    from PySide6.QtCore import QMimeData
+    from wuwaterm_client.document.ownership import Document
+
+    async def scenario(action):
+        gate = asyncio.Event()
+        transport = Transport(gate={1: gate}, answers={1: "Later reply."})
+        source, target = "今汐到了。\n\n今汐到了。", "Jinhsi came.\n\nJinhsi came."
+        doc = Document.seed(source, target, [
+            dict(start=a, end=a + 5, left=x, right=x + 12, drafted=True) for a, x in [(0, 0), (7, 14)]
+        ])
+        view = make_view(transport)
+        view._replace_document(dict(empty_workfile(), source=source, target=target, direction="en"), None, doc)
+        store = view._controller.edits
+        try:
+            if action == "whole":
+                view._translate_range(True)
+            else:
+                view._controller.translator.translate_range(7, 12)
+            await transport.reached(1)
+            if action in ("confirm", "whole"):
+                assert store.confirm(store.active_memory_context(None, 1)[0], "en")
+                view._update_controls()
+            elif action == "elsewhere":
+                view.source_edit.textCursor().insertText("第一处")
+                view.target_edit.textCursor().insertText("First 🌙 ")
+            else:
+                editor = view.source_edit if action == "source" else view.target_edit
+                at = editor.raw_text().rindex("\n") + 2
+                cursor = editor.textCursor()
+                cursor.setPosition(at)
+                cursor.setPosition(at + 2, QTextCursor.MoveMode.KeepAnchor)
+                editor.setTextCursor(cursor)
+                mime = QMimeData()
+                mime.setText(editor.selected_raw_text() if action != "undo" else "NEW")
+                editor.insertFromMimeData(mime)
+                if action == "undo":
+                    view._undo_replace()
+            before = store.ownership
+            gate.set()
+            await settle(view)
+            assert len(transport.sent) == 1
+            if action == "elsewhere":
+                assert view.target_edit.raw_text() == "First 🌙 Jinhsi came.\n\nLater reply."
+                assert view.status_label.text().startswith(strings.MANUSCRIPT_RETRANSLATED)
+                view._undo_replace()
+                assert store.ownership is before
+                view._redo_edit()
+                assert view.target_edit.raw_text().endswith("Later reply.")
+            else:
+                assert store.ownership is before
+                assert view.target_edit.raw_text() == target
+        finally:
+            gate.set()
+            view.cancel_background_work(clear_recovery_draft=True)
+            view.close()
+            await view._api_client.aclose()
+
+    for action in ("elsewhere", "source", "target", "undo", "confirm", "whole"):
+        asyncio.run(scenario(action))
 
 
 def test_failed_segment_retranslation_reveals_original_without_undo(qapp) -> None:
