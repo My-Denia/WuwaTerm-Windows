@@ -65,6 +65,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import httpx
 import keyring
 from keyring.backend import KeyringBackend
+from PySide6.QtCore import QItemSelectionModel
 from PySide6.QtGui import QFont, QFontDatabase, QRawFont
 from PySide6.QtWidgets import QApplication, QPlainTextEdit
 
@@ -75,7 +76,7 @@ from wuwaterm_client.config import ClientConfig
 from wuwaterm_client.credentials import store_token
 from wuwaterm_client.errors import ERROR_OFFLINE, ClientError
 from wuwaterm_client.manuscript import empty_workfile, save_workfile
-from wuwaterm_client.services.workspace_io import format_envelope_payload
+from wuwaterm_client.ui.pairing import PairingDialog
 from wuwaterm_client.ui import main_window as main_window_module
 from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, TRACK_SEMANTIC, TRACK_TERMS
 
@@ -457,21 +458,6 @@ TUNER_TARGET = "\n\n".join([
     ),
 ])
 
-MISMATCH_SOURCE = (
-    (
-        "清晨议事开始前，今汐在今州城楼偏厅先行审阅北落野与乘霄山两路驿站呈送的边防简报，心大人在一旁核对粮秣与观测仪器的调拨清册。"
-        "阶下值守的传令官按时呈上夜间各座烽燧的巡检回报，确认沿途桥梁、索道与避雨哨棚均完好可用。"
-        "待朝阳越过东侧山脊，各营校尉依次入席领受当日巡查路线，随后率队分赴外围关隘。"
-    )
-    + "\n\n"
-    + (
-        "庭院深处，椿静静站在红椿蕊树下拆阅密函，确认黑海岸信使留下的坐标与潮汐时刻完全吻合，随即示意廊下候命的斥候先行启程前往南侧渡口接应船只；"
-        "与此同时，工坊技师在偏院架起便携观测台，记录周边声骸频率在雨后初晴时的细微起伏，并将每一组波形誊入随行日志，准备在日落前送交内城归档。"
-        "暮色四合之际，河谷深处忽有低沉回响掠过浅滩与芦苇丛，守夜人立刻点亮高塔信标并放下内城吊桥，直到整座城池在夜风中恢复井然秩序。"
-    )
-)
-
-
 class _Server:
     """``semantic`` mirrors the server switch: semantic review is an
     experimental option, off by default, while translation context stays."""
@@ -510,32 +496,6 @@ class _Server:
                 "checked": list(semantic.CATEGORIES), "issues": _issues(source, target),
                 "truncated": False, "truncated_reason": None, "omitted_issues": 0,
             })
-        if path == "/v1/documents/translations":
-            text_in = body["source"]
-            first_en = (
-                "Before the morning council opened, Jinhsi reviewed the frontier dispatches sent in from both the northern outposts and the Mt. Firmament relay stations inside the Jinzhou tower chamber, while Lady Hsin verified the allocation ledgers for grain reserves and observation instruments. "
-                "At the foot of the stairs, duty couriers presented the overnight inspection returns from every beacon tower along the high road, confirming that bridges, cableways, and storm shelters remained intact and passable. "
-                "Once the rising sun cleared the eastern ridge, garrison captains stepped forward in turn to receive the day's patrol routes before leading their detachments toward the outer passes."
-            )
-            second_en = (
-                "Deep within the inner courtyard, Camellya stood quietly beneath the Red Camellia tree to unseal the coded letter, confirming that the coordinates left behind by the Black Shores courier matched the tide tables to the minute before gesturing for the waiting scouts under the veranda to set out ahead toward the southern ferry landing and meet the incoming vessel before moonrise; "
-                "meanwhile, workshop technicians erected a portable observation stand in the side court to record subtle fluctuations in surrounding Echoes frequencies as the skies cleared after the rain, transcribing every waveform series into the waterproof field logbook so that the complete dossier could be delivered to the inner citadel archives before sunset, while senior scribes cross-checked the timestamps against the water-clock bells from the central plaza, compared the compass bearings with last month's ridge survey, and filed duplicate copies inside the stone vault behind the council chamber. "
-                "As the afternoon light shifted across the marble colonnade, the Resonator patrol traced the fading echo signatures through the overgrown garden terraces, documenting each anomalous frequency in the expedition journal while the stationed sentries relayed hand signals from the watchtower and the quartermasters inventoried the salvaged relics beneath the shaded arcade. "
-                "As twilight gathered across the wide river valley, a low resonance rolled over the gravel shallows and dense reed beds, prompting the night watchmen stationed along the high parapet to kindle the warning beacons, secure the heavy iron sluice chains along the canal embankment, inspect the western postern locks twice, and lower the inner drawbridge until the entire city returned to quiet order beneath the cool evening wind, with relief sentries pacing the lantern-lit ramparts through the first watch while harbourmasters logged the final mooring lines below the stone quay, extinguished the signal braziers on the outer mole, stowed the signal flags inside the dry locker, and sealed the night register before handing the bronze keys back to the citadel steward on duty."
-            )
-            out_text = f"{first_en}\n\n{second_en}" if "\n\n" in text_in else (
-                first_en if "清晨议事开始前" in text_in else second_en
-            )
-            bounds = dict(start=0, end=len(text_in), core_start=0, core_end=len(text_in))
-            events = [
-                ("start", dict(request_id="req-tr-0001", direction=body["to"], units=1, remaining=1)),
-                ("unit", bounds),
-                ("segment", dict(bounds, kind="llm", text=out_text, dictionary_miss=False)),
-                ("complete", dict(status="done", usage={"model_calls": 1})),
-            ]
-            return httpx.Response(200, text="".join(
-                f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events
-            ))
         raise AssertionError(path)
 
 
@@ -560,9 +520,7 @@ def _load(window, source: str, target: str, direction: str = "en") -> None:
     view = window.manuscript_view
     value = empty_workfile()
     value.update(source=source, target=target, direction=direction)
-    view._set_payload(value)
-    view._saved_payload = dict(view._payload)
-    view._update_controls()
+    view._replace_document(value)
 
 
 async def _settle(view) -> None:
@@ -736,14 +694,9 @@ def _srt_qa_window(source_srt: str, target: str):
         direction="en",
         alignments=parsed.alignments,
     )
-    view._replace_document(value, None)
+    view._replace_document(value, imported=parsed.envelope)
     view.set_inspector_visible(True)
-    view._workspace.mark_structured(parsed.envelope)
-    view._payload["format_envelope"] = format_envelope_payload(parsed.envelope)
-    view._set_review_state("none")
-    view._refresh_derived()
-    view._saved_payload = dict(view._payload)
-    view._update_controls()
+    view._controller.edits.mark_saved()
     QApplication.processEvents()
     scroll = view.inspector.findChild(QScrollArea)
     if scroll is not None:
@@ -765,7 +718,7 @@ def _term_correction_preview():
     """Unified patch preview in ConsistencyLqaCard with checked rows and skipped reasons."""
     from PySide6.QtCore import QPoint
     from PySide6.QtWidgets import QScrollArea
-    from wuwaterm_client.manuscript import paragraph_hash
+    from wuwaterm_client.document.ownership import Document
 
     window = _window(_Server(False))
     view = window.manuscript_view
@@ -783,20 +736,16 @@ def _term_correction_preview():
     ])
     value = empty_workfile()
     value.update(source=src, target=tgt, direction="en")
-    value["paragraph_protection"] = [{
-        "target_index": 2,
-        "target_hash": paragraph_hash("Carry: Locked human final wording in paragraph three."),
-        "origin": "manual",
-        "source_hash": None,
-        "direction": None,
-    }]
-    view._replace_document(value, None)
+    doc = Document.reopen(src, tgt, Document.reopen(src, tgt).planned.proposed)
+    doc = doc.change("approve", ids=[doc.query("memory")[2]["id"]], direction="zh-en")
+    view._replace_document(value, read=doc)
+    view.set_inspector_visible(True)
     view._termbase_store.reset()
     entry = view._termbase_store.add(
         source="主C", target="main DPS", direction="en", kind="preferred_term"
     )
     view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
-    view._saved_payload = dict(view._payload)
+    view._controller.edits.mark_saved()
     QApplication.processEvents()
     scroll = view.inspector.findChild(QScrollArea)
     if scroll is not None:
@@ -817,7 +766,7 @@ def _term_correction_applied_review():
     if 1 in view.consistency_card._preview_checkboxes:
         view.consistency_card._preview_checkboxes[1].setChecked(False)
     view.consistency_card.preview_apply_button.click()
-    view._saved_payload = dict(view._payload)
+    view._controller.edits.mark_saved()
     QApplication.processEvents()
     scroll = view.inspector.findChild(QScrollArea)
     if scroll is not None:
@@ -1091,7 +1040,7 @@ def _states(semantic: bool):
         view._show_track(TRACK_TERMS)
         path = Path(os.environ["APPDATA"]) / "saved-reopen.json"
         save_workfile(path, view._payload)
-        view._saved_payload = dict(view._payload)
+        view._controller.edits.mark_saved()
         if not view.open_path(path):
             raise AssertionError("the written workfile did not open again")
         QApplication.processEvents()
@@ -1126,16 +1075,16 @@ def _states(semantic: bool):
         view.term_groups.verticalScrollBar().setValue(0)
         return window
 
-    def translation_mismatch():
+    def match_passages():
         window = _window(_Server(semantic))
-        _load(window, MISMATCH_SOURCE, "", direction="en")
+        _load(window, "今汐推开窗。\n\n向北走，能看到一道光。\n\n明天见。",
+              "Jinhsi opened the window.\n\nGo north.\n\nThere’s a light up ahead.\n\nSee you tomorrow.")
         view = window.manuscript_view
-
-        async def run_tr() -> None:
-            view._translate()
-            await _settle(view)
-        asyncio.run(run_tr())
-        view.jump_mismatch_button.click()
+        view._show_pairing()
+        source, target = view.findChild(PairingDialog).lists
+        source.setCurrentIndex(source.model().index(1))
+        target.setCurrentIndex(target.model().index(1))
+        target.selectionModel().select(target.model().index(2), QItemSelectionModel.SelectionFlag.Select)
         return window
 
     def caret_followed():
@@ -1170,7 +1119,7 @@ def _states(semantic: bool):
                 ("09d-term-groups-pending-filter", term_group_pending_filter),
                 ("09e-term-groups-saved-reopen", term_groups_saved_reopen),
                 ("10-term-groups-tuner-reason", tuner_and_reason_groups),
-                ("11-translation-mismatch", translation_mismatch),
+                ("11-match-passages", match_passages),
                 ("14-terms-localized", _terms_localized),
                 ("15-terms-localized-unavailable", _terms_localized_unavailable),
                 ("16-terms-localized-candidates", _terms_localized_candidates),
@@ -1210,7 +1159,7 @@ def _capture(app, build, path: Path) -> bool:
         view._refresh_derived()
     for _ in range(5):
         app.processEvents()
-    dialog = getattr(view, "context_dialog", None)
+    dialog = getattr(view, "context_dialog", None) or (view and view.findChild(PairingDialog))
     image = (dialog or window).grab()
     if dialog is not None:
         dialog.close()
@@ -1225,7 +1174,7 @@ def _capture(app, build, path: Path) -> bool:
               else f"failed to save {sheet_path}")
         sheet.close()
     if hasattr(window, "manuscript_view"):
-        window.manuscript_view._saved_payload = window.manuscript_view._payload
+        window.manuscript_view._controller.edits.mark_saved()
     window.close()
     window.deleteLater()
     app.processEvents()

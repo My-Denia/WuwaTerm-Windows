@@ -7,28 +7,22 @@ import pytest
 
 from wuwaterm_client.document.edit_store import _splices
 from wuwaterm_client.document.ownership import (
-    KEEP, Document, edit, land, land_over, mark, numbered, plan, realign, replace_pair,
-    stand, target_lines, translation_of, untranslated)
-from wuwaterm_client.document.protection import (
-    holding, open_protection, paragraph_protection_of, protected_lines, same_protection, standing)
+    Document, edit, land, land_over, mark, plan, realign, replace_pair,
+    translation_of, untranslated)
 from wuwaterm_client.document.state import decode, encode
-from wuwaterm_client.manuscript import _paragraphs, language_direction_of, paragraph_hash
 
 FIXTURE = json.loads((Path(__file__).parents[1] / "contracts/document-ownership.json").read_text("utf-8"))
 
 
 def consistent(d):
     """The pieces spell the two texts they index."""
-    assert "".join(p.text for p in d.src) == d.source
-    assert "".join(p.text for p in d.tgt) == d.target
+    assert d.query("text", side="source") == d.source
+    assert d.query("text", side="target") == d.target
 
 
 def replaced(d, side, start, end, text, *, hand=False):
     """The document after an editor writes ``text`` over ``[start, end)``."""
-    before = getattr(d, side)
-    whole, rows = _splices(side, before, before[:start] + text + before[end:], [(side, start, end, len(text))])
-    return edit(d, [dict(side=side, start=a, end=b, text=t, rewrite="".join(rewrite), hand=hand, whole=whole)
-                    for a, b, t, *rewrite in rows])
+    return edit(d, [dict(side=side, start=start, end=end, text=text, hand=hand)])
 
 
 def played(case):
@@ -62,21 +56,34 @@ def played(case):
             result = land(d, req, sent, e["start"], e["end"], e["text"])
             assert (result is None) == e.get("expect_none", False)
             if result is None:
-                break
+                continue
             d = result
+        elif op == "confirm_order":
+            assert plan(d).proposed
+            d = realign(d, plan(d).proposed, action="confirm")
         elif op == "plan":
-            missing = e.get("missing")
-            d = plan(d, missing=missing and (missing["start"], missing["count"])).document
+            plan(d)
+        elif op == "confirm":
+            unit = d.query("memory")[e["index"]]
+            assert unit["trusted"] and unit["target"] == [e["start"], e["end"]]
+            assert d.source[slice(*unit["source"])] == e["source"]
+            d = d.change("approve", ids=[unit["id"]], direction=e["direction"])
         elif op == "save":
-            d = decode(encode(d, draft=False), d.source, d.target)
+            d = decode(encode(d, draft=False), d.source, d.target, d.protection(listed=True))
+        elif op == "legacy":
+            d = Document.reopen(d.source, d.target).restore(d.protection(listed=True))
         elif op == "edit":
             d = edit(d, e["changes"])
         elif op == "replace":
             d = replaced(d, e["side"], e["start"], e["end"], e["text"], hand=bool(e.get("hand")))
         elif op == "replace_pair":
-            d = replace_pair(d, e["a"], e["b"], e["x"], e["y"], e["text"])
+            if e.get("refused"):
+                with pytest.raises(ValueError, match="invalid manuscript"):
+                    replace_pair(d, e["a"], e["b"], e["x"], e["y"], e["text"])
+                continue
+            d = replace_pair(d, e["a"], e["b"], e["x"], e["y"], e["text"], human=e.get("human", False))
         elif op == "realign":
-            d = realign(d, e["alignments"])
+            d = realign(d, e["alignments"], action=e.get("action", "align"))
         else:
             d = edit(d, [e])
         assert d is not None
@@ -93,9 +100,14 @@ def test_editor_plan(case):
     for a, b, span in expected.pop("translation_of", ()):
         found = translation_of(d, a, b)
         assert (None if found is None else list(found)) == span
-    short = [dict(paragraphs=[list(span) for span in q.paragraphs], translated=q.translated,
-                  **dict(zip(("unit", "numbers"), numbered(d.source, q)))) for q in p.short]
-    assert short == expected.pop("short", [])
+    assert p.unresolved == expected.pop("unresolved", [])
+    assert p.proposed == expected.pop("proposed", [])
+    assert p.omitted == expected.pop("omitted", [])
+    for draft in (False, True):
+        stored = encode(d, draft=draft)
+        back = decode(stored, d.source, d.target)
+        assert back and plan(back)[1:] == p[1:]
+        assert encode(back, draft=draft) == stored
     assert all(q.end <= row["start"] or q.start >= row["end"] for q in p.pending for row in p.done)
     assert (
         dict(
@@ -141,93 +153,12 @@ def test_nothing_is_offered_for_a_rewritten_line_whose_translation_was_added_to_
     assert not untranslated(doc) and not plan(doc).pending
 
 
-def _confirm_for_test(doc: Document, step: dict, direction: str) -> Document:
-    doc = standing(doc, False)
-    lines = target_lines(doc)
-    paras = holding(_paragraphs(doc.target), lines)
-    confirmed = holding([step], lines)
-    lang_dir = language_direction_of(direction)
-    return stand(
-        doc,
-        lambda _line, idx: (
-            {
-                "target_index": paras[idx]["index"],
-                "target_hash": paragraph_hash(paras[idx]["text"]),
-                "origin": "confirmed",
-                "source_hash": paragraph_hash(step["source"]),
-                "direction": lang_dir,
-            }
-            if confirmed[idx] is not None and paras[idx] is not None
-            else KEEP
-        ),
-    )
-
-
-@pytest.mark.parametrize("case", FIXTURE["lines"]["cases"], ids=lambda case: case["name"])
-def test_target_lines_contract(case):
-    units = [dict(drafted=True) | unit for unit in case.get("units") or ()]
-    doc = (
-        Document.seed(case["source"], case["target"], units)
-        if units
-        else Document.reopen(case["source"], case["target"])
-    )
-    direction = "en"
-    undo: list[tuple[Document, str]] = []
-    sent = ""
-    for step in case["edits"]:
-        op = step.get("op")
-        if op == "undo":
-            doc, direction = undo.pop()
-        elif op == "machine":
-            undo.append((doc, direction))
-            sent = doc.source
-            doc = mark(plan(standing(doc, False)), sent)
-        elif op == "land":
-            undo.append((doc, direction))
-            doc = land(doc, sent, sent, step["start"], step["end"], step["text"])
-            assert doc is not None
-        elif op == "retranslate":
-            undo.append((doc, direction))
-            doc = replace_pair(
-                standing(doc, False), step["a"], step["b"], step["x"], step["y"],
-                step["text"], human=bool(step.get("human")),
-            )
-        elif op == "realign":
-            undo.append((doc, direction))
-            doc = realign(doc, step["alignments"])
-        elif op == "confirm":
-            undo.append((doc, direction))
-            doc = _confirm_for_test(doc, step, direction)
-        elif op == "turn":
-            undo.append((doc, direction))
-            direction = "zh" if direction == "en" else "en"
-        elif op == "open":
-            entries = paragraph_protection_of(doc, False)
-            if step.get("without_state"):
-                doc = Document.reopen(doc.source, doc.target)
-            else:
-                reloaded = decode(encode(doc, draft=False), doc.source, doc.target)
-                assert reloaded is not None
-                doc = reloaded
-            doc = open_protection(doc, entries, stated=not step.get("without_state"))
-        else:
-            undo.append((doc, direction))
-            prev = doc
-            changes = step.get("changes") or [step]
-            for side in ("source", "target"):
-                sc = sorted((c for c in changes if c["side"] == side), key=lambda c: c["start"], reverse=True)
-                for c in sc:
-                    doc = replaced(doc, side, c["start"], c["end"], c["text"], hand=bool(c.get("hand")))
-            if op == "unify":
-                doc = same_protection(prev, doc, False)
-        consistent(doc)
-    held = {
-        ln: (ln.stood.kept["origin"] if ln.stood and isinstance(ln.stood.kept, dict) else "manual")
-        for ln in protected_lines(doc, False)
-    }
-    got = [[doc.target[ln.start:ln.end], ln.by, held.get(ln)] for ln in target_lines(doc)]
-    assert got == case["expected"]
-
+@pytest.mark.parametrize("case", FIXTURE["decisions"], ids=lambda case: case["name"])
+def test_unit_decisions(case):
+    d = played(case)
+    assert d.target == case["target_after"]
+    assert [[u["origin"], u["target"], u["confirmed"]] for u in d.query("memory")] == case["units_after"]
+    assert [[e["target_index"], e["origin"]] for e in d.protection()] == case["compatibility"]
 
 
 def test_identical_replies_report_their_own_insertion_point():
@@ -245,11 +176,10 @@ def test_bulk_replace_uses_already_edited_suffix_and_rejects_stale_ranges(side):
     before = "旧\r\n重复\r\n旧😀旧"
     after = "改\r\n重复\r\n新😀末尾"
     edits = [(side, 9, 10, 2), (side, 0, 8, 8)]
-    whole, rows = _splices(side, before, after, edits)
-    assert not whole
+    rows = _splices(side, before, after, edits)
+    assert len(rows) == 2
     current = before
     for start, end, text, *_ in rows:
-        assert "重复" not in current[start:end]
         current = current[:start] + text + current[end:]
     assert current == after
     # A changed gap invalidates the entire list, even after a valid last edit.

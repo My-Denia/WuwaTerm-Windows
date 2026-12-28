@@ -121,14 +121,13 @@ class Server:
         return [body for p, body in self.requests if p == path]
 
 
-def make_view(server: Server, source: str, target: str, direction: str = "en") -> ManuscriptView:
+def make_view(server: Server, source: str, target: str, direction: str = "en", *, alignments=None) -> ManuscriptView:
     client = ApiClient("https://example.invalid", token_provider=lambda: "test-token",
                        _test_transport=httpx.MockTransport(server))
     view = ManuscriptView(client)
     value = empty_workfile()
-    value.update(source=source, target=target, direction=direction)
-    view._set_payload(value)
-    view._saved_payload = view._payload.copy()
+    value.update(source=source, target=target, direction=direction, alignments=alignments)
+    view._replace_document(value)
     view._update_controls()
     return view
 
@@ -568,7 +567,7 @@ def test_a_segment_edited_while_its_request_is_in_flight_is_reviewed_again(qapp)
         view = ManuscriptView(client)
         value = empty_workfile()
         value.update(source=SOURCE, target=TARGET, direction="en")
-        view._set_payload(value)
+        view._replace_document(value)
         view._update_controls()
         view._start_review()
         while not seen:
@@ -607,12 +606,21 @@ def test_translation_fills_only_a_blank_target_and_keeps_separators(qapp) -> Non
         view._translate()
         await settle(view)
         assert server.sent("/v1/documents/translations") == []
-        assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_ONLY_BLANK
+        from wuwaterm_client.ui.pairing import PairingDialog
+        picker = view.findChild(PairingDialog)
+        assert picker.isVisible() and len(picker.lanes[0]) == 2
+        picker.reject()
+        view.close()
 
         server = Server()
         view = make_view(server, source, "已有译文")
-        view._translate()  # asks which one is missing
-        view._answer_missing((source.index("Second"), 1))
+        view._translate()
+        picker = view.findChild(PairingDialog)
+        for lane in picker.lists:
+            lane.setCurrentIndex(lane.model().index(0))
+        picker.choose("align")
+        picker.accept()
+        view._translate()
         await settle(view)
         assert view._payload["target"] == "已有译文\n\n[Second paragraph.]\n"
     asyncio.run(scenario())
@@ -880,8 +888,7 @@ def test_segmented_term_review_keeps_the_owners_alignment_choice(qapp) -> None:
     async def scenario():
         for alignments, expected in ((None, None), ([], [])):
             server = Server(capabilities=())
-            view = make_view(server, LONG_SOURCE, LONG_TARGET)
-            view._payload["alignments"] = alignments
+            view = make_view(server, LONG_SOURCE, LONG_TARGET, alignments=alignments)
             view._start_review()
             await settle(view)
             sent = server.sent("/v1/reviews")
@@ -918,21 +925,20 @@ def test_growing_into_segmented_review_requests_every_missing_term_report(qapp) 
     asyncio.run(scenario())
 
 
-def test_choosing_automatic_alignment_redoes_cached_segment_term_reviews(qapp) -> None:
+def test_confirming_proposed_pairs_redoes_cached_segment_term_reviews(qapp) -> None:
     async def scenario():
         server = Server()
-        view = make_view(server, LONG_SOURCE, LONG_TARGET)
-        view._payload["alignments"] = []
+        view = make_view(server, LONG_SOURCE, LONG_TARGET, alignments=[])
         view._start_review()
         await settle(view)
         terms, models = len(server.sent("/v1/reviews")), len(server.sent("/v1/semantic-reviews"))
         assert all(body["alignments"] == [] for body in server.sent("/v1/reviews"))
-        view._use_auto_alignment()
+        assert view._controller.edits.record_alignment(view._controller.edits.ownership, "confirm")
         assert view._payload["alignments"] is None
         view._start_review()
         await settle(view)
         again = server.sent("/v1/reviews")[terms:]
-        assert len(again) == terms and all("alignments" not in body for body in again)
+        assert len(again) == terms and all(body["alignments"] for body in again)
         assert len(server.sent("/v1/semantic-reviews")) == models, "the model results are kept"
     asyncio.run(scenario())
 
@@ -1121,7 +1127,7 @@ def test_alignments_with_surrounding_whitespace_reach_the_segment_term_requests(
     async def scenario():
         server = Server(capabilities=())
         view = make_view(server, ALIGNED_SOURCE, ALIGNED_TARGET)
-        view._payload["alignments"] = alignments
+        view._replace_document({**view._payload, "alignments": alignments})
         view._start_review()
         await settle(view)
         sent = server.sent("/v1/reviews")
@@ -1168,7 +1174,7 @@ def test_a_workfile_with_float_alignment_offsets_reviews_in_segments(qapp, tmp_p
     async def scenario():
         server = Server(capabilities=())
         view = _reopen(path, server, monkeypatch)
-        assert type(view._payload["alignments"][0]["source"]["end"]) is int
+        assert type(view._controller.edits.review_rows()[0]["source"]["end"]) is int
         view._start_review()
         await settle(view)
         assert view._semantic_state == "done"

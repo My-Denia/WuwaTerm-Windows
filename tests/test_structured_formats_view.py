@@ -77,6 +77,11 @@ def test_drop_import_export_cancel_and_write_failure_preserve_files(
 
     # Cancelling the save dialog writes nothing.
     assert _import_text(view, tmp_path, "target", "Jinhsi\n\nDawn", "two.txt")
+    # Even equal counts are not evidence for an external translation.
+    assert not view.export_structured()
+    assert not opened
+    edits = view._controller.edits
+    assert edits.record_alignment(edits.ownership, "confirm")
     out_path = tmp_path / "pv-ep01-translated.srt"
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: ("", ""))
     assert not view.export_structured()

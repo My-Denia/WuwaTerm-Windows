@@ -170,7 +170,7 @@ def test_switching_l1_source_finding_to_target_finding_does_not_resurrect_source
     try:
         payload = empty_workfile()
         payload.update(source="Source 123 text", target="Target 456 text", direction="en")
-        view._set_payload(payload)
+        view._replace_document(payload)
         view._l1_rows = [
             (0, {"rule_id": "number_missing", "source_span": {"start": 7, "end": 10, "text": "123"}, "target_span": None}),
             (0, {"rule_id": "number_unexpected", "source_span": None, "target_span": {"start": 7, "end": 10, "text": "456"}}),

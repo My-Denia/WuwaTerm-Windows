@@ -37,7 +37,7 @@ from wuwaterm_client.services.provenance_service import IDENTITY_FAILED, IDENTIT
 from wuwaterm_client.manuscript import empty_workfile, load_workfile
 from wuwaterm_client.semantic_session import SegmentResult
 from wuwaterm_client.ui.main_window import MainWindow
-from wuwaterm_client.ui.manuscript_view import ManuscriptView
+from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, ManuscriptView
 from wuwaterm_client.ui.tm_dialog import TranslationMemoryDialog
 
 STAMP = "2026-11-30T00:00:00Z"
@@ -78,7 +78,7 @@ def install(view: ManuscriptView, source: str, target: str, *, direction: str = 
     list unbuilt, as it is while the terms track is the one showing."""
     value = empty_workfile()
     value.update(source=source, target=target, direction=direction, alignments=alignments)
-    view._set_payload(value)
+    view._replace_document(value)
     view._update_controls()
     if list_segments:
         view._refresh_segments()
@@ -280,7 +280,6 @@ def test_confirm_button_stores_and_protects_only_caret_paragraph_in_short_and_al
     In a 1-to-2 alignment, confirming follows the aligned pair."""
     from wuwaterm_client import consistency_lqa as clqa, manuscript as ms, recovery as rc
     from wuwaterm_client.document.ownership import Document
-    from wuwaterm_client.document.protection import paragraph_protection_of
     from wuwaterm_client.document.state import encode
 
     s_paras = [f"秧秧：第{i}句，请看这里。" for i in range(1, 6)]
@@ -306,7 +305,7 @@ def test_confirm_button_stores_and_protects_only_caret_paragraph_in_short_and_al
         view._record_live_review_dictionary({"revision": REVISION})
         assert view.open_path(path)
         assert len(view._current_pairs()) == 1
-        caret = ms._paragraphs(target)[2]["core_start"] + 1
+        caret = view._controller.edits.memory_units()[2]["target"][0] + 1
         view._caret_side = "target"
         view.target_edit.set_raw_cursor_offset(caret)
         view._follow_caret()
@@ -314,17 +313,17 @@ def test_confirm_button_stores_and_protects_only_caret_paragraph_in_short_and_al
 
         assert [e.source_text for e in memory.entries()] == [s_paras[2]]
         assert memory.entries()[0].target_text == t_paras[2]
-        assert view._current_protected_segments() == {2}
+        assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {2}
         assert view.document_dirty is True
-        entries = paragraph_protection_of(view._controller.edits.ownership, view._protecting())
+        entries = view._controller.edits.ownership.protection()
         assert len(entries) == 1 and entries[0]["origin"] == "confirmed"
-        assert entries[0]["source_hash"] == ms.paragraph_hash(s_paras[2])
+        assert entries[0]["source_hash"] == hashlib.sha256(s_paras[2].encode()).hexdigest()
 
         # Undo reverts confirmed protection and dirty state; redo restores both.
         view._undo_replace()
-        assert view._current_protected_segments() == set() and view.document_dirty is False
+        assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == set() and view.document_dirty is False
         view._redo_edit()
-        assert view._current_protected_segments() == {2} and view.document_dirty is True
+        assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {2} and view.document_dirty is True
 
         # Crash recovery and save/reopen preserve confirmed protection.
         draft_path = tmp_path / "crash.json"
@@ -333,8 +332,8 @@ def test_confirm_button_stores_and_protects_only_caret_paragraph_in_short_and_al
         rec_view = ManuscriptView(ApiClient(None))
         try:
             rec_view._restore_recovery_draft(rc.load_recovery(draft_path))
-            assert rec_view._current_protected_segments() == {2}
-            assert paragraph_protection_of(rec_view._controller.edits.ownership, False)[0]["origin"] == "confirmed"
+            assert {r["target_index"] for r in rec_view._controller.edits.ownership.protection()} == {2}
+            assert rec_view._controller.edits.ownership.protection()[0]["origin"] == "confirmed"
         finally:
             rec_view.cancel_background_work(clear_recovery_draft=True)
             rec_view.close()
@@ -345,8 +344,8 @@ def test_confirm_button_stores_and_protects_only_caret_paragraph_in_short_and_al
         reopened = ManuscriptView(ApiClient(None))
         try:
             assert reopened.open_path(saved_path)
-            assert reopened._current_protected_segments() == {2}
-            assert paragraph_protection_of(reopened._controller.edits.ownership, False)[0]["origin"] == "confirmed"
+            assert {r["target_index"] for r in reopened._controller.edits.ownership.protection()} == {2}
+            assert reopened._controller.edits.ownership.protection()[0]["origin"] == "confirmed"
         finally:
             reopened.cancel_background_work(clear_recovery_draft=True)
             reopened.close()
@@ -356,11 +355,11 @@ def test_confirm_button_stores_and_protects_only_caret_paragraph_in_short_and_al
         launched: list[tuple] = []
         view._confirm_retranslate_protected = lambda n: (prompts.append(n), False)[1]
         view._controller.translator._launch = lambda run: launched.append((run.scope, run.replacement))
-        s_spans = ms._paragraphs(source)
-        view._controller.translator.translate_range(s_spans[2]["core_start"], s_spans[2]["core_end"])
+        s_spans = view._controller.edits.memory_units()
+        view._controller.translator.translate_range(*s_spans[2]["source"])
         assert prompts == [1] and not launched
         prompts.clear()
-        view._controller.translator.translate_range(s_spans[1]["core_start"], s_spans[1]["core_end"])
+        view._controller.translator.translate_range(*s_spans[1]["source"])
         assert prompts == [] and len(launched) == 1
 
         # Consistency unify skips paragraph 3 and updates paragraphs 1, 4, 5.
@@ -373,7 +372,7 @@ def test_confirm_button_stores_and_protects_only_caret_paragraph_in_short_and_al
         assert [i.patch.segment_index for i in preview.items] == [0, 3, 4]
         assert (2, "protected") in {(s.segment_index, s.reason) for s in preview.skipped_segments}
         view._apply_active_consistency_preview(tuple(i.patch.segment_index for i in preview.items))
-        assert ms._paragraph_cores(view._payload["target"])[2] == t_paras[2]
+        assert view._payload["target"].split("\n\n")[2] == t_paras[2]
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
@@ -393,7 +392,7 @@ def test_confirm_button_stores_and_protects_only_caret_paragraph_in_short_and_al
         al_view.target_edit.set_raw_cursor_offset(t4.index("B1."))
         al_view._follow_caret()
         al_view.tm_panel.confirm_button.click()
-        assert al_view._current_protected_segments() == {1, 2}
+        assert {r["target_index"] for r in al_view._controller.edits.ownership.protection()} == {1, 2}
         assert any(e.source_text == "秧秧：乙。" and e.target_text == "Yanyang: B1.\n\nYanyang: B2."
                    for e in memory.entries())
     finally:
@@ -434,12 +433,12 @@ def test_confirm_button_protects_single_paragraph_in_long_draft_and_hits_tm_reus
         assert view.open_path(path)
         assert len(view._current_pairs()) >= 2
         view._caret_side = "target"
-        view.target_edit.set_raw_cursor_offset(ms._paragraphs(target)[20]["core_start"] + 1)
+        view.target_edit.set_raw_cursor_offset(view._controller.edits.memory_units()[20]["target"][0] + 1)
         view._follow_caret()
         view.tm_panel.confirm_button.click()
 
         assert [e.source_text for e in memory.entries()] == [s40[20]]
-        assert view._current_protected_segments() == {20}
+        assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {20}
         req = clqa.ConsistencyPropagationRequest(
             kind="source_rendering_inconsistency", source="秧秧", chosen_target="Yangyang",
         )
@@ -458,7 +457,7 @@ def test_confirm_button_protects_single_paragraph_in_long_draft_and_hits_tm_reus
         view2._record_live_review_dictionary({"revision": REVISION})
         install(view2, source, "", list_segments=False)
         view2._caret_side = "source"
-        view2.source_edit.set_raw_cursor_offset(ms._paragraphs(source)[20]["core_start"] + 1)
+        view2.source_edit.set_raw_cursor_offset(view2._controller.edits.memory_units()[20]["source"][0] + 1)
         view2._follow_caret()
         assert [m.entry.target_text for m in view2.tm_panel.matches] == [t40[20]]
         view2._check_memory_reuse()
@@ -524,9 +523,9 @@ def test_consecutive_untranslated_segments_are_filled_in_document_order(qapp, me
             view._fill_from_memory()
             # Both segments are empty at target offset 3; the text must follow the
             # source order, not the translations' alphabetical order.
-            assert view._payload["target"] == "甲句。zulu.alpha."
+            assert view._payload["target"] == "甲句。 zulu. alpha."
             view._refresh_derived()
-            filled = view._payload["alignments"]
+            filled = view._controller.edits.ownership.query("legacy")
             assert [entry["target"]["text"] for entry in filled] == ["甲句。", "zulu.", "alpha."]
             assert all(entry["target"] is not None for entry in filled)
             assert "needs_manual_split" not in [pair.status for pair in view._current_pairs()]
@@ -575,14 +574,14 @@ def test_filling_keeps_every_reviewed_segment_span_on_its_own_text(qapp, memory)
             view._check_memory_reuse()
             assert view.tm_panel.summary.fillable == 2
             view._fill_from_memory()
-            assert view._payload["target"] == "甲句。zulu.丙句。alpha.戊句。"
+            assert view._payload["target"] == "甲句。 zulu. 丙句。 alpha. 戊句。"
             # Every reviewed span lies on its own translation in the new text.
             for result, text in zip(results, ("甲句。", "丙句。", "戊句。")):
                 start, end = result.target_core
                 assert view._payload["target"][start:end] == text
                 assert result.invalid is False
-            assert view._payload["alignments"][1]["target"]["text"] == "zulu."
-            assert view._payload["alignments"][3]["target"]["text"] == "alpha."
+            assert view._controller.edits.ownership.query("legacy")[1]["target"]["text"] == "zulu."
+            assert view._controller.edits.ownership.query("legacy")[3]["target"]["text"] == "alpha."
         finally:
             view.close()
             await asyncio.sleep(0)
@@ -605,8 +604,8 @@ def test_adopting_a_candidate_fills_an_untranslated_segment_into_its_alignment(q
         view.tm_panel.apply_at(0)
         # The pair is a fill, so its own alignment entry receives the text and
         # the segment does not fall back to needing a manual split.
-        assert view._payload["alignments"][1]["target"] is not None
-        assert view._payload["alignments"][1]["target"]["text"] == "乙句。"
+        assert view._controller.edits.ownership.query("legacy")[1]["target"] is not None
+        assert view._controller.edits.ownership.query("legacy")[1]["target"]["text"] == "乙句。"
         filled = view._payload["target"]
         assert filled.endswith("乙句。") and filled.startswith("甲句。")
         view._refresh_derived()
@@ -667,12 +666,11 @@ def test_a_segment_longer_than_the_memory_holds_is_not_a_broken_file(qapp, memor
         assert view.tm_panel.summary.skipped == 1
         assert strings.TM_PANEL_UNUSABLE.split("{")[0] not in view.status_label.text()
         # Confirming still protects a recognized long paragraph, without writing to TM.
-        from wuwaterm_client.document.protection import paragraph_protection_of
 
         view._confirm_segment_to_memory()
         assert view.status_label.text() == strings.TM_PANEL_CONFIRMED_PROTECTED_ONLY.format(max=limit)
         assert len(memory) == 1
-        prot = paragraph_protection_of(view._controller.edits.ownership, view._controller.edits.protecting())
+        prot = view._controller.edits.ownership.protection()
         assert [(p["target_index"], p["origin"]) for p in prot] == [(0, "confirmed")]
     finally:
         view.close()
@@ -685,7 +683,8 @@ def test_the_reuse_check_classifies_the_segments_it_can_read(qapp, memory) -> No
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
         view._record_live_review_dictionary({"revision": REVISION})
-        classes = view._classify_reuse(["Alpha line.", "字" * (limit + 1), "Gamma line."])
+        install(view, "\n\n".join(["Alpha line.", "字" * (limit + 1), "Gamma line."]), "")
+        classes, _ = view._controller.translator.memory_offers(REVISION, None)
         # The unreadable middle segment is skipped; the others are still read,
         # with no context on the side the skip took away.
         assert classes[1] is None
@@ -908,7 +907,7 @@ def test_homograph_encore_with_different_context_is_reference_only_never_batch_f
         assert summary is not None
         assert (summary.fresh, summary.stale, summary.unmatched) == (0, 1, 2)
         assert summary.fillable == 0
-        assert view._tm_fill_plan == []
+        assert view.tm_panel.fill_button.isHidden()
         assert view.tm_panel.fill_button.isVisible() is False
 
         # Manual adoption in the panel remains available as reference.
@@ -931,7 +930,7 @@ def test_homograph_encore_with_different_context_is_reference_only_never_batch_f
         view._check_memory_reuse()
         assert view.tm_panel.summary.fresh == 0
         assert view.tm_panel.summary.stale == 1
-        assert view._tm_fill_plan == []
+        assert view.tm_panel.fill_button.isHidden()
     finally:
         view.close()
 
@@ -958,7 +957,7 @@ def test_provenance_unknown_shows_badge_and_never_enters_trusted_fill(qapp, memo
         assert view.tm_panel.summary.fresh == 0
         assert view.tm_panel.summary.stale == 1
         assert view.tm_panel.summary.fillable == 0
-        assert view._tm_fill_plan == []
+        assert view.tm_panel.fill_button.isHidden()
     finally:
         view.close()
 
@@ -1010,7 +1009,7 @@ def test_overlong_neighbour_never_grants_context_exact_in_panel_or_reuse_check(q
         view._check_memory_reuse()
         assert view.tm_panel.summary.fresh == 0
         assert view.tm_panel.summary.stale == 1
-        assert view._tm_fill_plan == []
+        assert view.tm_panel.fill_button.isHidden()
     finally:
         view.close()
 
@@ -1104,7 +1103,7 @@ def test_confirming_segment_beside_overlong_neighbour_stores_no_context(qapp, me
         assert view.tm_panel.summary.stale == 1
         view.segment_list.setCurrentRow(1)
         assert [m.match_kind for m in view.tm_panel.matches] == [tm.TM_MATCH_EXACT]
-        assert view._tm_fill_plan == []
+        assert view.tm_panel.fill_button.isHidden()
     finally:
         view.close()
 
@@ -1327,6 +1326,7 @@ def test_historical_workfile_revision_never_counts_as_live_service_provenance(qa
         assert view._terms_db_revision() is None
         assert view._controller._tm_provenance() == (None, None)
 
+        view._show_track(TRACK_SEGMENTS)
         view.segment_list.setCurrentRow(1)
         view._refresh_tm_panel()
         assert len(view.tm_panel.matches) == 1
@@ -1337,7 +1337,7 @@ def test_historical_workfile_revision_never_counts_as_live_service_provenance(qa
         view._check_memory_reuse()
         assert view.tm_panel.summary.fresh == 0
         assert view.tm_panel.summary.fillable == 0
-        assert view._tm_fill_plan == []
+        assert view.tm_panel.fill_button.isHidden()
 
         # Confirming segment 0 does NOT stamp the historical file's OTHER_REVISION onto the new TM row.
         view.segment_list.setCurrentRow(0)
@@ -1373,6 +1373,7 @@ def test_live_meta_game_version_change_marks_old_entries_known_stale_before_revi
         )
         assert view._controller._tm_provenance() == (None, "3.7.0")
 
+        view._show_track(TRACK_SEGMENTS)
         view.segment_list.setCurrentRow(1)
         view._refresh_tm_panel()
         match = view.tm_panel.matches[0]
@@ -1547,7 +1548,7 @@ def test_startup_silent_meta_and_live_review_end_to_end_tm_confirm_and_reuse(
             assert view._controller._tm_provenance() == (REVISION, "3.7.0")
         finally:
             await client.aclose()
-            window.manuscript_view._saved_payload = dict(window.manuscript_view._payload)
+            window.manuscript_view._controller.edits.mark_saved()
             window.close()
 
     asyncio.run(scenario())
@@ -1687,7 +1688,7 @@ def test_endpoint_change_clears_live_provenance_and_blocks_late_old_meta_reply(
             assert window.manuscript_view._controller._tm_provenance() == (None, None)
         finally:
             await client.aclose()
-            window.manuscript_view._saved_payload = dict(window.manuscript_view._payload)
+            window.manuscript_view._controller.edits.mark_saved()
             window.close()
 
     asyncio.run(scenario())
@@ -1778,10 +1779,10 @@ def test_late_old_review_after_newer_meta_and_503_refetch_preserves_meta_and_blo
             view._check_memory_reuse()
             assert view.tm_panel.summary.fresh == 0
             assert view.tm_panel.summary.fillable == 0
-            assert view._tm_fill_plan == []
+            assert view.tm_panel.fill_button.isHidden()
         finally:
             await client.aclose()
-            window.manuscript_view._saved_payload = dict(window.manuscript_view._payload)
+            window.manuscript_view._controller.edits.mark_saved()
             window.close()
 
     asyncio.run(scenario())
@@ -1910,7 +1911,7 @@ def test_same_origin_token_replacement_advances_review_generations_and_blocks_in
             assert meta_tokens[-1] == "Bearer tok-B"
         finally:
             await client.aclose()
-            window.manuscript_view._saved_payload = dict(window.manuscript_view._payload)
+            window.manuscript_view._controller.edits.mark_saved()
             window.close()
 
     asyncio.run(scenario())
@@ -2186,7 +2187,7 @@ def test_settings_dialog_credential_change_is_origin_scoped_and_immediate(
             assert window._meta is not None and window._meta.source_game_version == "3.8.0"
         finally:
             await client.aclose()
-            window.manuscript_view._saved_payload = dict(window.manuscript_view._payload)
+            window.manuscript_view._controller.edits.mark_saved()
             window.close()
 
     asyncio.run(scenario())
@@ -2519,7 +2520,7 @@ def test_the_window_fetches_the_identity_with_the_meta_and_clears_it_on_failure(
             assert view._terms_db_revision() is None
         finally:
             await client.aclose()
-            window.manuscript_view._saved_payload = dict(window.manuscript_view._payload)
+            window.manuscript_view._controller.edits.mark_saved()
             window.close()
 
     asyncio.run(scenario())
@@ -2719,7 +2720,7 @@ def test_a_newer_meta_drops_the_identity_answer_that_was_already_in_flight(
         finally:
             held.set()
             await client.aclose()
-            window.manuscript_view._saved_payload = dict(window.manuscript_view._payload)
+            window.manuscript_view._controller.edits.mark_saved()
             window.close()
 
     asyncio.run(scenario())
@@ -2919,7 +2920,7 @@ def test_switching_to_an_endpoint_without_a_credential_asks_it_nothing(
             assert window.manuscript_view._controller.provenance.service_dictionary is None
         finally:
             await client.aclose()
-            window.manuscript_view._saved_payload = dict(window.manuscript_view._payload)
+            window.manuscript_view._controller.edits.mark_saved()
             window.close()
 
     asyncio.run(scenario())
@@ -2991,7 +2992,7 @@ def test_a_press_probe_outranks_a_background_identity_answer_already_in_flight(
         finally:
             held.set()
             await client.aclose()
-            window.manuscript_view._saved_payload = dict(window.manuscript_view._payload)
+            window.manuscript_view._controller.edits.mark_saved()
             window.close()
 
     asyncio.run(scenario())
@@ -3157,7 +3158,7 @@ def test_a_background_answer_cannot_resurrect_what_a_failed_press_cleared(
         finally:
             release.set()
             await client.aclose()
-            window.manuscript_view._saved_payload = dict(window.manuscript_view._payload)
+            window.manuscript_view._controller.edits.mark_saved()
             window.close()
 
     asyncio.run(scenario())
@@ -3247,7 +3248,7 @@ def test_foreground_started_first_is_rejected_when_newer_background_finishes_fir
         finally:
             fg_release.set()
             await client.aclose()
-            window.manuscript_view._saved_payload = dict(window.manuscript_view._payload)
+            window.manuscript_view._controller.edits.mark_saved()
             window.close()
 
     asyncio.run(scenario())
@@ -3347,7 +3348,7 @@ def test_background_started_first_does_not_drop_newer_foreground(
             bg_release.set()
             fg_release.set()
             await client.aclose()
-            window.manuscript_view._saved_payload = dict(window.manuscript_view._payload)
+            window.manuscript_view._controller.edits.mark_saved()
             window.close()
 
     asyncio.run(scenario())
@@ -3421,7 +3422,7 @@ def test_cold_start_foreground_503_rejects_late_background_identity(
         finally:
             bg_release.set()
             await client.aclose()
-            window.manuscript_view._saved_payload = dict(window.manuscript_view._payload)
+            window.manuscript_view._controller.edits.mark_saved()
             window.close()
 
     asyncio.run(scenario())
@@ -3522,7 +3523,7 @@ def test_earlier_background_503_does_not_retire_in_flight_newer_foreground(
             bg_release.set()
             fg_release.set()
             await client.aclose()
-            window.manuscript_view._saved_payload = dict(window.manuscript_view._payload)
+            window.manuscript_view._controller.edits.mark_saved()
             window.close()
 
     asyncio.run(scenario())
@@ -3617,7 +3618,7 @@ def test_foreground_waiting_on_capabilities_gets_fresh_seq_for_dictionary_and_wi
         finally:
             fg_caps_release.set()
             await client.aclose()
-            window.manuscript_view._saved_payload = dict(window.manuscript_view._payload)
+            window.manuscript_view._controller.edits.mark_saved()
             window.close()
 
     asyncio.run(scenario())
@@ -3627,12 +3628,10 @@ def test_confirm_uses_ownership_pairing_across_splits_mismatches_and_single_newl
     """Confirming follows ownership rather than review-chunk indexes or blank-line-only cuts."""
     from wuwaterm_client import manuscript
     from wuwaterm_client.document import ownership as ow
-    from wuwaterm_client.document.protection import paragraph_protection_of, protected_lines
-    from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS
 
     def translated_doc(src: str, tgt: str) -> ow.Document:
         doc = ow.mark(ow.plan(ow.Document.reopen(src, "", None)), 1)
-        for (sa, sb), (ta, tb) in zip(ow._paragraphs(src), ow._paragraphs(tgt)):
+        for (sa, sb), (ta, tb) in zip(_test_paragraphs(src), _test_paragraphs(tgt)):
             doc = ow.land(doc, 1, src, sa, sb, tgt[ta:tb])
         return doc
 
@@ -3643,13 +3642,7 @@ def test_confirm_uses_ownership_pairing_across_splits_mismatches_and_single_newl
         view._controller.edits.ownership = doc
 
     def prot_indices(view: ManuscriptView) -> list[int]:
-        return [
-            p["target_index"]
-            for p in paragraph_protection_of(
-                view._controller.edits.ownership,
-                view._controller.edits.protecting(),
-            )
-        ]
+        return [p["target_index"] for p in view._controller.edits.ownership.protection()]
 
     # 1. Long first paragraph (>1800 chars) + short second paragraph with Segments tab open:
     #    caret at end of para 1 must confirm & protect para 1, never drift to para 2.
@@ -3697,8 +3690,8 @@ def test_confirm_uses_ownership_pairing_across_splits_mismatches_and_single_newl
         view._follow_caret()
         assert view.tm_panel.confirm_button.isEnabled() is True
         view._confirm_segment_to_memory()
-        held = protected_lines(view._controller.edits.ownership, view._controller.edits.protecting())
-        assert [view._payload["target"][ln.start:ln.end] for ln in held] == ["Line 50 content"]
+        doc = view._controller.edits.ownership
+        assert [doc.target[slice(*row["target"])] for row in doc.query("memory") if row["confirmed"]] == ["Line 50 content"]
     finally:
         view.close()
 
@@ -3711,7 +3704,7 @@ def test_large_document_adopt_lands_in_place_and_context_matches_before_and_afte
     # 1. 120 paragraphs (>50k chars), paras 56-60 untranslated: adopting TM for 60 lands right after para 55.
     paras = [f"第{i:03d}段：" + ("声骸共鸣测试文本" * 58) for i in range(120)]
     src = "\n\n".join(paras)
-    sp = ow._paragraphs(src)
+    sp = _test_paragraphs(src)
     doc = ow.mark(ow.plan(ow.Document.reopen(src, "", None)), 1)
     for i, (sa, sb) in enumerate(sp):
         if not 56 <= i <= 60:
@@ -3736,7 +3729,7 @@ def test_large_document_adopt_lands_in_place_and_context_matches_before_and_afte
         #    and an earlier 2-in-1 merged paragraph keeps term-promotion baselines aligned.
         paras2 = [f"第{i:04d}段声骸测试" + ("内容" * 10) for i in range(1400)]
         src2 = "\n\n".join(paras2)
-        sp2 = ow._paragraphs(src2)
+        sp2 = _test_paragraphs(src2)
         units2 = [(sp2[0][0], sp2[1][1], "Merged zero and one")] + [
             (sp2[i][0], sp2[i][1], f"Echo {i:04d} draft") for i in range(2, 1400)
         ]
@@ -3771,10 +3764,17 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
         wf = manuscript.empty_workfile()
         wf.update(source=doc.source, target=doc.target, direction="en")
         st = es.DocumentEditStore(
-            wf, None, editor_state_provider=lambda: None, on_direction_changed=lambda _d: None
+            None, editor_state_provider=lambda: None, on_direction_changed=lambda _d: None
         )
         st.ownership = doc
         return st
+
+    def focused_units(store):
+        return [store.active_memory_context(None, i)[0] for i in range(len(store.memory_units()))]
+
+    def confirmed(source, target):
+        doc = ow.Document.reopen(source, target)
+        return ow.realign(doc, ow.plan(doc).proposed, action="confirm")
 
     if case == "1a":
         src, tgt = "A1\n\nA2\n\nB1\n\nB2\n\nC1", "TA\n\nTB\n\nTC"
@@ -3784,11 +3784,11 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
             {"start": 16, "end": 18, "left": 8, "right": 10},
         ])
         got = [(p.index, p.status, src[p.source.start:p.source.end], tgt[p.target.start:p.target.end])
-               for p in store_for(doc).memory_pairs()]
-        assert got == [(0, "ready", "A1\n\nA2", "TA"), (2, "ready", "B1\n\nB2", "TB"), (4, "ready", "C1", "TC")]
+               for p in focused_units(store_for(doc))]
+        assert got == [(0, "ready", "A1\n\nA2", "TA"), (1, "ready", "B1\n\nB2", "TB"), (2, "ready", "C1", "TC")]
     elif case == "1b":
         src = "\n\n".join(f"P{i}" for i in range(9))
-        sp = ow._paragraphs(src)
+        sp = _test_paragraphs(src)
         tgt = "\n\n".join(["T0", "T1", "T2a\nT2b", "T34", "T7", "T8"])
         tspan = lambda s: (tgt.index(s), tgt.index(s) + len(s))
         doc = ow.Document.seed(src, tgt, [
@@ -3803,54 +3803,57 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
         doc = ow.edit(doc, [{"side": "target", "start": a2, "end": b2, "text": "X1\nX2\nX3", "rewrite": "run"}])
         st = store_for(doc)
         cold = st.active_memory_context("source", sp[6][0])
-        pairs = st.memory_pairs()
+        pairs = focused_units(st)
         hot = st.active_memory_context("source", sp[6][0])
         assert cold == hot
-        assert (cold[0].index, cold[0].status, cold[0].target.start, cold[0].target.end) == (6, "untranslated", 21, 21)
+        assert (cold[0].index, cold[0].status, cold[0].target.start, cold[0].target.end) == (5, "untranslated", 21, 21)
         assert any(p.index == 3 and p.status == "ready" for p in pairs)
         assert any(p.index == 2 and p.status == "needs_manual_split" for p in pairs)
     elif case == "2a":
-        doc = ow.edit(ow.Document.reopen("P0\n\nP1\n\nP2", "T0\n\nT1\n\nT2\n"), "source", 0, 4, "")
+        doc = ow.edit(confirmed("P0\n\nP1\n\nP2", "T0\n\nT1\n\nT2\n"), "source", 0, 4, "")
         st = store_for(doc)
         unp = st.active_memory_context("target", 1)
         mid = st.active_memory_context("target", 7)
         eof = st.active_memory_context("target", 11)
         assert unp[0].status == "unpaired_target" and unp[1] is None and unp[2] is None
-        assert (mid[0].index, mid[0].target.start, mid[0].target.end) == (0, 4, 6)
-        assert (eof[0].index, eof[0].target.start, eof[0].target.end) == (1, 8, 10)
+        assert mid is None and eof is None  # no neighbouring evidence in whitespace
     elif case == "2b":
-        doc = ow.Document.reopen("P0\n\nP1", "T0\n\nT1")
+        doc = confirmed("P0\n\nP1", "T0\n\nT1")
         doc = ow.edit(doc, "target", 0, 4, "")
         doc = ow.edit(doc, "target", len(doc.target), len(doc.target), "\n\nT0\n")
         st = store_for(doc)
         eof = st.active_memory_context("target", len(doc.target))
-        assert eof[0].index == 0 and doc.target[eof[0].target.start:eof[0].target.end] == "T0"
+        assert eof is None  # anonymous paste without a transfer token
     elif case in ("3a", "3b"):
         if case == "3a":
-            doc = ow.edit(ow.Document.reopen("Hello.\n\nBye.", "你好。\n\n再见。"), "source", 6, 6, "\nWorld.")
+            doc = ow.edit(confirmed("Hello.\n\nBye.", "你好。\n\n再见。"), "source", 6, 6, "\nWorld.")
         else:
-            doc = ow.edit(ow.Document.reopen("Hello.\nWorld.\n\nBye.", "你好。\n世界。\n\n再见。"), "target", 3, 7, "")
-        assert [(p.index, p.status) for p in store_for(doc).memory_pairs()] == [
-            (0, "needs_manual_split"), (1, "ready")
-        ]
+            doc = ow.edit(confirmed("Hello.\nWorld.\n\nBye.", "你好。\n世界。\n\n再见。"), "target", 3, 7, "")
+        if case == "3a":
+            assert [p.status for p in focused_units(store_for(doc))] == ["ready", "untranslated", "ready"]
+            offset, message = 8, strings.TM_PANEL_CONFIRM_EMPTY
+        else:
+            assert [p.status for p in focused_units(store_for(doc))] == ["needs_manual_split", "ready"]
+            assert store_for(doc).active_memory_context("target", 1)[0].status == "unpaired_target"
+            offset, message = 1, strings.TM_PANEL_CONFIRM_NOT_READY
         view = ManuscriptView(ApiClient(None), translation_memory=memory)
         try:
             wf = manuscript.empty_workfile()
             wf.update(source=doc.source, target=doc.target, direction="en")
             view._replace_document(wf, None)
             view._controller.edits.ownership = doc
-            view.source_edit.set_raw_cursor_offset(1)
+            view.source_edit.set_raw_cursor_offset(offset)
             view._caret_side = "source"
             view._follow_caret()
             assert view.tm_panel.confirm_button.isEnabled() is False
             view._confirm_segment_to_memory()
             assert len(memory) == 0
-            assert view.status_label.text() == strings.TM_PANEL_CONFIRM_NOT_READY
+            assert view.status_label.text() == message
         finally:
             view.close()
     elif case == "4":
         src = "\n\n".join(f"S{i}" for i in range(140))
-        sp = ow._paragraphs(src)
+        sp = _test_paragraphs(src)
         t_head = " " + "\n\n".join(f"甲{i}" for i in range(128))
         tgt = t_head + "\n\n".join(f"甲{i}" for i in range(133, 140))
         units, pos = [], 1
@@ -3864,9 +3867,9 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
             pos += len(t) + 2
         doc = ow.Document.seed(src, tgt, units)
         st = store_for(doc)
-        run0_end = doc.tgt.runs[0].size
+        run0_end = len(t_head)
         cold = st.active_memory_context("target", run0_end)
-        st.memory_pairs()
+        st.memory_units()
         hot = st.active_memory_context("target", run0_end)
         assert cold == hot and cold[0].index == 133
     elif case in ("5", "5b", "5c", "5d"):
@@ -3885,13 +3888,15 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
             # S0 / S1 / S2 with T02a / T1 / T02b / T02c: S0 and S2 share translation while S1 -> T1 sits between.
             doc = ow.Document.seed("S0\n\nS2", "T02a\n\nT02b\n\nT02c", [{"start": 0, "end": 6, "left": 0, "right": 16}])
             doc = ow.edit(doc, "source", 3, 3, "\nS1\n")
-            doc = ow.replace_pair(doc, 4, 6, 5, 5, "\nT1\n")
+            with pytest.raises(ValueError):
+                ow.replace_pair(doc, 4, 6, 5, 5, "\nT1\n")
             memory.add(doc.source, "MEM0", "en", origin="human_confirmed")
         elif case == "5c":
             # S0 / S_MID / S2 with T02 / T_MID: S0 and S2 share T02 while S_MID -> T_MID sits between in source.
             doc = ow.Document.seed("S0\n\nS2", "T02", [{"start": 0, "end": 6, "left": 0, "right": 3}])
             doc = ow.edit(doc, "source", 3, 3, "\nS_MID\n")
-            doc = ow.replace_pair(doc, 4, 9, len(doc.target), len(doc.target), "\n\nT_MID")
+            with pytest.raises(ValueError):
+                ow.replace_pair(doc, 4, 9, len(doc.target), len(doc.target), "\n\nT_MID")
             memory.add(doc.source, "MEM0", "en", origin="human_confirmed")
         else:
             # S0 / NEW / S2 with T02: untranslated NEW sits between S0 and S2.
@@ -3914,39 +3919,37 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
             assert view._payload["target"] == doc.target
             assert view._controller.edits.ownership == doc
             assert view.status_label.text() == strings.TM_PANEL_APPLY_NOT_PAIRED
-            if case == "5d":
-                assert any(
-                    p.status == "untranslated" and doc.source[p.source.start:p.source.end] == "NEW"
-                    for p in view._controller.edits.memory_pairs()
-                )
+            if case != "5":
+                assert ow.plan(doc).unresolved
+                assert not ow.plan(doc).pending
         finally:
             view.close()
     elif case == "5e":
-        # Manual alignments with unaligned GAP between P0 and P1 must not merge into a ready/replaceable group.
+        # Two links may not claim the same target. A failed transaction
+        # cannot invalidate a previously confirmed group.
         doc = ow.Document.seed("P0\n\nGAP\n\nP1", "T01", [{"start": 0, "end": 11, "left": 0, "right": 3}])
-        st = store_for(doc)
-        st.payload["alignments"] = [
-            {"source": {"start": 0, "end": 2, "text": "P0"}, "target": {"start": 0, "end": 3, "text": "T01"}},
-            {"source": {"start": 9, "end": 11, "text": "P1"}, "target": {"start": 0, "end": 3, "text": "T01"}},
-        ]
-        pairs = st.memory_pairs()
-        assert len(pairs) == 1 and pairs[0].status == "needs_manual_split"
-        assert st.replaceable_target(pairs[0]) is None
+        with pytest.raises(ValueError):
+            ow.realign(doc, [
+                {"source": {"start": a, "end": a + 2}, "target": {"start": 0, "end": 3}}
+                for a in (0, 9)
+            ])
+        assert ow.translation_of(doc, 0, 11) == (0, 3)
     elif case == "6":
         # P2 and what was typed for it are not paired yet: P0 and P1 stay confirmable, P2 is not filled over it.
-        doc = ow.edit(ow.Document.reopen("P0\n\nP1", "T0\n\nT1"), "source", 6, 6, "\n\nP2")
+        doc = ow.edit(confirmed("P0\n\nP1", "T0\n\nT1"), "source", 6, 6, "\n\nP2")
         doc = ow.edit(doc, "target", 6, 6, "\n\nT2")
-        assert ow.unpaired(doc)
+        assert ow.plan(doc).unresolved
         st = store_for(doc)
         cold = st.active_memory_context("source", 1)
-        assert [p.status for p in st.memory_pairs()] == ["ready", "ready", "needs_manual_split", "unpaired_target"]
+        assert [p.status for p in focused_units(st)] == ["ready", "ready", "needs_manual_split"]
+        assert st.active_memory_context("target", 9)[0].status == "unpaired_target"
         assert cold == st.active_memory_context("source", 1)
 
 
-def test_realign_over_interleaved_translation_and_auto_align_preserve_ownership(qapp, tmp_path) -> None:
+def test_realign_over_interleaved_translation_preserves_unrelated_links(qapp, tmp_path) -> None:
     """Realigning a paragraph whose target contains another paragraph's line makes it
-    confirmable without touching other locks; dropping explicit alignments keeps
-    shifted ownership and source rewrites while still resetting crossed file pairs."""
+    confirmable without touching other locks. Replacing part of a group leaves
+    a question at the displaced sibling."""
     from PySide6.QtGui import QTextCursor
 
     from wuwaterm_client.document import ownership as ow
@@ -3970,7 +3973,7 @@ def test_realign_over_interleaved_translation_and_auto_align_preserve_ownership(
     try:
         wf = empty_workfile()
         wf.update(source=source, target=target, direction="en")
-        view._set_payload(wf, read=machine_doc())
+        view._replace_document(wf, read=machine_doc())
 
         # Confirm paragraph 1 (乙 -> B.) first so its lock must stay untouched.
         sc = view.source_edit.textCursor()
@@ -4019,18 +4022,15 @@ def test_realign_over_interleaved_translation_and_auto_align_preserve_ownership(
         assert view.tm_panel.confirm_button.isEnabled()
         view.tm_panel.confirm_button.click()
         assert len(memory.entries()) == 2
-        confirmed = {
-            view._payload["target"][ln.start:ln.end]
-            for ln in ow.target_lines(view._controller.edits.ownership)
-            if ln.stood and isinstance(ln.stood.kept, dict) and ln.stood.kept.get("origin") == "confirmed"
-        }
-        assert confirmed == {"A1.", "A2.", "D. Dee.", "A3.", "B."}
+        confirmed = {view._payload["target"][slice(*row["target"])]
+                     for row in view._controller.edits.ownership.query("memory") if row["confirmed"]}
+        assert confirmed == {"A1.\nA2.\nD. Dee.\nA3.", "B."}
         assert ow.translation_of(view._controller.edits.ownership, source.index("丙。"), source.index("丙。") + 2) == (
             view._payload["target"].index("C."), view._payload["target"].index("C.") + 2,
         )
         assert ow.translation_of(view._controller.edits.ownership, source.index("丁。"), source.index("丁。") + 2) == ()
 
-        # Dropping alignments via auto_align_button keeps shifted pairs and rewritten source.
+        # A local decision must leave a shifted pair and unrelated edits intact.
         aligns = [
             {"source": {"start": source.index(s), "end": source.index(s) + len(s), "text": s},
              "target": {"start": target.index(t), "end": target.index(t) + len(t), "text": t}}
@@ -4038,7 +4038,7 @@ def test_realign_over_interleaved_translation_and_auto_align_preserve_ownership(
         ]
         wf2 = empty_workfile()
         wf2.update(source=source, target=target, direction="en", alignments=aligns)
-        view._set_payload(wf2, read=machine_doc())
+        view._replace_document(wf2, read=machine_doc())
         tc = view.target_edit.textCursor()
         tc.setPosition(0)
         tc.setPosition(len("A1.\nA2.\nA3.\n\n"), QTextCursor.MoveMode.KeepAnchor)
@@ -4052,18 +4052,22 @@ def test_realign_over_interleaved_translation_and_auto_align_preserve_ownership(
         sc.setPosition(i_yi + 2, QTextCursor.MoveMode.KeepAnchor)
         sc.insertText("新乙。")
         before_plan = ow.plan(view._controller.edits.ownership)
-        view.auto_align_button.click()
+        assert before_plan.pending or before_plan.unresolved
+        edits = view._controller.edits
+        old = edits.ownership
+        stop = (i_yi, i_yi + 3)
+        edits.record_alignment(edits.ownership, action="omit", source=stop)
         assert view._payload["alignments"] is None
-        assert view.status_label.text() == strings.MANUSCRIPT_AUTO_ALIGN_KEPT
-        after_plan = ow.plan(view._controller.edits.ownership)
-        assert after_plan.notices == before_plan.notices
-        assert [(s.start, s.end, s.replace) for s in after_plan.pending] == [
-            (s.start, s.end, s.replace) for s in before_plan.pending
-        ]
+        assert list(stop) in ow.plan(edits.ownership).omitted
+        view._undo_replace()
+        assert edits.ownership is old
         t_now = view._payload["target"]
-        assert ow.translation_of(view._controller.edits.ownership, 0, s0_end) == (t_now.index("A1."), len(t_now))
+        assert ow.translation_of(old, 0, s0_end) == ()  # deletion + plain typing is not a cut receipt
+        chosen = (t_now.index("A1."), len(t_now))
+        edits.record_alignment(edits.ownership, "align", (0, s0_end), chosen)
+        assert ow.translation_of(edits.ownership, 0, s0_end) == chosen
 
-        # Untouched valid non-1:1 file alignments (甲+乙 -> A, 丙 -> B+C) reset to 1:1.
+        # An explicit pair over one half of a larger group leaves its sibling for review.
         s_three, t_three = "甲。\n\n乙。\n\n丙。", "A.\n\nB.\n\nC."
         wf3 = empty_workfile()
         wf3.update(source=s_three, target=t_three, direction="en", alignments=[
@@ -4074,21 +4078,19 @@ def test_realign_over_interleaved_translation_and_auto_align_preserve_ownership(
         view._update_controls()
         assert ow.translation_of(view._controller.edits.ownership, 0, 2) is None
         assert ow.translation_of(view._controller.edits.ownership, 8, 10) == (4, 10)
-        assert view.auto_align_button.isEnabled()
-        view.auto_align_button.click()
+        edits.record_alignment(edits.ownership, "align", (0, 2), (0, 2))
         assert view._payload["alignments"] is None
-        assert view.status_label.text() == strings.MANUSCRIPT_AUTO_ALIGN_SET
-        assert ow.translation_of(view._controller.edits.ownership, 0, 2) == (0, 2)
-        assert ow.translation_of(view._controller.edits.ownership, 4, 6) == (4, 6)
-        assert ow.translation_of(view._controller.edits.ownership, 8, 10) == (8, 10)
-
-        # Emptying target and clicking auto_align_button must not show MANUSCRIPT_AUTO_ALIGN_KEPT.
-        wf4 = empty_workfile()
-        wf4.update(source="甲。", target="", direction="en", alignments=[])
-        view._replace_document(wf4, None)
-        view._update_controls()
-        view.auto_align_button.click()
-        assert view._payload["alignments"] is None
-        assert view.status_label.text() == strings.MANUSCRIPT_AUTO_ALIGN_SET
+        assert ow.translation_of(edits.ownership, 0, 2) == (0, 2)
+        assert ow.translation_of(edits.ownership, 4, 6) is None
+        assert ow.translation_of(edits.ownership, 8, 10) == (4, 10)
+        edits.record_alignment(edits.ownership, "align", (4, 6), (4, 6))
+        assert ow.translation_of(edits.ownership, 8, 10) is None
+        edits.record_alignment(edits.ownership, "align", (8, 10), (8, 10))
+        assert [ow.translation_of(edits.ownership, n, n + 2) for n in (0, 4, 8)] == [(0, 2), (4, 6), (8, 10)]
     finally:
         view.close()
+
+
+def _test_paragraphs(text):
+    from wuwaterm_client.document.ownership import Document
+    return [tuple(r["source"]) for r in Document.open(text, "").query("memory")]

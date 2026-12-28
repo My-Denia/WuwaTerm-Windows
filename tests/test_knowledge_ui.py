@@ -396,7 +396,7 @@ def test_manuscript_view_prompt_references_stale_and_never_persisted_in_workfile
     view.retrieval_bar.set_include_prompt_references(True)
     payload = empty_workfile()
     payload.update(source="今汐是今州令尹。", target="", direction="en")
-    view._set_payload(payload)
+    view._replace_document(payload)
 
     async def run() -> None:
         view._translate()
@@ -453,7 +453,7 @@ def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp
             }
         ],
     )
-    view._set_payload(payload)
+    view._replace_document(payload)
 
     async def run() -> None:
         view._translate()
@@ -463,38 +463,39 @@ def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp
     asyncio.run(run())
 
     # Batch translation translated segments 0 and 2 sequentially; segment 0 must NOT be falsely stale
-    assert 0 in view._segment_prompt_refs
-    assert 2 in view._segment_prompt_refs
-    assert view._segment_prompt_refs[0].document_revision is None
+    units = view._controller.edits.ownership.query("memory")
+    assert set(view._segment_prompt_refs) == {units[0]["receipt"], units[2]["receipt"]}
+    assert view._segment_prompt_refs[units[0]["receipt"]].document_revision is None
     view._segment_cursor = 0
     view._on_prompt_ref_scope_changed("segment")
     assert view.prompt_references_panel.record is not None
     assert view.prompt_references_panel.record.segment_index == 0
     assert not view.prompt_references_panel.is_stale
 
-    view._refresh_segments()
-    view.segment_list.setCurrentRow(1)
-    view._render_prompt_references()
-    assert view.prompt_references_panel.record is None
-    view.segment_list.setCurrentRow(0)
-    view._render_prompt_references()
+    # The review service can group the three units. Each answer still
+    # belongs to a particular occurrence, reachable from either editor.
+    def inspect(index):
+        view.segment_list.setCurrentRow(-1)
+        view.source_edit.set_raw_cursor_offset(units[index]["source"][0])
+        view._caret_side = "source"
+        view._render_prompt_references()
+        return view.prompt_references_panel.record
 
-    # Editing segment 2 leaves segment 0 fresh
-    edited_other = view._payload["target"].replace(
-        "The Midnight Rangers hold the frontier.",
-        "The Midnight Rangers defend the frontier.",
-    )
-    view.target_edit.selectAll()
-    view.target_edit.insertPlainText(edited_other)
+    def revise(word, replacement):
+        start = view._payload["target"].index(word)
+        assert view.target_edit.select_raw_span({"start": start, "end": start + len(word), "text": word})
+        view.target_edit.insertPlainText(replacement)
+
+    assert inspect(1) is None
+    assert inspect(2).segment_index == 2
+    revise("hold", "defend")
+    assert inspect(0).segment_index == 0
     assert not view.prompt_references_panel.is_stale
+    assert inspect(2).segment_index == 2
+    assert view.prompt_references_panel.is_stale
 
-    # Editing segment 0's target marks segment 0 stale immediately
-    edited_seg0 = view._payload["target"].replace(
-        "Jinhsi is the Magistrate of Jinzhou.",
-        "Jinhsi is the Magistrate of Jinzhou City.",
-    )
-    view.target_edit.selectAll()
-    view.target_edit.insertPlainText(edited_seg0)
+    revise("of Jinzhou.", "of Jinzhou City.")
+    assert inspect(0).segment_index == 0
     assert view.prompt_references_panel.is_stale
 
     # Cancelling background work on KnowledgePanel stops an in-flight task cleanly
@@ -580,7 +581,7 @@ def test_an_interrupted_short_translation_takes_what_was_translated_to_the_manus
     asyncio.run(run())
     assert [row["start"] for row in sent[1]["done"]] == [0] and len(sent) == 2
     assert manuscript._payload["target"] == "first half\n\nsecond half"
-    manuscript._saved_payload = manuscript._payload.copy()
+    manuscript._controller.edits.mark_saved()
     window.close()
 
 
@@ -636,7 +637,7 @@ def test_a_completed_short_translation_carries_machine_ownership_unless_edited(q
 
         # 2. A result edited on the quick-translate page does NOT carry machine ownership -> rewrite only, never replaced.
         quick.result_edit.setPlainText("My Jinhsi.\n\nJiyan.")
-        manuscript._saved_payload = manuscript._payload.copy()
+        manuscript._controller.edits.mark_saved()
         window._continue_in_manuscript()
         assert manuscript._payload["target"] == "My Jinhsi.\n\nJiyan."
         cur = manuscript.source_edit.textCursor()
@@ -644,13 +645,13 @@ def test_a_completed_short_translation_carries_machine_ownership_unless_edited(q
         cur.setPosition(2, QTextCursor.MoveMode.KeepAnchor)
         cur.insertText("长离")
         planned_edited = ownership_plan(manuscript._controller.edits.ownership)
-        assert [n.kind for n in planned_edited.notices] == ["rewrite"]
+        assert planned_edited.unresolved and not planned_edited.done
         assert not planned_edited.pending
         await client.aclose()
 
     asyncio.run(run())
     assert len(sent) == 2
-    manuscript._saved_payload = manuscript._payload.copy()
+    manuscript._controller.edits.mark_saved()
     window.close()
 
 
@@ -689,7 +690,7 @@ def test_stream_preview_cannot_replace_manual_edit(qapp, tmp_path) -> None:
 
     client = _client(handler)
     view = ManuscriptView(client, translation_memory=memory)
-    view._set_payload(dict(empty_workfile(), source="今汐", direction="en"))
+    view._replace_document(dict(empty_workfile(), source="今汐", direction="en"))
 
     async def run():
         view._translate()
@@ -727,7 +728,7 @@ def test_selection_inspection_keeps_personal_translation_local(qapp, tmp_path) -
 
     client = _client(handler)
     view = ManuscriptView(client, termbase_store=store)
-    view._set_payload(dict(empty_workfile(), source="今汐", direction="en"))
+    view._replace_document(dict(empty_workfile(), source="今汐", direction="en"))
     view.source_edit.selectAll()
 
     async def run():
@@ -767,7 +768,7 @@ def test_target_inspection_reverses_lookup_but_preserves_glossary_direction(qapp
 
     client = _client(handler)
     view = ManuscriptView(client, termbase_store=store)
-    view._set_payload(dict(empty_workfile(), source="今汐", target="Jinhsi", direction="en"))
+    view._replace_document(dict(empty_workfile(), source="今汐", target="Jinhsi", direction="en"))
     view.target_edit.selectAll()
     saved = []
     view.show_termbase_dialog = lambda **fields: saved.append(fields)

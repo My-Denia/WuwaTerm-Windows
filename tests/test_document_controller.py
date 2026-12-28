@@ -239,7 +239,6 @@ class StubHost:
         self.statuses: list[str] = []
         self.reports: list[dict] = []
         self.review_states: list[tuple[str, str, str | None]] = []
-        self.snapshots: list[dict] = []
         self.writes: list[tuple[str, tuple]] = []
         self.completed: list[int] = []
         self.unstorable: list[str] = []
@@ -309,9 +308,6 @@ class StubHost:
     def report_translation_complete(self, mismatched: int, note: str = "") -> None:
         self.completed.append(mismatched)
 
-    def trust_review_snapshot(self, snapshot: dict) -> None:
-        self.snapshots.append(snapshot)
-
     def begin_dictionary_identity_request(self) -> int:
         self.dictionary_request_seq += 1
         return self.dictionary_request_seq
@@ -346,16 +342,14 @@ class StubHost:
     def selected_segment(self):
         return self.segment
 
-    def apply_target_edits(self, document, edits, *, remap, join=None) -> bool:
+    def apply_target_edits(self, document, edits, *, join=None) -> bool:
         if self.refuse_write:
             return False
         changed = document.target
         self.writes.extend((changed, edit) for edit in edits)
         value = self.controller.edits.draft_snapshot()
         value["target"] = changed
-        if remap is not None:
-            value["alignments"] = remap.alignments
-        self.controller.edits.apply_edit(value, edits=edits, remap=remap, landing=document, join=join)
+        self.controller.edits.apply_edit(value, edits=edits, landing=document, join=join)
         return True
 
 
@@ -446,7 +440,7 @@ def test_a_document_review_commits_its_report_snapshot_and_phase() -> None:
         # The report, its snapshot and the document revision are committed once.
         assert len(controller.edits.payload["history"]) == 1
         assert controller.edits.payload["history"][0]["report"] == host.reports[-1]
-        assert host.snapshots == [controller.edits.payload["history"][0]]
+        assert controller.edits.trusted_snapshots == [controller.edits.payload["history"][0]]
         assert controller.edits.document_revision == 1
         # A short manuscript with no semantic capability runs no segmented review.
         assert controller.reviews.semantic_task is None and client.semantic_calls == []
@@ -463,7 +457,7 @@ def test_an_answer_from_a_superseded_generation_is_ignored() -> None:
 
         assert controller.reviews.review_state == "none", "the stale run must not report a phase"
         assert controller.edits.payload["history"] == [] and controller.edits.document_revision == 0
-        assert host.reports == [] and host.snapshots == []
+        assert host.reports == [] and controller.edits.trusted_snapshots == []
     asyncio.run(scenario())
 
 
@@ -1141,24 +1135,16 @@ def test_localized_decision_splice_preserves_and_shifts_explicit_alignments() ->
         assert outcome.committed and outcome.changed
         expected_t2 = t2.replace("遇见", GREETS)
         assert controller.edits.payload["target"] == f"{p1_t}\n\n{expected_t2}"
-        assert controller.edits.payload["alignments"][0]["target"] == {"start": 0, "end": len(p1_t), "text": p1_t}
-        assert controller.edits.payload["alignments"][1]["target"] == {
+        assert controller.edits.ownership.query("legacy")[0]["target"] == {"start": 0, "end": len(p1_t), "text": p1_t}
+        assert controller.edits.ownership.query("legacy")[1]["target"] == {
             "start": p2_t_start,
             "end": p2_t_start + len(expected_t2),
             "text": expected_t2,
         }
         controller.undo()
         assert controller.edits.payload["target"] == target
-        assert controller.edits.payload["alignments"][1]["target"]["text"] == t2
+        assert controller.edits.ownership.query("legacy")[1]["target"]["text"] == t2
 
-        # A fill whose pair region holds no untranslated entry is a plain
-        # insertion: the entry outside it keeps its source anchor, untouched.
-        unmatched = de.remap_for_target_fill(
-            [{"source": {"start": 0, "end": 3, "text": "甲一。"}, "target": None}],
-            "甲一。", "[甲一。]", 99, 100, 0, 0, 5, 5,
-        )
-        assert unmatched.alignments == [{"source": {"start": 0, "end": 3, "text": "甲一。"}, "target": None}]
-        assert not unmatched.touched
     asyncio.run(scenario())
 
 
@@ -1202,7 +1188,7 @@ def test_batch_resume_reopened_untranslated_partial_prefix_and_retranslate_undo(
         t2_end = t2_start + len(t2)
         t3_start = t2_end + 2
         t3_end = t3_start + len(t3)
-        assert controller.edits.payload["alignments"] == [
+        assert controller.edits.ownership.query("legacy") == [
             {"source": {"start": 0, "end": s1_end, "text": p1}, "target": {"start": 0, "end": len(target), "text": target}},
             {"source": {"start": s2_start, "end": s2_end, "text": p2}, "target": {"start": t2_start, "end": t2_end, "text": t2}},
             {"source": {"start": s3_start, "end": s3_end, "text": p3}, "target": {"start": t3_start, "end": t3_end, "text": t3}},
@@ -1213,11 +1199,12 @@ def test_batch_resume_reopened_untranslated_partial_prefix_and_retranslate_undo(
         # cleanly), however short the document.
         short_existing = copy_payload_for_alignment_test("  First paragraph.\n\nSecond paragraph.\n", "已有译文", None)
         c_short, cl_short, _ = make(FakeClient(), short_existing)
-        assert c_short.translator.has_resumable_remainder() is True
+        assert not c_short.translator.has_resumable_remainder()
         c_short.translator.start_translation()
         await settle(c_short)
-        assert not cl_short.translation_calls and c_short.translator.question().translated == 1
-        c_short.translator.answer((c_short.edits.payload["source"].index("Second"), 1))
+        assert not cl_short.translation_calls
+        c_short.edits.record_alignment(c_short.edits.ownership, "align", (2, 18), (0, 4))
+        c_short.translator.start_translation()
         await settle(c_short)
         assert [c["text"] for c in cl_short.translation_calls] == ["Second paragraph."]
         assert c_short.edits.payload["target"] == "已有译文\n\n[Second paragraph.]\n"
@@ -1225,8 +1212,9 @@ def test_batch_resume_reopened_untranslated_partial_prefix_and_retranslate_undo(
         partial_src = f"{p1}\n\n{p2}\n\n{p3}"
         partial = copy_payload_for_alignment_test(partial_src, "Prefix one.\n", None)
         c2, cl2, _h2 = make(FakeClient(capabilities=(dc.semantic.CAPABILITY_TRANSLATION_CONTEXT,)), partial)
-        assert c2.translator.has_resumable_remainder() is True
-        c2.translator.answer((len(p1) + 2, 2))
+        assert not c2.translator.has_resumable_remainder()
+        c2.edits.record_alignment(c2.edits.ownership, "align", (0, len(p1)), (0, len("Prefix one.")))
+        c2.translator.start_translation()
         await settle(c2)
         assert [c["text"] for c in cl2.translation_calls] == [p2, p3]
         assert c2.edits.payload["target"] == f"Prefix one.\n\n[{p2}]\n\n[{p3}]"
@@ -1264,20 +1252,23 @@ def test_batch_resume_reopened_untranslated_partial_prefix_and_retranslate_undo(
         c_sb, _cl_sb, _ = make(FakeClient(), stale_blank)
         c_sb.translator.start_translation()
         await settle(c_sb)
-        assert all(row["target"] for row in c_sb.edits.payload["alignments"])
+        assert all(row["target"] for row in c_sb.edits.ownership.query("legacy"))
 
         # 3. Single-segment retranslate of a ready pair updates target & preserves shifted alignments.
         pairs = controller.current_pairs()
         assert len(pairs) == 3
         prior_calls = len(client.translation_calls)
-        controller.translator.retranslate_segment(pairs[0])
+        controller.translator.translate_range(pairs[0].source.core_start, pairs[0].source.core_end)
+        assert len(client.translation_calls) == prior_calls
+        controller.host.confirm_retranslate_protected = lambda _count: True
+        controller.translator.translate_range(pairs[0].source.core_start, pairs[0].source.core_end)
         await settle(controller)
         assert len(client.translation_calls) == prior_calls + 1
         t1 = f"[{p1}]"
         assert controller.edits.payload["target"] == f"{t1}\n\n{t2}\n\n{t3}"
-        assert controller.edits.payload["alignments"][0]["target"]["text"] == t1
-        assert controller.edits.payload["alignments"][1]["target"]["text"] == t2
-        assert controller.edits.payload["alignments"][2]["target"]["text"] == t3
+        assert controller.edits.ownership.query("legacy")[0]["target"]["text"] == t1
+        assert controller.edits.ownership.query("legacy")[1]["target"]["text"] == t2
+        assert controller.edits.ownership.query("legacy")[2]["target"]["text"] == t3
     asyncio.run(scenario())
 
 
@@ -1333,8 +1324,10 @@ def test_incremental_translation_skips_trusted_context_matches_and_runs_layer1(t
             original_targets[4],
             original_targets[5],
         ])
-        assert len(controller.edits.payload["alignments"]) == 6
-        assert [a["target"]["text"] for a in controller.edits.payload["alignments"]] == [
+        assert controller.edits.payload["alignments"] is None
+        rows = controller.edits.ownership.query("memory")
+        assert [r["origin"] for r in rows] == ["memory", "machine", "machine", "machine", "memory", "memory"]
+        assert [controller.edits.ownership.target[slice(*r["target"])] for r in rows] == [
             original_targets[0],
             f"[{edited_sources[1]}]",
             f"[{edited_sources[2]}]",
@@ -1686,7 +1679,7 @@ def test_headless_controller_tm_provenance_tracks_latest_live_review_across_mode
         controller.invalidate_provenance_for_credential_change()
         assert controller.provenance.live_review_dictionary is None
         assert controller._tm_provenance() == (None, None)
-        controller.reviews.reset_term_session()
+        controller.reviews.reset_session()
         assert controller._tm_provenance() == (None, None)
 
     asyncio.run(scenario())
@@ -2238,9 +2231,7 @@ def test_an_alignment_change_during_the_identity_wait_ends_the_press(tmp_path) -
         controller.translator.start_translation()
         await until(lambda: client.dictionary_calls == 1)
 
-        value = controller.edits.draft_snapshot()
-        value["alignments"] = None
-        controller.edits.apply_edit(value, alignment_reset=True)
+        assert controller.edits.record_alignment(controller.edits.ownership, "pending", (0, 10))
         gate.set()
         await settle(controller)
 
@@ -2495,14 +2486,11 @@ def test_a_paused_run_that_no_longer_fits_asks_for_the_identity(tmp_path) -> Non
             segment=12, count=1, done=0,
         )
         controller.translator.translate_state = "paused"
-        assert controller.translator._resume_for_press()[0] is not None, "fixture failed: not a resumable press"
+        assert controller.translator.resumable() is not None, "fixture failed: not a resumable press"
 
-        # Re-pair the same text: the paused segment is not a segment any more.
-        value = controller.edits.draft_snapshot()
-        value["alignments"] = None
-        controller.edits.apply_edit(value, alignment_reset=True)
-        assert controller.translator.resumable() is not None, "fixture failed: the text is no longer the run's"
-        assert controller.translator._resume_for_press()[0] is None, "fixture failed: the press still resumes"
+        # Re-pairing identical text in the same document invalidates the paused scope.
+        controller.edits.record_alignment(controller.edits.ownership, action="pending", source=(13, 21))
+        assert controller.translator.resumable() is None
 
         controller.translator.start_translation()
         await settle(controller)
@@ -2570,10 +2558,19 @@ def test_handwritten_next_paragraph_wins_over_inflight_translation():
         controller.translator.start_translation()
         await until(lambda: len(client.translation_calls) == 3)
         manual = written(2) + "My third paragraph."
-        controller.edits.edit_text("target", manual, hand=True)
+        controller.edits.edit_text("target", manual)
         gate.set()
         await settle(controller)
-        # The third paragraph is the person's; the run goes on to the fourth.
+        # There are two possible sources for "My third paragraph".
+        # Keep the text, stop charging, and let one decision resume the rest.
+        assert controller.edits.payload["target"] == manual
+        assert len(client.translation_calls) == 3
+        edits = controller.edits
+        assert edits.ownership.planned.unresolved
+        s = PIECES[2]
+        edits.record_alignment(edits.ownership, "align", (s.core_start, s.core_end), (len(written(2)), len(manual)))
+        controller.translator.start_translation()
+        await settle(controller)
         assert controller.edits.payload["target"] == manual + "\n\n" + f"[{CORES[3]}]"
         assert len(client.translation_calls) == 4
 
@@ -2587,6 +2584,13 @@ def test_inserted_paragraph_is_the_only_request_and_lands_between_its_neighbors(
         controller, client, _ = make(FakeClient(), document_draft(source, ""))
         controller.translator.start_translation()
         await settle(controller)
+        if packed:
+            # The first delivery has a single pair. Accept paragraph
+            # boundaries before using them for a future local insertion.
+            edits = controller.edits
+            assert len(edits.ownership.planned.done) == 1
+            edits.record_alignment(edits.ownership, "order", (0, len(source)), (0, len(edits.ownership.target)))
+            assert len(edits.ownership.planned.done) == 2
         pos = source.index("\n\n") + 2
         controller.edits.edit_text("source", source[:pos] + "新段。\n\n" + source[pos:])
         client.translation_calls.clear()
@@ -2634,3 +2638,40 @@ def test_same_words_can_change_ownership_without_leaking_into_the_next_edit() ->
     assert store.ownership is before
     controller.redo()
     assert store.ownership is chosen
+
+def test_a_manually_paired_manuscript_uses_the_same_check_scope_in_planning_and_result_display() -> None:
+    async def scenario():
+        controller, client, _ = make(FakeClient(), {**empty_workfile(), **manuscript()})
+        edits = controller.edits
+        assert edits.record_alignment(edits.ownership, "confirm")
+        controller.reviews.start_review()
+        await settle(controller)
+        assert len(client.review_calls) == 3
+        assert all(call["alignments"] for call in client.review_calls)
+        assert all(controller.reviews.record_view(record).state == "current" for record in controller.records())
+        controller.reviews.start_review()
+        await settle(controller)
+        assert len(client.review_calls) == 3
+    asyncio.run(scenario())
+
+
+def test_many_short_confirmed_pairs_survive_request_limits_and_checking_twice() -> None:
+    async def scenario():
+        source = "\n".join(["甲"] * 65)
+        target = "\n".join(f"Line {i}." for i in range(65))
+        controller, client, _ = make(FakeClient(), {**empty_workfile(), "source": source, "target": target, "direction": "en"})
+        edits = controller.edits
+        assert not edits.long_now()
+        assert edits.record_alignment(edits.ownership, "confirm")
+        assert edits.long_now()
+        controller.reviews.start_review()
+        await settle(controller)
+        calls = client.review_calls
+        assert [len(c["alignments"]) for c in calls] == [64, 1]
+        assert [row["target"]["text"] for c in calls for row in c["alignments"]] == target.splitlines()
+        assert all(controller.reviews.record_view(r).state == "current" for r in controller.records())
+        controller.reviews.start_review()
+        await settle(controller)
+        assert len(calls) == 2
+
+    asyncio.run(scenario())

@@ -41,7 +41,7 @@ def _payload() -> dict:
     payload["format_envelope"] = format_envelope_payload(parsed.envelope)
     payload["paragraph_protection"] = [{
         "target_index": 0,
-        "target_hash": manuscript.paragraph_hash("Jinhsi"),
+        "target_hash": hashlib.sha256(b"Jinhsi").hexdigest(),
         "origin": "confirmed",
         "source_hash": _sha(parsed.source.split("\n\n")[0]),
         "direction": "en-zh",
@@ -70,17 +70,22 @@ def test_a_structured_import_is_saved_as_v6_and_restored_on_reopen(tmp_path: Pat
     assert reason is None and restored is not None
     assert restored.envelope.raw == RAW
     assert restored.envelope.source_slots_sha256 == loaded["format_envelope"]["source_slots_sha256"]
-    assert manuscript.restore_paragraph_protection(loaded["paragraph_protection"], loaded["target"]) == (
+    assert loaded["paragraph_protection"] == (
         payload["paragraph_protection"])
 
 
 def test_the_reopened_skeleton_exports_the_original_format(tmp_path: Path) -> None:
+    from wuwaterm_client.document.edit_store import ownership_of
+    from wuwaterm_client.document.ownership import plan, realign
     from wuwaterm_client.services.workspace_io import build_structured_export
 
     loaded = _saved(tmp_path)
     restored, _ = restore_structured_envelope(loaded["format_envelope"])
     assert restored is not None
-    exported, _name = build_structured_export(loaded, restored.envelope)
+    doc = ownership_of(loaded)
+    assert plan(doc).proposed  # A v6 target hash alone cannot bind it to a slot.
+    doc = realign(doc, plan(doc).proposed, action="confirm")
+    exported, _name = build_structured_export(doc, restored.envelope)
     # The exact splice semantics belong to the kernel's structured-format
     # contract tests; here the reopened skeleton must still export a document
     # that parses back to the same slots, and the 64-bit number is kept verbatim.

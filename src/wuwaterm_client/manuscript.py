@@ -18,9 +18,8 @@ Web ``contracts/manuscript-v6/SPEC.md``) adds the structured-import
 automatic propagation must not overwrite; a manuscript that needs neither keeps
 its lower format and its exact bytes.  This module only parses and writes: it
 checks the shape of the v6 digests but computes no content hash, so whether a
-skeleton or a protected paragraph is still current is decided by the caller
-(``restore_paragraph_protection`` is the one exception: resolving protection
-needs the paragraph hashes).  v7 (public Web ``contracts/manuscript-v7/SPEC.md``)
+skeleton or a protected paragraph is still current is decided by the caller.
+v7 (public Web ``contracts/manuscript-v7/SPEC.md``)
 adds ``entity_profiles``, the character profiles a translation keeps names,
 renderings, pronouns and forms of address consistent with; a manuscript without
 profiles keeps its v6 or lower bytes.  v8 is v7 with ``translation_state``, which
@@ -36,7 +35,6 @@ the same manuscript state is written to the same bytes with or without them.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
@@ -46,7 +44,6 @@ from pathlib import Path
 from .file_io import atomic_write_bytes
 from typing import Any, NotRequired, TypedDict
 
-from .segmentation import WHITESPACE, _paragraph_ranges
 from .semantic import CATEGORIES, REVIEW_VERSION, valid_semantic_report
 
 WORKFILE_FORMAT = "wuwaterm-manuscript-v1"
@@ -715,16 +712,10 @@ def sanitize_duplicate_choices(payload: Mapping[str, Any]) -> tuple[dict[str, An
     return cleaned, dropped
 
 
-def _normalize_integral_numbers(root: Any) -> None:
-    """Integral JSON numbers such as 3.0 read as 3, as they do in JavaScript."""
-    stack = [root]
-    while stack:
-        node = stack.pop()
-        for key, child in list(node.items() if isinstance(node, dict) else enumerate(node)):
-            if isinstance(child, float) and child.is_integer():
-                node[key] = int(child)
-            elif isinstance(child, (dict, list)):
-                stack.append(child)
+def _json_number(raw: str) -> int | float:
+    """JS accepts 3.0 and 3e0 as integer offsets. Convert as the decoder reads them."""
+    number = float(raw)
+    return int(number) if number.is_integer() else number
 
 
 # ---- v3 (public Web contracts/manuscript-v3/SPEC.md, "Reading" steps 3 to 10) ----
@@ -1063,17 +1054,15 @@ def _parse_json(content: str) -> Any:
     state: dict[str, Any] = {"top": None, "duplicate": False}
 
     def hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        seen: set[str] = set()
-        for key, value in pairs:
-            if key in ("__proto__", "constructor", "prototype"):
-                raise WorkfileError("workfile_forbidden_field", "稿件文件含不支持的字段。")
-            if key in seen:
-                state["duplicate"] = True
-            seen.add(key)
+        obj = dict(pairs)
+        if "__proto__" in obj or "constructor" in obj or "prototype" in obj:
+            raise WorkfileError("workfile_forbidden_field", "稿件文件含不支持的字段。")
+        if len(obj) != len(pairs):
+            state["duplicate"] = True
         state["top"] = pairs  # hooks run innermost first: the last one is the root object
-        return dict(pairs)
+        return obj
 
-    value = json.loads(content, object_pairs_hook=hook,
+    value = json.loads(content, object_pairs_hook=hook, parse_float=_json_number,
                        parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
     top = state["top"]
     if state["duplicate"] and top is not None and any(
@@ -1083,135 +1072,9 @@ def _parse_json(content: str) -> Any:
     return value
 
 
-_WS_STR = "".join(sorted(WHITESPACE))
-_CUTS_CACHE: list[tuple[str, list[int]]] = []
-
-
-def _paragraph_cuts(text: str) -> list[int]:
-    for cached_text, cached_cuts in _CUTS_CACHE:
-        if cached_text is text:
-            return cached_cuts
-    # Use the same scalar boundaries as Core and consistency review.
-    cuts = [start for start, _ in _paragraph_ranges(text) if start]
-    _CUTS_CACHE.append((text, cuts))
-    if len(_CUTS_CACHE) > 4:
-        _CUTS_CACHE.pop(0)
-    return cuts
-
-
-def _paragraph_at(text: str, offset: int) -> dict[str, Any] | None:
-    """Single paragraph dict containing ``offset`` (same fields as ``_paragraphs``)."""
-    if not text:
-        return None
-    cuts = _paragraph_cuts(text)
-    paragraph = _paragraph(text, cuts, bisect_right(cuts, offset))
-    return paragraph if paragraph["text"] else None
-
-
-def _paragraph(text: str, cuts: list[int], index: int) -> dict[str, Any]:
-    start = cuts[index - 1] if index else 0
-    end = cuts[index] if index < len(cuts) else len(text)
-    raw = text[start:end]
-    left = raw.lstrip(_WS_STR)
-    core = left.rstrip(_WS_STR)
-    core_start = start + len(raw) - len(left)
-    return {"index": index, "start": start, "end": end,
-            "core_start": core_start, "core_end": core_start + len(core),
-            "text": core}
-
-
-def _paragraphs(text: str) -> list[dict[str, Any]]:
-    """Each paragraph with its range, core range and core text.
-
-    Paragraphs are separated by a whitespace run holding two or more line
-    feeds; the core is trimmed of the segmentation whitespace, so an
-    all-whitespace region has an empty core. A text with no non-whitespace
-    scalar has no paragraph. This is ``segmentParagraphs`` of the Web.
-    """
-    cuts = _paragraph_cuts(text)
-    if not cuts:
-        single = _paragraph(text, cuts, 0)
-        return [single] if single["text"] else []
-    return [_paragraph(text, cuts, index) for index in range(len(cuts) + 1)]
-
-
-def _paragraph_cores(text: str) -> list[str]:
-    """The core text of each paragraph, as ``segmentParagraphs`` splits it."""
-    return [paragraph["text"] for paragraph in _paragraphs(text)]
-
-
-def paragraph_hash(text: str) -> str:
-    """Lowercase hex SHA-256 of a paragraph core's UTF-8 bytes."""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
 def language_direction_of(direction: str) -> str:
     """The ``source-target`` pair of the app's Direction, which names the target language."""
     return "zh-en" if direction == "en" else "en-zh"
-
-
-def _normalized_protection(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One entry per paragraph: the strongest origin wins, then ascending index."""
-    by_index: dict[int, dict[str, Any]] = {}
-    for entry in entries:
-        previous = by_index.get(entry["target_index"])
-        if previous is None or (previous["origin"] != "confirmed" and entry["origin"] == "confirmed"):
-            by_index[entry["target_index"]] = entry
-    return [by_index[index] for index in sorted(by_index)]
-
-
-def restore_paragraph_protection(entries: Any, target: str) -> list[dict[str, Any]]:
-    """Resolve a reopened file's protection against the current target (v6 SPEC, step 2).
-
-    An entry whose index still holds its hash stays; one whose hash is found at
-    exactly one index moves there (even from past the end); one whose hash is
-    nowhere keeps its index but drops to ``manual`` with no source or
-    direction; one that resolves nowhere and is past the end is dropped.
-    """
-    if not entries:
-        return []
-    cuts = _paragraph_cuts(target)
-    count = len(cuts) + 1 if cuts or target.strip(_WS_STR) else 0
-    # An unchanged file only needs its protected paragraphs. Search the
-    # remaining paragraphs once, on the first displaced entry.
-    hashes: dict[int, str] = {}
-
-    def digest(index: int) -> str:
-        if index not in hashes:
-            hashes[index] = paragraph_hash(_paragraph(target, cuts, index)["text"])
-        return hashes[index]
-
-    positions: dict[str, int] | None = None
-    restored: list[dict[str, Any]] = []
-    for entry in entries:
-        index = entry["target_index"]
-        in_range = index < count
-        if in_range and digest(index) == entry["target_hash"]:
-            restored.append(dict(entry))
-            continue
-        if positions is None:
-            positions = {}
-            for position in range(count):
-                value = digest(position)
-                positions[value] = -1 if value in positions else position
-        match = positions.get(entry["target_hash"], -1)
-        if match >= 0:
-            restored.append({**entry, "target_index": match})
-            continue
-        if not in_range:
-            continue
-        restored.append({**entry, "target_hash": hashes[index], "origin": "manual",
-                         "source_hash": None, "direction": None})
-    return _normalized_protection(restored)
-
-
-def protected_paragraph_ranges(entries: list[dict], target: str) -> list[tuple[int, int]]:
-    """Read only the already resolved target indices, without hashing the file again."""
-    if not entries:
-        return []
-    cuts = _paragraph_cuts(target)
-    paragraphs = (_paragraph(target, cuts, entry["target_index"]) for entry in entries)
-    return [(p["core_start"], p["core_end"]) for p in paragraphs]
 
 
 def is_ambiguous_mention(finding: Any) -> bool:
@@ -1257,7 +1120,6 @@ def _parse_v3(value: dict[str, Any], *, v4: bool = False, v5: bool = False,
     if v5 and not ambiguous_on and any(is_ambiguous_mention(f) for h in value["history"]
                                        for f in h["report"]["findings"]):
         raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
-    _normalize_integral_numbers(value)
     segments, source, target = value["segments"], value["source"], value["target"]
     if not isinstance(segments, list):
         raise _segment_invalid()
@@ -1329,13 +1191,6 @@ def parse_workfile(content: str) -> dict[str, Any]:
     if not _keys(value, _TOP_V2 if v2 else _TOP) or value["format"] not in (WORKFILE_FORMAT, WORKFILE_FORMAT_V2):
         raise WorkfileError("workfile_unsupported_format", "不支持此稿件格式或版本。")
     _check_legacy_parts(value, v2, MAX_WORKFILE_BYTES)
-    # Validation accepts integral JSON numbers such as 1200.0 (JavaScript
-    # compatibility); offsets are used for slicing, so they become int here.
-    for items in [value["alignments"]] + [snapshot["alignments"] for snapshot in value["history"]]:
-        for item in items or ():
-            for span in (item["source"], item["target"]):
-                if span is not None:
-                    span["start"], span["end"] = int(span["start"]), int(span["end"])
     return value
 
 
@@ -1646,7 +1501,7 @@ def _needs_v5(payload: Mapping[str, Any]) -> bool:
         return False
 
 
-def serialize_workfile(payload: Mapping[str, Any]) -> str:
+def _encode_workfile(payload: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     """v8 for a payload with a ``translation_state``; else the lowest format
     that holds it (v7, v6, v5, then v1/v2 -> v3 -> v4).
 
@@ -1666,35 +1521,25 @@ def serialize_workfile(payload: Mapping[str, Any]) -> str:
         payload = with_file_features(payload)
         value = {key: payload[key] for key in ("source", "target", "direction", "alignments", "choices")}
         value["history"] = list(payload["history"])[-MAX_HISTORY:]
-        if payload.get("translation_state") is not None:
-            content = _v3_content(payload, value, v5=True, v6=True, v7=True, v8=True)
-            parse_workfile(content)
-            return content
-        if _needs_v7(payload):
-            content = _v3_content(payload, value, v5=True, v6=True, v7=True)
-            parse_workfile(content)
-            return content
-        if _needs_v6(payload):
-            content = _v3_content(payload, value, v5=True, v6=True)
-            parse_workfile(content)
-            return content
-        if _needs_v5(payload):
-            content = _v3_content(payload, value, v5=True)
-            parse_workfile(content)
-            return content
-        if (not payload.get("segments") and not payload.get("segment_choice_history")
+        v8 = payload.get("translation_state") is not None
+        v7 = v8 or _needs_v7(payload)
+        v6 = v7 or _needs_v6(payload)
+        v5 = v6 or _needs_v5(payload)
+        if (not v5 and not payload.get("segments") and not payload.get("segment_choice_history")
                 and _v1v2_legacy_fits(value)):
             content = _v1_v2_content(payload, value)
             if len(content.encode("utf-8")) <= MAX_WORKFILE_BYTES:
-                parse_workfile(content)
-                return content
-        content = _v3_content(payload, value)
-        parse_workfile(content)
-        return content
+                return content, parse_workfile(content)
+        content = _v3_content(payload, value, v5=v5, v6=v6, v7=v7, v8=v8)
+        return content, parse_workfile(content)
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
         if isinstance(exc, WorkfileError):
             raise
         raise WorkfileError("workfile_invalid_content", "稿件内容无效，无法保存。") from exc
+
+
+def serialize_workfile(payload: Mapping[str, Any]) -> str:
+    return _encode_workfile(payload)[0]
 
 
 def semantic_payload_fits(payload: Mapping[str, Any]) -> bool:
@@ -1718,7 +1563,8 @@ def load_workfile(path: str | Path) -> dict[str, Any]:
     return parse_workfile(content)
 
 
-def save_workfile(path: str | Path, payload: Mapping[str, Any]) -> None:
-    """Flush a validated workfile, then replace the destination in one step."""
-    content = serialize_workfile(payload).encode("utf-8")
-    atomic_write_bytes(Path(path), content)
+def save_workfile(path: str | Path, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Atomically write the validated bytes and return exactly what the reader saw."""
+    content, written = _encode_workfile(payload)
+    atomic_write_bytes(Path(path), content.encode("utf-8"))
+    return written

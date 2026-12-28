@@ -2,7 +2,6 @@
 
 Composes five pure-Python boundaries (no desktop toolkit and no HTTP client):
 
-* ``document.alignment_state.AlignmentState`` — current segmentation and alignment queries
 * ``document.edit_store.DocumentEditStore`` — payload, revision, edit transactions, history, choices
 * ``services.provenance_service.DictionaryProvenanceService`` — single live dictionary provenance source
 * ``services.review_coordinator.ReviewCoordinator`` — term review, structure check, semantic review
@@ -14,6 +13,7 @@ between services belongs here.
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import replace
 from typing import Any, Protocol, runtime_checkable
 
 from . import consistency_lqa as clqa
@@ -22,10 +22,9 @@ from . import semantic_session as sessions
 from . import structured_formats as sf
 from . import targeted_review as tr
 from . import translation_memory as tm
-from .document.alignment_state import AlignmentState
 from .document.ownership import Document
 from .document.edit_store import DocumentEditStore
-from .document_edits import AlignmentRemap, CommandOutcome, EditOutcome, HistoryOutcome
+from .document_edits import CommandOutcome, EditOutcome, HistoryOutcome
 from .errors import ERROR_CORE_START_FAILED, message_for
 from .manuscript import ReviewReport
 from .services.provenance_service import DictionaryIdentity, DictionaryProvenanceService
@@ -84,7 +83,6 @@ class WorkbenchHost(Protocol):
     """What the Qt half provides for a run: rendering and the editor write."""
 
     def refresh_semantic(self) -> None: ...
-    def refresh_segments(self) -> None: ...
     def refresh_segments_if_shown(self) -> None: ...
     def update_controls(self) -> None: ...
     def render_semantic_progress(self) -> None: ...
@@ -96,7 +94,6 @@ class WorkbenchHost(Protocol):
     def report_status(self, text: str) -> None: ...
     def report_unstorable_report(self, code: str) -> None: ...
     def report_translation_complete(self, mismatched: int, note: str = "") -> None: ...
-    def trust_review_snapshot(self, snapshot: dict[str, Any]) -> None: ...
     def precedents_selected(self) -> bool: ...
     def selected_segment(self) -> Any: ...
     def render_structure(self) -> None: ...
@@ -105,7 +102,6 @@ class WorkbenchHost(Protocol):
         document: Document,
         edits: list[tuple[Any, ...]],
         *,
-        remap: AlignmentRemap,
         join: int | None = None,
     ) -> bool: ...
 
@@ -122,11 +118,9 @@ class DocumentRunController:
     ) -> None:
         self.api_client = api_client
         self.host = host
-        self.alignment = AlignmentState()
         self.provenance = DictionaryProvenanceService()
         self._session = sessions.Session()
         self.edits = DocumentEditStore(
-            self.alignment,
             self._session,
             editor_state_provider=lambda: self.host.editor_state(),
             on_direction_changed=self._clear_semantic_if_active,
@@ -136,7 +130,6 @@ class DocumentRunController:
             get_api_client=lambda: self.api_client,
             host=host,
             edits=self.edits,
-            alignment=self.alignment,
             session=self._session,
             record_live_review_dictionary=self.record_live_review_dictionary,
         )
@@ -144,7 +137,6 @@ class DocumentRunController:
             get_api_client=lambda: self.api_client,
             host=host,
             edits=self.edits,
-            alignment=self.alignment,
             translation_memory=translation_memory,
             tm_provenance=self._tm_provenance,
             refresh_identity=self.refresh_live_dictionary_identity,
@@ -189,16 +181,16 @@ class DocumentRunController:
     # -- alignment & document queries ---------------------------------------
 
     def current_pairs(self) -> list[Any]:
-        return self.alignment.current_pairs(self.edits.payload)
+        return self.edits.current_pairs()
 
     def cached_pairs(self) -> list[Any] | None:
-        return self.alignment.cached_pairs(self.edits.payload)
+        return self.edits.cached_pairs()
 
     def segment_key(self, pair: Any) -> tuple[Any, ...]:
-        return self.alignment.segment_key(pair, self.edits.payload)
+        return self.edits.segment_key(pair)
 
     def long_now(self) -> bool:
-        return self.alignment.long_now(self.edits.payload)
+        return self.edits.long_now()
 
     def records(self) -> list[dict[str, Any]] | None:
         return self.edits.records(self.reviews.term_basis)
@@ -278,15 +270,6 @@ class DocumentRunController:
 
     # -- edit store delegation ----------------------------------------------
 
-    def confirm_protection(
-        self,
-        rows: Sequence[tuple[int, int, str]],
-        direction: str,
-        *,
-        view_state: dict[str, Any] | None = None,
-    ) -> bool:
-        return self.edits.confirm(rows, direction, view_state=view_state)
-
     def _commit_consistency_plan(
         self,
         plan: clqa.ConsistencyPropagationPlan,
@@ -312,12 +295,7 @@ class DocumentRunController:
                 ),
                 EditOutcome(),
             )
-        applied = clqa.apply_consistency_patches_to_draft(
-            payload["source"],
-            payload["target"],
-            payload.get("alignments"),
-            plan.patches,
-        )
+        applied = clqa.apply_consistency_patches_to_draft(self.edits.ownership, plan.patches)
         if applied.applied_count == 0:
             return (
                 clqa.ConsistencyPropagationResult(
@@ -330,14 +308,14 @@ class DocumentRunController:
                 EditOutcome(),
             )
         if (
-            (can_display is not None and not can_display(applied.target))
+            (can_display is not None and not can_display(applied.document.target))
             or (
                 structured_envelope is not None
                 and not sf.validate_structured_target_slots(
                     structured_envelope,
-                    applied.target,
+                    applied.document.target,
                     source_text=payload["source"],
-                    alignments=applied.remap.alignments,
+                    alignments=applied.document.query("slots"),
                 )
             )
         ):
@@ -353,14 +331,12 @@ class DocumentRunController:
                 EditOutcome(),
             )
         value = self.edits.draft_snapshot()
-        value["target"] = applied.target
-        value["alignments"] = applied.remap.alignments
+        value["target"] = applied.document.target
         outcome = self.edits.apply_edit(
             value,
             view_state=view_state,
             edits=applied.edits,
-            remap=applied.remap,
-            preserve_origin=True,
+            landing=applied.document,
         )
         return (
             clqa.ConsistencyPropagationResult(
@@ -375,6 +351,13 @@ class DocumentRunController:
             outcome,
         )
 
+    def consistency_snapshot(self) -> clqa.ConsistencyDraftSnapshot:
+        edits = self.edits
+        return clqa.ConsistencyDraftSnapshot(
+            edits.ownership, edits.payload["direction"], (edits.ownership.revision, edits.document_revision),
+            {i: row for i, row in enumerate(edits.memory_units()) if row["trusted"]},
+        )
+
     def preview_consistency_fix(
         self,
         request: clqa.ConsistencyPropagationRequest,
@@ -383,8 +366,6 @@ class DocumentRunController:
         target_label: str = "",
         personal_terms: Sequence[clqa.PersonalTermRule | Mapping[str, Any]] | None = None,
         official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, Any]] | None = None,
-        protected_segments: Collection[int] = (),
-        document_token: int | None = None,
         collision_state: str = "checked",
     ) -> clqa.ConsistencyPropagationPreview | None:
         """Build an immutable preview bound to the exact live draft snapshot."""
@@ -392,19 +373,11 @@ class DocumentRunController:
         direction = payload.get("direction")
         if direction not in ("en", "zh"):
             return None
+        draft = self.consistency_snapshot()
         return clqa.build_consistency_preview(
-            payload["source"],
-            payload["target"],
-            direction,
-            request,
-            source_label=source_label,
-            target_label=target_label,
-            alignments=payload.get("alignments"),
-            personal_terms=personal_terms,
-            official_terms=official_terms,
-            protected_segments=protected_segments,
-            document_revision=self.edits.document_revision,
-            document_token=document_token,
+            request.expected_snapshot if request.expected_snapshot == draft else draft, request,
+            source_label=source_label, target_label=target_label,
+            personal_terms=personal_terms, official_terms=official_terms,
             collision_state=collision_state,  # type: ignore[arg-type]
         )
 
@@ -415,8 +388,6 @@ class DocumentRunController:
         *,
         personal_terms: Sequence[clqa.PersonalTermRule | Mapping[str, Any]] | None = None,
         official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, Any]] | None = None,
-        protected_segments: Collection[int] = (),
-        document_token: int | None = None,
         can_display: Callable[[str], bool] | None = None,
         structured_envelope: sf.StructuredEnvelope | None = None,
         view_state: dict[str, Any] | None = None,
@@ -446,17 +417,7 @@ class DocumentRunController:
         ):
             blocked = (clqa.ConsistencySkippedSegment(0, "official_collision"),)
             return clqa.ConsistencyPropagationResult(0, 1, (), blocked), EditOutcome()
-        expected_snap = preview.snapshot
-        current_snap = clqa.make_draft_snapshot(
-            payload["source"],
-            payload["target"],
-            direction,
-            payload.get("alignments"),
-            document_revision=self.edits.document_revision if expected_snap.document_revision is not None else None,
-            document_token=document_token if expected_snap.document_token is not None else None,
-            protected_segments=protected_segments if expected_snap.protected_segments is not None else None,
-        )
-        if current_snap != expected_snap:
+        if self.consistency_snapshot() != preview.snapshot:
             return stale_res
 
         preview_by_seg = {item.patch.segment_index: item.patch for item in preview.items}
@@ -467,28 +428,9 @@ class DocumentRunController:
         if any(idx not in preview_by_seg for idx in selected_sorted):
             return stale_res
 
-        scoped_request = clqa.ConsistencyPropagationRequest(
-            kind=preview.request.kind,
-            source=preview.request.source,
-            chosen_target=preview.request.chosen_target,
-            entry_id=preview.request.entry_id,
-            raw_target=preview.request.raw_target,
-            expected_target=preview.request.expected_target,
-            entry_kind=preview.request.entry_kind,
-            segment_indices=selected_sorted,
-            expected_snapshot=expected_snap,
-        )
         live_plan = clqa.plan_consistency_propagation(
-            payload["source"],
-            payload["target"],
-            direction,
-            scoped_request,
-            alignments=payload.get("alignments"),
-            personal_terms=personal_terms,
-            official_terms=official_terms,
-            protected_segments=protected_segments,
-            document_revision=self.edits.document_revision,
-            document_token=document_token,
+            preview.snapshot, replace(preview.request, segment_indices=selected_sorted),
+            personal_terms=personal_terms, official_terms=official_terms,
         )
         if live_plan.truncated:
             return (

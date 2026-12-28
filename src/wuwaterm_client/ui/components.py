@@ -598,14 +598,15 @@ class StatusStrip(QLabel):
 
 
 class ElidedLabel(QLabel):
-    """One line of text that elides at the right instead of widening its row.
+    """One line of text that elides instead of widening its row.
 
     The full text stays available as the tooltip and to screen readers, so a
-    narrow window loses only the end of the line, never the fact itself.
+    narrow window can still show both ends of a filename or request id.
     """
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, mode=Qt.TextElideMode.ElideRight) -> None:
         super().__init__(parent)
+        self._mode = mode
         self._full_text = ""
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.setMinimumWidth(0)
@@ -621,7 +622,7 @@ class ElidedLabel(QLabel):
 
     def _elide(self) -> None:
         width = max(0, self.contentsRect().width())
-        self.setText(self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, width))
+        self.setText(self.fontMetrics().elidedText(self._full_text, self._mode, width))
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -1009,7 +1010,7 @@ def clamp_to_workspace(
 class TranslationPreview(QPlainTextEdit):
     """Display a draft over the editor without modifying its document or undo stack."""
 
-    def __init__(self, editor, label):
+    def __init__(self, editor, label: ElidedLabel):
         super().__init__(editor)
         self.editor = editor
         self.label = label
@@ -1105,8 +1106,8 @@ class TranslationPreview(QPlainTextEdit):
             return
         first = self.isHidden()
         if first:
-            self._heading = self.label.text()
-            self.label.setText(strings.TRANSLATION_PREVIEW)
+            self._heading = self.label.full_text()
+            self.label.set_full_text(strings.TRANSLATION_PREVIEW)
             self.setGeometry(self.editor.rect())
             self.setPlainText(self.editor.toPlainText())
             top = QTextCursor(self.document())
@@ -1184,7 +1185,7 @@ class TranslationPreview(QPlainTextEdit):
         if not self.isHidden():
             self.hide()
             self._prefix = None
-            self.label.setText(self._heading)
+            self.label.set_full_text(self._heading)
 
 
 class ChevronComboBox(QComboBox):
