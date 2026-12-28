@@ -285,7 +285,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._compact = None
         self._inspector_requested = True
         self._issue_rows: list[sessions.LiveIssue] = []
-        self._row_texts: list[str] = []
         self._rows_dirty = False
         self._segment_rows: list = []
         self._refreshing_lists = False
@@ -319,13 +318,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # the manuscript, and the last report is just this render's result.
         self._subtitle_qa_preset: str | None = None
         self._subtitle_qa_report: sf.SubtitleQaReport | None = None
-        # Layer 2: issues left out because Layer 1 covers them, folded
-        # low-confidence ones, and hidden handled issues.
+        # The tab, progress and overview use the same counts, including
+        # folded low-confidence issues, excluding covered suggestions.
         self._covered_count = 0
-        self._low_rows: list[sessions.LiveIssue] = []
-        self._handled_rows: list[sessions.LiveIssue] = []
-        # Every issue Layer 2 lists, folded low-confidence ones included.
-        self._layer2_listed: list[sessions.LiveIssue] = []
+        self._open_issues: Counter[str] = Counter()
+        self._handled_count = 0
         self._search_controller = SearchReplaceController()
         # Ephemeral in-memory prompt references (never written to manuscript files).
         self._document_prompt_ref: knowledge.PromptReferenceRecord | None = None
@@ -918,7 +915,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         state = controller.reviews.structure
         # Both lists read the same current session. Changes to coverage also
         # affect folded semantic issues, even without a visible row.
-        if text_changed or self._covered_count or (state.results and self._session.issues()):
+        if text_changed or self._covered_count or (state.results and self._session.results):
             self._refresh_semantic()
         else:
             self._render_layer_overview()
@@ -1030,16 +1027,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _render_layer_overview(self) -> None:
         """The card's Layer 2 line: high and medium issues listed, low folded."""
-        if not self._semantic_available() and not self._session.issues():
+        if not self._semantic_available() and not (self._open_issues or self._covered_count or self._handled_count):
             self.l2_overview.hide()
             return
-        counts = {"high": 0, "medium": 0, "low": 0}
-        for issue in self._layer2_listed:
-            if self._issue_state(issue) in sessions.UNHANDLED:
-                confidence = issue.issue.get("confidence")
-                if confidence in counts:
-                    counts[confidence] += 1
-        text = strings.MANUSCRIPT_L2_OVERVIEW.format(**counts)
+        text = strings.MANUSCRIPT_L2_OVERVIEW.format_map(self._open_issues)
         if self._covered_count:
             text += "\n" + strings.MANUSCRIPT_L2_COVERED.format(count=self._covered_count)
         self.l2_overview.setText(text)
@@ -1081,8 +1072,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.track_stack.setCurrentIndex(index)
         if index == TRACK_SEGMENTS:
             self._refresh_segments()
-        if index == TRACK_SEMANTIC and self._rows_dirty:
-            self._refresh_semantic()
         self._update_tracks()
 
     def _showing_segments(self) -> bool:
@@ -1410,10 +1399,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         return self._review_state == "reviewing" or self._semantic_running() or self._translating()
 
     # -- semantic review: rendering ------------------------------------------
-    def _issue_row_text(self, issue: sessions.LiveIssue) -> str:
+    @staticmethod
+    def _issue_row_text(issue: sessions.LiveIssue, label: str) -> str:
         record = issue.issue
         return strings.MANUSCRIPT_ISSUE_ITEM.format(
-            state=strings.MANUSCRIPT_ISSUE_STATE[self._issue_state(issue)],
+            state=label,
             category=strings.MANUSCRIPT_CATEGORY.get(record["category"], record["category"]),
             source=record["source_excerpt"] or strings.MANUSCRIPT_ISSUE_NO_SIDE,
             target=record["target_excerpt"] or strings.MANUSCRIPT_ISSUE_NO_SIDE)
@@ -1427,86 +1417,70 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.handled_toggle.setChecked(not bool(value))
 
     def _refresh_semantic(self) -> None:
-        """Keep the issue rows in step. The list widget is rebuilt only when the
-        rows themselves change; otherwise only changed row texts are updated,
-        and not at all while the semantic track is hidden."""
+        """One list in reading order within each confidence and action group."""
         if self._refreshing_lists:
             return
-        current = self._current_issue()
+        if self.inspector.isHidden() and self._session.results:
+            # Never offer a hidden, superseded issue for a shortcut. Rebuild
+            # from the live session when the inspector is next opened.
+            self._rows_dirty = True
+            return
+        self._rows_dirty = False
         listed, covered = self._controller.reviews.visible_issues()
+        self._covered_count = covered
+        self._open_issues.clear()
         open_low = self.low_toggle.isChecked()
         hide_handled = self.hide_handled
-        handled = [
-            issue for issue in listed
-            if self._issue_state(issue) not in sessions.UNHANDLED
-        ]
-        active_pool = (
-            [issue for issue in listed if self._issue_state(issue) in sessions.UNHANDLED]
-            if hide_handled else listed
-        )
-        low = [issue for issue in active_pool if issue.issue.get("confidence") == "low"]
-        # High and medium first; low-confidence issues are folded at the end
-        # of the list until the owner opens them.
-        rows = sorted([issue for issue in active_pool if open_low or issue.issue.get("confidence") != "low"],
-                      key=lambda issue: (
-            1 if issue.issue.get("confidence") == "low" else 0,
-            0 if self._issue_state(issue) in sessions.UNHANDLED else 1,
-            issue.segment_index,
-            (issue.source_span or issue.target_span or {"start": 0})["start"]))
-        self._covered_count, self._low_rows, self._handled_rows, self._layer2_listed = covered, low, handled, listed
+        handled = low = 0
+        rows = []
+        for issue, state in listed:
+            confidence = issue.issue.get("confidence")
+            done = state not in sessions.UNHANDLED
+            if done:
+                handled += 1
+                if hide_handled:
+                    continue
+            else:
+                self._open_issues[confidence] += 1
+            if confidence == "low":
+                low += 1
+                if not open_low:
+                    continue
+            start = (issue.source_span or issue.target_span or {"start": 0})["start"]
+            rows.append(((confidence == "low", done, issue.segment_index, start), issue, state))
+        self._handled_count = handled
+        rows.sort(key=lambda item: item[0])
         self.l2_covered.setText(strings.MANUSCRIPT_L2_COVERED.format(count=covered))
         self.l2_covered.setVisible(bool(covered))
         self.low_toggle.setText((strings.MANUSCRIPT_L2_LOW_HIDE if open_low else strings.MANUSCRIPT_L2_LOW_SHOW)
-                                .format(count=len(low)))
+                                .format(count=low))
         self.low_toggle.setIcon(icon("chevron-down" if open_low else "chevron-right"))
         self.low_toggle.setVisible(bool(low))
         self.l2_note.setVisible(bool(low) and not open_low)
         show_handled = not hide_handled
         self.handled_toggle.setText(
             (strings.MANUSCRIPT_L2_HANDLED_HIDE if show_handled else strings.MANUSCRIPT_L2_HANDLED_SHOW)
-            .format(count=len(handled))
+            .format(count=handled)
         )
         self.handled_toggle.setIcon(icon("chevron-down" if show_handled else "chevron-right"))
         self.handled_toggle.setVisible(bool(handled))
-        same = len(rows) == len(self._issue_rows) and all(a is b for a, b in zip(rows, self._issue_rows))
-        visible = self.track_stack.currentIndex() == TRACK_SEMANTIC
-        self._refreshing_lists = True
-        try:
-            if not same:
-                self._issue_rows = rows
-                self._row_texts = [self._issue_row_text(issue) for issue in rows]
-                model_rows = []
-                for issue, text in zip(rows, self._row_texts):
-                    state = self._issue_state(issue)
-                    model_rows.append(
-                        ReviewRow(
-                            text=text,
-                            state=review_states.for_issue(state),
-                            state_label=strings.MANUSCRIPT_ISSUE_STATE[state],
-                        )
-                    )
-                self.semantic_list.set_rows(model_rows)
-                self.semantic_list.setCurrentRow(rows.index(current) if current in rows else -1)
-                self._rows_dirty = False
-            elif not visible:
-                self._rows_dirty = True
-            else:
-                for row, issue in enumerate(rows):
-                    text = self._issue_row_text(issue)
-                    if text != self._row_texts[row]:
-                        self._row_texts[row] = text
-                        state = self._issue_state(issue)
-                        self.semantic_list.update_row(
-                            row,
-                            ReviewRow(
-                                text=text,
-                                state=review_states.for_issue(state),
-                                state_label=strings.MANUSCRIPT_ISSUE_STATE[state],
-                            ),
-                        )
-                self._rows_dirty = False
-        finally:
-            self._refreshing_lists = False
+        # LiveIssue has identity semantics. The text on the model row names
+        # the original excerpts, only the displayed decision can change.
+        listing = self.semantic_list
+        model_rows = []
+        changed = len(rows) != listing.count()
+        for position, (_, issue, state) in enumerate(rows):
+            label = strings.MANUSCRIPT_ISSUE_STATE[state]
+            row = listing.source_model.row_at(position)
+            if row is None or row.row_id is not issue or row.state_label != label:
+                row = ReviewRow(text=self._issue_row_text(issue, label), row_id=issue,
+                                state=review_states.for_issue(state), state_label=label)
+                changed = True
+            model_rows.append(row)
+        if changed:
+            self._issue_rows = [issue for _, issue, _ in rows]
+            with QSignalBlocker(listing):
+                listing.apply_rows(model_rows)
         self._select_pending_issue()
         self.semantic_list.setVisible(bool(rows))
         self._render_issue(self._current_issue())
@@ -1564,11 +1538,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             text = strings.MANUSCRIPT_SEMANTIC_QUOTA.format(done=done, total=total)
             tone, bar = "warn", (done, total)
         else:
-            issues = self._session.issues() if semantic else ()
             if semantic:
-                pending = sum(self._issue_state(issue) in sessions.UNHANDLED for issue in issues)
                 text = strings.MANUSCRIPT_SEMANTIC_PROGRESS.format(
-                    done=done, total=total, pending=max(0, pending - self._covered_count))
+                    done=done, total=total, pending=self._open_issues.total())
             else:
                 text = strings.MANUSCRIPT_SEGMENTS_PROGRESS.format(done=done, total=total)
             failed = counts["failed"] + counts["not_reviewed"]
@@ -1587,7 +1559,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if retry:
                 text += "\n" + strings.MANUSCRIPT_SUPPLEMENT_INCOMPLETE.format(count=retry)
                 tone = "warn"
-            elif semantic and not issues and done == total and done:
+            elif semantic and not any(r.issues for r in self._session.results) and done == total and done:
                 text += "\n" + strings.MANUSCRIPT_SEMANTIC_NONE
         self._show_status(text, tone, bar)
 
@@ -1657,6 +1629,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 self._show_dictionary_hint()
 
     def _current_issue(self) -> sessions.LiveIssue | None:
+        if self._rows_dirty:
+            return None
         row = self.semantic_list.currentRow()
         return self._issue_rows[row] if 0 <= row < len(self._issue_rows) else None
 
@@ -1670,7 +1644,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if issue is None:
             if self._issue_rows:
                 self.issue_title.setText(strings.MANUSCRIPT_SEMANTIC_PROMPT)
-            elif self._handled_rows:
+            elif self._handled_count and not self._open_issues:
                 self.issue_title.setText(strings.MANUSCRIPT_ALL_HANDLED)
             else:
                 self.issue_title.setText("")
@@ -1811,7 +1785,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _step_issue(self, step: int) -> None:
         """F8 / Shift+F8: the next or previous issue still waiting for a decision."""
-        if not self._input_ready() or not self._issue_rows:
+        if not self._input_ready():
+            return
+        if self.inspector.isHidden() and (self._rows_dirty or self._issue_rows):
+            self.set_inspector_visible(True)
+        if not self._issue_rows:
             return
         self._show_track(TRACK_SEMANTIC)
         count = len(self._issue_rows)
@@ -2209,12 +2187,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _update_tracks(self) -> None:
         term_total = len(self._report["findings"]) if self._report is not None else 0
-        # Issues Layer 1 already shows are not counted again (folded low ones are).
-        pending = sum(1 for issue in self._session.issues() if self._issue_state(issue) in sessions.UNHANDLED)
-        pending = max(0, pending - self._covered_count)
         for button, text in (
             (self.terms_track_button, strings.MANUSCRIPT_TRACK_TERMS.format(count=term_total)),
-            (self.semantic_track_button, strings.MANUSCRIPT_TRACK_SEMANTIC.format(count=pending)),
+            (self.semantic_track_button, strings.MANUSCRIPT_TRACK_SEMANTIC.format(count=self._open_issues.total())),
             (self.segments_track_button, self._segments_track_text()),
         ):
             button.setText(text)
@@ -2297,6 +2272,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self._structure_dirty:
             self._controller.edits.current_pairs()
             self._render_structure()
+            self._update_tracks()
+        if self._rows_dirty:
+            self._refresh_semantic()
             self._update_tracks()
         if self._consistency_lqa_dirty:
             self._refresh_consistency_lqa()

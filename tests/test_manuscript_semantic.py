@@ -1427,6 +1427,47 @@ def _many_issues_view(n_segments: int = 64, per_segment: int = 16, n_decisions: 
     return view
 
 
+def test_hidden_review_does_not_rebuild_or_act_on_an_old_selection_while_typing(qapp, monkeypatch) -> None:
+    view = _many_issues_view(n_segments=2, per_segment=3, n_decisions=1)
+    try:
+        view._show_track(TRACK_SEMANTIC)
+        view.low_toggle.setChecked(True)
+        view.hide_handled = False
+        view.semantic_list.setCurrentRow(0)
+        first = view._current_issue()
+        decisions = view._controller.edits.decision_index()
+        assert first and view._issue_state(first) == "pending"
+        projected = []
+        review = view._controller.reviews
+        project = review.visible_issues
+
+        def visible():
+            projected.append(True)
+            return project()
+
+        monkeypatch.setattr(review, "visible_issues", visible)
+        view.set_inspector_visible(False)
+        cursor = view.target_edit.textCursor()
+        cursor.setPosition(first.target_span["start"] + 1)
+        view.target_edit.setTextCursor(cursor)
+        view.target_edit.insertPlainText("x")
+        view.target_edit.insertPlainText("y")
+        assert not projected and view._current_issue() is None
+        view._ignore_current()
+        assert view._controller.edits.decision_index() is decisions
+        assert len(view._payload["semantic_decisions"]) == 1
+        view.set_inspector_visible(True)
+        assert projected == [True] and view._current_issue() is first
+        assert view._issue_state(first) == "stale" and not view.accept_button.isEnabled()
+        assert view.semantic_track_button.text() == strings.MANUSCRIPT_TRACK_SEMANTIC.format(count=5)
+        view._undo_replace()
+        assert view._issue_state(first) == "pending"
+        view._redo_edit()
+        assert view._issue_state(first) == "stale"
+    finally:
+        view.close()
+
+
 def test_status_queries_stay_fast_with_many_issues_and_decisions(qapp) -> None:
     """1,024 issues x 128 decisions: one full rebuild of the issue list and one
     keystroke each stay well inside an interactive budget (it was seconds)."""
@@ -1438,7 +1479,7 @@ def test_status_queries_stay_fast_with_many_issues_and_decisions(qapp) -> None:
     view.low_toggle.setChecked(True)
     view.hide_handled = False
     started = time.perf_counter()
-    view._issue_rows = []  # force a full rebuild
+    view.semantic_list.clear()  # force a full rebuild
     view._refresh_semantic()
     view._update_controls()
     rebuild = time.perf_counter() - started

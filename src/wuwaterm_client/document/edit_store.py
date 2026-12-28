@@ -444,15 +444,32 @@ class DocumentEditStore:
         self.ownership, self._typing, self._composition = updated, None, None
         return True
 
-    def _commit_edit(
+    def apply_edit(
         self,
-        before: dict[str, Any],
-        merged: dict[str, Any],
-        edits: list[tuple[Any, ...]] | None,
-        exempt: sessions.LiveIssue | None,
+        value: dict[str, Any] | None,
         *,
+        view_state: dict[str, Any] | None = None,
+        edits: list[tuple[Any, ...]] | None = None,
+        exempt: sessions.LiveIssue | None = None,
         landing: Document | None = None,
+        join: int | None = None,
     ) -> EditOutcome:
+        before = self.draft_snapshot()
+        merged = before if value is None else merge_draft(before, value)
+        if landing is not None and (landing.source, landing.target) != (merged["source"], merged["target"]):
+            return EditOutcome()
+        same_text = merged == before
+        if same_text and (landing is None or landing is self.ownership):
+            return EditOutcome()
+        self._typing = None
+        self._composition = None
+        # Consecutive checked segments form one undo step until a person edits.
+        if join is None or join != self.history.top_serial():
+            self._record_step(before, view_state)
+        if same_text and landing is not None:
+            self.ownership = landing
+            self.document_revision += 1
+            return EditOutcome(committed=True, review_inputs_changed=True)
         # Check editor ranges once, before committing. A native landing already
         # contains its edits. Never replay those on a second document.
         batches = {}
@@ -481,44 +498,19 @@ class DocumentEditStore:
         if before["direction"] != merged["direction"]:
             cleared = bool(self._on_direction_changed())
         elif batches:
-            parts = sr.parts_of(self.payload) if "segments" in self.payload else None
-            for side, changes in batches.items():
-                self._session.apply_edits(side, changes, exempt)
-                if parts is not None:
-                    parts = sr.apply_edits(parts, before[side], side, changes)
-            if parts is not None:
-                self.put_parts(parts)
+            self._shift_reviews(before, batches, exempt)
         self.ownership = updated
         changed = landing is not None or any(before[key] != merged[key] for key in REVIEW_KEYS)
         return EditOutcome(True, cleared, changed, batches if edits and len(edits) > 1 else None)
 
-    def apply_edit(
-        self,
-        value: dict[str, Any] | None,
-        *,
-        view_state: dict[str, Any] | None = None,
-        edits: list[tuple[Any, ...]] | None = None,
-        exempt: sessions.LiveIssue | None = None,
-        landing: Document | None = None,
-        join: int | None = None,
-    ) -> EditOutcome:
-        before = self.draft_snapshot()
-        merged = before if value is None else merge_draft(before, value)
-        if landing is not None and (landing.source, landing.target) != (merged["source"], merged["target"]):
-            return EditOutcome()
-        same_text = merged == before
-        if same_text and (landing is None or landing is self.ownership):
-            return EditOutcome()
-        self._typing = None
-        self._composition = None
-        # Consecutive checked segments form one undo step until a person edits.
-        if join is None or join != self.history.top_serial():
-            self._record_step(before, view_state)
-        if same_text and landing is not None:
-            self.ownership = landing
-            self.document_revision += 1
-            return EditOutcome(committed=True, review_inputs_changed=True)
-        return self._commit_edit(before, merged, edits, exempt, landing=landing)
+    def _shift_reviews(self, before, batches, exempt) -> None:
+        parts = sr.parts_of(self.payload) if "segments" in self.payload else None
+        for side, changes in batches.items():
+            self._session.apply_edits(side, changes, exempt)
+            if parts is not None:
+                parts = sr.apply_edits(parts, before[side], side, changes)
+        if parts is not None:
+            self.put_parts(parts)
 
     def edit_text(
         self,
@@ -549,14 +541,13 @@ class DocumentEditStore:
         ):
             return EditOutcome()
         held = self.ownership
-        before = self.draft_snapshot()
         splice = edit
         if edit is not None and not (pasted or transfer):
             splice = narrow_splice(current, text, *edit)
         if splice is None:
             splice = compute_minimal_splice(current, text) or (0, 0, 0)
         start, old_end, new_length = splice
-        value = {**before, side: text}
+        texts = (text, self.payload["target"]) if side == "source" else (self.payload["source"], text)
         delta = max(old_end - start, new_length)
         line_break = "\n" in current[start:old_end] or "\n" in text[start:start + new_length]
         now = self.clock()
@@ -574,7 +565,7 @@ class DocumentEditStore:
             and self.history.top_serial() == typing[2]
         )
         if open_ is None and not can_join:
-            serial = self._record_step(before, view_state)
+            serial = self._record_step(self.draft_snapshot(), view_state)
         else:
             serial = typing[2] if typing is not None else 0
             self.history.drop_redo()
@@ -593,15 +584,22 @@ class DocumentEditStore:
             else:
                 first, base_end, length = final
                 landing = edit_ownership(owned, side, first, base_end, text[first:first + length],
-                                         texts=(value["source"], value["target"]))
+                                         texts=texts)
             self._composition = (side, owned, span) if composing else None
         else:
             # With a real selection the range, not the longest common prefix,
             # identifies a cut. Unlocated edits cannot choose among duplicates.
             a, b, n = splice
             update = dict(side=side, start=a, end=b, text=text[a:a+n], transfer=transfer, pasted=pasted, inferred=edit is None)
-            landing = edit_ownership(held, [update], texts=(value["source"], value["target"]))
-        return self._commit_edit(before, value, [(side, *splice)], exempt, landing=landing)
+            landing = edit_ownership(held, [update], texts=texts)
+        # Native edit and editor text are already authoritative. Only the
+        # start of an undo group needs a draft. Restoring every other field
+        # here also threw away the decision index on every keystroke.
+        self.payload[side] = text
+        self.document_revision += 1
+        self._shift_reviews({side: current}, {side: [splice]}, exempt)
+        self.ownership = landing
+        return EditOutcome(committed=True, review_inputs_changed=True)
 
     def end_composition(self) -> None:
         """The input method closed; what comes next is a new step."""
