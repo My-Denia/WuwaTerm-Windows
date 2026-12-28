@@ -2167,6 +2167,45 @@ def test_typing_on_both_sides_preserves_non_crossing_alignments(qapp) -> None:
         view.close()
 
 
+def test_reopening_find_respects_an_explicit_selection_and_never_steals_the_next_keystroke(qapp) -> None:
+    view = ManuscriptView(ApiClient(None))
+    try:
+        view.resize(1100, 800)
+        view.show()
+        original = "🌙 Echo first. Echo here. Echo again."
+        value = empty_workfile()
+        value.update(source="回音。", target=original, direction="en")
+        view._replace_document(value)
+        qapp.processEvents()
+        edit = view.target_edit
+        edit.setFocus()
+        QTest.keyClick(edit, Qt.Key.Key_H, Qt.KeyboardModifier.ControlModifier)
+        view.find_bar.find_query_edit.setText("Echo")
+        assert view.find_bar.current_match().start == original.index("Echo")
+        # Select left to right. The caret is after the word, not at its start.
+        edit.setFocus()
+        at = original.index("Echo here")
+        edit.set_raw_cursor_offset(at)
+        for _ in "Echo":
+            QTest.keyClick(edit, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier)
+        assert edit.raw_selection() == (at, at + 4)
+        QTest.keyClick(edit, Qt.Key.Key_H, Qt.KeyboardModifier.ControlModifier)
+        view.find_bar.find_replace_edit.setText("Sound")
+        view.find_bar.find_replace_one_button.click()
+        changed = original.replace("Echo here", "Sound here")
+        assert edit.raw_text() == changed
+        edit.setFocus()
+        edit.set_raw_cursor_offset(len(changed))
+        QTest.keyClicks(edit, " XYZ")
+        view._refresh_derived()
+        assert view._payload["target"] == changed + " XYZ"
+        assert edit.raw_selection() is None
+        assert edit.raw_cursor_offset() == len(changed) + 4
+        assert not view.find_bar.find_replace_one_button.isEnabled()
+    finally:
+        view.close()
+
+
 def test_find_and_replace_bar_shortcuts_navigation_scoped_replace_and_undo(qapp) -> None:
     from wuwaterm_client import strings
 
@@ -2212,7 +2251,7 @@ def test_find_and_replace_bar_shortcuts_navigation_scoped_replace_and_undo(qapp)
 
         # Scoped segment replace replaces only segment #2's occurrences (after moving caret to segment 2)
         view.target_edit.set_raw_cursor_offset(view._payload["target"].index("Para 2"))
-        view.find_bar.refresh_matches(preserve_current=False)
+        view.find_bar.refresh_matches()
         view.find_bar.find_replace_segment_button.click()
         qapp.processEvents()
         assert view._payload["target"] == "Para 1: 😀 Camellya.\n\nPara 2: Camellya and Camellya."
@@ -2260,7 +2299,7 @@ def test_find_and_replace_scoped_second_segment_keeps_segment_and_noop_replace_d
         view.find_bar.find_scope_check.setChecked(True)
         para2_offset = target.index("Para 2")
         view.target_edit.set_raw_cursor_offset(para2_offset)
-        view.find_bar.refresh_matches(preserve_current=False)
+        view.find_bar.refresh_matches()
         assert view.find_bar.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=3)
 
         # Identical replacement produces no edit, pushes no undo history, and does not claim undo.
@@ -2273,31 +2312,31 @@ def test_find_and_replace_scoped_second_segment_keeps_segment_and_noop_replace_d
 
         # Consecutive single replacements in segment #2 stay scoped to segment #2 without touching segment #1.
         view.target_edit.set_raw_cursor_offset(para2_offset)
-        view.find_bar.refresh_matches(preserve_current=False)
+        view.find_bar.refresh_matches()
         view.find_bar.find_replace_edit.setText("Camellya")
         view.find_bar.find_replace_one_button.click()
         qapp.processEvents()
         assert view._payload["target"] == seg1_prefix + f"Para 2: Camellya, Camelia, Camelia. {'x' * 1500}"
         assert view.find_bar.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=2)
-        assert [m.segment_index for m in view._search_controller.matches] == [1, 1]
+        assert len(view.find_bar.matches) == 2 and all(m.start > para2_offset for m in view.find_bar.matches)
 
         view.find_bar.find_replace_one_button.click()
         qapp.processEvents()
         assert view._payload["target"] == seg1_prefix + f"Para 2: Camellya, Camellya, Camelia. {'x' * 1500}"
         assert view.find_bar.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=1)
-        assert [m.segment_index for m in view._search_controller.matches] == [1]
+        assert len(view.find_bar.matches) == 1 and view.find_bar.matches[0].start > para2_offset
 
         # Scoped segment replace finishes only segment #2's last match, leaving segment #1 untouched.
         view.find_bar.find_replace_segment_button.click()
         qapp.processEvents()
         assert view._payload["target"] == seg1_prefix + f"Para 2: Camellya, Camellya, Camellya. {'x' * 1500}"
-        assert view._search_controller.matches == ()
+        assert view.find_bar.matches == []
         assert not view.find_bar.find_replace_segment_button.isEnabled()
 
         # Undo restores match in segment #2 without jumping scope back to segment #1.
         view._undo_replace()
         assert view._payload["target"] == seg1_prefix + f"Para 2: Camellya, Camellya, Camelia. {'x' * 1500}"
-        assert [m.segment_index for m in view._search_controller.matches] == [1]
+        assert len(view.find_bar.matches) == 1 and view.find_bar.matches[0].start > para2_offset
     finally:
         view.close()
 
@@ -3274,13 +3313,13 @@ def test_unify_find_replace_and_direction_toggle_preserve_protection_semantics(q
         view.find_bar.find_side_combo.setCurrentIndex(view.find_bar.find_side_combo.findData("target"))
         view.find_bar.find_query_edit.setText("Third")
         view.find_bar.find_replace_edit.setText("3rd")
-        view.find_bar.refresh_matches(preserve_current=False)
+        view.find_bar.refresh_matches()
         view.find_bar.replace_current()
         assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {1, 2}
 
         view.find_bar.find_query_edit.setText("HAND")
         view.find_bar.find_replace_edit.setText("EDITED")
-        view.find_bar.refresh_matches(preserve_current=False)
+        view.find_bar.refresh_matches()
         view.find_bar.replace_current()
         assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {1, 2}
 

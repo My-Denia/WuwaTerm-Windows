@@ -57,7 +57,6 @@ from ..manuscript import (
 )
 from ..recovery import (LEGACY_DRAFT_NAME, DraftOffer, DraftWriter, RecoveryState, claim_draft,
                         offer_draft, remove_draft, save_recovery)
-from ..search_replace import SearchReplaceController
 from ..segmentation import (
     SEGMENT_LIMIT, STATUS_NEEDS_MANUAL_SPLIT, STATUS_READY, STATUS_UNPAIRED_TARGET, STATUS_UNTRANSLATED,
     _core, _paragraph_ranges,
@@ -322,7 +321,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._covered_count = 0
         self._open_issues: Counter[str] = Counter()
         self._handled_count = 0
-        self._search_controller = SearchReplaceController()
         # Ephemeral in-memory prompt references (never written to manuscript files).
         self._document_prompt_ref: knowledge.PromptReferenceRecord | None = None
         self._segment_prompt_refs: dict[str, knowledge.PromptReferenceRecord] = {}
@@ -1341,6 +1339,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _refresh_derived(self) -> None:
         self._derived_timer.stop()  # this is that refresh, however it was reached
+        self.find_bar.refresh_pending()
         # The editor and the status bar already have their own document
         # positions. Only a visible list or an existing check needs review
         # windows. Creating blank records here makes every future key move them.
@@ -2739,7 +2738,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.inspect_button.setEnabled(not composing)
         self.promote_term_button.setEnabled(not composing)
         self.promote_editor_button.setEnabled(not composing)
-        if hasattr(self, "find_bar") and self.find_bar.isVisible() and not self.find_bar.suppress_refresh:
+        if self.find_bar.isVisible():
             self.find_bar.update_controls()
         self._update_replacement()
         self.undo_button.setEnabled(self._controller.edits.can_undo() and not composing)
@@ -2891,10 +2890,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self._conflict_mode:
             self._refresh_conflicts()
         self._render_structure(text_changed=True)
+        self.find_bar.invalidate()
         self._derived_timer.start()
         self._update_controls()
-        if hasattr(self, "find_bar") and self.find_bar.isVisible() and not self.find_bar.suppress_refresh:
-            self.find_bar.refresh_matches(preserve_current=True)
         # The status bar's counts follow on the next pause, not every keystroke.
         self._caret_timer.start()
         if self.tm_panel.summary:
@@ -3500,17 +3498,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                    else self._controller.redo(view_state=self._editor_state()))
         if outcome is None:
             return
-        self.find_bar.suppress_refresh = True
-        try:
-            self._finish(outcome.edit, editors=True)
-            self.status_label.setText(strings.MANUSCRIPT_UNDONE if undo else strings.MANUSCRIPT_REDONE)
-            self._update_controls()
-            if outcome.entry.view is not None:
-                self._restore_editor_state(outcome.entry.view)
-        finally:
-            self.find_bar.suppress_refresh = False
-        if hasattr(self, "find_bar") and self.find_bar.isVisible():
-            self.find_bar.refresh_matches(preserve_current=True)
+        self._finish(outcome.edit, editors=True)
+        self.status_label.setText(strings.MANUSCRIPT_UNDONE if undo else strings.MANUSCRIPT_REDONE)
+        if outcome.entry.view is not None:
+            self._restore_editor_state(outcome.entry.view)
+        self.find_bar.refresh_pending()
 
     def _show_payload(self, *, keep_view: bool, changes=None) -> None:
         value = self._payload
@@ -4829,7 +4821,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         source_selected = self.source_edit.selected_raw_text().strip()
         target_selected = self.target_edit.selected_raw_text().strip()
         if not source_selected and not target_selected:
-            match = self._search_controller.current_match()
+            match = self.find_bar.current_match()
             if match is not None:
                 if match.side == "source":
                     source_selected = match.text.strip()
@@ -5221,10 +5213,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.handled_toggle.blockSignals(True)
         self.handled_toggle.setChecked(False)
         self.handled_toggle.blockSignals(False)
-        if hasattr(self, "find_bar") and self.find_bar.isVisible():
-            self.find_bar.close_bar(restore_focus=False)
-        else:
-            self._search_controller.clear()
+        self.find_bar.close_bar(restore_focus=False)
         self._refresh_conflicts()
         self._lookup_official_matches = ()
         self._reset_collisions()
@@ -5307,14 +5296,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _build_find_bar(self) -> None:
         self.find_bar = FindReplaceBar(
             self,
-            search_controller=self._search_controller,
-            get_payload=lambda: self._payload,
-            get_editor=lambda side: self.target_edit if side == "target" else self.source_edit,
+            get_editor=self._editor,
             get_last_side=lambda: self._last_side,
-            get_segment_context=self._find_segment_context,
-            get_caret_offset=lambda side: (
-                self.target_edit if side == "target" else self.source_edit
-            ).raw_cursor_offset(),
+            segment=self._find_segment,
             is_composing=lambda: self.source_edit._ime_active or self.target_edit._ime_active,
             is_input_ready=self._input_ready,
             suspend_scroll_sync=self.scroll_sync.suspended,
@@ -5322,16 +5306,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             apply_edit=self._apply_edit,
         )
 
-    def _find_segment_context(self, side: str, *, offset: int | None = None) -> tuple[list[tuple[int, int]], int | None]:
+    def _find_segment(self, side: str, offset: int) -> tuple[int, int] | None:
         pairs = self._controller.edits.current_pairs()
-        ranges = [
-            (pair.target.core_start, pair.target.core_end) if side == "target" else (pair.source.core_start, pair.source.core_end)
-            for pair in pairs
-        ]
-        editor = self.target_edit if side == "target" else self.source_edit
-        caret = editor.raw_cursor_offset() if offset is None else offset
-        seg_idx = self._pair_index_at(pairs, side, caret)
-        return ranges, seg_idx
+        if not pairs:
+            return None
+        region = getattr(pairs[self._pair_index_at(pairs, side, offset)], side)
+        return region.core_start, region.core_end
 
     # -- file continuity: import, clipboard, work position -------------------
     def _guard_text_inputs(self) -> None:
@@ -5356,10 +5336,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 self.find_bar.close_bar()
                 return True
             if watched is self.find_bar.find_query_edit and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-                    self.find_bar.find_prev()
-                else:
-                    self.find_bar.find_next()
+                self.find_bar.step(not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
                 return True
         if watched in (self.source_edit, self.target_edit):
             return super().eventFilter(watched, event)

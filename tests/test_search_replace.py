@@ -7,11 +7,9 @@ from wuwaterm_client.document_controller import DocumentRunController
 from wuwaterm_client.manuscript import empty_workfile
 from wuwaterm_client.search_replace import (
     SearchMatch,
-    SearchReplaceController,
     find_matches,
     next_match_index,
-    replace_in_segment,
-    replace_match,
+    replace_matches,
 )
 
 
@@ -61,10 +59,10 @@ def test_astral_unicode_scalar_offsets_and_replace() -> None:
         (2, 9, "Camelia"),
         (16, 23, "Camelia"),
     ]
-    result = replace_match(text, matches[1], "Camellya")
+    result = replace_matches(text, matches[1:], "Camellya")
+    assert result is not None
     assert result.text == "😀 Camelia and 🚀 Camellya end"
-    assert result.edit == ("target", 16, 23, len("Camellya"))
-    assert result.replaced_count == 1
+    assert result.edits == [("target", 16, 23, len("Camellya"))]
     assert result.new_cursor_offset == 16 + len("Camellya")
 
 
@@ -78,16 +76,13 @@ def test_next_and_prev_navigation_wraps_and_respects_cursor() -> None:
     assert next_match_index(matches, cursor_offset=10, forward=False) == 1
     assert next_match_index(matches, cursor_offset=0, forward=False) == 2
 
-    ctrl = SearchReplaceController()
-    ctrl.query = "one"
-    ctrl.side = "target"
-    ctrl.refresh(text, cursor_offset=0)
-    assert ctrl.current_index == 0
-    assert ctrl.step(forward=True).start == 8
-    assert ctrl.step(forward=True).start == 18
-    assert ctrl.step(forward=True).start == 0
-    assert ctrl.step(forward=False).start == 18
-    assert ctrl.step(forward=False).start == 8
+
+def test_explicit_selection_breaks_an_overlap_and_unchanged_matches_are_not_edits() -> None:
+    matches = find_matches("aaaa aa AA", "aa", selected_start=1)
+    assert [match.start for match in matches] == [1, 5, 8]
+    result = replace_matches("aaaa aa AA", matches, "aa")
+    assert result and result.edits == [("target", 8, 10, 2)]
+    assert replace_matches(result.text, find_matches(result.text, "aa"), "aa") is None
 
 
 def test_scoped_segment_search_and_replace_never_touches_other_segments() -> None:
@@ -101,23 +96,16 @@ def test_scoped_segment_search_and_replace_never_touches_other_segments() -> Non
         (len(seg0) + 2 + len(seg1) + 2, len(text)),
     ]
 
-    ctrl = SearchReplaceController()
-    ctrl.query = "camelia"
-    ctrl.side = "target"
-    ctrl.scope = "segment"
-    matches = ctrl.refresh(text, segment_ranges=ranges, scope_segment=1)
+    matches = find_matches(text, "camelia", scope=ranges[1])
     assert len(matches) == 2
-    assert all(m.segment_index == 1 for m in matches)
-
-    scoped = ctrl.replace_scoped_segment(text, ranges[1], segment_index=1, replacement="Camellya")
-    assert scoped is not None
-    assert scoped.replaced_count == 2
+    scoped = replace_matches(text, matches, "Camellya")
+    assert scoped is not None and len(scoped.edits) == 2
     assert scoped.text == f"{seg0}\n\nCamellya smiled and Camellya waved.\n\n{seg2}"
     # Only segment 1 changed; segment 0 and segment 2 homographs remain untouched.
     assert scoped.text.startswith(seg0)
     assert scoped.text.endswith(seg2)
-    assert scoped.edit[0] == "target"
-    assert ranges[1][0] <= scoped.edit[1] <= scoped.edit[2] <= ranges[1][1]
+    assert all(side == "target" and ranges[1][0] <= start < end <= ranges[1][1]
+               for side, start, end, _ in scoped.edits)
 
 
 def test_single_replace_and_scoped_replace_preserve_edit_history_and_alignments() -> None:
@@ -142,20 +130,12 @@ def test_single_replace_and_scoped_replace_preserve_edit_history_and_alignments(
     controller.edits.open_document(doc)
     ids = [u["id"] for u in controller.edits.ownership.query("memory")]
 
-    ctrl = SearchReplaceController()
-    ctrl.query = "Camelia"
-    ctrl.side = "target"
-    matches = ctrl.refresh(
-        controller.edits.payload["target"],
-        segment_ranges=[(0, seg0_t_end), (seg1_t_start, len(target))],
-    )
+    matches = find_matches(target, "Camelia")
     assert len(matches) == 3
 
-    # Single-occurrence replace on match 0 only
-    res1 = replace_match(controller.edits.payload["target"], matches[0], "Camellya")
-    draft1 = controller.edits.draft_snapshot()
-    draft1["target"] = res1.text
-    outcome1 = controller.edits.apply_edit(draft1, edits=[res1.edit])
+    res1 = replace_matches(target, matches[:1], "Camellya")
+    assert res1
+    outcome1 = controller.edits.apply_edit({"target": res1.text}, edits=res1.edits)
     assert outcome1.committed
     assert [u["id"] for u in controller.edits.ownership.query("memory") if u["trusted"]] == ids
     assert controller.edits.payload["target"].startswith("Camellya at tower.")
@@ -164,18 +144,10 @@ def test_single_replace_and_scoped_replace_preserve_edit_history_and_alignments(
 
     # Scoped segment replace on segment 1 only
     seg1_range = tuple(controller.edits.ownership.query("memory")[1]["target"])
-    res2 = replace_in_segment(
-        controller.edits.payload["target"],
-        "Camelia",
-        "Camellya",
-        side="target",
-        segment_range=seg1_range,
-        segment_index=1,
-    )
-    assert res2 is not None and res2.replaced_count == 2
-    draft2 = controller.edits.draft_snapshot()
-    draft2["target"] = res2.text
-    outcome2 = controller.edits.apply_edit(draft2, edits=list(res2.edits))
+    current = controller.edits.payload["target"]
+    res2 = replace_matches(current, find_matches(current, "Camelia", scope=seg1_range), "Camellya")
+    assert res2 and len(res2.edits) == 2
+    outcome2 = controller.edits.apply_edit({"target": res2.text}, edits=res2.edits)
     assert outcome2.committed
     assert [u["id"] for u in controller.edits.ownership.query("memory") if u["trusted"]] == ids
     assert controller.edits.payload["target"] == "Camellya at tower.\n\nCamellya walked. Camellya stopped."
@@ -195,4 +167,4 @@ def test_single_replace_and_scoped_replace_preserve_edit_history_and_alignments(
 def test_replace_match_rejects_stale_span() -> None:
     stale = SearchMatch(side="target", start=0, end=3, text="xyz")
     with pytest.raises(ValueError, match="stale"):
-        replace_match("abc", stale, "def")
+        replace_matches("abc", [stale], "def")
