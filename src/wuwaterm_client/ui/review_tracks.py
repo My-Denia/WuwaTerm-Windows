@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection
 from dataclasses import replace
 
-from PySide6.QtCore import QEvent, QSize, Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -72,36 +72,6 @@ class _ElidingButton(QPushButton):
             return
         option.text = elided
         QStylePainter(self).drawControl(QStyle.ControlElement.CE_PushButton, option)
-
-
-class _ElidedDocumentLabel(QLabel):
-    """Keep long filenames inside the command bar and available to readers."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._full_text = ""
-
-    def set_full_text(self, text: str) -> None:
-        self._full_text = text
-        self.setToolTip(text)
-        self.setAccessibleName(text)
-        self._update_elision()
-
-    def _update_elision(self) -> None:
-        self.setText(
-            self.fontMetrics().elidedText(
-                self._full_text, Qt.TextElideMode.ElideMiddle, max(0, self.contentsRect().width())
-            )
-        )
-
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        self._update_elision()
-
-    def changeEvent(self, event) -> None:  # noqa: N802
-        super().changeEvent(event)
-        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange) and hasattr(self, "_full_text"):
-            self._update_elision()
 
 
 class LayersCardWidget(QFrame):
