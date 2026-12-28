@@ -16,6 +16,7 @@ from wuwaterm_client.config import ClientConfig, config_path
 from wuwaterm_client.manuscript import empty_workfile, save_workfile, serialize_workfile
 from wuwaterm_client.ui.main_window import MainWindow
 from wuwaterm_client.ui.manuscript_view import MAX_IMPORT_BYTES, ManuscriptView
+from wuwaterm_client.ui.review_models import ReviewRow
 
 
 @pytest.fixture(scope="module")
@@ -340,8 +341,7 @@ def test_pending_issue_is_selected_only_if_the_owner_has_not_chosen(qapp) -> Non
 
     view = _view()
     first, second = Issue("a" * 32, 0), Issue("b" * 32, 1)
-    view._issue_rows = [first, second]
-    view.semantic_list.addItems(["one", "two"])
+    view.semantic_list.set_rows([ReviewRow(text="one", row_id=first), ReviewRow(text="two", row_id=second)])
     anchor = view._issue_anchor(second)
     view.restore_work_position({"selected_issue_id": anchor})
     view._select_pending_issue()
@@ -361,9 +361,9 @@ def test_a_stored_issue_is_not_restored_into_other_texts_or_by_fingerprint_alone
             self.target_span = {"start": start, "end": start + 1}
 
     view = _view()
-    view._issue_rows = [Issue(0), Issue(1)]
-    view.semantic_list.addItems(["one", "two"])
-    for stored in ("b" * 32, "0" * 16 + "|" + view._occurrence(view._issue_rows[1])):
+    second = Issue(1)
+    view.semantic_list.set_rows([ReviewRow(text="one", row_id=Issue(0)), ReviewRow(text="two", row_id=second)])
+    for stored in ("b" * 32, "0" * 16 + "|" + view._occurrence(second)):
         view._pending_issue_id = stored
         view._select_pending_issue()
         assert view.semantic_list.currentRow() == -1 and view._pending_issue_id is None

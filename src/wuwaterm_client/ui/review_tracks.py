@@ -1781,7 +1781,7 @@ class SubtitleQaCard(QFrame):
         self.findings_list.setMinimumHeight(52)
         self.findings_list.setAccessibleName(strings.SUBTITLE_QA_TITLE)
         self.findings_list.currentRowChanged.connect(lambda _row: self._jump_current())
-        self.findings_list.itemClicked.connect(lambda _item: self._jump_current())
+        self.findings_list.clicked.connect(self._jump_current)
         self.findings_list.hide()
         layout.addWidget(self.findings_list)
 

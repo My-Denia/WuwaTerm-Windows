@@ -974,20 +974,20 @@ def test_current_report_survives_preedit_cancel_with_correct_locations(qapp, sid
         request_id = view.request_id_label.text()
         generation = view._controller.reviews.generation
         report_label = view.report_label.text()
-        items = [view.findings.item(i).text() for i in range(view.findings.count())]
+        items = [view.findings.model().index(i, 0).data() for i in range(view.findings.count())]
         assert view.replace_button.isEnabled() and view.undo_button.isEnabled() and view.redo_button.isEnabled()
         for widget in (editor, reference):
             QCoreApplication.sendEvent(widget, QInputMethodEvent("ni", []))
         assert view._review_state == "current" and view._report == response
         assert view._payload == before and view._controller.reviews.generation == generation
         assert view.request_id_label.text() == request_id and view.report_label.text() == report_label
-        assert [view.findings.item(i).text() for i in range(view.findings.count())] == items
+        assert [view.findings.model().index(i, 0).data() for i in range(view.findings.count())] == items
         assert not view.findings.isEnabled() and not view.replace_button.isEnabled()
         assert not view.review_button.isEnabled() and not view.undo_button.isEnabled() and not view.redo_button.isEnabled()
         assert highlight(editor) == []
         assert highlight(other) == original_highlights[1 if side == "source" else 0]
         QTest.mouseClick(view.findings.viewport(), Qt.MouseButton.LeftButton,
-                         pos=view.findings.visualItemRect(view.findings.item(1)).center())
+                         pos=view.findings.visualRect(view.findings.model().index(1, 0)).center())
         assert view.findings.currentRow() == 0 and editor._ime_active
 
         for widget in (editor, reference):
@@ -1138,8 +1138,8 @@ def test_conflicting_imported_choices_require_explicit_undoable_removal(qapp, tm
     assert view.save_document() is False
     assert "无法保存" in view.status_label.text() and path.read_bytes() == before_bytes
     assert view.conflict_list.count() == 2
-    assert "不是术语" in view.conflict_list.item(0).text()
-    assert "原文" in view.conflict_list.item(1).text()
+    assert "不是术语" in view.conflict_list.model().index(0, 0).data()
+    assert "原文" in view.conflict_list.model().index(1, 0).data()
     view.conflict_list.setCurrentRow(1)
     view.remove_choice_button.click()
     assert view._payload["choices"] == [first] and view._payload["history"] == value["history"]
@@ -1415,8 +1415,8 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             view._show_track(TRACK_SEGMENTS)
             assert view._review_state == "none"
             assert view._progress()[:2] == (0, 1)
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["pending"] in view.segment_list.item(0).text()
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["reviewed"] not in view.segment_list.item(0).text()
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["pending"] in view.segment_list.model().index(0, 0).data()
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["reviewed"] not in view.segment_list.model().index(0, 0).data()
 
             # 2) "current": reviewed ("已审"), progress 1/1
             view._start_review()
@@ -1425,7 +1425,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             view._refresh_segments()
             assert view._review_state == "current"
             assert view._progress()[:2] == (1, 1)
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["reviewed"] in view.segment_list.item(0).text()
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["reviewed"] in view.segment_list.model().index(0, 0).data()
 
             # Save with history so we can test "history" state on reopen
             saved_file = tmp_path / "short_history.json"
@@ -1440,7 +1440,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             view._refresh_segments()
             assert view._review_state == "stale"
             assert view._progress()[:2] == (0, 1)
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["stale"] in view.segment_list.item(0).text()
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["stale"] in view.segment_list.model().index(0, 0).data()
 
             # 4) "history" (reopened file with saved history report, unverified in session): pending ("待审"), 0/1
             view._controller.edits.mark_saved()
@@ -1449,7 +1449,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             view._refresh_segments()
             assert view._review_state == "history"
             assert view._progress()[:2] == (0, 1)
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["pending"] in view.segment_list.item(0).text()
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["pending"] in view.segment_list.model().index(0, 0).data()
 
             # 5) "error" (failed review request): failed ("未完成"), progress 0/1
             fail_next = True
@@ -1459,7 +1459,7 @@ def test_my365_short_manuscript_segment_status_and_progress_across_review_states
             view._refresh_segments()
             assert view._review_state == "error"
             assert view._progress()[:2] == (0, 1)
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["failed"] in view.segment_list.item(0).text()
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["failed"] in view.segment_list.model().index(0, 0).data()
         finally:
             await client.aclose()
 
@@ -1571,7 +1571,7 @@ def test_long_manuscript_term_groups_filters_reasons_choice_and_single_occurrenc
             # Grouped view is default in long mode!
             assert view.term_view_combo.currentData() == "grouped"
             assert view.findings.isVisible()
-            rows_text = [view.findings.item(r).text() for r in range(view.findings.count())]
+            rows_text = [view.findings.model().index(r, 0).data() for r in range(view.findings.count())]
             assert len(rows_text) == 4
             assert any("红椿蕊" in t for t in rows_text)
             assert any("香椿" in t and "普通词义" in t for t in rows_text)
@@ -1592,7 +1592,7 @@ def test_long_manuscript_term_groups_filters_reasons_choice_and_single_occurrenc
             qapp.processEvents()
             camelia_row = next(
                 r for r in range(view.findings.count())
-                if "#2" in view.findings.item(r).text() and "Camelia" in view.findings.item(r).text()
+                if "#2" in view.findings.model().index(r, 0).data() and "Camelia" in view.findings.model().index(r, 0).data()
             )
             view.findings.setCurrentRow(camelia_row)
             qapp.processEvents()
@@ -1710,7 +1710,7 @@ def test_pending_filter_shows_an_inconsistent_group_that_holds_a_place_to_check(
 
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("pending"))
         qapp.processEvents()
-        rows = [view.findings.item(r).text() for r in range(view.findings.count())]
+        rows = [view.findings.model().index(r, 0).data() for r in range(view.findings.count())]
         assert rows, "the 待处理 filter must not be empty while a 待确认 place exists"
         assert strings.MANUSCRIPT_TERM_FILTER_EMPTY not in view.finding_title.text()
         assert len(rows) == 2 and "椿 · 2 处" in view.terms_note.text()
@@ -1765,7 +1765,7 @@ def test_replacing_one_occurrence_never_leaves_a_header_claiming_the_term_is_set
         assert strings.MANUSCRIPT_SEGMENTS_FINISHED.format(count=2) in view.semantic_progress.text()
 
         target_row = next(r for r in range(view.findings.count())
-                          if "#2" in view.findings.item(r).text())
+                          if "#2" in view.findings.model().index(r, 0).data())
         view.findings.setCurrentRow(target_row)
         qapp.processEvents()
         view.replacement_edit.setText("Calibrator")
@@ -1825,7 +1825,7 @@ def _one_place_term_handler(candidate: dict, *, verdict: str, matcher: dict,
 
 
 def _term_rows(view) -> tuple[list[str], list[str]]:
-    rows = [view.findings.item(r).text() for r in range(view.findings.count())]
+    rows = [view.findings.model().index(r, 0).data() for r in range(view.findings.count())]
     return [view.finding_title.toolTip()], rows
 
 
@@ -1908,7 +1908,7 @@ def test_a_reopened_saved_manuscript_shows_its_terms_as_pending_not_confirmed(qa
         view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
         qapp.processEvents()
         assert view.findings.isVisible()
-        row_text = view.findings.item(0).text()
+        row_text = view.findings.model().index(0, 0).data()
         assert "Camellya" in row_text and strings.MANUSCRIPT_TERM_SAVED_NOTE in row_text, row_text
         assert strings.MANUSCRIPT_VERDICT_VERIFIED not in row_text, row_text
         # The occurrence detail names the check, not 术语通过.
@@ -1921,7 +1921,7 @@ def test_a_reopened_saved_manuscript_shows_its_terms_as_pending_not_confirmed(qa
         headers, places = _term_rows(view)
         assert strings.MANUSCRIPT_TERM_GROUP_STATUS["confirmed"] in headers[0], headers[0]
         assert strings.MANUSCRIPT_TERM_SAVED_NOTE not in headers[0]
-        row_text = view.findings.item(0).text()
+        row_text = view.findings.model().index(0, 0).data()
         assert strings.MANUSCRIPT_VERDICT_VERIFIED in row_text and strings.MANUSCRIPT_TERM_SAVED_NOTE not in row_text
         assert view.finding_verdict.text() == strings.MANUSCRIPT_VERDICT_VERIFIED
 
@@ -1935,7 +1935,7 @@ def test_a_reopened_saved_manuscript_shows_its_terms_as_pending_not_confirmed(qa
         assert strings.MANUSCRIPT_TERM_SAVED_NOTE not in headers[0]
         assert strings.MANUSCRIPT_FINDING_RECHECK in places[0] and strings.MANUSCRIPT_VERDICT_VERIFIED in places[0], places[0]
         # The same place in order view carries 需重新检查 next to the saved verdict.
-        row_text = view.findings.item(0).text()
+        row_text = view.findings.model().index(0, 0).data()
         assert strings.MANUSCRIPT_FINDING_RECHECK in row_text, row_text
         assert strings.MANUSCRIPT_TERM_SAVED_NOTE not in row_text, row_text
     finally:
@@ -1995,7 +1995,7 @@ def test_a_saved_not_a_term_choice_is_recorded_but_never_confirmed_before_the_ch
 
         view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
         qapp.processEvents()
-        row_text = view.findings.item(0).text()
+        row_text = view.findings.model().index(0, 0).data()
         assert strings.MANUSCRIPT_TERM_SAVED_NOTE in row_text, row_text
         assert "未评估（已标记为非术语）" not in row_text, row_text
         assert "已记录选择" in row_text, row_text
@@ -2495,9 +2495,12 @@ def test_proxy_filtered_findings_decisions_and_actions_target_selected_finding(q
         # Switch to order view and temporarily enable proxy filtering so proxy row 0 maps to source row 1 (finding 1).
         view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
         qapp.processEvents()
-        row1 = view.findings.source_model.row_at(1)
-        assert row1 is not None
-        view.findings.update_row(1, replace(row1, filter_keys=frozenset({"all", "proxy_only_second"})))
+        def focus_second():
+            rows = list(view.findings.source_model)
+            rows[1] = replace(rows[1], filter_keys=frozenset({"all", "proxy_only_second"}))
+            view.findings.apply_rows(rows)
+
+        focus_second()
         view.findings.set_filter_key("proxy_only_second")
         assert view.findings.count() == 1
         assert view.findings.source_row_for_proxy(0) == 1
@@ -2542,9 +2545,7 @@ def test_proxy_filtered_findings_decisions_and_actions_target_selected_finding(q
         assert len(view._payload["segments"][1]["choices"]) == 1
 
         # Re-apply proxy filter (filtering out source row 0) to verify unchoose and replace also target finding 1.
-        row1_after = view.findings.source_model.row_at(1)
-        assert row1_after is not None
-        view.findings.update_row(1, replace(row1_after, filter_keys=frozenset({"all", "proxy_only_second"})))
+        focus_second()
         view.findings.set_filter_key(None)
         view.findings.set_filter_key("proxy_only_second")
         assert view.findings.count() == 1
@@ -2557,9 +2558,7 @@ def test_proxy_filtered_findings_decisions_and_actions_target_selected_finding(q
         assert len(view._payload["segments"][0]["choices"]) == 0
         assert len(view._payload["segments"][1]["choices"]) == 0
 
-        row1_replace = view.findings.source_model.row_at(1)
-        assert row1_replace is not None
-        view.findings.update_row(1, replace(row1_replace, filter_keys=frozenset({"all", "proxy_only_second"})))
+        focus_second()
         view.findings.set_filter_key(None)
         view.findings.set_filter_key("proxy_only_second")
         assert view.select_finding_index(1)

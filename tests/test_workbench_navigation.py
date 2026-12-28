@@ -420,22 +420,22 @@ def test_every_row_carries_one_of_the_five_states_and_a_saved_result_is_never_ve
     try:
         view._show_track(TRACK_SEGMENTS)
         assert view.segment_list.count() == 8
-        assert all(view.segment_list.item(i).data(review_states.STATE_ROLE) in review_states.STATES
+        assert all(view.segment_list.model().index(i, 0).data(review_states.STATE_ROLE) in review_states.STATES
                    for i in range(view.segment_list.count()))
         report = _term_report(SOURCE, TARGET, ["verified_constraint", "confirmed_conflict"])
         view._show_term_report(report, state="saved")
-        states = [view.findings.item(i).data(review_states.STATE_ROLE) for i in range(2)]
+        states = [view.findings.model().index(i, 0).data(review_states.STATE_ROLE) for i in range(2)]
         assert states == [review_states.STALE, review_states.STALE]
-        assert not view.findings.item(0).icon().isNull()
-        assert view.findings.item(0).toolTip().startswith(strings.REVIEW_STATE_STALE)
+        assert not view.findings.model().index(0, 0).data(Qt.ItemDataRole.DecorationRole).isNull()
+        assert view.findings.model().index(0, 0).data(Qt.ItemDataRole.ToolTipRole).startswith(strings.REVIEW_STATE_STALE)
         view.findings.setCurrentRow(0)
         assert view.finding_verdict.property("reviewState") == review_states.STALE
         view._show_term_report(report)
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
-        states = [view.findings.item(i).data(review_states.STATE_ROLE) for i in range(2)]
+        states = [view.findings.model().index(i, 0).data(review_states.STATE_ROLE) for i in range(2)]
         assert states == [review_states.CONFLICT, review_states.VERIFIED]
         view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
-        assert [view.findings.item(i).data(review_states.STATE_ROLE) for i in range(2)] == [review_states.VERIFIED, review_states.CONFLICT]
+        assert [view.findings.model().index(i, 0).data(review_states.STATE_ROLE) for i in range(2)] == [review_states.VERIFIED, review_states.CONFLICT]
     finally:
         view.close()
 
