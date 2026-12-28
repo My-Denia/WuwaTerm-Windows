@@ -427,10 +427,13 @@ class DocumentEditStore:
         if not self.replaceable_target(pair):
             return False
         row = pair.record
-        language = language_direction_of(direction)
-        if row["confirmed"] == language:
+        if row["confirmed"] == language_direction_of(direction):
             return False
-        updated = self.ownership.change("approve", ids=[row["id"]], direction=language)
+        return self.protect(row["id"], direction, view_state)
+
+    def protect(self, identity: str, direction: str, view_state) -> bool:
+        """A local approval does not by itself write an entry into translation memory."""
+        updated = self.ownership.change("approve", ids=[identity], direction=language_direction_of(direction))
         self._record_step(self.draft_snapshot(), view_state)
         # Approval changes the next correction's baseline, not the layout.
         if self.cached_pairs() is not None:
