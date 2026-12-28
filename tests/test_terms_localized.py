@@ -542,10 +542,9 @@ def test_dictionary_refresh_keeps_the_unavailable_card(qapp) -> None:
     assert view.empty_card.title_text != strings.EMPTY_TERMS_TITLE
 
 
-def test_localized_values_follow_zoom_and_detail_weight(qapp, preserve_theme, monkeypatch):
+def test_localized_values_follow_zoom_and_detail_weight(qapp, preserve_theme):
     from wuwaterm_client import theme
 
-    monkeypatch.setattr(theme, "_zoom", theme._zoom)
     theme.apply_theme(qapp, "light", zoom=100)
     view, _service = _view(lambda request: httpx.Response(200, json=_body("今汐", "zh", [_match()])))
     _select_mode(view, "zh")

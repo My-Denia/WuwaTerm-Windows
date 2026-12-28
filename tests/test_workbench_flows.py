@@ -58,7 +58,7 @@ def check():
     assert seen == []
     window.manuscript_view.source_edit.insertPlainText("local text")
     assert window.manuscript_view.source_edit.toPlainText() == "local text"
-    window.manuscript_view._saved_payload = window.manuscript_view._payload.copy()
+    window.manuscript_view._controller.edits.mark_saved()
     assert window.close()
 
 def fail_callback(exc_type, exc, tb):

@@ -91,16 +91,12 @@ class ReuseSummary:
     fresh: int
     stale: int
     unmatched: int
-    fillable: int
+    matches: tuple[tuple[tuple[int, int], None, str], ...]
     skipped: int = 0
 
     @property
-    def trusted(self) -> int:
-        return self.fresh
-
-    @property
-    def reference(self) -> int:
-        return self.stale
+    def fillable(self) -> int:
+        return len(self.matches)
 
 
 class TranslationMemoryPanel(QFrame):
@@ -268,9 +264,7 @@ class TranslationMemoryPanel(QFrame):
         workbench sets it again after a refresh when it still applies.
         """
         self._matches = []
-        self._summary = None
-        self.reuse_label.hide()
-        self.fill_button.hide()
+        self.clear_reuse()
         self._clear_hits()
         memory = self._memory
         if memory is None:
@@ -352,9 +346,9 @@ class TranslationMemoryPanel(QFrame):
             lines.append(strings.TM_PANEL_CHECK_SKIPPED.format(n=summary.skipped, max=MAX_SOURCE))
         self.reuse_label.setText("\n".join(lines))
         self.reuse_label.show()
+        self.fill_button.setVisible(bool(summary.fillable))
         if summary.fillable:
             self.fill_button.setText(strings.TM_PANEL_CHECK_FILL.format(n=summary.fillable))
-            self.fill_button.show()
 
     def clear_reuse(self) -> None:
         self._summary = None

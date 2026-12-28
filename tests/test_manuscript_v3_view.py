@@ -116,8 +116,7 @@ def make_view(core: Core, source: str = SOURCE, target: str = TARGET) -> Manuscr
                                     _test_transport=httpx.MockTransport(core)))
     value = {"format": "wuwaterm-manuscript-v1", "source": source, "target": target, "direction": "en",
              "alignments": None, "choices": [], "history": []}
-    view._set_payload(value)
-    view._saved_payload = view._payload.copy()
+    view._replace_document(value)
     view._update_controls()
     return view
 
@@ -348,15 +347,14 @@ def test_leaving_long_mode_moves_choices_to_history_and_the_file_keeps_them(qapp
     asyncio.run(scenario())
 
 
-def test_automatic_alignment_says_how_many_segment_results_are_checked_again(qapp) -> None:
+def test_new_links_invalidate_affected_check_results(qapp) -> None:
     async def scenario():
         core = Core()
         view = make_view(core)
         view._payload["alignments"] = []
         await review(view)
-        view._use_auto_alignment()
+        assert view._controller.edits.record_alignment(view._controller.edits.ownership, "confirm")
         view._refresh_derived()
-        assert view.status_label.text() == strings.MANUSCRIPT_AUTO_ALIGN_RECHECK.format(count=3)
         assert statuses(view) == ["stale"] * 3
     asyncio.run(scenario())
 
@@ -508,11 +506,11 @@ def test_a_report_export_sends_nothing_changes_nothing_and_is_not_a_manuscript(q
         choose(view, 1, 0)  # 甲术 in segment 2: the official pair; the segment awaits its re-check
         view._path = tmp_path / "work.json"
         assert view.save_document()
-        sent, saved = len(core.requests), view._saved_payload
+        sent, saved = len(core.requests), view._controller.edits.saved_payload
         report = tmp_path / "report.md"
         text = exported(view, report, monkeypatch)
         assert MD["currencyStale"] in text
-        assert len(core.requests) == sent and view._saved_payload is saved and not view.document_dirty
+        assert len(core.requests) == sent and view._controller.edits.saved_payload is saved and not view.document_dirty
         assert view.document_path == tmp_path / "work.json"
         assert '## ' + MD["segmentTermsHeading"].format(n=3) in text and "### 第 1 段\n" in text
         assert "### 第 2 段 · " + MD["segmentTermsStale"] in text

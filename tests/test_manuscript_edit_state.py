@@ -92,7 +92,7 @@ def test_real_edit_history_restores_utf16_selection_focus_and_scroll(qapp, side,
     try:
         value = empty_workfile()
         value.update(source=raw, target=raw, direction="en")
-        view._set_payload(value)
+        view._replace_document(value)
         view.resize(1000, 520)
         view.show()
         qapp.processEvents()
@@ -171,7 +171,7 @@ def test_incremental_char_counts_match_full_recompute(qapp):
     try:
         wf = empty_workfile()
         wf.update(source="甲乙 丙\n\n丁戊", target="ab cd\n\nef", direction="en")
-        view._set_payload(wf)
+        view._replace_document(wf)
         view.show()
         assert view._char_counts() == (5, 6)
         cursor = view.source_edit.textCursor()

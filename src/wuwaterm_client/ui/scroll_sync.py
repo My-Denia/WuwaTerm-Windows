@@ -26,6 +26,7 @@ from __future__ import annotations
 import bisect
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from operator import itemgetter
 
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QPlainTextEdit
@@ -38,32 +39,51 @@ def monotonic_anchors(anchors: Anchors | None) -> list[tuple[int, int]] | None:
     go down, or the mapping between them is not a function."""
     if not anchors:
         return None
-    points = sorted(set((int(a), int(b)) for a, b in anchors))
-    for (a0, b0), (a1, b1) in zip(points, points[1:]):
-        if a1 < a0 or b1 < b0:
-            return None
+    points = []
+    for point in anchors:
+        if points:
+            if point == points[-1]:
+                continue
+            if any(a > b for a, b in zip(points[-1], point)):
+                return None
+        points.append(point)
     return points
 
 
-def map_offset(anchors: list[tuple[int, int]], offset: int, *, forward: bool) -> int:
+def map_offset(anchors: list[tuple[int, int]], offset: int, *, forward: bool, editors=None) -> int:
     """The offset on the other side that corresponds to ``offset``.
 
     ``forward`` maps source offsets to target offsets; otherwise the reverse.
     Between two anchors the position is interpolated linearly; outside them it
     is the nearest anchor (the anchors end with the two texts' ends).
     """
-    origin = [a if forward else b for a, b in anchors]
-    other = [b if forward else a for a, b in anchors]
-    index = bisect.bisect_right(origin, offset) - 1
-    if index < 0:
-        return other[0]
-    if index >= len(origin) - 1:
-        return other[-1]
-    span = origin[index + 1] - origin[index]
-    if span <= 0:
-        return other[index]
-    fraction = (offset - origin[index]) / span
-    return round(other[index] + fraction * (other[index + 1] - other[index]))
+    x, y = (0, 1) if forward else (1, 0)
+    i = bisect.bisect_right(anchors, offset, key=itemgetter(x)) - 1
+    if i < 0 or i == len(anchors) - 1:
+        return anchors[max(0, i)][y]
+    a, b = anchors[i][x], anchors[i + 1][x]
+    c, d = anchors[i][y], anchors[i + 1][y]
+    if editors and a < offset and c < d:
+        # A long model answer can cover many paragraphs. Qt already indexes
+        # visible blocks. Use their relative position only for scrolling.
+        origin, follower = editors
+
+        def block(editor, at):
+            return editor.document().findBlock(editor.position_of_raw_offset(at)).blockNumber()
+
+        first = block(origin, a)
+        lines = block(origin, b) - first
+        if lines and lines == block(follower, d) - block(follower, c):
+            delta = block(origin, offset) - first
+
+            def bounds(editor, n, start, end):
+                line = editor.document().findBlockByNumber(n)
+                return (max(start, editor.raw_offset_at_position(line.position())),
+                        min(end, editor.raw_offset_at_position(line.position() + line.length() - 1)))
+
+            a, b = bounds(origin, first + delta, a, b)
+            c, d = bounds(follower, block(follower, c) + delta, c, d)
+    return c if b <= a else round(c + (offset - a) * (d - c) / (b - a))
 
 
 class ScrollSync(QObject):
@@ -130,13 +150,13 @@ class ScrollSync(QObject):
         scroll = getattr(follower, "scroll_to_raw_offset", None)
         if top is None or scroll is None:
             return False
-        anchors = monotonic_anchors(self._anchors())
+        anchors = self._anchors()
         if anchors is None or len(anchors) < 2:
             return False
         offset = top()
         if offset is None:
             return False
-        scroll(map_offset(anchors, offset, forward=origin is self._source))
+        scroll(map_offset(anchors, offset, forward=origin is self._source, editors=(origin, follower)))
         return True
 
     @staticmethod

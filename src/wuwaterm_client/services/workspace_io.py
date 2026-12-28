@@ -16,14 +16,9 @@ from .. import segment_records as sr
 from .. import strings
 from .. import structured_formats as sf
 from ..file_io import atomic_write_bytes as atomic_write_bytes
+from ..document.ownership import Document
 from ..document_edits import copy_payload, normalize_semantic
-from ..manuscript import (
-    empty_workfile,
-    parse_workfile,
-    save_workfile,
-    serialize_workfile,
-    valid_format_envelope,
-)
+from ..manuscript import save_workfile, valid_format_envelope
 from ..segmentation import STATUS_READY
 from .review_coordinator import offset_span
 
@@ -33,50 +28,6 @@ TEXT_SUFFIXES = (".txt", ".md")
 # skeleton for the export; ``.json`` is here too, but only when the file is not
 # one of WuwaTerm's own JSON documents (see ``read_json_import``).
 STRUCTURED_SUFFIXES = sf.STRUCTURED_SUFFIXES
-
-
-class WorkspaceState:
-    """Tracks the open manuscript's disk path and saved baseline payload."""
-
-    def __init__(self, initial_payload: Mapping[str, Any] | None = None) -> None:
-        self.path: Path | None = None
-        # The imported structured file's skeleton, if the open draft came from
-        # one (imported now, or restored from a v6 ``format_envelope``). It is
-        # saved back as that envelope, so reopening keeps the original-format
-        # export; a plain manuscript has none.
-        self.structured: sf.StructuredEnvelope | None = None
-        self.saved_payload: dict[str, Any] = copy_payload(dict(initial_payload)) if initial_payload is not None else empty_workfile()
-
-    def is_dirty(self, payload: Mapping[str, Any]) -> bool:
-        return payload != self.saved_payload
-
-    def title(self) -> str:
-        return self.path.name if self.path is not None else strings.MANUSCRIPT_UNTITLED
-
-    def mark_saved(self, path: Path, payload: Mapping[str, Any]) -> None:
-        self.path = path
-        self.saved_payload = copy_payload(dict(payload))
-
-    def mark_opened(self, path: Path, payload: Mapping[str, Any],
-                    structured: sf.StructuredEnvelope | None = None) -> None:
-        self.path = path
-        self.structured = structured
-        self.saved_payload = copy_payload(dict(payload))
-
-    def mark_new(self, payload: Mapping[str, Any]) -> None:
-        self.path = None
-        self.structured = None
-        self.saved_payload = copy_payload(dict(payload))
-
-    def mark_structured(self, envelope: sf.StructuredEnvelope) -> None:
-        self.path = None
-        self.structured = envelope
-
-    def mark_recovered(self, source_path: str | None,
-                       structured: sf.StructuredEnvelope | None = None) -> None:
-        self.path = Path(source_path) if source_path else None
-        self.structured = structured
-        self.saved_payload = empty_workfile()
 
 
 def has_recovery_content(payload: Mapping[str, Any]) -> bool:
@@ -289,7 +240,7 @@ def restore_structured_envelope(stored: Mapping[str, Any]) -> tuple[sf.ParsedStr
     return parsed, None
 
 
-def build_structured_export(payload: Mapping[str, Any], envelope: sf.StructuredEnvelope) -> tuple[bytes, str]:
+def build_structured_export(document: Document, envelope: sf.StructuredEnvelope) -> tuple[bytes, str]:
     """The imported format written back with this draft's translation.
 
     Raises ``StructuredFormatError`` when the draft no longer maps onto the
@@ -297,9 +248,9 @@ def build_structured_export(payload: Mapping[str, Any], envelope: sf.StructuredE
     """
     exported = sf.export_structured_document(
         envelope,
-        payload["target"],
-        source_text=payload["source"],
-        alignments=payload["alignments"],
+        document.target,
+        source_text=document.source,
+        alignments=document.query("slots"),
     )
     return exported.to_bytes(), exported.filename
 
@@ -362,7 +313,7 @@ def _bounded_segment_notes(
 
 
 def build_proofsheet_export(
-    payload: Mapping[str, Any],
+    document: Document,
     envelope: sf.StructuredEnvelope,
     *,
     destination: str | Path | None = None,
@@ -383,9 +334,9 @@ def build_proofsheet_export(
     notes = _bounded_segment_notes(segment_notes, envelope.slot_count)
     exported = sf.export_proofsheet(
         envelope,
-        payload["target"],
-        source_text=payload["source"],
-        alignments=payload.get("alignments"),
+        document.target,
+        source_text=document.source,
+        alignments=document.query("slots"),
         segment_notes=notes,
         delimiter=delimiter,
         include_bom=include_bom,
@@ -400,7 +351,6 @@ def save_manuscript_file(
     payload: dict[str, Any],
     *,
     segment_cursor: int | None,
-    writer: Callable[[Path, dict[str, Any]], Any] = save_workfile,
 ) -> tuple[dict[str, Any], sr.Parts, tuple[str, ...], bool]:
     """Save ``payload`` to ``path`` and return normalized post-save metadata.
 
@@ -413,8 +363,7 @@ def save_manuscript_file(
         in_memory = sr.with_parts(payload, parts)
     file_parts, checks_left_out = sr.parts_for_file(parts)
     to_write = in_memory if file_parts is parts else sr.with_parts(payload, file_parts)
-    writer(path, to_write)
-    written = parse_workfile(serialize_workfile(to_write))
+    written = save_workfile(path, to_write)
     adopted_parts, features = sr.adopt_file_features(in_memory, written.get("review_features") or ())
     return written, adopted_parts, features, checks_left_out
 
