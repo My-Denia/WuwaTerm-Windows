@@ -27,7 +27,7 @@ import document_stream as ds
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog
+from PySide6.QtWidgets import QApplication, QFileDialog, QFrame, QLabel, QPushButton
 
 from wuwaterm_client import strings
 from wuwaterm_client import translation_memory as tm
@@ -85,6 +85,15 @@ def install(view: ManuscriptView, source: str, target: str, *, direction: str = 
     view._refresh_tm_panel()
 
 
+def first_hit_text(panel) -> str:
+    card = panel.findChild(QFrame, "tmMatch")
+    return "\n".join(label.text() for label in card.findChildren(QLabel))
+
+
+def apply_first_hit(panel) -> None:
+    panel.findChild(QFrame, "tmMatch").findChild(QPushButton).click()
+
+
 def two_segments() -> tuple[str, str, list[dict]]:
     """The first line translated, the second not: two segments of their own."""
     source = "First line. Second line."
@@ -107,7 +116,7 @@ def test_the_panel_lists_the_confirmed_pair_for_the_segment_at_the_caret(qapp, m
         view._refresh_tm_panel()
         panel = view.tm_panel
         assert len(panel.matches) == 1
-        card = panel.hit_texts()[0]
+        card = first_hit_text(panel)
         # Same text, same neighbour, matching dictionary revision: trusted reuse, no warning.
         assert strings.TM_MATCH_CONTEXT_EXACT in card
         assert strings.TM_BADGE_TRUSTED_REUSE in card
@@ -132,7 +141,7 @@ def test_a_changed_number_is_shown_as_a_reference_to_check(qapp, memory) -> None
         view._refresh_tm_panel()
         match = view.tm_panel.matches[0]
         assert match.match_kind == tm.TM_MATCH_NUMERIC_VARIANT
-        card = view.tm_panel.hit_texts()[0]
+        card = first_hit_text(view.tm_panel)
         assert strings.TM_MATCH_NUMERIC in card
         assert strings.TM_STALE_NUMERIC in card
         assert strings.TM_MATCH_RECHECK.format(reasons=strings.TM_STALE_NUMERIC) in card
@@ -150,10 +159,10 @@ def test_an_entry_confirmed_under_another_dictionary_says_the_revision_moved(qap
         view.segment_list.setCurrentRow(0)
         # Nothing known yet: no revision to compare against.
         view._refresh_tm_panel()
-        assert strings.TM_STALE_TERMS not in view.tm_panel.hit_texts()[0]
+        assert strings.TM_STALE_TERMS not in first_hit_text(view.tm_panel)
         # The live review dictionary names REVISION; the entry says another.
         view._record_live_review_dictionary({"revision": REVISION})
-        assert strings.TM_STALE_TERMS in view.tm_panel.hit_texts()[0]
+        assert strings.TM_STALE_TERMS in first_hit_text(view.tm_panel)
     finally:
         view.close()
 
@@ -170,7 +179,7 @@ def test_adopting_a_candidate_is_one_edit_that_ctrl_z_takes_back(qapp, memory) -
         view._refresh_tm_panel()
         # Listed, and nothing has changed: a match never replaces text by itself.
         assert view.target_edit.raw_text() == target
-        view.tm_panel.apply_at(0)
+        apply_first_hit(view.tm_panel)
         assert view.target_edit.raw_text() == "首句。"
         assert view._payload["target"] == "首句。"
         assert view.status_label.text() == strings.TM_PANEL_APPLIED
@@ -601,7 +610,7 @@ def test_adopting_a_candidate_fills_an_untranslated_segment_into_its_alignment(q
         view.segment_list.setCurrentRow(1)
         view._refresh_tm_panel()
         assert view._active_segment_context().target == ""
-        view.tm_panel.apply_at(0)
+        apply_first_hit(view.tm_panel)
         # The pair is a fill, so its own alignment entry receives the text and
         # the segment does not fall back to needing a manual split.
         assert view._controller.edits.ownership.query("legacy")[1]["target"] is not None
@@ -616,6 +625,59 @@ def test_adopting_a_candidate_fills_an_untranslated_segment_into_its_alignment(q
 
 
 # -- the panel follows the caret on every track -----------------------------------
+
+
+def test_only_visible_candidates_follow_the_exact_occurrence(qapp, memory, monkeypatch) -> None:
+    from wuwaterm_client.document.ownership import Document
+
+    source = "\n\n".join(["甲"] * 4)
+    target = "\n\n".join(["A"] * 4)
+    doc = Document.seed(source, target, [
+        dict(start=i, end=i + 1, left=i, right=i + 1) for i in (0, 3, 6, 9)
+    ])
+    memory.add("甲", "New", "en", origin="human_confirmed")
+    view = ManuscriptView(ApiClient(None), translation_memory=memory)
+    try:
+        view.resize(1300, 800)
+        view.show()
+        panel = view.tm_panel
+        panel.set_expanded(False)
+        reads = []
+        lookup = memory.lookup_segment
+
+        def read(*args, **kwargs):
+            reads.append(args)
+            return lookup(*args, **kwargs)
+
+        monkeypatch.setattr(memory, "lookup_segment", read)
+        view._replace_document(dict(empty_workfile(), source=source, target=target, direction="en"), read=doc)
+        view.target_edit.set_raw_cursor_offset(3)
+        view._follow_caret()
+        assert not reads
+        assert view.status_summary()["segments"] == 4
+        assert view.status_summary()["current_segment"] == 2
+        panel.toggle_button.click()
+        assert len(reads) == 1 and panel.matches
+
+        # Both middle rows also have the same neighbours. Click before
+        # caret-follow has settled. A candidate for row two cannot edit three.
+        view.target_edit.set_raw_cursor_offset(6)
+        assert view._caret_timer.isActive()
+        apply_first_hit(panel)
+        assert view._payload["target"] == target
+        assert view.status_summary()["current_segment"] == 3
+        assert view.status_label.text() == strings.TM_PANEL_APPLY_MOVED
+        apply_first_hit(panel)
+        assert view._payload["target"] == "A\n\nA\n\nNew\n\nA"
+        view.set_inspector_visible(False)
+        reads.clear()
+        view.source_edit.set_raw_cursor_offset(0)
+        view._follow_caret()
+        assert not reads
+        view.set_inspector_visible(True)
+        assert len(reads) == 1 and panel.matches
+    finally:
+        view.close()
 
 
 def test_the_panel_follows_the_caret_while_the_terms_track_is_showing(qapp, memory) -> None:
@@ -761,7 +823,7 @@ def test_the_revision_comes_from_live_review_only_never_from_historical_report_o
         view._refresh_tm_panel()
         # Nothing has named a live revision yet, so nothing can be out of date.
         assert view._terms_db_revision() is None
-        assert strings.TM_STALE_TERMS not in view.tm_panel.hit_texts()[0]
+        assert strings.TM_STALE_TERMS not in first_hit_text(view.tm_panel)
         report = {
             "request_id": "example", "source_revision": "a" * 64, "target_revision": "b" * 64,
             "rule_version": "review-v2", "matcher_revision": "c" * 64,
@@ -781,7 +843,7 @@ def test_the_revision_comes_from_live_review_only_never_from_historical_report_o
         # A live /v1/reviews dictionary updates provenance and refreshes the panel at once.
         view._record_live_review_dictionary(report["dictionary"])
         assert view._terms_db_revision() == OTHER_REVISION
-        assert strings.TM_STALE_TERMS in view.tm_panel.hit_texts()[0]
+        assert strings.TM_STALE_TERMS in first_hit_text(view.tm_panel)
     finally:
         view.close()
 
@@ -915,11 +977,11 @@ def test_homograph_encore_with_different_context_is_reference_only_never_batch_f
         view._refresh_tm_panel()
         assert len(view.tm_panel.matches) == 1
         assert view.tm_panel.matches[0].match_kind == tm.TM_MATCH_EXACT
-        card = view.tm_panel.hit_texts()[0]
+        card = first_hit_text(view.tm_panel)
         assert strings.TM_MATCH_EXACT in card
         assert strings.TM_BADGE_REFERENCE_ONLY in card
         assert "安可！" in card
-        view.tm_panel.apply_at(0)
+        apply_first_hit(view.tm_panel)
         assert "安可！" in view._payload["target"]
 
         # Moving Encore! to the end of the manuscript (prev matches, next disappeared) also stays reference-only.
@@ -949,7 +1011,7 @@ def test_provenance_unknown_shows_badge_and_never_enters_trusted_fill(qapp, memo
         assert match.freshness == tm.TM_FRESHNESS_UNKNOWN
         assert match.needs_recheck is True
         assert tm.TM_STALE_PROVENANCE_UNKNOWN in match.stale_reasons
-        card = view.tm_panel.hit_texts()[0]
+        card = first_hit_text(view.tm_panel)
         assert strings.TM_STALE_PROVENANCE_UNKNOWN in card
         assert strings.TM_MATCH_RECHECK.format(reasons=strings.TM_STALE_PROVENANCE_UNKNOWN) in card
 
@@ -1379,7 +1441,7 @@ def test_live_meta_game_version_change_marks_old_entries_known_stale_before_revi
         match = view.tm_panel.matches[0]
         assert match.freshness == tm.TM_FRESHNESS_STALE
         assert tm.TM_STALE_GAME_VERSION in match.stale_reasons
-        assert strings.TM_STALE_GAME in view.tm_panel.hit_texts()[0]
+        assert strings.TM_STALE_GAME in first_hit_text(view.tm_panel)
 
         view._check_memory_reuse()
         assert view.tm_panel.summary.fresh == 0
@@ -1491,6 +1553,8 @@ def test_startup_silent_meta_and_live_review_end_to_end_tm_confirm_and_reuse(
 
             # Run live document /v1/reviews in this session.
             view = window.manuscript_view
+            view.set_inspector_visible(True)
+            view.tm_panel.set_expanded(True)
             source, target, alignments = two_segments()
             install(view, source, target, alignments=alignments)
             view._start_review()
@@ -1754,6 +1818,8 @@ def test_late_old_review_after_newer_meta_and_503_refetch_preserves_meta_and_blo
             assert window.manuscript_view._game_version() == "3.7.0"
 
             view = window.manuscript_view
+            view.set_inspector_visible(True)
+            view.tm_panel.set_expanded(True)
             source, target, alignments = two_segments()
             install(view, source, target, alignments=alignments)
             view._start_review()
@@ -3913,7 +3979,7 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
             view._caret_side = "source"
             view._follow_caret()
             view._refresh_tm_panel()
-            pair = view._active_segment_pair()
+            pair = view.tm_panel.active.occurrence
             assert view._controller.edits.replaceable_target(pair) is None
             view._apply_tm_match(view.tm_panel.matches[0])
             assert view._payload["target"] == doc.target
