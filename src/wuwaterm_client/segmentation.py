@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 from wuwaterm.native_kernel import require_native_module
 
-KERNEL_SOURCE_COMMIT = "0fc6f43ec56cf55332cfb74ccf854025a9b9c094"
+KERNEL_SOURCE_COMMIT = "69b661829e6468629422dd40f620a5309d549457"
 EXPECTED_KERNEL_VERSION = "0.4.0"
 
 SEGMENTATION_VERSION = "segmentation-v1"
@@ -113,8 +113,6 @@ def verify_native_kernel(expected_commit: str = KERNEL_SOURCE_COMMIT) -> str:
         "formats_srt_qa_v1",
         "formats_export_proofsheet_v1",
         "anchor_extract_v1_json",
-        "lqa_scan_v1_json",
-        "lqa_plan_v1_json",
     ):
         if not callable(getattr(_native_kernel, fn_name, None)):
             raise RuntimeError(f"_wuwaterm_text_kernel missing required export {fn_name!r}")
