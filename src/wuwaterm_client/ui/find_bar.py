@@ -4,11 +4,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSignalBlocker, QSize, Qt
 from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
 from .. import strings
-from ..search_replace import SearchReplaceController
+from ..search_replace import SearchMatch, find_matches, next_match_index, replace_matches
 from .components import ChevronComboBox
 from .icons import icon
 
@@ -20,35 +20,28 @@ class FindReplaceBar(QFrame):
         self,
         parent: QWidget,
         *,
-        search_controller: SearchReplaceController,
-        get_payload: Callable[[], dict[str, Any]],
         get_editor: Callable[[str], Any],
         get_last_side: Callable[[], str],
-        get_segment_context: Callable[..., tuple[list[tuple[int, int]], int | None]],
-        get_caret_offset: Callable[[str], int],
+        segment: Callable[[str, int], tuple[int, int] | None],
         is_composing: Callable[[], bool],
         is_input_ready: Callable[[], bool],
         suspend_scroll_sync: Callable[[], Any],
         set_status: Callable[[str], None],
-        draft_snapshot: Callable[[], dict[str, Any]],
         apply_edit: Callable[..., None],
     ) -> None:
         super().__init__(parent)
         self.setObjectName("findBar")
         self.hide()
-        self._controller = search_controller
-        self._get_payload = get_payload
+        self.matches: list[SearchMatch] | None = []
+        self.current_index: int | None = None
         self._get_editor = get_editor
         self._get_last_side = get_last_side
-        self._get_segment_context = get_segment_context
-        self._get_caret_offset = get_caret_offset
+        self._segment = segment
         self._is_composing = is_composing
         self._is_input_ready = is_input_ready
         self._suspend_scroll_sync = suspend_scroll_sync
         self._set_status = set_status
-        self._draft_snapshot = draft_snapshot
         self._apply_edit = apply_edit
-        self.suppress_refresh = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(10, 6, 10, 6)
@@ -62,21 +55,21 @@ class FindReplaceBar(QFrame):
         self.find_query_edit.setObjectName("searchField")
         self.find_query_edit.setPlaceholderText(strings.FIND_BAR_QUERY_PLACEHOLDER)
         self.find_query_edit.setAccessibleName(strings.FIND_BAR_QUERY_LABEL)
-        self.find_query_edit.textChanged.connect(lambda _t: self.refresh_matches(preserve_current=False))
+        self.find_query_edit.textChanged.connect(lambda _t: self.refresh_matches())
 
         self.find_side_combo = ChevronComboBox(self)
         self.find_side_combo.addItem(strings.FIND_BAR_SIDE_TARGET, "target")
         self.find_side_combo.addItem(strings.FIND_BAR_SIDE_SOURCE, "source")
         self.find_side_combo.setAccessibleName(strings.FIND_BAR_SIDE_LABEL)
-        self.find_side_combo.currentIndexChanged.connect(lambda _i: self.refresh_matches(preserve_current=False))
+        self.find_side_combo.currentIndexChanged.connect(lambda _i: self.refresh_matches())
 
         self.find_case_check = QCheckBox(strings.FIND_BAR_CASE_SENSITIVE, self)
         self.find_case_check.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.find_case_check.toggled.connect(lambda _c: self.refresh_matches(preserve_current=False))
+        self.find_case_check.toggled.connect(lambda _c: self.refresh_matches())
 
         self.find_scope_check = QCheckBox(strings.FIND_BAR_SCOPE_SEGMENT, self)
         self.find_scope_check.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.find_scope_check.toggled.connect(lambda _c: self.refresh_matches(preserve_current=False))
+        self.find_scope_check.toggled.connect(lambda _c: self.refresh_matches())
 
         self.find_count_label = QLabel(strings.FIND_BAR_COUNT_NONE, self)
         self.find_count_label.setObjectName("secondaryText")
@@ -89,7 +82,7 @@ class FindReplaceBar(QFrame):
         self.find_prev_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.find_prev_button.setToolTip(strings.FIND_BAR_PREV)
         self.find_prev_button.setAccessibleName(strings.FIND_BAR_PREV)
-        self.find_prev_button.clicked.connect(self.find_prev)
+        self.find_prev_button.clicked.connect(lambda: self.step(False))
 
         self.find_next_button = QPushButton(self)
         self.find_next_button.setObjectName("commandButton")
@@ -99,7 +92,7 @@ class FindReplaceBar(QFrame):
         self.find_next_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.find_next_button.setToolTip(strings.FIND_BAR_NEXT)
         self.find_next_button.setAccessibleName(strings.FIND_BAR_NEXT)
-        self.find_next_button.clicked.connect(self.find_next)
+        self.find_next_button.clicked.connect(lambda: self.step(True))
 
         self.find_replace_toggle = QPushButton(strings.FIND_BAR_TOGGLE_REPLACE, self)
         self.find_replace_toggle.setObjectName("commandButton")
@@ -146,7 +139,7 @@ class FindReplaceBar(QFrame):
         self.find_replace_segment_button = QPushButton(strings.FIND_BAR_REPLACE_SEGMENT, self.find_replace_row)
         self.find_replace_segment_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.find_replace_segment_button.setToolTip(strings.FIND_BAR_REPLACE_SEGMENT_TOOLTIP)
-        self.find_replace_segment_button.clicked.connect(self.replace_in_segment)
+        self.find_replace_segment_button.clicked.connect(lambda: self.replace_current(segment=True))
 
         replace_layout.addWidget(self.find_replace_edit, 1)
         replace_layout.addWidget(self.find_replace_one_button)
@@ -175,200 +168,139 @@ class FindReplaceBar(QFrame):
     def open_bar(self, *, replace: bool = False) -> None:
         if not self._is_input_ready():
             return
-        source_edit = self._get_editor("source")
-        target_edit = self._get_editor("target")
-        if source_edit.hasFocus():
+        side = self._get_last_side()
+        if self._get_editor("source").hasFocus():
             side = "source"
-        elif target_edit.hasFocus():
+        elif self._get_editor("target").hasFocus():
             side = "target"
-        elif not self.isVisible():
-            side = self._get_last_side()
-        else:
-            side = self.find_side_combo.currentData() or self._get_last_side()
+        elif self.isVisible():
+            side = self.find_side_combo.currentData()
 
-        selected = self._get_editor(side).selected_raw_text()
-        if selected and "\n" not in selected and "\r" not in selected:
-            self.find_query_edit.blockSignals(True)
-            self.find_query_edit.setText(selected)
-            self.find_query_edit.blockSignals(False)
-
-        side_idx = self.find_side_combo.findData(side)
-        if side_idx >= 0 and self.find_side_combo.currentIndex() != side_idx:
-            self.find_side_combo.blockSignals(True)
-            self.find_side_combo.setCurrentIndex(side_idx)
-            self.find_side_combo.blockSignals(False)
-
+        editor = self._get_editor(side)
+        selected = editor.raw_selection()
+        if selected:
+            query = editor.selected_raw_text()
+            with QSignalBlocker(self.find_query_edit):
+                self.find_query_edit.setText(query if "\n" not in query and "\r" not in query else "")
+        with QSignalBlocker(self.find_side_combo):
+            self.find_side_combo.setCurrentIndex(self.find_side_combo.findData(side))
         self.show()
         if replace:
             self.find_replace_toggle.setChecked(True)
-        elif not self.find_replace_row.isVisible():
-            self.find_replace_toggle.setChecked(False)
-        self.refresh_matches(preserve_current=True)
+        self.refresh_matches(selected_start=selected[0] if selected else None)
         self.find_query_edit.setFocus()
         self.find_query_edit.selectAll()
 
     def close_bar(self, *, restore_focus: bool = True) -> None:
         self.hide()
-        self._controller.clear()
+        self.matches = []
+        self.current_index = None
         self._get_editor("source").setExtraSelections([])
         self._get_editor("target").setExtraSelections([])
-        self.find_count_label.setText(strings.FIND_BAR_COUNT_NONE)
         if restore_focus:
             self._get_editor(self._get_last_side()).setFocus()
 
-    def refresh_matches(self, *, preserve_current: bool = True, cursor_offset: int | None = None) -> None:
-        side = self.find_side_combo.currentData() or "target"
-        ctrl = self._controller
-        ctrl.query = self.find_query_edit.text()
-        ctrl.replacement = self.find_replace_edit.text()
-        ctrl.side = side
-        ctrl.case_sensitive = self.find_case_check.isChecked()
-        ctrl.scope = "segment" if self.find_scope_check.isChecked() else "all"
-        anchor = self._get_caret_offset(side) if cursor_offset is None else cursor_offset
-        ranges, seg_idx = self._get_segment_context(side, offset=anchor)
-        ctrl.refresh(
-            self._get_payload()[side],
-            segment_ranges=ranges,
-            scope_segment=seg_idx,
-            cursor_offset=anchor,
-            preserve_current=preserve_current,
+    def current_match(self) -> SearchMatch | None:
+        if not self.matches or self.current_index is None:
+            return None
+        return self.matches[self.current_index]
+
+    def invalidate(self) -> None:
+        """An edit disarms replacement immediately. It never starts navigation."""
+        if self.isHidden() or self.matches is None:
+            return
+        match = self.current_match()
+        if match:
+            self._get_editor(match.side).setExtraSelections([])
+        self.matches = None
+        self.current_index = None
+        self.find_count_label.clear()
+
+    def refresh_pending(self) -> None:
+        if self.matches is None and self.isVisible():
+            self.refresh_matches(navigate=False)
+
+    def refresh_matches(self, *, cursor_offset: int | None = None, selected_start: int | None = None,
+                        navigate: bool = True) -> None:
+        side = self.find_side_combo.currentData()
+        editor = self._get_editor(side)
+        anchor = selected_start if selected_start is not None else cursor_offset
+        if anchor is None:
+            anchor = editor.raw_cursor_offset()
+        scoped = self.find_scope_check.isChecked()
+        bounds = self._segment(side, anchor) if scoped else None
+        self.matches = [] if scoped and bounds is None else find_matches(
+            editor.raw_text(), self.find_query_edit.text(), side=side,
+            case_sensitive=self.find_case_check.isChecked(), scope=bounds, selected_start=selected_start,
         )
-        self.highlight_match()
-        self.update_controls(seg_idx=seg_idx if ctrl.scope == "segment" else None)
+        self.current_index = next_match_index(self.matches, cursor_offset=anchor) if navigate else None
+        self._show_match()
 
-    def highlight_match(self) -> None:
-        match = self._controller.current_match()
-        if match is None:
-            self._get_editor("source").setExtraSelections([])
-            self._get_editor("target").setExtraSelections([])
-            self.find_count_label.setText(strings.FIND_BAR_COUNT_NONE)
-            return
-        editor = self._get_editor(match.side)
-        other = self._get_editor("target" if match.side == "source" else "source")
-        other.setExtraSelections([])
-        with self._suspend_scroll_sync():
-            editor.select_raw_span(match.span(), move_cursor=True)
-            editor.ensureCursorVisible()
-        current = (self._controller.current_index or 0) + 1
-        self.find_count_label.setText(strings.FIND_BAR_COUNT.format(current=current, total=len(self._controller.matches)))
-
-    def update_controls(self, *, seg_idx: int | None = None) -> None:
-        composing = self._is_composing()
-        has_matches = bool(self._controller.matches)
-        side = self.find_side_combo.currentData() or "target"
-        ranges, resolved_seg_idx = self._get_segment_context(side)
-        if seg_idx is not None:
-            resolved_seg_idx = seg_idx
-        has_segment_match = False
-        if (
-            not composing
-            and self._controller.query
-            and resolved_seg_idx is not None
-            and 0 <= resolved_seg_idx < len(ranges)
-        ):
-            seg_start, seg_end = ranges[resolved_seg_idx]
-            has_segment_match = any(seg_start <= m.start and m.end <= seg_end for m in self._controller.matches)
-        self.find_prev_button.setEnabled(not composing and has_matches)
-        self.find_next_button.setEnabled(not composing and has_matches)
-        self.find_replace_one_button.setEnabled(not composing and self._controller.current_match() is not None)
-        self.find_replace_segment_button.setEnabled(not composing and has_segment_match)
-
-    def find_next(self) -> None:
-        if not self.isVisible():
-            return
-        if not self._controller.matches and self.find_query_edit.text():
-            self.refresh_matches(preserve_current=False)
-            return
-        side = self.find_side_combo.currentData() or "target"
-        self._controller.step(forward=True, cursor_offset=self._get_caret_offset(side))
-        self.highlight_match()
+    def _show_match(self) -> None:
+        match = self.current_match()
+        if match is not None:
+            editor = self._get_editor(match.side)
+            self._get_editor("target" if match.side == "source" else "source").setExtraSelections([])
+            with self._suspend_scroll_sync():
+                editor.select_raw_span(match.span())
+                editor.ensureCursorVisible()
+        else:
+            self._get_editor(self.find_side_combo.currentData()).setExtraSelections([])
+        self.find_count_label.setText(strings.FIND_BAR_COUNT.format(
+            current=self.current_index + 1 if self.current_index is not None else 0,
+            total=len(self.matches or ()),
+        ))
         self.update_controls()
 
-    def find_prev(self) -> None:
+    def update_controls(self) -> None:
+        ready = not self._is_composing()
+        can_step = ready and (bool(self.matches) or (self.matches is None and bool(self.find_query_edit.text())))
+        self.find_prev_button.setEnabled(can_step)
+        self.find_next_button.setEnabled(can_step)
+        self.find_replace_one_button.setEnabled(ready and self.current_match() is not None)
+        self.find_replace_segment_button.setEnabled(ready and self.current_match() is not None)
+
+    def step(self, forward: bool) -> None:
         if not self.isVisible():
             return
-        if not self._controller.matches and self.find_query_edit.text():
-            self.refresh_matches(preserve_current=False)
-            return
-        side = self.find_side_combo.currentData() or "target"
-        self._controller.step(forward=False, cursor_offset=self._get_caret_offset(side))
-        self.highlight_match()
-        self.update_controls()
+        self.refresh_pending()
+        self.current_index = next_match_index(
+            self.matches or (), forward=forward, current_index=self.current_index,
+            cursor_offset=self._get_editor(self.find_side_combo.currentData()).raw_cursor_offset(),
+        )
+        self._show_match()
 
-    def replace_current(self) -> None:
+    def replace_current(self, *, segment: bool = False) -> None:
         if not self._is_input_ready():
             return
-        match = self._controller.current_match()
+        match = self.current_match()
         if match is None:
             self._set_status(strings.FIND_BAR_NO_MATCH)
             return
         side = match.side
         editor = self._get_editor(side)
-        raw = self._get_payload()[side]
+        raw = editor.raw_text()
+        matches = [match]
+        if segment:
+            bounds = self._segment(side, match.start)
+            if not bounds or not bounds[0] <= match.start < match.end <= bounds[1]:
+                self._set_status(strings.FIND_BAR_NO_SEGMENT)
+                return
+            matches = find_matches(raw, self.find_query_edit.text(), side=side, scope=bounds,
+                                   case_sensitive=self.find_case_check.isChecked(), selected_start=match.start)
         try:
-            result = self._controller.replace_current(raw, self.find_replace_edit.text())
+            result = replace_matches(raw, matches, self.find_replace_edit.text())
         except ValueError:
-            self.refresh_matches(preserve_current=False)
+            self.refresh_matches(navigate=False)
             return
         if result is None:
-            return
-        if result.text == raw:
-            editor.set_raw_cursor_offset(result.new_cursor_offset)
-            self.refresh_matches(preserve_current=False, cursor_offset=result.new_cursor_offset)
+            self.refresh_matches(cursor_offset=match.end)
             return
         if not editor.can_display(result.text):
             self._set_status(strings.MANUSCRIPT_EDIT_REJECTED)
             return
-        value = self._draft_snapshot()
-        value[side] = result.text
-        self.suppress_refresh = True
-        try:
-            self._apply_edit(value, edits=[result.edit])
-        finally:
-            self.suppress_refresh = False
+        self._apply_edit({side: result.text}, edits=result.edits)
         editor.set_raw_cursor_offset(result.new_cursor_offset)
-        self._set_status(strings.FIND_BAR_REPLACED_ONE)
-        self.refresh_matches(preserve_current=False, cursor_offset=result.new_cursor_offset)
-
-    def replace_in_segment(self) -> None:
-        if not self._is_input_ready():
-            return
-        side = self.find_side_combo.currentData() or "target"
-        editor = self._get_editor(side)
-        ranges, seg_idx = self._get_segment_context(side)
-        match = self._controller.current_match()
-        if match is not None and match.segment_index is not None:
-            seg_idx = match.segment_index
-        if seg_idx is None or not 0 <= seg_idx < len(ranges):
-            self._set_status(strings.FIND_BAR_NO_SEGMENT)
-            return
-        raw = self._get_payload()[side]
-        self._controller.query = self.find_query_edit.text()
-        self._controller.side = side
-        self._controller.case_sensitive = self.find_case_check.isChecked()
-        result = self._controller.replace_scoped_segment(
-            raw,
-            ranges[seg_idx],
-            segment_index=seg_idx,
-            replacement=self.find_replace_edit.text(),
-        )
-        if result is None:
-            self._set_status(strings.FIND_BAR_NO_MATCH)
-            return
-        if result.text == raw:
-            editor.set_raw_cursor_offset(result.new_cursor_offset)
-            self.refresh_matches(preserve_current=False, cursor_offset=result.new_cursor_offset)
-            return
-        if not editor.can_display(result.text):
-            self._set_status(strings.MANUSCRIPT_EDIT_REJECTED)
-            return
-        value = self._draft_snapshot()
-        value[side] = result.text
-        self.suppress_refresh = True
-        try:
-            self._apply_edit(value, edits=list(result.edits))
-        finally:
-            self.suppress_refresh = False
-        editor.set_raw_cursor_offset(result.new_cursor_offset)
-        self._set_status(strings.FIND_BAR_REPLACED_SEGMENT.format(count=result.replaced_count))
-        self.refresh_matches(preserve_current=False, cursor_offset=result.new_cursor_offset)
+        self._set_status(strings.FIND_BAR_REPLACED_SEGMENT.format(count=len(result.edits)) if segment
+                         else strings.FIND_BAR_REPLACED_ONE)
+        self.refresh_matches(cursor_offset=result.new_cursor_offset)

@@ -94,7 +94,7 @@ from .error_presentation import (
     SURFACE_FIELD,
     presentation_for,
 )
-from .knowledge_panel import KnowledgePanel
+from .knowledge_panel import KnowledgePanel, category_display_label
 
 _COLUMNS = (
     strings.TERMS_COLUMN_ZH,
@@ -175,37 +175,6 @@ _REASON_LABELS = {
     "fuzzy": strings.REASON_LABEL_FUZZY,
     "low-score": strings.REASON_LABEL_LOW_SCORE,
 }
-
-# The service's category values, from CATEGORY_ORDER in the server's
-# constants.py and the CategorySpec list that builds the database. The mapping
-# lives here rather than in strings.py for the same reason _KIND_LABELS and
-# _REASON_LABELS do: that module holds the words, the view holds which service
-# value earns which word.
-_CATEGORY_LABELS = {
-    "core_term": strings.CATEGORY_LABEL_CORE_TERM,
-    "resonator": strings.CATEGORY_LABEL_RESONATOR,
-    "weapon": strings.CATEGORY_LABEL_WEAPON,
-    "echo": strings.CATEGORY_LABEL_ECHO,
-    "skill": strings.CATEGORY_LABEL_SKILL,
-    "sonata_effect": strings.CATEGORY_LABEL_SONATA_EFFECT,
-    "location": strings.CATEGORY_LABEL_LOCATION,
-    "item": strings.CATEGORY_LABEL_ITEM,
-    "speaker": strings.CATEGORY_LABEL_SPEAKER,
-}
-
-
-def _category_label(category: str) -> str:
-    """The service's category, in the interface's language.
-
-    Falls back to the service's own value, deliberately. This client does not
-    own the category list - the service builds it, and it can gain an entry
-    without asking - so an unknown one has to degrade to something readable
-    rather than to a blank cell or a placeholder that says nothing. An English
-    word in a Chinese column is a visible, reportable defect; an empty cell is
-    a term that looks uncategorised.
-    """
-    return _CATEGORY_LABELS.get(category, category)
-
 
 @dataclass(frozen=True)
 class ManuscriptLookupContext:
@@ -1035,7 +1004,7 @@ class TermsView(QWidget):
         self.table.setRowCount(len(result.matches))
         for row, match in enumerate(result.matches):
             values = (
-                match.zh, match.en, _category_label(match.category),
+                match.zh, match.en, category_display_label(match.category),
                 f"{match.score:.2f}", _REASON_LABELS.get(match.reason, match.reason),
             )
             for column, value in enumerate(values):
@@ -1094,7 +1063,7 @@ class TermsView(QWidget):
                 match.en,
                 match.ja or missing,
                 match.ko or missing,
-                _category_label(match.category),
+                category_display_label(match.category),
             )
             if is_candidate_result:
                 values = (*values, _match_kind_label(_localized_match_kind(match)))
@@ -1180,7 +1149,7 @@ class TermsView(QWidget):
         self.category_filter.clear()
         self.category_filter.addItem(strings.TERMS_FILTER_ALL, None)
         for category in sorted({match.category for match in self._matches}):
-            self.category_filter.addItem(_category_label(category), category)
+            self.category_filter.addItem(category_display_label(category), category)
         self.category_filter.blockSignals(False)
 
     def _filter_results(self) -> None:
@@ -1207,7 +1176,7 @@ class TermsView(QWidget):
         )
         self.detail_zh.setText(match.zh if match else "")
         self.detail_en.setText(match.en if match else "")
-        self.detail_category.setText(_category_label(match.category) if match else "")
+        self.detail_category.setText(category_display_label(match.category) if match else "")
         if isinstance(match, LocalizedTermMatch):
             # Labeled, not just the value: 今州 is a valid Chinese AND Japanese
             # surface, and two missing languages would otherwise be two
@@ -1429,7 +1398,7 @@ class TermsView(QWidget):
                     en=match.en,
                     ja=match.ja or missing,
                     ko=match.ko or missing,
-                    category=_category_label(match.category),
+                    category=category_display_label(match.category),
                 )
             )
         return "\n".join(line for line in lines if line)

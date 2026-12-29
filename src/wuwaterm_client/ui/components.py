@@ -90,8 +90,9 @@ def set_dynamic_property(widget: QWidget, name: str, value: object) -> None:
     The pairing is the whole point: `setProperty` on its own changes what a
     selector would match without asking anything to match again.
     """
-    widget.setProperty(name, value)
-    repolish(widget)
+    if widget.property(name) != value:
+        widget.setProperty(name, value)
+        repolish(widget)
 
 
 def mark_field_invalid(widget: QWidget, invalid: bool) -> None:

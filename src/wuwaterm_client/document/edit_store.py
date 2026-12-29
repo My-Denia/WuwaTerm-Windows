@@ -152,12 +152,6 @@ class DocumentEditStore:
     def payload(self) -> dict[str, Any]:
         return self._payload
 
-    @payload.setter
-    def payload(self, value: dict[str, Any]) -> None:
-        if (self.ownership.source, self.ownership.target) != (value["source"], value["target"]):
-            self.ownership = ownership_of(value)
-        self._payload = value
-
     def open_document(self, value: dict[str, Any], read: Document | None = None) -> bool:
         """Open files and drafts alike. Report unreadable links without losing either text."""
         payload = dict(value)
@@ -237,9 +231,6 @@ class DocumentEditStore:
 
     def draft_snapshot(self) -> dict[str, Any]:
         return draft_of(self.payload)
-
-    def restore_draft(self, value: dict[str, Any]) -> None:
-        restore_draft_into(self.payload, value)
 
     def put_parts(self, parts: sr.Parts) -> None:
         """Hold ``parts`` in the payload, in place; not an undo step of its own."""
@@ -373,14 +364,12 @@ class DocumentEditStore:
 
     # -- text edits & undo/redo transactions --------------------------------
 
-    def _record_step(self, before: dict[str, Any], view_state: dict[str, Any] | None) -> int:
-        return self.history.record(
-            HistoryEntry(
-                before,
-                self._session.snapshot(),
-                self._editor_state_provider() if view_state is None else view_state,
-                ownership=self.ownership,
-            )
+    def _checkpoint(self, view_state: dict[str, Any] | None) -> HistoryEntry:
+        return HistoryEntry(
+            self.draft_snapshot(),
+            self._session.snapshot(),
+            self._editor_state_provider() if view_state is None else view_state,
+            ownership=self.ownership,
         )
 
     def memory_units(self) -> list[dict]:
@@ -427,11 +416,14 @@ class DocumentEditStore:
         if not self.replaceable_target(pair):
             return False
         row = pair.record
-        language = language_direction_of(direction)
-        if row["confirmed"] == language:
+        if row["confirmed"] == language_direction_of(direction):
             return False
-        updated = self.ownership.change("approve", ids=[row["id"]], direction=language)
-        self._record_step(self.draft_snapshot(), view_state)
+        return self.protect(row["id"], direction, view_state)
+
+    def protect(self, identity: str, direction: str, view_state) -> bool:
+        """A local approval does not by itself write an entry into translation memory."""
+        updated = self.ownership.change("approve", ids=[identity], direction=language_direction_of(direction))
+        self.history.record(self._checkpoint(view_state))
         # Approval changes the next correction's baseline, not the layout.
         if self.cached_pairs() is not None:
             self._review = updated, *self._review[1:]
@@ -441,7 +433,7 @@ class DocumentEditStore:
 
     def apply_edit(
         self,
-        value: dict[str, Any] | None,
+        value: dict[str, Any] | sr.Parts | None,
         *,
         view_state: dict[str, Any] | None = None,
         edits: list[tuple[Any, ...]] | None = None,
@@ -449,8 +441,13 @@ class DocumentEditStore:
         landing: Document | None = None,
         join: int | None = None,
     ) -> EditOutcome:
-        before = self.draft_snapshot()
-        merged = before if value is None else merge_draft(before, value)
+        # Commands describe the change, never a second copy of the workfile.
+        # An in-flight translation needs one undo checkpoint for the whole run.
+        before = self.payload
+        if isinstance(value, sr.Parts):
+            merged = sr.with_parts(before, value)
+        else:
+            merged = before if value is None else merge_draft(before, value)
         if landing is not None and (landing.source, landing.target) != (merged["source"], merged["target"]):
             return EditOutcome()
         same_text = merged == before
@@ -460,7 +457,7 @@ class DocumentEditStore:
         self._composition = None
         # Consecutive checked segments form one undo step until a person edits.
         if join is None or join != self.history.top_serial():
-            self._record_step(before, view_state)
+            self.history.record(self._checkpoint(view_state))
         if same_text and landing is not None:
             self.ownership = landing
             self.document_revision += 1
@@ -483,11 +480,8 @@ class DocumentEditStore:
             # A whole-side replacement has no trusted interior positions.
             batches[side] = changes if edits and changes else [(0, len(before[side]), len(merged[side]))]
 
-        doc = self.ownership
-        if landing is None and (doc.source, doc.target) != (before["source"], before["target"]):
-            doc = ownership_of(before)
-        updated = landing or edit_ownership(doc, rows, texts=(merged["source"], merged["target"]))
-        self.restore_draft(merged)
+        updated = landing or edit_ownership(self.ownership, rows, texts=(merged["source"], merged["target"]))
+        self._payload = merged
         self.document_revision += 1
         cleared = False
         if before["direction"] != merged["direction"]:
@@ -560,7 +554,7 @@ class DocumentEditStore:
             and self.history.top_serial() == typing[2]
         )
         if open_ is None and not can_join:
-            serial = self._record_step(self.draft_snapshot(), view_state)
+            serial = self.history.record(self._checkpoint(view_state))
         else:
             serial = typing[2] if typing is not None else 0
             self.history.drop_redo()
@@ -603,12 +597,10 @@ class DocumentEditStore:
             self._typing = None
 
     def set_direction(self, direction: str, *, view_state: dict[str, Any] | None = None) -> EditOutcome:
-        value = self.draft_snapshot()
-        value["direction"] = direction
-        return self.apply_edit(value, view_state=view_state)
+        return self.apply_edit({"direction": direction}, view_state=view_state)
 
     def apply_parts_edit(self, parts: sr.Parts, *, view_state: dict[str, Any] | None = None) -> CommandOutcome:
-        return CommandOutcome(True, edit=self.apply_edit(sr.with_parts(self.draft_snapshot(), parts), view_state=view_state))
+        return CommandOutcome(True, edit=self.apply_edit(parts, view_state=view_state))
 
     def can_undo(self) -> bool:
         return self.history.can_undo()
@@ -622,16 +614,9 @@ class DocumentEditStore:
         self._composition = None
 
     def step_history(self, *, undo: bool, view_state: dict[str, Any] | None = None) -> HistoryOutcome | None:
-        before = self.draft_snapshot()
-        entry = self.history.step(
-            undo=undo,
-            current=HistoryEntry(
-                before,
-                self._session.snapshot(),
-                self._editor_state_provider() if view_state is None else view_state,
-                ownership=self.ownership,
-            ),
-        )
+        current = self._checkpoint(view_state)
+        before = current.value
+        entry = self.history.step(undo=undo, current=current)
         if entry is None:
             return None
         self._typing = None
@@ -639,9 +624,9 @@ class DocumentEditStore:
         changed_units = self.ownership.revision is not entry.ownership.revision
         later = sr.parts_of(self.payload)
         previous = self.ownership
-        self.restore_draft(entry.value)
+        restore_draft_into(self.payload, entry.value)
         self.document_revision += 1
-        self.ownership = entry.ownership or ownership_of(entry.value)
+        self.ownership = entry.ownership
         if (self.long_now() and self.ownership.info["id"] == previous.info["id"]
                 and before["direction"] == self.payload["direction"]
                 and any(r["status"] == "done" for r in later.segments)):
@@ -770,14 +755,13 @@ class DocumentEditStore:
             else {key: candidate[key] for key in ("candidate_id", "zh", "en", "category")},
             "basis": mdr.basis_of(report),
         }
-        value = self.draft_snapshot()
         existing = self.document_choice_at({"source_span": span})
-        choices = [c for c in value["choices"] if c != existing]
+        choices = [c for c in self.payload["choices"] if c != existing]
         if existing is None and len(choices) >= MAX_V4_CHOICES:
             return CommandOutcome(reason=REASON_FULL)
-        value["choices"] = [*choices, made]
+        choices.append(made)
         self.session_choices = [c for c in self.session_choices if c != existing] + [copy.deepcopy(made)]
-        return CommandOutcome(True, edit=self.apply_edit(value, view_state=view_state))
+        return CommandOutcome(True, edit=self.apply_edit({"choices": choices}, view_state=view_state))
 
     def document_resolutions(self) -> tuple[list[dict[str, Any]], dict[str, str] | None]:
         latest = self.latest_trusted()
@@ -810,9 +794,9 @@ class DocumentEditStore:
         }
 
     def remove_choice(self, index: int) -> CommandOutcome:
-        value = self.draft_snapshot()
-        value["choices"].pop(index)
-        return CommandOutcome(True, edit=self.apply_edit(value))
+        choices = list(self.payload["choices"])
+        choices.pop(index)
+        return CommandOutcome(True, edit=self.apply_edit({"choices": choices}))
 
     def resolve_conflicting_choices_for_save(self) -> CommandOutcome:
         cleaned, dropped = sanitize_duplicate_choices(self.payload)

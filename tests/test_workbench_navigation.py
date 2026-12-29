@@ -541,7 +541,7 @@ def test_a_line_break_and_a_command_are_steps_of_their_own_inside_a_typing_run()
     controller = dc.DocumentRunController(object(), _Host(), clock=lambda: now[0])
     payload = empty_workfile()
     payload.update(source="ab", target="", direction="en")
-    controller.edits.payload = payload
+    controller.edits.open_document(payload)
 
     def type_at(ms: float, text: str) -> None:
         now[0] = ms

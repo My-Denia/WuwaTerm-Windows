@@ -89,7 +89,7 @@ def test_writing_the_other_side_preserves_a_selection_being_composed(qapp) -> No
     try:
         assert editor.select_raw_span({"start": 3, "end": 5, "text": "乙😀"})
         QApplication.sendEvent(editor, QInputMethodEvent("piao", []))
-        view._apply_edit({**view._draft_snapshot(), "target": "Another"}, edits=[("target", 0, 1, 7)])
+        view._apply_edit({"target": "Another"}, edits=[("target", 0, 1, 7)])
         assert editor.textCursor().position() == 2
         assert editor.textCursor().block().layout().preeditAreaText() == "piao"
         for part, more in (("漂", "bo"), ("泊", "zhe"), ("者", "")):

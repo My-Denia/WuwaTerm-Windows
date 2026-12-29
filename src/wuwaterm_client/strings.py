@@ -473,19 +473,8 @@ CREDENTIAL_BACKEND_UNAVAILABLE = "不可用"
 CREDENTIAL_BACKEND_TOOLTIP = "凭据存储实现：{backend}"
 
 # -- 词条分类 ---------------------------------------------------------------
-# 分类是服务端**数据**里的值,不是这个程序写的字 —— 所以它既不经过任何一次
-# setText 的字面量检查,也不在 Qt 自带文案的范围里。改版做完、套件全绿、Qt
-# 自带文案也修好之后,这一列仍然是 core_term / echo / weapon 这样的英文,
-# 是逐屏看截图才发现的。
-#
-# 九个取值来自服务端的 CATEGORY_ORDER(src/wuwaterm/constants.py)与建库时的
-# CategorySpec(src/wuwaterm/builder.py)。这里只放文案;哪个取值对应哪一条,
-# 在 ui/terms_view.py 的 _CATEGORY_LABELS —— 与 _KIND_LABELS、_REASON_LABELS
-# 同一处、同一形状。本模块不持有映射表,理由见模块开头。
-#
-# 未知分类回落到服务端给的原值(同上文件),服务端将来加一个分类,界面退化成
-# 显示英文原值 —— 那是可读的,而空白或占位符不是。
-
+# 查词、知识查询和稿件校订共用 ui/knowledge_panel.py 的分类表。
+# 新的服务端分类保留原名，避免显示为空白。
 CATEGORY_LABEL_CORE_TERM = "核心术语"
 CATEGORY_LABEL_RESONATOR = "共鸣者"
 CATEGORY_LABEL_WEAPON = "武器"
@@ -910,7 +899,7 @@ MANUSCRIPT_TERM_CHOICE_RECORD = "记录选择"
 MANUSCRIPT_TERM_CHOICE_RECONFIRM = "重新确认"
 MANUSCRIPT_TERM_CHOICE_REMOVE = "移除选择"
 MANUSCRIPT_TERM_CHOICE_WAIT = "请先点「检查译文」确认已存结果，再记录选择。"
-MANUSCRIPT_TERM_CHOICE_NONE = "还没有选择。记录后，重查该段生效。"
+MANUSCRIPT_TERM_CHOICE_NONE = "只记下这一处的用法，重查该段时生效。不会替换正文。"
 MANUSCRIPT_TERM_CHOICE_CHOSEN = "已记录：{choice}。"
 MANUSCRIPT_TERM_CHOICE_UNCONFIRMED = "结果已变，请重新确认或移除选择：{choice}。"
 MANUSCRIPT_TERM_CHOICE_RECORDED = "已记下，重查该段后生效。可撤销。"

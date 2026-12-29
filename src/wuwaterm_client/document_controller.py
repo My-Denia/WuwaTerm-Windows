@@ -249,10 +249,8 @@ class DocumentRunController:
                 ),
                 EditOutcome(),
             )
-        value = self.edits.draft_snapshot()
-        value["target"] = applied.document.target
         outcome = self.edits.apply_edit(
-            value,
+            {"target": applied.document.target},
             view_state=view_state,
             edits=applied.edits,
             landing=applied.document,

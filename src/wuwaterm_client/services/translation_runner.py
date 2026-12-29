@@ -1188,7 +1188,8 @@ class TranslationRunner:
             return
         planned = plan(self._edits.ownership, split=bool(self._edits.payload.get("format_envelope")))
         notices = planned.notices
-        if run.segment is not None and run.replace_revision is not None and run.done:
+        unchanged = self._edits.ownership.info.get("unchanged")
+        if run.segment is not None and run.replace_revision is not None and run.done and not unchanged:
             self.host.report_status(strings.MANUSCRIPT_RETRANSLATED + _note(notices))
             return
         live_source = self._edits.payload["source"]
@@ -1203,7 +1204,7 @@ class TranslationRunner:
             self.host.report_status(
                 strings.MANUSCRIPT_TRANSLATE_LEFT.format(line=_line(live_source, first)) + _note(notices))
             self._translation_ui()
-        elif blank(live_source) or planned.unresolved or (not run.done and not run.tm_reused):
+        elif unchanged or blank(live_source) or planned.unresolved or (not run.done and not run.tm_reused):
             self.host.report_status(_note(notices))
             self._translation_ui()
         else:
