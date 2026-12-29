@@ -10,9 +10,8 @@ Pure Python + native kernel: no Qt, no HTTP.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
-
-import pytest
 
 from wuwaterm_client import consistency_lqa as clqa
 from wuwaterm_client import structured_formats as sf
@@ -54,7 +53,7 @@ def test_scan_and_single_step_undoable_propagation_via_pyo3() -> None:
         chosen_target="Yangyang",
     )
     preview = ctrl.preview_consistency_fix(req)
-    assert preview is not None and [item.patch.segment_index for item in preview.items] == [1, 2]
+    assert preview is not None and [item.segment_index for item in preview.patches] == [1, 2]
     res, outcome = ctrl.apply_consistency_preview(preview, (1, 2))
     assert res.applied == 2 and res.skipped == 0 and res.applied_segments == (1, 2)
     assert outcome.committed
@@ -65,6 +64,45 @@ def test_scan_and_single_step_undoable_propagation_via_pyo3() -> None:
     assert undone is not None
     assert ctrl.edits.payload["target"] == tgt
     assert not ctrl.edits.can_undo()
+
+
+def test_corrections_reuse_the_inspected_links_and_expire_with_rules_or_editor_history(monkeypatch) -> None:
+    ctrl = _controller("Skyward: Hello.\n\nSkyward: Bye.", "苍穹：你好。\n\n苍穹：再见。", "zh")
+    rule = clqa.PersonalTermRule("a", "Skyward", "天际", "zh", "preferred_term")
+    scan = clqa.scan_consistency_lqa(ctrl.consistency_snapshot(), personal_terms=[rule])
+    assert scan.snapshot and scan.glossary_drifts
+    assert clqa.scan_consistency_lqa(
+        ctrl.consistency_snapshot(), personal_terms=[rule], previous=scan,
+    ) is scan
+    request = clqa.ConsistencyPropagationRequest(
+        kind="personal_glossary_drift", source="Skyward", entry_id="a",
+        expected_target="天际", entry_kind="preferred_term", expected_snapshot=scan.snapshot,
+    )
+    preview = ctrl.preview_consistency_fix(request, personal_terms=[rule])
+    assert preview and len(preview.patches) == 2 and preview.snapshot.review is scan.snapshot.review
+    def unexpected_plan(*args, **kwargs):
+        raise AssertionError("Applying a preview must not run another plan")
+    monkeypatch.setattr(clqa, "plan_consistency_propagation", unexpected_plan)
+
+    # Identical kernel text, different user decision. A changed displayed patch
+    # or a changed official entry also invalidates the entire selection.
+    item = preview.patches[0]
+    altered = replace(item, replacement="别的")
+    for candidate, terms, official in (
+        (preview, [replace(rule, id="b")], []),
+        (preview, [replace(rule, target="换词")], []),
+        (preview, [rule], [clqa.KnownOfficialTerm("穹顶", "Skyward")]),
+        (replace(preview, patches=(altered, preview.patches[1])), [rule], []),
+    ):
+        result, outcome = ctrl.apply_consistency_preview(
+            candidate, [0, 1], personal_terms=terms, official_terms=official,
+        )
+        assert not result.applied and not outcome.committed and not ctrl.edits.can_undo()
+    result, _ = ctrl.apply_consistency_preview(preview, [1], personal_terms=[rule])
+    assert result.applied_segments == (1,) and ctrl.edits.payload["target"] == "苍穹：你好。\n\n天际：再见。"
+    assert ctrl.undo() is not None
+    result, _ = ctrl.apply_consistency_preview(preview, [0], personal_terms=[rule])
+    assert not result.applied and ctrl.edits.can_redo()
 
 
 def test_dnt_requires_source_surface_and_official_collision_blocks_drift_and_propagation() -> None:
@@ -94,7 +132,7 @@ def test_dnt_requires_source_surface_and_official_collision_blocks_drift_and_pro
         entry_kind="do_not_translate",
     )
     preview = ctrl.preview_consistency_fix(req, personal_terms=[dnt_rule], official_terms=official)
-    assert preview is not None and preview.official_collision is not None and preview.items == ()
+    assert preview is not None and preview.official_collision is not None and preview.patches == ()
     res, outcome = ctrl.apply_consistency_preview(
         preview, (0,), personal_terms=[dnt_rule], official_terms=official
     )
@@ -119,7 +157,7 @@ def test_stale_rule_protected_segment_and_structured_guard_never_push_undo() -> 
     )
     ctrl = _controller(src, tgt, "zh")
     preview_stale = ctrl.preview_consistency_fix(stale_req, personal_terms=[live_rule])
-    assert preview_stale is not None and preview_stale.items == ()
+    assert preview_stale is not None and preview_stale.patches == ()
     assert any(s.reason == "stale_selection" for s in preview_stale.skipped_segments)
     res_stale, out_stale = ctrl.apply_consistency_preview(
         preview_stale, (0,), personal_terms=[live_rule]
@@ -140,7 +178,7 @@ def test_stale_rule_protected_segment_and_structured_guard_never_push_undo() -> 
     preview_prot = ctrl.preview_consistency_fix(
         live_req, personal_terms=[live_rule]
     )
-    assert preview_prot is not None and preview_prot.items == ()
+    assert preview_prot is not None and preview_prot.patches == ()
     assert any(s.reason == "protected" for s in preview_prot.skipped_segments)
     res_prot, out_prot = ctrl.apply_consistency_preview(
         preview_prot, (0,), personal_terms=[live_rule]
@@ -151,7 +189,7 @@ def test_stale_rule_protected_segment_and_structured_guard_never_push_undo() -> 
     # Structured envelope guard rejects edits that violate displayability or slot integrity.
     parsed_srt = sf.parse_srt("1\n00:00:01,000 --> 00:00:02,000\nSkyward: Watch out.\n", "line.srt")
     preview_live = ctrl.preview_consistency_fix(live_req, personal_terms=[live_rule])
-    assert preview_live is not None and [item.patch.segment_index for item in preview_live.items] == [0]
+    assert preview_live is not None and [item.segment_index for item in preview_live.patches] == [0]
     res_rej, out_rej = ctrl.apply_consistency_preview(
         preview_live,
         (0,),
@@ -183,7 +221,7 @@ def test_stale_expected_snapshot_is_rejected_without_touching_draft_or_undo() ->
         expected_snapshot=ctrl.consistency_snapshot(),
     )
     old_preview = ctrl.preview_consistency_fix(old_req)
-    assert old_preview is not None and [item.patch.segment_index for item in old_preview.items] == [1]
+    assert old_preview is not None and [item.segment_index for item in old_preview.patches] == [1]
 
     # Simulate an edit adding a new inconsistent segment after the preview rendered.
     new_src = src + "\n\n秧秧：等等我。"
@@ -231,7 +269,7 @@ def test_protected_segments_are_skipped_by_propagation() -> None:
     )
     preview = ctrl.preview_consistency_fix(req)
     assert preview is not None
-    assert [item.patch.segment_index for item in preview.items] == [2]
+    assert [item.segment_index for item in preview.patches] == [2]
     assert any(item.segment_index == 1 and item.reason == "protected" for item in preview.skipped_segments)
     res, outcome = ctrl.apply_consistency_preview(preview, (2,))
     assert 1 not in res.applied_segments
@@ -271,8 +309,8 @@ def test_explicit_cross_paragraph_alignment_maps_protected_target_paragraphs_acc
         "target_index": 1, "target_hash": hashlib.sha256(b"Protected line one.").hexdigest(),
         "source_hash": None, "direction": None, "origin": "manual",
     }])
-    segments = ctrl.consistency_snapshot().segments
-    assert [(s.index, s.protected) for s in segments] == [(0, True), (1, False)]
+    links = ctrl.edits.ownership.snapshot.review_links()
+    assert [(i, protected) for i, _, _, protected in links] == [(0, True), (1, False)]
 
     req = clqa.ConsistencyPropagationRequest(
         kind="personal_glossary_drift",
@@ -286,7 +324,7 @@ def test_explicit_cross_paragraph_alignment_maps_protected_target_paragraphs_acc
         req, personal_terms=[rule]
     )
     assert preview is not None
-    assert [item.patch.segment_index for item in preview.items] == [1]
+    assert [item.segment_index for item in preview.patches] == [1]
     assert any(s.segment_index == 0 and s.reason == "protected" for s in preview.skipped_segments)
     assert not any(s.reason == "ignored" for s in preview.skipped_segments)
 
@@ -307,7 +345,7 @@ def test_explicit_cross_paragraph_alignment_maps_protected_target_paragraphs_acc
 
 def _mapped(src, tgt, indices):
     ctrl = _controller(src, tgt)
-    spans = [(s.index, s.target_start, s.target_end) for s in ctrl.consistency_snapshot().segments if s.index in indices]
+    spans = [(i, a, b) for i, _, (a, b), _ in ctrl.edits.ownership.snapshot.review_links() if i in indices]
     return clqa.map_lqa_segments_to_review_pairs(ctrl.edits.current_pairs(), spans)
 
 
@@ -352,9 +390,9 @@ def test_map_lqa_segments_to_review_pairs_and_over_512_segments_apply_and_undo()
     preview = ctrl.preview_consistency_fix(
         req, personal_terms=[rule]
     )
-    assert preview is not None and not preview.truncated and len(preview.items) == 514
+    assert preview is not None and not preview.truncated and len(preview.patches) == 514
     assert any(s.segment_index == 513 and s.reason == "protected" for s in preview.skipped_segments)
-    selected = tuple(item.patch.segment_index for item in preview.items)
+    selected = tuple(item.segment_index for item in preview.patches)
     assert 512 in selected and 514 in selected and 513 not in selected
 
     res, outcome = ctrl.apply_consistency_preview(
@@ -376,7 +414,7 @@ def test_map_lqa_segments_to_review_pairs_and_over_512_segments_apply_and_undo()
         source_label=preview.source_label,
         target_label=preview.target_label,
         snapshot=preview.snapshot,
-        items=preview.items[:1],
+        patches=preview.patches[:1],
         skipped_segments=(clqa.ConsistencySkippedSegment(0, "request_limit"),),
         truncated=True,
     )
@@ -418,7 +456,7 @@ def test_explicit_alignment_batch_apply_and_single_undo_restores_text_and_alignm
         entry_kind="preferred_term",
     )
     preview = ctrl.preview_consistency_fix(req, personal_terms=[rule])
-    assert preview is not None and [item.patch.segment_index for item in preview.items] == [0, 1]
+    assert preview is not None and [item.segment_index for item in preview.patches] == [0, 1]
 
     res, outcome = ctrl.apply_consistency_preview(preview, (0, 1), personal_terms=[rule])
     assert res.applied == 2 and outcome.committed and ctrl.edits.can_undo()
@@ -482,7 +520,7 @@ def test_only_segments_mentioning_the_term_appear_in_official_collision_skips() 
     preview = clqa.build_consistency_preview(
         _controller(src, tgt, protected={0}).consistency_snapshot(), req, personal_terms=[rule], official_terms=official
     )
-    assert preview.items == ()
+    assert preview.patches == ()
     assert preview.official_collision is not None
     # Segment 0 is protected but never mentions the term; only the real hit is reported.
     assert [(s.segment_index, s.reason) for s in preview.skipped_segments] == [
@@ -511,7 +549,7 @@ def test_official_collision_without_any_occurrence_still_blocks_and_reports_no_s
         _controller(src, tgt).consistency_snapshot(), req, personal_terms=[rule], official_terms=official
     )
     assert preview.official_collision is not None
-    assert preview.items == ()
+    assert preview.patches == ()
     assert preview.skipped_segments == ()
 
     plan = clqa.plan_consistency_propagation(
@@ -565,20 +603,6 @@ def test_explicit_segment_indices_still_reach_the_kernel_unfiltered() -> None:
         (0, "official_collision"),
         (3, "official_collision"),
     ]
-
-
-@pytest.mark.parametrize(
-    ("text", "term", "expected"),
-    [
-        ("cat①", "cat", True),
-        ("CAFÉ", "café", False),
-        ("New  York", "New York", False),
-        ("ｃａｔ", "cat", False),
-    ],
-)
-def test_source_term_matching_mirrors_kernel_ascii_folding(text: str, term: str, expected: bool) -> None:
-    """The kernel automaton is ASCII-case-insensitive over raw text: no NFKC or Unicode folding."""
-    assert clqa._source_contains_term(text, term) is expected
 
 
 def test_clean_control_text_strips_nul_and_lone_surrogates_in_fast_lqa_scan() -> None:

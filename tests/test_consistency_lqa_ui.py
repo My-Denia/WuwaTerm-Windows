@@ -9,6 +9,8 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QPushButton, QSpinBox  # noqa: E402
 
 from wuwaterm_client import consistency_lqa as clqa  # noqa: E402
@@ -28,6 +30,12 @@ from wuwaterm_client.ui.termbase_dialog import MyTermsPanel, TermbaseDialog  # n
 @pytest.fixture(scope="module")
 def qapp():
     return QApplication.instance() or QApplication([])
+
+
+def _uncheck(card, segment):
+    model = card.preview_scroll.model()
+    row = next(i for i, patch in enumerate(card.active_preview.patches) if patch.segment_index == segment)
+    assert model.setData(model.index(row), Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole)
 
 
 def _paired(payload):
@@ -601,7 +609,7 @@ def test_save_and_preview_12_patch_batch_partial_uncheck_single_undo_and_skips(q
         entry = store.add(source="主C", target="main DPS", direction="en", kind="preferred_term")
         preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
         assert preview is not None
-        assert [item.patch.segment_index for item in preview.items] == list(range(12))
+        assert [item.segment_index for item in preview.patches] == list(range(12))
         skipped_by_seg = {s.segment_index: s.reason for s in preview.skipped_segments}
         assert skipped_by_seg[12] == "protected"
         assert skipped_by_seg[13] == "not_found"
@@ -610,8 +618,8 @@ def test_save_and_preview_12_patch_batch_partial_uncheck_single_undo_and_skips(q
         assert "未定位旧译" in view.consistency_card.preview_skipped_label.text()
 
         # Uncheck 2 of the 12 patches (segments 2 and 7) -> apply only 10 patches.
-        view.consistency_card._preview_checkboxes[2].setChecked(False)
-        view.consistency_card._preview_checkboxes[7].setChecked(False)
+        _uncheck(view.consistency_card, 2)
+        _uncheck(view.consistency_card, 7)
         assert len(view.consistency_card.selected_preview_segments()) == 10
         assert strings.MANUSCRIPT_CONSISTENCY_PREVIEW_APPLY.format(n=10) == (
             view.consistency_card.preview_apply_button.text()
@@ -659,7 +667,7 @@ def test_preview_official_collision_blocks_even_official_rendering_and_guides_to
         preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
         assert preview is not None
         assert preview.official_collision is not None
-        assert preview.items == ()
+        assert preview.patches == ()
         assert not view.consistency_card.preview_apply_button.isEnabled()
         assert "Resonator" in view.consistency_card.preview_notice.text()
         assert not view.consistency_card.preview_official_guide_button.isHidden()
@@ -692,7 +700,7 @@ def test_preview_invalidates_on_draft_edit_and_rechecks_cleanly(qapp, tmp_path) 
         view._finish(outcome, editors=True)
         assert not view.consistency_card.preview_apply_button.isEnabled()
         assert strings.MANUSCRIPT_CONSISTENCY_PREVIEW_STALE in view.consistency_card.preview_notice.text()
-        assert not view.consistency_card.preview_items_host.isEnabled()
+        assert not view.consistency_card.preview_scroll.isEnabled()
 
         # Even forcing _apply_active_consistency_preview refuses to write.
         view._apply_active_consistency_preview((0, 1))
@@ -819,7 +827,7 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
             preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
             assert preview is not None
             # Uncheck segment 3 so ONLY segment 1 is changed.
-            view.consistency_card._preview_checkboxes[3].setChecked(False)
+            _uncheck(view.consistency_card, 3)
             view.consistency_card.preview_apply_button.click()
 
             # Zero automatic remote calls on apply!
@@ -893,7 +901,7 @@ def test_post_apply_scoped_review_button_is_on_demand_and_only_reviews_changed_p
             review_payloads.clear()
             semantic_payloads.clear()
             preview2 = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
-            assert preview2 is not None and [item.patch.segment_index for item in preview2.items] == [3]
+            assert preview2 is not None and [item.segment_index for item in preview2.patches] == [3]
             view.consistency_card.preview_apply_button.click()
             assert review_payloads == [] and semantic_payloads == []
             assert view.consistency_card.review_changed_button.text() == (
@@ -1046,7 +1054,7 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
             preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
             assert preview is not None
             # Uncheck alignment 0 so ONLY alignment 1 (review pair index 2) is changed.
-            view.consistency_card._preview_checkboxes[0].setChecked(False)
+            _uncheck(view.consistency_card, 0)
             view.consistency_card.preview_apply_button.click()
 
             assert review_payloads == [] and semantic_payloads == []
@@ -1093,7 +1101,7 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
             view._replace_document(mid_payload, None, _paired(mid_payload))
             mid_preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
             assert mid_preview is not None
-            view.consistency_card._preview_checkboxes[0].setChecked(False)
+            _uncheck(view.consistency_card, 0)
             view.consistency_card.preview_apply_button.click()
             assert view.consistency_card.review_changed_button.text() == (
                 strings.MANUSCRIPT_CONSISTENCY_REVIEW_CHANGED.format(n=1)
@@ -1130,7 +1138,7 @@ def test_short_manuscript_scoped_review_respects_explicit_alignments_and_truthfu
             view._replace_document(plain_payload, None, _paired(plain_payload))
             plain_preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
             assert plain_preview is not None
-            view.consistency_card._preview_checkboxes[1].setChecked(False)
+            _uncheck(view.consistency_card, 1)
             view.consistency_card.preview_apply_button.click()
             assert view.consistency_card.review_changed_button.text() == strings.MANUSCRIPT_CONSISTENCY_REVIEW_WHOLE
             view.consistency_card.review_changed_button.click()
@@ -1194,6 +1202,7 @@ def test_preview_pending_and_failed_collision_blocks_apply_and_recovers_on_reche
             assert preview is not None and task1 is not None
             await asyncio.sleep(0)
             assert preview.collision_state in ("checking", "unscheduled")
+            assert preview.plan is None and not preview.patches
             assert not view.consistency_card.preview_apply_button.isEnabled()
 
             # 2. Failed collision check keeps apply disabled and offers Recheck.
@@ -1313,7 +1322,7 @@ def test_official_collision_preview_without_occurrences_blocks_and_hides_skip_de
         )
         assert preview is not None
         assert preview.official_collision is not None
-        assert preview.items == ()
+        assert preview.patches == ()
         assert preview.skipped_segments == ()
         assert not view.consistency_card.preview_apply_button.isEnabled()
         assert "Resonator" in view.consistency_card.preview_notice.text()
@@ -1348,7 +1357,7 @@ def test_official_collision_preview_lists_only_the_segment_that_mentions_the_ter
         )
         assert preview is not None
         assert preview.official_collision is not None
-        assert preview.items == ()
+        assert preview.patches == ()
         assert [(s.segment_index, s.reason) for s in preview.skipped_segments] == [
             (39, "official_collision")
         ]
@@ -1404,7 +1413,7 @@ def test_hidden_inspector_defers_its_cards_until_opened(
         view.close()
 
 
-def test_lazy_preview_batches_preserve_selection_select_all_none_and_apply_undo(qapp, tmp_path) -> None:
+def test_bilingual_list_keeps_position_and_choices_through_lookup_and_undo(qapp, tmp_path, monkeypatch) -> None:
     store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-26T00:00:00Z")
     view = ManuscriptView(_dummy_client(), termbase_store=store)
     try:
@@ -1428,110 +1437,66 @@ def test_lazy_preview_batches_preserve_selection_select_all_none_and_apply_undo(
             source="秧秧",
             chosen_target="Yangyang",
         )
+        displayed = set()
+        context = clqa.ConsistencyPropagationPreview.context
+
+        def observed(plan, patch):
+            displayed.add(patch.segment_index)
+            return context(plan, patch)
+
+        monkeypatch.setattr(clqa.ConsistencyPropagationPreview, "context", observed)
         preview = view._open_consistency_preview(req_a, "秧秧", "Yangyang")
-        assert preview is not None and len(preview.items) == 130
         qapp.processEvents()
-        qapp.processEvents()
-
         card = view.consistency_card
-        bar = card.preview_scroll.verticalScrollBar()
-        # Initial batch renders 40 rows while all 130 stay selected.
-        assert len(card._preview_checkboxes) == 40
-        assert card._preview_items_layout.count() == 40
-        assert bar.maximum() > 0
-        assert card.selected_preview_segments() == tuple(range(1, n_a))
-
-        # Select None then scroll via real scrollbar to load batch 2: newly built checkboxes must be unchecked.
+        rows = card.preview_scroll
+        model = rows.model()
+        assert preview and model.rowCount() == len(card.selected_preview_segments()) == 130
+        assert len(displayed) < 20
         card.preview_select_none_button.click()
-        assert card.selected_preview_segments() == ()
-        assert not card.preview_apply_button.isEnabled()
-        bar.setValue(bar.maximum())
-        qapp.processEvents()
-        qapp.processEvents()
-        assert len(card._preview_checkboxes) == 80
-        assert not card._preview_checkboxes[41].isChecked()
-        assert not card._preview_checkboxes[80].isChecked()
-
-        # Select All then uncheck a single rendered item, then scroll via real scrollbar to load batch 3.
+        assert card.selected_preview_segments() == () and not card.preview_apply_button.isEnabled()
         card.preview_select_all_button.click()
-        assert card.selected_preview_segments() == tuple(range(1, n_a))
-        assert card._preview_checkboxes[41].isChecked()
-        card._preview_checkboxes[1].setChecked(False)
-        bar.setValue(bar.maximum())
-        qapp.processEvents()
-        qapp.processEvents()
-        assert len(card._preview_checkboxes) == 120
-        assert not card._preview_checkboxes[1].isChecked()
-        assert card._preview_checkboxes[81].isChecked()
-        assert card._preview_checkboxes[120].isChecked()
-        assert len(card.selected_preview_segments()) == 129
+        assert len(card.selected_preview_segments()) == 130
 
-        # Background refresh with unchanged items must not rebuild cards or jump scroll back to top.
-        scrolled_pos = bar.value()
-        assert scrolled_pos > 0
-        host_before = card.preview_items_host
+        # Talk to the native index, including rows that have never been displayed.
+        rows.setFocus()
+        QTest.keyClick(rows, Qt.Key.Key_End)
+        QTest.keyClick(rows, Qt.Key.Key_Space)
+        qapp.processEvents()
+        last = rows.currentIndex()
+        assert last.row() == 129 and last.data(Qt.ItemDataRole.CheckStateRole) == Qt.CheckState.Unchecked
+        assert "第130段" in last.data() and "Segment 130" in last.data()
+        assert 130 not in card.selected_preview_segments()
+        assert len(displayed) < 40
+        pos = rows.verticalScrollBar().value()
+        assert pos > 0
+        repaints = []
+        rows.model().dataChanged.connect(lambda *_: repaints.append(True))
         view._refresh_consistency_lqa(schedule_lookup=False, force=True)
         qapp.processEvents()
-        assert card.preview_items_host is host_before
-        assert len(card._preview_checkboxes) == 120
-        assert bar.value() == scrolled_pos
-        assert not card._preview_checkboxes[1].isChecked()
+        assert card.active_preview is preview
+        assert not repaints
+        assert rows.currentIndex() == last
+        # A reflow can fit an extra line at the end. Stay on the same row and within the new bounds.
+        assert rows.verticalScrollBar().value() == min(pos, rows.verticalScrollBar().maximum())
+        assert rows.viewport().rect().intersects(rows.visualRect(last))
+        assert 130 not in card.selected_preview_segments()
+        card.preview_locate_button.click()
+        assert view.status_label.text() == strings.MANUSCRIPT_LOCATED
 
-        # Changing only the unseen tail must leave the loaded rows and scroll position intact.
-        trimmed_preview = clqa.ConsistencyPropagationPreview(
-            request=preview.request,
-            source_label=preview.source_label,
-            target_label=preview.target_label,
-            snapshot=preview.snapshot,
-            items=preview.items[:-1],
-            skipped_segments=preview.skipped_segments,
-            already_matching_count=preview.already_matching_count,
-            truncated=preview.truncated,
-            official_collision=preview.official_collision,
-            collision_state=preview.collision_state,
-            stale=preview.stale,
-            entry_id=preview.entry_id,
-        )
-        card.render_preview(
-            trimmed_preview,
-            enabled=True,
-            on_apply=view._apply_active_consistency_preview,
-            on_recheck=view._recheck_active_consistency_preview,
-            on_cancel=view._cancel_active_consistency_preview,
-            on_jump=view._jump_to_span,
-            unchecked_segments=card.unchecked_preview_segments(),
-        )
-        qapp.processEvents()
-        qapp.processEvents()
-        assert len(card._preview_checkboxes) == 120
-        assert card.preview_items_host is host_before
-        assert bar.value() == scrolled_pos
-        assert len(card.selected_preview_segments()) == 128
-        assert not card._preview_checkboxes[1].isChecked()
-
-        # Switching to another term clears all previous cards with zero leftovers and resets scroll to top.
         req_b = clqa.ConsistencyPropagationRequest(
-            kind="source_rendering_inconsistency",
-            source="炽霞",
-            chosen_target="Chixia",
+            kind="source_rendering_inconsistency", source="炽霞", chosen_target="Chixia",
         )
-        preview_b = view._open_consistency_preview(req_b, "炽霞", "Chixia")
+        view._open_consistency_preview(req_b, "炽霞", "Chixia")
         qapp.processEvents()
-        assert preview_b is not None and len(preview_b.items) == 50
-        assert len(card._preview_checkboxes) == 40
-        assert card._preview_items_layout.count() == 40
-        assert bar.value() == 0
-        assert set(card._preview_checkboxes.keys()).isdisjoint(range(1, n_a))
-        assert all(box.isChecked() for box in card._preview_checkboxes.values())
+        assert model.rowCount() == len(card.selected_preview_segments()) == 50
+        assert rows.currentIndex().row() == rows.verticalScrollBar().value() == 0
+        assert "炽霞" in rows.currentIndex().data()
 
-        # Switch back to term A, uncheck segment 1, and apply (covers unrendered 41..130 too).
         view._open_consistency_preview(req_a, "秧秧", "Yangyang")
-        card._preview_checkboxes[1].setChecked(False)
+        QTest.keyClick(rows, Qt.Key.Key_Space)
         card.preview_apply_button.click()
         qapp.processEvents()
-        assert card.preview_host.isHidden()
-        assert len(card._preview_checkboxes) == 0
-        assert card._preview_items_layout.count() == 0
+        assert card.preview_host.isHidden() and model.rowCount() == 0
         updated = view.target_edit.raw_text()
         assert "Yanyang: Segment 1." in updated
         assert "Yangyang: Segment 130." in updated
@@ -1542,8 +1507,7 @@ def test_lazy_preview_batches_preserve_selection_select_all_none_and_apply_undo(
         qapp.processEvents()
         assert view.target_edit.raw_text() == tgt
         assert card.preview_host.isHidden()
-        assert len(card._preview_checkboxes) == 0
-        assert card._preview_items_layout.count() == 0
+        assert model.rowCount() == 0
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
