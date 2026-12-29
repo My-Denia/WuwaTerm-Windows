@@ -907,7 +907,7 @@ def _states(semantic: bool):
 
         asyncio.run(lookup())
         report = view.context_dialog.findChild(QPlainTextEdit).toPlainText()
-        if "官方确认" not in report or "检索候选" not in report:
+        if not all(label in report for label in ("官方对照", "声骸 · Echo", "检索候选", "声骸技能 · Echo Skill")):
             raise AssertionError("selection evidence did not load")
         return window
 
