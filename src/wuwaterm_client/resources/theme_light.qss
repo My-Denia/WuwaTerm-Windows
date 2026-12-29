@@ -775,18 +775,8 @@ QCheckBox::indicator:checked {
 
 #consistencyPreview QLabel,
 #consistencyPreview QWidget#inspectorBody,
-#consistencyPreview QScrollArea,
+#consistencyPreview QListView,
 #consistencyReviewBar {
-    background-color: transparent;
-}
-
-#consistencyPreviewItem {
-    background-color: @bg-surface@;
-    border: 1px solid @border-subtle@;
-    border-radius: 6px;
-}
-
-#consistencyPreviewItem QLabel {
     background-color: transparent;
 }
 

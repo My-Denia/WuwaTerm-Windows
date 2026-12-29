@@ -13,7 +13,6 @@ between services belongs here.
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import replace
 from typing import Any, Protocol, runtime_checkable
 
 from . import consistency_lqa as clqa
@@ -189,85 +188,6 @@ class DocumentRunController:
         self.reviews.cancel_repair_preview()
         self.reviews.stop_semantic("paused" if self.reviews.semantic_running() else None)
 
-    def _commit_consistency_plan(
-        self,
-        plan: clqa.ConsistencyPropagationPlan,
-        *,
-        can_display: Callable[[str], bool] | None = None,
-        structured_envelope: sf.StructuredEnvelope | None = None,
-        view_state: dict[str, Any] | None = None,
-    ) -> tuple[clqa.ConsistencyPropagationResult, EditOutcome]:
-        """Single commit path for all consistency patch applications (one undoable transaction)."""
-        payload = self.edits.payload
-        actionable_skipped = tuple(
-            s for s in plan.skipped_segments if s.reason not in ("already_matches", "not_applicable")
-        )
-        reported_skipped = actionable_skipped if (plan.patches or actionable_skipped) else plan.skipped_segments
-        if not plan.patches:
-            return (
-                clqa.ConsistencyPropagationResult(
-                    applied=0,
-                    skipped=len(reported_skipped),
-                    applied_segments=(),
-                    skipped_segments=reported_skipped,
-                    truncated=plan.truncated,
-                ),
-                EditOutcome(),
-            )
-        applied = clqa.apply_consistency_patches_to_draft(self.edits.ownership, plan.patches)
-        if applied.applied_count == 0:
-            return (
-                clqa.ConsistencyPropagationResult(
-                    applied=0,
-                    skipped=len(reported_skipped),
-                    applied_segments=(),
-                    skipped_segments=reported_skipped,
-                    truncated=plan.truncated,
-                ),
-                EditOutcome(),
-            )
-        if (
-            (can_display is not None and not can_display(applied.document.target))
-            or (
-                structured_envelope is not None
-                and not sf.validate_structured_target_slots(
-                    structured_envelope,
-                    applied.document.target,
-                    source_text=payload["source"],
-                    alignments=applied.document.query("slots"),
-                )
-            )
-        ):
-            return (
-                clqa.ConsistencyPropagationResult(
-                    applied=0,
-                    skipped=len(reported_skipped),
-                    applied_segments=(),
-                    skipped_segments=reported_skipped,
-                    rejected=True,
-                    truncated=plan.truncated,
-                ),
-                EditOutcome(),
-            )
-        outcome = self.edits.apply_edit(
-            {"target": applied.document.target},
-            view_state=view_state,
-            edits=applied.edits,
-            landing=applied.document,
-        )
-        return (
-            clqa.ConsistencyPropagationResult(
-                applied=applied.applied_count,
-                skipped=len(actionable_skipped),
-                applied_segments=applied.applied_segments,
-                skipped_segments=actionable_skipped,
-                truncated=plan.truncated,
-                edits=tuple(applied.edits),
-                post_target_spans=applied.post_target_spans,
-            ),
-            outcome,
-        )
-
     def consistency_snapshot(self) -> clqa.ConsistencyDraftSnapshot:
         edits = self.edits
         return clqa.ConsistencyDraftSnapshot(
@@ -336,38 +256,39 @@ class DocumentRunController:
         if self.consistency_snapshot() != preview.snapshot:
             return stale_res
 
-        preview_by_seg = {item.patch.segment_index: item.patch for item in preview.items}
-        selected_sorted = tuple(sorted({int(i) for i in selected_segment_indices if not isinstance(i, bool)}))
-        if not selected_sorted:
+        selected = {i for i in selected_segment_indices if type(i) is int}
+        if not selected:
             return clqa.ConsistencyPropagationResult(0, 0, (), ()), EditOutcome()
-        # Never expand scope beyond what was explicitly shown in the preview.
-        if any(idx not in preview_by_seg for idx in selected_sorted):
+        patches = preview.checked_patches(selected, personal_terms, official_terms)
+        if not patches:
             return stale_res
 
-        live_plan = clqa.plan_consistency_propagation(
-            preview.snapshot, replace(preview.request, segment_indices=selected_sorted),
-            personal_terms=personal_terms, official_terms=official_terms,
-        )
-        if live_plan.truncated:
-            return (
-                clqa.ConsistencyPropagationResult(
-                    0, len(live_plan.skipped_segments), (), live_plan.skipped_segments, truncated=True
-                ),
-                EditOutcome(),
-            )
-        live_by_seg = {patch.segment_index: patch for patch in live_plan.patches}
-        if len(live_by_seg) != len(selected_sorted):
+        applied = clqa.apply_consistency_patches_to_draft(self.edits.ownership, patches)
+        if not applied.applied_count:
             return stale_res
-        for idx in selected_sorted:
-            expected_patch = preview_by_seg[idx]
-            live_patch = live_by_seg.get(idx)
-            if live_patch != expected_patch:
-                return stale_res
-        return self._commit_consistency_plan(
-            live_plan,
-            can_display=can_display,
-            structured_envelope=structured_envelope,
-            view_state=view_state,
+        if (
+            (can_display is not None and not can_display(applied.document.target))
+            or (
+                structured_envelope is not None
+                and not sf.validate_structured_target_slots(
+                    structured_envelope, applied.document.target,
+                    source_text=payload["source"], alignments=applied.document.query("slots"),
+                )
+            )
+        ):
+            return clqa.ConsistencyPropagationResult(0, 0, (), (), rejected=True), EditOutcome()
+        outcome = self.edits.apply_edit(
+            {"target": applied.document.target}, view_state=view_state,
+            edits=applied.edits, landing=applied.document,
+        )
+        if not outcome.committed:
+            return stale_res
+        return (
+            clqa.ConsistencyPropagationResult(
+                applied.applied_count, 0, applied.applied_segments, (),
+                edits=tuple(applied.edits), post_target_spans=applied.post_target_spans,
+            ),
+            outcome,
         )
 
     def undo(self, *, view_state: dict[str, Any] | None = None) -> HistoryOutcome | None:

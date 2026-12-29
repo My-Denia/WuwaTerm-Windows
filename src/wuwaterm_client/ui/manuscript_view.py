@@ -3759,8 +3759,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             official = self._collect_official_terms()
         direction = self._payload.get("direction")
         snapshot = self._controller.consistency_snapshot() if direction in ("en", "zh") else None
-        scan = (clqa.scan_consistency_lqa(snapshot, personal_terms=personal_entries, official_terms=official)
-                if snapshot else clqa.EMPTY_CONSISTENCY_SCAN)
+        scan = clqa.scan_consistency_lqa(
+            snapshot, personal_terms=personal_entries, official_terms=official, previous=self._consistency_scan,
+        ) if snapshot else clqa.EMPTY_CONSISTENCY_SCAN
         self._consistency_scan = scan
         if hasattr(self, "consistency_overview"):
             self.consistency_overview.setText(
@@ -3776,7 +3777,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             enabled=not self._translating(),
             collisions=self._scan_collisions(personal_entries, scan, official, schedule=schedule_lookup),
             on_retry_collision=self.retry_official_collision_check,
-            draft_snapshot=snapshot,
         )
         self._sync_review_changed_button()
         self._sync_active_consistency_preview(official)
@@ -3994,14 +3994,19 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         collision_state = self._collision_gate_state_for_request(
             request, direction, personal_entries, official
         )
-        preview = self._controller.preview_consistency_fix(
-            request,
-            source_label=source_label,
-            target_label=target_label,
-            personal_terms=personal_entries,
-            official_terms=official,
-            collision_state=collision_state,
-        )
+        reviewed = self._consistency_scan.snapshot
+        previous = self.consistency_card.active_preview if refresh is not None else None
+        if (previous and reviewed and previous.snapshot == reviewed and previous.snapshot.rules == reviewed.rules
+                and previous.collision_state == collision_state
+                and previous.official_collision == clqa.find_official_term_collision(request.source, direction, official)):
+            preview = previous
+        else:
+            if reviewed is not None and reviewed == request.expected_snapshot:
+                request = replace(request, expected_snapshot=reviewed)
+            preview = self._controller.preview_consistency_fix(
+                request, source_label=source_label, target_label=target_label,
+                personal_terms=personal_entries, official_terms=official, collision_state=collision_state,
+            )
         if preview is None:
             return None
         if preview.stale:
@@ -4025,7 +4030,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             on_cancel=self._cancel_active_consistency_preview,
             on_jump=self._jump_to_span,
             on_goto_official=lambda s=preview.source_label: self._goto_official_term_finding(s),
-            unchecked_segments=self.consistency_card.unchecked_preview_segments() if refresh is not None else (),
+            refresh=refresh is not None,
             notice_override=notice_override,
         )
         if refresh is not None:
@@ -4150,7 +4155,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(feedback)
             return
 
-        unchecked_count = max(0, len(preview.items) - result.applied)
+        unchecked_count = max(0, len(preview.patches) - result.applied)
         skipped_count = len(preview.skipped_segments)
         if unchecked_count > 0 or skipped_count > 0:
             parts = [strings.MANUSCRIPT_CONSISTENCY_PREVIEW_PART_APPLIED.format(n=result.applied)]
@@ -4171,16 +4176,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             )
 
         self.consistency_card.clear_preview()
-        if edit_outcome.committed:
-            self._finish(edit_outcome, editors=True)
-            self._save_recovery_snapshot()
-            self._update_controls()
+        self._finish(edit_outcome, editors=True)
+        self._save_recovery_snapshot()
         self._changed_review = (
             self._controller.edits.ownership.revision,
             clqa.map_lqa_segments_to_review_pairs(self._controller.edits.current_pairs(), result.post_target_spans),
         )
         self._consistency_feedback = feedback
-        self._refresh_consistency_lqa()
+        self._refresh_derived()
         self.status_label.setText(feedback)
 
     def _review_last_applied_consistency_segments(self) -> bool:

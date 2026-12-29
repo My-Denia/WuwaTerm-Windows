@@ -377,9 +377,9 @@ def test_confirm_button_stores_and_protects_only_caret_paragraph_in_short_and_al
         view._open_consistency_preview(req, "秧秧", "Yangyang")
         preview = view.consistency_card.active_preview
         assert preview is not None
-        assert [i.patch.segment_index for i in preview.items] == [0, 3, 4]
+        assert [i.segment_index for i in preview.patches] == [0, 3, 4]
         assert (2, "protected") in {(s.segment_index, s.reason) for s in preview.skipped_segments}
-        view._apply_active_consistency_preview(tuple(i.patch.segment_index for i in preview.items))
+        view._apply_active_consistency_preview(tuple(i.segment_index for i in preview.patches))
         assert view._payload["target"].split("\n\n")[2] == t_paras[2]
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
@@ -453,7 +453,7 @@ def test_confirm_button_protects_single_paragraph_in_long_draft_and_hits_tm_reus
         view._open_consistency_preview(req, "秧秧", "Yangyang")
         preview = view.consistency_card.active_preview
         assert preview is not None
-        assert len(preview.items) == 38
+        assert len(preview.patches) == 38
         assert (20, "protected") in {(s.segment_index, s.reason) for s in preview.skipped_segments}
     finally:
         view.cancel_background_work(clear_recovery_draft=True)

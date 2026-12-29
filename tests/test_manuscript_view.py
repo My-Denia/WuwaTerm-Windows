@@ -3056,12 +3056,19 @@ def test_consistency_only_sees_linked_occurrences_and_their_protection(qapp) -> 
     view = ManuscriptView(ApiClient(None))
     install(view, "S0\n\nS1", "T0\n\nT1", paragraph_protection=[_protection(1, "T1")])
     edits = view._controller.edits
-    assert not view._controller.consistency_snapshot().segments
+    from wuwaterm_client import consistency_lqa as clqa
+
+    def scan():
+        return clqa.scan_consistency_lqa(view._controller.consistency_snapshot())
+
+    assert scan().scanned_segments == 0
     assert edits.record_alignment(edits.ownership, "align", (4, 6), (4, 6)) is not None
-    row, = view._controller.consistency_snapshot().segments
-    assert (row.source, row.target, row.protected) == ("S1", "T1", True)
+    paired = scan()
+    assert paired.scanned_segments == 1
+    _, (s, e), (t, u), protected = paired.snapshot.review[0]
+    assert (edits.ownership.source[s:e], edits.ownership.target[t:u], protected) == ("S1", "T1", True)
     view._undo_replace()
-    assert not view._controller.consistency_snapshot().segments
+    assert scan().scanned_segments == 0
 
 
 def test_a_whole_single_paragraph_replacement_keeps_protection_as_manual(qapp) -> None:
@@ -3179,7 +3186,7 @@ def test_splitting_a_hand_edited_paragraph_with_enter_keeps_both_halves_protecte
         qapp.processEvents()
         preview = view.consistency_card.active_preview
         assert preview is not None
-        assert [item.patch.segment_index for item in preview.items] == [3]
+        assert [item.segment_index for item in preview.patches] == [3]
         assert any(s.segment_index == 1 and s.reason == "protected" for s in preview.skipped_segments)
         view.consistency_card.preview_apply_button.click()
         qapp.processEvents()
@@ -3299,7 +3306,7 @@ def test_unify_find_replace_and_direction_toggle_preserve_protection_semantics(q
         view._open_consistency_preview(req, "秧秧", "Yangyang")
         assert view.consistency_card.active_preview is not None
         view._apply_active_consistency_preview(
-            tuple(item.patch.segment_index for item in view.consistency_card.active_preview.items)
+            tuple(item.segment_index for item in view.consistency_card.active_preview.patches)
         )
         assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {1, 2}
 
