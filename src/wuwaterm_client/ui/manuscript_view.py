@@ -1403,8 +1403,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         return strings.MANUSCRIPT_ISSUE_ITEM.format(
             state=label,
             category=strings.MANUSCRIPT_CATEGORY.get(record["category"], record["category"]),
-            source=record["source_excerpt"] or strings.MANUSCRIPT_ISSUE_NO_SIDE,
-            target=record["target_excerpt"] or strings.MANUSCRIPT_ISSUE_NO_SIDE)
+            source=" ".join(record["source_excerpt"].splitlines()) if record["source_excerpt"] else strings.MANUSCRIPT_ISSUE_NO_SIDE,
+            target=" ".join(record["target_excerpt"].splitlines()) if record["target_excerpt"] else strings.MANUSCRIPT_ISSUE_NO_SIDE)
 
     @property
     def hide_handled(self) -> bool:
