@@ -337,29 +337,21 @@ def build_proofsheet_export(
 def save_manuscript_file(
     path: Path,
     payload: dict[str, Any],
-    *,
-    segment_cursor: int | None,
 ) -> tuple[dict[str, Any], sr.Parts, tuple[str, ...], bool]:
     """Save ``payload`` to ``path`` and return normalized post-save metadata.
 
     Raises ``WorkfileError`` or ``OSError`` on failure without mutating ``payload``.
     """
-    parts = sr.parts_of(payload)
-    in_memory = payload
-    if parts.segments and segment_cursor is not None and 0 <= segment_cursor < len(parts.segments):
-        parts = sr.set_current(parts, segment_cursor)
-        in_memory = sr.with_parts(payload, parts)
-    file_parts, checks_left_out = sr.parts_for_file(parts)
-    to_write = in_memory if file_parts is parts else sr.with_parts(payload, file_parts)
+    to_write, checks_left_out = sr.with_file_parts(payload)
     written = save_workfile(path, to_write)
-    adopted_parts, features = sr.adopt_file_features(in_memory, written.get("review_features") or ())
+    adopted_parts, features = sr.adopt_file_features(payload, written.get("review_features") or ())
     return written, adopted_parts, features, checks_left_out
 
 
 def build_report_input(controller: DocumentRunController) -> dict[str, Any]:
     """Project the current manuscript and its checks without consulting any widgets."""
     edits, reviews, session = controller.edits, controller.reviews, controller.session
-    records = edits.records(reviews.term_basis)
+    records = reviews.segment_records()
     pairs = edits.current_pairs()
     payload = edits.review_payload()
     long_mode = edits.long_now()

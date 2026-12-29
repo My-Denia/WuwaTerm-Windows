@@ -1298,11 +1298,9 @@ def parts_for_file(parts: Parts) -> tuple[Parts, bool]:
     return Parts(segments, history, {"current": at, "completed": completed}), left_out
 
 
-def with_file_parts(payload: Mapping[str, Any], *, segment_cursor: int | None = None) -> tuple[dict[str, Any], bool]:
+def with_file_parts(payload: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
     """A copy of ``payload`` whose segment records fit ``MAX_SEGMENTS`` for disk."""
     parts = parts_of(payload)
-    if parts.segments and segment_cursor is not None and 0 <= segment_cursor < len(parts.segments):
-        parts = set_current(parts, segment_cursor)
     file_parts, left_out = parts_for_file(parts)
     return with_parts(payload, file_parts), left_out
 
