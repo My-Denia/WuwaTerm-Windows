@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from unittest.mock import patch
 
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QMimeData, Qt
@@ -177,7 +178,10 @@ def test_incremental_char_counts_match_full_recompute(qapp):
         cursor = view.source_edit.textCursor()
         cursor.setPosition(2)
         view.source_edit.setTextCursor(cursor)
-        QTest.keyClicks(view.source_edit, " xy")
+        # One undo group needs the opposite pane's reading position only once.
+        with patch.object(view.target_edit, "view_state", wraps=view.target_edit.view_state) as positions:
+            QTest.keyClicks(view.source_edit, " xy")
+            positions.assert_called_once_with()
         qapp.processEvents()
         assert view._char_counts() == (7, 6)
         QTest.keyClick(view.source_edit, Qt.Key.Key_Backspace)

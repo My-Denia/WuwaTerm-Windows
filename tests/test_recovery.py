@@ -493,7 +493,7 @@ def test_chunked_recovery_write_matches_plain_json_byte_for_byte(tmp_path: Path)
         "removed_source": [],
         "removed_target": [],
     }
-    recovery.save_recovery(path, payload, translation_state=ts)
+    recovery.save_recovery(path, payload | {"translation_state": ts})
     raw = path.read_bytes()
     parsed = json.loads(raw.decode("utf-8"))
     expected = (json.dumps(parsed, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
@@ -503,6 +503,36 @@ def test_chunked_recovery_write_matches_plain_json_byte_for_byte(tmp_path: Path)
     assert loaded.payload["source"] == payload["source"]
     assert loaded.payload["target"] == payload["target"]
     assert loaded.translation_state == ts
+
+
+def test_oversize_snapshot_keeps_last_readable_draft_until_an_edit_fits(tmp_path, monkeypatch, qapp):
+    path = tmp_path / "draft-own.json"
+    view = _view(path)
+    try:
+        view.source_edit.textCursor().insertText("今汐")
+        assert view._save_recovery_snapshot() and view._drafts.wait()
+        _drain_result(view)
+        original = path.read_bytes()
+        monkeypatch.setattr(recovery, "_MAX_ENVELOPE_BYTES", len(original))
+        view.source_edit.textCursor().insertText("\n\n漂泊者")
+        assert view._save_recovery_snapshot()
+        assert not view._drafts.wait()
+        _drain_result(view)
+        assert path.read_bytes() == original
+        assert not list(path.parent.glob("*.tmp-*"))
+        assert recovery.load_recovery(path).payload["source"] == "今汐"
+        assert view.source_edit.raw_text() == "今汐\n\n漂泊者"
+        assert view.status_label.text() == strings.RECOVERY_TOO_LARGE
+        assert not view._recovery_timer.isActive()
+        view.source_edit.selectAll()
+        view.source_edit.insertPlainText("角")
+        assert view._recovery_timer.isActive()
+        assert view._save_recovery_snapshot() and view._drafts.wait()
+        _drain_result(view)
+        assert recovery.load_recovery(path).payload["source"] == "角"
+        assert view.status_label.text() != strings.RECOVERY_TOO_LARGE
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
 
 
 def test_failed_background_write_retries_until_on_disk(tmp_path, monkeypatch, qapp):

@@ -805,7 +805,7 @@ def test_the_engine_imports_no_network_credential_manuscript_or_qt_code():
     assert not absolute & _FORBIDDEN_LOCAL_MODULES, absolute & _FORBIDDEN_LOCAL_MODULES
     assert relative == {"config", "file_io"}
     imports, local = _imported_modules(SRC / "file_io.py")
-    assert not local and imports <= {"os", "pathlib", "tempfile", "contextlib"}
+    assert not local and imports <= {"os", "pathlib", "tempfile", "contextlib", "typing"}
 
 
 def test_storing_matching_and_moving_a_memory_open_no_connection(tmp_path, monkeypatch):

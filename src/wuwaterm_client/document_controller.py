@@ -226,7 +226,6 @@ class DocumentRunController:
         official_terms: clqa.OfficialTermIndex | Sequence[clqa.KnownOfficialTerm | Mapping[str, Any]] | None = None,
         can_display: Callable[[str], bool] | None = None,
         structured_envelope: sf.StructuredEnvelope | None = None,
-        view_state: dict[str, Any] | None = None,
     ) -> tuple[clqa.ConsistencyPropagationResult, EditOutcome]:
         """Re-verify every preview invariant and commit checked patches in one atomic edit."""
         stale_res = (
@@ -278,7 +277,7 @@ class DocumentRunController:
         ):
             return clqa.ConsistencyPropagationResult(0, 0, (), (), rejected=True), EditOutcome()
         outcome = self.edits.apply_edit(
-            {"target": applied.document.target}, view_state=view_state,
+            {"target": applied.document.target},
             edits=applied.edits, landing=applied.document,
         )
         if not outcome.committed:
@@ -291,18 +290,18 @@ class DocumentRunController:
             outcome,
         )
 
-    def undo(self, *, view_state: dict[str, Any] | None = None) -> HistoryOutcome | None:
+    def undo(self) -> HistoryOutcome | None:
         if self.edits.can_undo():
             self.translator.stop_for_history(undo=True)
-        outcome = self.edits.step_history(undo=True, view_state=view_state)
+        outcome = self.edits.step_history(undo=True)
         if outcome is not None:
             self.translator.sync_edits(history=True)
         return outcome
 
-    def redo(self, *, view_state: dict[str, Any] | None = None) -> HistoryOutcome | None:
+    def redo(self) -> HistoryOutcome | None:
         if self.edits.can_redo():
             self.translator.stop_for_history(undo=False)
-        outcome = self.edits.step_history(undo=False, view_state=view_state)
+        outcome = self.edits.step_history(undo=False)
         if outcome is not None:
             self.translator.sync_edits(history=True)
         return outcome

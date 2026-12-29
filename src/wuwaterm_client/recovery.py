@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -30,6 +29,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from wuwaterm_client import config, gc_pause, manuscript
+from wuwaterm_client.file_io import atomic_writer
 
 RECOVERY_FORMAT = "wuwaterm-recovery-v1"
 RECOVERY_DIR_NAME = "recovery"
@@ -255,9 +255,12 @@ def save_recovery(
     payload: Mapping[str, Any],
     *,
     source_path: Path | str | None = None,
-    translation_state: Mapping[str, Any] | None = None,
 ) -> None:
     """Write the compatibility workfile and exact unit snapshot atomically."""
+    # The input has the same fields as a manual save. Keep the exact state
+    # outside the compatibility workfile so older editors can open the text.
+    payload = dict(payload)
+    translation_state = payload.pop("translation_state", None)
     dropped_conflicts = 0
     try:
         workfile_json = manuscript.serialize_workfile(payload)
@@ -276,17 +279,12 @@ def save_recovery(
     if translation_state is not None:
         envelope["translation_state"] = translation_state
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    try:
-        with tmp_path.open("wb") as handle:
-            _write_envelope(handle, envelope)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink()
-        raise
+    with atomic_writer(path) as handle:
+        _write_envelope(handle, envelope)
+        # The inner workfile can fit while the per-occurrence history
+        # pushes the recovery file past the reader's limit.
+        if handle.tell() > _MAX_ENVELOPE_BYTES:
+            raise manuscript.WorkfileError("workfile_too_large", "自动保存的稿件超过大小上限。")
 
 
 def load_recovery(path: Path) -> RecoveryState:
@@ -328,13 +326,17 @@ def load_recovery(path: Path) -> RecoveryState:
 _WRITER = futures.ThreadPoolExecutor(1, "recovery-draft")
 
 
-def _write_quietly(write: Callable[[], None]) -> bool:
+def _write_quietly(write: Callable[[], None]) -> bool | None:
+    """True on disk, False for a retry, None if these contents cannot fit."""
     with gc_pause.paused():
         try:
             write()
             return True
-        except (OSError, manuscript.WorkfileError):
-            pass  # A draft that cannot be written is skipped; the next one may be.
+        except manuscript.WorkfileError as exc:
+            if exc.code == "workfile_too_large":
+                return None
+        except OSError:
+            pass
         except Exception:
             sys.excepthook(*sys.exc_info())
     return False
@@ -347,7 +349,7 @@ class DraftWriter:
     def __init__(self) -> None:
         self._queued: list[futures.Future] = []
 
-    def submit(self, write: Callable[[], None]) -> futures.Future[bool]:
+    def submit(self, write: Callable[[], None]) -> futures.Future[bool | None]:
         self._drop_waiting()
         job = _WRITER.submit(_write_quietly, write)
         self._queued.append(job)
@@ -356,7 +358,7 @@ class DraftWriter:
     def wait(self) -> bool:
         """Until every draft still to be written is on disk; whether the last got there."""
         futures.wait(self._queued)
-        return bool(self._queued) and self._queued[-1].result()
+        return bool(self._queued) and self._queued[-1].result() is True
 
     def cancel(self) -> None:
         """Drop what has not started and wait for what has, so that a draft

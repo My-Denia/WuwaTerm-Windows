@@ -213,7 +213,7 @@ class LosslessEditor(QPlainTextEdit):
         shown = _display(raw)
         self._setting = True
         try:
-            mapped = None
+            mapped = change = None
             if keep_view and changes and not self._ime_active:
                 # One document mutation, even when hundreds of passages change.
                 # Preserve the actual occurrence at each end of the selection.
@@ -229,14 +229,17 @@ class LosslessEditor(QPlainTextEdit):
                 cursor.setPosition(self.position_of_raw_offset(b), QTextCursor.MoveMode.KeepAnchor)
                 cursor.insertText(_display(raw[a:b + len(raw) - len(self._raw)]))
             elif keep_view:
-                self._replace_changed(shown)
+                change = self._replace_changed(shown, raw)
             # Qt drops a U+FEFF that starts an inserted piece.
             if not keep_view or self.toPlainText() != shown:
                 super().setPlainText(raw)
                 if self.toPlainText() != shown:
                     raise ValueError("text cannot be represented by Qt")
-            self._raw = raw
-            self._points = list(_jumps(raw))
+            if change is None:
+                self._raw = raw
+                self._points = list(_jumps(raw))
+            else:
+                self._update_raw(raw, *change[:2])
             if mapped:
                 (start, end, _), (top, _, _), *rest = mapped
                 if rest:
@@ -252,11 +255,11 @@ class LosslessEditor(QPlainTextEdit):
         finally:
             self._setting = False
 
-    def _replace_changed(self, shown: str) -> None:
+    def _replace_changed(self, shown: str, raw: str) -> tuple[int, int, int] | None:
         old = self.toPlainText() if self._ime_active else _display(self._raw)
         change = compute_minimal_splice(old, shown)
         if change is None:
-            return
+            return None
         start, end, _ = change
         kept = len(old) - end
         line, added = old.rfind("\n", 0, start) + 1, len(shown) - len(old)
@@ -275,6 +278,11 @@ class LosslessEditor(QPlainTextEdit):
         cursor.setPosition(left + _width(old[start:end]), QTextCursor.MoveMode.KeepAnchor)
         cursor.insertText(shown[start:len(shown) - kept])
         scroll_to_position(self, top.position())
+        # Display offsets are raw scalar offsets unless a CRLF was folded or
+        # the input method temporarily removed text under composition.
+        if self._ime_active or len(old) != len(self._raw) or len(shown) != len(raw):
+            return compute_minimal_splice(self._raw, raw)
+        return change
 
     def _remember_cursor(self) -> None:
         cursor = self.textCursor()
@@ -612,30 +620,43 @@ class LosslessEditor(QPlainTextEdit):
         cur.setPosition(position + added, QTextCursor.MoveMode.KeepAnchor)
         return cur.selectedText().replace("\u2029", "\n")
 
-    def _commit(self, start: int, end: int, inserted: str) -> None:
+    def _update_raw(self, raw: str, start: int, end: int) -> None:
+        """Maintain the same offset map for typing, undo and programmatic edits."""
         old = self._raw
-        # Two independently displayed breaks must not become one CRLF at
-        # the join. An existing CR can now be the first half of a new pair.
-        scan = start
-        if start and old[start - 1] == "\r" and (inserted or old[end:end + 1]).startswith("\n"):
-            scan -= 1
-            inserted = "\n" + inserted
-        if inserted.endswith("\r") and old[end:end + 1] == "\n":
-            inserted += "\n"
-        first = bisect.bisect_right(self._points, scan, key=_RAW)
+        # Either splice boundary can split or join a CRLF.
+        if start and old[start - 1] == "\r":
+            start -= 1
+        if old[end:end + 1] == "\n":
+            end += 1
+        first = bisect.bisect_right(self._points, start, key=_RAW)
         last = bisect.bisect_right(self._points, end, key=_RAW)
-        delta = start + len(inserted) - end
+        delta = len(raw) - len(old)
         shift = self.document().characterCount() - 1 - self._position_of(len(old))
-        changed = list(_jumps(old[scan:start] + inserted, scan, self._position_of(scan)))
+        changed = list(_jumps(raw[start:end + delta], start, self._position_of(start)))
         if delta or shift:
             changed.extend((a + delta, b + shift) for a, b in self._points[last:])
             last = len(self._points)
         self._points[first:last] = changed
-        self._raw = old[:start] + inserted + old[end:]
+        self._raw = raw
+
+    def _commit(self, start: int, end: int, inserted: str) -> None:
+        old = self._raw
+        # Two independently displayed breaks must not become one CRLF at
+        # the join. An existing CR can now be the first half of a new pair.
+        if start and old[start - 1] == "\r" and (inserted or old[end:end + 1]).startswith("\n"):
+            inserted = "\n" + inserted
+        if inserted.endswith("\r") and old[end:end + 1] == "\n":
+            inserted += "\n"
+        self._update_raw(old[:start] + inserted + old[end:], start, end)
         self.last_edit = (start, end, len(inserted))
         self.last_edit_view = self._pending_view
         self._pending = self._pending_range = None
-        self.rawChanged.emit()
+        # A checkpoint requested by this signal belongs to the selection
+        # before the edit. A later command must read the live cursor.
+        try:
+            self.rawChanged.emit()
+        finally:
+            self.last_edit_view = None
 
     def _content_changed(self, position: int, removed: int, added: int) -> None:
         if self._setting or self._ignore_ime_changes:
