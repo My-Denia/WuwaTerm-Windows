@@ -1479,7 +1479,13 @@ def test_hidden_review_does_not_rebuild_or_act_on_an_old_selection_while_typing(
 def test_status_queries_stay_fast_with_many_issues_and_decisions(qapp) -> None:
     """1,024 issues x 128 decisions: one full rebuild of the issue list and one
     keystroke each stay well inside an interactive budget (it was seconds)."""
+    import gc
     import time
+
+    # The full suite leaves cycles from hundreds of destroyed Qt windows.
+    # Reclaim those before constructing this manuscript. Keep GC enabled
+    # throughout setup and the measured edit, including this view's objects.
+    gc.collect()
     view = _many_issues_view()
     view._show_track(TRACK_SEMANTIC)
     # Every issue here is low confidence, which Layer 2 folds by default; open
