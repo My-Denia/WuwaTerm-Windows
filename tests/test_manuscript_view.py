@@ -2079,19 +2079,22 @@ def test_conflicting_choices_have_undoable_resolve_and_save_plus_txt_export(
         assert len(view._payload["choices"]) == 2
         assert view._payload["source"] == "term"
 
-        # Cancelling save after one-click resolution must clear conflict list & indexes so
-        # stale UI state cannot trigger an IndexError in _remove_conflicting_choice.
+        # Cancelled and failed writes must leave the conflicting choices available
+        # to resolve individually and preserve the redo from the successful save.
         view._path = None
         assert not view.save_document()
-        assert view.conflict_list.count() > 0
+        assert view.conflict_list.count() == 2
         view.conflict_list.setCurrentRow(0)
-        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_args: ("", ""))
-        assert not view._resolve_conflicting_choices_and_save()
-        assert not view.conflict_label.isVisibleTo(view)
-        assert not view.conflict_list.isVisibleTo(view)
-        assert view.conflict_list.count() == 0
-        assert view._conflict_indexes == []
+        for name in ("", str(tmp_path)):  # cancelled picker, then a directory (write fails)
+            monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_args: (name, ""))
+            view.resolve_conflicts_save_button.click()
+            assert view.document_path is None
+            assert view._payload["choices"] == [first, second]
+            assert view.conflict_list.isVisibleTo(view)
+            assert view.conflict_list.currentRow() == 0
+            assert view.redo_button.isEnabled()
         view._remove_conflicting_choice()
+        assert view._payload["choices"] == [second]
     finally:
         view.close()
 

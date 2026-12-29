@@ -44,7 +44,7 @@ from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
 from ..document.edit_store import MemoryPair
 from ..document.ownership import Document, translation_of
-from ..document.state import encode
+from ..document.state import file_fields
 from ..document_controller import DocumentRunController
 from ..document_edits import (
     REASON_FAILED, REASON_FULL, REASON_NOT_APPLICABLE, REASON_RECONFIRM,
@@ -503,7 +503,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.remove_choice_button.clicked.connect(self._remove_conflicting_choice)
         self.resolve_conflicts_save_button = QPushButton(strings.MANUSCRIPT_RESOLVE_CONFLICTS_SAVE, self)
         self.resolve_conflicts_save_button.setObjectName("primaryButton")
-        self.resolve_conflicts_save_button.clicked.connect(self._resolve_conflicting_choices_and_save)
+        self.resolve_conflicts_save_button.clicked.connect(lambda: self.save_document(resolve_conflicts=True))
         self.export_prose_button = QPushButton(strings.MANUSCRIPT_EXPORT_PROSE, self)
         self.export_prose_button.clicked.connect(self.export_prose)
         # The document's character profiles (v7): one button, so the inspector
@@ -910,7 +910,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         state = controller.reviews.structure
         # Both lists read the same current session. Changes to coverage also
         # affect folded semantic issues, even without a visible row.
-        if text_changed or self._covered_count or (state.results and self._session.results):
+        # Clear the old list once when its last result goes away. Normal
+        # typing in an unchecked draft has no semantic rows to remap.
+        issues = self._session.results or self._open_issues or self._handled_count or self._rows_dirty
+        if self._covered_count or (state.results and self._session.results) or (text_changed and issues):
             self._refresh_semantic()
         else:
             self._render_layer_overview()
@@ -2650,7 +2653,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 *ref, choice, candidate["candidate_id"] if candidate is not None else None), message)
         else:
             latest = self._controller.edits.latest_trusted()
-            outcome = self._controller.edits.choose_document(finding, candidate, view_state=self._editor_state())
+            outcome = self._controller.edits.choose_document(finding, candidate)
             if outcome.reason == REASON_FULL:
                 self.status_label.setText(strings.MANUSCRIPT_TERM_CHOICE_FAILED)
                 return
@@ -2854,8 +2857,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._controller.reviews.set_review_state(state, detail=detail, request_id=request_id)
 
     def _editor_state(self) -> dict:
-        return {"side": self._last_side, "source": self.source_edit.view_state(),
-                "target": self.target_edit.view_state()}
+        return {"side": self._last_side,
+                "source": self.source_edit.last_edit_view or self.source_edit.view_state(),
+                "target": self.target_edit.last_edit_view or self.target_edit.view_state()}
 
     def _restore_editor_state(self, state: dict) -> None:
         editor = self.source_edit if state["side"] == "source" else self.target_edit
@@ -2929,7 +2933,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _apply_edit(self, value: dict, *, editors_already_updated: bool = False, edits: list | None = None,
                     landing: Document | None = None, join: int | None = None) -> None:
         outcome = self._controller.edits.apply_edit(
-            value, view_state=self._editor_state(), edits=edits,
+            value, edits=edits,
             landing=landing, join=join,
         )
         self._finish(outcome, editors=not editors_already_updated)
@@ -3081,7 +3085,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if job is not self._draft_job:
             return
         self._draft_job = None
-        if job.result():
+        written = job.result()
+        if written is None:
+            # Retry only on a new edit. A timer cannot make this draft fit.
+            self.status_label.setText(strings.RECOVERY_TOO_LARGE)
+        elif written:
             self._draft_settled()
         else:
             self._draft_missed()
@@ -3095,7 +3103,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _draft_settled(self) -> None:
         """The draft reached disk, or none is needed."""
         self._draft_misses = 0
-        if self.status_label.text() == strings.RECOVERY_SAVE_FAILED:
+        if self.status_label.text() in (strings.RECOVERY_SAVE_FAILED, strings.RECOVERY_TOO_LARGE):
             self.status_label.setText("")
 
     def _clear_recovery_draft(self) -> None:
@@ -3121,26 +3129,17 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             # Take what may change while this thread goes on; the writer encodes,
             # serializes and syncs. The ownership document is never altered.
             try:
-                snapshot, _ = sr.with_file_parts(
-                    copy_payload(self._controller.reviews.file_payload(self._segment_cursor)),
-                )
+                snapshot = copy_payload(self._controller.reviews.file_payload(self._segment_cursor))
             except WorkfileError:
                 self._draft_missed()
                 return False
-            write = partial(
-                save_recovery, self._recovery_path, snapshot, source_path=self._path,
-            )
+            path, source_path = self._recovery_path, self._path
             ownership = self._controller.edits.ownership
 
             def write_draft() -> None:
-                state = encode(ownership)
-                snapshot["alignments"] = ownership.query("legacy")
-                protection = ownership.protection(listed=True)
-                if protection:
-                    snapshot["paragraph_protection"] = protection
-                else:
-                    snapshot.pop("paragraph_protection", None)
-                write(translation_state=state)
+                to_write, _ = sr.with_file_parts(snapshot)
+                to_write.update(file_fields(ownership, draft=True))
+                save_recovery(path, to_write, source_path=source_path)
 
             owner = weakref.ref(self)
 
@@ -3216,8 +3215,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _direction_changed(self) -> None:
         if not self._updating:
             self.preview.display(None)
-            self._finish(self._controller.edits.set_direction(self.direction_combo.currentData(),
-                                                        view_state=self._editor_state()), editors=False)
+            self._finish(self._controller.edits.set_direction(self.direction_combo.currentData()), editors=False)
 
     def _on_edit(self, editor: LosslessEditor) -> None:
         if self._updating:
@@ -3227,11 +3225,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         old_text, text = self._payload[side], editor.raw_text()
         if text != old_text:
             self._update_char_count_for_edit(side, old_text, text, reported)
-        view_state = self._editor_state()
-        if editor.last_edit_view is not None:
-            view_state[side] = editor.last_edit_view
         outcome = self._controller.edits.edit_text(
-            side, text, edit=reported, view_state=view_state, transfer=editor.transfer, pasted=editor.pasting,
+            side, text, edit=reported, transfer=editor.transfer, pasted=editor.pasting,
             composing=editor.composition_continues,
         )
         self._finish(outcome, editors=False)
@@ -3387,14 +3382,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             (self.source_edit if source else self.target_edit).setFocus()
             return
         if action == "keep":
-            edits.protect(shown.delivery_check["id"], self._payload["direction"], self._editor_state())
+            edits.protect(shown.delivery_check["id"], self._payload["direction"])
             self._approval_applied()
             self.status_label.setText("已在本稿保留这段文字，可撤销。")
             return
         if action in ("undo", "redo"):
             self._step_history(undo=action == "undo")
             return edits.ownership
-        result = edits.record_alignment(shown, action, source, target, view_state=self._editor_state())
+        result = edits.record_alignment(shown, action, source, target)
         if result is None:
             return shown
         self._finish(result, editors=False)
@@ -3519,8 +3514,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """Undo and redo restore text, decisions and the semantic positions together."""
         if not (self._controller.edits.can_undo() if undo else self._controller.edits.can_redo()) or not self._input_ready():
             return
-        outcome = (self._controller.undo(view_state=self._editor_state()) if undo
-                   else self._controller.redo(view_state=self._editor_state()))
+        outcome = self._controller.undo() if undo else self._controller.redo()
         if outcome is None:
             return
         self._finish(outcome.edit, editors=True)
@@ -4133,7 +4127,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             official_terms=official,
             can_display=self.target_edit.can_display,
             structured_envelope=self._structured,
-            view_state=self._editor_state(),
         )
         if result.rejected:
             self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
@@ -4572,7 +4565,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return
 
         def apply_confirmed_protection() -> None:
-            if self._controller.edits.confirm(pair, active.direction, view_state=self._editor_state()):
+            if self._controller.edits.confirm(pair, active.direction):
                 self._approval_applied()
             else:
                 self._refresh_tm_panel()
@@ -4948,20 +4941,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._commit(self._controller.edits.remove_choice(self._conflict_indexes[row]), editors=True)
         self.status_label.setText(strings.MANUSCRIPT_CHOICE_REMOVED)
 
-    def _resolve_conflicting_choices_and_save(self, _checked: bool = False) -> bool:
-        """Undoably drop colliding historical choices and save the manuscript."""
-        if not self._input_ready():
-            return False
-        outcome = self._controller.edits.resolve_conflicting_choices_for_save()
-        self._conflict_mode = False
-        if outcome.committed:
-            self._commit(outcome, editors=False)
-        self._refresh_conflicts()
-        saved = self.save_document()
-        if saved and outcome.committed:
-            self.status_label.setText(strings.MANUSCRIPT_CONFLICTS_RESOLVED_SAVED)
-        return saved
-
     def export_prose(self, _checked: bool = False) -> bool:
         """Export current source and target prose as plain UTF-8 text (.txt)."""
         if not self._input_ready():
@@ -5036,7 +5015,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                         else "wuwaterm-manuscript-compatible.json")
         name, _ = QFileDialog.getSaveFileName(
             self, strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_TITLE, default_name,
-            strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_FILTER,
+            strings.MANUSCRIPT_FILE_FILTER,
         )
         if not name:
             return False
@@ -5085,7 +5064,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return self.save_document()
         return result == QMessageBox.StandardButton.Discard
 
-    def save_document(self, _checked: bool = False, *, save_as: bool = False) -> bool:
+    def save_document(self, _checked: bool = False, *, save_as: bool = False, resolve_conflicts: bool = False) -> bool:
         if not self._input_ready():
             return False
         path = None if save_as else self._path
@@ -5100,14 +5079,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         payload = edits.payload
         # Project file-only fields without touching the live draft on failure.
         to_write = self._controller.reviews.file_payload(self._segment_cursor)
-        to_write["alignments"] = edits.ownership.query("legacy")
-        state = encode(edits.ownership, draft=False)
-        protection = edits.ownership.protection(listed=True)
-        to_write["translation_state"] = state
-        if protection:
-            to_write["paragraph_protection"] = protection
-        else:
-            to_write.pop("paragraph_protection", None)
+        dropped = 0
+        if resolve_conflicts:
+            to_write, dropped = sanitize_duplicate_choices(to_write)
+        to_write.update(file_fields(edits.ownership, draft=False))
         if self._structured is not None:
             to_write["format_envelope"] = format_envelope_payload(self._structured)
         try:
@@ -5118,7 +5093,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 self._refresh_conflicts()
                 self.status_label.setText(strings.MANUSCRIPT_CHOICES_CONFLICT)
             else:
-                self.status_label.setText(strings.MANUSCRIPT_SAVE_FAILED.format(reason=str(exc)))
+                backup = strings.PROSE_BACKUP_HINT if exc.code == "workfile_too_large" else ""
+                self.status_label.setText(strings.MANUSCRIPT_SAVE_FAILED.format(reason=str(exc)) + backup)
                 if len(payload.get("segment_choice_history") or ()) > MAX_SEGMENT_CHOICE_HISTORY:
                     self._history_removal = True
                     self._refresh_conflicts()
@@ -5126,6 +5102,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         except OSError as exc:
             self.status_label.setText(strings.MANUSCRIPT_SAVE_FAILED.format(reason=str(exc)))
             return False
+        self._conflict_mode = False
+        if dropped:
+            # Only commit the choices after the atomic replacement. A cancelled
+            # picker or failed write must not consume the reader's undo or redo.
+            choices = {key: to_write[key] for key in ("choices", "semantic_decisions", "segments") if key in to_write}
+            self._finish(edits.apply_edit(choices), editors=False)
         for key in ("semantic_decisions", "semantic_texts", "semantic_history", "format_envelope",
                     "entity_profiles"):
             empty = key in ("format_envelope", "entity_profiles") and not written.get(key)
@@ -5139,14 +5121,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._payload.pop("review_features", None)
         if payload.get("segments"):
             edits.put_parts(adopted_parts)
-        self._conflict_mode = False
         self._refresh_conflicts()
         self._path = path
         self._controller.edits.mark_saved()
-        self.status_label.setText(
-            f"{strings.MANUSCRIPT_SAVE_DONE} {strings.MANUSCRIPT_SAVE_CHECKS_LEFT_OUT}"
-            if checks_left_out else strings.MANUSCRIPT_SAVE_DONE
-        )
+        saved = strings.MANUSCRIPT_CONFLICTS_RESOLVED_SAVED if dropped else strings.MANUSCRIPT_SAVE_DONE
+        self.status_label.setText(f"{saved} {strings.MANUSCRIPT_SAVE_CHECKS_LEFT_OUT}" if checks_left_out else saved)
         self._update_controls()
         self.documentSaved.emit()
         return True
@@ -5168,9 +5147,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if not self.source_edit.can_display(value["source"]) or not self.target_edit.can_display(value["target"]):
                 raise ValueError(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
             return value
-        if is_report_file(Path(name)):
-            self.status_label.setText(strings.MANUSCRIPT_REPORT_NOT_MANUSCRIPT)
-            return False
         try:
             value = read_candidate()
             # Only a dirty document can open a dialog that changes the selected
@@ -5180,7 +5156,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                     return False
                 value = read_candidate()
         except (OSError, WorkfileError, ValueError) as exc:
-            self.status_label.setText(strings.MANUSCRIPT_OPEN_FAILED.format(reason=str(exc)))
+            self.status_label.setText(strings.MANUSCRIPT_REPORT_NOT_MANUSCRIPT if is_report_file(Path(name))
+                                      else strings.MANUSCRIPT_OPEN_FAILED.format(reason=str(exc)))
             return False
         self._replace_document(value, Path(name))
         self.documentOpened.emit(name)
@@ -5244,7 +5221,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         unreadable = edits.open_document(value, read)
         self._show_payload(keep_view=False)
         self._controller.reviews.restore_semantic()
-        self._refresh_semantic()
         if imported is not None:
             self._structured = replace(imported, import_revision=edits.ownership.revision)
             self._payload["format_envelope"] = format_envelope_payload(imported)
@@ -5406,6 +5382,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return False
         path = Path(paths[0])
         suffix = path.suffix.lower()
+        if suffix == ".wuwaterm":
+            return self.open_path(path)
         if suffix == ".json":
             kind, parsed, error = read_json_import(path)
             if error is not None:

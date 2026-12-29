@@ -98,8 +98,9 @@ def test_drop_import_export_cancel_and_write_failure_preserve_files(
     assert out_path.read_bytes() == saved_bytes
 
 
+@pytest.mark.parametrize("filename", ["saved.json", "saved.WuwaTerm"])
 def test_json_import_vs_manuscript_open_clears_structured_state(
-    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str
 ) -> None:
     kv_path = tmp_path / "strings.json"
     kv_path.write_bytes('{"hero": "今汐"}'.encode("utf-8"))
@@ -107,13 +108,14 @@ def test_json_import_vs_manuscript_open_clears_structured_state(
     assert view.import_files([str(kv_path)], "source")
     assert view.source_edit.raw_text() == "今汐"
 
-    manuscript_path = tmp_path / "saved.json"
+    manuscript_path = tmp_path / filename
     payload = empty_workfile()
     payload.update(source="原文", target="译文", direction="zh")
     save_workfile(manuscript_path, payload)
     monkeypatch.setattr(view, "confirm_discard", lambda: True)
     assert view.import_files([str(manuscript_path)], "source")
     assert view.document_path == manuscript_path
+    assert (view.source_edit.raw_text(), view.target_edit.raw_text()) == ("原文", "译文")
     # Structured export is unavailable once replaced by a regular manuscript.
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (_ for _ in ()).throw(AssertionError))
     assert not view.export_structured()

@@ -82,7 +82,7 @@ def _line(text: str, offset: int) -> int:
 
 
 # The hints that say a line is still waiting.
-_WAITING_KINDS = ("blocked", "short", "ambiguous", "mixed", "align")
+_WAITING_KINDS = ("blocked", "short", "ambiguous", "align")
 
 
 def _note(notices: Sequence[Notice]) -> str:

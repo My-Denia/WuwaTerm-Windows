@@ -19,7 +19,7 @@ from __future__ import annotations
 import copy
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     from .document.ownership import Document
@@ -163,7 +163,7 @@ class HistoryEntry:
     value: dict[str, Any]
     session: dict[str, Any]
     view: dict[str, Any] | None
-    ownership: Document
+    restore: Callable[[Document], Document]
     serial: int = 0
 
 
