@@ -27,6 +27,7 @@ server's cancellation over a view that has already been cleared for a new one.
 from __future__ import annotations
 
 import asyncio
+from uuid import uuid4
 
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QGuiApplication, QTextCursor
@@ -46,6 +47,7 @@ from .. import knowledge, semantic, strings
 from ..api import ApiClient, QuickDraft, TranslationResult
 from ..errors import ERROR_CANCELLED, ERROR_LLM_UNAVAILABLE, ClientError
 from ..client_factory import DirectClient
+from ..document.ownership import Document
 from ..services.streaming import DocumentText
 from .components import (
     ChevronComboBox,
@@ -101,6 +103,31 @@ _KIND_LABELS = {
 _MISS_BADGE_KIND = "fuzzy"
 
 
+def _received_document(source: str, shown: str, draft: QuickDraft) -> Document:
+    """Keep the checked wire ranges and the exact editor text, including separators."""
+    if not draft.done:
+        return Document.reopen(source, shown)
+    wire = DocumentText(source)
+    units = []
+    left = 0
+    for row, value in zip(draft.done, draft.output, strict=True):
+        text = value.replace("\r\n", "\n").replace("\r", "\n")
+        if not shown.startswith(text, left):
+            return Document.reopen(source, shown)
+        right = left + len(text)
+        if text.strip():
+            units.append(dict(start=wire.original(row["start"]), end=wire.original(row["end"]),
+                              left=left, right=right, drafted=True, refs=row["refs"]))
+        left = right
+    if left == len(shown):
+        try:
+            return Document.seed(source, shown, units)
+        except ValueError:
+            pass
+    # A mismatch can invalidate the links, never the visible answer.
+    return Document.reopen(source, shown)
+
+
 class TranslateView(QWidget):
     def __init__(
         self,
@@ -121,7 +148,6 @@ class TranslateView(QWidget):
         self._partial = QuickDraft()
         self._request_id: str | None = None
         self._capabilities: frozenset[str] | None = None
-        self._prompt_ref_record: knowledge.PromptReferenceRecord | None = None
         self._prompt_refs_sized = False
         # Supplied by whoever owns the settings and token flows. An action
         # with no handler is left off the banner rather than drawn as a
@@ -175,7 +201,7 @@ class TranslateView(QWidget):
         self.copy_result_button.setEnabled(False)
         self.copy_result_button.clicked.connect(self._on_copy_result_clicked)
         self.result_edit.textChanged.connect(
-            lambda: self.copy_result_button.setEnabled(bool(self.result_edit.toPlainText()))
+            lambda: self.copy_result_button.setEnabled(not self.result_edit.document().isEmpty())
         )
 
         self.kind_badge = KindBadge(self)
@@ -249,9 +275,8 @@ class TranslateView(QWidget):
 
         self.open_manuscript = QPushButton("转入稿件", self)
         self.open_manuscript.setEnabled(False)
-        self._completed_source = None
-        self._completed_direction = None
-        self._completed_draft = QuickDraft()
+        self._answer: Document | None = None
+        self._answer_direction: str | None = None
 
         def editor_surface(label: QLabel, editor: QPlainTextEdit) -> QFrame:
             surface = QFrame(self)
@@ -302,7 +327,7 @@ class TranslateView(QWidget):
         self.prompt_references_panel = PromptReferencesPanel(
             self.prompt_references_scroll, compact=False, expanded=True
         )
-        self.prompt_references_panel.clear_requested.connect(self._on_prompt_references_cleared)
+        self.prompt_references_panel.clear_requested.connect(self.prompt_references_scroll.hide)
         self.prompt_references_scroll.setWidget(self.prompt_references_panel)
         self.prompt_references_scroll.hide()
 
@@ -406,7 +431,7 @@ class TranslateView(QWidget):
         )
         self.prompt_references_panel.set_enabled_capability(prompt_refs_on)
         self.prompt_references_scroll.setVisible(
-            prompt_refs_on and self._prompt_ref_record is not None
+            prompt_refs_on and self.prompt_references_panel.record is not None
         )
         knowledge_unavailable = (
             capabilities is not None and knowledge.CAPABILITY_KNOWLEDGE_RETRIEVAL not in capabilities
@@ -423,20 +448,6 @@ class TranslateView(QWidget):
             selected = self.input_edit.textCursor().selectedText().strip()
             if selected:
                 self.knowledge_panel.prefill(selected, expand=True, submit=False)
-
-    def _on_prompt_references_cleared(self) -> None:
-        self._prompt_ref_record = None
-        self.prompt_references_scroll.hide()
-
-    def _refresh_prompt_references_staleness(self) -> None:
-        record = self._prompt_ref_record
-        if record is None:
-            return
-        stale = record.is_stale(
-            source_text=self.input_edit.toPlainText(),
-            target_text=self.result_edit.toPlainText(),
-        )
-        self.prompt_references_panel.set_stale(stale)
 
     def set_api_client(self, api_client: ApiClient) -> None:
         """Replace the active client during a direct/remote hot switch."""
@@ -465,38 +476,28 @@ class TranslateView(QWidget):
         self._generation += 1
         self._task = None
         self._partial = QuickDraft()
-        self._completed_draft = QuickDraft()
         self._capabilities = None
-        self._prompt_ref_record = None
         self.retrieval_bar.set_capabilities(None)
         self.knowledge_panel.reset_for_endpoint_change()
         self.prompt_references_panel.set_enabled_capability(False)
-        self.prompt_references_panel.clear_record()
-        self.prompt_references_scroll.hide()
-        self.result_edit.setPlainText("")
         self.status_label.clear()
         self._clear_outcome_surfaces()
         self._set_idle()
 
     # -- request lifecycle -------------------------------------------------
 
-    def manuscript_draft(self):
-        """``(source, translation, direction, segments)`` for the manuscript.
-        ``segments``: untouched machine-translated units, each with the source
-        range it translates, so the manuscript owns them as machine drafts."""
+    def manuscript_draft(self) -> tuple[Document, str | None]:
         source = self.input_edit.toPlainText()
         direction = self._selected_direction()
         shown = self.result_edit.toPlainText()
-        completed = source == self._completed_source and direction in (None, self._completed_direction)
-        draft = self._completed_draft if completed else self._partial  # emptied by any change of input or direction
-        if not draft.done:
-            return (source, shown, self._completed_direction, []) if completed else (source, "", direction, [])
-        if shown != draft.text().replace("\r\n", "\n").replace("\r", "\n"):
-            return source, shown, draft.direction, []
-        doc = DocumentText(source)
-        return source, "", draft.direction, [
-            (doc.original(d["start"]), doc.original(d["end"]), draft.output[d["start"]], d["refs"]) for d in draft.done
-        ]
+        if self._can_replace(source, direction):
+            answer = self._answer
+            if shown != answer.target:
+                answer = Document.reopen(source, shown)
+            return answer, self._answer_direction
+        if self._partial.done and self._task is None:
+            return _received_document(source, shown, self._partial), self._partial.direction
+        return Document.seed(source), direction
 
     def _selected_direction(self) -> str | None:
         value = self.direction_combo.currentData()
@@ -504,18 +505,26 @@ class TranslateView(QWidget):
             return None
         return value
 
-    def _show_preview(self, text: str | None) -> None:
-        self.open_manuscript.setEnabled(not text and bool(self.input_edit.toPlainText().strip()))
-        self.preview.display(text)
+    def _can_replace(self, text: str, direction: str | None) -> bool:
+        return self._answer is not None and self._answer.source == text and direction in (None, self._answer_direction)
 
     def _on_input_changed(self) -> None:
-        self._partial = QuickDraft()
-        self._cancel_in_flight()
-        self._show_preview(None)
+        if self._task is not None or self._partial.direction or self._partial.replacement:
+            self._partial = QuickDraft()
+        if self._task is not None:
+            # A transport may return a result despite cancellation. Retire the
+            # request before enabling a new one, even for an edit followed by undo.
+            self._generation += 1
+            self._cancel_in_flight()
+            self._task = None
+            self.preview.display(None)
+            self._set_idle()
+        else:
+            self._refresh_submit()
+        self.status_label.clear()
         if self.field_error.is_showing():
             self.field_error.clear()
             mark_field_invalid(self.input_edit, False)
-        self._refresh_prompt_references_staleness()
 
     def _on_translate_clicked(self) -> None:
         text = self.input_edit.toPlainText()
@@ -531,8 +540,10 @@ class TranslateView(QWidget):
     def _start_translate(self, text: str, to: str | None) -> None:
         self._generation += 1
         generation = self._generation
-        self._clear_outcome_surfaces()
-        self._set_busy(True)
+        if self._can_replace(text, to) and not self._partial.replacement:
+            self._partial.replacement = uuid4()
+        self._clear_outcome_surfaces(keep_result=bool(self._partial.replacement))
+        self._enter_running()
         self._task = asyncio.ensure_future(self._run_translate(text, to))
         # A task cancelled before its first step never runs its own body, so
         # the coroutine's own finally never executes and the buttons would
@@ -544,10 +555,10 @@ class TranslateView(QWidget):
     def _on_task_finished(self, task: asyncio.Task, generation: int) -> None:
         if not self._is_current(generation):
             return
-        if task.cancelled():
+        if task.cancelled() and self._task is task:
             self._show_error(ClientError(ERROR_CANCELLED))
-        self._set_idle()
-        self._task = None
+            self._set_idle()
+            self._task = None
 
     def _on_cancel_clicked(self) -> None:
         task = self._task
@@ -559,7 +570,7 @@ class TranslateView(QWidget):
     def cancel_background_work(self) -> None:
         self._generation += 1
         self._cancel_in_flight()
-        self._show_preview(None)
+        self.preview.display(None)
         self.knowledge_panel.cancel_background_work()
 
     def _cancel_in_flight(self) -> None:
@@ -608,10 +619,9 @@ class TranslateView(QWidget):
             else None
         )
         try:
-            def render(value):
-                if (self._is_current(generation) and self.input_edit.toPlainText() == text
-                        and not asyncio.current_task().cancelling()):
-                    self._show_preview(value)
+            def render(value, *, prefix=""):
+                if self._is_current(generation) and not asyncio.current_task().cancelling():
+                    self.preview.display(value, prefix=prefix)
 
             def waiting(seconds):
                 if self._is_current(generation):
@@ -632,9 +642,11 @@ class TranslateView(QWidget):
                 self._show_error(ClientError(ERROR_CANCELLED))
         else:
             if self._is_current(generation):
-                completed_draft, self._partial = self._partial, QuickDraft()
-                self._show_result(result, source_text=text, want_prompt_refs=want_prompt_refs)
-                self._completed_draft = completed_draft
+                if asyncio.current_task().cancelling():
+                    self._show_error(ClientError(ERROR_CANCELLED))
+                else:
+                    self._show_result(result, source_text=text, want_prompt_refs=want_prompt_refs)
+                    self._partial = QuickDraft()
         finally:
             if self._is_current(generation):
                 self._set_idle()
@@ -645,13 +657,9 @@ class TranslateView(QWidget):
 
     # -- button and progress states ----------------------------------------
 
-    def _set_busy(self, busy: bool) -> None:
-        if busy:
-            self._enter_running()
-        else:
-            self._set_idle()
-
     def _enter_running(self) -> None:
+        self.open_manuscript.setEnabled(False)
+        self.copy_result_button.setEnabled(False)
         self.translate_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
         self.retrieval_bar.set_busy(True)
@@ -680,6 +688,7 @@ class TranslateView(QWidget):
         # the button clickable on the setup screen even after the endpoint
         # state had disabled it.
         self._apply_endpoint_state()
+        self.copy_result_button.setEnabled(not self.result_edit.document().isEmpty())
         self.retrieval_bar.set_busy(False)
         self.cancel_button.setEnabled(False)
         self.progress_line.stop()
@@ -697,37 +706,49 @@ class TranslateView(QWidget):
         """
         configured = self._api_client.is_configured
         self.translate_button.setEnabled(configured)
+        self._refresh_submit()
+        if hasattr(self, "knowledge_panel"):
+            self.knowledge_panel._sync_controls()
+
+    def _refresh_submit(self) -> None:
+        source = self.input_edit.toPlainText()
+        again = self._can_replace(source, self._selected_direction())
+        self.open_manuscript.setEnabled(bool(source.strip()))
+        previous = not again and not self.result_edit.document().isEmpty() and not self._partial.done
+        self.result_label.set_full_text("上次译文" if previous else strings.RESULT_LABEL)
+        if self.prompt_references_panel.record is not None:
+            self.prompt_references_panel.set_stale(not again)
+        self.open_manuscript.setText("转入稿件核对" if again and self._answer.delivery_check else "转入稿件")
+        self.translate_button.setText(
+            strings.TRANSLATE_RETRY_AGAIN if self._partial.replacement else
+            strings.TRANSLATE_AGAIN if again else
+            strings.MANUSCRIPT_TRANSLATE_RESUME if self._partial.done else strings.TRANSLATE_BUTTON
+        )
         unconfigured_tip = (
             strings.TOOLTIP_NEEDS_LOCAL_DICTIONARY
             if isinstance(self._api_client, DirectClient)
             else strings.TOOLTIP_NEEDS_ENDPOINT
         )
-        self.translate_button.setToolTip("" if configured else unconfigured_tip)
-        if hasattr(self, "knowledge_panel"):
-            self.knowledge_panel._sync_controls()
+        tip = strings.TRANSLATE_AGAIN_TIP if again else ""
+        self.translate_button.setToolTip(tip if self._api_client.is_configured else unconfigured_tip)
 
     # -- rendering ---------------------------------------------------------
 
-    def _clear_outcome_surfaces(self) -> None:
-        """Take down everything the PREVIOUS outcome put on screen.
-
-        Called before a request starts and when the address changes. The
-        source text is deliberately not part of this: it is the owner's own
-        input, and a failed request is exactly when they need it kept.
-        """
-        self._completed_source = None
-        self._completed_draft = QuickDraft()
-        self._show_preview(None)
+    def _clear_outcome_surfaces(self, *, keep_result: bool = False) -> None:
+        self.preview.display(None)
         self.banner.clear()
         self.field_error.clear()
         mark_field_invalid(self.input_edit, False)
+        self.cancel_note.clear()
+        self.cancel_note.setVisible(False)
+        if keep_result:
+            return
+        self._answer = None
+        self._answer_direction = None
         self.kind_badge.setVisible(False)
         self.miss_badge.setVisible(False)
         self.miss_note.clear()
         self.miss_note.setVisible(False)
-        self.cancel_note.clear()
-        self.cancel_note.setVisible(False)
-        self._prompt_ref_record = None
         self.prompt_references_panel.clear_record()
         self.prompt_references_scroll.hide()
         self._render_request_id()
@@ -737,6 +758,7 @@ class TranslateView(QWidget):
         # taken down, so a stale answer sat under new source text wearing no
         # provenance at all - which is exactly how it gets read as the answer
         # to the input now on screen.
+        self.result_label.set_full_text(strings.RESULT_LABEL)
         self.result_edit.setPlainText("")
 
     def _render_request_id(self, request_id: str | None = NO_REQUEST) -> None:
@@ -785,9 +807,10 @@ class TranslateView(QWidget):
         self.cancel_note.clear()
         self.cancel_note.setVisible(False)
 
-        self._completed_source = source_text
-        self._completed_direction = result.direction
         self.result_edit.setPlainText(result.text)
+        self._answer_direction = result.direction
+        self._answer = (_received_document(source_text, self.result_edit.toPlainText(), self._partial)
+                        if source_text is not None else None)
 
         # An unknown kind keeps the service's own word for it; only the shape
         # degrades. Inventing a translation for a kind this release has never
@@ -803,7 +826,10 @@ class TranslateView(QWidget):
         self.miss_note.setText(strings.DICTIONARY_MISS_NOTE)
         self.miss_note.setVisible(result.dictionary_miss)
 
-        if want_prompt_refs or result.prompt_references is not None:
+        if not want_prompt_refs and result.prompt_references is None:
+            self.prompt_references_panel.clear_record()
+            self.prompt_references_scroll.hide()
+        else:
             record = knowledge.PromptReferenceRecord(
                 scope="document",
                 segment_index=None,
@@ -814,7 +840,6 @@ class TranslateView(QWidget):
                 source_text=source_text if source_text is not None else self.input_edit.toPlainText(),
                 target_text=result.text,
             )
-            self._prompt_ref_record = record
             self.prompt_references_panel.set_enabled_capability(True)
             stale = record.is_stale(
                 source_text=self.input_edit.toPlainText(),
@@ -828,20 +853,20 @@ class TranslateView(QWidget):
                 self.left_splitter.setSizes([int(total * 0.52), int(total * 0.48)])
 
         self._render_request_id(result.request_id)
-        self.status_label.set_text(strings.STATUS_BAR_DONE)
+        hint = self._answer and self._answer.delivery_check
+        self.status_label.set_text(f"已收到译文，请核对第 {hint['index'] + 1} 段。" if hint else strings.STATUS_BAR_DONE)
 
     def _show_error(self, exc: ClientError) -> None:
-        self._show_preview(None)
+        self.preview.display(None)
         presentation = presentation_for(exc.code)
-        self.result_edit.setPlainText(self._partial.text())
-        self.kind_badge.setVisible(False)
-        self.miss_badge.setVisible(False)
-        self.miss_note.clear()
-        self.miss_note.setVisible(False)
-        # The id belongs to the failed request just as much as to a
-        # successful one, and it is the failed ones an operator gets asked
-        # about. Same widget, same place, id or placeholder.
-        self._render_request_id(exc.request_id)
+        kept = bool(self._partial.replacement)
+        if not kept:
+            self.result_edit.setPlainText(self._partial.text())
+            self.kind_badge.setVisible(False)
+            self.miss_badge.setVisible(False)
+            self.miss_note.clear()
+            self.miss_note.setVisible(False)
+            self._render_request_id(exc.request_id)
 
         if presentation.surface == SURFACE_STATUS:
             # The owner asked for this. It is a confirmation, so it goes on
@@ -850,7 +875,7 @@ class TranslateView(QWidget):
             self.field_error.clear()
             mark_field_invalid(self.input_edit, False)
             self.status_label.set_text(presentation.message)
-            self.cancel_note.setText(strings.STATUS_CANCELLED_NOTE)
+            self.cancel_note.setText(strings.TRANSLATE_PREVIOUS_KEPT if kept else strings.STATUS_CANCELLED_NOTE)
             self.cancel_note.setVisible(True)
             return
 
@@ -897,7 +922,7 @@ class TranslateView(QWidget):
         # second copy button, on screen twice for one failed request - which
         # invites the reader to wonder whether they are two different ids.
         self.banner.show_message(
-            exc.message,
+            f"{exc.message} {strings.TRANSLATE_PREVIOUS_KEPT}" if kept else exc.message,
             presentation.severity,
             actions=self._banner_actions(presentation),
         )

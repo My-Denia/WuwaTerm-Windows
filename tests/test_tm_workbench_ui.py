@@ -3694,7 +3694,7 @@ def test_confirm_uses_ownership_pairing_across_splits_mismatches_and_single_newl
     def translated_doc(src: str, tgt: str) -> ow.Document:
         doc = ow.mark(ow.Document.reopen(src, "", None), 1)
         for (sa, sb), (ta, tb) in zip(_test_paragraphs(src), _test_paragraphs(tgt)):
-            doc = ow.land(doc, 1, src, sa, sb, tgt[ta:tb])
+            doc = ow.land_over(doc, 1, src, sa, sb, tgt[ta:tb]).document
         return doc
 
     def load_with_doc(view: ManuscriptView, doc: ow.Document) -> None:
@@ -3770,7 +3770,7 @@ def test_large_document_adopt_lands_in_place_and_context_matches_before_and_afte
     doc = ow.mark(ow.Document.reopen(src, "", None), 1)
     for i, (sa, sb) in enumerate(sp):
         if not 56 <= i <= 60:
-            doc = ow.land(doc, 1, src, sa, sb, f"Para {i:03d}: translation text.")
+            doc = ow.land_over(doc, 1, src, sa, sb, f"Para {i:03d}: translation text.").document
     memory.add(paras[60], "Adopted para 60.", "en", origin="human_confirmed")
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
@@ -4026,7 +4026,7 @@ def test_realign_over_interleaved_translation_preserves_unrelated_links(qapp, tm
             a = source.index(sp, pos)
             b = a + len(sp)
             pos = b
-            doc = ow.land(doc, "r1", source, a, b, tp)
+            doc = ow.land_over(doc, "r1", source, a, b, tp).document
         assert doc is not None and doc.target == target
         return doc
 

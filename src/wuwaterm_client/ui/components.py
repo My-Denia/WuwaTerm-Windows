@@ -1096,7 +1096,7 @@ class TranslationPreview(QPlainTextEdit):
             top += self.document().characterCount() - self.editor.document().characterCount()
         scroll_to_position(self, top)
 
-    def display(self, text: str | None, start=0, end=0, *, prefix="", suffix=""):
+    def display(self, text: str | None, start=None, end=0, *, prefix="", suffix=""):
         if text is None:
             # A run starts or ends here; what the reader chose during it is forgotten.
             self._dismissed = False
@@ -1110,9 +1110,12 @@ class TranslationPreview(QPlainTextEdit):
             self._heading = self.label.full_text()
             self.label.set_full_text(strings.TRANSLATION_PREVIEW)
             self.setGeometry(self.editor.rect())
-            self.setPlainText(self.editor.toPlainText())
+            # A quick reply replaces the entire answer. Only a range preview
+            # needs the surrounding manuscript and its reading position.
+            self.setPlainText("" if start is None else self.editor.toPlainText())
             top = QTextCursor(self.document())
-            top.setPosition(top_position(self.editor) or 0)
+            if start is not None:
+                top.setPosition(top_position(self.editor) or 0)
             top.setKeepPositionOnInsert(True)
             self._span = QTextCursor(self.document())
             if end or start:

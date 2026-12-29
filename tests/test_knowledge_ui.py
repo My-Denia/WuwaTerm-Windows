@@ -651,7 +651,8 @@ def test_interrupted_short_translation_discards_draft_and_allows_source_transfer
     asyncio.run(run())
     assert view.preview.isHidden() and view.result_label.text() == strings.RESULT_LABEL
     assert not view.result_edit.toPlainText() and not view.copy_result_button.isEnabled()
-    assert view.open_manuscript.isEnabled() and view.manuscript_draft()[:2] == ("今汐", "")
+    document, _ = view.manuscript_draft()
+    assert view.open_manuscript.isEnabled() and (document.source, document.target) == ("今汐", "")
     view.close()
 
 
@@ -696,6 +697,62 @@ def test_an_interrupted_short_translation_takes_what_was_translated_to_the_manus
     assert manuscript._payload["target"] == "first half\n\nsecond half"
     manuscript._controller.edits.mark_saved()
     window.close()
+
+
+def test_quick_delivery_handoff_keeps_the_checked_snapshot_and_points_to_the_risk(qapp):
+    from wuwaterm_client.document.ownership import plan
+    from wuwaterm_client.document.state import decode, encode
+
+    left = "🌙今汐从今州城出发。" * 120
+    right = "走下山坡，经过桥梁。" * 110
+    source = left + "\n\n  " + right
+    tail = "A lighthouse keeper waited for the ferry at the old pier."
+    first, second = "At dawn.\n" + tail, "🪴 A path.\n" + tail + "\nAnd the next step."
+    cut = source.index(right)
+    a = dict(start=0, end=cut, core_start=0, core_end=len(left))
+    b = dict(start=cut, end=len(source), core_start=cut, core_end=len(source))
+
+    def handler(request):
+        return httpx.Response(200, content=b"".join([
+            ds.begin(2),
+            ds.frame("unit", **a),
+            ds.frame("segment", **a, text=first, kind="llm", dictionary_miss=False,
+                     prompt_references=_prompt_refs_json()),
+            ds.frame("unit", **b), ds.frame("segment", **b, text=second, kind="llm", dictionary_miss=False),
+            ds.complete(2),
+        ]))
+
+    async def run():
+        window = MainWindow(ClientConfig(mode="remote"))
+        quick, work = window.translate_view, window.manuscript_view
+        client = _client(handler)
+        client._capabilities = ALL_CAPS
+        quick.set_api_client(client)
+        quick.input_edit.setPlainText(source)
+        try:
+            await quick._run_translate(source, "en")
+            assert "核对第 2 段" in quick.status_label.text()
+            doc, direction = quick.manuscript_draft()
+            assert direction == "en" and doc.target == first + "\n\n  " + second
+            quick.open_manuscript.click()
+            store = work._controller.edits
+            assert store.ownership is doc and store.dirty
+            assert work.target_edit.selected_raw_text() == tail
+            assert work.source_edit.selected_raw_text() == right
+            saved = decode(encode(doc), source, doc.target)
+            assert plan(saved).done == plan(doc).done
+            assert plan(saved).done[0]["refs"][0]["target"] == "Jinhsi"
+            assert saved.delivery_check == doc.delivery_check
+            work._undo_replace()
+            assert store.ownership.target == "" and store.ownership.source == source
+            work._redo_edit()
+            assert store.ownership is doc
+        finally:
+            work._controller.edits.mark_saved()
+            await client.aclose()
+            window.close()
+
+    asyncio.run(run())
 
 
 def test_a_completed_short_translation_carries_machine_ownership_unless_edited(qapp) -> None:

@@ -15,6 +15,7 @@ from math import ceil
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
+from uuid import UUID, uuid4
 
 from .. import knowledge, strings
 from .. import semantic_session as sessions
@@ -25,7 +26,6 @@ from ..document.ownership import (
     Notice,
     asked,
     edit as edit_ownership,
-    land,
     land_over,
     mark,
     plan,
@@ -43,7 +43,7 @@ from ..segmentation import (
     _paragraph_ranges as seg_paragraph_ranges,
 )
 from .review_coordinator import QUOTA_CODES
-from .streaming import DocumentText, references, visible
+from .streaming import DocumentText, pending_ranges, references, visible
 
 
 TRANSLATION_RESUMABLE = ("paused", "failed")
@@ -121,6 +121,7 @@ class Translation:
     # Whole-document replacement requires exactly this editor revision.
     # For a selection the live ticket can authorize a shift to a newer revision.
     replace_revision: object | None = None
+    replacement_id: UUID | None = None
     staged: Document | None = None
     revision: int = 0
     authorized: bool = False
@@ -453,7 +454,8 @@ class TranslationRunner:
             retry = self.translate_state == "failed"
             if cursor.replace_revision is not None and cursor.segment is not None:
                 self.stop_translation()  # a refusal or a cancel must not leave this run on offer
-                self._retranslate(*cursor.scope[0], segment=cursor.segment, retry=retry)
+                self._retranslate(*cursor.scope[0], segment=cursor.segment, retry=retry,
+                                  attempt=cursor.replacement_id)
                 self._translation_ui()
                 return
             self.stop_translation()
@@ -585,7 +587,10 @@ class TranslationRunner:
             # unattached target notes. Only the whole-document action can.
             self._retranslate(start, end, segment=None if whole else start)
 
-    def _retranslate(self, start: int, end: int, *, segment: int | None = None, retry: bool = False) -> None:
+    def _retranslate(
+        self, start: int, end: int, *, segment: int | None = None,
+        retry: bool = False, attempt: UUID | None = None,
+    ) -> None:
         """Translate source ``[start, end)`` again, over exactly its own translation."""
         payload = self._edits.payload
         source, target = payload["source"], payload["target"]
@@ -634,6 +639,7 @@ class TranslationRunner:
         )
         if replacement is not None:
             run.replace_revision = shown.revision
+            run.replacement_id = attempt or uuid4()
             if staged is None:
                 run.mark = next(self._marks)
                 self._edits.ownership = mark(shown, run.mark, scope, over=replacement)
@@ -815,14 +821,8 @@ class TranslationRunner:
         else:
             # Core folds contiguous history into bilingual blocks. Include
             # every member of the block immediately before each pending gap.
-            completed = {item["start"]: item["end"] for item, _ in history}
             ends = [item["end"] for item, _ in history]
-            for span in scope:
-                pos = span["start"]
-                while pos in completed and pos < span["end"]:
-                    pos = completed[pos]
-                if pos >= span["end"]:
-                    continue
+            for pos, _ in pending_ranges(body):
                 for index in range(bisect_right(ends, pos) - 1, -1, -1):
                     item, text = history[index]
                     if doc.source[item["end"] : pos].strip() or text is None:
@@ -836,14 +836,7 @@ class TranslationRunner:
         if run.example_basis != key:
             run.examples.clear()
             run.example_basis = key
-        pending = []
-        completed = {d["start"]: d["end"] for d in body["done"]}
-        for span in body["scope"]:
-            pos = span["start"]
-            while pos in completed and pos < span["end"]:
-                pos = completed[pos]
-            if pos < span["end"]:
-                pending.append((pos, span["end"]))
+        pending = pending_ranges(body)
         if not pending:
             body.update(glossary=[], examples=[])
             return
@@ -907,18 +900,6 @@ class TranslationRunner:
                 spot = (*over, probe["prefix"], probe["suffix"])
             run.spot = (key, spot)
         return run.spot[1]
-
-    def take_translation(self, segments: Sequence[tuple[int, int, str, list[dict]]]) -> None:
-        """Write translations made elsewhere of this very source into the empty
-        translation, as a run here would have; what is left stays waiting."""
-        source = self._edits.payload["source"]
-        ownership = mark(self._edits.ownership, 0)
-        for a, b, added, evidence in segments:
-            ownership = land(ownership, 0, source, a, b, _landing_text(source[a:b], added), evidence) or ownership
-        if not ownership.target:
-            return
-        self.host.apply_target_edits(
-            ownership, [("target", 0, 0, len(ownership.target))])
 
     def _write_segment(self, run: Translation, a: int, b: int, added: str, evidence: list[dict]) -> tuple[str, int, int] | None:
         """Land one translated unit as a single undoable write: (target, live_a, live_b),
@@ -1118,6 +1099,7 @@ class TranslationRunner:
                     prepare,
                     receive,
                     capabilities_changed=capabilities_changed,
+                    preference=run.replacement_id or ("resume" if run.segment is None else None),
                 )
                 if run.generation != self.translate_generation:
                     return
