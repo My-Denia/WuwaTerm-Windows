@@ -92,6 +92,10 @@ class Document:
         return _plan(self)
 
     @property
+    def delivery_check(self):
+        return self.info.get("unchanged") or self.info.get("repeated")
+
+    @property
     def resumable(self) -> bool:
         return self.info["resumable"]
 
@@ -213,8 +217,3 @@ def land_over(doc, request, sent, start, end, text, refs=(), *, human=False):
     target = doc.target[:x] + reply["written"] + doc.target[over[1] if over else x:]
     return Landing(Document(doc.source, target, handle, info, request), tuple(reply["source"]),
                    x, over, reply["prefix"], reply["suffix"])
-
-
-def land(doc, request, sent, start, end, text, refs=()):
-    landed = land_over(doc, request, sent, start, end, text, refs)
-    return landed and landed.document

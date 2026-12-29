@@ -609,7 +609,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._page_layout.addWidget(self.recovery_banner)
         self.llm_hint_banner = Banner(self)
         self._page_layout.addWidget(self.llm_hint_banner)
-        self.unchanged_banner: Banner | None = None
+        self.delivery_banner: Banner | None = None
 
         self.editor_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.editor_splitter.setChildrenCollapsible(False)
@@ -2721,13 +2721,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             or isinstance(self._api_client, DirectClient) and not _blank(self._payload["source"])
         ))
         self.translate_segment_button.setEnabled(ready)
-        hint = self._controller.edits.ownership.info.get("unchanged")
+        hint = self._controller.edits.ownership.delivery_check
         if hint and not busy and not composing:
-            if self.unchanged_banner is None:
-                self.unchanged_banner = Banner(self)
-                self._page_layout.insertWidget(self._page_layout.indexOf(self.work_splitter), self.unchanged_banner)
-            banner = self.unchanged_banner
-            message = f"第 {hint['index'] + 1} 段译文与原文用字相同，可能漏译了。"
+            if self.delivery_banner is None:
+                self.delivery_banner = Banner(self)
+                self._page_layout.insertWidget(self._page_layout.indexOf(self.work_splitter), self.delivery_banner)
+            banner = self.delivery_banner
+            repeated = "focus" in hint
+            why = "译文有一行和上一段末尾相同，请对照原文。" if repeated else "译文与原文用字相同，可能漏译了。"
+            message = f"第 {hint['index'] + 1} 段{why}"
             retry = ready and hint['source'][1] - hint['source'][0] <= SEGMENT_LIMIT
             tag = f"{hint['id']}/{retry}"
             if banner.message_text != message or banner.property("passage") != tag:
@@ -2735,17 +2737,17 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
                 def choose(action):
                     current = self._controller.edits.ownership
-                    active = current.info.get("unchanged")
+                    active = current.delivery_check
                     if active and active["id"] == hint["id"]:
-                        self._pair_selection(current, action, active["source"], active["target"])
+                        self._pair_selection(current, action, active["source"], active.get("focus", active["target"]))
 
                 actions = [("对照这段", lambda: choose("locate"))]
                 if retry:
                     actions.append((strings.MANUSCRIPT_RETRANSLATE_SEGMENT, lambda: choose("translate")))
-                actions.append(("这次保留原文", lambda: choose("keep")))
+                actions.append(("保留这段译文" if repeated else "这次保留原文", lambda: choose("keep")))
                 banner.show_message(message, SEVERITY_WARN, actions=actions, closable=False, primary=True)
-        elif self.unchanged_banner is not None and self.unchanged_banner.is_showing():
-            self.unchanged_banner.clear()
+        elif self.delivery_banner is not None and self.delivery_banner.is_showing():
+            self.delivery_banner.clear()
         if hasattr(self, "retrieval_bar"):
             self.retrieval_bar.set_busy(busy)
         if hasattr(self, "knowledge_panel") and self.knowledge_panel._task is None:
@@ -3385,9 +3387,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             (self.source_edit if source else self.target_edit).setFocus()
             return
         if action == "keep":
-            edits.protect(shown.info["unchanged"]["id"], self._payload["direction"], self._editor_state())
+            edits.protect(shown.delivery_check["id"], self._payload["direction"], self._editor_state())
             self._approval_applied()
-            self.status_label.setText("已在本稿保留这段原文，可撤销。")
+            self.status_label.setText("已在本稿保留这段文字，可撤销。")
             return
         if action in ("undo", "redo"):
             self._step_history(undo=action == "undo")
@@ -5651,10 +5653,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if error is not None:
             self.status_label.setText(error)
         return text
-
-    def take_translation(self, segments) -> None:
-        """Parts of this source already translated on another page."""
-        self._controller.translator.take_translation(segments)
 
     def _replace_side(self, side: str, text: str) -> bool:
         """One undoable import. Text alone cannot transfer links from the old side."""

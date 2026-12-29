@@ -50,6 +50,7 @@ class Transport:
         self.spaced = spaced  # as Core does before a continuation on one line
         self.sent: list[dict] = []
         self.requests = []
+        self.preferences = []
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/capabilities":
@@ -58,6 +59,7 @@ class Transport:
         assert request.url.path == "/v1/documents/translations"
         body = json.loads(request.content)
         self.requests.append(body)
+        self.preferences.append(request.headers.get("prefer"))
         units = []
         for span in body["scope"]:
             a, b = span["start"], span["end"]
@@ -153,6 +155,8 @@ def test_whole_retranslation_is_atomic_even_on_late_failure_and_retry(qapp):
         view.translate_button.click()
         await settle(view)
         assert [item["text"] for item in transport.sent] == CORES[:3] + CORES[2:]
+        first, resumed = transport.preferences
+        assert re.fullmatch("retranslate=[0-9a-f]{32}", first) and resumed == first
         assert transport.requests[-1]["scope"][0]["start"] == PIECES[2].start
         assert view.target_edit.raw_text() == written(4)
         assert len(store.history.undo) == 1
@@ -186,6 +190,7 @@ def test_a_failure_at_piece_three_keeps_pieces_one_and_two_and_a_retry_resumes_t
         gate.set()
         await settle(view)
         first, resumed = transport.requests
+        assert transport.preferences == [None, "resume"]
         assert first["scope"] == [{"start": 0, "end": len(SOURCE)}]
         assert resumed["scope"] == [{"start": PIECES[2].start, "end": len(SOURCE)}]
         assert [(r["start"], r["end"]) for r in resumed["done"]] == [(p.start, p.end) for p in PIECES[:2]]
@@ -196,16 +201,22 @@ def test_a_failure_at_piece_three_keeps_pieces_one_and_two_and_a_retry_resumes_t
         assert len(view._controller.edits.history.undo) == 2, "the remainder is a second single edit"
         assert view._translate_state == "idle" and not view.status_label.text()
         # All four scripted replies are the original text in square brackets.
-        assert "第 1 段" in view.unchanged_banner.message_text
+        assert "第 1 段" in view.delivery_banner.message_text
         assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
     asyncio.run(scenario())
 
 
-def test_returned_source_offers_scoped_retranslation_and_local_approval(qapp) -> None:
+@pytest.mark.parametrize("repeat", [False, True], ids=["returned-source", "carried-over-line"])
+def test_delivery_check_offers_scoped_retranslation_and_local_approval(qapp, tmp_path, repeat) -> None:
     async def scenario():
         middle = "\n".join(f"第{i}步，沿着标记穿过山谷，和同伴一起找到传送点再回来。" for i in range(1, 43))
         before, after = "🪴" + CORES[0], CORES[-1]
-        transport = Transport(answers={1: "First.", 2: middle, 3: "Last.", 4: "Middle."})
+        tail = "A lighthouse keeper waited for the ferry at the old pier."
+        first = f"🛶 First.\n{tail}" if repeat else "First."
+        if repeat:
+            middle = "绕过山谷，等同伴回来再传送。" * 80
+        answer = f"🪴 A path.\n{tail}\nAnd the next step." if repeat else middle
+        transport = Transport(answers={1: first, 2: answer, 3: "Last.", 4: "Middle."})
         view = make_view(transport, "\n\n".join((before, middle, after)))
         view.resize(880, 680)
         view.show()
@@ -213,7 +224,7 @@ def test_returned_source_offers_scoped_retranslation_and_local_approval(qapp) ->
             view.translate_button.click()
             await settle(view)
             qapp.processEvents()
-            banner = view.unchanged_banner
+            banner = view.delivery_banner
             assert banner.isVisible() and "第 2 段" in banner.message_text
             assert not view._controller.edits.ownership.resumable
             a, b = len(before) + 2, len(before) + 2 + len(middle)
@@ -223,10 +234,17 @@ def test_returned_source_offers_scoped_retranslation_and_local_approval(qapp) ->
 
             click("对照这段")
             assert view.source_edit.raw_selection() == (a, b)
-            assert view.target_edit.selected_raw_text() == middle
-            click("这次保留原文")
+            assert view.target_edit.selected_raw_text() == (tail if repeat else middle)
+            click("保留这段译文" if repeat else "这次保留原文")
+            assert view.target_edit.raw_text() == "\n\n".join((first, answer, "Last."))
             assert not banner.is_showing() and len(transport.sent) == 3
             assert [p["protected"] for p in view._controller.edits.memory_units()] == [False, True, False]
+            reopened = restored_from_draft(view, transport, tmp_path)
+            assert reopened._payload["target"] == view._payload["target"]
+            assert not reopened._controller.edits.ownership.delivery_check
+            assert [p["protected"] for p in reopened._controller.edits.memory_units()] == [False, True, False]
+            reopened.close()
+            await reopened._api_client.aclose()
             view._undo_replace()
             assert banner.is_showing()
             view._redo_edit()
@@ -237,7 +255,9 @@ def test_returned_source_offers_scoped_retranslation_and_local_approval(qapp) ->
             await settle(view)
             assert transport.requests[-1]["scope"] == [{"start": a, "end": b}]
             assert len(transport.sent) == 4 and not banner.is_showing()
-            assert view.target_edit.raw_text() == "First.\n\nMiddle.\n\nLast."
+            assert transport.preferences[0] is None
+            assert re.fullmatch("retranslate=[0-9a-f]{32}", transport.preferences[1])
+            assert view.target_edit.raw_text() == f"{first}\n\nMiddle.\n\nLast."
         finally:
             view.close()
             await view._api_client.aclose()

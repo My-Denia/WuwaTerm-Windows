@@ -17,7 +17,8 @@ import ssl
 import threading
 from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Literal
+from uuid import UUID
 
 import certifi
 import httpx
@@ -52,7 +53,7 @@ from .localized_terms import (
     valid_limit as valid_localized_limit,
 )
 from . import official_collisions
-from .services.streaming import DocumentText, references
+from .services.streaming import DocumentText, pending_ranges, references
 from .knowledge import (
     merge_prompt_references,
     DEFAULT_TOP_K,
@@ -216,14 +217,15 @@ class QuickDraft:
 
     direction: str | None = None
     done: list[dict] = field(default_factory=list)
-    output: dict[int, str] = field(default_factory=dict)
+    output: list[str] = field(default_factory=list)
     request_id: str = ""
     references: list[PromptReferences] = field(default_factory=list)
     kind: str = ""
     dictionary_miss: bool = False
+    replacement: UUID | None = None
 
     def text(self):
-        return "".join(self.output[i] for i in sorted(self.output))
+        return "".join(self.output)
 
 
 @dataclass(frozen=True)
@@ -433,22 +435,10 @@ async def _sse_lines(response: httpx.Response) -> AsyncIterator[str]:
         yield "".join(fragments)
 
 
-def _scope_complete(body):
-    completed = {span["start"]: span["end"] for span in body["done"]}
-    for span in body.get("scope", [dict(start=0, end=len(body["source"]))]):
-        pos = span["start"]
-        while pos < span["end"]:
-            end = completed.get(pos)
-            if not end or not pos < end <= span["end"]:
-                return False
-            pos = end
-    return True
-
-
-async def _read_document(response, body, receive):
+async def _read_document(response, body, receive, ranges):
     lines = _sse_lines(response)
     try:
-        return await _read_events(lines, body, receive)
+        return await _read_events(lines, body, receive, iter(ranges))
     finally:
         # Close while ``lines`` still holds the readers. Dropped first, they are
         # closed by the garbage collector where the loop has no hook for that
@@ -456,13 +446,13 @@ async def _read_document(response, body, receive):
         await response.aclose()
 
 
-async def _read_events(lines, body, receive):
+async def _read_events(lines, body, receive, ranges):
     event, data = "", []
     pending = {}
     remaining = None
     delivered = 0
-    checked = [(d["start"], d["end"]) for d in body.get("done", [])]
-    scope = body.get("scope", [dict(start=0, end=len(body["source"]))])
+    gap = next(ranges, None)
+    source = body["source"]
     async for line in lines:
         if line.startswith(":"):
             continue
@@ -471,6 +461,8 @@ async def _read_events(lines, body, receive):
         elif line.startswith("data:"):
             data.append(line[5:].lstrip())
         elif not line and data:
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
             try:
                 item = json.loads("\n".join(data))
             except ValueError:
@@ -501,12 +493,16 @@ async def _read_events(lines, body, receive):
             elif remaining is None:
                 raise ValueError
             elif event == "complete":
+                while gap and not source[gap[0]:gap[1]].strip():
+                    gap = next(ranges, None)
+                if item["status"] == "done" and (gap or pending or delivered != remaining):
+                    raise ClientError("document_incomplete")
                 await receive(event, item)
-                if item["status"] == "done" and delivered == remaining:
+                if item["status"] == "done":
                     return None
                 if item["status"] != "partial":
                     raise ValueError
-                if delivered == remaining:
+                if delivered == remaining and not gap and not pending:
                     return None
                 if item.get("reason") == "rate_limited":
                     if item.get("retry_after", 0) > 0:
@@ -517,24 +513,26 @@ async def _read_events(lines, body, receive):
                     raise ClientError("document_no_progress")
                 return 0
             elif event == "draft":
-                if item.get("start") not in pending or not isinstance(item.get("text"), str):
+                if not pending or next(iter(pending)) != item.get("start") or not isinstance(item.get("text"), str):
                     continue
             elif event in ("unit", "segment"):
                 bounds = tuple(_as_int(item[k], k) for k in ("start", "core_start", "core_end", "end"))
                 a, lo, hi, b = bounds
-                if not (0 <= a <= lo <= hi <= b <= len(body["source"]) and a < b and
-                        any(s["start"] <= a and b <= s["end"] for s in scope)):
-                    raise ValueError
                 if event == "unit":
+                    while gap and a >= gap[1] and not source[gap[0]:gap[1]].strip():
+                        gap = next(ranges, None)
+                    if (not gap or not gap[0] <= a <= lo <= hi <= b <= gap[1] or a == b
+                            or source[gap[0]:lo].strip() or source[hi:b].strip()):
+                        raise ClientError("document_incomplete")
                     pending[a] = bounds
+                    gap = next(ranges, None) if b == gap[1] else (b, gap[1])
                 else:
-                    if (pending.pop(a, None) != bounds or delivered >= remaining
-                            or any(a < y and x < b for x, y in checked)):
-                        raise ValueError
-                    _as_str(item["text"], "text")
+                    if next(iter(pending), None) != a or pending.pop(a) != bounds or delivered >= remaining:
+                        raise ClientError("document_incomplete")
+                    if not _as_str(item["text"], "text").strip() and source[lo:hi].strip():
+                        raise ClientError("document_incomplete")
                     _as_str(item["kind"], "kind")
                     _as_bool(item["dictionary_miss"], "dictionary_miss")
-                    checked.append((a, b))
                     delivered += 1
             else:
                 continue
@@ -934,9 +932,10 @@ class ApiClient:
         )
         if draft.direction or to:
             body["to"] = draft.direction or to
-        output = draft.output
+        prefix = None
 
         async def receive(event, item):
+            nonlocal prefix
             if event == "start":
                 body["to"] = item["direction"]
                 draft.request_id = item["request_id"]
@@ -944,15 +943,17 @@ class ApiClient:
             elif event == "complete" and on_wait and item.get("reason") == "rate_limited" and item.get("retry_after"):
                 on_wait(math.ceil(item["retry_after"]))
             elif event == "draft" and on_preview:
-                on_preview("".join(output[i] for i in sorted(output) if i < item["start"]) + item["text"])
+                if prefix is None:
+                    prefix = draft.text()
+                on_preview(item["text"], prefix=prefix)
             elif event == "segment":
                 a, b = item["start"], item["end"]
                 record, evidence = references(item, body["to"])
-                output[a] = doc.restore(item)
+                prefix = None
+                draft.output.append(doc.restore(item))
                 if record:
                     draft.references.append(record)
                 body["done"].append(dict(start=a, end=b, origin="machine", target=item["text"], refs=evidence))
-                body["done"].sort(key=lambda d: d["start"])
                 if item["kind"] == "llm" or not draft.kind:
                     draft.kind = item["kind"]
                 draft.dictionary_miss |= item["dictionary_miss"]
@@ -961,7 +962,7 @@ class ApiClient:
             return body
 
         try:
-            await self.translate_document(prepare, receive)
+            await self.translate_document(prepare, receive, preference=draft.replacement or "resume")
         finally:
             if on_preview:
                 on_preview(None)
@@ -974,7 +975,9 @@ class ApiClient:
             prompt_references=merge_prompt_references(draft.references) if draft.references else None,
         )
 
-    async def translate_document(self, prepare, receive, *, capabilities_changed=None):
+    async def translate_document(
+        self, prepare, receive, *, capabilities_changed=None, preference: UUID | Literal["resume"] | None = None,
+    ):
         """Keep all partial responses on this connection's Core generation."""
         url = "/v1/documents/translations"
         if not self._configured:
@@ -992,15 +995,21 @@ class ApiClient:
                 raise ClientError("document_core_required")
             while True:
                 body = await prepare()
-                if body["done"] and _scope_complete(body):
+                ranges = pending_ranges(body)
+                if body["done"] and not ranges:
                     return
                 if len(body["source"]) > 200_000:
                     raise ClientError("document_too_long")
+                headers = self._headers()
+                if isinstance(preference, UUID):
+                    headers["Prefer"] = "retranslate=" + preference.hex
+                elif preference == "resume" and body["done"]:
+                    headers["Prefer"] = "resume"
                 async with self._client.stream(
                     "POST",
                     url,
                     json=body,
-                    headers=self._headers(),
+                    headers=headers,
                     timeout=self._translate_timeout,
                 ) as response:
                     if response.status_code == 404:
@@ -1009,7 +1018,7 @@ class ApiClient:
                     if response.status_code >= 400:
                         await response.aread()
                         raise self._error_from_response(response)
-                    delay = await _read_document(response, body, receive)
+                    delay = await _read_document(response, body, receive, ranges)
                 if delay is None:
                     return
                 await asyncio.sleep(delay)
