@@ -165,16 +165,17 @@ class FindReplaceBar(QFrame):
         self.find_replace_row.setVisible(visible)
         self.update_controls()
 
-    def open_bar(self, *, replace: bool = False) -> None:
+    def open_bar(self, *, replace: bool = False, side: str | None = None) -> None:
         if not self._is_input_ready():
             return
-        side = self._get_last_side()
-        if self._get_editor("source").hasFocus():
-            side = "source"
-        elif self._get_editor("target").hasFocus():
-            side = "target"
-        elif self.isVisible():
-            side = self.find_side_combo.currentData()
+        if side is None:
+            side = self._get_last_side()
+            if self._get_editor("source").hasFocus():
+                side = "source"
+            elif self._get_editor("target").hasFocus():
+                side = "target"
+            elif self.isVisible():
+                side = self.find_side_combo.currentData()
 
         editor = self._get_editor(side)
         selected = editor.raw_selection()

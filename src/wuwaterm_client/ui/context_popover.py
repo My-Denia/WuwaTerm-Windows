@@ -72,17 +72,48 @@ _SECTIONS = (
 )
 
 
+def supplied_for_selection(view, side, start, surface, direction):
+    """Only matching references sent for this exact live delivery."""
+    if not view._segment_prompt_refs:
+        return []
+    doc = view._controller.edits.ownership
+    focus = doc.query("focus", side=side, at=start)
+    row = (focus or {}).get("row")
+    record = view._segment_prompt_refs.get(row["receipt"]) if row else None
+    if not record or not record.references:
+        return []
+    a, b = row[side]
+    if not a <= start < start + len(surface) <= b or record.is_stale(
+        source_text=doc.source[slice(*row["source"])], target_text=doc.target[slice(*row["target"])]
+    ):
+        return []
+    refs = record.references
+    lang = direction if side == "target" else ("en" if direction == "zh" else "zh")
+    key = surface.lower()
+    related = []
+    for item in refs.items:
+        if key != getattr(item, lang).strip().lower() and not (side == "source" and key == item.source.strip().lower()):
+            continue
+        if any(refs.calls[i].outcome == "response_received" for i in item.call_indexes):
+            label = strings.PROMPT_REFS_GROUP_TITLE[item.kind]
+            related.append(f"{label} · {item.zh} · {item.en}")
+    return ["翻译这段时给模型的参考", *related, "译文可能没用到，也可能在这里另有所指。", ""] if related else []
+
+
 def inspect_selection(view):
     if not view._input_ready():
         return
     editor = view.target_edit if view._last_side == "target" else view.source_edit
-    if not editor.selected_raw_text().strip():
+    raw = editor.selected_raw_text()
+    if not raw.strip():
         editor = view.source_edit if editor is view.target_edit else view.target_edit
-    surface = editor.selected_raw_text().strip()
-    if not surface or len(surface) > 200:
+        raw = editor.selected_raw_text()
+    selection = editor.raw_selection()
+    surface = raw.strip()
+    if not selection or not surface or len(surface) > 200:
         view.status_label.setText(strings.MANUSCRIPT_LOOKUP_NO_SELECTION if not surface else "请选取不超过 200 字的词句")
         return
-    start = editor.raw_offset_at_position(editor.textCursor().selectionStart())
+    start = selection[0] + len(raw) - len(raw.lstrip())
     excerpt = editor.raw_text()[max(0, start - 100):start + 300]
     from_target = editor is view.target_edit
     destination = view.source_edit if from_target else view.target_edit
@@ -95,29 +126,64 @@ def inspect_selection(view):
     layout = QVBoxLayout(dialog)
     report = QPlainTextEdit(dialog)
     report.setReadOnly(True)
-    report.setPlainText(surface + "\n正在查证…")
+    lines = [surface, *supplied_for_selection(view, editor.side, start, surface, document_direction)]
+    report.setPlainText("\n".join([*lines, "正在查证…"]))
     layout.addWidget(report)
     choices = QComboBox(dialog)
     choices.setEditable(True)
     choices.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
     choices.setEnabled(False)
-    choices.lineEdit().setPlaceholderText("选择或输入译法")
+    prompt = "反查原文或输入原词" if from_target else "选择或输入译法"
+    choices.setAccessibleName(prompt)
+    choices.lineEdit().setPlaceholderText(prompt)
     layout.addWidget(choices)
     actions = QHBoxLayout()
     layout.addLayout(actions)
-    adopt = QPushButton("采用到原文" if from_target else "采用到译文", dialog)
+    location = destination.textCursor()
+    side_label = "原文" if from_target else "译文"
+    adopt = QPushButton(f"替换{side_label}选区" if location.hasSelection() else f"插入{side_label}光标处", dialog)
     save = QPushButton(strings.TERMBASE_PROMOTE_BUTTON, dialog)
     for button in (adopt, save):
         button.setAutoDefault(False)
         button.setEnabled(False)
         actions.addWidget(button)
 
+    def current():
+        if not view._input_ready():
+            return False
+        if revision != view._controller.edits.document_revision or selection != editor.raw_selection():
+            report.setPlainText("稿件或选区已变化，请重新选取词句。")
+            return False
+        return True
+
+    def correct():
+        if not current() or editor.isReadOnly():
+            return
+        if not editor.select_raw_span({"start": start, "end": start + len(surface), "text": surface}):
+            return
+        dialog.accept()
+        bar = view.find_bar
+        bar.open_bar(replace=True, side="target")
+        bar.find_replace_edit.setText(surface)
+        bar.find_replace_edit.setFocus()
+        bar.find_replace_edit.selectAll()
+
+    if from_target and not editor.isReadOnly() and "\n" not in surface and "\r" not in surface:
+        edit = QPushButton("改这处译文", dialog)
+        edit.setAutoDefault(False)
+        edit.clicked.connect(correct)
+        edit.setObjectName("primaryButton")
+        layout.insertWidget(layout.indexOf(choices), edit)
+        dialog.setTabOrder(report, edit)
+        dialog.setTabOrder(edit, choices)
+
     def apply(save_term):
         target = choices.currentText().strip()
-        if not target or not view._input_ready():
+        if not target or not current():
             return
-        if revision != view._controller.edits.document_revision:
-            report.setPlainText("稿件已变化，请重新选取词句。")
+        cursor = destination.textCursor()
+        if not save_term and (cursor.position(), cursor.anchor()) != (location.position(), location.anchor()):
+            report.setPlainText("插入位置已变化，请重新选取词句。")
             return
         dialog.accept()
         if save_term:
@@ -131,7 +197,6 @@ def inspect_selection(view):
     save.clicked.connect(lambda: apply(True))
 
     async def lookup():
-        lines = [surface]
         for target in dict.fromkeys(local_choices(view, surface, document_direction, from_target)):
             lines.append("用户确认 · " + target)
             choices.addItem(target)
@@ -173,7 +238,7 @@ def inspect_selection(view):
                 lines.append("仅显示部分资料")
         except (ClientError, KeyError, ValueError, TypeError, AttributeError):
             lines.append("查证暂不可用，请稍后重试。")
-        if view.context_dialog is dialog:
+        if view.context_dialog is dialog and current():
             report.setPlainText("\n".join(lines))
             choices.setEnabled(True)
             adopt.setEnabled(not destination.isReadOnly())
