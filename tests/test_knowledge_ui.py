@@ -873,6 +873,75 @@ def test_stream_preview_cannot_replace_manual_edit(qapp, tmp_path) -> None:
     view.close()
 
 
+def test_inspect_the_second_delivery_and_edit_it_without_waiting_for_lookup(qapp):
+    from PySide6.QtWidgets import QPlainTextEdit, QPushButton
+    from wuwaterm_client.api import CAPABILITY_INSPECT
+    from wuwaterm_client.document.ownership import Document
+
+    phrase, translation = "今汐来了。", "😀 Jinhsi."
+    source = phrase + "\n\n" + phrase
+
+    async def handler(request):
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={
+                "api_version": "v1", "request_id": "c", "capabilities": [CAPABILITY_INSPECT],
+            })
+        if request.url.path == "/v1/documents/translations":
+            return ds.answer(request, translation, prompt_references=_prompt_refs_json())
+        assert request.url.path == "/v1/knowledge/inspect"
+        return httpx.Response(503, json={})
+
+    client = _client(handler)
+    client._capabilities = ALL_CAPS | {CAPABILITY_INSPECT}
+    view = ManuscriptView(client)
+    view.set_capabilities(client._capabilities)
+    view.retrieval_bar.set_include_prompt_references(True)
+    doc = Document.seed(source, translation, [dict(start=0, end=len(phrase), left=0, right=len(translation))])
+    view._replace_document(dict(empty_workfile(), source=source, target=translation, direction="en"), None, doc)
+
+    def inspect(start):
+        assert view.target_edit.select_raw_span({"start": start, "end": start + 6, "text": "Jinhsi"})
+        view.inspect_button.click()
+        dialog = view.context_dialog
+        return dialog, dialog.findChild(QPlainTextEdit)
+
+    async def run():
+        view._translate()
+        await view._controller.translator.translate_task
+        dialog, report = inspect(2)
+        await dialog.lookup_task
+        assert "给模型" not in report.toPlainText()
+        dialog.reject()
+        second = len(translation) + 4
+        dialog, report = inspect(second)
+        assert "今汐 · Jinhsi" in report.toPlainText()
+        assert "今州" not in report.toPlainText()
+        next(b for b in dialog.findChildren(QPushButton) if b.text() == "改这处译文").click()
+        bar = view.find_bar
+        assert bar.current_match().start == second
+        bar.find_replace_edit.setText("her double")
+        bar.find_replace_one_button.click()
+        assert view.target_edit.raw_text() == translation + "\n\n😀 her double."
+        assert view.source_edit.raw_text() == source
+        view.undo_button.click()
+        assert view.target_edit.raw_text() == translation + "\n\n" + translation
+        dialog, report = inspect(second)
+        await dialog.lookup_task
+        assert "今汐 · Jinhsi" in report.toPlainText() and "查证暂不可用" in report.toPlainText()
+        view.target_edit.set_raw_cursor_offset(0)
+        next(b for b in dialog.findChildren(QPushButton) if b.text() == "改这处译文").click()
+        assert "选区已变化" in report.toPlainText()
+        assert view.target_edit.raw_text() == translation + "\n\n" + translation
+        dialog.reject()
+        await client.aclose()
+
+    try:
+        asyncio.run(run())
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
 def test_selection_inspection_keeps_personal_translation_local(qapp, tmp_path) -> None:
     from PySide6.QtWidgets import QPlainTextEdit
 

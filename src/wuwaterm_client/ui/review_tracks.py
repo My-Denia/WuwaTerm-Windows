@@ -483,6 +483,10 @@ class SemanticTrackWidget(QWidget):
         layout.addWidget(self.adjust_area)
 
         self.semantic_list = ModelListView(self)
+        # A two-line index. The detail view keeps both complete excerpts.
+        self.semantic_list.setUniformItemSizes(True)
+        self.semantic_list.setWordWrap(False)
+        self.semantic_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.semantic_list.setMinimumHeight(76)
         self.semantic_list.setMaximumHeight(180)
         self.semantic_list.setAccessibleName(strings.MANUSCRIPT_TRACK_SEMANTIC.format(count="").strip())
