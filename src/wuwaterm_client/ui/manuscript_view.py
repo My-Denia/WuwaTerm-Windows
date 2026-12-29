@@ -294,9 +294,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._derived_timer.setSingleShot(True)
         self._derived_timer.setInterval(300)
         self._derived_timer.timeout.connect(self._refresh_derived)
-        # The selected segment: written to progress.current only on save, so
-        # navigating never makes the manuscript look edited.
-        self._segment_cursor: int | None = None
         # A row chosen in segment_list while it still held an earlier pairing;
         # kept apart from caret-following highlights so _refresh_segments only
         # commits genuine selections.
@@ -1069,12 +1066,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             button.setChecked(True)
         self.track_stack.setCurrentIndex(index)
         if index == TRACK_SEGMENTS:
-            self._refresh_segments()
+            if self.inspector.isHidden():
+                self.set_inspector_visible(True)
+            else:
+                self._refresh_segments()
         self._update_tracks()
 
     def _showing_segments(self) -> bool:
         """Whether the segments tab is the one on screen."""
-        return self.track_stack.currentIndex() == TRACK_SEGMENTS
+        return not self.inspector.isHidden() and self.track_stack.currentIndex() == TRACK_SEGMENTS
 
     # -- keyboard navigation, scroll sync and caret following ----------------
     @staticmethod
@@ -1243,9 +1243,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 else:
                     self.status_label.setText(strings.MANUSCRIPT_SEMANTIC_TRACK_UNAVAILABLE)
             return
-        if self.inspector.isHidden():
-            self._toggle_inspector()
         self._show_track(index)
+        if self.inspector.isHidden():
+            self.set_inspector_visible(True)
 
     def show_llm_not_configured_hint(self, message: str | None = None) -> None:
         """Show a gentle banner guiding direct-mode local-only users to configure an API key."""
@@ -1352,7 +1352,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # An edit cleared the list; what is still current comes straight back.
         if self._report is None and self._review_state in ("none", "history", "stale", "saved", "current"):
             self._show_segment_term_report()
-        if self.track_stack.currentIndex() == TRACK_SEGMENTS:
+        if self._showing_segments():
             self._refresh_segments()
         self._render_structure()
         self._refresh_my_terms()
@@ -1894,17 +1894,38 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._decision_refused(outcome)
 
     # -- segments --------------------------------------------------------------
+    @property
+    def _segment_cursor(self) -> int | None:
+        # A row number can refer to another passage after an insertion.
+        # Never let a regrouping turn a selection into a larger retranslation.
+        for editor in (self.source_edit, self.target_edit):
+            if (span := editor.bookmark) and (pairs := self._controller.edits.current_pairs()):
+                index = self._pair_index_at(pairs, editor.side, span[0])
+                region = getattr(pairs[index], editor.side)
+                return index if span == (region.core_start, region.core_end) else None
+        return None
+
+    @_segment_cursor.setter
+    def _segment_cursor(self, index: int | None) -> None:
+        self.source_edit.bookmark = self.target_edit.bookmark = None
+        if index is not None and 0 <= index < len(pairs := self._controller.edits.current_pairs()):
+            pair = pairs[index]
+            if pair.source.core_start < pair.source.core_end:
+                self.source_edit.bookmark = pair.source.core_start, pair.source.core_end
+            else:
+                self.target_edit.bookmark = pair.target.core_start, pair.target.core_end
+
     def _refresh_segments(self) -> None:
         pairs = self._controller.edits.current_pairs()
-        records = self._controller.edits.records(self._term_basis)
+        records = self._controller.reviews.segment_records()
         pending_row = self._pending_segment_row
         self._pending_segment_row = None
         if pending_row is not None:
             row = pending_row
         else:
             row = self.segment_list.currentRow()
-            if row < 0 and self._segment_cursor is not None:
-                row = self._segment_cursor  # restored from progress.current on open
+            if row < 0 or pairs is not self._segment_rows:
+                row = current if (current := self._segment_cursor) is not None else -1
         with QSignalBlocker(self.segment_list):
             self._segment_rows = pairs
             seg_rows = []
@@ -1968,7 +1989,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         return self._segment_rows[row] if 0 <= row < len(self._segment_rows) else None
 
     def _render_segment(self, pair, *, refresh_memory: bool = True) -> None:
-        records = self._controller.edits.records(self._term_basis) if pair is not None else None
+        records = self._controller.reviews.segment_records() if pair is not None else None
         record = records[pair.index] if records is not None and pair.index < len(records) else None
         if pair is None:
             self.segment_hint.clear()
@@ -2060,8 +2081,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _update_segment_actions(self) -> None:
         pair = self._current_segment()
         # Typing never waits for the pairing: until it is current, nothing is enabled.
-        records = (self._controller.edits.records(self._term_basis) if pair is not None and self._controller.edits.long_now() and self._controller.edits.cached_pairs() is not None
-                   else None)
+        records = self._controller.reviews.segment_records() if pair is not None else None
         composing = self.source_edit._ime_active or self.target_edit._ime_active
         free = not composing and not self._translating()
         status = records[pair.index]["status"] if records is not None and pair.index < len(records) else "pending"
@@ -2119,7 +2139,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if not self._input_ready():
             return
         self._show_track(TRACK_SEGMENTS)
-        pairs, records = self._segment_rows, self._controller.edits.records(self._term_basis)
+        pairs, records = self._segment_rows, self._controller.reviews.segment_records()
         start = self.segment_list.currentRow()
         states = self._segment_statuses(pairs)
         for offset in range(1, len(pairs) + 1):
@@ -2260,6 +2280,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self._rows_dirty:
             self._refresh_semantic()
             self._update_tracks()
+        if self._showing_segments():
+            self._refresh_segments()
         if self._consistency_lqa_dirty:
             self._refresh_consistency_lqa()
 
@@ -2460,7 +2482,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.status_label.setText(message)
         if self._controller.edits.long_now():
             self._show_segment_term_report()
-        if self.track_stack.currentIndex() == TRACK_SEGMENTS:
+        if self._showing_segments():
             self._refresh_segments()
         self._update_controls()
 
@@ -3098,7 +3120,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             # serializes and syncs. The ownership document is never altered.
             try:
                 snapshot, _ = sr.with_file_parts(
-                    copy_payload(self._controller.reviews.file_payload()), segment_cursor=self._segment_cursor,
+                    copy_payload(self._controller.reviews.file_payload(self._segment_cursor)),
                 )
             except WorkfileError:
                 self._draft_missed()
@@ -3180,7 +3202,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # against it are void, and an in-flight check must not land here.
         self._reset_collisions()
         # Another service: its basis is unknown until its first check.
-        self._refresh_segments()
+        if self._showing_segments():
+            self._refresh_segments()
         self._render_structure(text_changed=True)
         if isinstance(self._api_client, DirectClient):
             self.status_label.setText(strings.MANUSCRIPT_LOCAL_RECHECK if self._payload["target"] else "")
@@ -5016,10 +5039,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self._path is not None and destination.resolve() == self._path.resolve():
             self.status_label.setText(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_OVER_MANUSCRIPT)
             return False
-        if self._payload.get("segments"):
-            self._controller.edits.records(self._term_basis)
-        copy = compatible_copy_payload(self._controller.reviews.file_payload(), target)
-        copy, checks_left_out = sr.with_file_parts(copy, segment_cursor=self._segment_cursor)
+        copy = compatible_copy_payload(self._controller.reviews.file_payload(self._segment_cursor), target)
+        copy, checks_left_out = sr.with_file_parts(copy)
         copy["alignments"] = self._controller.edits.ownership.query("legacy")
         if target == COMPATIBLE_COPY_V6:
             protection = self._controller.edits.ownership.protection()
@@ -5072,10 +5093,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # progress.current only now, so navigating alone never looked edited.
         edits = self._controller.edits
         payload = edits.payload
-        if payload.get("segments"):
-            edits.records(self._term_basis)
         # Project file-only fields without touching the live draft on failure.
-        to_write = self._controller.reviews.file_payload()
+        to_write = self._controller.reviews.file_payload(self._segment_cursor)
         to_write["alignments"] = edits.ownership.query("legacy")
         state = encode(edits.ownership, draft=False)
         protection = edits.ownership.protection(listed=True)
@@ -5087,9 +5106,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self._structured is not None:
             to_write["format_envelope"] = format_envelope_payload(self._structured)
         try:
-            written, adopted_parts, features, checks_left_out = save_manuscript_file(
-                path, to_write, segment_cursor=self._segment_cursor
-            )
+            written, adopted_parts, features, checks_left_out = save_manuscript_file(path, to_write)
         except WorkfileError as exc:
             if exc.code == "workfile_duplicate_choices":
                 self._conflict_mode = True
@@ -5115,7 +5132,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._payload["review_features"] = list(features)
         else:
             self._payload.pop("review_features", None)
-        if adopted_parts.segments:
+        if payload.get("segments"):
             edits.put_parts(adopted_parts)
         self._conflict_mode = False
         self._refresh_conflicts()
@@ -5238,11 +5255,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._caret_side = "source"
         self._pending_segment_row = None
         self.segment_list.setCurrentRow(-1)
-        if self._payload.get("segments"):
-            edits.records(self._term_basis, reopening=True)
+        self._segment_cursor = edits.restore_progress(self._term_basis)
         if not self.inspector.isHidden():
             edits.current_pairs()
-        self._segment_cursor = (self._payload.get("progress") or {}).get("current")
         if self._showing_segments() or self._segment_cursor is not None:
             self._refresh_segments()
         else:

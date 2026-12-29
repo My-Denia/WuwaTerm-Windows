@@ -51,14 +51,14 @@ def _payload() -> dict:
 
 def _saved(tmp_path: Path) -> dict:
     path = tmp_path / "draft.wuwaterm.json"
-    save_manuscript_file(path, _payload(), segment_cursor=None)
+    save_manuscript_file(path, _payload())
     return manuscript.load_workfile(path)
 
 
 def test_a_structured_import_is_saved_as_v6_and_restored_on_reopen(tmp_path: Path) -> None:
     payload = _payload()
     path = tmp_path / "draft.wuwaterm.json"
-    save_manuscript_file(path, payload, segment_cursor=None)
+    save_manuscript_file(path, payload)
     written = json.loads(path.read_text(encoding="utf-8"))
     assert written["format"] == manuscript.WORKFILE_FORMAT_V6
     assert written["format_envelope"] == payload["format_envelope"]
