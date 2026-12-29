@@ -757,15 +757,18 @@ def _term_correction_preview():
 
 def _term_correction_applied_review():
     """Post-apply state: applied summary, remaining LQA item, and on-demand scoped review button."""
-    from PySide6.QtCore import QPoint
+    from PySide6.QtCore import QPoint, Qt
     from PySide6.QtWidgets import QScrollArea
 
     window = _term_correction_preview()
     view = window.manuscript_view
     # Uncheck paragraph 2 (index 1) so one remaining drift item stays visible alongside the review CTA.
-    if 1 in view.consistency_card._preview_checkboxes:
-        view.consistency_card._preview_checkboxes[1].setChecked(False)
-    view.consistency_card.preview_apply_button.click()
+    card = view.consistency_card
+    model = card.preview_scroll.model()
+    row = next(i for i, patch in enumerate(card.active_preview.patches) if patch.segment_index == 1)
+    if not model.setData(model.index(row), Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole):
+        raise RuntimeError("Could not exclude the second passage from the term preview")
+    card.preview_apply_button.click()
     view._controller.edits.mark_saved()
     QApplication.processEvents()
     scroll = view.inspector.findChild(QScrollArea)
