@@ -52,6 +52,7 @@ VALID_ACTIONS = frozenset({ACTION_RETRY, ACTION_OPEN_SETTINGS, ACTION_ENTER_TOKE
 SEVERITY_BY_CODE: dict[str, str] = {
     "document_core_required": SEVERITY_WARN,
     "document_too_long": SEVERITY_WARN,
+    "document_incomplete": SEVERITY_DANGER,
     "document_no_progress": SEVERITY_DANGER,
     errors.ERROR_OFFLINE: SEVERITY_DANGER,
     errors.ERROR_CORE_DISCONNECTED: SEVERITY_DANGER,
@@ -83,6 +84,7 @@ SEVERITY_BY_CODE: dict[str, str] = {
 SURFACE_BY_CODE: dict[str, str] = {
     "document_core_required": SURFACE_BANNER,
     "document_too_long": SURFACE_FIELD,
+    "document_incomplete": SURFACE_BANNER,
     "document_no_progress": SURFACE_BANNER,
     errors.ERROR_OFFLINE: SURFACE_BANNER,
     errors.ERROR_CORE_DISCONNECTED: SURFACE_BANNER,
@@ -113,6 +115,7 @@ SURFACE_BY_CODE: dict[str, str] = {
 ACTION_BY_CODE: dict[str, str | None] = {
     "document_core_required": ACTION_OPEN_SETTINGS,
     "document_too_long": None,
+    "document_incomplete": ACTION_RETRY,
     "document_no_progress": ACTION_RETRY,
     errors.ERROR_OFFLINE: ACTION_RETRY,
     errors.ERROR_CORE_DISCONNECTED: ACTION_RETRY,
