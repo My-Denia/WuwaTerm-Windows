@@ -919,11 +919,11 @@ def _states(semantic: bool):
             raise AssertionError("short translation requires a configured server")
         view = window.translate_view
         view.prefill("漂泊者提醒众人，声骸的频率仍不稳定。")
-        view._set_busy(True)
-        view._show_preview("The Rover reminded everyone that the Echoes’ frequency")
+        view._enter_running()
+        view.preview.display("The Rover reminded everyone that the Echoes’ frequency")
         if interrupted:
             view._show_error(ClientError(ERROR_OFFLINE))
-            view._set_busy(False)
+            view._set_idle()
         return window
 
     def terms():
