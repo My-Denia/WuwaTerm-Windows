@@ -8,7 +8,7 @@ import pytest
 from wuwaterm_client import manuscript, semantic_session
 from wuwaterm_client.document.edit_store import DocumentEditStore, _splices
 from wuwaterm_client.document.ownership import (
-    Document, edit, land, land_over, mark, plan, realign,
+    Document, edit, land_over, mark, plan, realign,
     translation_of)
 from wuwaterm_client.document.state import decode, encode
 
@@ -54,11 +54,11 @@ def played(case):
             sent = d.source
             d = mark(d, req)
         elif op == "land":
-            result = land(d, req, sent, e["start"], e["end"], e["text"])
+            result = land_over(d, req, sent, e["start"], e["end"], e["text"])
             assert (result is None) == e.get("expect_none", False)
             if result is None:
                 continue
-            d = result
+            d = result.document
         elif op == "confirm_order":
             assert plan(d).proposed
             d = realign(d, plan(d).proposed, action="confirm")
@@ -131,21 +131,21 @@ def test_land_rechecks_text_and_destination_after_composition():
     doc = Document.seed("A\nB", "a", [dict(start=0, end=1, left=0, right=1)])
     sent = mark(doc, 1)
     shifted = edit(sent, "source", 0, 0, "old ")
-    assert land(shifted, 1, doc.source, 2, 3, "b").target == "a\nb"
-    assert land(edit(sent, "target", 1, 1, "\nmanual"), 1, doc.source, 2, 3, "b") is None
-    assert land(edit(sent, "source", 2, 3, "B"), 1, doc.source, 2, 3, "b") is None
-    assert land(doc, 1, doc.source, 2, 3, "b") is None  # undo
+    assert land_over(shifted, 1, doc.source, 2, 3, "b").document.target == "a\nb"
+    assert land_over(edit(sent, "target", 1, 1, "\nmanual"), 1, doc.source, 2, 3, "b") is None
+    assert land_over(edit(sent, "source", 2, 3, "B"), 1, doc.source, 2, 3, "b") is None
+    assert land_over(doc, 1, doc.source, 2, 3, "b") is None  # undo
 
 
 def test_continuation_preserves_checked_ranges_and_references():
     doc = Document.seed("A\n\nBC")
     sent = mark(doc, 1)
     refs = [{"kind": "locked_term", "source": "A", "target": "a"}]
-    first = land(sent, 1, doc.source, 0, 3, "a", refs)
+    first = land_over(sent, 1, doc.source, 0, 3, "a", refs).document
     assert plan(first).done == [dict(start=0, end=3, origin="machine", target="a", refs=refs)]
     resumed = mark(first, 2)
-    continuous = land(first, 1, doc.source, 3, 5, "bc")
-    restarted = land(resumed, 2, doc.source, 3, 5, "bc")
+    continuous = land_over(first, 1, doc.source, 3, 5, "bc").document
+    restarted = land_over(resumed, 2, doc.source, 3, 5, "bc").document
     assert continuous.target == restarted.target == "a\n\nbc"
     assert plan(continuous).done == plan(restarted).done
 

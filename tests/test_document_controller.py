@@ -209,7 +209,7 @@ class FakeClient:
         await self._before("review_repair_preview")
         return self.repair_preview(call)
 
-    async def translate_document(self, prepare, receive, *, capabilities_changed):
+    async def translate_document(self, prepare, receive, *, capabilities_changed, preference=None):
         capabilities_changed(await self.get_capabilities())
         body = await prepare()
         source = body["source"]

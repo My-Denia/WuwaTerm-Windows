@@ -1036,27 +1036,24 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{title}{dirty} — {strings.APP_TITLE}")
 
     def _continue_in_manuscript(self) -> None:
-        source, target, direction, segments = self.translate_view.manuscript_draft()
+        document, direction = self.translate_view.manuscript_draft()
         view = self.manuscript_view
-        if not source.strip() or not view._input_ready():
+        if not document.source.strip() or not view._input_ready():
             return
-        if (
-            not view.source_edit.can_display(source)
-            or not view.target_edit.can_display(target)
-            or any(not view.target_edit.can_display(seg[2]) for seg in segments)
-        ):
+        if not view.source_edit.can_display(document.source) or not view.target_edit.can_display(document.target):
             self.translate_view.status_label.set_text(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
             return
         if not view.new_document():
             return
-        if direction in ("en", "zh"):
-            view.direction_combo.setCurrentIndex(view.direction_combo.findData(direction))
-        view._replace_side("source", source)
-        if target:
-            view._replace_side("target", target)
-        if segments:
-            view.take_translation(segments)
+        # Undo the answer independently of its source. No second translation run.
+        view._apply_edit({"source": document.source, "direction": direction or "en"})
+        if document.target:
+            view._apply_edit({"target": document.target}, landing=document)
+        view._save_recovery_snapshot()
         self.show_page(PAGE_MANUSCRIPT)
+        hint = document.delivery_check
+        if hint:
+            view._pair_selection(document, "locate", hint["source"], hint.get("focus", hint["target"]))
 
     def _on_lookup_requested(self, query: str) -> None:
         self.show_page(PAGE_TERMS)

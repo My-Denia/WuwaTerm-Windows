@@ -15,6 +15,26 @@ def visible(text):
     return _BOUNDARY.sub("", text)
 
 
+def pending_ranges(body):
+    """Subtract the wire's ordered completed ranges from each requested span."""
+    spans = body.get("scope", (dict(start=0, end=len(body["source"])),))
+    done = iter(body["done"])
+    row = next(done, None)
+    result = []
+    for span in spans:
+        pos, end = span["start"], span["end"]
+        while row and row["start"] < end:
+            if pos < row["start"]:
+                result.append((pos, row["start"]))
+            pos = max(pos, row["end"])
+            if row["end"] > end:
+                break
+            row = next(done, None)
+        if pos < end:
+            result.append((pos, end))
+    return result
+
+
 class DocumentText:
     def __init__(self, raw):
         self.raw = raw

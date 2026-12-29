@@ -193,7 +193,7 @@ def test_a_cancelled_request_reports_that_it_was_cancelled(qapp) -> None:
     view = _view(handler)
 
     async def scenario() -> None:
-        view._set_busy(True)
+        view._enter_running()
         task = asyncio.ensure_future(view._run_translate("Jinhsi", None))
         await asyncio.sleep(0)
         task.cancel()
@@ -249,6 +249,141 @@ def test_an_outcome_from_the_previous_address_is_never_drawn(qapp) -> None:
     assert view.result_edit.toPlainText() == ""
     assert view.translate_button.isEnabled()
     assert not view.cancel_button.isEnabled()
+
+
+def test_retranslation_retries_keep_the_answer_and_reuse_only_that_attempt(qapp):
+    preferences = []
+    previews = []
+
+    class Interrupted(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield ds.begin(1) + ds.frame("unit", start=0, end=3, core_start=0, core_end=3)
+            for text in ("Nev", "Never"):
+                yield ds.frame("draft", start=0, text=text)
+                previews.append((view.preview.toPlainText(), view.copy_result_button.isEnabled(),
+                                 view.open_manuscript.isEnabled()))
+            raise httpx.ReadError("lost connection")
+
+    def handler(request):
+        preferences.append(request.headers.get("prefer"))
+        if len(preferences) == 2:
+            return httpx.Response(200, stream=Interrupted())
+        return ds.answer(request, "First." if len(preferences) == 1 else "New.", request_id=str(len(preferences)))
+
+    view = _view(handler)
+
+    async def run():
+        view.input_edit.setPlainText("向左。")
+        view.translate_button.click()
+        await view._task
+        assert view.translate_button.text() == strings.TRANSLATE_AGAIN
+        previous = view.manuscript_draft()
+        view.translate_button.click()
+        await view._task
+        assert previews == [("Nev", False, False), ("Never", False, False)]
+        assert view.preview.isHidden() and view.copy_result_button.isEnabled() and view.open_manuscript.isEnabled()
+        assert (view.result_edit.toPlainText(), view.current_request_id) == ("First.", "1")
+        assert previous == view.manuscript_draft() and previous[0].target == 'First.'
+        assert strings.TRANSLATE_PREVIOUS_KEPT in view.banner.message_text
+        assert view.translate_button.text() == strings.TRANSLATE_RETRY_AGAIN
+        view._retry_last_request()
+        await view._task
+        assert (view.result_edit.toPlainText(), view.current_request_id) == ("New.", "3")
+        view.translate_button.click()
+        await view._task
+        view.input_edit.setPlainText("换一个方向。")
+        assert view.status_label.text() != strings.STATUS_BAR_DONE and view.result_label.full_text() == "上次译文"
+        assert not view.manuscript_draft()[0].target
+        assert view.translate_button.text() == strings.TRANSLATE_BUTTON
+        view.translate_button.click()
+        await view._task
+        ordinary, fresh, retry, another, changed = preferences
+        assert ordinary is changed is None
+        assert fresh.startswith("retranslate=") and fresh == retry and fresh != another
+        await view._api_client.aclose()
+        view.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("loss", ("empty", "no-start", "no-end", "blank"))
+def test_a_successful_end_does_not_certify_missing_source_ranges(qapp, loss):
+    calls = []
+    first = dict(start=0, core_start=0, core_end=2, end=4)
+    second = dict(start=4, core_start=4, core_end=6, end=6)
+
+    def response(request):
+        calls.append(request.headers.get("prefer"))
+        if loss == "empty":
+            return httpx.Response(200, content=ds.begin(0) + ds.complete(0))
+        row = second if loss == "no-start" or len(calls) == 2 else first
+        text = " " if loss == "blank" else "First." if row is first else "Last."
+        return httpx.Response(200, content=ds.begin(1) + ds.frame("unit", **row)
+                              + ds.frame("segment", **row, text=text, kind="llm", dictionary_miss=False)
+                              + ds.complete(1))
+
+    async def run():
+        v = _view(response)
+        v.input_edit.setPlainText("甲。\n\n乙。")
+        v.translate_button.click()
+        await v._task
+        assert calls == [None] and v.banner.is_showing()
+        assert v.status_label.text() != strings.STATUS_BAR_DONE
+        if loss == "no-end":
+            assert v.result_edit.toPlainText() == "First.\n\n"
+            assert v.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RESUME
+            v.translate_button.click()
+            await v._task
+            assert calls == [None, "resume"]
+            assert v.result_edit.toPlainText() == "First.\n\nLast."
+            assert v.status_label.text() == strings.STATUS_BAR_DONE
+        else:
+            assert not v.result_edit.toPlainText()
+        await v._api_client.aclose()
+        v.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["edit", "cancel"])
+def test_late_answer_after_edit_or_cancellation_is_not_applied(qapp, action):
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def handler(request):
+            if not started.is_set():
+                started.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    await release.wait()
+                return ds.answer(request, "Old.", request_id="old")
+            return ds.answer(request, "New.", request_id="new")
+
+        view = _view(handler)
+        view.input_edit.setPlainText("旧稿。")
+        view.translate_button.click()
+        previous = view._task
+        await started.wait()
+        if action == "cancel":
+            view._on_cancel_clicked()
+            release.set()
+            await previous
+            assert not view.result_edit.toPlainText() and not view.current_request_id
+            assert view.translate_button.text() == strings.TRANSLATE_BUTTON
+        view.input_edit.setPlainText("新稿。")
+        assert view.translate_button.isEnabled()
+        view.translate_button.click()
+        await view._task
+        release.set()
+        await previous
+        assert view.current_request_id == "new"
+        assert view.result_edit.toPlainText() == "New."
+        assert view.manuscript_draft()[0].target == "New."
+        await view._api_client.aclose()
+        view.close()
+
+    asyncio.run(run())
 
 
 def test_retry_sends_what_the_editor_shows_now(qapp) -> None:
