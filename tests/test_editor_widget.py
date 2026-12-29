@@ -190,6 +190,20 @@ def test_local_edits_keep_raw_whitespace_without_rereading_the_document(qapp, mo
     assert read() == "甲\n🙂🧪\n新\n丙"
 
 
+def test_reading_position_survives_a_batch_that_straddles_it(qapp) -> None:
+    editor = LosslessEditor()
+    raw = "甲\r\n🐉乙丙"
+    editor.set_raw_text(raw)
+    editor.bookmark = raw.index("乙"), raw.index("丙")
+    editor.set_raw_cursor_offset(0)
+    updated = "今州\r\n🐉乙南岸"
+    editor.set_raw_text(updated, keep_view=True, changes=[(0, 1, 2), (5, 6, 2)])
+    assert editor.bookmark == (updated.index("乙"), updated.index("南"))
+    assert editor.raw_cursor_offset() != editor.bookmark[0]
+    editor.set_raw_text("another document")
+    assert editor.bookmark is None
+
+
 def test_overlap_of_unchanged_edges_is_safe_when_the_raw_characters_agree(qapp) -> None:
     editor = LosslessEditor()
     editor.set_raw_text("f\xa0 🌙\r\nfl🌟里")
