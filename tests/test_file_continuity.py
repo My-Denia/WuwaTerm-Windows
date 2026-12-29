@@ -230,6 +230,31 @@ def _menu_actions(window: MainWindow):
     return [a for a in window.recent_menu.actions()]
 
 
+def test_backup_both_texts_from_the_file_menu_without_saving_over_the_open_workfile(
+    qapp, tmp_path, monkeypatch
+) -> None:
+    window = _window(tmp_path)
+    view = window.manuscript_view
+    try:
+        original = _save_doc(tmp_path, "draft.json", "今汐\r\n", "Jinshi")
+        initial = original.read_bytes()
+        assert view.open_path(original)
+        view.target_edit.selectAll()
+        view.target_edit.insertPlainText("Jinhsi")
+        text = tmp_path / "backup.txt"
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(text), ""))
+        actions = window.menuBar().actions()[0].menu().actions()
+        next(a for a in actions if a.text() == strings.MANUSCRIPT_EXPORT_PROSE).trigger()
+        assert text.read_bytes() == "今汐\r\n\n\n---\n\nJinhsi".encode()
+        assert view.document_path == original and view.document_dirty
+        assert original.read_bytes() == initial
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        window.hide()
+        window.deleteLater()
+        qapp.processEvents()
+
+
 def test_recent_menu_marks_missing_files_and_removes_or_clears_them(qapp, tmp_path) -> None:
     window = _window(tmp_path)
     a = _save_doc(tmp_path, "a.json", "x", "y")

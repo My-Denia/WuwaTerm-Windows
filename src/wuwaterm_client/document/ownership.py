@@ -7,6 +7,8 @@ never a diff guessed from the restored text. Request tokens stay in this process
 from __future__ import annotations
 
 import json
+import weakref
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any, NamedTuple
@@ -64,6 +66,23 @@ class Document:
     @classmethod
     def seed(cls, source, target="", units=()):
         return cls.open(source, target, units=units)
+
+    def checkpoint(self) -> Callable[[Document], Document]:
+        """Keep the ropes in history. A live operation may still hold this exact view."""
+        held = weakref.ref(self)
+        snapshot, info, request, revision = self.snapshot, self.info, self.request, self.revision
+
+        def restore(current: Document) -> Document:
+            if (live := held()) is not None:
+                return live
+            source, target = snapshot.changed_texts(current.snapshot)
+            return Document(
+                current.source if source is None else source,
+                current.target if target is None else target,
+                snapshot, info, request, revision,
+            )
+
+        return restore
 
     def query(self, op, **fields):
         return _call(self.snapshot, op=op, **fields)[2]
@@ -138,16 +157,16 @@ class Notice(NamedTuple):
 
     @property
     def message(self):
+        if self.kind == "mismatch":
+            return "还有未配对的译文，请按 Ctrl+Shift+M 核对。"
         lines = str(self.first) if self.first == self.last else f"{self.first}–{self.last}"
         return f"第 {lines} 行：" + {
             "align": "两侧分段不同，请选中对应内容配对。",
-            "kept": "按现有译文处理，请核对。", "mixed": "混有未译内容，请在原文里选中后右键「翻译选区」。",
-            "manual": "按你写的译文处理，请核对。",
             "counted": "请核对原文与译文的顺序，再确认对应。", "order": "译文顺序不同，已保留确认的对应关系。",
-            "rewrite": "原文已改写，译文还是旧的，要重译请在原文里选中后右键「翻译选区」。",
+            "rewrite": "原文已改写，已保留之前的译文。按 Ctrl+Shift+M 核对，确认或重译这段。",
             "changed": "原文改过了，继续翻译会重译。",
             "short": "译文较少，请核对对应段落。",
-            "ambiguous": "请在两侧选中对应内容，点击「调整对应」。", "mismatch": "原文和译文段数不一样，请核对；要重译请在原文里选中后右键「翻译选区」。",
+            "ambiguous": "按 Ctrl+Shift+M 核对原文与译文。",
             "blocked": "没有安全落点，请在原文里连相邻段一起选中后右键「翻译选区」。"}[self.kind]
 
 

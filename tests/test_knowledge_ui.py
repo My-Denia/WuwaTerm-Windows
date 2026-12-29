@@ -943,7 +943,7 @@ def test_inspect_the_second_delivery_and_edit_it_without_waiting_for_lookup(qapp
 
 
 def test_selection_inspection_keeps_personal_translation_local(qapp, tmp_path) -> None:
-    from PySide6.QtWidgets import QPlainTextEdit
+    from PySide6.QtWidgets import QComboBox, QPlainTextEdit
 
     from wuwaterm_client.termbase import TermbaseStore
 
@@ -963,6 +963,11 @@ def test_selection_inspection_keeps_personal_translation_local(qapp, tmp_path) -
             "surface": "今汐", "provenance": "retrieval_candidate",
             "knowledge_status": "corpus_free", "examples_available": False,
             "dossiers": [{"zh": "今汐", "en": "Jinhsi"}],
+            "senses": [
+                {"surface": "今汐", "en_norm": "jinhsi", "field_role": role}
+                for role in ("speaker_name", "resonator")
+            ],
+            "phrases": [{"phrase_zh": "今汐令尹", "phrase_en": "Magistrate Jinhsi"}],
         })
 
     client = _client(handler)
@@ -976,9 +981,66 @@ def test_selection_inspection_keeps_personal_translation_local(qapp, tmp_path) -
         await dialog.lookup_task
         text = dialog.findChild(QPlainTextEdit).toPlainText()
         assert "用户确认 · Personal spelling" in text
-        assert "检索候选" in text and "Jinhsi" in text and "官方确认" not in text
-        assert "暂无双语语料" in text
+        assert text.count("jinhsi") == 1 and "Magistrate Jinhsi" in text
+        choices = dialog.findChild(QComboBox)
+        assert [choices.itemText(i) for i in range(choices.count())] == ["Personal spelling", "Jinhsi"]
+        assert "检索候选" in text and "Jinhsi" in text and "官方对照" not in text
+        assert "暂无官方双语例句" in text
         dialog.reject()
+        await client.aclose()
+
+    asyncio.run(run())
+    view.close()
+
+
+def test_skill_owners_come_from_the_same_bilingual_card(qapp):
+    from PySide6.QtWidgets import QComboBox, QPlainTextEdit, QPushButton
+
+    surface = "Resonance Circuit"
+
+    def handler(request):
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={
+                "api_version": "v1", "request_id": "c", "capabilities": ["knowledge-inspect-v1"],
+            })
+        assert json.loads(request.content)["surface"] == surface
+        return httpx.Response(200, json={
+            "official": {"zh": "共鸣环导", "en": surface, "category": "skill"},
+            "provenance": "official_confirmed",
+            "dossiers": [
+                {"entity_type": "combat_skill", "zh": zh, "en": surface, "relations": [
+                    {"relation_type": "skill_of", "label_zh": owner, "label_en": en},
+                ]}
+                for zh, owner, en in (("同名技能", "其他对象", "Other"), ("共鸣环导", "先锋者", "Waybreaker"))
+            ],
+            "relations": [{"relation_type": "skill_of", "related_zh": "先锋者", "related_en": "Waybreaker"}],
+        })
+
+    client = _client(handler)
+    view = ManuscriptView(client)
+    original = "前文的环导，后文的环导。"
+    view._replace_document(dict(empty_workfile(), source=surface, target=original, direction="zh"))
+    assert view.target_edit.select_raw_span({"start": 9, "end": 11, "text": "环导"})
+    view.source_edit.selectAll()
+    view._last_side = "source"
+
+    async def run():
+        view.inspect_button.click()
+        dialog = view.context_dialog
+        await dialog.lookup_task
+        text = dialog.findChild(QPlainTextEdit).toPlainText()
+        assert "技能归属  先锋者 · Waybreaker" in text and text.count("先锋者") == 1
+        assert "其他对象" not in text and "—" not in text
+        choices = dialog.findChild(QComboBox)
+        adopt = next(b for b in dialog.findChildren(QPushButton) if b.text() == "替换译文选区")
+        assert not choices.currentText() and not adopt.isEnabled()
+        choices.setCurrentText("同名技能")
+        assert adopt.isEnabled()
+        adopt.click()
+        assert view.target_edit.raw_text() == "前文的环导，后文的同名技能。"
+        assert view.source_edit.raw_text() == surface
+        view.undo_button.click()
+        assert view.target_edit.raw_text() == original
         await client.aclose()
 
     asyncio.run(run())
@@ -1017,8 +1079,8 @@ def test_target_inspection_reverses_lookup_but_preserves_glossary_direction(qapp
         dialog = view.context_dialog
         await dialog.lookup_task
         text = dialog.findChild(QPlainTextEdit).toPlainText()
-        assert "用户确认 · 今汐" in text and "官方确认" in text
-        assert "知识库暂不可用" in text and "暂无双语语料" not in text
+        assert "用户确认 · 今汐" in text and "官方对照" in text
+        assert "知识库暂不可用" in text and "暂无官方双语例句" not in text
         assert dialog.findChild(QComboBox).count() == 1
         next(b for b in dialog.findChildren(QPushButton) if b.text() == strings.TERMBASE_PROMOTE_BUTTON).click()
         assert saved == [{"source": "今汐", "target": "Jinhsi", "direction": "en"}]
