@@ -194,8 +194,54 @@ def test_a_failure_at_piece_three_keeps_pieces_one_and_two_and_a_retry_resumes_t
         assert len(transport.sent) == len(PIECES) + 1
         assert view._payload["target"] == reference
         assert len(view._controller.edits.history.undo) == 2, "the remainder is a second single edit"
-        assert view._translate_state == "idle" and view.status_label.text() == strings.MANUSCRIPT_TRANSLATED
+        assert view._translate_state == "idle" and not view.status_label.text()
+        # All four scripted replies are the original text in square brackets.
+        assert "第 1 段" in view.unchanged_banner.message_text
         assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE
+    asyncio.run(scenario())
+
+
+def test_returned_source_offers_scoped_retranslation_and_local_approval(qapp) -> None:
+    async def scenario():
+        middle = "\n".join(f"第{i}步，沿着标记穿过山谷，和同伴一起找到传送点再回来。" for i in range(1, 43))
+        before, after = "🪴" + CORES[0], CORES[-1]
+        transport = Transport(answers={1: "First.", 2: middle, 3: "Last.", 4: "Middle."})
+        view = make_view(transport, "\n\n".join((before, middle, after)))
+        view.resize(880, 680)
+        view.show()
+        try:
+            view.translate_button.click()
+            await settle(view)
+            qapp.processEvents()
+            banner = view.unchanged_banner
+            assert banner.isVisible() and "第 2 段" in banner.message_text
+            assert not view._controller.edits.ownership.resumable
+            a, b = len(before) + 2, len(before) + 2 + len(middle)
+
+            def click(label):
+                next(btn for btn in banner.findChildren(QPushButton) if btn.isVisible() and btn.text() == label).click()
+
+            click("对照这段")
+            assert view.source_edit.raw_selection() == (a, b)
+            assert view.target_edit.selected_raw_text() == middle
+            click("这次保留原文")
+            assert not banner.is_showing() and len(transport.sent) == 3
+            assert [p["protected"] for p in view._controller.edits.memory_units()] == [False, True, False]
+            view._undo_replace()
+            assert banner.is_showing()
+            view._redo_edit()
+            assert not banner.is_showing()
+            view._undo_replace()
+            qapp.processEvents()
+            click(strings.MANUSCRIPT_RETRANSLATE_SEGMENT)
+            await settle(view)
+            assert transport.requests[-1]["scope"] == [{"start": a, "end": b}]
+            assert len(transport.sent) == 4 and not banner.is_showing()
+            assert view.target_edit.raw_text() == "First.\n\nMiddle.\n\nLast."
+        finally:
+            view.close()
+            await view._api_client.aclose()
+
     asyncio.run(scenario())
 
 

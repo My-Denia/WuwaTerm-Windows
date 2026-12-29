@@ -25,7 +25,6 @@ from ..document_edits import (
     REASON_STALE,
     REASON_UNSAFE_REPAIR,
     CommandOutcome,
-    copy_payload,
     normalize_semantic,
 )
 from ..errors import (
@@ -381,12 +380,10 @@ class ReviewCoordinator:
     ) -> CommandOutcome:
         record = sessions.make_decision(issue, decision, applied_text)
         decisions = sessions.with_decision(self._edits.decisions(), issue, record)
-        value = self._edits.draft_snapshot()
-        value["semantic_decisions"] = decisions
+        value: dict[str, Any] = {"semantic_decisions": decisions}
         if target is not None:
-            value.update(target=target, alignments=None)
-        candidate = copy_payload(self._edits.payload)
-        candidate.update(copy_payload(value))
+            value["target"] = target
+        candidate = {**self._edits.payload, **value}
         candidate.setdefault("semantic_history", [])
         candidate["semantic_texts"] = self.semantic_texts(candidate)
         normalize_semantic(candidate)
@@ -681,16 +678,15 @@ class ReviewCoordinator:
             "report": report,
             "resolutions": list(resolutions),
         }
-        candidate = copy_payload(self._edits.payload)
-        candidate["history"] = (candidate["history"] + [snapshot])[-2:]
+        history = (self._edits.payload["history"] + [snapshot])[-2:]
         try:
-            serialize_workfile(candidate)
+            serialize_workfile({**self._edits.payload, "history": history})
         except WorkfileError as exc:
             self.set_review_state("error", detail=strings.MANUSCRIPT_REPORT_UNSAVEABLE)
             if exc.code == "workfile_duplicate_choices":
                 self.host.report_unstorable_report(exc.code)
             return False
-        self._edits.payload = candidate
+        self._edits.payload["history"] = history
         self._edits.trusted_snapshots.append(copy.deepcopy(snapshot))
         self._edits.document_revision += 1
         self.set_review_state("current", request_id=report["request_id"])

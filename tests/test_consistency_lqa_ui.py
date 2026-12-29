@@ -687,7 +687,7 @@ def test_preview_invalidates_on_draft_edit_and_rechecks_cleanly(qapp, tmp_path) 
         assert preview is not None and view.consistency_card.preview_apply_button.isEnabled()
 
         # Mutate draft while preview is open -> preview becomes stale and apply is rejected.
-        edited = dict(view._draft_snapshot(), target="Carry: Look here!\n\nCarry: Follow me.")
+        edited = {"target": "Carry: Look here!\n\nCarry: Follow me."}
         outcome = view._controller.edits.apply_edit(edited)
         view._finish(outcome, editors=True)
         assert not view.consistency_card.preview_apply_button.isEnabled()

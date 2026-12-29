@@ -6,9 +6,7 @@ themselves are methods there, because an edit must commit through the same
 payload and the same semantic session a run does.
 
 A *draft* is what undo and redo restore: the editable keys of the manuscript,
-the semantic decisions, the v6 paragraph protection, the v7 entity
-profiles, and - by reference, as
-the payload holds them - the long-mode parts (``segment_records``). Reports,
+the semantic decisions, entity profiles and the immutable long-mode parts (``segment_records``). Reports,
 the saved baseline and the path are deliberately not part of it: undoing an
 edit must never erase a report added afterwards or undo a save.
 
@@ -21,7 +19,10 @@ from __future__ import annotations
 import copy
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .document.ownership import Document
 
 
 # The editable keys of a draft, in the order a draft is written.
@@ -104,13 +105,11 @@ def restore_draft_into(payload: dict[str, Any], value: Mapping[str, Any]) -> Non
 
 
 def merge_draft(before: Mapping[str, Any], value: Mapping[str, Any]) -> dict[str, Any]:
-    """``value`` laid over ``before``: keys the draft does not carry keep their
-    current value, and a draft without long-mode parts leaves long mode."""
-    merged: dict[str, Any] = {**before, **copy_payload(dict(value))}
-    for key in PART_KEYS:
-        if key not in value:
-            merged.pop(key, None)
-    return merged
+    """Copy changed fields. Only an explicit parts edit can clear long-mode records."""
+    merged = {**before, **copy_payload(value)}
+    if not merged.get("entity_profiles"):
+        merged.pop("entity_profiles", None)
+    return normalize_semantic(merged)
 
 
 @dataclass(frozen=True)
@@ -163,9 +162,9 @@ class HistoryEntry:
 
     value: dict[str, Any]
     session: dict[str, Any]
-    view: dict[str, Any] | None = None
+    view: dict[str, Any] | None
+    ownership: Document
     serial: int = 0
-    ownership: Any = None
 
 
 @dataclass(frozen=True)

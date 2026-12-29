@@ -33,7 +33,7 @@ from PySide6.QtWidgets import QListView, QStyle, QStyledItemDelegate, QWidget
 from .. import theme
 from . import review_states
 
-AUX_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+GROUP_ORDER_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 # Entries in one delegate's size-hint cache. A 2000-segment manuscript has 4002
 # term-group rows, each measured once per row width and font: the old limit of 4096
 # sat just under that and an eviction wiped the whole table, so the next layout
@@ -52,7 +52,7 @@ class ReviewRow:
     state_label: str | None = None
     tooltip: str = ""
     user_data: Any = None
-    aux_data: Any = None
+    group: int = 0
     selectable: bool = True
     filter_keys: frozenset[str] = frozenset({"all"})
     row_id: Hashable | None = None
@@ -199,8 +199,10 @@ class ReviewListModel(QAbstractListModel):
         if not index.isValid() or not 0 <= index.row() < len(self._rows):
             return None
         row = self._rows[index.row()]
-        if role == AUX_ROLE:
-            return row.aux_data
+        if role == GROUP_ORDER_ROLE:
+            # Qt can insert a later batch before equal sort keys. Within
+            # each group keep the source model's manuscript order.
+            return row.group * len(self._rows) + index.row()
         if role == Qt.ItemDataRole.DisplayRole:
             return row.text
         if role == Qt.ItemDataRole.DecorationRole:
@@ -644,6 +646,8 @@ class ModelListView(QListView):
     def sizeHintForRow(self, row: int) -> int:  # noqa: N802
         if not 0 <= row < self.count():
             return -1
+        if self.uniformItemSizes():
+            return super().sizeHintForRow(row)
         return self.row_delegate.size_for_index(self.proxy_model.index(row, 0)).height()
 
     def fit_height(self) -> None:

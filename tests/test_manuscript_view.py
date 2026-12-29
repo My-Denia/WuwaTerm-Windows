@@ -2167,6 +2167,45 @@ def test_typing_on_both_sides_preserves_non_crossing_alignments(qapp) -> None:
         view.close()
 
 
+def test_reopening_find_respects_an_explicit_selection_and_never_steals_the_next_keystroke(qapp) -> None:
+    view = ManuscriptView(ApiClient(None))
+    try:
+        view.resize(1100, 800)
+        view.show()
+        original = "🌙 Echo first. Echo here. Echo again."
+        value = empty_workfile()
+        value.update(source="回音。", target=original, direction="en")
+        view._replace_document(value)
+        qapp.processEvents()
+        edit = view.target_edit
+        edit.setFocus()
+        QTest.keyClick(edit, Qt.Key.Key_H, Qt.KeyboardModifier.ControlModifier)
+        view.find_bar.find_query_edit.setText("Echo")
+        assert view.find_bar.current_match().start == original.index("Echo")
+        # Select left to right. The caret is after the word, not at its start.
+        edit.setFocus()
+        at = original.index("Echo here")
+        edit.set_raw_cursor_offset(at)
+        for _ in "Echo":
+            QTest.keyClick(edit, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier)
+        assert edit.raw_selection() == (at, at + 4)
+        QTest.keyClick(edit, Qt.Key.Key_H, Qt.KeyboardModifier.ControlModifier)
+        view.find_bar.find_replace_edit.setText("Sound")
+        view.find_bar.find_replace_one_button.click()
+        changed = original.replace("Echo here", "Sound here")
+        assert edit.raw_text() == changed
+        edit.setFocus()
+        edit.set_raw_cursor_offset(len(changed))
+        QTest.keyClicks(edit, " XYZ")
+        view._refresh_derived()
+        assert view._payload["target"] == changed + " XYZ"
+        assert edit.raw_selection() is None
+        assert edit.raw_cursor_offset() == len(changed) + 4
+        assert not view.find_bar.find_replace_one_button.isEnabled()
+    finally:
+        view.close()
+
+
 def test_find_and_replace_bar_shortcuts_navigation_scoped_replace_and_undo(qapp) -> None:
     from wuwaterm_client import strings
 
@@ -2212,7 +2251,7 @@ def test_find_and_replace_bar_shortcuts_navigation_scoped_replace_and_undo(qapp)
 
         # Scoped segment replace replaces only segment #2's occurrences (after moving caret to segment 2)
         view.target_edit.set_raw_cursor_offset(view._payload["target"].index("Para 2"))
-        view.find_bar.refresh_matches(preserve_current=False)
+        view.find_bar.refresh_matches()
         view.find_bar.find_replace_segment_button.click()
         qapp.processEvents()
         assert view._payload["target"] == "Para 1: 😀 Camellya.\n\nPara 2: Camellya and Camellya."
@@ -2260,7 +2299,7 @@ def test_find_and_replace_scoped_second_segment_keeps_segment_and_noop_replace_d
         view.find_bar.find_scope_check.setChecked(True)
         para2_offset = target.index("Para 2")
         view.target_edit.set_raw_cursor_offset(para2_offset)
-        view.find_bar.refresh_matches(preserve_current=False)
+        view.find_bar.refresh_matches()
         assert view.find_bar.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=3)
 
         # Identical replacement produces no edit, pushes no undo history, and does not claim undo.
@@ -2273,31 +2312,31 @@ def test_find_and_replace_scoped_second_segment_keeps_segment_and_noop_replace_d
 
         # Consecutive single replacements in segment #2 stay scoped to segment #2 without touching segment #1.
         view.target_edit.set_raw_cursor_offset(para2_offset)
-        view.find_bar.refresh_matches(preserve_current=False)
+        view.find_bar.refresh_matches()
         view.find_bar.find_replace_edit.setText("Camellya")
         view.find_bar.find_replace_one_button.click()
         qapp.processEvents()
         assert view._payload["target"] == seg1_prefix + f"Para 2: Camellya, Camelia, Camelia. {'x' * 1500}"
         assert view.find_bar.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=2)
-        assert [m.segment_index for m in view._search_controller.matches] == [1, 1]
+        assert len(view.find_bar.matches) == 2 and all(m.start > para2_offset for m in view.find_bar.matches)
 
         view.find_bar.find_replace_one_button.click()
         qapp.processEvents()
         assert view._payload["target"] == seg1_prefix + f"Para 2: Camellya, Camellya, Camelia. {'x' * 1500}"
         assert view.find_bar.find_count_label.text() == strings.FIND_BAR_COUNT.format(current=1, total=1)
-        assert [m.segment_index for m in view._search_controller.matches] == [1]
+        assert len(view.find_bar.matches) == 1 and view.find_bar.matches[0].start > para2_offset
 
         # Scoped segment replace finishes only segment #2's last match, leaving segment #1 untouched.
         view.find_bar.find_replace_segment_button.click()
         qapp.processEvents()
         assert view._payload["target"] == seg1_prefix + f"Para 2: Camellya, Camellya, Camellya. {'x' * 1500}"
-        assert view._search_controller.matches == ()
+        assert view.find_bar.matches == []
         assert not view.find_bar.find_replace_segment_button.isEnabled()
 
         # Undo restores match in segment #2 without jumping scope back to segment #1.
         view._undo_replace()
         assert view._payload["target"] == seg1_prefix + f"Para 2: Camellya, Camellya, Camelia. {'x' * 1500}"
-        assert [m.segment_index for m in view._search_controller.matches] == [1]
+        assert len(view.find_bar.matches) == 1 and view.find_bar.matches[0].start > para2_offset
     finally:
         view.close()
 
@@ -2698,7 +2737,7 @@ def test_term_filter_switching_uses_proxy_without_model_reset_or_set_row_hidden(
         assert len(view._terms.groups) == 4
         for rank, group in enumerate(view._terms.groups):
             rows = [view.findings.source_model.row_at(p["finding_index"]) for p in group["occurrences"]]
-            assert all(row.aux_data == rank and "all" in row.filter_keys for row in rows)
+            assert all(row.group == rank and "all" in row.filter_keys for row in rows)
             assert len({row.filter_keys for row in rows}) == 1
 
         resets: list[str] = []
@@ -2714,6 +2753,11 @@ def test_term_filter_switching_uses_proxy_without_model_reset_or_set_row_hidden(
         monkeypatch.setattr(view.findings, "set_rows", forbid_set_rows)
         monkeypatch.setattr(view.findings, "setRowHidden", forbid_set_row_hidden)
 
+        # Results arrive in batches. Later occurrences never jump ahead of
+        # earlier ones in the same group, even before the first filter change.
+        rows = [view.findings.source_row_for_proxy(i) for i in range(view.findings.count())]
+        assert rows == sorted(rows, key=lambda i: (view.findings.source_model.row_at(i).group, i))
+
         # Cycle across all filter keys in grouped mode and order mode with zero modelReset.
         for mode in ("grouped", "order"):
             view.term_view_combo.setCurrentIndex(view.term_view_combo.findData(mode))
@@ -2723,6 +2767,11 @@ def test_term_filter_switching_uses_proxy_without_model_reset_or_set_row_hidden(
                 qapp.processEvents()
                 assert resets == [], f"unexpected reset under mode={mode}, filter={key}: {resets}"
                 assert view.findings.count() > 0
+                visible = [view.findings.source_row_for_proxy(i) for i in range(view.findings.count())]
+                if mode == "grouped":
+                    assert visible == sorted(visible, key=lambda i: (view.findings.source_model.row_at(i).group, i))
+                else:
+                    assert visible == sorted(visible)
 
         # When current finding is filtered out, existing rule selects the first matching item.
         view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
@@ -2940,7 +2989,7 @@ def test_target_edit_remaps_protection_and_undo_redo_carry_it(qapp) -> None:
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {1}
 
     inserted = "New\n\n"
-    view._apply_edit({**view._draft_snapshot(), "target": inserted + "P0\n\nP1\n\nP2"},
+    view._apply_edit({"target": inserted + "P0\n\nP1\n\nP2"},
                      edits=[("target", 0, 0, len(inserted))])
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {0, 2}
     moved = view._controller.edits.ownership.protection()
@@ -2960,7 +3009,7 @@ def test_deleting_a_paragraph_above_moves_protection_back(qapp) -> None:
     entry = _protection(1, "P1")
     install(view, "S0\n\nS1", "P0\n\nP1", paragraph_protection=[entry])
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {1}
-    view._apply_edit({**view._draft_snapshot(), "target": "P1"},
+    view._apply_edit({"target": "P1"},
                      edits=[("target", 0, len("P0\n\n"), 0)])
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {0}
     saved = view._controller.edits.ownership.protection()
@@ -3023,7 +3072,7 @@ def test_a_whole_single_paragraph_replacement_keeps_protection_as_manual(qapp) -
     original = _protection(0, "Jinhsi", origin="confirmed", source_hash="c" * 64, direction="en-zh")
     install(view, "S0", "Jinhsi", paragraph_protection=[original])
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {0}
-    view._apply_edit({**view._draft_snapshot(), "target": "Rover"},
+    view._apply_edit({"target": "Rover"},
                      edits=[("target", 0, len("Jinhsi"), len("Rover"))])
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {0}
     assert view._controller.edits.ownership.protection() == [
@@ -3042,7 +3091,7 @@ def test_only_an_explicit_whole_document_retranslation_clears_protection(qapp) -
     landing = Document.seed(
         "S0", "Whole new text", [dict(start=0, end=2, left=0, right=len("Whole new text"), drafted=True)]
     )
-    view._apply_edit({**view._draft_snapshot(), "target": "Whole new text"}, landing=landing)
+    view._apply_edit({"target": "Whole new text"}, landing=landing)
     assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == set()
     assert view._controller.edits.ownership.protection() == []
     view._undo_replace()
@@ -3065,7 +3114,7 @@ def test_a_manual_batch_change_protects_edited_units_and_keeps_an_untouched_conf
     cursor.setPosition(before.index("Confirmed") + 9)
     cursor.setPosition(before.index("Confirmed"), QTextCursor.MoveMode.KeepAnchor)
     editor.setTextCursor(cursor)
-    view._apply_edit({**view._draft_snapshot(), "target": after}, edits=edits)
+    view._apply_edit({"target": after}, edits=edits)
     assert editor.selected_raw_text() == "Confirmed" and editor.raw_cursor_offset() == after.index("Confirmed")
     approved = view._controller.edits.ownership.protection()
     assert approved == [_protection(0, "Yangyang: A"), entry, _protection(2, "Yangyang: C")]
@@ -3264,13 +3313,13 @@ def test_unify_find_replace_and_direction_toggle_preserve_protection_semantics(q
         view.find_bar.find_side_combo.setCurrentIndex(view.find_bar.find_side_combo.findData("target"))
         view.find_bar.find_query_edit.setText("Third")
         view.find_bar.find_replace_edit.setText("3rd")
-        view.find_bar.refresh_matches(preserve_current=False)
+        view.find_bar.refresh_matches()
         view.find_bar.replace_current()
         assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {1, 2}
 
         view.find_bar.find_query_edit.setText("HAND")
         view.find_bar.find_replace_edit.setText("EDITED")
-        view.find_bar.refresh_matches(preserve_current=False)
+        view.find_bar.refresh_matches()
         view.find_bar.replace_current()
         assert {r["target_index"] for r in view._controller.edits.ownership.protection()} == {1, 2}
 
@@ -3479,8 +3528,19 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
                 assert v2.finding_title.text() == "椿"
                 assert v2.replacement_edit.text() == "Camellya"
                 if press_f7:
+                    # Opening the inspector rewraps the two columns. A correct
+                    # selection can still end up outside the new viewport.
+                    v2.resize(970, 640)
+                    v2.work_splitter.setSizes([680, 283])
+                    qapp.processEvents()
+                    old_width = v2.work_splitter.sizes()[1]
+                    v2.set_inspector_visible(False)
+                    qapp.processEvents()
                     v2._step_term_problem(1)
                     qapp.processEvents()
+                    assert v2.work_splitter.sizes()[1] == old_width
+                    for editor in (v2.source_edit, v2.target_edit):
+                        assert editor.viewport().rect().intersects(editor.cursorRect())
                     assert v2.finding_title.text() == "椿"
                     assert v2.replacement_edit.text() == "Camellya"
 
@@ -3499,13 +3559,13 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
         try:
             clean_src = v3._payload["source"].replace("，声骸微鸣", "")
             clean_tgt = v3._payload["target"].replace("Red Petal", "Red Camellia")
-            v3._apply_edit({**v3._draft_snapshot(), "source": clean_src, "target": clean_tgt})
+            v3._apply_edit({"source": clean_src, "target": clean_tgt})
             asyncio.run(recheck(v3))
             assert v3.finding_title.text() == "椿"
             assert v3.replacement_edit.text() == "Camellya"
             v3.replacement_edit.setText("Manual Camellya")
             edited_tgt = v3._payload["target"].replace("walked through the hall.", "walked through the quiet hall.")
-            v3._apply_edit({**v3._draft_snapshot(), "target": edited_tgt})
+            v3._apply_edit({"target": edited_tgt})
             asyncio.run(recheck(v3))
             assert v3.finding_title.text() == "椿"
             assert v3.replacement_edit.text() == "Manual Camellya"
@@ -3521,7 +3581,7 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
             qapp.processEvents()
             assert v4.replacement_edit.text() == "Red Camellia"
             edited_p0 = v4._payload["target"].replace("Prologue opens,", "Prologue now opens,")
-            v4._apply_edit({**v4._draft_snapshot(), "target": edited_p0})
+            v4._apply_edit({"target": edited_p0})
             asyncio.run(recheck(v4))
             assert v4.finding_title.text() == "红椿蕊"
             v4._goto_official_term_finding("椿")
@@ -3581,7 +3641,7 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
             assert v5.finding_title.text() == "今汐"
             assert v5.replacement_edit.text() == ""
             v5.replacement_edit.setText("My Jinhsi")
-            v5._apply_edit({**v5._draft_snapshot(), "source": "秧秧走过。"})
+            v5._apply_edit({"source": "秧秧走过。"})
             v5._show_term_report(short_report("秧秧走过。", "Person walked by."))
             assert v5.finding_title.text() == "秧秧"
             assert v5.replacement_edit.text() == ""
@@ -3744,7 +3804,8 @@ def test_picked_term_previews_only_the_selected_occurrence_and_preserves_typing(
         combo.setCurrentIndex(0)
         combo.activated.emit(0)
         assert view.replacement_edit.text() == "Custom"
-        view.replace_button.click()
+        assert "Old" in view.finding_pair.text()
+        QTest.keyClick(view.replacement_edit, Qt.Key.Key_Return)
         assert view.target_edit.raw_text() == target.replace("Old 1", "Custom 1")
         view._undo_replace()
         assert view.target_edit.raw_text() == target

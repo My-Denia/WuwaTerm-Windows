@@ -23,7 +23,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from wuwaterm_client import strings  # noqa: E402
 from wuwaterm_client.api import ApiClient, TermMatch, TermsResult  # noqa: E402
-from wuwaterm_client.ui import terms_view  # noqa: E402
+from wuwaterm_client.ui import knowledge_panel  # noqa: E402
 from wuwaterm_client.ui.components import apply_credential_backend  # noqa: E402
 from wuwaterm_client.ui.terms_view import TermsView  # noqa: E402
 
@@ -99,16 +99,9 @@ def test_an_unknown_category_degrades_to_the_service_value(qapp) -> None:
 
 
 def test_the_label_table_covers_the_service_categories() -> None:
-    """客户端的映射表与服务端的分类集合逐项相等。
-
-    双向相等:少一个是界面上冒出英文,多一个是给一个不存在的分类留了译名 ——
-    后者不会被用户看见,但它会让人以为覆盖是完整的。
-
-    映射表在视图层(terms_view),文案在 strings —— 与 _KIND_LABELS、
-    _REASON_LABELS 同一形状,见 strings.py 模块开头对这条约定的说明。
-    """
-    assert set(terms_view._CATEGORY_LABELS) == set(SERVICE_CATEGORIES)
-    for value in terms_view._CATEGORY_LABELS.values():
+    """稿件、资料与查词共用的分类表覆盖服务端的全部已知分类。"""
+    assert set(knowledge_panel._CATEGORY_LABELS) == set(SERVICE_CATEGORIES)
+    for value in knowledge_panel._CATEGORY_LABELS.values():
         assert CJK.search(value), f"分类译名 {value!r} 里没有中文"
 
 
