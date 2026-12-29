@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import weakref
 
 import pytest
 
@@ -112,6 +113,26 @@ def test_every_trace_steps_undo_redo_typing_and_composition_through_the_controll
             for key in ("source", "target"):
                 if key in expect:
                     assert payload[key] == expect[key], f"{label}: {key}"
+
+
+def test_undo_releases_flat_text_and_restores_the_same_native_request() -> None:
+    controller, _ = _loaded(dict(source="甲🌙\r\n甲", target="", direction="en", alignments=None))
+    store = controller.edits
+    store.mark_saved()
+    store.ownership = mark(store.ownership, 7)
+    prior = weakref.ref(store.ownership)
+    snapshot, revision = store.ownership.snapshot, store.ownership.revision
+    source = store.payload["source"]
+    assert store.edit_text("target", "A\nA").committed
+    assert prior() is None
+    assert {"source", "target"}.isdisjoint(store.history.undo[-1].value)
+    assert controller.undo() and not store.dirty
+    assert store.ownership.revision is revision
+    assert store.ownership.source is source and store.ownership.target == store.payload["target"] == ""
+    assert store.ownership.request == 7 and store.ownership.snapshot is snapshot
+    assert land_over(store.ownership, 6, source, 0, len(source), "late") is None
+    assert controller.redo() and store.dirty
+    assert store.ownership.source is source and store.ownership.target == store.payload["target"] == "A\nA"
 
 
 def test_a_composition_judges_alignments_against_the_text_before_it() -> None:

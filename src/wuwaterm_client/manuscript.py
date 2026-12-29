@@ -134,7 +134,7 @@ _DECISION_KEYS = {"issue_id", "fingerprint", "category", "segment_index", "sourc
 _VERDICTS = {"verified_constraint", "confirmed_conflict", "needs_review", "not_evaluated"}
 
 _MSG_NOT_JSON = "无法读取 JSON 稿件文件。"
-_MSG_TOO_LARGE = "稿件文件超过大小上限（v1/v2 为 1 MiB，v3 为 44 MiB）；请把稿件拆成较小的几份。"
+_MSG_TOO_LARGE = "稿件文件超过大小上限（v1/v2 为 1 MiB，v3 至 v8 为 44 MiB）；请把稿件拆成较小的几份。"
 _MSG_TOO_MANY_ENTRIES = "稿件文件条目过多；v6 兼容副本最多保存 512 个受保护的段落，超过时请拆成几份另存；选择历史过多时请先移除部分记录。"
 _MSG_SEGMENT_INVALID = "稿件的分段记录无效；当前稿件未被替换。"
 _MSG_SEGMENT_ORDER = "稿件的分段顺序或位置无效；当前稿件未被替换。"
@@ -615,9 +615,9 @@ def sanitize_duplicate_choices(payload: Mapping[str, Any]) -> tuple[dict[str, An
     non-conflicting records so crash recovery and safe-save can exit a
     ``workfile_duplicate_choices`` trap without losing current text.
     """
-    import copy
-
-    cleaned = copy.deepcopy(dict(payload))
+    # Rebuild only the lists that can change. Reports, translation state and
+    # unrelated records are read-only and can be shared with the live draft.
+    cleaned = dict(payload)
     dropped = 0
     choices = cleaned.get("choices")
     if isinstance(choices, list):
@@ -676,7 +676,8 @@ def sanitize_duplicate_choices(payload: Mapping[str, Any]) -> tuple[dict[str, An
         cleaned["semantic_decisions"] = kept_decisions
     segments = cleaned.get("segments")
     if isinstance(segments, list):
-        for record in segments:
+        cleaned["segments"] = list(segments)
+        for index, record in enumerate(segments):
             if not isinstance(record, dict):
                 continue
             seg_choices = record.get("choices")
@@ -699,8 +700,9 @@ def sanitize_duplicate_choices(payload: Mapping[str, Any]) -> tuple[dict[str, An
                         continue
                     seen_places.add(place)
                 kept_seg.append(choice)
-            kept_seg.reverse()
-            record["choices"] = kept_seg
+            if len(kept_seg) != len(seg_choices):
+                kept_seg.reverse()
+                cleaned["segments"][index] = {**record, "choices": kept_seg}
     return cleaned, dropped
 
 
@@ -1156,6 +1158,11 @@ def parse_workfile(content: str) -> dict[str, Any]:
         size = len(content.encode("utf-8"))
     except (AttributeError, UnicodeEncodeError) as exc:
         raise WorkfileError("workfile_not_json", _MSG_NOT_JSON) from exc
+    return _parse_workfile(content, size)
+
+
+def _parse_workfile(content: str, size: int) -> dict[str, Any]:
+    """One validator for strings, disk reads and writes that already measured UTF-8 bytes."""
     if size > MAX_V3_BYTES:
         raise _too_large()
     try:
@@ -1357,8 +1364,8 @@ def _v1v2_legacy_fits(value: Mapping[str, Any]) -> bool:
 
 
 def _v3_content(payload: Mapping[str, Any], value: dict[str, Any], *, v5: bool = False,
-                v6: bool = False, v7: bool = False, v8: bool = False) -> str:
-    """Minified canonical v3 to v8 bytes. Without ``v5``/``v6``/``v7``, the
+                v6: bool = False, v7: bool = False, v8: bool = False) -> tuple[str, int]:
+    """Minified canonical v3 to v8 text and its byte count. Without ``v5``/``v6``/``v7``, the
     lowest of v3 and v4 that holds the payload; v5 appends ``review_features``
     last; v6 appends ``format_envelope`` and ``paragraph_protection`` after it;
     v7 appends ``entity_profiles``; v8 ``translation_state``. Only the oldest semantic history
@@ -1417,9 +1424,7 @@ def _v3_content(payload: Mapping[str, Any], value: dict[str, Any], *, v5: bool =
         snapshots.pop(0)
         content = write(snapshots)
         size = len(content.encode("utf-8"))
-    if size > MAX_V3_BYTES:
-        raise _too_large()
-    return content
+    return content, size
 
 
 def record_features(record: Mapping[str, Any], default: Any = ()) -> tuple[str, ...]:
@@ -1506,7 +1511,7 @@ def _encode_workfile(payload: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
        resolutions, no ``reason``) and UTF-8 bytes <= 1 MiB -> pretty v1 or v2;
     4) ``v3_compatible`` (all counts <= 32, no ``reason``) -> minified v3;
     5) Otherwise -> minified v4 (up to 44 MiB).
-    The output is validated through ``parse_workfile``."""
+    Validate the output with the same parser used for disk reads."""
     if not isinstance(payload, Mapping):
         raise WorkfileError("workfile_invalid_content", "稿件内容无效。")
     try:
@@ -1520,10 +1525,11 @@ def _encode_workfile(payload: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
         if (not v5 and not payload.get("segments") and not payload.get("segment_choice_history")
                 and _v1v2_legacy_fits(value)):
             content = _v1_v2_content(payload, value)
-            if len(content.encode("utf-8")) <= MAX_WORKFILE_BYTES:
-                return content, parse_workfile(content)
-        content = _v3_content(payload, value, v5=v5, v6=v6, v7=v7, v8=v8)
-        return content, parse_workfile(content)
+            size = len(content.encode("utf-8"))
+            if size <= MAX_WORKFILE_BYTES:
+                return content, _parse_workfile(content, size)
+        content, size = _v3_content(payload, value, v5=v5, v6=v6, v7=v7, v8=v8)
+        return content, _parse_workfile(content, size)
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
         if isinstance(exc, WorkfileError):
             raise
@@ -1535,7 +1541,7 @@ def serialize_workfile(payload: Mapping[str, Any]) -> str:
 
 
 def semantic_payload_fits(payload: Mapping[str, Any]) -> bool:
-    """Whether the payload can be saved: valid and within the file limit (44 MiB in v3 to v7)."""
+    """Whether the payload can be saved: valid and within the file limit (44 MiB in v3 to v8)."""
     try:
         serialize_workfile(payload)
     except WorkfileError:
@@ -1546,13 +1552,15 @@ def semantic_payload_fits(payload: Mapping[str, Any]) -> bool:
 def load_workfile(path: str | Path) -> dict[str, Any]:
     with Path(path).open("rb") as file:
         data = file.read(MAX_V3_BYTES + 1)
-    if len(data) > MAX_V3_BYTES:
+    size = len(data)
+    if size > MAX_V3_BYTES:
         raise _too_large()
     try:
         content = data.decode("utf-8")
+        del data
     except UnicodeDecodeError as exc:
         raise WorkfileError("workfile_not_json", _MSG_NOT_JSON) from exc
-    return parse_workfile(content)
+    return _parse_workfile(content, size)
 
 
 def save_workfile(path: str | Path, payload: Mapping[str, Any]) -> dict[str, Any]:

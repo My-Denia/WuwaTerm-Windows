@@ -65,9 +65,9 @@ def local_choices(view, surface, direction, from_target):
 _SECTIONS = (
     ("candidates", "检索候选", ("zh", "en", "context_gloss")),
     ("dossiers", "档案", ("zh", "en", "pronoun", "summary")),
-    ("senses", "义项", ("surface", "en_norm", "field_role")),
+    ("senses", "英文用法（忽略大小写）", ("en_norm",)),
     ("phrases", "固定短语", ("phrase_zh", "phrase_en")),
-    ("relations", "关系", ("relation_type", "related_zh", "related_en")),
+    ("relations", "相关条目", ("related_zh", "related_en")),
     ("examples", "官方双语例句", ("zh", "en")),
 )
 
@@ -206,10 +206,23 @@ def inspect_selection(view):
                 return
             official = data.get("official")
             state = data.get("provenance")
+            owners: dict[str, None] = {}
             if state == "official_confirmed" and official:
-                lines.append("\n官方确认")
-                for key, label in zip(("zh", "en", "ja", "ko"), ("中", "英", "日", "韩")):
-                    lines.append(f"{label}  {official.get(key) or '—'}")
+                lines.extend(("\n官方对照", f"{official['zh']} · {official['en']}"))
+                if official.get("category") == "skill":
+                    # Search relations can mix namesakes. Use only the bilingual card.
+                    owners = dict.fromkeys(
+                        " · ".join(filter(None, (r.get("label_zh"), r.get("label_en"))))
+                        for d in data.get("dossiers", ())
+                        if d.get("entity_type") == "combat_skill"
+                        and d.get("zh") == official["zh"] and d.get("en") == official["en"]
+                        for r in d.get("relations", ()) if r.get("relation_type") == "skill_of"
+                    )
+                    if names := " / ".join(filter(None, owners)):
+                        lines.append(f"技能归属  {names}")
+                for key, label in (("ja", "日"), ("ko", "韩")):
+                    if official.get(key):
+                        lines.append(f"{label}  {official[key]}")
                 if choices.findText(official[direction]) < 0:
                     choices.addItem(official[direction])
             elif state == "retrieval_candidate":
@@ -220,29 +233,49 @@ def inspect_selection(view):
                 lines.append("未找到确切词条")
             if data.get("knowledge_status") == "unavailable":
                 lines.append("知识库暂不可用")
+            lookup_side = "en" if direction == "zh" else "zh"
             for key, title, fields in _SECTIONS:
                 rows = data.get(key, ())
-                if rows:
-                    lines.append("\n" + title)
+                section = []
                 for row in rows:
-                    lines.append(" · ".join(row[k] for k in fields if row.get(k)))
-                    if key in ("dossiers", "candidates", "phrases", "senses"):
-                        target = row.get(direction) or row.get("phrase_" + direction)
-                        if key == "senses" and direction == "en":
-                            target = row.get("en_norm")
-                        if target and choices.findText(target) < 0:
-                            choices.addItem(target)
+                    same_card = key == "dossiers" and official and len(rows) == 1 and (
+                        row.get("zh"), row.get("en")
+                    ) == (official["zh"], official["en"])
+                    shown = ("pronoun", "summary") if same_card else fields
+                    text = " · ".join(row[k] for k in shown if row.get(k))
+                    if text and not (key == "relations" and text in owners):
+                        section.append(text)
+                    # Folded usage strings and longer phrases are evidence.
+                    # Only offer display spellings for the selected expression.
+                    if key == "phrases" and row.get("phrase_" + lookup_side) == surface:
+                        target = row.get("phrase_" + direction)
+                    elif key in ("dossiers", "candidates"):
+                        target = row.get(direction)
+                    else:
+                        continue
+                    if target and choices.findText(target) < 0:
+                        choices.addItem(target)
+                if section:
+                    lines.extend(("\n" + title, *dict.fromkeys(section)))
             if data.get("knowledge_status") != "unavailable" and not data.get("examples_available"):
-                lines.append("\n暂无双语语料")
+                lines.append("\n暂无官方双语例句")
             if data.get("truncated"):
                 lines.append("仅显示部分资料")
         except (ClientError, KeyError, ValueError, TypeError, AttributeError):
             lines.append("查证暂不可用，请稍后重试。")
         if view.context_dialog is dialog and current():
             report.setPlainText("\n".join(lines))
+            if choices.count() > 1:
+                choices.setCurrentIndex(-1)
             choices.setEnabled(True)
-            adopt.setEnabled(not destination.isReadOnly())
-            save.setEnabled(True)
+
+            def actions_for(text):
+                filled = bool(text.strip())
+                adopt.setEnabled(filled and not destination.isReadOnly())
+                save.setEnabled(filled)
+
+            choices.currentTextChanged.connect(actions_for)
+            actions_for(choices.currentText())
 
     task = dialog.lookup_task = asyncio.ensure_future(lookup())
 
