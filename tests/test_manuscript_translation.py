@@ -465,6 +465,10 @@ def test_a_failed_single_segment_is_offered_again(qapp) -> None:
         await settle(view)
         assert [b["text"] for b in transport.sent] == ["乙。", "乙。"]
         assert view._payload["target"] == "A.\n\n[乙。]\n\nC."
+        # The review service now groups all three sentences. The completed
+        # middle sentence must not select that larger retranslation scope.
+        assert view._current_segment() is None
+        assert view.translate_segment_button.isHidden()
         assert view.translate_segment_button.text() == strings.MANUSCRIPT_TRANSLATE_SEGMENT
     asyncio.run(scenario())
 

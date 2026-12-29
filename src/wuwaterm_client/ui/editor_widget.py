@@ -132,6 +132,7 @@ class LosslessEditor(QPlainTextEdit):
         self._lookup_options = tuple(lookup_options)
         self._raw = ""
         self._points: list[tuple[int, int]] = []
+        self._bookmark: QTextCursor | None = None
         self._setting = False
         self._pending: str | None = None
         self._pending_range: tuple[int, int] | None = None
@@ -203,6 +204,8 @@ class LosslessEditor(QPlainTextEdit):
     def set_raw_text(self, raw: str, *, keep_view: bool = False, changes=()) -> None:
         """Show ``raw``. ``keep_view`` is for an edit of the open document: only
         what differs is replaced, so the reading position and the caret stay."""
+        if not keep_view:
+            self._bookmark = None
         # Refreshing the other side must not reinsert a selection Qt has
         # temporarily removed for input-method composition.
         if keep_view and raw == self._raw:
@@ -217,7 +220,10 @@ class LosslessEditor(QPlainTextEdit):
                 cursor = self.textCursor()
                 anchor, head = map(self.raw_offset_at_position, (cursor.anchor(), cursor.position()))
                 top = self.raw_offset_at_top()
-                mapped = review_positions(changes, [(min(anchor, head), max(anchor, head)), (top, top)])
+                ranges = [(min(anchor, head), max(anchor, head)), (top, top)]
+                if (mark := self.bookmark) is not None:
+                    ranges.append(mark)
+                mapped = review_positions(changes, ranges)
                 a, b = changes[0][0], changes[-1][1]
                 cursor.setPosition(self.position_of_raw_offset(a))
                 cursor.setPosition(self.position_of_raw_offset(b), QTextCursor.MoveMode.KeepAnchor)
@@ -232,7 +238,9 @@ class LosslessEditor(QPlainTextEdit):
             self._raw = raw
             self._points = list(_jumps(raw))
             if mapped:
-                (start, end, _), (top, _, _) = mapped
+                (start, end, _), (top, _, _), *rest = mapped
+                if rest:
+                    self.bookmark = tuple(rest[0][:2])
                 if anchor == head:
                     start = end
                 elif anchor > head:
@@ -302,6 +310,23 @@ class LosslessEditor(QPlainTextEdit):
     def focusInEvent(self, event) -> None:  # noqa: N802
         self.focused.emit()
         super().focusInEvent(event)
+
+    @property
+    def bookmark(self) -> tuple[int, int] | None:
+        """Track a passage through edits without moving the visible selection."""
+        if self._bookmark is None:
+            return None
+        start = self.raw_offset_at_position(self._bookmark.selectionStart())
+        return start, self.raw_offset_at_position(self._bookmark.selectionEnd())
+
+    @bookmark.setter
+    def bookmark(self, span: tuple[int, int] | None) -> None:
+        if span is None:
+            self._bookmark = None
+        else:
+            self._bookmark = self.textCursor()
+            self._bookmark.setPosition(self.position_of_raw_offset(span[0]))
+            self._bookmark.setPosition(self.position_of_raw_offset(span[1]), QTextCursor.MoveMode.KeepAnchor)
 
     def raw_cursor_offset(self) -> int:
         return self.raw_offset_at_position(self.textCursor().position())

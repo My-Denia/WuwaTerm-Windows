@@ -355,6 +355,21 @@ class DocumentEditStore:
             self.records_seen = (*now(), payload["direction"])
         return payload.get("segments") or [] if long else None
 
+    def restore_progress(self, term_basis: dict[str, Any] | None) -> int | None:
+        parts = sr.parts_of(self.payload)
+        if not parts.segments:
+            return None
+        self.records(term_basis, reopening=True)
+        current = sr.parts_of(self.payload).progress["current"]
+        # A reading position alone is not a session of checks. Discard
+        # only empty placeholders, after mapping the sparse file position.
+        if not parts.history and not parts.progress["completed"] and all(
+            r["status"] == "pending" and not r["choices"] and not r.get("features") for r in parts.segments
+        ):
+            self.put_parts(sr.without_records(self.payload))
+            self.records_seen = None
+        return current
+
     def reset_session_tracking(self) -> None:
         self.records_seen = None
         self.session_choices = []

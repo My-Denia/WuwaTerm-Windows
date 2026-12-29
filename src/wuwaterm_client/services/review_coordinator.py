@@ -149,14 +149,23 @@ class ReviewCoordinator:
     def targeted_repair_available(self) -> bool:
         return self.capabilities is not None and tr.CAPABILITY_TARGETED_REPAIR in self.capabilities
 
+    def segment_records(self) -> list[dict[str, Any]] | None:
+        """Browsing should not create a check for every segment of a long file."""
+        payload = self._edits.payload
+        if payload.get("segments") or payload.get("segment_choice_history"):
+            return self._edits.records(self.term_basis)
+        return None
+
     def segment_statuses(self, pairs: Sequence) -> list[str]:
         """Describe the requested rows in one pass over current evidence."""
-        records = self._edits.records(self.term_basis)
-        payload = self._edits.review_payload()
+        records = self.segment_records()
+        payload = self._edits.review_payload() if records else self._edits.payload
         features = self.review_features()
         semantic = self.semantic_available()
         reviewed = self.session.reviewed(pairs, payload["source"], payload["target"]) if semantic else ()
-        document = {"current": "current", "stale": "stale", "error": "failed"}.get(self.review_state, "pending")
+        document = "pending" if self._edits.long_now() else {
+            "current": "current", "stale": "stale", "error": "failed",
+        }.get(self.review_state, "pending")
 
         def status(pair) -> str:
             if pair.status != STATUS_READY:
@@ -1199,9 +1208,20 @@ class ReviewCoordinator:
         self.host.refresh_segments_if_shown()
         self.host.update_controls()
 
-    def file_payload(self) -> dict[str, Any]:
+    def file_payload(self, segment_cursor: int | None = None) -> dict[str, Any]:
         """One projection for save, recovery and compatible copies, including a run still in progress."""
-        payload = dict(self._edits.payload)
+        edits = self._edits
+        if edits.payload.get("segments"):
+            edits.records(self.term_basis)
+        payload = dict(edits.payload)
+        if segment_cursor is not None and edits.long_now() and 0 <= segment_cursor < len(edits.current_pairs()):
+            parts = sr.parts_of(payload)
+            if not parts.segments:
+                # Save the reader's place as a single sparse row, as for files
+                # over the record limit. It does not belong in undo or a draft edit.
+                parts = sr.normalize(payload, [edits.current_pairs()[segment_cursor]], version=edits.pairs_version)
+                segment_cursor = 0
+            payload = sr.with_parts(payload, sr.set_current(parts, segment_cursor))
         if payload.get("semantic_decisions"):
             payload["semantic_texts"] = self.semantic_texts(payload)
         if not self.session.results:

@@ -93,6 +93,56 @@ def test_reading_follows_the_selected_occurrence_across_a_reorder_without_a_revi
         view.close()
 
 
+def test_browsing_leaves_no_checks_and_the_saved_place_moves_with_the_text(qapp, tmp_path) -> None:
+    path = tmp_path / "read.json"
+    draft = tmp_path / "draft.json"
+    view = ManuscriptView(ApiClient(None), recovery_path=draft)
+    other = ManuscriptView(ApiClient(None))
+    try:
+        view.resize(1200, 760)
+        view.show()
+        view._replace_document(dict(empty_workfile(), source=SOURCE, target=TARGET, direction="en"))
+        view._path = path
+        assert view.save_document()
+        original = path.read_bytes()
+        view._show_track(TRACK_SEGMENTS)
+        assert view.segment_list.count() == 8
+        assert not view.document_dirty and not view._payload.get("segments")
+        assert view.save_document() and path.read_bytes() == original
+
+        view.segment_list.setCurrentRow(3)
+        view.set_inspector_visible(False)
+        for editor, lead in ((view.source_edit, "🐉" * 1200), (view.target_edit, "intro " * 200)):
+            editor.set_raw_cursor_offset(0)
+            editor.insertPlainText(lead + "\n\n")
+            view._refresh_derived()
+            assert not view._payload.get("segments")
+            assert view._controller.edits.cached_pairs() is None
+        view.set_inspector_visible(True)
+        assert view.segment_list.currentRow() == 4
+        assert view._save_recovery_snapshot() and view._drafts.wait()
+        saved = load_recovery(draft).payload
+        row, = saved["segments"]
+        assert saved["source"][row["source_start"]:row["source_end"]] == SOURCE_PARAGRAPHS[3]
+        assert view.save_document() and not view._payload.get("segments")
+
+        other.set_inspector_visible(False)
+        assert other.open_path(path)
+        assert other._segment_cursor == 4
+        other.target_edit.set_raw_cursor_offset(len(other.target_edit.raw_text()))
+        other.target_edit.insertPlainText("!")
+        other._refresh_derived()
+        assert other._controller.edits.cached_pairs() is None
+        assert not other._payload.get("segments")
+        other._show_track(TRACK_SEGMENTS)
+        assert other.segment_list.count() == 9
+        assert other.segment_list.currentRow() == 4
+    finally:
+        for window in (view, other):
+            window.cancel_background_work(clear_recovery_draft=True)
+            window.close()
+
+
 def test_scrolling_one_editor_brings_the_same_segment_to_the_top_of_the_other(qapp) -> None:
     view = _view()
     try:
