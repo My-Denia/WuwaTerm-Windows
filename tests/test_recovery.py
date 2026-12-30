@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -606,3 +607,259 @@ def test_a_refused_draft_write_is_told_at_once_and_written_once_allowed(tmp_path
         assert view.save_document() and view._path.exists() and not path.exists()
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
+
+
+def _next_run(monkeypatch, folder: Path) -> ManuscriptView:
+    """A window of a later run: nothing remembered in memory is left."""
+    monkeypatch.setattr(recovery, "_DONE_WITH", {})
+    monkeypatch.setattr(recovery, "_SEEN", {})
+    return _view(folder / f"draft-{os.urandom(4).hex()}.json")
+
+
+def _killed(view: ManuscriptView) -> None:
+    """Gone without clearing its draft."""
+    view._recovery_timer.stop()
+    view._draft_lock.unlock()
+    view._draft_lock = None
+
+
+@pytest.mark.parametrize("readable", [True, False], ids=["kept readable", "no longer readable"])
+def test_a_draft_a_save_could_not_remove_is_not_offered_by_a_later_run(
+    tmp_path, monkeypatch, qapp, readable
+) -> None:
+    folder, saved = tmp_path / "recovery", tmp_path / "saved.wuwaterm"
+    path = folder / "draft-own.json"
+    view = _view(path)
+    view.source_edit.textCursor().insertText("旧内容。")
+    assert view._save_recovery_snapshot() and view._drafts.wait()
+    unlink = Path.unlink
+
+    def refused(target, missing_ok=False):
+        if target == path:
+            raise PermissionError(13, "denied", str(target))
+        unlink(target, missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refused)
+    opened = Path.open
+    if not readable:
+        def unread(target, mode="r", *args, **kwargs):
+            if target == path and "r" in mode:
+                raise PermissionError(13, "denied", str(target))
+            return opened(target, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", unread)
+    view.source_edit.textCursor().insertText("新内容。")
+    view._path = saved
+    assert view.save_document() and path.exists()
+    monkeypatch.setattr(Path, "open", opened)
+
+    later = _next_run(monkeypatch, folder)  # still not removable
+    assert not later.recovery_banner.is_showing() and path.exists()
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    later = _next_run(monkeypatch, folder)
+    assert not later.recovery_banner.is_showing() and not path.exists()
+    assert not list((tmp_path / "recovery-done").iterdir())
+    assert manuscript.load_workfile(saved)["source"] == "旧内容。新内容。"
+
+
+def test_work_written_to_that_file_afterwards_is_offered(tmp_path, monkeypatch, qapp) -> None:
+    folder, saved = tmp_path / "recovery", tmp_path / "saved.wuwaterm"
+    path = folder / "draft-own.json"
+    view = _view(path)
+    view.source_edit.textCursor().insertText("旧内容。")
+    assert view._save_recovery_snapshot() and view._drafts.wait()
+    unlink = Path.unlink
+
+    def refused(target, missing_ok=False):
+        if target == path:
+            raise PermissionError(13, "denied", str(target))
+        unlink(target, missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refused)
+    view._path = saved
+    assert view.save_document()
+    monkeypatch.setattr(Path, "unlink", unlink)
+    view.source_edit.textCursor().insertText("还没保存。")
+    assert view._save_recovery_snapshot() and view._drafts.wait()
+    _killed(view)
+
+    later = _next_run(monkeypatch, folder)
+    assert later.recovery_banner.is_showing()
+    _press(later, strings.RECOVERY_RESTORE_BUTTON)
+    assert later._payload["source"] == "旧内容。还没保存。"
+    later.cancel_background_work(clear_recovery_draft=True)
+
+
+def test_a_killed_windows_draft_is_offered_though_its_manuscript_has_changed_since(
+    tmp_path, monkeypatch, qapp
+) -> None:
+    folder, saved = tmp_path / "recovery", tmp_path / "saved.wuwaterm"
+    manuscript.save_workfile(saved, manuscript.empty_workfile() | {"source": "已保存。", "direction": "en"})
+    view = _view(folder / "draft-own.json")
+    assert view.open_path(saved)
+    view.source_edit.textCursor().insertText("没保存。")
+    assert view._save_recovery_snapshot() and view._drafts.wait()
+    _killed(view)
+    # Another window or a sync tool saves over the manuscript: the typing is only in the draft.
+    manuscript.save_workfile(saved, manuscript.empty_workfile() | {"source": "别处改的。", "direction": "en"})
+
+    later = _next_run(monkeypatch, folder)
+    assert later.recovery_banner.is_showing()
+    _press(later, strings.RECOVERY_RESTORE_BUTTON)
+    assert "没保存。" in later._payload["source"]
+    later.cancel_background_work(clear_recovery_draft=True)
+
+
+def _join_unlocks() -> None:
+    for thread in threading.enumerate():
+        if thread.name == "recovery-unlock":
+            thread.join(30)
+            assert not thread.is_alive()
+
+
+def test_a_lock_that_is_slow_to_go_does_not_hold_up_the_caller() -> None:
+    leave, gone = threading.Event(), threading.Event()
+
+    class Slow:
+        def unlock(self) -> None:
+            leave.wait(10)
+            gone.set()
+
+    started = time.monotonic()
+    recovery.release_lock(Slow())
+    assert time.monotonic() - started < 5 and not gone.is_set()
+    leave.set()
+    _join_unlocks()
+    assert gone.is_set()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="an open file refuses deletion on Windows")
+def test_saving_does_not_wait_for_a_lock_file_that_cannot_be_deleted(tmp_path, monkeypatch, qapp) -> None:
+    folder, saved = tmp_path / "recovery", tmp_path / "saved.wuwaterm"
+    path = folder / "draft-own.json"
+    lock_file = path.with_name(f"{path.name}.lock")
+    view = _view(path)
+    view.source_edit.textCursor().insertText("旧内容。")
+    assert view._save_recovery_snapshot() and view._drafts.wait()
+    view.source_edit.textCursor().insertText("新内容。")
+    view._path = saved
+    # Windows deletes no file that is held open like this, whatever the account may do.
+    with path.open("rb"), lock_file.open("rb"):
+        assert view.save_document()
+        # Qt keeps trying for seconds to delete the lock file: the save did not wait for that.
+        assert any(thread.name == "recovery-unlock" for thread in threading.enumerate())
+        assert path.exists() and lock_file.exists()
+
+    # The lock can be taken again while the old one is still being let go, and keeps.
+    lock = recovery.claim_draft(path)
+    assert lock is not None
+    _join_unlocks()
+    assert lock_file.exists() and recovery.claim_draft(path) is None
+    recovery.release_lock(lock)
+
+    later = _next_run(monkeypatch, folder)
+    assert not later.recovery_banner.is_showing() and not path.exists()
+
+
+def _left_and_dealt_with(monkeypatch, *paths: Path) -> None:
+    """Drafts whose removal was refused after they were dealt with."""
+    unlink = Path.unlink
+    with monkeypatch.context() as patch:
+        def refused(target, missing_ok=False):
+            if target in paths:
+                raise PermissionError(13, "denied", str(target))
+            unlink(target, missing_ok)
+
+        patch.setattr(Path, "unlink", refused)
+        for path in paths:
+            recovery.remove_draft(path)
+
+
+def _offered(monkeypatch, folder: Path) -> str | None:
+    """The text a later run offers first, if any."""
+    monkeypatch.setattr(recovery, "_DONE_WITH", {})
+    monkeypatch.setattr(recovery, "_SEEN", {})
+    offer = recovery.offer_draft(folder / "draft-own.json", has_recovery_content)
+    if offer is None:
+        return None
+    offer.release()
+    return offer.state.payload["source"]
+
+
+def test_another_draft_of_the_same_size_and_time_is_still_offered(tmp_path, monkeypatch) -> None:
+    folder = tmp_path / "recovery"
+    path = folder / "draft-gone.json"
+    _left_behind(path, "旧内容。", 1_000_000)
+    _left_and_dealt_with(monkeypatch, path)
+    before = path.stat()
+    recovery.save_recovery(path, manuscript.empty_workfile() | {"source": "新内容。", "direction": "en"})
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = path.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+
+    assert _offered(monkeypatch, folder) == "新内容。" and path.exists()
+
+
+def test_two_windows_marking_their_drafts_at_once_keep_both_marks(tmp_path, monkeypatch) -> None:
+    folder = tmp_path / "recovery"
+    first, second = folder / "draft-first.json", folder / "draft-second.json"
+    _left_behind(first, "第一份。", 1_000_000)
+    _left_behind(second, "第二份。", 2_000_000)
+    write, meet = recovery.atomic_write_bytes, threading.Barrier(2, timeout=10)
+
+    def together(destination, content):
+        meet.wait()  # both have read whatever they read before either writes
+        write(destination, content)
+
+    unlink = Path.unlink
+
+    def refused(target, missing_ok=False):
+        if target in (first, second):
+            raise PermissionError(13, "denied", str(target))
+        unlink(target, missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", refused)
+        with monkeypatch.context() as writing:
+            writing.setattr(recovery, "atomic_write_bytes", together)
+            windows = [threading.Thread(target=recovery.remove_draft, args=(path,)) for path in (first, second)]
+            for window in windows:
+                window.start()
+            for window in windows:
+                window.join(30)
+        assert not meet.broken
+        assert _offered(monkeypatch, folder) is None and first.exists() and second.exists()
+
+    assert _offered(monkeypatch, folder) is None and not list(folder.glob("*.json"))
+
+
+@pytest.mark.parametrize("mark", [
+    b"", b"not a digest", b"0" * 64, b"0" * 4_000_000, b"[" * 200_000, b"\xff\xfe\x00", None,
+], ids=["empty", "text", "another digest", "oversized", "deeply nested", "binary", "a directory"])
+def test_a_mark_that_cannot_be_trusted_keeps_the_draft(tmp_path, monkeypatch, mark) -> None:
+    folder = tmp_path / "recovery"
+    path = folder / "draft-gone.json"
+    _left_behind(path, "还在。", 1_000_000)
+    written = tmp_path / "recovery-done" / "draft-gone.json.done"
+    if mark is None:
+        written.mkdir(parents=True)
+    else:
+        written.parent.mkdir()
+        written.write_bytes(mark)
+
+    assert _offered(monkeypatch, folder) == "还在。" and path.exists()
+
+
+def test_a_mark_goes_with_its_draft(tmp_path, monkeypatch) -> None:
+    folder, marks = tmp_path / "recovery", tmp_path / "recovery-done"
+    removed, gone = folder / "draft-removed.json", folder / "draft-gone.json"
+    _left_behind(removed, "这次删掉。", 1_000_000)
+    _left_behind(gone, "别人删掉。", 2_000_000)
+    _left_and_dealt_with(monkeypatch, removed, gone)
+    assert sorted(mark.name for mark in marks.iterdir()) == ["draft-gone.json.done", "draft-removed.json.done"]
+
+    recovery.remove_draft(removed)
+    assert [mark.name for mark in marks.iterdir()] == ["draft-gone.json.done"]
+    gone.unlink()
+    assert _offered(monkeypatch, folder) is None and not list(marks.iterdir())
