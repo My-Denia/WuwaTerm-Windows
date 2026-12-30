@@ -1899,8 +1899,9 @@ CORE_CHECK_ERRORS = {
 }
 CORE_INSTALL_FAILED = "下载或校验失败，已保留原选择。请检查网络或尝试其他版本。"
 CORE_SELECT_FAILED = "无法切换到该版本，已保留原选择。请检查本地安装。"
-CORE_FALLBACK = "{version} 启动验证失败，已自动回退。"
-CORE_FALLBACK_UNSAVED = "{version} 启动验证失败，已自动回退；本次选择记录未能保存。"
+CORE_FALLBACK = "{version} 启动失败，已自动回退到{target}。"
+CORE_FALLBACK_UNSAVED = "{version} 启动失败，已自动回退到{target}；本次选择记录未能保存。"
+CORE_FALLBACK_BUILTIN = "内置 Core"
 CORE_RECORD_UNSAVED = "Core 版本选择记录未能保存，下次启动会重新校验。"
 
 SETTINGS_DICTIONARY_SECTION_TITLE = "本地词库"

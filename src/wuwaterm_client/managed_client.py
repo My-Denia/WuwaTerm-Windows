@@ -186,6 +186,13 @@ def _model_settings(config: ClientConfig) -> dict:
     )
 
 
+def _command(choice: core_updates.RuntimeChoice) -> tuple[str, ...] | None:
+    """A downloaded runtime is named; the manager finds every other one itself."""
+    if choice.origin == "selected" and choice.executable is not None:
+        return (str(choice.executable),)
+    return None
+
+
 @contextlib.contextmanager
 def _local_transport():
     """The peer is the Core on this machine; there is no server address to check."""
@@ -337,7 +344,10 @@ class ManagedClient:
                 except (CoreManagerError, ClientError):
                     if not self.manager.running:
                         self._offline()
-                        raise ClientError(ERROR_CORE_START_FAILED) from None
+                        error = ClientError(ERROR_CORE_START_FAILED)
+                        if self.active:
+                            self.bootstrap._report(STATE_ERROR, error=error.message)
+                        raise error from None
                     if generation != self._generation:
                         continue
                     # The child may still hold the old provider. Leave this
@@ -382,24 +392,20 @@ class ManagedClient:
         are still ready (an empty dictionary may bootstrap) is it promoted
         and the model configuration sent. A failed trial stops the child
         first, records why, and continues on the restored confirmed runtime
-        (or the built-in). Later starts and reconnects reuse the session's
-        choice.
+        (or the built-in). A downloaded runtime that is not on trial and cannot
+        start gives way to the built-in too. Later starts and reconnects reuse
+        the session's choice.
         """
         choice = core_updates.session_runtime()
         override = os.environ.get(CORE_EXECUTABLE_ENV, "").strip()
-        command = (
-            (str(choice.executable),)
-            if choice.origin == "selected" and choice.executable is not None
-            else None
-        )
         trial = core_updates.session_trial_version()
         if trial is None or choice.version != trial or override:
-            await self.manager.start(llm_config=fields, command=command)
+            await self._start_or_use_builtin(choice, fields)
             return bool(fields["api_key"])
         # Read the floor BEFORE the child can change active.json.
         floor = core_updates.readiness_floor(self.bootstrap.data_dir)
         try:
-            await self.manager.start(llm_config={}, command=command)
+            await self.manager.start(llm_config={}, command=_command(choice))
             status = self.manager.data_status
             problem = core_updates.trial_problem(
                 expected_version=choice.version,
@@ -427,18 +433,25 @@ class ManagedClient:
             restored = core_updates.trial_failed(str(exc) or "the Core failed to start")
             if restored is None:
                 raise
-            await self.manager.start(
-                llm_config=fields,
-                command=(
-                    (str(restored.executable),)
-                    if restored.origin == "selected" and restored.executable is not None
-                    else None
-                ),
+            await self._start_or_use_builtin(
+                restored, fields, builtin_failed=choice.origin == "builtin"
             )
             return bool(fields["api_key"])
         core_updates.trial_succeeded()
         result = await self.manager.update_llm_config(**fields)
         return result["configured"]
+
+    async def _start_or_use_builtin(
+        self, choice: core_updates.RuntimeChoice, fields: dict, *, builtin_failed: bool = False
+    ) -> None:
+        """Start a runtime that is not on trial, or else the built-in one."""
+        try:
+            await self.manager.start(llm_config=fields, command=_command(choice))
+        except (CoreManagerError, ClientError):
+            if choice.origin != "selected" or builtin_failed:
+                raise
+            await self.manager.start(llm_config=fields, command=None)
+            core_updates.fell_back_to_builtin(choice.version)
 
     def start_background(self) -> asyncio.Task:
         if self._startup is None or self._startup.done():

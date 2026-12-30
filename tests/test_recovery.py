@@ -569,3 +569,40 @@ def test_failed_background_write_retries_until_on_disk(tmp_path, monkeypatch, qa
         assert not view._recovery_timer.isActive() and not path.exists()
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
+
+
+def test_a_refused_draft_write_is_told_at_once_and_written_once_allowed(tmp_path, monkeypatch, qapp) -> None:
+    folder = tmp_path / "recovery"
+    path = folder / "draft-own.json"
+    view = _view(path)
+    open_file = os.open
+    refused = [True]
+
+    def guarded(name, flags, *args, **kwargs):
+        if refused[0] and flags & os.O_CREAT and Path(name).parent == folder and ".tmp-" in str(name):
+            raise PermissionError(13, "denied", str(name))
+        return open_file(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", guarded)
+    try:
+        view.source_edit.textCursor().insertText("未保存")
+        assert view._save_recovery_snapshot() and not view._drafts.wait()
+        _drain_result(view)
+        assert view.status_label.text() == strings.RECOVERY_SAVE_FAILED
+        assert view._recovery_timer.isActive() and not path.exists()
+
+        refused[0] = False
+        view._recovery_timer.timeout.emit()
+        assert view._drafts.wait()
+        _drain_result(view)
+        assert view.status_label.text() != strings.RECOVERY_SAVE_FAILED
+        assert recovery.load_recovery(path).payload["source"] == "未保存"
+
+        # A manual save elsewhere goes through while the draft is still refused.
+        refused[0] = True
+        view.source_edit.textCursor().insertText("的新内容")
+        assert view._save_recovery_snapshot()
+        view._path = tmp_path / "saved.wuwaterm"
+        assert view.save_document() and view._path.exists() and not path.exists()
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)

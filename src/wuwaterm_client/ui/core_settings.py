@@ -20,6 +20,14 @@ from ..managed_client import ManagedDictionary
 from .components import ChevronComboBox, ProgressLine
 
 
+def fallback_notice(choice: core_updates.RuntimeChoice) -> str:
+    """What an automatic fallback did. Say it only while a Core is serving: until
+    then nothing has been fallen back to."""
+    template = strings.CORE_FALLBACK if choice.recorded else strings.CORE_FALLBACK_UNSAVED
+    target = strings.CORE_FALLBACK_BUILTIN if choice.origin == "builtin" else f" {choice.version}"
+    return template.format(version=choice.fallback_from, target=target)
+
+
 class _CoreActions(QObject):
     """Keep one operation and its result across modal settings dialogs."""
 
@@ -196,6 +204,12 @@ class CoreSettings(QFrame):
             self.running.setText(
                 f"{live.core_version}（{strings.CORE_ORIGINS[self._choice.origin]}）"
             )
+        if live is not None and self._choice.fallback_from:
+            notice = fallback_notice(self._choice)
+        else:
+            notice = "" if self._choice.recorded else strings.CORE_RECORD_UNSAVED
+        self.notice.setText(notice)
+        self.notice.setVisible(bool(notice))
 
     def refresh(self) -> None:
         self._choice = choice = core_updates.session_runtime()
@@ -217,16 +231,6 @@ class CoreSettings(QFrame):
         managed = choice.origin in ("builtin", "selected") and bool(
             state.builtin_version
         )
-        self.notice.setVisible(bool(choice.fallback_from) or not choice.recorded)
-        if choice.fallback_from:
-            template = (
-                strings.CORE_FALLBACK
-                if choice.recorded
-                else strings.CORE_FALLBACK_UNSAVED
-            )
-            self.notice.setText(template.format(version=choice.fallback_from))
-        elif not choice.recorded:
-            self.notice.setText(strings.CORE_RECORD_UNSAVED)
         self.status.setText(
             self.actions.message
             if managed

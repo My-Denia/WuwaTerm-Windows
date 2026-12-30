@@ -324,10 +324,12 @@ def load_recovery(path: Path) -> RecoveryState:
 
 
 _WRITER = futures.ThreadPoolExecutor(1, "recovery-draft")
+# A write to try again, which the person should hear of at once.
+REFUSED = "refused"
 
 
-def _write_quietly(write: Callable[[], None]) -> bool | None:
-    """True on disk, False for a retry, None if these contents cannot fit."""
+def _write_quietly(write: Callable[[], None]) -> bool | str | None:
+    """True on disk, False or `REFUSED` for a retry, None if these contents cannot fit."""
     with gc_pause.paused():
         try:
             write()
@@ -335,6 +337,8 @@ def _write_quietly(write: Callable[[], None]) -> bool | None:
         except manuscript.WorkfileError as exc:
             if exc.code == "workfile_too_large":
                 return None
+        except PermissionError:
+            return REFUSED
         except OSError:
             pass
         except Exception:
@@ -349,7 +353,7 @@ class DraftWriter:
     def __init__(self) -> None:
         self._queued: list[futures.Future] = []
 
-    def submit(self, write: Callable[[], None]) -> futures.Future[bool | None]:
+    def submit(self, write: Callable[[], None]) -> futures.Future[bool | str | None]:
         self._drop_waiting()
         job = _WRITER.submit(_write_quietly, write)
         self._queued.append(job)

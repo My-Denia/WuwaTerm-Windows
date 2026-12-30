@@ -80,6 +80,7 @@ from ..services.dictionary_bootstrap import (
 )
 from . import error_presentation
 from .components import Banner, ElidedLabel, EmptyStateCard, EndpointChip, fit_to_workspace
+from .core_settings import fallback_notice
 from .first_run_dialog import FirstRunDialog, describe_dictionary_snapshot
 from .icons import icon
 from .manuscript_view import ManuscriptView
@@ -1269,6 +1270,20 @@ class MainWindow(QMainWindow):
                 return
             if snap.state == STATE_ADOPTING:
                 self.global_banner.clear()
+                return
+            choice = core_updates.session_runtime()
+            if (
+                choice.fallback_from
+                and isinstance(self.api_client, ManagedClient)
+                and self.api_client.manager.running
+                and (key := (f"core-fallback:{choice.fallback_from}", False))
+                not in self._dismissed_dictionary_notices
+            ):
+                self.global_banner.show_message(
+                    fallback_notice(choice),
+                    error_presentation.SEVERITY_WARN,
+                    dismissal_key=key,
+                )
                 return
             if snap.terms_ready and (version := core_updates.session_runtime().dictionary_update_for(snap)):
                 failed = snap.state == STATE_ERROR
