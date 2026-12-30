@@ -118,16 +118,19 @@ class _FakeManager:
             terms_ready=terms_ready, knowledge_ready=knowledge_ready
         )
         self.running = False
+        self.client = None
 
     async def start(self, *, llm_config=None, command=None):
         self.calls.append(("start", llm_config, command))
         if command in self.broken:
             raise CoreStartError("the managed Core did not start")
         self.running = True
+        self.client = object()
 
     async def stop(self):
         self.calls.append(("stop",))
         self.running = False
+        self.client = None
 
     async def update_llm_config(self, **fields):
         self.calls.append(("config", fields))
@@ -519,6 +522,24 @@ def test_downloads_that_cannot_start_give_way_to_the_built_in(tmp_path, monkeypa
     # The choice stays: a proven version can fail for a passing reason.
     assert core_updates.read_selection().confirmed == "1.2.3"
     assert _fallback_notice(client) == f"{failed} 启动失败，已自动回退到内置 Core。"
+
+
+def test_a_handshake_alone_claims_no_fallback(tmp_path, monkeypatch):
+    broken = _broken_downloads(monkeypatch, tmp_path, None)
+    client = _client(tmp_path)
+    client.manager = _FakeManager(core_version="1.0.0", broken=broken)
+    asyncio.run(client._start_core(dict(FIELDS)))
+    # The handshake is in, but the startup checks have not handed over a client.
+    serving, client.manager.client = client.manager.client, None
+    QApplication.instance() or QApplication([])
+    host = QWidget()
+    card = CoreSettings(client.bootstrap, host)
+    assert card.notice.isHidden()
+
+    client.manager.client = serving
+    card.refresh_running()
+    assert not card.notice.isHidden()
+    assert card.notice.text() == "1.2.3 启动失败，已自动回退到内置 Core。"
 
 
 @pytest.mark.parametrize(("pending", "starts"), [(None, 2), ("2.0.0", 3), ("1.0.0", 2)])

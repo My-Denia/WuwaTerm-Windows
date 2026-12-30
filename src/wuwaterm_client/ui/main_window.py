@@ -80,7 +80,7 @@ from ..services.dictionary_bootstrap import (
 )
 from . import error_presentation
 from .components import Banner, ElidedLabel, EmptyStateCard, EndpointChip, fit_to_workspace
-from .core_settings import fallback_notice
+from .core_settings import core_serving, fallback_notice
 from .first_run_dialog import FirstRunDialog, describe_dictionary_snapshot
 from .icons import icon
 from .manuscript_view import ManuscriptView
@@ -1272,14 +1272,13 @@ class MainWindow(QMainWindow):
                 self.global_banner.clear()
                 return
             choice = core_updates.session_runtime()
-            # Dictionary progress and failure keep the banner; a client exists only
-            # once the Core's start has succeeded.
+            # Dictionary progress and failure keep the banner.
             if (
                 choice.fallback_from
                 and not snap.preparing
                 and snap.state != STATE_ERROR
                 and isinstance(self.api_client, ManagedClient)
-                and self.api_client.manager.client is not None
+                and core_serving(self.api_client.manager)
                 and (key := (f"core-fallback:{choice.fallback_from}", False))
                 not in self._dismissed_dictionary_notices
             ):

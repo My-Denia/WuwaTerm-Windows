@@ -20,6 +20,12 @@ from ..managed_client import ManagedDictionary
 from .components import ChevronComboBox, ProgressLine
 
 
+def core_serving(manager) -> bool:
+    """Whether a Core passed every startup check and is still alive. The
+    handshake arrives before those checks; the client only after them."""
+    return manager is not None and manager.running and manager.client is not None
+
+
 def fallback_notice(choice: core_updates.RuntimeChoice) -> str:
     """What an automatic fallback did. Say it only while a Core is serving: until
     then nothing has been fallen back to."""
@@ -204,7 +210,7 @@ class CoreSettings(QFrame):
             self.running.setText(
                 f"{live.core_version}（{strings.CORE_ORIGINS[self._choice.origin]}）"
             )
-        if live is not None and self._choice.fallback_from:
+        if self._choice.fallback_from and core_serving(manager):
             notice = fallback_notice(self._choice)
         else:
             notice = "" if self._choice.recorded else strings.CORE_RECORD_UNSAVED
