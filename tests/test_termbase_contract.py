@@ -737,7 +737,7 @@ def test_the_termbase_module_imports_no_network_credential_or_manuscript_code() 
     local = {name.lstrip(".") for name in imported if name.startswith(".")}
     assert not local & _FORBIDDEN_LOCAL_MODULES, local
     assert local <= {"config", "file_io"}
-    assert _imported_modules(SRC / "file_io.py") <= {"os", "pathlib", "tempfile", "contextlib", "typing"}
+    assert _imported_modules(SRC / "file_io.py") <= {"os", "pathlib", "contextlib", "typing"}
 
 
 def test_only_the_termbase_screens_import_the_termbase() -> None:

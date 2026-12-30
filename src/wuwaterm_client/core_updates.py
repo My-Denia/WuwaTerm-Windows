@@ -12,7 +12,9 @@ trial that passes is promoted to ``confirmed``. A failed trial is dropped,
 recorded with its reason, and the session continues on the confirmed runtime
 (or the built-in). Every record change is a short read-modify-write under a
 file lock, and each step re-checks the record it changes, so one instance's
-stale failure cannot erase another instance's newer choice.
+stale failure cannot erase another instance's newer choice. A downloaded
+runtime that cannot start later on gives way to the built-in for that session
+only; the record keeps it, so the next start tries it again.
 
 What a choice has to survive, in order:
 
@@ -44,7 +46,6 @@ import re
 import socket
 import ssl
 import sys
-import tempfile
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import cached_property
@@ -70,6 +71,7 @@ from .core_bundle import (
     verify_runtime,
 )
 from .core_manager import CORE_EXECUTABLE_ENV, LOCAL_CONTROL_VERSION
+from .file_io import atomic_write_bytes
 from .services.dictionary_bootstrap import DictionarySnapshot, read_active_snapshot
 
 REPOSITORY = "My-Denia/WuwaTerm"
@@ -534,26 +536,7 @@ def write_selection(record: CoreSelection, path: Path | None = None) -> None:
         indent=2,
         sort_keys=True,
     )
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=f".{SELECTION_FILE_NAME}.", dir=target.parent
-    )
-    try:
-        try:
-            handle = os.fdopen(descriptor, "w", encoding="utf-8")
-        except BaseException:
-            os.close(descriptor)
-            raise
-        with handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, target)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
+    atomic_write_bytes(target, payload.encode("utf-8"))
 
 
 @contextlib.contextmanager
@@ -616,7 +599,7 @@ class RuntimeChoice:
     # "external": WUWATERM_CORE_EXECUTABLE; "source": an unfrozen checkout;
     # "builtin": the runtime shipped with the GUI; "selected": a downloaded one.
     origin: str
-    # Set only when THIS start recovered automatically: the version that failed.
+    # Set only when THIS start recovered automatically: the version or versions that failed.
     fallback_from: str | None = None
     # False when the trial outcome could not be written to the record.
     recorded: bool = True
@@ -870,6 +853,24 @@ def trial_failed(reason: str) -> RuntimeChoice | None:
         _trial_version = version
         return None
     return _runtime_choice
+
+
+def fell_back_to_builtin(version: str) -> None:
+    """The built-in is serving because downloaded ``version`` could not start.
+
+    The record stays as it is: a runtime that already passed its trial can fail
+    for a passing reason, so the next start tries it again.
+    """
+    global _runtime_choice
+    previous = session_runtime()
+    builtin = read_identity(builtin_runtime_dir())
+    _runtime_choice = RuntimeChoice(
+        _bundled_executable(),
+        builtin.version if builtin is not None else None,
+        "builtin",
+        fallback_from=f"{previous.fallback_from}、{version}" if previous.fallback_from else version,
+        recorded=previous.recorded,
+    )
 
 
 # -- Trial verification ----------------------------------------------------

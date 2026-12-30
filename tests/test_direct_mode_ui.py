@@ -995,6 +995,26 @@ def test_active_dictionary_update_uses_running_core_pin_and_one_click(
         window.close()
 
 
+def test_an_automatic_core_fallback_is_announced_until_dismissed(
+    managed_core, qapp, tmp_path: Path, monkeypatch, memory_vault
+) -> None:
+    from wuwaterm_client import core_updates
+
+    runtime = core_updates.RuntimeChoice(None, "1.0.0", "builtin", fallback_from="1.2.3")
+    monkeypatch.setattr(core_updates, "session_runtime", lambda: runtime)
+    feed = ManagedDictionary(data_dir=tmp_path)
+    window = MainWindow(ClientConfig(), dictionary_bootstrap=feed)
+    managed_core.data_status = _READY
+    try:
+        feed.publish(_READY)
+        assert window.global_banner.message_text == "1.2.3 启动失败，已自动回退到内置 Core。"
+        window.global_banner._close_button.click()
+        feed.publish(replace(_READY, revision="c" * 64))
+        assert not window.global_banner.is_showing()
+    finally:
+        window.close()
+
+
 def test_same_commit_supplementary_data_update_banner_requires_click_and_keeps_lookup(
     managed_core, qapp, tmp_path: Path, monkeypatch, memory_vault
 ) -> None:

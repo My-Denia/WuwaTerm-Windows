@@ -14,11 +14,12 @@ import ipaddress
 import json
 import math
 import os
-import tempfile
 import urllib.parse
 from pathlib import Path
 
 import httpx
+
+from .file_io import atomic_write_bytes
 
 APP_DIR_NAME = "WuwaTerm"
 CONFIG_FILE_NAME = "config.json"
@@ -674,32 +675,5 @@ class ClientConfig:
         """
         path = config_path(base_dir)
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = dataclasses.asdict(self)
-        descriptor, temporary = tempfile.mkstemp(
-            prefix=f".{CONFIG_FILE_NAME}.", dir=path.parent
-        )
-        try:
-            # `mkstemp` returns a RAW descriptor, and `fdopen` is what takes
-            # ownership of it - so a failure IN `fdopen` leaves the descriptor
-            # open and owned by nobody. The cleanup below would then unlink a
-            # file this process still holds a handle to, which on Windows
-            # fails and leaks both. Ownership is transferred or the descriptor
-            # is closed here; there is no third outcome.
-            try:
-                handle = os.fdopen(descriptor, "w", encoding="utf-8")
-            except BaseException:
-                os.close(descriptor)
-                raise
-            with handle:
-                handle.write(json.dumps(payload, indent=2, sort_keys=True))
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, path)
-        except BaseException:
-            # A half-written temporary file left behind would accumulate in
-            # the owner's profile, one per failed save.
-            try:
-                os.unlink(temporary)
-            except OSError:
-                pass
-            raise
+        payload = json.dumps(dataclasses.asdict(self), indent=2, sort_keys=True)
+        atomic_write_bytes(path, payload.encode("utf-8"))

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,7 @@ from PySide6.QtCore import QCoreApplication, QMimeData, QPoint, QPointF, Qt, QUr
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
-from wuwaterm_client import strings
+from wuwaterm_client import file_io, strings
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.config import ClientConfig, config_path
 from wuwaterm_client.manuscript import empty_workfile, save_workfile, serialize_workfile
@@ -467,3 +468,36 @@ def test_a_damaged_settings_file_is_not_overwritten_by_the_recent_list(qapp, tmp
     window.manuscript_view.open_path(_save_doc(tmp_path, "a.json", "x", "y"))
     window.close()
     assert config_path().read_bytes() == damaged
+
+
+@pytest.mark.parametrize("make", [
+    file_io.create_temp_file,
+    file_io.create_temp_dir,
+    lambda folder, prefix: file_io.atomic_write_bytes(folder / "out.txt", b"text"),
+])
+def test_a_folder_that_refuses_new_files_is_reported_after_one_try(tmp_path, monkeypatch, make) -> None:
+    # Windows says an ACL-closed folder is writable, so `tempfile` kept trying two billion names.
+    tries = []
+
+    def refuse(path, *args, **kwargs):
+        tries.append(path)
+        raise PermissionError(13, "denied", path)
+
+    monkeypatch.setattr(os, "open", refuse)
+    monkeypatch.setattr(os, "mkdir", refuse)
+    with pytest.raises(PermissionError):
+        make(tmp_path, ".prefix.")
+    assert len(tries) == 1
+
+
+def test_only_a_taken_name_is_tried_again_and_not_for_ever(tmp_path, monkeypatch) -> None:
+    tries = []
+
+    def taken(path, *args, **kwargs):
+        tries.append(path)
+        raise FileExistsError(17, "exists", path)
+
+    monkeypatch.setattr(os, "open", taken)
+    with pytest.raises(FileExistsError):
+        file_io.create_temp_file(tmp_path, ".prefix.")
+    assert len(tries) == len(set(tries)) == 64

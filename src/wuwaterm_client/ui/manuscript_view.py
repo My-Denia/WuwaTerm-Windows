@@ -55,7 +55,7 @@ from ..manuscript import (
     empty_workfile, load_workfile,
     sanitize_duplicate_choices, save_workfile,
 )
-from ..recovery import (LEGACY_DRAFT_NAME, DraftOffer, DraftWriter, RecoveryState, claim_draft,
+from ..recovery import (LEGACY_DRAFT_NAME, REFUSED, DraftOffer, DraftWriter, RecoveryState, claim_draft,
                         offer_draft, remove_draft, save_recovery)
 from ..segmentation import (
     SEGMENT_LIMIT, STATUS_NEEDS_MANUAL_SPLIT, STATUS_READY, STATUS_UNPAIRED_TARGET, STATUS_UNTRANSLATED,
@@ -142,7 +142,8 @@ def _span_mapping(span: clqa.DocSpan | Mapping[str, Any]) -> dict[str, Any]:
 # The status filter a new document starts on; the keys it lists against are
 # ``term_report_view.TERM_FILTER_KEYS``, beside the code that reads them.
 _DEFAULT_TERM_FILTER = "unhandled"
-# Tries in a row without the draft's lock before the person is told.
+# Tries in a row without a draft on disk before the person is told. A write the
+# system refuses outright is told at once.
 _DRAFT_MISSES_TOLD = 3
 
 
@@ -3089,9 +3090,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if written is None:
             # Retry only on a new edit. A timer cannot make this draft fit.
             self.status_label.setText(strings.RECOVERY_TOO_LARGE)
-        elif written:
+        elif written is True:
             self._draft_settled()
         else:
+            if written == REFUSED:
+                self._draft_misses = max(self._draft_misses, _DRAFT_MISSES_TOLD - 1)
             self._draft_missed()
 
     def _draft_missed(self) -> None:
