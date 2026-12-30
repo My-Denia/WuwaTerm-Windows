@@ -33,12 +33,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import tempfile
+import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
+
+from .file_io import create_temp_dir
 
 WINDOWS_PLATFORM = "windows-x64"
 WINDOWS_ENTRYPOINT = "wuwaterm-core.exe"
@@ -193,11 +195,15 @@ def stage_release(release: CoreRelease, dest: Path, *, base_url: str, fetch: Fet
     if len(data) != bundle.size or hashlib.sha256(data).hexdigest() != bundle.sha256:
         raise CoreBundleError("the Windows Core ZIP does not match the release manifest")
     try:
-        with tempfile.TemporaryDirectory(dir=dest.parent) as temp, ZipFile(BytesIO(data)) as archive:
-            archive.extractall(temp)
-            root = Path(temp) / ARCHIVE_ROOT
-            verify_runtime(root, release)
-            root.rename(dest)
+        temp = create_temp_dir(dest.parent, ".core-stage-")
+        try:
+            with ZipFile(BytesIO(data)) as archive:
+                archive.extractall(temp)
+                root = Path(temp) / ARCHIVE_ROOT
+                verify_runtime(root, release)
+                root.rename(dest)
+        finally:
+            shutil.rmtree(temp, ignore_errors=True)
     except CoreBundleError:
         raise
     except (BadZipFile, KeyError, OSError, TypeError, ValueError) as exc:

@@ -18,7 +18,11 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ## 版本与接口兼容
 
-本仓库的 Windows 客户端版本为 **1.1.8**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
+本仓库的 Windows 客户端版本为 **1.1.9**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
+
+### [1.1.9 的变化](releases/1.1.9.md)
+
+文件夹拒绝写入时，自动保存和保存稿件会报告失败，不再卡住。已经在用的独立 Core 启动失败时改用内置 Core。便携版内置 Core 1.0.18、本地网页 1.1.12 和编辑内核 0.4.25。
 
 ### [1.1.8 的变化](releases/1.1.8.md)
 
@@ -162,11 +166,11 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 可从 [WuwaTerm Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载便携压缩包及同次发布的 `SHA256SUMS`；也可按下文自行构建。
 
-1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.1.8-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
+1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.1.9-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
 2. 核对校验和，再解压：
 
 ```powershell
-Get-FileHash .\WuwaTerm-1.1.8-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\WuwaTerm-1.1.9-windows-x64.zip -Algorithm SHA256
 ```
 
    将输出与 `SHA256SUMS` 中该文件的哈希比对，不一致时不要解压。
@@ -208,6 +212,8 @@ Get-FileHash .\WuwaTerm-1.1.8-windows-x64.zip -Algorithm SHA256
 2. 点「检查更新」查看 GitHub 上提供 Windows 包的 Core 正式版。确认所需版本后点「安装所选版本」。降级时请手动选择旧版本。客户端会先检查接口、词库和知识库的兼容性，再下载并校验文件。下载期间可关闭设置继续编辑。离线或下载、校验失败时保留原选择。这里只检查 Core，Windows 整包的新版请到 [Releases 页](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载。
 3. 看到「已保存选择」后，保存稿件，退出并重新打开客户端。新版本首次启动时会验证版本号和原有词库、知识库的可用性。验证失败会自动回到上次确认可用的版本或内置版本。
 
+已经确认过的版本以后启动失败时，本次改用内置 Core 并提示失败的版本。选择记录保留，下次启动会再试一次。
+
 如果已下载的版本反复校验失败，先恢复内置、退出客户端，把对应版本目录移到备份位置，再打开客户端重新安装。不要移走词库、稿件或设置。
 
 手动切换时，「恢复内置」和「回退到」按钮会标出目标版本。选择会立即保存，下次启动客户端时生效。恢复内置会保留已下载的版本。版本文件和选择记录分别保存在 `%LOCALAPPDATA%\WuwaTerm\core-versions\` 和 `%LOCALAPPDATA%\WuwaTerm\core-selection.json`。
@@ -218,7 +224,7 @@ Get-FileHash .\WuwaTerm-1.1.8-windows-x64.zip -Algorithm SHA256
 
 ## 它能做什么
 
-以下介绍 Windows 1.1.8 的功能。旧版支持范围请查看对应的发布说明。
+以下介绍 Windows 1.1.9 的功能。旧版支持范围请查看对应的发布说明。
 
 - **两种运行模式**：单机直连模式（默认）用本地 Core 和 `%APPDATA%\WuwaTerm\data\` 下的本地词库在本机查词、翻译与检查，只把需要模型的步骤发往你自己填写的 LLM API；远程模式通过 HTTP API 连接自托管的 Core 服务器。两种模式可在工作台内热切换，本地稿件与本机数据不随切换丢失。单机模式可在「设置 → 本地词库与 Core」检查、安装与切换兼容的 Core 版本，失败时回退到上次确认版本或内置版本。
 
@@ -526,6 +532,7 @@ v5 及更早副本两者都不带;两种都不含翻译进度、人工修改标�
 没按过「恢复草稿」或「丢弃」的草稿一直留着,下次启动再问:里面是没保存的字,不会自动删除。
 被强行结束的窗口另外留下的锁文件、没写完的临时文件和什么内容也没有的草稿,下次启动时清掉。
 草稿的锁文件暂时拿不到时(例如被别的程序占用),客户端不写没有锁的草稿,会自动重试;一直不行则提示「自动保存失败」,请手动保存稿件。
+拿到草稿锁之后写入被系统拒绝(例如文件夹权限被改)时立即提示;文件夹一开始就不可写时,按上一条重试几次后提示。恢复可写后自动补写。
 0.26.0 及更早版本留下的 `draft.json`
 同样能认（旧版不加锁，若 0.26.0 窗口仍开着，它的草稿也会列在恢复提示里，请先关闭旧窗口再处理）;反过来,退回 0.26.0 时看不到新版本留下的草稿（文件还在，换回 0.27.0 能恢复）。草稿里如有
 落在同一处的历史选择(正常保存会被拒绝的那种),写入草稿时会移除这些冲突选择以保住正文,恢复提示

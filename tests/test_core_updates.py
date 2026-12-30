@@ -8,11 +8,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PySide6.QtWidgets import QApplication, QWidget
 
 from wuwaterm_client import core_updates
 from wuwaterm_client.config import ClientConfig
-from wuwaterm_client.core_manager import CoreManagerError
+from wuwaterm_client.core_manager import CoreManagerError, CoreStartError
+from wuwaterm_client.errors import ERROR_CORE_START_FAILED, ClientError
 from wuwaterm_client.managed_client import ManagedClient, ManagedDictionary
+from wuwaterm_client.ui.core_settings import CoreSettings
 
 FIELDS = {
     "base_url": "https://example.invalid/v1",
@@ -107,21 +110,27 @@ def _release_item(tag: str, *, draft=False, prerelease=False, assets=True) -> di
 class _FakeManager:
     """The CoreManager surface a managed start uses, with no process."""
 
-    def __init__(self, *, core_version: str, terms_ready=True, knowledge_ready=True):
+    def __init__(self, *, core_version: str, terms_ready=True, knowledge_ready=True, broken=()):
+        self.broken = list(broken)  # the commands whose start fails; None is the built-in
         self.calls: list[tuple] = []
         self.handshake = SimpleNamespace(core_version=core_version)
         self.data_status = SimpleNamespace(
             terms_ready=terms_ready, knowledge_ready=knowledge_ready
         )
         self.running = False
+        self.client = None
 
     async def start(self, *, llm_config=None, command=None):
         self.calls.append(("start", llm_config, command))
+        if command in self.broken:
+            raise CoreStartError("the managed Core did not start")
         self.running = True
+        self.client = object()
 
     async def stop(self):
         self.calls.append(("stop",))
         self.running = False
+        self.client = None
 
     async def update_llm_config(self, **fields):
         self.calls.append(("config", fields))
@@ -481,3 +490,67 @@ def test_settings_use_one_selection_even_when_another_instance_changes_it(tmp_pa
     assert state.selection == chosen
     assert state.upcoming.version == chosen.pending
     assert state.upcoming.origin == "selected"
+
+
+def _broken_downloads(monkeypatch, tmp_path, pending: str | None) -> list[tuple]:
+    """A confirmed (and maybe pending) download beside a built-in 1.0.0."""
+    install = _frozen(monkeypatch, tmp_path)
+    (install / "core" / core_updates.WINDOWS_ENTRYPOINT).write_bytes(b"MZ")
+    downloads = ["1.2.3"] + ([pending] if pending not in (None, "1.0.0") else [])
+    commands = [(str(_runtime(tmp_path / "local", version)),) for version in downloads]
+    core_updates.write_selection(core_updates.CoreSelection(confirmed="1.2.3", pending=pending))
+    return commands
+
+
+def _fallback_notice(client: ManagedClient) -> str:
+    QApplication.instance() or QApplication([])
+    host = QWidget()
+    card = CoreSettings(client.bootstrap, host)
+    return "" if card.notice.isHidden() else card.notice.text()
+
+
+@pytest.mark.parametrize(("pending", "failed"), [(None, "1.2.3"), ("2.0.0", "2.0.0、1.2.3")])
+def test_downloads_that_cannot_start_give_way_to_the_built_in(tmp_path, monkeypatch, pending, failed):
+    broken = _broken_downloads(monkeypatch, tmp_path, pending)
+    client = _client(tmp_path)
+    client.manager = _FakeManager(core_version="1.0.0", broken=broken)
+
+    assert asyncio.run(client._start_core(dict(FIELDS))) is True
+    assert client.manager.calls[-1] == ("start", FIELDS, None)
+    choice = core_updates.session_runtime()
+    assert (choice.origin, choice.version, choice.fallback_from) == ("builtin", "1.0.0", failed)
+    # The choice stays: a proven version can fail for a passing reason.
+    assert core_updates.read_selection().confirmed == "1.2.3"
+    assert _fallback_notice(client) == f"{failed} 启动失败，已自动回退到内置 Core。"
+
+
+def test_a_handshake_alone_claims_no_fallback(tmp_path, monkeypatch):
+    broken = _broken_downloads(monkeypatch, tmp_path, None)
+    client = _client(tmp_path)
+    client.manager = _FakeManager(core_version="1.0.0", broken=broken)
+    asyncio.run(client._start_core(dict(FIELDS)))
+    # The handshake is in, but the startup checks have not handed over a client.
+    serving, client.manager.client = client.manager.client, None
+    QApplication.instance() or QApplication([])
+    host = QWidget()
+    card = CoreSettings(client.bootstrap, host)
+    assert card.notice.isHidden()
+
+    client.manager.client = serving
+    card.refresh_running()
+    assert not card.notice.isHidden()
+    assert card.notice.text() == "1.2.3 启动失败，已自动回退到内置 Core。"
+
+
+@pytest.mark.parametrize(("pending", "starts"), [(None, 2), ("2.0.0", 3), ("1.0.0", 2)])
+def test_no_fallback_is_claimed_when_nothing_starts(tmp_path, monkeypatch, pending, starts):
+    broken = _broken_downloads(monkeypatch, tmp_path, pending)
+    client = _client(tmp_path)
+    client.manager = _FakeManager(core_version="1.0.0", broken=[*broken, None])
+
+    with pytest.raises(ClientError) as caught:
+        asyncio.run(client.connect())
+    assert caught.value.code == ERROR_CORE_START_FAILED
+    assert client.bootstrap.snapshot().error == caught.value.message
+    assert [call[0] for call in client.manager.calls].count("start") == starts
+    assert _fallback_notice(client) == ""

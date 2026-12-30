@@ -29,6 +29,7 @@ from pathlib import Path
 import pytest
 
 import wuwaterm_client
+from wuwaterm_client import file_io
 from wuwaterm_client.config import (
     APP_DIR_NAME,
     CONFIG_FILE_NAME,
@@ -265,7 +266,7 @@ def test_load_does_not_consult_stat_before_reading(
 def test_a_failure_before_the_temporary_file_is_owned_closes_its_descriptor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`mkstemp` hands back a raw descriptor; `fdopen` is what adopts it.
+    """The temporary file arrives as a raw descriptor; `fdopen` is what adopts it.
 
     If `fdopen` fails, nothing owns that descriptor - and the cleanup path
     would then unlink a file this process still holds open, which on Windows
@@ -276,17 +277,17 @@ def test_a_failure_before_the_temporary_file_is_owned_closes_its_descriptor(
     before = config_path(tmp_path).read_text(encoding="utf-8")
 
     descriptors: list[int] = []
-    real_mkstemp = tempfile.mkstemp
+    create = file_io.create_temp_file
 
-    def recording_mkstemp(*args, **kwargs):
-        descriptor, name = real_mkstemp(*args, **kwargs)
+    def recording_create(*args, **kwargs):
+        descriptor, name = create(*args, **kwargs)
         descriptors.append(descriptor)
         return descriptor, name
 
     def refuse_to_adopt(*args, **kwargs):
         raise OSError("too many open files")
 
-    monkeypatch.setattr(tempfile, "mkstemp", recording_mkstemp)
+    monkeypatch.setattr(file_io, "create_temp_file", recording_create)
     monkeypatch.setattr(os, "fdopen", refuse_to_adopt)
 
     with pytest.raises(OSError):
