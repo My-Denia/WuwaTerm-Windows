@@ -18,7 +18,11 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ## 版本与接口兼容
 
-本仓库的 Windows 客户端版本为 **1.1.9**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
+本仓库的 Windows 客户端版本为 **1.1.10**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
+
+### [1.1.10 的变化](releases/1.1.10.md)
+
+恢复草稿目录拒绝写入时保存稿件，以后启动不再把删不掉的旧草稿当作未保存的草稿提示，窗口也不再停住几秒。便携版内置 Core 和本地网页与 1.1.9 相同。
 
 ### [1.1.9 的变化](releases/1.1.9.md)
 
@@ -166,11 +170,11 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 可从 [WuwaTerm Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载便携压缩包及同次发布的 `SHA256SUMS`；也可按下文自行构建。
 
-1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.1.9-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
+1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.1.10-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
 2. 核对校验和，再解压：
 
 ```powershell
-Get-FileHash .\WuwaTerm-1.1.9-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\WuwaTerm-1.1.10-windows-x64.zip -Algorithm SHA256
 ```
 
    将输出与 `SHA256SUMS` 中该文件的哈希比对，不一致时不要解压。
@@ -182,7 +186,7 @@ Get-FileHash .\WuwaTerm-1.1.9-windows-x64.zip -Algorithm SHA256
    单机模式的本地词库留在 `%APPDATA%\WuwaTerm\data\`(见下文),
    设备令牌与模型 API Key 留在 Windows 凭据管理器里,分别按服务器地址来源与模型端点来源隔离(协议、主机和端口,忽略路径;设备令牌每个服务器地址一条,模型 API Key 每个模型端点一条)。要彻底移除,
    先在程序里对用过的每个服务器地址执行「设置 → 设备凭据 → 遗忘令牌」、对每个用过的模型端点执行「设置 → 模型与连接 → 遗忘模型 API Key」(或从凭据管理器删除所有 WuwaTerm 条目),
-   再删掉那个设置文件、`data` 目录和 `recovery` 目录,最后删目录。
+   再删掉那个设置文件、`data` 目录、`recovery` 目录(和它旁边的 `recovery-done.json`,如果有),最后删目录。
 4. 运行目录里的 `WuwaTerm.exe`。
 
 **Windows 便携包未做代码签名。** 首次运行时 SmartScreen 可能提示风险。请从官方发布页下载，并核对上面的 SHA-256。若不接受未签名程序，可按下文「构建与测试」自行构建。
@@ -224,7 +228,7 @@ Get-FileHash .\WuwaTerm-1.1.9-windows-x64.zip -Algorithm SHA256
 
 ## 它能做什么
 
-以下介绍 Windows 1.1.9 的功能。旧版支持范围请查看对应的发布说明。
+以下介绍 Windows 1.1.10 的功能。旧版支持范围请查看对应的发布说明。
 
 - **两种运行模式**：单机直连模式（默认）用本地 Core 和 `%APPDATA%\WuwaTerm\data\` 下的本地词库在本机查词、翻译与检查，只把需要模型的步骤发往你自己填写的 LLM API；远程模式通过 HTTP API 连接自托管的 Core 服务器。两种模式可在工作台内热切换，本地稿件与本机数据不随切换丢失。单机模式可在「设置 → 本地词库与 Core」检查、安装与切换兼容的 Core 版本，失败时回退到上次确认版本或内置版本。
 
@@ -525,7 +529,8 @@ v5 及更早副本两者都不带;两种都不含翻译进度、人工修改标�
 **恢复草稿。** 稿件有未保存的更改且有内容时,每次编辑停下约 1.5 秒后,客户端把当前稿件原子写入
 `%APPDATA%\WuwaTerm\recovery\` 下本窗口自己的 `draft-<编号>.json`(外层格式 `wuwaterm-recovery-v1`:里面是一份低版本工作稿,
 旧版客户端也能取回正文;旁边另有翻译进度,本版本恢复后与没有中断过一样)。写盘在后台进行。进行中的
-翻译请求不保存,恢复后按没译完处理。保存、新建、打开另一份稿件,或关闭窗口时选择放弃更改后,本窗口的草稿随之删除,不动别的窗口的。程序异常退出后
+翻译请求不保存,恢复后按没译完处理。保存、新建、打开另一份稿件,或关闭窗口时选择放弃更改后,本窗口的草稿随之删除,不动别的窗口的。
+当时删不掉的(例如 `recovery` 目录拒绝写入)记在旁边的 `recovery-done.json` 里,以后启动不再提示,能删时删掉。程序异常退出后
 重新启动,稿件区上方出现「检测到上次未保存的草稿(时间)。是否恢复?」,可以按「恢复草稿」(恢复后
 稿件仍是未保存状态,请检查后再保存)或「丢弃」;草稿读不出来时提示它已损坏,只能丢弃。仍开着的窗口
 占用的草稿不会列出;剩下不止一份时提示里注明份数,按「下一份」逐个查看,处理完一份接着显示下一份。

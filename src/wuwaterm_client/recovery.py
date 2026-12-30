@@ -7,6 +7,8 @@ JSON representation wrapped in a ``wuwaterm-recovery-v1`` envelope under
 Each window writes a ``draft-<id>.json`` of its own and holds
 ``<draft>.lock`` while that file is there, so a draft nobody holds was left by a
 window that is gone. A window that restores one takes over its file and lock.
+A draft that was dealt with but would not go is listed beside the folder, in
+``recovery-done.json``, so that no later run offers it.
 ``draft.json`` is the single draft of 0.26.0 and older.
 
 The workfile inside is in a format without translation state, so that an older
@@ -19,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent import futures
@@ -29,7 +32,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from wuwaterm_client import config, gc_pause, manuscript
-from wuwaterm_client.file_io import atomic_writer
+from wuwaterm_client.file_io import atomic_write_bytes, atomic_writer
 
 RECOVERY_FORMAT = "wuwaterm-recovery-v1"
 RECOVERY_DIR_NAME = "recovery"
@@ -138,6 +141,14 @@ def claim_draft(path: Path) -> Any:
     return None
 
 
+def release_lock(lock: Any) -> None:
+    """Let a draft's lock go. Where its file cannot be deleted Qt goes on trying
+    for about eight seconds, so wait only briefly; quitting waits for the rest."""
+    thread = threading.Thread(target=lock.unlock, name="recovery-unlock")
+    thread.start()
+    thread.join(0.1)
+
+
 def _held(path: Path) -> bool:
     """Whether a live window holds the draft, asked without locking it, which
     writes a file. A lock that can be removed was left behind, and now is gone."""
@@ -158,20 +169,75 @@ def _sweep(folder: Path) -> None:
         if not is_lock:
             with contextlib.suppress(OSError):
                 left.unlink()
-        lock.unlock()  # which removes the lock file
+        release_lock(lock)  # which removes the lock file
 
 
 # Drafts restored or discarded in this run whose file would not go.
 _DONE_WITH: set[Path] = set()
 
 
+def _done_list(folder: Path) -> Path:
+    # Beside the drafts' folder, not in it: what keeps a draft from being removed
+    # is mostly that the folder takes no writes.
+    return folder.with_name(f"{folder.name}-done.json")
+
+
+def _stamp(path: Path) -> list[int] | None:
+    """What tells a draft from one written to the same file later."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return [stat.st_mtime_ns, stat.st_size]
+
+
+def _read_done(folder: Path) -> dict[str, Any]:
+    try:
+        done = json.loads(_done_list(folder).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return done if isinstance(done, dict) else {}
+
+
+def _write_done(folder: Path, done: Mapping[str, Any]) -> None:
+    with contextlib.suppress(OSError):
+        if done:
+            atomic_write_bytes(_done_list(folder), _dump_compact(done).encode("utf-8"))
+        else:
+            _done_list(folder).unlink(missing_ok=True)
+
+
 def remove_draft(path: Path) -> None:
     """Remove a draft that has been dealt with. One that cannot be removed now is
-    not offered again in this run."""
+    not offered again, in this run or a later one."""
     try:
         path.unlink(missing_ok=True)
     except OSError:
         _DONE_WITH.add(path)
+        stamp = _stamp(path)
+        if stamp is not None:
+            _write_done(path.parent, _read_done(path.parent) | {path.name: stamp})
+
+
+def _finish_removals(folder: Path) -> None:
+    """Remove the drafts dealt with earlier that would not go, or keep them out of
+    the offer. One written since is a draft like any other."""
+    done = _read_done(folder)
+    left = {}
+    for name, stamp in done.items():
+        path = folder / name
+        if _stamp(path) != stamp:
+            continue
+        lock = claim_draft(path)  # no window writes it while it is removed
+        if lock is not None:
+            if _stamp(path) == stamp:
+                clear_recovery(path)
+            release_lock(lock)
+        if _stamp(path) == stamp:
+            _DONE_WITH.add(path)
+            left[name] = stamp
+    if left != done:
+        _write_done(folder, left)
 
 
 def _other_drafts(own: Path) -> list[Path]:
@@ -194,7 +260,7 @@ class DraftOffer:
     others: int = 0  # further drafts that no window holds
 
     def release(self) -> None:
-        self.lock.unlock()
+        release_lock(self.lock)
 
     def discard(self) -> None:
         remove_draft(self.path)
@@ -215,6 +281,7 @@ def offer_draft(own: Path, worth: Callable[[dict[str, Any]], bool],
     """The newest draft beside ``own`` that no window holds, or the one
     following ``after``. One that reads but holds nothing ``worth`` having back
     is removed."""
+    _finish_removals(own.parent)
     _sweep(own.parent)
     found = _other_drafts(own)
     if after in found:
@@ -244,7 +311,7 @@ def offer_draft(own: Path, worth: Callable[[dict[str, Any]], bool],
             continue
         if state.status == "valid" and not offerable(state):
             clear_recovery(path)
-        lock.unlock()
+        release_lock(lock)
     if offer is not None:
         offer.others = others
     return offer

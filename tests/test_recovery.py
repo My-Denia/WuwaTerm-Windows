@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -606,3 +607,148 @@ def test_a_refused_draft_write_is_told_at_once_and_written_once_allowed(tmp_path
         assert view.save_document() and view._path.exists() and not path.exists()
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
+
+
+def _next_run(monkeypatch, folder: Path) -> ManuscriptView:
+    """A window of a later run: nothing remembered in memory is left."""
+    monkeypatch.setattr(recovery, "_DONE_WITH", set())
+    return _view(folder / f"draft-{os.urandom(4).hex()}.json")
+
+
+def _killed(view: ManuscriptView) -> None:
+    """Gone without clearing its draft."""
+    view._recovery_timer.stop()
+    view._draft_lock.unlock()
+    view._draft_lock = None
+
+
+def test_a_draft_a_save_could_not_remove_is_not_offered_by_a_later_run(tmp_path, monkeypatch, qapp) -> None:
+    folder, saved = tmp_path / "recovery", tmp_path / "saved.wuwaterm"
+    path = folder / "draft-own.json"
+    view = _view(path)
+    view.source_edit.textCursor().insertText("旧内容。")
+    assert view._save_recovery_snapshot() and view._drafts.wait()
+    unlink = Path.unlink
+
+    def refused(target, missing_ok=False):
+        if target == path:
+            raise PermissionError(13, "denied", str(target))
+        unlink(target, missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refused)
+    view.source_edit.textCursor().insertText("新内容。")
+    view._path = saved
+    assert view.save_document() and path.exists()
+
+    later = _next_run(monkeypatch, folder)  # still not removable
+    assert not later.recovery_banner.is_showing() and path.exists()
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    later = _next_run(monkeypatch, folder)
+    assert not later.recovery_banner.is_showing() and not path.exists()
+    assert manuscript.load_workfile(saved)["source"] == "旧内容。新内容。"
+
+
+def test_work_written_to_that_file_afterwards_is_offered(tmp_path, monkeypatch, qapp) -> None:
+    folder, saved = tmp_path / "recovery", tmp_path / "saved.wuwaterm"
+    path = folder / "draft-own.json"
+    view = _view(path)
+    view.source_edit.textCursor().insertText("旧内容。")
+    assert view._save_recovery_snapshot() and view._drafts.wait()
+    unlink = Path.unlink
+
+    def refused(target, missing_ok=False):
+        if target == path:
+            raise PermissionError(13, "denied", str(target))
+        unlink(target, missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refused)
+    view._path = saved
+    assert view.save_document()
+    monkeypatch.setattr(Path, "unlink", unlink)
+    view.source_edit.textCursor().insertText("还没保存。")
+    assert view._save_recovery_snapshot() and view._drafts.wait()
+    _killed(view)
+
+    later = _next_run(monkeypatch, folder)
+    assert later.recovery_banner.is_showing()
+    _press(later, strings.RECOVERY_RESTORE_BUTTON)
+    assert later._payload["source"] == "旧内容。还没保存。"
+    later.cancel_background_work(clear_recovery_draft=True)
+
+
+def test_a_killed_windows_draft_is_offered_though_its_manuscript_has_changed_since(
+    tmp_path, monkeypatch, qapp
+) -> None:
+    folder, saved = tmp_path / "recovery", tmp_path / "saved.wuwaterm"
+    manuscript.save_workfile(saved, manuscript.empty_workfile() | {"source": "已保存。", "direction": "en"})
+    view = _view(folder / "draft-own.json")
+    assert view.open_path(saved)
+    view.source_edit.textCursor().insertText("没保存。")
+    assert view._save_recovery_snapshot() and view._drafts.wait()
+    _killed(view)
+    # Another window or a sync tool saves over the manuscript: the typing is only in the draft.
+    manuscript.save_workfile(saved, manuscript.empty_workfile() | {"source": "别处改的。", "direction": "en"})
+
+    later = _next_run(monkeypatch, folder)
+    assert later.recovery_banner.is_showing()
+    _press(later, strings.RECOVERY_RESTORE_BUTTON)
+    assert "没保存。" in later._payload["source"]
+    later.cancel_background_work(clear_recovery_draft=True)
+
+
+def _join_unlocks() -> None:
+    for thread in threading.enumerate():
+        if thread.name == "recovery-unlock":
+            thread.join(30)
+            assert not thread.is_alive()
+
+
+def test_a_lock_that_is_slow_to_go_does_not_hold_up_the_caller() -> None:
+    leave, gone = threading.Event(), threading.Event()
+
+    class Slow:
+        def unlock(self) -> None:
+            leave.wait(10)
+            gone.set()
+
+    started = time.monotonic()
+    recovery.release_lock(Slow())
+    assert time.monotonic() - started < 5 and not gone.is_set()
+    leave.set()
+    _join_unlocks()
+    assert gone.is_set()
+
+
+def _acl(folder: Path, *args: str) -> None:
+    subprocess.run(["icacls", str(folder), *args], check=True, capture_output=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs Windows ACLs")
+def test_saving_returns_at_once_while_the_drafts_folder_takes_no_writes(tmp_path, monkeypatch, qapp) -> None:
+    folder, saved = tmp_path / "recovery", tmp_path / "saved.wuwaterm"
+    path = folder / "draft-own.json"
+    view = _view(path)
+    view.source_edit.textCursor().insertText("旧内容。")
+    assert view._save_recovery_snapshot() and view._drafts.wait()
+    view.source_edit.textCursor().insertText("新内容。")
+    view._path = saved
+    everyone = "*S-1-1-0"
+    _acl(folder, "/deny", f"{everyone}:(OI)(CI)(WD,AD,WEA,WA,DE,DC)")
+    try:
+        assert view.save_document()
+        # Qt keeps trying for seconds to delete the lock file: the save did not wait for that.
+        assert any(thread.name == "recovery-unlock" for thread in threading.enumerate())
+        assert path.exists()  # it could not be removed
+    finally:
+        _acl(folder, "/remove:d", everyone)
+
+    # The lock can be taken again while the old one is still being let go, and keeps.
+    lock = recovery.claim_draft(path)
+    assert lock is not None
+    _join_unlocks()
+    assert path.with_name(f"{path.name}.lock").exists() and recovery.claim_draft(path) is None
+    recovery.release_lock(lock)
+
+    later = _next_run(monkeypatch, folder)
+    assert not later.recovery_banner.is_showing() and not path.exists()

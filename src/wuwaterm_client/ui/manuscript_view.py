@@ -56,7 +56,7 @@ from ..manuscript import (
     sanitize_duplicate_choices, save_workfile,
 )
 from ..recovery import (LEGACY_DRAFT_NAME, REFUSED, DraftOffer, DraftWriter, RecoveryState, claim_draft,
-                        offer_draft, remove_draft, save_recovery)
+                        offer_draft, release_lock, remove_draft, save_recovery)
 from ..segmentation import (
     SEGMENT_LIMIT, STATUS_NEEDS_MANUAL_SPLIT, STATUS_READY, STATUS_UNPAIRED_TARGET, STATUS_UNTRANSLATED,
     _core, _paragraph_ranges,
@@ -3115,7 +3115,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self._draft_lock is not None:
             self._drafts.cancel()
             remove_draft(self._recovery_path)
-            self._draft_lock.unlock()
+            release_lock(self._draft_lock)
             self._draft_lock = None
         self._draft_settled()
 
