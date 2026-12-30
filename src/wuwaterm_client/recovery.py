@@ -7,8 +7,9 @@ JSON representation wrapped in a ``wuwaterm-recovery-v1`` envelope under
 Each window writes a ``draft-<id>.json`` of its own and holds
 ``<draft>.lock`` while that file is there, so a draft nobody holds was left by a
 window that is gone. A window that restores one takes over its file and lock.
-A draft that was dealt with but would not go is listed beside the folder, in
-``recovery-done.json``, so that no later run offers it.
+A draft that was dealt with but would not go gets a mark of its own beside the
+folder, ``recovery-done/<draft>.done``, holding the SHA-256 of the dealt-with
+contents, so that no later run offers them.
 ``draft.json`` is the single draft of 0.26.0 and older.
 
 The workfile inside is in a format without translation state, so that an older
@@ -19,6 +20,7 @@ version can still restore the texts. Beside it the envelope carries
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import sys
 import threading
@@ -172,39 +174,54 @@ def _sweep(folder: Path) -> None:
         release_lock(lock)  # which removes the lock file
 
 
-# Drafts restored or discarded in this run whose file would not go.
-_DONE_WITH: set[Path] = set()
+# What this run last wrote to or read from each draft: a folder that turns a
+# removal down may refuse reading too.
+_SEEN: dict[Path, str] = {}
+# Drafts restored or discarded in this run whose file would not go, by the
+# SHA-256 of what was dealt with.
+_DONE_WITH: dict[Path, str] = {}
 
 
-def _done_list(folder: Path) -> Path:
-    # Beside the drafts' folder, not in it: what keeps a draft from being removed
-    # is mostly that the folder takes no writes.
-    return folder.with_name(f"{folder.name}-done.json")
-
-
-def _stamp(path: Path) -> list[int] | None:
-    """What tells a draft from one written to the same file later."""
+def _digest(path: Path) -> str | None:
     try:
-        stat = path.stat()
+        with path.open("rb") as handle:
+            return hashlib.file_digest(handle, "sha256").hexdigest()
     except OSError:
         return None
-    return [stat.st_mtime_ns, stat.st_size]
 
 
-def _read_done(folder: Path) -> dict[str, Any]:
+def _marks(folder: Path) -> Path:
+    # Beside the drafts' folder, not in it: what keeps a draft from being removed
+    # is mostly that the folder takes no writes.
+    return folder.with_name(f"{folder.name}-done")
+
+
+def _mark_of(path: Path) -> Path:
+    # One file for each draft, so windows marking theirs cannot undo each other.
+    return _marks(path.parent) / f"{path.name}.done"
+
+
+def _marked(path: Path) -> bool:
+    """Whether a mark says that exactly what is in the draft was dealt with."""
     try:
-        done = json.loads(_done_list(folder).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return done if isinstance(done, dict) else {}
+        with _mark_of(path).open("rb") as handle:
+            mark = handle.read(65)  # a digest is 64; anything longer is not one
+    except OSError:
+        return False
+    digest = _digest(path)
+    return digest is not None and mark == digest.encode("ascii")
 
 
-def _write_done(folder: Path, done: Mapping[str, Any]) -> None:
-    with contextlib.suppress(OSError):
-        if done:
-            atomic_write_bytes(_done_list(folder), _dump_compact(done).encode("utf-8"))
-        else:
-            _done_list(folder).unlink(missing_ok=True)
+def _done(path: Path) -> bool:
+    return _marked(path) or (path in _DONE_WITH and _DONE_WITH[path] == _digest(path))
+
+
+def _done_in_this_run(path: Path) -> str | None:
+    """Do not offer what is in the draft now again; its digest, if it is known."""
+    digest = _digest(path) or _SEEN.get(path)
+    if digest is not None:
+        _DONE_WITH[path] = digest
+    return digest
 
 
 def remove_draft(path: Path) -> None:
@@ -213,31 +230,36 @@ def remove_draft(path: Path) -> None:
     try:
         path.unlink(missing_ok=True)
     except OSError:
-        _DONE_WITH.add(path)
-        stamp = _stamp(path)
-        if stamp is not None:
-            _write_done(path.parent, _read_done(path.parent) | {path.name: stamp})
+        digest = _done_in_this_run(path)
+        if digest is not None:
+            with contextlib.suppress(OSError):
+                _marks(path.parent).mkdir(parents=True, exist_ok=True)
+                atomic_write_bytes(_mark_of(path), digest.encode("ascii"))
+    else:
+        with contextlib.suppress(OSError):
+            _mark_of(path).unlink(missing_ok=True)
 
 
 def _finish_removals(folder: Path) -> None:
-    """Remove the drafts dealt with earlier that would not go, or keep them out of
-    the offer. One written since is a draft like any other."""
-    done = _read_done(folder)
-    left = {}
-    for name, stamp in done.items():
-        path = folder / name
-        if _stamp(path) != stamp:
+    """Remove the marked drafts that will go now, and the marks of drafts that
+    are gone."""
+    for path in (folder / LEGACY_DRAFT_NAME, *folder.glob("draft-*.json")):
+        if not _marked(path):
             continue
         lock = claim_draft(path)  # no window writes it while it is removed
-        if lock is not None:
-            if _stamp(path) == stamp:
-                clear_recovery(path)
-            release_lock(lock)
-        if _stamp(path) == stamp:
-            _DONE_WITH.add(path)
-            left[name] = stamp
-    if left != done:
-        _write_done(folder, left)
+        if lock is None:
+            continue
+        if _marked(path):
+            remove_draft(path)
+        release_lock(lock)
+    for mark in _marks(folder).glob("*.done"):
+        try:
+            (folder / mark.stem).stat()  # only its name is used, never its contents
+        except FileNotFoundError:
+            with contextlib.suppress(OSError):
+                mark.unlink()
+        except OSError:
+            pass
 
 
 def _other_drafts(own: Path) -> list[Path]:
@@ -245,7 +267,7 @@ def _other_drafts(own: Path) -> list[Path]:
     found = []
     for path in (own.parent / LEGACY_DRAFT_NAME, *own.parent.glob("draft-*.json")):
         with contextlib.suppress(OSError):
-            if path != own and path not in _DONE_WITH:
+            if path != own and not _done(path):
                 found.append((path.stat().st_mtime_ns, path.name, path))
     return [item[-1] for item in sorted(found, reverse=True)]
 
@@ -272,7 +294,7 @@ class DraftOffer:
         if written:
             remove_draft(self.path)
         else:
-            _DONE_WITH.add(self.path)
+            _done_in_this_run(self.path)
         self.release()
 
 
@@ -352,6 +374,9 @@ def save_recovery(
         # pushes the recovery file past the reader's limit.
         if handle.tell() > _MAX_ENVELOPE_BYTES:
             raise manuscript.WorkfileError("workfile_too_large", "自动保存的稿件超过大小上限。")
+        handle.seek(0)
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    _SEEN[path] = digest
 
 
 def load_recovery(path: Path) -> RecoveryState:
@@ -362,8 +387,9 @@ def load_recovery(path: Path) -> RecoveryState:
         size = path.stat().st_size
         if size > _MAX_ENVELOPE_BYTES:
             return RecoveryState(status="corrupt", error="recovery file exceeds size cap")
-        raw = path.read_text(encoding="utf-8")
-        data = json.loads(raw)
+        raw = path.read_bytes()
+        _SEEN[path] = hashlib.sha256(raw).hexdigest()
+        data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict) or data.get("format") != RECOVERY_FORMAT:
             return RecoveryState(status="corrupt", error="unrecognized recovery format")
         workfile_json = data.get("workfile_json")
