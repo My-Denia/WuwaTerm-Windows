@@ -1272,10 +1272,14 @@ class MainWindow(QMainWindow):
                 self.global_banner.clear()
                 return
             choice = core_updates.session_runtime()
+            # Dictionary progress and failure keep the banner; a client exists only
+            # once the Core's start has succeeded.
             if (
                 choice.fallback_from
+                and not snap.preparing
+                and snap.state != STATE_ERROR
                 and isinstance(self.api_client, ManagedClient)
-                and self.api_client.manager.running
+                and self.api_client.manager.client is not None
                 and (key := (f"core-fallback:{choice.fallback_from}", False))
                 not in self._dismissed_dictionary_notices
             ):
