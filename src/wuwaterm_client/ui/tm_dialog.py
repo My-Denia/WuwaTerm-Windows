@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QAbstractTableModel, QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -27,8 +27,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
-    QTableWidget,
-    QTableWidgetItem,
+    QTableView,
     QVBoxLayout,
     QWidget,
 )
@@ -85,6 +84,40 @@ def _os_reason(error: OSError) -> str:
     return error.strerror or type(error).__name__
 
 
+class _MemoryTable(QAbstractTableModel):
+    headers = (
+        strings.TM_TABLE_SOURCE, strings.TM_TABLE_TARGET, strings.TM_TABLE_DIRECTION,
+        strings.TM_TABLE_USE, strings.TM_TABLE_NOTE,
+    )
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.rows: list[tm.TmEntry] = []
+
+    def rowCount(self, parent=None):
+        return 0 if parent is not None and parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=None):
+        return 0 if parent is not None and parent.isValid() else len(self.headers)
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+            return self.headers[section]
+        return super().headerData(section, orientation, role)
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid() or role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+            return None
+        entry = self.rows[index.row()]
+        return (entry.source_text, entry.target_text, direction_label(entry.direction),
+                str(entry.use_count), entry.note)[index.column()]
+
+    def set_rows(self, rows: list[tm.TmEntry]) -> None:
+        self.beginResetModel()
+        self.rows = rows
+        self.endResetModel()
+
+
 class TranslationMemoryDialog(QDialog):
     """Manage confirmed translations: search, add, edit, delete, import and export."""
 
@@ -120,11 +153,10 @@ class TranslationMemoryDialog(QDialog):
         filters.addWidget(self._labelled(strings.TM_SEARCH_LABEL, self.search_edit), 2)
         filters.addWidget(self._labelled(strings.TM_FIELD_DIRECTION, self.direction_filter), 1)
 
-        self.table = QTableWidget(0, 5, self)
-        self.table.setHorizontalHeaderLabels([
-            strings.TM_TABLE_SOURCE, strings.TM_TABLE_TARGET, strings.TM_TABLE_DIRECTION,
-            strings.TM_TABLE_USE, strings.TM_TABLE_NOTE,
-        ])
+        self.table = QTableView(self)
+        self._model = _MemoryTable(self.table)
+        self.table.setModel(self._model)
+        self._revision = None
         self.table.setAccessibleName(strings.TM_LIST_TITLE)
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -140,8 +172,9 @@ class TranslationMemoryDialog(QDialog):
             self.table.setColumnWidth(column, 200)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.itemSelectionChanged.connect(self._on_selection_changed)
-        self.table.itemDoubleClicked.connect(lambda _item: self._edit_selected())
+        header.setResizeContentsPrecision(0)  # Size from visible rows only.
+        self.table.selectionModel().selectionChanged.connect(self._on_selection_changed)
+        self.table.doubleClicked.connect(lambda _item: self._edit_selected())
 
         self.empty_label = QLabel(strings.TM_LIST_EMPTY, self)
         self.empty_label.setObjectName("secondaryText")
@@ -301,40 +334,39 @@ class TranslationMemoryDialog(QDialog):
 
     def _reload_rows(self, select_id: int | None = None) -> None:
         direction = self.direction_filter.currentData()
-        search = self.search_edit.text()
-        entries = self._memory.entries(query=search or None, direction=direction)
-        total = len(self._memory)
-        self.table.blockSignals(True)
-        self.table.setRowCount(len(entries))
-        selected_row = -1
-        for row, entry in enumerate(entries):
-            cells = (entry.source_text, entry.target_text, direction_label(entry.direction),
-                     str(entry.use_count), entry.note)
-            for column, text in enumerate(cells):
-                item = QTableWidgetItem(text)
-                item.setToolTip(text)
-                if column == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, entry.id)
-                self.table.setItem(row, column, item)
-            if entry.id == select_id:
-                selected_row = row
-        self.table.blockSignals(False)
+        search = self.search_edit.text().strip().casefold()
+        revision = self._memory.reference_revision()
+        if self._revision != revision:
+            self._index = [
+                (entry, entry.source_text.casefold(), entry.target_text.casefold())
+                for entry in self._memory.entries()
+            ]
+            self._revision = revision
+        total = len(self._index)
+        entries = [
+            entry for entry, source, target in self._index
+            if (direction is None or entry.direction == direction)
+            and (search in source or search in target)
+        ]
+        self._model.set_rows(entries)
         self.empty_label.setVisible(not entries)
-        filtered = bool(search.strip()) or direction is not None
+        filtered = bool(search) or direction is not None
         self.count_label.setText(
             strings.TM_FILTERED_COUNT.format(n=len(entries), total=total) if filtered
             else strings.TM_ENTRY_COUNT.format(n=total)
         )
-        if selected_row >= 0:
-            self.table.selectRow(selected_row)
+        if select_id is not None:
+            for row, entry in enumerate(entries):
+                if entry.id == select_id:
+                    self.table.selectRow(row)
+                    break
         self._on_selection_changed()
 
     def _selected_id(self) -> int | None:
         rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
         if not rows:
             return None
-        item = self.table.item(rows[0].row(), 0)
-        return None if item is None else item.data(Qt.ItemDataRole.UserRole)
+        return self._model.rows[rows[0].row()].id
 
     def _on_selection_changed(self) -> None:
         entry_id = self._selected_id()
