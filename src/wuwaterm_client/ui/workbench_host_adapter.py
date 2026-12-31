@@ -55,7 +55,8 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         self._view._render_semantic_progress()
 
     def show_segment_term_report(self) -> None:
-        self._view._show_segment_term_report()
+        if self._view._show_segment_term_report():
+            self._view._update_controls()
         self._view._refresh_my_terms()
 
     def show_term_report(self, report: dict) -> None:

@@ -462,6 +462,20 @@ async def long_run(client: FakeClient, payload: dict) -> tuple[dc.DocumentRunCon
     return controller, client, host
 
 
+@pytest.mark.parametrize("side", ["source", "target"])
+def test_manual_split_does_not_cache_oversized_cores(side: str) -> None:
+    payload = dict(empty_workfile(), source="甲" * SEGMENT_LIMIT, target="a" * SEGMENT_LIMIT)
+    payload[side] += "x" * 300
+    controller, _, _ = make(payload=payload)
+    edits = controller.edits
+    assert [p.status for p in edits.current_pairs()] == ["needs_manual_split"]
+    record, = edits.records(None)
+    assert record["source_hash"] == sr.content_hash(payload["source"])
+    assert record["target_hash"] == sr.content_hash(payload["target"])
+    edits.core_hash(payload[side] + "y")
+    assert edits._cached_core_hash.cache_info().currsize == 1  # Only the side at the limit.
+
+
 def test_a_long_manuscript_probes_the_basis_then_reviews_every_segment() -> None:
     async def scenario() -> None:
         controller, client, host = await long_run(FakeClient(), manuscript(words={0: TERM}))

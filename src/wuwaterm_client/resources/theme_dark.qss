@@ -916,25 +916,6 @@ QProgressBar::chunk {
     border-radius: 0px;
 }
 
-/* 查词结果的相关度细条:40px 宽,按 0-100 填充。 */
-#scoreBar {
-    background-color: @bg-sunken@;
-    border: none;
-    border-radius: 999px;
-    min-width: 40px;
-    max-width: 40px;
-    min-height: 4px;
-    max-height: 4px;
-}
-
-/* 填充是 ScoreBar 内的一个 QFrame,不是 QProgressBar 的 ::chunk 子控件 —— 
-   写成子控件选择器时它匹配不到任何东西,细条会整条透明。 */
-#scoreBarFill {
-    background-color: @accent@;
-    border: none;
-    border-radius: 999px;
-}
-
 /* ------------------------------------------------------------ 菜单 */
 
 QMenuBar {

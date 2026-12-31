@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -38,6 +39,7 @@ from ..document_edits import (
     restore_draft_into,
 )
 from ..manuscript import (
+    MAX_SEGMENTS,
     MAX_V4_CHOICES,
     WorkfileError,
     empty_workfile,
@@ -141,6 +143,9 @@ class DocumentEditStore:
         self._composition: tuple[str, Document, tuple[int, int, int]] | None = None
         self.decision_cache: sessions.DecisionIndex | None = None
         self.records_seen: tuple[Any, ...] | None = None
+        # Exact core text survives offset shifts. Bound both sides to one
+        # workfile's worth of segments and release them on document change.
+        self._cached_core_hash = lru_cache(maxsize=2 * MAX_SEGMENTS)(sr.content_hash)
         self.session_choices: list[dict[str, Any]] = []
         self.trusted_snapshots: list[dict[str, Any]] = []
         self._service_start = 0
@@ -174,6 +179,7 @@ class DocumentEditStore:
         self._service_start = 0
         self.document_revision += 1
         self._memory = self._review = None
+        self._cached_core_hash.cache_clear()
         return saved and read is None
 
     def mark_saved(self) -> None:
@@ -322,6 +328,12 @@ class DocumentEditStore:
     def review_payload(self) -> dict:
         return {**self.payload, "alignments": self.review_rows(), "review_windows": self.review_windows()}
 
+    def core_hash(self, text: str) -> str:
+        # A window awaiting a manual split can span the entire manuscript.
+        if len(text) > SEGMENT_LIMIT:
+            return sr.content_hash(text)
+        return self._cached_core_hash(text)
+
     def records(self, term_basis: dict[str, Any] | None, *, reopening: bool = False) -> list[dict[str, Any]] | None:
         """Normalize and return long-mode segment records, or None in document mode."""
         payload = self.payload
@@ -347,6 +359,7 @@ class DocumentEditStore:
                     self.review_payload() if long else payload,
                     pairs,
                     term_basis,
+                    hash_core=self.core_hash,
                     check_limits=False,
                     version=self.pairs_version if long else SEGMENTATION_VERSION, reopening=reopening,
                 )

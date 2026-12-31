@@ -1346,15 +1346,20 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             edits.current_pairs()
         if self._payload.get("segments"):
             edits.records(self._term_basis)
-        # An edit cleared the list; what is still current comes straight back.
+        # Restore surviving findings before updating controls, so progress
+        # and the list share one pass over the segment states.
+        restored = False
         if self._report is None and self._review_state in ("none", "history", "stale", "saved", "current"):
-            self._show_segment_term_report()
-        states = self._refresh_segments() if self._showing_segments() else None
+            restored = self._show_segment_term_report()
+        states = self._refresh_segments(follow_caret=self._caret_timer.isActive()) if self._showing_segments() else None
         self._render_structure(refresh_progress=False)
         self._refresh_my_terms()
         self._refresh_subtitle_qa()
-        self._update_tracks()
-        self._render_semantic_progress(states)
+        if restored:
+            self._update_controls(states=states)
+        else:
+            self._update_tracks()
+            self._render_semantic_progress(states)
         if self._caret_timer.isActive():
             self._caret_timer.stop()
             self._follow_caret()
@@ -1922,7 +1927,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _segment_row(self, pair, records, status: str) -> ReviewRow:
         target_info = self._session.targets.get(pair.index)
         return ReviewRow(
-            row_id=pair,
+            # A row displays a window number. Its absolute offsets move with edits.
+            row_id=pair.index,
             text=strings.MANUSCRIPT_SEGMENT_ITEM.format(
                 number=pair.index + 1,
                 status=self._segment_row_status(pair, records, status),
@@ -1934,7 +1940,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             tooltip=tr.format_target_reasons(target_info) if target_info is not None else "",
         )
 
-    def _refresh_segments(self, changed_index: int | None = None) -> list[str] | None:
+    def _refresh_segments(self, changed_index: int | None = None, *, follow_caret: bool = False) -> list[str] | None:
         pairs = self._controller.edits.current_pairs()
         records = self._controller.reviews.segment_records()
         pending_row = self._pending_segment_row
@@ -1950,13 +1956,18 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._pending_segment_row = None
         row = pending_row if pending_row is not None else self.segment_list.currentRow()
         if pending_row is None and (row < 0 or not same_windows):
-            row = current if (current := self._segment_cursor) is not None else -1
+            # Go straight to the highlight instead of briefly selecting the
+            # saved bookmark and rendering both rows on each typing pause.
+            if follow_caret and pairs and not (self.source_edit._ime_active or self.target_edit._ime_active):
+                row = self._pair_index_at(pairs, self._caret_side, self._caret_offset(self._caret_side))
+            else:
+                row = current if (current := self._segment_cursor) is not None else -1
         states = self._segment_statuses(pairs)
         rows = [self._segment_row(pair, records, status) for pair, status in zip(pairs, states, strict=True)]
         with QSignalBlocker(self.segment_list):
             self._segment_rows = pairs
-            if same_windows:
-                self.segment_list.apply_rows(rows)
+            if len(rows) == self.segment_list.count():
+                self.segment_list.source_model.apply_rows(rows)
             else:
                 self.segment_list.set_rows(rows)
             self.segment_list.setCurrentRow(row if row < len(pairs) else -1)
