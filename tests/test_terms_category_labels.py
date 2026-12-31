@@ -71,9 +71,10 @@ def _rendered(view: TermsView, categories) -> list[str]:
         request_id="rid",
     )
     view._render_result(result)
+    model = view.table.model()
     return [
-        view.table.item(row, CATEGORY_COLUMN).text()
-        for row in range(view.table.rowCount())
+        model.index(row, CATEGORY_COLUMN).data()
+        for row in range(model.rowCount())
     ]
 
 

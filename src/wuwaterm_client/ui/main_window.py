@@ -409,7 +409,6 @@ class MainWindow(QMainWindow):
         self._dictionary_task: asyncio.Task | None = None
         self._dictionary_generation = 0
         self._shortcut_sheet: ShortcutSheet | None = None
-        self._manuscript_lookup_context: ManuscriptLookupContext | None = None
 
         self.setCentralWidget(content)
 
@@ -420,7 +419,6 @@ class MainWindow(QMainWindow):
         self.terms_view.personal_term_requested.connect(self._on_terms_personal_term_requested)
         self.terms_view.candidate_pair_selected.connect(self._on_terms_candidate_pair_selected)
         self.terms_view.manuscript_return_requested.connect(self._on_terms_manuscript_return)
-        self.terms_view.manuscript_context_invalidated.connect(self._on_terms_manuscript_context_invalidated)
         lookup_signal = getattr(self.manuscript_view, "lookup_requested", None)
         if lookup_signal is not None:
             lookup_signal.connect(self._on_lookup_requested)
@@ -1073,28 +1071,21 @@ class MainWindow(QMainWindow):
         self.terms_view.query_edit.setFocus()
 
     def _on_manuscript_lookup_requested(self, context: ManuscriptLookupContext) -> None:
-        self._manuscript_lookup_context = context
         self.show_page(PAGE_TERMS)
         self.terms_view.begin_manuscript_lookup(context)
 
     def _on_manuscript_document_leaving(self) -> None:
-        self._manuscript_lookup_context = None
-        self.terms_view.invalidate_manuscript_context()
+        self.terms_view.clear_manuscript_context()
 
     def _on_manuscript_document_changed(self) -> None:
-        ctx = self._manuscript_lookup_context
+        ctx = self.terms_view.manuscript_context
         if ctx is not None and not self.manuscript_view.matches_lookup_context(ctx):
-            self._manuscript_lookup_context = None
-            self.terms_view.invalidate_manuscript_context()
-
-    def _on_terms_manuscript_context_invalidated(self) -> None:
-        self._manuscript_lookup_context = None
+            self.terms_view.clear_manuscript_context()
 
     def _on_terms_manuscript_return(self, context: ManuscriptLookupContext) -> None:
-        active = self._manuscript_lookup_context
-        self._manuscript_lookup_context = None
-        if active is not None and active != context:
+        if self.terms_view.manuscript_context != context:
             return
+        self.terms_view.clear_manuscript_context()
         self.show_page(PAGE_MANUSCRIPT)
         if self.manuscript_view.matches_lookup_context(context):
             self.manuscript_view.restore_lookup_view_state(context)
@@ -1103,17 +1094,17 @@ class MainWindow(QMainWindow):
         self, zh: str, en: str, _match_kind: str, context: ManuscriptLookupContext | None
     ) -> None:
         """Prefill TermbaseDialog with an explicitly chosen official zh/en pair."""
-        active = self._manuscript_lookup_context
-        self._manuscript_lookup_context = None
         if context is not None:
-            if active is None or active != context:
+            if self.terms_view.manuscript_context != context:
                 return
+            self.terms_view.clear_manuscript_context()
             if not self.manuscript_view.matches_lookup_context(context):
                 return
             direction = context.direction if context.direction in ("en", "zh") else self.manuscript_view._payload["direction"]
             self.show_page(PAGE_MANUSCRIPT)
             self.manuscript_view.restore_lookup_view_state(context)
         else:
+            self.terms_view.clear_manuscript_context()
             direction = self.manuscript_view._payload["direction"]
             if direction not in ("en", "zh"):
                 direction = "en"
@@ -1130,9 +1121,8 @@ class MainWindow(QMainWindow):
 
     def _on_terms_personal_term_requested(self, source: str, direction: str) -> None:
         """Reuse the existing personal-termbase dialog for a zh/en term miss."""
-        context = self._manuscript_lookup_context
+        context = self.terms_view.manuscript_context
         if context is not None:
-            self._manuscript_lookup_context = None
             self.terms_view.clear_manuscript_context()
             if not self.manuscript_view.matches_lookup_context(context):
                 return

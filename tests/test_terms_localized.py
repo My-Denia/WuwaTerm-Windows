@@ -25,7 +25,8 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QPoint, QRect  # noqa: E402
+from PySide6.QtCore import QPoint, QRect, Qt  # noqa: E402
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
 
 from wuwaterm_client import strings  # noqa: E402
@@ -426,7 +427,7 @@ def test_naming_a_language_switches_endpoints_and_smart_stays_default(qapp) -> N
 
     assert service.requests[-1].url.path == "/v1/terms/localized"
     assert service.requests[-1].url.params["source_lang"] == "ja"
-    assert view.table.horizontalHeaderItem(2).text() == strings.TERMS_COLUMN_JA
+    assert view.table.model().headerData(2, Qt.Orientation.Horizontal) == strings.TERMS_COLUMN_JA
 
 
 def test_a_missing_surface_is_a_dash_and_cannot_be_copied(qapp) -> None:
@@ -441,7 +442,7 @@ def test_a_missing_surface_is_a_dash_and_cannot_be_copied(qapp) -> None:
     _run_search(view)
     view.table.selectRow(0)
 
-    assert view.table.item(0, 3).text() == strings.TERMS_MISSING_SURFACE
+    assert view.table.model().index(0, 3).data() == strings.TERMS_MISSING_SURFACE
     assert view.copy_ko_button.isEnabled() is False
     QApplication.clipboard().clear()
     view._on_cell_double_clicked(0, 3)
@@ -462,7 +463,7 @@ def test_a_known_absent_capability_blocks_without_falling_back(qapp) -> None:
 
     assert service.requests == [], "a ja lookup fell back to another endpoint"
     assert view.empty_card.title_text == strings.TERMS_LOCALIZED_UNAVAILABLE_TITLE
-    assert view.table.rowCount() == 0
+    assert view.table.model().rowCount() == 0
 
 
 def test_the_capability_gate_opens_when_the_dictionary_learns_localized_terms(
@@ -556,8 +557,10 @@ def test_localized_values_follow_zoom_and_detail_weight(qapp, preserve_theme):
     qapp.processEvents()
     table_font = view.table.font()
     assert table_font.pointSizeF() > initial
+    model = view.table.model()
     for column in range(4):
-        assert view.table.item(0, column).font().resolve(table_font).pointSizeF() == table_font.pointSizeF()
+        cell_font = model.index(0, column).data(Qt.ItemDataRole.FontRole) or QFont()
+        assert cell_font.resolve(table_font).pointSizeF() == table_font.pointSizeF()
     for label in (view.detail_ja, view.detail_ko_label, view.detail_ko):
         assert label.font().weight() == view.detail_zh.font().weight()
     view.close()
@@ -664,14 +667,15 @@ def test_candidates_capability_requests_candidates_and_labels_tiers(qapp) -> Non
 
     assert service.requests[-1].url.params["match"] == "candidates"
     assert official == [()], "non-exact candidates entered the official collision index"
-    assert view.table.columnCount() == 6
-    assert view.table.horizontalHeaderItem(5).text() == strings.TERMS_COLUMN_MATCH_KIND
-    assert view.table.item(0, 5).text() == strings.TERMS_MATCH_KIND_PREFIX
-    assert view.table.item(1, 5).text() == strings.TERMS_MATCH_KIND_CONTAINS
+    model = view.table.model()
+    assert model.columnCount() == 6
+    assert model.headerData(5, Qt.Orientation.Horizontal) == strings.TERMS_COLUMN_MATCH_KIND
+    assert model.index(0, 5).data() == strings.TERMS_MATCH_KIND_PREFIX
+    assert model.index(1, 5).data() == strings.TERMS_MATCH_KIND_CONTAINS
     cells = " ".join(
-        view.table.item(row, column).text()
-        for row in range(view.table.rowCount())
-        for column in range(view.table.columnCount())
+        str(model.index(row, column).data())
+        for row in range(model.rowCount())
+        for column in range(model.columnCount())
     )
     assert "prefix" not in cells and "contains" not in cells
     assert view.localized_summary_label.text() == (
@@ -763,7 +767,7 @@ def test_an_older_service_keeps_the_exact_request_without_candidates(qapp) -> No
 
     assert len(service.requests) == 1
     assert "match" not in service.requests[0].url.params
-    assert view.table.rowCount() == 1 and view.table.columnCount() == 5
+    assert view.table.model().rowCount() == 1 and view.table.model().columnCount() == 5
     assert view.localized_summary_label.text() == (
         strings.TERMS_LOCALIZED_SUMMARY_EXACT.format(n=1)
     )
@@ -818,7 +822,7 @@ def test_a_stale_reply_after_language_switch_is_not_rendered_or_a_miss(qapp) -> 
         release.set()
         await asyncio.gather(old_task, return_exceptions=True)
 
-        assert view.table.rowCount() == 0
+        assert view.table.model().rowCount() == 0
         assert view.pending_items == ()
         assert view.localized_summary_host.isHidden() is True
 
@@ -883,7 +887,7 @@ def test_a_new_query_generation_drops_a_slower_older_reply(qapp) -> None:
         release.set()
         await asyncio.gather(old_task, new_task)
 
-        assert view.table.item(0, 0).text() == "新"
+        assert view.table.model().index(0, 0).data() == "新"
         assert view.localized_summary_label.text() == (
             strings.TERMS_LOCALIZED_SUMMARY_CANDIDATES_ONLY.format(query="新", n=1)
         )
@@ -967,6 +971,7 @@ def test_pending_review_dedupes_requeries_copies_and_removes(qapp) -> None:
         assert not view.pending_panel.isHidden()
         assert view.pending_title_label.text() == strings.TERMS_PENDING_REVIEW_TITLE.format(n=1)
         assert view.pending_note_label.text() == strings.TERMS_PENDING_REVIEW_NOTE
+        initial_row0 = view.pending_rows_layout.itemAt(0).widget()
 
         assert view.add_pending_item("zh", "音") is False
         assert view.add_pending_item("ja", "鳴鐘") is True
@@ -974,6 +979,7 @@ def test_pending_review_dedupes_requeries_copies_and_removes(qapp) -> None:
 
         row0 = view.pending_rows_layout.itemAt(0).widget()
         row1 = view.pending_rows_layout.itemAt(1).widget()
+        assert row0 is initial_row0, "adding a pending item rebuilt the existing row"
         texts0 = [button.text() for button in row0.findChildren(QPushButton)]
         texts1 = [button.text() for button in row1.findChildren(QPushButton)]
         assert strings.TERMS_ADD_PERSONAL_TERM in texts0
@@ -1007,6 +1013,7 @@ def test_pending_review_dedupes_requeries_copies_and_removes(qapp) -> None:
         remove_ja.click()
         assert view.pending_items == (("zh", "音"),)
         fresh_row = view.pending_rows_layout.itemAt(0).widget()
+        assert fresh_row is initial_row0, "removing another pending item rebuilt the surviving row"
         remove_zh = next(
             button
             for button in fresh_row.findChildren(QPushButton)
@@ -1171,16 +1178,16 @@ def test_requerying_a_different_pending_word_clears_the_old_lookup_state(qapp) -
             request_id="req-smart",
         )
     )
-    assert view.table.rowCount() == 1
+    assert view.table.model().rowCount() == 1
     view.add_pending_item("zh", "回音")
 
     async def scenario() -> None:
         view._requery_pending("zh", "回音")
-        assert view.table.rowCount() == 0, "the old lookup state survived the requery"
+        assert view.table.model().rowCount() == 0, "the old lookup state survived the requery"
         assert view.detail_zh.text() == "" and view.detail_en.text() == ""
         await asyncio.gather(view._task)
-        assert view.table.rowCount() == 1
-        assert view.table.item(0, 0).text() == "回音之塔"
+        assert view.table.model().rowCount() == 1
+        assert view.table.model().index(0, 0).data() == "回音之塔"
         assert view.localized_summary_label.text() == (
             strings.TERMS_LOCALIZED_SUMMARY_CANDIDATES_ONLY.format(query="回音", n=1)
         )
@@ -1398,19 +1405,22 @@ def test_manuscript_lookup_return_callback_invalidates_on_cancel_error_and_doc_s
         window.manuscript_view.source_edit.setTextCursor(c)
 
         # 1. Explicit cancel/return restores manuscript page and writes nothing.
+        assert not hasattr(window, "_manuscript_lookup_context")
         assert window.manuscript_view.lookup_selection_in_terms(side="source", source_lang="zh") is True
         assert window.stack.currentIndex() == PAGE_TERMS
+        cancelled_ctx = window.terms_view.manuscript_context
         window.terms_view.return_to_manuscript_button.click()
         assert window.stack.currentIndex() == PAGE_MANUSCRIPT
         assert window.terms_view.manuscript_context is None
-        assert window._manuscript_lookup_context is None
+        window.terms_view.candidate_pair_selected.emit("今州", "Jinzhou", "exact", cancelled_ctx)
         assert calls == []
 
         # 2. Lookup error auto-invalidates return context without writing.
         assert window.manuscript_view.lookup_selection_in_terms(side="source", source_lang="zh") is True
+        errored_ctx = window.terms_view.manuscript_context
         window.terms_view._render_error(ClientError(ERROR_UNKNOWN))
         assert window.terms_view.manuscript_context is None
-        assert window._manuscript_lookup_context is None
+        window.terms_view.candidate_pair_selected.emit("今州", "Jinzhou", "exact", errored_ctx)
         assert calls == []
 
         # 3. Switching to another document invalidates the old lookup context and blocks stale callbacks.
@@ -1427,7 +1437,6 @@ def test_manuscript_lookup_return_callback_invalidates_on_cancel_error_and_doc_s
         p2.update(source="另一份稿件。", target="Another draft.", direction="en")
         window.manuscript_view._replace_document(p2, None)
         assert window.terms_view.manuscript_context is None
-        assert window._manuscript_lookup_context is None
 
         # Even if a stale candidate callback arrives later with stale_ctx, it is ignored.
         window.terms_view.candidate_pair_selected.emit("今州", "Jinzhou", "exact", stale_ctx)
@@ -1554,7 +1563,7 @@ def test_manuscript_lookup_supersedes_in_flight_request_clears_stale_candidates_
                 request_id="req-prior",
             )
         )
-        assert view.table.rowCount() == 1
+        assert view.table.model().rowCount() == 1
         assert view.adopt_pair_button.isEnabled()
 
         ctx1 = ManuscriptLookupContext(
@@ -1573,7 +1582,7 @@ def test_manuscript_lookup_supersedes_in_flight_request_clears_stale_candidates_
         await asyncio.sleep(0)
         assert started_queries == ["旧词"]
         # Loading immediately clears stale rows and disables adopt button.
-        assert view.table.rowCount() == 0
+        assert view.table.model().rowCount() == 0
         assert not view.adopt_pair_button.isEnabled()
 
         # Switch selection while first lookup is still in flight -> cancels first and starts second.
@@ -1594,13 +1603,13 @@ def test_manuscript_lookup_supersedes_in_flight_request_clears_stale_candidates_
         assert started_queries == ["旧词", "新词"]
         # Even after old task finishes with a late reply, it must be dropped and never paint or clear ctx2.
         await asyncio.gather(task1, return_exceptions=True)
-        assert view.table.rowCount() == 0
+        assert view.table.model().rowCount() == 0
         assert view.manuscript_context == ctx2
 
         # Finish second lookup -> renders new candidate cleanly for ctx2.
         gate_second.set()
         await task2
-        assert view.table.rowCount() == 1
+        assert view.table.model().rowCount() == 1
         assert view.detail_zh.text() == "新官方词"
         assert view.adopt_pair_button.isEnabled()
         assert view.manuscript_context == ctx2
@@ -1631,3 +1640,120 @@ def test_manuscript_lookup_supersedes_in_flight_request_clears_stale_candidates_
         assert view.manuscript_context is None
 
     asyncio.run(scenario())
+
+
+def test_category_filter_uses_proxy_without_resetting_source_and_routes_actions(qapp) -> None:
+    from wuwaterm_client.ui.terms_view import ManuscriptLookupContext
+
+    view, _service = _view(_ok)
+    view.set_capabilities(
+        frozenset({CAPABILITY_LOCALIZED_TERMS, CAPABILITY_LOCALIZED_TERMS_CANDIDATES})
+    )
+    _select_mode(view, "zh")
+    ctx = ManuscriptLookupContext(
+        document_token=7,
+        document_path=None,
+        document_revision=3,
+        document_title="稿件",
+        direction="en",
+        side="source",
+        query="今",
+        source_lang="zh",
+    )
+    view.begin_manuscript_lookup(ctx, auto_search=False)
+    view._render_localized_result(
+        LocalizedTermCandidatesResult(
+            query="今",
+            source_lang="zh",
+            matches=(
+                LocalizedTermCandidateMatch(
+                    zh="今汐", en="Jinhsi", ja="今汐", ko="금석", category="resonator", match_kind="exact"
+                ),
+                LocalizedTermCandidateMatch(
+                    zh="今州", en="Jinzhou", ja="今州", ko="금주", category="location", match_kind="prefix"
+                ),
+            ),
+            request_id="req-filter",
+        )
+    )
+
+    resets: list[int] = []
+    view._results_model.modelReset.connect(lambda: resets.append(1))
+
+    loc_idx = view.category_filter.findData("location")
+    assert loc_idx > 0
+    view.category_filter.setCurrentIndex(loc_idx)
+    assert resets == [], "category filtering must not reset the source model"
+    assert view.table.model().rowCount() == 1
+    assert view.table.model().index(0, 0).data() == "今州"
+    assert view.detail_zh.text() == "今州" and view.detail_en.text() == "Jinzhou"
+
+    QApplication.clipboard().clear()
+    view._on_cell_double_clicked(0, 3)
+    assert QApplication.clipboard().text() == "금주"
+
+    QApplication.clipboard().clear()
+    view.copy_ja_button.click()
+    assert QApplication.clipboard().text() == "今州"
+
+    adopted: list[tuple[str, str, str, object]] = []
+    view.candidate_pair_selected.connect(lambda zh, en, kind, c: adopted.append((zh, en, kind, c)))
+    view.adopt_pair_button.click()
+    assert adopted == [("今州", "Jinzhou", "prefix", ctx)]
+    assert view.manuscript_context is None
+
+
+def test_switching_between_smart_and_localized_modes_clears_rows_in_same_reset(qapp) -> None:
+    from wuwaterm_client.api import TermMatch, TermsResult
+
+    view, _service = _view(_ok)
+    view.show()
+    try:
+        view._render_result(
+            TermsResult(
+                query="今汐",
+                matches=(TermMatch(zh="今汐", en="Jinhsi", category="resonator", score=100.0, reason="exact"),),
+                request_id="req-smart",
+            )
+        )
+        qapp.processEvents()
+        assert view.table.model().rowCount() == 1
+
+        observed_on_reset: list[tuple[int, int, list[object]]] = []
+
+        def read_all_cells() -> None:
+            model = view.table.model()
+            cells = [
+                model.index(r, c).data()
+                for r in range(model.rowCount())
+                for c in range(model.columnCount())
+            ]
+            observed_on_reset.append((model.rowCount(), model.columnCount(), cells))
+
+        view._results_model.modelReset.connect(read_all_cells)
+
+        _select_mode(view, "ja")
+        qapp.processEvents()
+        assert observed_on_reset == [(0, 5, [])]
+        assert view.table.model().rowCount() == 0
+        assert view.table.model().headerData(2, Qt.Orientation.Horizontal) == strings.TERMS_COLUMN_JA
+
+        observed_on_reset.clear()
+        view._render_localized_result(
+            LocalizedTermsResult(
+                query="今汐",
+                source_lang="ja",
+                matches=(LocalizedTermMatch("今汐", "Jinhsi", "今汐", "금석", "resonator"),),
+                request_id="req-ja",
+            )
+        )
+        qapp.processEvents()
+        observed_on_reset.clear()
+
+        _select_mode(view, None)
+        qapp.processEvents()
+        assert observed_on_reset == [(0, 5, [])]
+        assert view.table.model().rowCount() == 0
+        assert view.table.model().headerData(3, Qt.Orientation.Horizontal) == strings.TERMS_COLUMN_SCORE
+    finally:
+        view.close()
