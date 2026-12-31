@@ -6,8 +6,7 @@ confirmed origins enter, distinct candidates coexist, ranking names the right
 kind, a changed number or revision is never certified, and an exported file is
 either accepted whole or refused whole.
 
-Pure Python: no Qt, no HTTP, no network. The manager dialog is compiled in the
-same change but not imported here.
+Exercises the pinned native extension and SQLite without Qt or HTTP.
 """
 from __future__ import annotations
 
@@ -1062,13 +1061,7 @@ def test_few_shot_references_respect_direction_and_wire_caps(store):
     assert store.select_tm_few_shot_references("完全无关的内容啊", "en") == ()
 
 
-def test_few_shot_cache_invalidates_on_own_and_other_connection_writes(tmp_path):
-    """WAL writes must not leave a stale few-shot index behind.
-
-    The cache is keyed by the instance write version plus main/-wal stats:
-    a write through this instance, through a second instance keeping a read
-    connection open, and a clear must all take effect on the next selection.
-    """
+def test_few_shot_reads_own_and_other_connection_writes(tmp_path):
     path = tmp_path / "tm.sqlite3"
     store = tm.TranslationMemory(path, clock=lambda: STAMP)
     store.add("打开宝箱获得奖励", "Open the chest to claim the reward", "en")
@@ -1131,3 +1124,55 @@ def test_legacy_multi_paragraph_entries_match_per_paragraph_without_mutating_db(
     hits = store.lookup_segment("第二段。", "en", prev_source="第一段。", next_source="第三段。")
     assert hits[0].entry.target_text == "Para 2 fresh."
     assert len(store) == 4
+
+
+def test_confirm_never_combines_a_new_game_with_an_old_revision(store):
+    store.add("甲", "A", "en", terms_db_revision="r1", game_version="1")
+    kept = store.add("甲", "A", "en", game_version=None)
+    assert (kept.terms_db_revision, kept.game_version) == ("r1", "1")
+    changed = store.add("甲", "A", "en", game_version="2")
+    assert (changed.terms_db_revision, changed.game_version) == (None, "2")
+    (hit,) = store.lookup_segment("甲", "en", current_terms_db_revision="r1", current_game_version="2")
+    assert hit.freshness == tm.TM_FRESHNESS_UNKNOWN
+
+
+def test_native_batch_boundary_keeps_neighbours_and_positions(store):
+    store.add("甲", "A", "en", prev_source="乙", terms_db_revision="r")
+    texts = ["乙"] * 10_000 + ["甲"]
+    classified = store.classify_segments_for_tm(texts, "en", current_terms_db_revision="r")
+    assert len(classified) == len(texts)
+    assert classified[-2].match is None
+    assert classified[-1].status == tm.TM_STATUS_CONTEXT_EXACT_FRESH
+    examples = store.few_shot_batch(texts, "en", "r", None)
+    assert len(examples) == len(texts)
+    assert examples[-2:] == [[], [{"source": "甲", "target": "A", "match_kind": "normalized"}]]
+
+
+def test_legacy_virtual_rows_can_exceed_the_file_limit(store):
+    # Each old record fits in 2,000 scalars, but their derived lines exceed
+    # the kernel's 10,000-entry request cap. The exact hit is in the last batch.
+    entries = [
+        _entry(i, source_text="\n".join(str(n) for n in range(i, i + 250)),
+               target_text="\n".join(["number"] * 250))
+        for i in range(0, 10_250, 250)
+    ]
+    store.import_tm_json_bytes(_bytes(_file(entries)))
+    hits = store.lookup_segment("0", "en", limit=1)
+    assert [hit.entry.source_text for hit in hits] == ["0"]
+    assert len(store) == len(entries)
+
+
+def test_missing_tm_dispatch_rejects_the_native_build(monkeypatch):
+    from wuwaterm_client import segmentation
+
+    monkeypatch.delattr(tm._kernel, "tm_dispatch")
+    with pytest.raises(RuntimeError, match="tm_dispatch"):
+        segmentation.verify_native_kernel()
+
+
+def test_unusable_neighbour_does_not_drop_other_matches_or_certify_a_boundary(store):
+    store.add("乙", "B", "en", next_source="丙", terms_db_revision="r")
+    results = tm.classify_manuscript(store, ["\x01", "乙", "丙"], "en", "r", None)
+    assert results[0] is None
+    assert results[1].status == tm.TM_STATUS_EXACT_FRESH
+    assert results[2].status == tm.TM_STATUS_UNMATCHED

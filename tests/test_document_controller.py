@@ -456,7 +456,6 @@ def test_cancelling_a_document_review_keeps_the_draft_and_says_cancelled() -> No
 
 async def long_run(client: FakeClient, payload: dict) -> tuple[dc.DocumentRunController, FakeClient, StubHost]:
     controller, client, host = make(client, payload)
-    initial = controller.edits.document_revision
     controller.reviews.start_review()
     await settle(controller)
     return controller, client, host
@@ -2703,6 +2702,34 @@ def test_inserted_paragraph_is_the_only_request_and_lands_between_its_neighbors(
         assert controller.edits.payload["target"] == expected
 
     asyncio.run(scenario())
+
+
+def test_pending_personal_examples_batch_unique_text_and_keep_each_span(tmp_path, monkeypatch):
+    source = "甲\n\n乙\n\n甲"
+    controller, _, _ = make(payload=document_draft(source, ""))
+    runner = controller.translator
+    run = translation_runner.Translation(runner.translate_generation, source, "en", "")
+    doc = translation_runner.DocumentText(source)
+    body = {"source": source, "done": []}
+    memory = tm.TranslationMemory(tmp_path / "tm.sqlite3")
+    memory.add("甲", "A", "en")
+    memory.add("乙", "B", "en")
+    batches = []
+    select = memory.few_shot_batch
+
+    def record(texts, *args):
+        batches.append(texts)
+        return select(texts, *args)
+
+    monkeypatch.setattr(memory, "few_shot_batch", record)
+    runner._personal_references(run, doc, body, [], memory, (None, None))
+    assert batches == [["甲", "乙"]]
+    assert [(e["start"], e["end"], e["target"]) for e in body["examples"]] == [
+        (0, 1, "A"), (3, 4, "B"), (6, 7, "A"),
+    ]
+    memory.clear()
+    runner._personal_references(run, doc, body, [], memory, (None, None))
+    assert body["examples"] == []
 
 
 def test_restored_history_respects_current_personal_reference_consent(monkeypatch):
