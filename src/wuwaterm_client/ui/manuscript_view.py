@@ -1223,6 +1223,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if callable(self._on_open_settings)
             else ()
         )
+        self.llm_hint_banner.setProperty("translationError", False)
         self.llm_hint_banner.show_message(
             message or strings.DIRECT_LLM_MISSING_KEY_BANNER,
             "warn",
@@ -1230,8 +1231,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         )
 
     def clear_llm_hint_banner(self) -> None:
-        if hasattr(self, "llm_hint_banner") and self.llm_hint_banner.is_showing():
-            self.llm_hint_banner.clear()
+        if hasattr(self, "llm_hint_banner"):
+            self.llm_hint_banner.setProperty("translationError", False)
+            if self.llm_hint_banner.is_showing():
+                self.llm_hint_banner.clear()
 
     def status_summary(self) -> dict:
         """What the status bar shows about the open manuscript."""
@@ -3216,10 +3219,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _resolve_direction(self) -> None:
         # Resolve once per new draft, before the runner selects direction-specific
-        # memory and glossary entries. Match Core's NFKC and 4:1 Latin/CJK rule.
+        # memory and glossary entries. Count Han ranges separately to exclude Hangul.
         if self.direction_combo.currentData() == "auto" and self._payload["source"].strip():
             text = unicodedata.normalize("NFKC", self._payload["source"])
-            cjk = len(re.findall(r"[㐀-䶿一-﫿\U00020000-\U0002ebef]", text))
+            cjk = len(re.findall(
+                r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002ebef]", text
+            ))
             direction = "zh" if not cjk or len(re.findall("[a-zA-Z]", text)) > 4 * cjk else "en"
             self.direction_combo.setCurrentIndex(self.direction_combo.findData(direction))
 
@@ -3359,7 +3364,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _clear_translation_error(self) -> None:
         if self.llm_hint_banner.property("translationError"):
             self.clear_llm_hint_banner()
-            self.llm_hint_banner.setProperty("translationError", False)
 
     def show_translation_error(self, exc: ClientError) -> None:
         presentation = error_presentation.presentation_for(exc.code)
@@ -3376,6 +3380,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _show_dictionary_hint(self) -> None:
         hint, action = self._dictionary_hint()
+        self.llm_hint_banner.setProperty("translationError", False)
         if self.llm_hint_banner.message_text != hint:
             self.llm_hint_banner.show_message(
                 hint, SEVERITY_INFO, actions=((action, self.connect_requested.emit),) if action else (),
