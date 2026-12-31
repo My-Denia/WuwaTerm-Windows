@@ -200,6 +200,7 @@ def test_edit_after_choice_conflict_preserves_the_unresolved_notice(qapp, tmp_pa
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_args: (str(path), ""))
     view = ManuscriptView(ApiClient(None))
     view.open_document()
+    assert view.inspector_scroll.isVisibleTo(view)
     cursor = view.source_edit.textCursor()
     cursor.setPosition(len(source))
     cursor.setPosition(len(value["source"]), QTextCursor.MoveMode.KeepAnchor)
