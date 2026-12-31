@@ -773,3 +773,5 @@ gh release edit vX.Y.Z --repo My-Denia/WuwaTerm-Windows --draft=false --prerelea
 ```bash
 gh release view vX.Y.Z --repo My-Denia/WuwaTerm-Windows --json isDraft,targetCommitish,assets --jq '{isDraft, targetCommitish, assets: (.assets | length)}'
 ```
+
+源码提取自 [WuwaTerm 固定提交的 client 目录](https://github.com/My-Denia/WuwaTerm/tree/cc5743df0e807c42e4b669564fd8b4d0a465b79c/client)，逐文件来源见 [provenance/client-source.json](provenance/client-source.json)。本项目采用 MIT 许可；图标许可及来源见 [图标目录](src/wuwaterm_client/resources/icons/)。

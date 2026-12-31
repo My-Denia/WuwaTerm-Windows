@@ -830,7 +830,7 @@ class TranslationMemory:
             known = {sql.strip().replace(" IF NOT EXISTS", "") for sql in (
                 _SCHEMA_TABLE, _ENTRIES_TABLE, _CANDIDATE_INDEX, _NORM_INDEX, _MASK_INDEX,
             )}
-            if all(sql in known for _, _, sql in objects) and (
+            if all(isinstance(sql, str) and sql.strip() in known for _, _, sql in objects) and (
                 "tm_entries" not in tables or not connection.execute("SELECT 1 FROM tm_entries LIMIT 1").fetchone()
             ):
                 return False

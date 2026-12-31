@@ -858,6 +858,9 @@ def test_first_write_is_atomic_and_recovers_only_empty_legacy_tables(store, monk
         assert not connection.execute("SELECT name FROM sqlite_master").fetchall()
         connection.execute(tm._SCHEMA_TABLE)
         connection.execute(tm._ENTRIES_TABLE)
+        connection.execute(tm._CANDIDATE_INDEX)
+        connection.execute(tm._NORM_INDEX)
+        connection.execute(tm._MASK_INDEX)
         recovered = tm.TranslationMemory(store.path)
         assert recovered.usable
         recovered.add("a", "b", "en")
