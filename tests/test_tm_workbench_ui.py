@@ -1050,7 +1050,7 @@ def test_provenance_unknown_shows_badge_and_never_enters_trusted_fill(qapp, memo
         view.close()
 
 
-def test_reconfirming_with_source_commit_only_preserves_existing_game_version_and_report_overrides_basis(
+def test_reconfirming_with_a_new_live_revision_overrides_basis_and_clears_old_game_version(
     qapp, memory
 ) -> None:
     source, target, alignments = two_segments()
@@ -1074,7 +1074,10 @@ def test_reconfirming_with_source_commit_only_preserves_existing_game_version_an
         view.tm_panel.confirm_button.click()
         (entry,) = memory.entries()
         assert entry.terms_db_revision == OTHER_REVISION
-        assert entry.game_version == "3.7.0"
+        assert entry.game_version is None
+        (match,) = memory.lookup_segment("First line.", "en", next_source="Second line.",
+                                         current_terms_db_revision=OTHER_REVISION)
+        assert match.freshness == tm.TM_FRESHNESS_VERIFIED
     finally:
         view.close()
 

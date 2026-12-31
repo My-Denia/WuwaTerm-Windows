@@ -339,8 +339,7 @@ class ReviewCoordinator:
             finally:
                 if self.repair_preview_task is asyncio.current_task():
                     self.repair_preview_task = None
-                    self.host.refresh_semantic()
-                    self.host.update_controls()
+                    self.host.refresh_semantic(update_controls=True)
 
         self.repair_preview_task = asyncio.ensure_future(run())
         return self.repair_preview_task
@@ -913,9 +912,8 @@ class ReviewCoordinator:
         elif task.exception() is not None:
             self.semantic_state = "error"
             self.semantic_detail = strings.ERROR_MSG_UNKNOWN
-        self.host.refresh_semantic()
+        self.host.refresh_semantic(update_controls=True)
         self.host.refresh_segments_if_shown()
-        self.host.update_controls()
 
     def next_review(self, skip: set[int]) -> sr.NextReview | None:
         pairs = self._edits.current_pairs()
@@ -1121,9 +1119,6 @@ class ReviewCoordinator:
             current = locations().get(original)
             if current is None:
                 continue
-            target_pair = self._edits.current_pairs()[current]
-            if report is not None:
-                self.store_semantic(target_pair, report)
             if error is not None:
                 code = error if isinstance(error, str) else error.code
                 if code == ERROR_CANCELLED:
@@ -1152,13 +1147,15 @@ class ReviewCoordinator:
                         )
                     return
                 self.host.refresh_semantic()
-                self.host.refresh_segments_if_shown()
+                self.host.refresh_segments_if_shown(current)
                 continue
             if report is not None and report["status"] != "complete":
                 self.session.failures[current] = "not_reviewed"
-                continue
-            self.host.refresh_segments_if_shown()
-            failure_streak = (None, 0)
+            else:
+                if report is not None:
+                    self.store_semantic(self._edits.current_pairs()[current], report)
+                failure_streak = (None, 0)
+            self.host.refresh_segments_if_shown(current)
         if generation == self.semantic_generation:
             self.semantic_state = "done"
             self.rebuild_plan()
@@ -1204,9 +1201,7 @@ class ReviewCoordinator:
         self._edits.saved_payload = None
         self._edits.document_revision += 1
         self.session.failures.pop(pair.index, None)
-        self.host.refresh_semantic()
-        self.host.refresh_segments_if_shown()
-        self.host.update_controls()
+        self.host.refresh_semantic(update_controls=True)
 
     def file_payload(self, segment_cursor: int | None = None) -> dict[str, Any]:
         """One projection for save, recovery and compatible copies, including a run still in progress."""

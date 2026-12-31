@@ -186,8 +186,19 @@ class LosslessEditor(QPlainTextEdit):
         self.verticalScrollBar().setValue(state["vertical"])
         self.horizontalScrollBar().setValue(state["horizontal"])
 
-    def can_display(self, raw: str) -> bool:
+    def _simple_splice(self, start: int, end: int, inserted: str) -> bool:
+        # Keep Qt's full verification for composition, rewritten characters
+        # and breaks that may fold across either boundary.
+        around = self._raw[max(0, start - 1):end + 1]
+        return (not self._ime_active and "\r" not in around and "\n" not in around
+                and "\r" not in inserted and "\n" not in inserted
+                and _FAST_SAFE_CHARS.fullmatch(around) is not None
+                and _FAST_SAFE_CHARS.fullmatch(inserted) is not None)
+
+    def can_display(self, raw: str, *, splice: tuple[int, int, str] | None = None) -> bool:
         """Check whether Qt represents ``raw`` losslessly without building a widget."""
+        if splice and self._simple_splice(*splice):
+            return True
         if not raw or _FAST_SAFE_CHARS.match(raw) is not None:
             return True
         shown = _display(raw)
@@ -210,7 +221,7 @@ class LosslessEditor(QPlainTextEdit):
         # temporarily removed for input-method composition.
         if keep_view and raw == self._raw:
             return
-        shown = _display(raw)
+        local = False
         self._setting = True
         try:
             mapped = change = None
@@ -227,14 +238,20 @@ class LosslessEditor(QPlainTextEdit):
                 a, b = changes[0][0], changes[-1][1]
                 cursor.setPosition(self.position_of_raw_offset(a))
                 cursor.setPosition(self.position_of_raw_offset(b), QTextCursor.MoveMode.KeepAnchor)
-                cursor.insertText(_display(raw[a:b + len(raw) - len(self._raw)]))
-            elif keep_view:
-                change = self._replace_changed(shown, raw)
-            # Qt drops a U+FEFF that starts an inserted piece.
-            if not keep_view or self.toPlainText() != shown:
-                super().setPlainText(raw)
-                if self.toPlainText() != shown:
-                    raise ValueError("text cannot be represented by Qt")
+                inserted = raw[a:b + len(raw) - len(self._raw)]
+                local = len(changes) == 1 and self._simple_splice(a, b, inserted)
+                cursor.insertText(_display(inserted))
+                if local:
+                    change = changes[0]
+            if not local:
+                shown = _display(raw)
+                if keep_view and mapped is None:
+                    change = self._replace_changed(shown, raw)
+                # Qt drops a U+FEFF that starts an inserted piece.
+                if not keep_view or self.toPlainText() != shown:
+                    super().setPlainText(raw)
+                    if self.toPlainText() != shown:
+                        raise ValueError("text cannot be represented by Qt")
             if change is None:
                 self._raw = raw
                 self._points = list(_jumps(raw))
