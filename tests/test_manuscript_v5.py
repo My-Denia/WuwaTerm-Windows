@@ -435,6 +435,7 @@ def test_structure_results_are_never_part_of_a_written_manuscript() -> None:
     structure findings: the writer has nowhere to put them."""
     payload, pairs = _long_payload([[AMB], [AMB], [AMB]], ambiguous=True)
     before = manuscript.serialize_workfile(payload)
+    payload["translation_state"] = json.loads(before)["translation_state"]
     state = structure.State()
     items = structure.items(pairs, payload["source"], payload["target"])
     batches, skipped = structure.batches((i.segment_id, i.source, i.target) for i in items)

@@ -9,6 +9,7 @@ track lists ambiguous one-character names (``ambiguous-mention-v1``) apart.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 from unittest.mock import patch
@@ -22,7 +23,7 @@ from test_manuscript_semantic import issue, semantic_report, visible_issues
 from wuwaterm_client import markdown_report as mdr
 from wuwaterm_client import segmentation, strings, theme
 from wuwaterm_client.api import ApiClient
-from wuwaterm_client.manuscript import empty_workfile, serialize_workfile
+from wuwaterm_client.manuscript import empty_workfile
 from wuwaterm_client.ui import review_states
 from wuwaterm_client.ui.manuscript_view import TRACK_SEMANTIC, ManuscriptView
 
@@ -138,7 +139,7 @@ def test_layer_one_runs_when_pressed_locates_and_is_never_written(qapp, tmp_path
         view._path = path
         assert view.save_document()
         before = path.read_text(encoding="utf-8")
-        in_memory = serialize_workfile(view._payload)
+        in_memory = copy.deepcopy(view._payload)
         report_before = view.report_markdown()
         view.l1_run_button.click()
         await settle(view)
@@ -154,7 +155,7 @@ def test_layer_one_runs_when_pressed_locates_and_is_never_written(qapp, tmp_path
         # Never written: not dirty, nothing to undo, the same export, the same bytes on save.
         assert not view.document_dirty and not view._controller.edits.can_undo()
         assert view.report_markdown() == report_before
-        assert serialize_workfile(view._payload) == in_memory
+        assert view._payload == in_memory
         assert view.save_document()
         assert path.read_text(encoding="utf-8") == before
         # An edit of the segment drops its result at once, and it stays gone.

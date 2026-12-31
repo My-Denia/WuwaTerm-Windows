@@ -8,8 +8,9 @@ Segment results are reused only when their hashes, inputs and live basis
 match. v4 raised the review limits, v5 added review features, v6 added
 structured imports and paragraph protection, and v7 added entity profiles.
 The writer always emits v8. The workbench supplies the native translation
-state. The portable container preserves it without interpreting it, so
-even an unreadable state cannot prevent recovery of the two texts.
+state. A bare payload uses the same native migration as opening an old
+file. Supplied state passes through unchanged, so even an unreadable
+snapshot cannot prevent recovery of the two texts.
 
 Layer 1 structure checks (Core ``POST /v1/structure-checks``, ADR 0022) never
 reach this module: a manuscript of any version holds no structure finding, and
@@ -1484,10 +1485,18 @@ def _encode_v8_workfile(payload: Mapping[str, Any], *, isolate: bool = True) -> 
         while True:
             content = json.dumps(written, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
             size = len(content.encode("utf-8"))
-            if size <= MAX_V3_BYTES or not snapshots:
+            if size > MAX_V3_BYTES and snapshots:
+                snapshots.pop(0)
+                continue
+            validated, from_memory = _validate_written_workfile(written, content, size)
+            if written["translation_state"] is not None:
                 break
-            snapshots.pop(0)
-        validated, from_memory = _validate_written_workfile(written, content, size)
+            # Migrate only validated legacy fields, including normalized offsets.
+            # Keep reads and writes of existing snapshots independent of the kernel.
+            from .document.edit_store import ownership_of
+            from .document.state import encode
+
+            written["translation_state"] = encode(ownership_of(validated), draft=False)
         return content, _isolate_written_workfile(validated) if isolate and from_memory else validated
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
         if isinstance(exc, WorkfileError):

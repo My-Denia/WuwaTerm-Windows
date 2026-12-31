@@ -20,6 +20,7 @@ from test_document_controller import BASIS, CANDIDATE, TERM, FakeClient, StubHos
 from wuwaterm_client import document_controller as dc, structure
 from wuwaterm_client import segment_records as sr
 from wuwaterm_client import strings
+from wuwaterm_client.document.state import file_fields
 from wuwaterm_client.errors import ERROR_INVALID_REQUEST, ClientError
 from wuwaterm_client.segmentation import GAP_SEGMENTATION_VERSION
 from wuwaterm_client.manuscript import (
@@ -117,7 +118,12 @@ def test_structure_results_follow_the_text_and_never_reach_the_manuscript() -> N
         payload = {**empty_workfile(), **manuscript()}
         payload["target"] = "\n\n".join(f"Paragraph {chr(65 + i)} ".ljust(400, "x") for i in range(3))
         controller, client, host = make(client, payload)
-        before_bytes = serialize_workfile(controller.edits.payload)
+
+        def file_bytes():
+            fields = file_fields(controller.edits.ownership, draft=False)
+            return serialize_workfile({**controller.edits.payload, **fields})
+
+        before_bytes = file_bytes()
         before_payload = copy.deepcopy(controller.edits.payload)
         revision = controller.edits.document_revision
         assert controller.reviews.start_structure_check()
@@ -128,7 +134,7 @@ def test_structure_results_follow_the_text_and_never_reach_the_manuscript() -> N
         assert [v.flagged for v in views] == [True, True, True]
         # Nothing of it is in the manuscript, the undo history or the written bytes.
         assert controller.edits.payload == before_payload
-        assert serialize_workfile(controller.edits.payload) == before_bytes
+        assert file_bytes() == before_bytes
         assert not controller.edits.can_undo() and controller.edits.document_revision == revision
         # Editing the second paragraph drops its result at once; the others stay.
         source = controller.edits.payload["source"]

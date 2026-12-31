@@ -63,7 +63,9 @@ def test_save_load_and_clear_round_trip(tmp_path: Path) -> None:
     assert loaded.status == "valid"
     assert loaded.source_path == "/tmp/example.json"
     assert loaded.saved_at is not None
-    assert loaded.payload == manuscript.parse_workfile(manuscript.serialize_workfile(payload))
+    assert loaded.payload == json.loads(raw["workfile_json"])
+    assert loaded.payload["translation_state"]["version"] == 3
+    assert loaded.payload["alignments"] == payload["alignments"]
 
     recovery.clear_recovery(path)
     recovery.clear_recovery(path)  # idempotent

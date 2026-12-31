@@ -1,6 +1,6 @@
 """Manuscript v3 (public Web contracts/manuscript-v3/SPEC.md) in the client's reader and writer.
 
-Pure: needs only pytest and the pinned Web checkout, no PySide6 or keyring.
+Uses the native kernel and pinned Web fixtures without PySide6 or keyring.
 """
 
 from __future__ import annotations
@@ -72,7 +72,8 @@ def test_every_valid_case_upgrades_with_canonical_segment_order(contract_source)
             continue
         # The key order of the input must not leak into a v3 file.
         shuffled = dict(reversed(list({
-            **parsed, "segments": _reversed_keys(parsed["segments"]),
+            **parsed, "translation_state": json.loads(upgraded)["translation_state"],
+            "segments": _reversed_keys(parsed["segments"]),
             "segment_choice_history": _reversed_keys(parsed["segment_choice_history"]),
             "progress": _reversed_keys(parsed["progress"])}.items())))
         assert manuscript.serialize_workfile(shuffled) == upgraded, f"{case['file']} (reversed key order)"
@@ -178,6 +179,7 @@ def test_only_the_oldest_semantic_history_is_dropped_and_only_over_44_mib(contra
     both = manuscript.serialize_workfile(payload)
     assert [s["direction"] for s in json.loads(both)["semantic_history"]] == [older["direction"], snapshot["direction"]]
 
+    payload["translation_state"] = json.loads(both)["translation_state"]
     only_newest = manuscript.serialize_workfile({**payload, "semantic_history": [snapshot]})
     monkeypatch.setattr(manuscript, "MAX_V3_BYTES", len(both.encode("utf-8")) - 1)
     assert manuscript.serialize_workfile(payload) == only_newest
@@ -220,7 +222,7 @@ def test_segment_records_survive_save_and_load_unchanged(contract_source, tmp_pa
         assert original["segments"] or original["segment_choice_history"], name
         path = tmp_path / name
         manuscript.save_workfile(path, original)
-        assert path.read_bytes() == assert_upgrade(original, original).encode(), name
         loaded = manuscript.load_workfile(path)
+        assert path.read_bytes() == assert_upgrade(loaded, original).encode(), name
         assert loaded["segments"] == original["segments"] and loaded["progress"] == original["progress"], name
     assert sorted(p.name for p in tmp_path.iterdir()) == sorted(names)
