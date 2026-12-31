@@ -101,10 +101,10 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         label = TRANSLATION_KIND_LABELS.get(kind, kind)
         if miss:
             label = strings.MODEL_MISS_BADGE if kind == "llm" else strings.DICTIONARY_MISS_BADGE
-        button = self._view.translation_receipt
+        button = self._view.copy_request_button
         self._view.kind_badge.set_kind(kind, label)
         self._view.kind_badge.show()
-        self._view._single_request_id = request_id
+        button.setProperty("requestId", request_id)
         button.setToolTip(strings.REQUEST_ID_LABEL.format(request_id=request_id))
         button.setVisible(bool(request_id))
 

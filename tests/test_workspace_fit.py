@@ -315,7 +315,7 @@ def test_real_windows_keep_actions_and_editors_reachable_at_client_budget(
         assert all(action.isEnabled() for action in file_actions)
         for control in (
             main.manuscript_view.new_button, main.manuscript_view.open_button,
-            main.manuscript_view.save_button, main.manuscript_view.save_as_button,
+            main.manuscript_view.save_button,
             main.manuscript_view.source_edit.viewport(),
             main.manuscript_view.target_edit.viewport(),
         ):

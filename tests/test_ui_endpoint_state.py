@@ -517,7 +517,7 @@ def test_setup_card_is_visible_on_online_pages_only_until_paired_or_dismissed(
         assert window.setup_card.isVisibleTo(window) is False
         assert window.manuscript_view.inspector.isHidden()
         window.manuscript_view.inspector_button.click()
-        assert window.manuscript_view.inspector_connect_button.isVisibleTo(window.manuscript_view) is True
+        assert window.manuscript_view.terms_page.inspector_connect_button.isVisibleTo(window.manuscript_view) is True
 
         # Online pages surface the non-blocking setup card with both actions.
         for page in (
@@ -551,7 +551,7 @@ def test_setup_card_is_visible_on_online_pages_only_until_paired_or_dismissed(
         window._on_credential_changed(has_credential=True)
         assert window.setup_card.isVisibleTo(window) is False
         assert window.endpoint_button.text() == strings.WORKBENCH_ENDPOINT_CONFIGURED
-        assert window.manuscript_view.inspector_connect_button.isVisibleTo(window.manuscript_view) is False
+        assert window.manuscript_view.terms_page.inspector_connect_button.isVisibleTo(window.manuscript_view) is False
     finally:
         window.close()
 

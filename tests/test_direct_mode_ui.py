@@ -2032,7 +2032,7 @@ def test_status_refresh_is_not_offered_while_the_core_is_down(qapp, tmp_path, ma
         view._refresh_my_terms()
         assert window.api_client.core_down
         view.retry_official_collision_check()
-        await view._collision_reconnect
+        await view.provenance._collision_reconnect
         assert not window.api_client.core_down
         assert status.refresh_button.isEnabled()
 

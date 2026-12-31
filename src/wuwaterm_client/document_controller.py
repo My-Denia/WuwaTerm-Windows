@@ -118,7 +118,7 @@ class DocumentRunController:
     ) -> None:
         self.api_client = api_client
         self.host = host
-        self.provenance = DictionaryProvenanceService()
+        self.provenance = DictionaryProvenanceService(get_client=lambda: self.api_client)
         self.session = sessions.Session()
         self.edits = DocumentEditStore(
             self.session,

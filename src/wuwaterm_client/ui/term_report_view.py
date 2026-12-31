@@ -25,11 +25,18 @@ TERM_FILTER_KEYS = tuple(TERM_FILTER_LABELS)
 class TermReportMixin:
     """The terms tab: a report's findings, groups and status filters."""
 
+    _review_position = (None, None, -1)
+
+    def _reset_term_selection(self):
+        self._review_position = (None, None, -1)
+        self._replacement_owner = None
+        self.terms_page.replacement_edit.clear()
+
     def _finding_position(self):
         index = self.current_finding_index()
         if index < 0:
             return self._review_position
-        return self.findings.current_row_id(), self._finding_record(index), index
+        return self.terms_page.findings.current_row_id(), self._finding_record(index), index
 
     @property
     def _report(self) -> dict | None:
@@ -39,9 +46,9 @@ class TermReportMixin:
         self._review_position = self._finding_position()
         self._terms = None
         self._render_ambiguous()
-        self.findings.clear()
-        self.findings.hide()
-        self.term_toolbar.hide()
+        self.terms_page.findings.clear()
+        self.terms_page.findings.hide()
+        self.terms_page.term_toolbar.hide()
 
     def _show_term_report(self, report: dict, *, state: str = "current") -> None:
         self._show_review(sr.term_review(self._controller.edits.ownership, self._payload, document=report, state=state), state, quiet=False)
@@ -76,9 +83,9 @@ class TermReportMixin:
         elif self.inspector.isHidden() and (terms.places or terms.ambiguous):
             # Save the selection, never a second copy of the report or a
             # queued render. Reopening projects only the most recent review.
-            with QSignalBlocker(self.findings), QSignalBlocker(self.ambiguous_list):
-                self.findings.clear()
-                self.ambiguous_list.clear()
+            with QSignalBlocker(self.terms_page.findings), QSignalBlocker(self.terms_page.ambiguous_list):
+                self.terms_page.findings.clear()
+                self.terms_page.ambiguous_list.clear()
         else:
             self._show_term_rows(quiet=quiet)
 
@@ -118,22 +125,22 @@ class TermReportMixin:
                     state=review_states.for_verdict(place["verdict"], saved=saved, recheck=stale),
                     user_data=fid, group=rank, filter_keys=keys, row_id=fid,
                 )
-        with QSignalBlocker(self.findings):
-            self.findings.apply_rows(rows)
+        with QSignalBlocker(self.terms_page.findings):
+            self.terms_page.findings.apply_rows(rows)
 
         # A segment refresh must not move the caret or scroll the editors.
         if quiet or self._controller.reviews.term_mode == "segments":
-            resolved = self.findings.source_model.row_for_id(previous)
+            resolved = self.terms_page.findings.source_model.row_for_id(previous)
             if resolved >= 0:
                 row = resolved
             elif quiet and ref is not None:
                 owner = self._replacement_owner
-                if (owner and owner[0] == previous and self.replacement_edit.text() != owner[2]
+                if (owner and owner[0] == previous and self.terms_page.replacement_edit.text() != owner[2]
                         and ref[0] < len(self._payload["segments"])
                         and self._payload["segments"][ref[0]]["status"] == "pending"):
                     # The same word in a different window must not take a typed replacement.
-                    with QSignalBlocker(self.findings):
-                        self.findings.setCurrentRow(-1)
+                    with QSignalBlocker(self.terms_page.findings):
+                        self.terms_page.findings.setCurrentRow(-1)
                     self._render_finding(-1)
                     self._render_ambiguous()
                     return
@@ -152,15 +159,15 @@ class TermReportMixin:
         return strings.MANUSCRIPT_TERM_GROUP_STATUS.get(group["status"], group["status"])
 
     def _refresh_term_list(self, *, quiet: bool = False, preferred_index: int = -1) -> None:
-        listing = self.findings
+        listing = self.terms_page.findings
         mode = self._effective_term_view()
-        with QSignalBlocker(self.term_view_combo), QSignalBlocker(listing):
-            self.term_view_combo.setCurrentIndex(self.term_view_combo.findData(mode))
-            listing.set_filter_key(self.term_filter_combo.currentData())
+        with QSignalBlocker(self.terms_page.term_view_combo), QSignalBlocker(listing):
+            self.terms_page.term_view_combo.setCurrentIndex(self.terms_page.term_view_combo.findData(mode))
+            listing.set_filter_key(self.terms_page.term_filter_combo.currentData())
             listing.proxy_model.sort(0 if mode == "grouped" else -1)
             if not self.select_finding_index(preferred_index) and listing.count():
                 listing.setCurrentRow(0)
-            self.term_toolbar.setVisible(bool(listing.source_model.rowCount()))
+            self.terms_page.term_toolbar.setVisible(bool(listing.source_model.rowCount()))
             listing.setVisible(bool(listing.count()))
         selected = self.current_finding_index()
         if quiet or selected < 0:
@@ -170,16 +177,16 @@ class TermReportMixin:
 
     def _show_distribution(self, index: int) -> None:
         """Keep the selected term's other renderings visible as the reader scrolls."""
-        row = self.findings.source_model.row_at(index)
+        row = self.terms_page.findings.source_model.row_at(index)
         group = self._terms.groups[row.group] if self._terms and row is not None else None
         if group is None:
-            self.finding_title.setToolTip("")
-            self.terms_note.setToolTip("")
-            self.terms_note.setText(strings.MANUSCRIPT_TERMS_NOTE)
-            self.terms_note.setVisible(self._report is None)
+            self.terms_page.finding_title.setToolTip("")
+            self.terms_page.terms_note.setToolTip("")
+            self.terms_page.terms_note.setText(strings.MANUSCRIPT_TERMS_NOTE)
+            self.terms_page.terms_note.setVisible(self._report is None)
             return
         unchecked = group["unverified_segments"]
-        self.terms_note.setVisible(len(group["distribution"]) > 1 or bool(unchecked) or bool(group["saved_count"]))
+        self.terms_page.terms_note.setVisible(len(group["distribution"]) > 1 or bool(unchecked) or bool(group["saved_count"]))
         header = strings.MANUSCRIPT_TERM_GROUP_HEADER.format(
             surface=group["surface"], count=group["count"], status=self._group_status_label(group),
             distribution=group["distribution_text"],
@@ -190,7 +197,7 @@ class TermReportMixin:
             header += "\n" + strings.MANUSCRIPT_TERM_GROUP_UNVERIFIED.format(
                 count=len(unchecked), segments="、".join(f"#{n}" for n in unchecked),
             )
-        self.finding_title.setToolTip(header)
-        self.terms_note.setToolTip(header)
-        self.terms_note.setText("\n".join(line[:77] + "…" if len(line) > 78 else line
+        self.terms_page.finding_title.setToolTip(header)
+        self.terms_page.terms_note.setToolTip(header)
+        self.terms_page.terms_note.setText("\n".join(line[:77] + "…" if len(line) > 78 else line
                                           for line in header.splitlines()[:4]))
