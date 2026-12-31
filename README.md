@@ -20,11 +20,11 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 ## 版本与接口兼容
 
-本仓库的 Windows 客户端版本为 **1.1.12**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
+本仓库的 Windows 客户端版本为 **1.1.13**。客户端与 Core 独立编号。已发布的版本、日期和下载文件以 [Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 为准。
 
-### [1.1.12 的变化](releases/1.1.12.md)
+### [1.1.13 的变化](releases/1.1.13.md)
 
-术语列表按需显示条目，一致性与字幕检查减少了重复刷新。保存含大量翻译状态的稿件时，峰值内存占用更低。便携版内置 Core 1.0.21、本地网页 1.1.15 和编辑内核 0.4.25。
+短句和长稿都在「翻译」页处理。点击「资料」即可审校译文、查阅参考或管理记忆。长稿打字时段落选择更稳定，个人翻译记忆与网页版共用匹配规则。
 
 [各版更新说明](releases/) · [历史版本与下载](https://github.com/My-Denia/WuwaTerm-Windows/releases)
 
@@ -51,11 +51,11 @@ Windows 包支持[单独更新本地 Core](#单独更新本地-core)。
 
 可从 [WuwaTerm Windows Releases](https://github.com/My-Denia/WuwaTerm-Windows/releases) 下载便携压缩包及同次发布的 `SHA256SUMS`；也可按[开发与构建文档](docs/development.md#构建与测试)自行构建。
 
-1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.1.12-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
+1. 下载对应版本的便携压缩包（例如 `WuwaTerm-1.1.13-windows-x64.zip`）和同一次发布的 `SHA256SUMS`。
 2. 核对校验和，再解压：
 
 ```powershell
-Get-FileHash .\WuwaTerm-1.1.12-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\WuwaTerm-1.1.13-windows-x64.zip -Algorithm SHA256
 ```
 
    将输出与 `SHA256SUMS` 中该文件的哈希比对，不一致时不要解压。
