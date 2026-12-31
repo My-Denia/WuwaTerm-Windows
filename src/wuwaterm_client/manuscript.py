@@ -132,6 +132,7 @@ _HISTORY_CHOICE_KEYS = {"source_hash", "source_span", "choice", "candidate", "of
 _DECISION_KEYS = {"issue_id", "fingerprint", "category", "segment_index", "source_revision",
                   "target_revision", "source_span", "target_span", "decision", "applied_text", "basis"}
 _VERDICTS = {"verified_constraint", "confirmed_conflict", "needs_review", "not_evaluated"}
+_FORBIDDEN_KEYS = frozenset(("__proto__", "constructor", "prototype"))
 
 _MSG_NOT_JSON = "无法读取 JSON 稿件文件。"
 _MSG_TOO_LARGE = "稿件文件超过大小上限（v1/v2 为 1 MiB，v3 至 v8 为 44 MiB）；请把稿件拆成较小的几份。"
@@ -550,21 +551,70 @@ def choice_conflict_groups(payload: Mapping[str, Any]) -> list[list[int]]:
     return [indices for indices in groups.values() if len(indices) > 1]
 
 
-def _safe_tree(value: Any, depth: int = 0, items: int = 128) -> None:
+class _NeedsReparse(Exception):
+    """Raised when an in-memory value needs ``_parse_workfile`` for exact JSON parity."""
+
+
+def _check_dict_keys(obj: dict[Any, Any], *, reject_duplicates: bool) -> None:
+    """Apply ``_parse_json``'s forbidden- and duplicate-key checks to ``obj``."""
+    non_str: list[str] | None = None
+    for key in obj:
+        if type(key) is str:
+            if key in _FORBIDDEN_KEYS:
+                raise WorkfileError("workfile_forbidden_field", "稿件文件含不支持的字段。")
+        elif reject_duplicates:
+            if key is None:
+                name = "null"
+            elif type(key) is bool:
+                name = "true" if key else "false"
+            elif type(key) is int:
+                name = str(key)
+            elif type(key) is float:
+                name = json.dumps(key, allow_nan=False)
+            else:
+                raise _NeedsReparse
+            if non_str is None:
+                non_str = []
+            non_str.append(name)
+        elif isinstance(key, str):
+            raise _NeedsReparse
+    if non_str is not None:
+        seen = set(non_str)
+        if len(seen) != len(non_str) or any(
+                type(key) is str and key in seen for key in obj):
+            raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
+
+
+def _check_written_keys(value: Any, *, reject_duplicates: bool) -> None:
+    """Iteratively check JSON object keys inside an unchecked subtree (v8 ``translation_state``)."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            _check_dict_keys(node, reject_duplicates=reject_duplicates)
+            for child in node.values():
+                if isinstance(child, (dict, list, tuple)):
+                    stack.append(child)
+        elif isinstance(node, (list, tuple)):
+            for child in node:
+                if isinstance(child, (dict, list, tuple)):
+                    stack.append(child)
+
+
+def _safe_tree(value: Any, depth: int = 0, items: int = 128, *, reject_duplicate_keys: bool = False) -> None:
     if depth > 16:
         raise WorkfileError("workfile_too_deep", "稿件文件嵌套过深。")
     if isinstance(value, list):
         if len(value) > items:
             raise WorkfileError("workfile_too_many_entries", _MSG_TOO_MANY_ENTRIES)
         for child in value:
-            _safe_tree(child, depth + 1, items)
+            _safe_tree(child, depth + 1, items, reject_duplicate_keys=reject_duplicate_keys)
     elif isinstance(value, dict):
         if len(value) > 32:
             raise WorkfileError("workfile_too_many_fields", "稿件文件字段过多。")
-        for key, child in value.items():
-            if key in ("__proto__", "constructor", "prototype"):
-                raise WorkfileError("workfile_forbidden_field", "稿件文件含不支持的字段。")
-            _safe_tree(child, depth + 1, items)
+        _check_dict_keys(value, reject_duplicates=reject_duplicate_keys)
+        for child in value.values():
+            _safe_tree(child, depth + 1, items, reject_duplicate_keys=reject_duplicate_keys)
 
 
 def _too_large() -> WorkfileError:
@@ -1078,7 +1128,8 @@ def is_ambiguous_mention(finding: Any) -> bool:
 
 
 def _parse_v3(value: dict[str, Any], *, v4: bool = False, v5: bool = False,
-              v6: bool = False, v7: bool = False, v8: bool = False) -> dict[str, Any]:
+              v6: bool = False, v7: bool = False, v8: bool = False,
+              reject_duplicate_keys: bool = False) -> dict[str, Any]:
     """The v3 to v8 reader (v3 SPEC "Reading", steps 3 to 10): v3 and v4
     differ only in their limits; v5 adds ``review_features``, the
     ``ambiguous_mention`` reason (only with ``ambiguous-mention-v1`` recorded)
@@ -1087,7 +1138,7 @@ def _parse_v3(value: dict[str, Any], *, v4: bool = False, v5: bool = False,
     ``entity_profiles``. v8 adds ``translation_state``, which has its own reader
     and limits: none of the tree limits here apply to it."""
     checked = {key: item for key, item in value.items() if key != "translation_state"} if v8 else value
-    _safe_tree(checked, items=MAX_V3_ITEMS)  # step 3
+    _safe_tree(checked, items=MAX_V3_ITEMS, reject_duplicate_keys=reject_duplicate_keys)  # step 3
     top = _TOP_V8 if v8 else _TOP_V7 if v7 else _TOP_V6 if v6 else _TOP_V5 if v5 else _TOP_V3
     if not _keys(value, top):  # step 4
         raise WorkfileError("workfile_unsupported_format", "不支持此稿件格式或版本。")
@@ -1161,6 +1212,53 @@ def parse_workfile(content: str) -> dict[str, Any]:
     return _parse_workfile(content, size)
 
 
+def _validate_workfile_value(value: Any, size: int, *, reject_duplicate_keys: bool = False) -> dict[str, Any]:
+    """Validate a parsed or writer-built workfile value using its UTF-8 byte count."""
+    if size > MAX_V3_BYTES:
+        raise _too_large()
+    if isinstance(value, dict) and value.get("format") in (
+            WORKFILE_FORMAT_V3, WORKFILE_FORMAT_V4, WORKFILE_FORMAT_V5,
+            WORKFILE_FORMAT_V6, WORKFILE_FORMAT_V7, WORKFILE_FORMAT_V8):
+        fmt = value.get("format")
+        v7 = fmt in (WORKFILE_FORMAT_V7, WORKFILE_FORMAT_V8)
+        v6 = v7 or fmt == WORKFILE_FORMAT_V6
+        return _parse_v3(value, v4=fmt == WORKFILE_FORMAT_V4, v5=v6 or fmt == WORKFILE_FORMAT_V5,
+                         v6=v6, v7=v7, v8=fmt == WORKFILE_FORMAT_V8,
+                         reject_duplicate_keys=reject_duplicate_keys)
+    # Every other input gets the v2 reader's result, starting with its own 1 MiB check.
+    if size > MAX_WORKFILE_BYTES:
+        raise _too_large()
+    _safe_tree(value)
+    v2 = isinstance(value, dict) and value.get("format") == WORKFILE_FORMAT_V2
+    if not _keys(value, _TOP_V2 if v2 else _TOP) or value["format"] not in (WORKFILE_FORMAT, WORKFILE_FORMAT_V2):
+        raise WorkfileError("workfile_unsupported_format", "不支持此稿件格式或版本。")
+    _check_legacy_parts(value, v2, MAX_WORKFILE_BYTES)
+    return value
+
+
+def _validate_written_workfile(written: dict[str, Any], content: str, size: int) -> dict[str, Any]:
+    """Validate writer-built output in memory instead of re-parsing JSON bytes.
+
+    Falls back to ``_parse_workfile`` only when the in-memory check rejects a
+    value or encounters a non-standard key type, preserving the reader's exact
+    verdict and error code across Python-vs-JSON representation differences
+    (such as tuples or integral floats).
+    """
+    if size > MAX_V3_BYTES:
+        raise _too_large()
+    try:
+        fmt = written.get("format")
+        if fmt == WORKFILE_FORMAT_V8:
+            _check_written_keys(written["translation_state"], reject_duplicates=True)
+        return _validate_workfile_value(
+            written,
+            size,
+            reject_duplicate_keys=fmt in (WORKFILE_FORMAT_V6, WORKFILE_FORMAT_V7, WORKFILE_FORMAT_V8),
+        )
+    except (_NeedsReparse, WorkfileError):
+        return _parse_workfile(content, size)
+
+
 def _parse_workfile(content: str, size: int) -> dict[str, Any]:
     """One validator for strings, disk reads and writes that already measured UTF-8 bytes."""
     if size > MAX_V3_BYTES:
@@ -1172,25 +1270,11 @@ def _parse_workfile(content: str, size: int) -> dict[str, Any]:
         raise
     except (ValueError, RecursionError):
         value, parsed = None, False
-    if parsed and isinstance(value, dict) and value.get("format") in (
-            WORKFILE_FORMAT_V3, WORKFILE_FORMAT_V4, WORKFILE_FORMAT_V5,
-            WORKFILE_FORMAT_V6, WORKFILE_FORMAT_V7, WORKFILE_FORMAT_V8):
-        fmt = value.get("format")
-        v7 = fmt in (WORKFILE_FORMAT_V7, WORKFILE_FORMAT_V8)
-        v6 = v7 or fmt == WORKFILE_FORMAT_V6
-        return _parse_v3(value, v4=fmt == WORKFILE_FORMAT_V4, v5=v6 or fmt == WORKFILE_FORMAT_V5,
-                         v6=v6, v7=v7, v8=fmt == WORKFILE_FORMAT_V8)
-    # Every other input gets the v2 reader's result, starting with its own 1 MiB check.
-    if size > MAX_WORKFILE_BYTES:
-        raise _too_large()
     if not parsed:
+        if size > MAX_WORKFILE_BYTES:
+            raise _too_large()
         raise WorkfileError("workfile_not_json", _MSG_NOT_JSON)
-    _safe_tree(value)
-    v2 = isinstance(value, dict) and value.get("format") == WORKFILE_FORMAT_V2
-    if not _keys(value, _TOP_V2 if v2 else _TOP) or value["format"] not in (WORKFILE_FORMAT, WORKFILE_FORMAT_V2):
-        raise WorkfileError("workfile_unsupported_format", "不支持此稿件格式或版本。")
-    _check_legacy_parts(value, v2, MAX_WORKFILE_BYTES)
-    return value
+    return _validate_workfile_value(value, size)
 
 
 def _semantic_texts_needed(payload: Mapping[str, Any]) -> list[dict[str, str]]:
@@ -1320,23 +1404,25 @@ def _order_entity_profiles(entries: Any) -> list[dict[str, Any]]:
     return ordered
 
 
-def _v1_v2_content(payload: Mapping[str, Any], value: dict[str, Any]) -> str:
+def _v1_v2_content(payload: Mapping[str, Any], value: dict[str, Any]) -> tuple[dict[str, Any], str]:
     """v1 bytes without semantic data; otherwise v2, dropping the oldest semantic
     history snapshot until the file fits 1 MiB. Decisions are never dropped."""
     decisions = list(payload.get("semantic_decisions") or [])
     snapshots = list(payload.get("semantic_history") or [])[-MAX_SEMANTIC_HISTORY:]
     if not decisions and not snapshots:
-        return _dump({"format": WORKFILE_FORMAT, **value})
+        written = {"format": WORKFILE_FORMAT, **value}
+        return written, _dump(written)
     texts = _semantic_texts_needed(payload)
 
-    def v2(history: list) -> str:
-        return _dump({"format": WORKFILE_FORMAT_V2, **value, "semantic_decisions": decisions,
-                      "semantic_texts": texts, "semantic_history": history})
-    content = v2(snapshots)
+    def v2(history: list) -> tuple[dict[str, Any], str]:
+        written = {"format": WORKFILE_FORMAT_V2, **value, "semantic_decisions": decisions,
+                   "semantic_texts": texts, "semantic_history": history}
+        return written, _dump(written)
+    written, content = v2(snapshots)
     while snapshots and len(content.encode("utf-8")) > MAX_WORKFILE_BYTES:
         snapshots.pop(0)
-        content = v2(snapshots)
-    return content
+        written, content = v2(snapshots)
+    return written, content
 
 
 def _order_document_history(history: list[Any]) -> list[Any]:
@@ -1364,7 +1450,7 @@ def _v1v2_legacy_fits(value: Mapping[str, Any]) -> bool:
 
 
 def _v3_content(payload: Mapping[str, Any], value: dict[str, Any], *, v5: bool = False,
-                v6: bool = False, v7: bool = False, v8: bool = False) -> tuple[str, int]:
+                v6: bool = False, v7: bool = False, v8: bool = False) -> tuple[dict[str, Any], str, int]:
     """Minified canonical v3 to v8 text and its byte count. Without ``v5``/``v6``/``v7``, the
     lowest of v3 and v4 that holds the payload; v5 appends ``review_features``
     last; v6 appends ``format_envelope`` and ``paragraph_protection`` after it;
@@ -1414,17 +1500,18 @@ def _v3_content(payload: Mapping[str, Any], value: dict[str, Any], *, v5: bool =
     if v8:
         tail["translation_state"] = payload["translation_state"]
 
-    def write(history: list) -> str:
-        return _minify({"format": fmt, **value, "semantic_decisions": decisions,
-                        "semantic_texts": texts, "semantic_history": history, "segments": records,
-                        "segment_choice_history": entries, "progress": ordered, **tail})
-    content = write(snapshots)
+    def write(history: list) -> tuple[dict[str, Any], str]:
+        written = {"format": fmt, **value, "semantic_decisions": decisions,
+                   "semantic_texts": texts, "semantic_history": history, "segments": records,
+                   "segment_choice_history": entries, "progress": ordered, **tail}
+        return written, _minify(written)
+    written, content = write(snapshots)
     size = len(content.encode("utf-8"))
     while snapshots and size > MAX_V3_BYTES:
         snapshots.pop(0)
-        content = write(snapshots)
+        written, content = write(snapshots)
         size = len(content.encode("utf-8"))
-    return content, size
+    return written, content, size
 
 
 def record_features(record: Mapping[str, Any], default: Any = ()) -> tuple[str, ...]:
@@ -1511,7 +1598,9 @@ def _encode_workfile(payload: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
        resolutions, no ``reason``) and UTF-8 bytes <= 1 MiB -> pretty v1 or v2;
     4) ``v3_compatible`` (all counts <= 32, no ``reason``) -> minified v3;
     5) Otherwise -> minified v4 (up to 44 MiB).
-    Validate the output with the same parser used for disk reads."""
+    Validate the built output directly with the same validator used for disk
+    reads, falling back to ``_parse_workfile`` only on disagreement or
+    non-standard key types."""
     if not isinstance(payload, Mapping):
         raise WorkfileError("workfile_invalid_content", "稿件内容无效。")
     try:
@@ -1524,12 +1613,12 @@ def _encode_workfile(payload: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
         v5 = v6 or _needs_v5(payload)
         if (not v5 and not payload.get("segments") and not payload.get("segment_choice_history")
                 and _v1v2_legacy_fits(value)):
-            content = _v1_v2_content(payload, value)
+            written, content = _v1_v2_content(payload, value)
             size = len(content.encode("utf-8"))
             if size <= MAX_WORKFILE_BYTES:
-                return content, _parse_workfile(content, size)
-        content, size = _v3_content(payload, value, v5=v5, v6=v6, v7=v7, v8=v8)
-        return content, _parse_workfile(content, size)
+                return content, _validate_written_workfile(written, content, size)
+        written, content, size = _v3_content(payload, value, v5=v5, v6=v6, v7=v7, v8=v8)
+        return content, _validate_written_workfile(written, content, size)
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
         if isinstance(exc, WorkfileError):
             raise
@@ -1564,7 +1653,7 @@ def load_workfile(path: str | Path) -> dict[str, Any]:
 
 
 def save_workfile(path: str | Path, payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Atomically write the validated bytes and return exactly what the reader saw."""
+    """Atomically write the validated bytes and return the validated workfile."""
     content, written = _encode_workfile(payload)
     atomic_write_bytes(Path(path), content.encode("utf-8"))
     return written
