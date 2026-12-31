@@ -1643,7 +1643,7 @@ class TranslationMemory:
                      entry.prev_source_hash, entry.next_source_hash, entry.origin, entry.terms_db_revision,
                      entry.game_version, entry.note, entry.use_count, entry.created_at, entry.updated_at),
                 )
-            _check_export(connection, tm_now())
+            _check_export(connection, self._clock())
             return len(entries)
 
 

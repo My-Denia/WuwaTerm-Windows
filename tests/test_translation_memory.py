@@ -382,8 +382,8 @@ def test_stale_flags_name_the_reason_and_distinguish_three_state_freshness(store
     assert missing_entry_game.stale_reasons == (tm.TM_STALE_PROVENANCE_UNKNOWN,)
     assert missing_entry_game.needs_recheck is True
 
-    # Re-confirming without game_version keeps existing game_version intact.
-    reconfirmed = store.add("挑战成功", "Challenge complete", "en", terms_db_revision="r15", game_version=None)
+    # The existing game version still applies to the same dictionary revision.
+    reconfirmed = store.add("挑战成功", "Challenge complete", "en", terms_db_revision="r14", game_version=None)
     assert reconfirmed.game_version == "3.0"
 
 
