@@ -231,7 +231,7 @@ Get-FileHash .\WuwaTerm-1.1.12-windows-x64.zip -Algorithm SHA256
 
 ### 稿件检查
 
-在「稿件」中输入或粘贴原文和译文,选择译文方向后按「检查译文」(`Ctrl+Shift+R`),客户端
+在「翻译」中输入或粘贴原文和译文,选择译文方向后按「检查译文」(`Ctrl+Shift+R`),客户端
 才会向已配置的服务发出请求。两侧均需有内容。检查需要服务端支持 `review-v2`;仅凭服务报告
 `api_version: v1` 不能证明该能力可用。
 

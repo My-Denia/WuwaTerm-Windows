@@ -203,6 +203,26 @@ def test_request_without_id_keeps_request_id_text_visible(
     assert strings.REQUEST_ID_LABEL.format(request_id=strings.REQUEST_ID_PLACEHOLDER) in visible
 
 
+@pytest.mark.parametrize("hint", ["model", "dictionary"])
+def test_edit_keeps_setup_hint_that_replaced_a_translation_error(qapp, hint):
+    window = MainWindow(ClientConfig(mode="direct"))
+    view = window.manuscript_view
+    try:
+        view.show_translation_error(ClientError(ERROR_OFFLINE))
+        if hint == "model":
+            view.show_llm_not_configured_hint()
+            expected = strings.DIRECT_LLM_MISSING_KEY_BANNER
+        else:
+            view._show_dictionary_hint()
+            expected, _ = view._dictionary_hint()
+        view.source_edit.insertPlainText("今汐")
+        assert view.llm_hint_banner.is_showing()
+        assert view.llm_hint_banner.message_text == expected
+    finally:
+        view._controller.edits.mark_saved()
+        window.close()
+
+
 def test_setting_an_address_updates_what_the_window_shows(
     qapp, tmp_path, monkeypatch
 ) -> None:

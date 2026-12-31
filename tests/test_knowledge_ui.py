@@ -600,6 +600,31 @@ def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp
     view.close()
 
 
+@pytest.mark.parametrize(("source", "target"), [
+    ("안녕하세요", "zh"),
+    ("Hello 안녕하세요", "zh"),
+    ("今汐", "en"),
+    ("𠀀", "en"),
+])
+def test_auto_direction_counts_han_but_not_hangul(qapp, source, target):
+    def handler(request):
+        assert json.loads(request.content)["to"] == target
+        return ds.answer(request, "你好" if target == "zh" else "Answer")
+
+    async def run():
+        client = _client(handler)
+        client._capabilities = ALL_CAPS
+        view = ManuscriptView(client)
+        view.source_edit.insertPlainText(source)
+        view.translate_button.click()
+        await view._controller.translator.translate_task
+        assert view.direction_combo.currentData() == target
+        await client.aclose()
+        view.close()
+
+    asyncio.run(run())
+
+
 def test_short_translation_uses_the_same_document_for_copy_retry_and_edit(qapp):
     requests = []
 
