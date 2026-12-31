@@ -5212,7 +5212,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._open_inspector(self.inspector_scroll, self.subtitle_qa_card)
         self._set_review_state("history" if value["history"] else "none")
         if path or recovered:
-            if self._show_segment_term_report() or self._has_results() or value["history"]:
+            if (self._show_segment_term_report() or self._has_results()
+                    or value["history"] or value["choices"] or self._decisions()):
                 self._open_inspector(self.inspector_scroll)
             label = notice or (strings.RECOVERY_RESTORED_STATUS if recovered else strings.MANUSCRIPT_OPENED)
             self.status_label.setText(label + (strings.MANUSCRIPT_STATE_UNREADABLE if unreadable else ""))

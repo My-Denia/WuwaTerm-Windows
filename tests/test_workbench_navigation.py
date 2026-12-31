@@ -146,6 +146,10 @@ def test_browsing_leaves_no_checks_and_the_saved_place_moves_with_the_text(qapp,
 def test_scrolling_one_editor_brings_the_same_segment_to_the_top_of_the_other(qapp) -> None:
     view = _view()
     try:
+        # With the inspector closed, fewer wrapped lines follow paragraph seven.
+        # Leave enough text below it for Qt to put it at the top in both panes.
+        view.resize(view.width(), 480)
+        qapp.processEvents()
         pairs = view._controller.edits.current_pairs()
         assert len(pairs) == 8 and all(pair.status == "ready" for pair in pairs)
         assert view.scroll_sync.is_enabled(), "on by default"

@@ -18,6 +18,7 @@ from .. import strings
 from .icons import icon
 from .knowledge_panel import KnowledgePanel
 from .prompt_references_panel import PromptReferencesPanel, RetrievalControlBar
+from .review_tracks import _ElidingButton
 from .termbase_dialog import MyTermsPanel
 from .tm_panel import TranslationMemoryPanel
 
@@ -36,7 +37,7 @@ class InspectorPanelMixin:
         body = QWidget()
         body.setObjectName("inspectorBody")
         layout = QVBoxLayout(body)
-        layout.setContentsMargins(12, 12, 12, 16)
+        layout.setContentsMargins(8, 12, 8, 16)
         layout.setSpacing(12)
         page.setWidget(body)
         self.inspector.addTab(page, title)
@@ -82,13 +83,17 @@ class InspectorPanelMixin:
         status_layout.addWidget(self.review_progress)
         details.addWidget(self.review_status)
         tracks = QHBoxLayout()
-        tracks.setSpacing(4)
+        tracks.setSpacing(2)
         for button in (self.terms_track_button, self.semantic_track_button, self.segments_track_button):
             tracks.addWidget(button)
+        tracks.addStretch(1)
         self.finding_count = QLabel(inspector_body)
         self.finding_count.setObjectName("secondaryText")
-        tracks.addWidget(self.finding_count)
-        details.addLayout(tracks)
+        navigation = QVBoxLayout()
+        navigation.setSpacing(2)
+        navigation.addLayout(tracks)
+        navigation.addWidget(self.finding_count, 0, Qt.AlignmentFlag.AlignRight)
+        details.addLayout(navigation)
         # Only the selected track contributes height to the scroll area.
         for index, track in enumerate((self._terms_track, self.semantic_page, self.segments_page)):
             button = self.track_group.button(index)
@@ -104,7 +109,7 @@ class InspectorPanelMixin:
         details.addWidget(self.layers_card)
         details.addWidget(self.consistency_card)
         details.addWidget(self.subtitle_qa_card)
-        self.details_button = QPushButton(strings.MANUSCRIPT_DETAILS, inspector_body)
+        self.details_button = _ElidingButton(strings.MANUSCRIPT_DETAILS, inspector_body)
         self.details_button.setObjectName("commandButton")
         self.details_button.setCheckable(True)
         self.details_button.setIcon(icon("chevron-right"))
