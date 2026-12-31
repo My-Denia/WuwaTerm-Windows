@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QTableView,
     QVBoxLayout,
@@ -35,7 +36,7 @@ from PySide6.QtWidgets import (
 from .. import strings
 from .. import translation_memory as tm
 from .components import Banner, ChevronComboBox, FieldError
-from .error_presentation import SEVERITY_DANGER
+from .error_presentation import SEVERITY_DANGER, SEVERITY_WARN
 
 _REFUSALS = {
     "tm_not_json": strings.TM_ERROR_NOT_JSON,
@@ -376,6 +377,7 @@ class TranslationMemoryDialog(QDialog):
         else:
             context = strings.TM_DETAILS_CONTEXT if entry.prev_source_hash or entry.next_source_hash else ""
             self.details_label.setText(strings.TM_DETAILS.format(
+                id=entry.id,
                 origin=origin_label(entry.origin),
                 revision=entry.terms_db_revision or strings.TM_NOT_RECORDED,
                 game=entry.game_version or strings.TM_NOT_RECORDED,
@@ -551,6 +553,36 @@ class TranslationMemoryDialog(QDialog):
         box.exec()
         return box.clickedButton() is confirm
 
+    def _report_transfer(self, result: tm.TmTransfer, *, exporting: bool) -> bool:
+        notice = strings.TM_NOTICE_EXPORTED if exporting else strings.TM_NOTICE_IMPORTED
+        if not result.skipped:
+            self.banner.clear()
+            self._say(notice.format(n=result.count))
+            return True
+
+        summary = notice.format(n=result.count) if result.count else (
+            strings.TM_NO_EXPORTABLE if exporting else strings.TM_NO_IMPORTABLE
+        )
+        warning = strings.TM_EXPORT_SKIPPED if exporting else strings.TM_IMPORT_SKIPPED
+
+        def show_skipped():
+            row = strings.TM_SKIPPED_ID if exporting else strings.TM_SKIPPED_POSITION
+            dialog = QDialog(self)
+            dialog.setWindowTitle(strings.TM_SHOW_SKIPPED)
+            details = QPlainTextEdit(dialog)
+            details.setReadOnly(True)
+            details.setPlainText("\n".join(row.format(number=item.number, preview=item.preview)
+                                           for item in result.skipped))
+            QVBoxLayout(dialog).addWidget(details)
+            dialog.resize(520, 320)
+            dialog.exec()
+            dialog.deleteLater()
+
+        self.banner.show_message(summary + warning.format(n=len(result.skipped)),
+                                 SEVERITY_WARN if result.count else SEVERITY_DANGER,
+                                 actions=[(strings.TM_SHOW_SKIPPED, show_skipped)])
+        return bool(result.count)
+
     def import_file(self, _checked: bool = False) -> bool:
         name, _ = QFileDialog.getOpenFileName(self, strings.TM_IMPORT_TITLE, "", strings.TM_FILE_FILTER)
         if not name:
@@ -559,9 +591,10 @@ class TranslationMemoryDialog(QDialog):
 
     def import_path(self, path: Path) -> bool:
         """Merges the file's confirmed pairs into the memory, or changes nothing."""
+        self.notice_label.clear()
         try:
             data = tm.read_tm_file_bytes(path)
-            count = self._memory.import_tm_json_bytes(data)
+            result = self._memory.import_tm_json_bytes(data)
         except tm.TmError as error:
             self.banner.show_message(f"{strings.TM_IMPORT_FAILED} {refusal_text(error)}", SEVERITY_DANGER)
             return False
@@ -569,10 +602,10 @@ class TranslationMemoryDialog(QDialog):
             self.banner.show_message(
                 f"{strings.TM_IMPORT_FAILED} {strings.TM_IMPORT_UNREADABLE}", SEVERITY_DANGER)
             return False
+        if not self._report_transfer(result, exporting=False):
+            return False
         self._cancel_edit()
         self._reload_rows()
-        self._show_file_state()
-        self._say(strings.TM_NOTICE_IMPORTED.format(n=count))
         self.changed.emit()
         return True
 
@@ -584,17 +617,16 @@ class TranslationMemoryDialog(QDialog):
         return self.export_path(Path(name))
 
     def export_path(self, path: Path) -> bool:
+        self.notice_label.clear()
         try:
-            tm.export_tm_file(self._memory, path)
+            result = tm.export_tm_file(self._memory, path)
         except tm.TmError as error:
             self.banner.show_message(strings.TM_EXPORT_FAILED.format(reason=refusal_text(error)), SEVERITY_DANGER)
             return False
         except OSError as error:
             self.banner.show_message(strings.TM_EXPORT_FAILED.format(reason=_os_reason(error)), SEVERITY_DANGER)
             return False
-        self.banner.clear()
-        self._say(strings.TM_NOTICE_EXPORTED.format(n=len(self._memory)))
-        return True
+        return self._report_transfer(result, exporting=True)
 
     def _clear(self) -> None:
         if not self._memory.usable:

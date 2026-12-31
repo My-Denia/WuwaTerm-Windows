@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from itertools import batched
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, NamedTuple
 
 from wuwaterm.native_kernel import require_native_module
 
@@ -237,15 +237,98 @@ def parse_tm_json_bytes(data: bytes) -> list[TmJsonEntry]:
     return [TmJsonEntry(**entry) for entry in _parse(data)]
 
 
-def _serialize_rows(rows: Iterable[sqlite3.Row], stamp: str) -> bytes:
-    file = {
-        "format": TM_FORMAT, "schema_version": TM_SCHEMA_VERSION, "exported_at": stamp,
-        "entries": [_portable(row) for row in rows],
-    }
+@dataclass(frozen=True)
+class TmSkipped:
+    number: int  # SQLite ID on export, one-based file position on import.
+    preview: str
+
+
+@dataclass(frozen=True)
+class TmTransfer:
+    count: int
+    skipped: tuple[TmSkipped, ...] = ()
+
+
+class TmExport(NamedTuple):
+    data: bytes | None
+    report: TmTransfer
+
+
+# Windows 1.1.12 accepted these in text fields. NUL was already forbidden.
+_LEGACY_CONTROL = re.compile(r"[\x01-\x08\x0b\x0c\x0e-\x1f]")
+_TEXT_FIELDS = ("source_text", "target_text", "note", "terms_db_revision", "game_version")
+
+
+def _partition(entries: Iterable[tuple[int, dict]]) -> tuple[list[dict], TmTransfer]:
+    kept, skipped = [], []
+    for number, entry in entries:
+        if any(_LEGACY_CONTROL.search(entry[key] or "") for key in _TEXT_FIELDS):
+            source = entry["source_text"]
+            preview = "".join(chr(0x2400 + ord(c)) if ord(c) < 32 else c for c in source[:32])
+            skipped.append(TmSkipped(number, preview + ("…" if len(source) > 32 else "")))
+        else:
+            kept.append(entry)
+    return kept, TmTransfer(len(kept), tuple(skipped))
+
+
+def _format(file: dict) -> bytes:
     data = _dispatch("format", file=file).encode("utf-8")
     if len(data) > MAX_TM_BYTES:
         raise TmError("tm_too_large")
     return data
+
+
+def _legacy_import(data: bytes) -> tuple[list[dict], TmTransfer]:
+    # Validate the *entire* original JSON structure in Rust, including skipped
+    # entries. Only mask escaped controls for this check. Consume escaped
+    # backslashes in pairs so literal text like "\\u0001" stays literal.
+    raw = data.decode("utf-8")
+    # Distinct candidates must stay distinct even when a real translation
+    # contains a control picture or a JSON-escaped version of the mask.
+    used = set(raw)
+    used.update(chr(int(m[1], 16)) for m in re.finditer(r"\\u([0-9a-fA-F]{4})", raw))
+    available = (chr(i) for i in range(0x100, 0xD800) if chr(i) not in used and not chr(i).isspace())
+    masks: dict[int, str] = {}
+    extra_bytes = 0
+
+    def mask(match: re.Match[str]) -> str:
+        nonlocal extra_bytes
+        escape = match[0]
+        if escape == r"\\":
+            return escape
+        code = {"\\b": 8, "\\f": 12}.get(escape)
+        if code is None:
+            code = int(escape[2:], 16)
+        if code not in masks:
+            replacement = next(available, None)
+            if replacement is None:
+                raise TmError("tm_invalid_content")
+            masks[code] = replacement
+        # The canonical encoder uses short escapes only for backspace and form feed.
+        extra_bytes += (2 if code in (8, 12) else 6) - len(masks[code].encode())
+        return masks[code]
+
+    probe = re.sub(r"\\(?:\\|[bf]|u00(?:0[1-8bBcCeEfF]|1[0-9a-fA-F]))", mask, raw)
+    if probe == raw:
+        raise TmError("tm_invalid_content")
+    checked = _dispatch("parse", raw=probe)
+    if extra_bytes and len(_format(checked)) + extra_bytes > MAX_TM_BYTES:
+        raise TmError("tm_too_large")
+    # No masked value is ever stored. Only parse the original after the
+    # kernel has checked syntax, duplicate keys, types, depth and limits.
+    entries = json.loads(raw)["entries"]
+    return _partition(enumerate(entries, start=1))
+
+
+def _serialize_rows(rows: Iterable[sqlite3.Row], stamp: str) -> TmExport:
+    entries, result = _partition((row["id"], _portable(row)) for row in rows)
+    if result.skipped and not entries:
+        return TmExport(None, result)
+    data = _format({
+        "format": TM_FORMAT, "schema_version": TM_SCHEMA_VERSION, "exported_at": stamp,
+        "entries": entries,
+    })
+    return TmExport(data, result)
 
 
 def read_tm_file_bytes(path: Path) -> bytes:
@@ -855,18 +938,24 @@ class TranslationMemory:
 
     # -- portable files ----------------------------------------------------
 
-    def export_tm_json(self) -> bytes:
-        """The whole memory as one canonical ``wuwaterm-tm-v1`` file."""
+    def export_tm_json(self) -> TmExport:
+        """Preserve lookup tie order. Never replace a backup if all rows were skipped."""
         self._require_usable()
-        rows = self._rows(
-            "SELECT * FROM tm_entries ORDER BY direction, source_hash,"
-            " COALESCE(prev_source_hash, ''), COALESCE(next_source_hash, ''), target_text"
-        )
+        rows = self._rows("SELECT * FROM tm_entries ORDER BY id ASC")
         return _serialize_rows(rows, self._clock())
 
-    def import_tm_json_bytes(self, data: bytes, *, replace: bool = False) -> int:
-        incoming = _parse(data)
+    def import_tm_json_bytes(self, data: bytes, *, replace: bool = False) -> TmTransfer:
+        try:
+            incoming = _parse(data)
+            result = TmTransfer(len(incoming))
+        except TmError as error:
+            # A partial backup must never be used to replace a whole library.
+            if replace or error.code != "tm_invalid_content":
+                raise
+            incoming, result = _legacy_import(data)
         self._require_usable()
+        if result.skipped and not incoming:
+            return result
         with self._write_transaction() as connection:
             if replace:
                 connection.execute("DELETE FROM tm_entries")
@@ -877,7 +966,7 @@ class TranslationMemory:
                     entry = _dispatch("merge_pair", existing=_portable(row), incoming=entry)
                 _save(connection, entry, keys, row["id"] if row else None)
             _check_export(connection, self._clock())
-        return len(incoming)
+        return result
 
 
 def _matches(entries: list[TmEntry], queries: list[dict]) -> list[list[TmMatch]]:
@@ -901,9 +990,12 @@ def _matches(entries: list[TmEntry], queries: list[dict]) -> list[list[TmMatch]]
     return result
 
 
-def export_tm_file(memory: TranslationMemory, path: Path) -> None:
+def export_tm_file(memory: TranslationMemory, path: Path) -> TmTransfer:
     """Writes the canonical file to a path the person chose, atomically."""
-    write_tm_file_atomically(Path(path), memory.export_tm_json())
+    data, result = memory.export_tm_json()
+    if data is not None:
+        write_tm_file_atomically(Path(path), data)
+    return result
 
 
 def _bounded_limit(value: object) -> int:

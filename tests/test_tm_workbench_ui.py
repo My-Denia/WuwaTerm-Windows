@@ -21,13 +21,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sqlite3
 
 import httpx
 import document_stream as ds
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QFrame, QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QFrame, QLabel, QPlainTextEdit, QPushButton
 
 from wuwaterm_client import strings
 from wuwaterm_client import translation_memory as tm
@@ -892,6 +893,54 @@ def test_manager_filters_without_reloading_and_edits_the_matching_row(qapp, memo
         assert dialog._selected_id() == match.id
         assert model.index(0, 1).data() == "街"
         assert memory.entry(match.id).target_text == "街"
+    finally:
+        dialog.close()
+
+
+def test_manager_reports_skipped_database_ids_and_file_positions(qapp, memory, tmp_path, monkeypatch):
+    memory.remove(memory.add("removed", "removed", "en").id)
+    good = memory.add("good", "kept", "en")
+    first = memory.add("<b>source</b>", "first", "en")
+    second = memory.add("other", "second", "en")
+    path = tmp_path / "memory.json"
+    legacy = json.loads(memory.export_tm_json().data)
+    legacy["entries"][1]["source_text"] += "\x01"
+    legacy["entries"][2]["target_text"] += "\x02"
+    with sqlite3.connect(memory.path) as db:
+        db.execute("UPDATE tm_entries SET source_text = source_text || char(1) WHERE id = ?", (first.id,))
+        db.execute("UPDATE tm_entries SET target_text = target_text || char(2) WHERE id = ?", (second.id,))
+
+    dialog = TranslationMemoryDialog(memory)
+    details = []
+    monkeypatch.setattr(QDialog, "exec", lambda box: details.append(box.findChild(QPlainTextEdit).toPlainText()))
+
+    def shown_rows():
+        button = next(b for b in dialog.banner.findChildren(QPushButton)
+                      if b.text() == strings.TM_SHOW_SKIPPED and b.parent())
+        button.click()
+        return details[-1].splitlines()
+
+    try:
+        assert dialog.export_path(path)
+        assert len(tm.parse_tm_json_bytes(path.read_bytes())) == 1
+        assert "已导出 1 条" in dialog.banner.message_text and "跳过 2 条" in dialog.banner.message_text
+        assert shown_rows() == ["ID 3　<b>source</b>␁", "ID 4　other"]
+        memory.remove(good.id)
+        before = path.read_bytes()
+        assert not dialog.export_path(path)
+        assert path.read_bytes() == before and len(memory) == 2
+        assert strings.TM_NO_EXPORTABLE in dialog.banner.message_text
+        assert len(shown_rows()) == 2
+
+        path.write_text(json.dumps(legacy), encoding="utf-8")
+        assert dialog.import_path(path)
+        assert len(memory) == 3
+        assert "已合并 1 条" in dialog.banner.message_text and "跳过 2 条" in dialog.banner.message_text
+        assert shown_rows() == ["第 2 条　<b>source</b>␁", "第 3 条　other"]
+        legacy["entries"].pop(0)
+        path.write_text(json.dumps(legacy), encoding="utf-8")
+        assert not dialog.import_path(path)
+        assert strings.TM_NO_IMPORTABLE in dialog.banner.message_text and len(memory) == 3
     finally:
         dialog.close()
 

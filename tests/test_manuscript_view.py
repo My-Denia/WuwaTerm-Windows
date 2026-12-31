@@ -8,6 +8,7 @@ import itertools
 import json
 from pathlib import Path
 
+import document_stream as ds
 import httpx
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QMimeData, QPoint, QPointF, Qt
@@ -803,6 +804,32 @@ def test_short_full_window_keeps_both_editor_viewports_usable(qapp, monkeypatch)
         window.close()
         asyncio.run(window.api_client.aclose())
         qapp.setStyleSheet(previous_style)
+
+
+def test_new_document_clears_short_translation_feedback(qapp, monkeypatch):
+    from wuwaterm_client import strings
+
+    async def scenario():
+        client = client_with(lambda request: ds.answer(request, "漂泊者", kind="exact"))
+        client._capabilities = frozenset({"document-translation-v1"})
+        view = ManuscriptView(client)
+        try:
+            view.source_edit.insertPlainText("Rover")
+            view.translate_button.click()
+            await view._controller.translator.translate_task
+            assert view.target_edit.raw_text() == "漂泊者"
+            assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATED
+            assert view.undo_button.isEnabled()
+            monkeypatch.setattr(QMessageBox, "exec", lambda box: QMessageBox.StandardButton.Discard)
+            assert view.new_document()
+            assert not view.undo_button.isEnabled()
+            assert view.status_label.text() == "" and view.status_label.isHidden()
+            assert view.translation_receipt.isHidden() and view.kind_badge.isHidden()
+        finally:
+            view.close()
+            await client.aclose()
+
+    asyncio.run(scenario())
 
 
 def test_document_signal_and_title_follow_edits_save_open_and_new(qapp, tmp_path, monkeypatch) -> None:
