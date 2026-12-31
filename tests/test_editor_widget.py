@@ -68,6 +68,46 @@ def test_ordinary_text_stays_displayable_and_round_trips(qapp, text: str) -> Non
     assert editor.raw_text() == text
 
 
+def test_coordinates_follow_local_edits_jumps_and_history_across_crlf_and_astral_text(qapp):
+    view = ManuscriptView(ApiClient(None))
+    editor = view.target_edit
+    raw = "甲😀\r\n\r\nab🌙\r\ncd🐉\r\nef"
+
+    def check(text):
+        assert editor.raw_text() == text
+        assert editor.toPlainText() == text.replace("\r\n", "\n")
+        for offset in range(len(text) + 1):
+            boundary = offset - int(text[offset - 1:offset + 1] == "\r\n")
+            prefix = text[:boundary].replace("\r\n", "\n")
+            position = len(prefix.encode("utf-16-le")) // 2
+            assert editor.position_of_raw_offset(offset) == position
+            assert editor.raw_offset_at_position(position) == boundary
+            if offset < len(text) and ord(text[offset]) > 0xFFFF:
+                assert editor.raw_offset_at_position(position + 1) == offset
+
+    try:
+        view._replace_document(dict(empty_workfile(), source="甲", target=raw))
+        for marker, added in (("b", "xy"), ("😀", "🐋"), ("e", "🐋"), ("a", "z")):
+            at = raw.index(marker)
+            editor.set_raw_cursor_offset(at)
+            editor.insertPlainText(added)
+            raw = raw[:at] + added + raw[at:]
+            check(raw)
+        at = raw.index("c")
+        editor.set_raw_cursor_offset(at)
+        QTest.keyClick(editor, Qt.Key.Key_Backspace)
+        deleted = raw[:at - 2] + raw[at:]
+        check(deleted)
+        view.undo_button.click()
+        check(raw)
+        view.redo_button.click()
+        check(deleted)
+        editor.set_raw_text("😀\r\nend")
+        check("😀\r\nend")
+    finally:
+        view.close()
+
+
 def test_a_caret_and_its_composition_stay_with_their_paragraph_when_one_is_inserted_before_it(qapp) -> None:
     # Both paragraphs start with "P": the shortest splice would cut the line after it.
     editor = LosslessEditor()

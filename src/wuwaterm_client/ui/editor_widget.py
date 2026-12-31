@@ -132,6 +132,9 @@ class LosslessEditor(QPlainTextEdit):
         self._lookup_options = tuple(lookup_options)
         self._raw = ""
         self._points: list[tuple[int, int]] = []
+        # Entries before the gap are absolute. The suffix shares one raw/Qt
+        # displacement, so typing between two jumps only changes two numbers.
+        self._point_gap = (0, 0, 0)
         self._bookmark: QTextCursor | None = None
         self._setting = False
         self._pending: str | None = None
@@ -255,6 +258,7 @@ class LosslessEditor(QPlainTextEdit):
             if change is None:
                 self._raw = raw
                 self._points = list(_jumps(raw))
+                self._point_gap = (0, 0, 0)
             else:
                 self._update_raw(raw, *change[:2])
             if mapped:
@@ -356,19 +360,30 @@ class LosslessEditor(QPlainTextEdit):
     def raw_cursor_offset(self) -> int:
         return self.raw_offset_at_position(self.textCursor().position())
 
+    def _point_right(self, value: int, key) -> int:
+        gap, raw, qt = self._point_gap
+        points = self._points
+        if gap and value < key(points[gap - 1]):
+            return bisect.bisect_right(points, value, hi=gap, key=key)
+        return bisect.bisect_right(points, value - key((raw, qt)), lo=gap, key=key)
+
+    def _point(self, index: int) -> tuple[int, int]:
+        a, b = self._points[index]
+        gap, raw, qt = self._point_gap
+        return (a, b) if index < gap else (a + raw, b + qt)
+
     def _boundary_at(self, position: int) -> int | None:
         """A UTF-16 cursor inside a surrogate pair is not a raw boundary."""
-        points = self._points
-        i = bisect.bisect_right(points, position, key=_QT)
-        a, b = points[i - 1] if i else (0, 0)
+        i = self._point_right(position, _QT)
+        a, b = self._point(i - 1) if i else (0, 0)
         raw = position + a - b
-        if i < len(points) and raw == points[i][0]:
+        if i < len(self._points) and raw == self._point(i)[0]:
             return None
         return raw if 0 <= raw <= len(self._raw) else None
 
     def _position_of(self, raw: int) -> int:
-        i = bisect.bisect_right(self._points, raw, key=_RAW)
-        a, b = self._points[i - 1] if i else (0, 0)
+        i = self._point_right(raw, _RAW)
+        a, b = self._point(i - 1) if i else (0, 0)
         return raw + b - a
 
     def raw_offset_at_position(self, position: int) -> int:
@@ -645,15 +660,21 @@ class LosslessEditor(QPlainTextEdit):
             start -= 1
         if old[end:end + 1] == "\n":
             end += 1
-        first = bisect.bisect_right(self._points, start, key=_RAW)
-        last = bisect.bisect_right(self._points, end, key=_RAW)
+        first = self._point_right(start, _RAW)
+        last = self._point_right(end, _RAW)
         delta = len(raw) - len(old)
         shift = self.document().characterCount() - 1 - self._position_of(len(old))
         changed = list(_jumps(raw[start:end + delta], start, self._position_of(start)))
-        if delta or shift:
-            changed.extend((a + delta, b + shift) for a, b in self._points[last:])
-            last = len(self._points)
+        gap, dr, dq = self._point_gap
+        # Only surviving jumps crossed by the gap change coordinate systems.
+        if dr or dq:
+            for i in range(gap, first):
+                self._points[i] = self._point(i)
+            for i in range(last, gap):
+                a, b = self._points[i]
+                self._points[i] = a - dr, b - dq
         self._points[first:last] = changed
+        self._point_gap = first + len(changed), dr + delta, dq + shift
         self._raw = raw
 
     def _commit(self, start: int, end: int, inserted: str) -> None:

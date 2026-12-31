@@ -117,7 +117,7 @@ class ReviewCoordinator:
         self.semantic_detail = ""
         self.known_texts: dict[str, str] = {}
         self.term_basis: dict[str, Any] | None = None
-        self.record_views = sr.RecordViews()
+        self.record_views = sr.RecordViews(edits.core_hash)
 
         # Layer 1 deterministic structure check
         self.structure = structure.State()
@@ -160,7 +160,7 @@ class ReviewCoordinator:
         """Describe the requested rows in one pass over current evidence."""
         records = self.segment_records()
         payload = self._edits.review_payload() if records else self._edits.payload
-        features = self.review_features()
+        lookup = self.record_views.for_payload(payload, self.term_basis, self.review_features()) if records else None
         semantic = self.semantic_available()
         reviewed = self.session.reviewed(pairs, payload["source"], payload["target"]) if semantic else ()
         document = "pending" if self._edits.long_now() else {
@@ -171,8 +171,7 @@ class ReviewCoordinator:
             if pair.status != STATUS_READY:
                 return pair.status
             i = pair.index
-            term = (self.record_views.get(records[i], payload, self.term_basis, features).state
-                    if records is not None else document)
+            term = lookup(records[i]).state if lookup else document
             if term == "current":
                 if not semantic or i in reviewed:
                     return "reviewed"
