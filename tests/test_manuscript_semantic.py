@@ -330,7 +330,7 @@ def test_semantic_track_appears_with_the_capability_and_says_it_is_experimental(
         view._start_review()
         await settle(view)
         assert not view.semantic_track_button.isHidden()
-        assert view.semantic_badge.text() == strings.MANUSCRIPT_SEMANTIC_EXPERIMENTAL
+        assert view.semantic_page.semantic_badge.text() == strings.MANUSCRIPT_SEMANTIC_EXPERIMENTAL
     asyncio.run(scenario())
 
 
@@ -352,7 +352,7 @@ def test_tracks_stay_apart_and_issues_express_uncertainty(qapp) -> None:
         view.semantic_list.setCurrentRow(0)
         assert view.issue_title.text() == strings.MANUSCRIPT_CATEGORY["quantity_change"]
         assert view.issue_confidence.text() == strings.MANUSCRIPT_CONFIDENCE["high"]
-        assert strings.MANUSCRIPT_SEMANTIC_NOTE in view.semantic_note.text()
+        assert strings.MANUSCRIPT_SEMANTIC_NOTE in view.semantic_page.semantic_note.text()
         assert view.issue_rationale.textFormat() == Qt.TextFormat.PlainText
         assert view.target_edit.textCursor().selectedText() == "second day"
         [snapshot] = view._controller.reviews.file_payload()["semantic_history"]
@@ -507,8 +507,9 @@ def test_shortcuts_drive_the_issue_flow_without_editing_the_editor(qapp) -> None
             QTest.keyClick(view.target_edit, Qt.Key.Key_R, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
             await settle(view)
             assert view._session.issues()
+            view.inspector.setCurrentWidget(view.reference_scroll)
             QTest.keyClick(view.target_edit, Qt.Key.Key_F8)
-            assert view.semantic_list.currentRow() == 0
+            assert view.semantic_list.isVisible() and view.semantic_list.currentRow() == 0
             view.target_edit.setFocus()
             QTest.keyClick(view.target_edit, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
             assert view._payload["target"] == TARGET.replace("second", "third"), "no newline, one replacement"
@@ -812,7 +813,7 @@ def test_the_same_service_failure_on_consecutive_segments_stops_the_run(qapp) ->
         await settle(view)
         assert len(server.sent("/v1/semantic-reviews")) == 2
         assert view._semantic_state == "error"
-        assert view.semantic_progress.text() == view._semantic_detail
+        assert view.semantic_progress.text() == view._controller.reviews.semantic_detail
     asyncio.run(scenario())
 
 
@@ -1039,7 +1040,7 @@ def test_growing_into_segmented_review_requests_every_missing_term_report(qapp) 
         view = make_view(server, f"{first}\n\n{second}", f"{first_t}\n\n{second_t}")
         view._start_review()
         await settle(view)
-        assert view._term_mode == "document" and len(server.sent("/v1/semantic-reviews")) == 2
+        assert view._controller.reviews.term_mode == "document" and len(server.sent("/v1/semantic-reviews")) == 2
         cursor = view.source_edit.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         view.source_edit.setTextCursor(cursor)
@@ -1051,7 +1052,7 @@ def test_growing_into_segmented_review_requests_every_missing_term_report(qapp) 
         view._start_review()
         await settle(view)
         ready = [p for p in view._controller.edits.current_pairs() if p.status == "ready"]
-        assert view._term_mode == "segments"
+        assert view._controller.reviews.term_mode == "segments"
         assert len(server.sent("/v1/reviews")) == 1 + len(ready), "every segment gets a term report"
         assert len(server.sent("/v1/semantic-reviews")) == 2 + 1, "only the new segment goes to the model"
         assert view._progress()[:2] == (len(ready), len(ready))

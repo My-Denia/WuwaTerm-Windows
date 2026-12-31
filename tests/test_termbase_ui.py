@@ -373,6 +373,7 @@ def test_the_workbench_lists_the_terms_found_in_the_source_text_for_the_current_
 
 def test_target_edit_keeps_source_hits_but_refreshes_consistency(qapp, store, monkeypatch) -> None:
     view = make_view(seeded(store))
+    view.set_inspector_visible(True)
     install(view, "今汐是主C。", "Jinhsi.", "en")
     hits = view.my_terms.findChildren(QFrame, "termbaseHit")
     assert len(hits) == 2
@@ -428,16 +429,15 @@ def test_changes_in_the_dialog_reach_the_panel_at_once(qapp, store, monkeypatch)
 
 
 def test_the_panel_collapses_to_its_title_line_and_never_widens_the_inspector(qapp, store) -> None:
-    from PySide6.QtWidgets import QScrollArea
-
     view = make_view(seeded(store))
     view.resize(1100, 700)
     view.show()
     install(view, "今汐是主C，守岸人负责回能。", "", "en")
+    view._open_inspector(view.reference_scroll)
     QTest.qWait(100)
     panel = view.my_terms
     assert panel.is_expanded() and panel.isVisible() and len(panel.hit_texts()) == 2
-    assert view.inspector.findChild(QScrollArea).horizontalScrollBar().maximum() == 0
+    assert view.reference_scroll.horizontalScrollBar().maximum() == 0
     panel.toggle_button.click()
     assert not panel.is_expanded() and not panel.reference_label.isVisible() and not panel._hits_host.isVisible()
     assert panel.count_label.isVisible() and strings.TERMBASE_HIT_COUNT.format(n=2) in panel.count_label.text()

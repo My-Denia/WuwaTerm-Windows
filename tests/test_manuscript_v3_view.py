@@ -397,6 +397,7 @@ def test_a_handled_semantic_suggestion_stays_handled_after_reopening_the_file(qa
         view.semantic_list.setCurrentRow(0)
         view.ignore_button.click()
         reopened = reopen(view, tmp_path / "semantic.json", core)
+        assert reopened.inspector_scroll.isVisibleTo(reopened)
         await review(reopened)
         [live] = reopened._session.issues()
         assert reopened._issue_state(live) == "ignored_carried"
@@ -871,6 +872,8 @@ def test_opening_another_long_manuscript_lists_its_segments_and_marks_the_one_se
         assert view.save_document()
         assert load_workfile(tmp_path / "three.json")["progress"]["completed"] == [1]
         assert view.new_document()
+        assert view.inspector.isHidden()
+        view.inspector_button.click()
         assert_lists(view, 0)
     asyncio.run(scenario())
 

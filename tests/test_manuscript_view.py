@@ -573,7 +573,7 @@ def test_mouse_save_during_preedit_keeps_focus_and_does_not_save(qapp, tmp_path,
         window = main_window.MainWindow(ClientConfig(base_url="https://example.invalid"))
         window_api = window.api_client
         view = window.manuscript_view
-        view._api_client = client
+        view.set_api_client(client)
         try:
             window.show_page(main_window.PAGE_MANUSCRIPT)
             window.resize(1100, 800)
@@ -2505,7 +2505,7 @@ def test_identical_paragraphs_and_duplicate_document_findings_have_unique_row_id
             "findings": [dup_finding_a, dup_finding_b],
             "truncated": False,
         }
-        doc_view._show_term_report(doc_report)
+        doc_view._controller.host.show_term_report(doc_report)
         dr0 = doc_view.findings.source_model.row_at(0)
         dr1 = doc_view.findings.source_model.row_at(1)
         assert dr0 is not None and dr1 is not None
@@ -2917,7 +2917,7 @@ def test_order_mode_filter_switch_from_top_keeps_selected_finding_in_viewport(qa
                 "candidates_truncated": False,
             })
         digest = hashlib.sha256(b"order-top-anchor").hexdigest()
-        view._show_term_report({
+        view._controller.host.show_term_report({
             "request_id": "order-top-anchor",
             "source_revision": digest,
             "target_revision": digest,
@@ -3647,12 +3647,12 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
         v5 = ManuscriptView(ApiClient(None))
         try:
             install(v5, "今汐走过。", "Person walked by.")
-            v5._show_term_report(short_report("今汐走过。", "Person walked by."))
+            v5._controller.host.show_term_report(short_report("今汐走过。", "Person walked by."))
             assert v5.finding_title.text() == "今汐"
             assert v5.replacement_edit.text() == ""
             v5.replacement_edit.setText("My Jinhsi")
             v5._apply_edit({"source": "秧秧走过。"})
-            v5._show_term_report(short_report("秧秧走过。", "Person walked by."))
+            v5._controller.host.show_term_report(short_report("秧秧走过。", "Person walked by."))
             assert v5.finding_title.text() == "秧秧"
             assert v5.replacement_edit.text() == ""
         finally:
@@ -4148,7 +4148,7 @@ def test_missing_echo_goes_to_the_paired_passage_without_selecting_or_replacing_
     try:
         data = dict(empty_workfile(), source=source, target=target, direction="zh")
         view._replace_document(data, read=doc)
-        view._show_term_report(report)
+        view._controller.host.show_term_report(report)
         group, = view._terms.groups
         assert group["status"] == "inconsistent"
         view.resize(1350, 825)
@@ -4172,7 +4172,7 @@ def test_missing_echo_goes_to_the_paired_passage_without_selecting_or_replacing_
 
         # The same two strings pasted without links cannot supply a partner.
         view._replace_document(dict(data))
-        view._show_term_report(report)
+        view._controller.host.show_term_report(report)
         assert view._terms.places[1]["passage"] is None
     finally:
         view.close()
