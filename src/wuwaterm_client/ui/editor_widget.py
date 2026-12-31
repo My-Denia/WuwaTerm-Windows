@@ -22,7 +22,7 @@ from PySide6.QtCore import QEvent, QMimeData, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QKeySequence, QPalette, QTextCursor, QTextDocument
 from PySide6.QtWidgets import QPlainTextEdit, QTextEdit, QWidget
 
-from ..document.ownership import review_positions
+from ..document_edits import move_span
 from ..document_edits import compute_minimal_splice
 
 _CUT_MIME = "application/x-wuwaterm-cut"
@@ -237,7 +237,7 @@ class LosslessEditor(QPlainTextEdit):
                 ranges = [(min(anchor, head), max(anchor, head)), (top, top)]
                 if (mark := self.bookmark) is not None:
                     ranges.append(mark)
-                mapped = review_positions(changes, ranges)
+                mapped = [move_span(span, changes) for span in ranges]
                 a, b = changes[0][0], changes[-1][1]
                 cursor.setPosition(self.position_of_raw_offset(a))
                 cursor.setPosition(self.position_of_raw_offset(b), QTextCursor.MoveMode.KeepAnchor)

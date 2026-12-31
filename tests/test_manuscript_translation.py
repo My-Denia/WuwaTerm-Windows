@@ -990,7 +990,7 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
     try:
         wf = manuscript.empty_workfile()
         wf.update(source=doc.source, target=doc.target, direction="en")
-        view._replace_document(wf, None, doc)
+        view._replace_document(wf, None, doc.fork())
 
         # Edit segment 0 through the real target editor; segment 1 stays pure machine.
         cur = view.target_edit.textCursor()

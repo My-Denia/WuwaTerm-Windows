@@ -3878,7 +3878,7 @@ def test_pair_disputed_selections_without_replacing_text(qapp, tmp_path, monkeyp
         edits = view._controller.edits
         # Re-pairing may displace a previous match. It never quietly reassigns it.
         from wuwaterm_client.document.ownership import realign
-        changed = realign(doc, [{"source": {"start": 2, "end": 3}, "target": {"start": 4, "end": 5}}])
+        changed = realign(doc.fork(), [{"source": {"start": 2, "end": 3}, "target": {"start": 4, "end": 5}}])
         assert translation_of(changed, 2, 3) == (4, 5)
         assert translation_of(changed, 0, 1) is None
         assert plan(changed).unresolved

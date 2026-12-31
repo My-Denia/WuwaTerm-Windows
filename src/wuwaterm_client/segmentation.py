@@ -106,7 +106,7 @@ def verify_native_kernel(expected_commit: str = KERNEL_SOURCE_COMMIT) -> str:
             f"_wuwaterm_text_kernel KERNEL_VERSION mismatch: expected {EXPECTED_KERNEL_VERSION!r}, got {version!r}"
         )
     for fn_name in (
-        "manuscript",
+        "ManuscriptSession",
         "tm_dispatch",
         "formats_parse_v1",
         "formats_export_v1",

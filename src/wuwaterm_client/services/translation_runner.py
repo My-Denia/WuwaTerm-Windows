@@ -331,8 +331,11 @@ class TranslationRunner:
             _, matches = self.memory_offers(terms_rev, game_ver)
             if not matches:
                 return False, 0
+            self._edits.prepare_step()
             doc, edits = self._edits.ownership.reuse(matches)
             ok = self.host.apply_target_edits(doc, edits)
+            if not ok:
+                self._edits.ownership.native_rollback()
             return (not ok), (len(matches) if ok else 0)
         except (tm.TmError, OSError, ValueError):
             return False, 0
@@ -578,11 +581,11 @@ class TranslationRunner:
         payload = self._edits.payload
         source, target = payload["source"], payload["target"]
         shown = self._edits.ownership
-        planned = plan(shown)
+        notices = [Notice(**row) for row in shown.native.overview()["notices"]]
         staged = None
         replacement, scope = None, [(start, end)]
         if segment is None and (start, end) == (0, len(source)):
-            staged = shown.change("replace_target", target="", units=[], texts=(source, ""))
+            staged = shown.fork().change("replace_target", target="", units=[], texts=(source, ""))
             if not staged.info["pending"]:
                 self.host.report_status("没有需要重译的内容。")
                 return
@@ -594,9 +597,9 @@ class TranslationRunner:
                 self.host.report_status(strings.MANUSCRIPT_TRANSLATE_WHOLE_PARAGRAPHS)
                 return
             if not replacement:
-                replacement, scope = None, _within(planned.pending, source, start, end)
+                replacement, scope = None, _within(plan(shown).pending, source, start, end)
                 if not scope:
-                    self.host.report_status(_note(planned.notices) or strings.MANUSCRIPT_TRANSLATE_ONLY_BLANK)
+                    self.host.report_status(_note(notices) or strings.MANUSCRIPT_TRANSLATE_ONLY_BLANK)
                     return
         if replacement is not None:
             x, y = replacement
@@ -608,7 +611,7 @@ class TranslationRunner:
                 if confirm is None or not confirm(touched):
                     self.host.report_status(
                         strings.MANUSCRIPT_RETRANSLATE_PROTECTED_CANCELLED
-                        + _note([n for n in planned.notices if n.kind == "counted"])
+                        + _note([n for n in notices if n.kind == "counted"])
                     )
                     return
                 if self._edits.document_revision != snap_rev or self._edits.ownership is not shown:
@@ -618,7 +621,7 @@ class TranslationRunner:
         run = Translation(
             self.translate_generation, source, payload["direction"], target, segment=segment,
             scope=scope, retry=retry, staged=staged, revision=self._edits.document_revision,
-            notices=list(planned.notices),
+            notices=notices,
         )
         if replacement is not None:
             run.replace_revision = shown.revision
@@ -888,7 +891,11 @@ class TranslationRunner:
         if run.spot is None or run.spot[0] != key:
             doc = self._edits.ownership
             base = _landing_base(doc)
-            probe = base.query("preview", range=[a, b], text=edge) if base.request == run.mark else None
+            try:
+                probe = base.query("preview", range=[a, b], text=edge) if base.request == run.mark else None
+            finally:
+                if base is not doc:
+                    doc.native_rollback()
             spot = None
             if probe:
                 x = probe["at"]
@@ -904,9 +911,14 @@ class TranslationRunner:
         ownership = self._edits.ownership
         text = _landing_text(run.source[a:b], added)
         changed = self._edits.document_revision != run.revision or run.rescoped
+        joining = not changed and run.undo_serial is not None and run.undo_serial == self._edits.history.top_serial()
+        if run.staged is None:
+            self._edits.prepare_step(joining=joining, stream=True)
         base = run.staged or _landing_base(ownership)
         landed = land_over(base, run.mark, run.source, a, b, text, evidence)
         if landed is None:
+            if base is not ownership and run.staged is None:
+                ownership.native_rollback()
             if run.replace_revision is not None:
                 raise ClientError("destination_changed")
             if p["source"] != run.source or run.rescoped:
@@ -933,6 +945,7 @@ class TranslationRunner:
         if not self.host.apply_target_edits(
             landing, [("target", x, y, length)], join=None if changed else run.undo_serial,
         ):
+            ownership.native_rollback()
             raise ClientError("write_rejected")
         if run.staged is not None:
             run.staged = None
@@ -1158,7 +1171,7 @@ class TranslationRunner:
         if (records and run.segment is None and self._include_prompt_references()
                 and len(records) == doc.info["count"] and not doc.info["pending"]
                 and doc.target == run.target and doc.source == run.source
-                and doc.snapshot.receipts() == [r.receipt for r in records]):
+                and doc.query("receipts") == [r.receipt for r in records]):
             refs = [r.references for r in records if r.references is not None]
             summary = knowledge.merge_prompt_references(refs) if len(refs) > 1 else next(iter(refs), None)
             self._record_prompt_references(replace(

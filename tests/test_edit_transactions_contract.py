@@ -58,6 +58,7 @@ def test_editor_transactions_keep_only_proven_relationships(fixture):
         controller, _ = _loaded(draft)
         store = controller.edits
         original = store.ownership
+        ids = {r["source"][0]: r["id"] for r in original.query("memory")}
         if tx["kind"] == "direction":
             store.set_direction(tx["direction"])
         elif tx["kind"] == "fill":
@@ -76,7 +77,6 @@ def test_editor_transactions_keep_only_proven_relationships(fixture):
         after = store.ownership
         live = {r["id"]: r for r in after.query("memory") if r["trusted"]}
         assert len(live) == expected["trusted"], case["id"]
-        ids = {r["source"][0]: r["id"] for r in original.query("memory")}
         for i in expected["kept"]:
             row = draft["alignments"][i]
             match = live[ids[row["source"]["start"]]]
@@ -121,7 +121,7 @@ def test_undo_releases_flat_text_and_restores_the_same_native_request() -> None:
     store.mark_saved()
     store.ownership = mark(store.ownership, 7)
     prior = weakref.ref(store.ownership)
-    snapshot, revision = store.ownership.snapshot, store.ownership.revision
+    snapshot, revision = store.ownership.session, store.ownership.revision
     source = store.payload["source"]
     assert store.edit_text("target", "A\nA").committed
     assert prior() is None
@@ -129,7 +129,7 @@ def test_undo_releases_flat_text_and_restores_the_same_native_request() -> None:
     assert controller.undo() and not store.dirty
     assert store.ownership.revision is revision
     assert store.ownership.source is source and store.ownership.target == store.payload["target"] == ""
-    assert store.ownership.request == 7 and store.ownership.snapshot is snapshot
+    assert store.ownership.request == 7 and store.ownership.session is snapshot
     assert land_over(store.ownership, 6, source, 0, len(source), "late") is None
     assert controller.redo() and store.dirty
     assert store.ownership.source is source and store.ownership.target == store.payload["target"] == "A\nA"
@@ -155,3 +155,34 @@ def test_a_composition_judges_alignments_against_the_text_before_it() -> None:
     assert len(controller.edits.history.undo) == 1
     controller.undo()
     assert controller.edits.ownership is initial
+
+
+@pytest.mark.parametrize("initial", ["X", ""])
+def test_52_keystrokes_share_one_undo_group(initial):
+    controller, clock = _loaded(dict(source="A", target=initial, direction="en", alignments=None))
+    store = controller.edits
+    for i in range(52):
+        clock.at(10 * i)
+        store.edit_text("target", initial + "月" * (i + 1), edit=(len(initial) + i, len(initial) + i, 1))
+    assert len(store.history.undo) == 1
+    # Creating the first target is a structural native step. Further typing coalesces.
+    assert store.ownership.native.step_id == (1 if initial else 2)
+    undone = controller.undo()
+    assert store.ownership.native.step_id == 0 and store.payload["target"] == initial
+    if initial:
+        assert undone.edit.splices == (("target", 1, 53, ""),)
+    controller.redo()
+    assert store.payload["target"] == initial + "月" * 52
+
+
+def test_repairing_same_words_invalidates_the_old_occurrence_without_warming_the_list():
+    from wuwaterm_client.semantic_session import SegmentResult
+    controller, _ = _loaded(dict(source="甲\n乙", target="A\nB", direction="en", alignments=None))
+    store = controller.edits
+    result = SegmentResult("甲\n乙", "A\nB", (0, 3), (0, 3), None)
+    controller.session.add(result)
+    assert store.cached_pairs() is None
+    assert store.record_alignment(store.ownership, "align", (0, 1), (0, 1)).committed
+    assert result.invalid
+    controller.undo()
+    assert not result.invalid

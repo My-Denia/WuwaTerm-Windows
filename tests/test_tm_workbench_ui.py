@@ -1691,7 +1691,7 @@ def test_startup_silent_meta_and_live_review_end_to_end_tm_confirm_and_reuse(
             )
             install(view, long_source, long_target, alignments=long_align)
             err = await view._controller.reviews.check_term(
-                0, view._controller.reviews.semantic_generation, view._controller.edits.review_locations())
+                0, view._controller.reviews.semantic_generation, view._controller.edits.dispatch_keys())
             assert err is None
             assert view.provenance.tm_provenance() == (REVISION, "3.7.0")
         finally:
@@ -2018,7 +2018,7 @@ def test_same_origin_token_replacement_advances_review_generations_and_blocks_in
             review_started.clear()
             seg_task = asyncio.ensure_future(
                 view._controller.reviews.check_term(
-                0, view._controller.reviews.semantic_generation, view._controller.edits.review_locations())
+                0, view._controller.reviews.semantic_generation, view._controller.edits.dispatch_keys())
             )
             await asyncio.wait_for(review_started.wait(), timeout=2.0)
 

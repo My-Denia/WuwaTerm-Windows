@@ -19,7 +19,8 @@ from __future__ import annotations
 import copy
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
+from weakref import ref
 
 if TYPE_CHECKING:
     from .document.ownership import Document
@@ -56,7 +57,7 @@ def copy_payload(value: Mapping[str, Any]) -> dict[str, Any]:
 def draft_of(payload: Mapping[str, Any]) -> dict[str, Any]:
     """The undoable draft of ``payload``: editable keys and decisions copied,
     the long-mode parts shared by reference. The history entry itself holds
-    the immutable unit snapshot, including pairing and approval."""
+    a native undo position including pairing and approval."""
     value = {key: payload[key] for key in DRAFT_KEYS}
     value["entity_profiles"] = payload.get("entity_profiles", [])
     # Decisions are part of the draft, so undo and redo take them back too.
@@ -91,8 +92,9 @@ class EditOutcome:
     committed: bool = False
     semantic_cleared: bool = False
     review_inputs_changed: bool = False
-    # Reuse original-coordinate ranges for the editor, never for undo.
+    # Batch edits use original coordinates, native history splices are sequential.
     changes: dict[str, list[tuple[int, int, int]]] | None = None
+    splices: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -117,6 +119,55 @@ class CommandOutcome:
         return self.committed
 
 
+class Checkpoint:
+    """A native history position. Flat texts are only retained for overflow."""
+
+    def __init__(self, doc: Document):
+        self.held = ref(doc)
+        self.session, self.step_id, self.depth = doc.session, doc.step_id, doc.depth
+        self.revision, self.request = doc.revision, doc.request
+        self.protection = doc.restored_protection
+        self.backup = None
+
+    def preserve(self, current):
+        """Save a visible history step before a grouped translation evicts it."""
+        from .document.ownership import splice_texts
+        if self.backup is not None:
+            return
+        session = current.native
+        step = session.undo_to(self.step_id)
+        try:
+            texts = splice_texts(current.source, current.target, step["splices"])
+            self.backup = (*texts, session.save_state_json(True))
+        finally:
+            while session.step_id != current.step_id:
+                session.redo()
+
+    def restore(self, current, reverse):
+        from .document.ownership import Document, ManuscriptSession, splice_texts
+        native = self.session
+        splices = []
+        if native is current.session and current.depth - self.depth <= HISTORY_LIMIT:
+            if self.depth < current.depth:
+                splices = native.undo_to(self.step_id)["splices"]
+            else:
+                while native.step_id != self.step_id:
+                    splices.extend(native.redo()["splices"])
+            if (doc := self.held()) is None:
+                doc = Document(*splice_texts(current.source, current.target, splices), native,
+                               {"step_id": self.step_id}, self.request, self.revision, self.protection, self.depth)
+            return doc, tuple(splices)
+        reverse.preserve(current)
+        source, target, state = self.backup
+        if native.step_id == self.step_id:
+            doc = self.held() or Document(source, target, native, {"step_id": self.step_id}, self.request,
+                                          self.revision, self.protection, self.depth)
+            return doc, ()
+        session = ManuscriptSession.from_v8_state(current.info["id"], source, target, state)
+        return Document(source, target, session, {"step_id": session.step_id},
+                        revision=self.revision, restored_protection=self.protection), ()
+
+
 @dataclass(frozen=True)
 class HistoryEntry:
     """One step of the undo/redo history: the draft, the semantic session at
@@ -129,7 +180,7 @@ class HistoryEntry:
     value: dict[str, Any]
     session: dict[str, Any]
     view: dict[str, Any] | None
-    restore: Callable[[Document], Document]
+    point: Checkpoint
     serial: int = 0
 
 
@@ -189,6 +240,21 @@ class EditHistory:
 
     def can_redo(self) -> bool:
         return bool(self.redo)
+
+
+def move_span(span, edits):
+    """Map one selection or local annotation through original-coordinate splices."""
+    start, end = span
+    hit = False
+    for a, b, n in reversed(edits):
+        if a >= end and a > start:
+            continue
+        if b <= start:
+            start, end = start + n - (b - a), end + n - (b - a)
+        elif a < end:
+            hit = True
+            start, end = min(start, a), a + n + max(0, end - b)
+    return start, end, hit
 
 
 _CHUNK = 4096

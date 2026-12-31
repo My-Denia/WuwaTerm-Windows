@@ -55,7 +55,7 @@ class TermReportMixin:
             return False
         terms = sr.term_review(
             edits.ownership, edits.review_payload(), edits.current_pairs(), basis=reviews.term_basis,
-            features=reviews.review_features(), views=reviews.record_views, scope=reviews.report_scope_indices,
+            features=reviews.review_features(), scope=reviews.report_scope_indices,
         )
         if terms is None:
             return False

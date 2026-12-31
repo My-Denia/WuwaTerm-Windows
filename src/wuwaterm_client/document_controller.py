@@ -262,6 +262,7 @@ class DocumentRunController:
         if not patches:
             return stale_res
 
+        self.edits.prepare_step()
         applied = clqa.apply_consistency_patches_to_draft(self.edits.ownership, patches)
         if not applied.applied_count:
             return stale_res
@@ -275,6 +276,7 @@ class DocumentRunController:
                 )
             )
         ):
+            self.edits.ownership.native_rollback()
             return clqa.ConsistencyPropagationResult(0, 0, (), (), rejected=True), EditOutcome()
         outcome = self.edits.apply_edit(
             {"target": applied.document.target},

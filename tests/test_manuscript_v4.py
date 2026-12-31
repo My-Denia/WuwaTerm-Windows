@@ -457,7 +457,7 @@ def test_segment_records_runtime_supports_128_choices_and_preserves_reason() -> 
     full_s, full_t = source + pad, target + pad_t
     pairs = pair_segments(full_s, full_t)
     payload = _v4_base(full_s, full_t)
-    payload = sr.with_parts(payload, sr.normalize(payload, pairs))
+    payload = sr.with_parts(payload, sr.rebuild(payload, pairs))
     req = sr.plan_request(payload, 0, None)
     applied = sr.apply_response(payload, req, _doc_report(req.source, req.target, findings), None)
     assert applied.outcome == "stored"

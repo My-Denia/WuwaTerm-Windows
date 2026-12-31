@@ -1,11 +1,13 @@
 """Portable manuscript snapshots. Only the shared kernel reads historical layouts."""
+import json
+
 from .ownership import Document
 
 VERSION = 3
 
 
 def encode(doc: Document, *, draft: bool = True) -> dict:
-    return doc.query("save", draft=draft)
+    return json.loads(doc.native.save_state_json(draft))
 
 
 def file_fields(doc: Document, *, draft: bool) -> dict:

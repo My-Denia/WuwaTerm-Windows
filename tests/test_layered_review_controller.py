@@ -330,8 +330,7 @@ def test_segment_checks_ask_for_the_feature_and_store_it_with_the_result() -> No
         assert written["format"] == WORKFILE_FORMAT_V8 and written["review_features"] == [AMB]
         assert all("features" not in r for r in written["segments"])
         # The same results under a session without the feature are checked again.
-        views = sr.RecordViews()
-        assert all(views.get(r, controller.edits.payload, controller.reviews.term_basis, ()).state == "stale" for r in records)
+        assert all(sr.record_view(r, controller.edits.payload, controller.reviews.term_basis, ()).state == "stale" for r in records)
     asyncio.run(scenario())
 
 

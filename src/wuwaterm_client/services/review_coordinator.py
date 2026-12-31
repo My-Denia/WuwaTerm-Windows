@@ -116,7 +116,6 @@ class ReviewCoordinator:
         self.semantic_detail = ""
         self.known_texts: dict[str, str] = {}
         self.term_basis: dict[str, Any] | None = None
-        self.record_views = sr.RecordViews(edits.core_hash)
 
         # Layer 1 deterministic structure check
         self.structure = structure.State()
@@ -159,7 +158,7 @@ class ReviewCoordinator:
         """Describe the requested rows in one pass over current evidence."""
         records = self.segment_records()
         payload = self._edits.review_payload() if records else self._edits.payload
-        lookup = self.record_views.for_payload(payload, self.term_basis, self.review_features()) if records else None
+        features = self.review_features()
         semantic = self.semantic_available()
         reviewed = self.session.reviewed(pairs, payload["source"], payload["target"]) if semantic else ()
         document = "pending" if self._edits.long_now() else {
@@ -170,7 +169,7 @@ class ReviewCoordinator:
             if pair.status != STATUS_READY:
                 return pair.status
             i = pair.index
-            term = lookup(records[i]).state if lookup else document
+            term = sr.record_view(records[i], payload, self.term_basis, features).state if records else document
             if term == "current":
                 if not semantic or i in reviewed:
                     return "reviewed"
@@ -316,7 +315,7 @@ class ReviewCoordinator:
         cached = issue.previews.get(wording)
         if cached and cached[0] == request and not isinstance(cached[1], str):
             return None
-        locations = self._edits.review_locations()
+        locations = self._edits.dispatch_keys()
 
         async def run():
             try:
@@ -330,7 +329,7 @@ class ReviewCoordinator:
                     if exc.code == ERROR_CANCELLED:
                         return None
                     answer = exc.message
-                if (self.repair_preview_task is asyncio.current_task() and index in locations()
+                if (self.repair_preview_task is asyncio.current_task() and index in self._edits.locations(locations)
                         and self.can_adjust(issue)):
                     issue.previews[wording] = (request, answer or strings.MANUSCRIPT_REPAIR_PREVIEW_UNAVAILABLE)
                     return answer if isinstance(answer, tr.TargetedRepairPreviewResult) else None
@@ -554,9 +553,8 @@ class ReviewCoordinator:
         scoped = self.scoped_pair_indices
         if not scoped:
             return False
-        payload = self._edits.payload
         all_pairs = self._edits.current_pairs()
-        windows = self._edits.review_windows()
+        windows = {p.index: all_pairs.links(p.index) for p in all_pairs if p.index in scoped}
         pairs = [
             pair
             for pair in all_pairs
@@ -576,7 +574,7 @@ class ReviewCoordinator:
             t_start, t_end = pair.target.core_start, pair.target.core_end
             s_slice = source[s_start:s_end]
             t_slice = target[t_start:t_end]
-            pair_alignments = sr.request_rows(windows[pair.index] if windows is not None else None, s_slice, t_slice)
+            pair_alignments = sr.request_rows(windows[pair.index], s_slice, t_slice)
             try:
                 report = await self._api_client.review_pair(
                     s_slice,
@@ -875,7 +873,7 @@ class ReviewCoordinator:
         self.semantic_state = "running"
         generation = self.semantic_generation
         self.semantic_task = asyncio.ensure_future(self.run_segments(
-            generation, self._edits.review_locations(), supplement,
+            generation, self._edits.dispatch_keys(), supplement,
         ))
         self.semantic_task.add_done_callback(lambda task: self.semantic_finished(task, generation))
         self.host.render_semantic_progress()
@@ -918,7 +916,7 @@ class ReviewCoordinator:
         payload = self._edits.review_payload()
         return sr.next_review(
             payload, pairs, self.term_basis, self.session, semantic=self.semantic_available(), terms=terms, skip=skip,
-            views=self.record_views, features=self.review_features(),
+            features=self.review_features(),
         )
 
     def rebuild_plan(self) -> None:
@@ -928,12 +926,12 @@ class ReviewCoordinator:
         self.session.rebuild(pairs, source, target, semantic=self.semantic_available())
 
     async def check_term(
-        self, original: int, generation: int, locations: Callable[[], Mapping[int, int]],
+        self, original: int, generation: int, locations: tuple,
     ) -> ClientError | str | None:
         features = self.review_features()
         fell_back = False
         for _ in range(3):
-            index = locations().get(original)
+            index = self._edits.locations(locations).get(original)
             if index is None or self._edits.records(self.term_basis) is None:
                 return "changed"
             request = sr.plan_request(
@@ -950,7 +948,7 @@ class ReviewCoordinator:
                     **features_kw(request.features),
                 )
             except ClientError as exc:
-                if generation != self.semantic_generation or original not in locations():
+                if generation != self.semantic_generation or original not in self._edits.locations(locations):
                     return "changed"
                 if exc.code == ERROR_INVALID_REQUEST and request.resolutions and not fell_back:
                     fell_back = True
@@ -958,7 +956,7 @@ class ReviewCoordinator:
                 return exc
             if generation != self.semantic_generation:
                 return "changed"
-            current = locations().get(original)
+            current = self._edits.locations(locations).get(original)
             if current is None or self._edits.records(self.term_basis) is None:
                 return "changed"
             if current != index:
@@ -979,7 +977,7 @@ class ReviewCoordinator:
         return None
 
     async def _select_review_targets(
-        self, generation: int, available: set[int], locations: Callable[[], Mapping[int, int]],
+        self, generation: int, available: set[int], locations: tuple,
     ) -> ClientError | None:
         """Query ``POST /v1/reviews/targets`` when ``targeted-review-v1`` is active."""
         from ..segmentation import pair_is_sendable
@@ -992,7 +990,7 @@ class ReviewCoordinator:
             return None
         pairs = self._edits.current_pairs()
         reviewed = self.session.reviewed(pairs, source, target)
-        positions = locations()
+        positions = self._edits.locations(locations)
         candidates = []
         for original in sorted(available):
             i = positions.get(original)
@@ -1003,7 +1001,7 @@ class ReviewCoordinator:
                 candidates.append((f"s{original}", *sr.pair_cores(pair, source, target)))
         batches, _skipped = tr.plan_target_batches(direction, candidates)
         for body in batches:
-            positions = locations()
+            positions = self._edits.locations(locations)
             segments = [s for s in body["segments"] if int(s["segment_id"][1:]) in positions]
             if not segments:
                 continue
@@ -1018,7 +1016,7 @@ class ReviewCoordinator:
                 return None
             if result is None:
                 return None
-            positions = locations()
+            positions = self._edits.locations(locations)
             flagged = {item.segment_id: item for item in result.targets}
             for segment in segments:
                 name = segment["segment_id"]
@@ -1029,12 +1027,12 @@ class ReviewCoordinator:
         return None
 
     async def run_segments(
-        self, generation: int, locations: Callable[[], Mapping[int, int]], supplement: frozenset[int] | None = None,
+        self, generation: int, locations: tuple, supplement: frozenset[int] | None = None,
     ) -> None:
         from ..segmentation import pair_is_sendable
 
         scope = supplement if supplement is not None else self.scoped_pair_indices
-        remaining = set(locations() if scope is None else scope)
+        remaining = set(self._edits.locations(locations) if scope is None else scope)
         failure_streak: tuple[str | None, int] = (None, 0)
         self.rebuild_plan()
         if self.term_mode == "segments":
@@ -1052,7 +1050,7 @@ class ReviewCoordinator:
             self.semantic_detail = target_error.message
             return
         while generation == self.semantic_generation:
-            positions = locations()
+            positions = self._edits.locations(locations)
             if scope is not None and supplement is None:
                 self.scoped_pair_indices = self.report_scope_indices = frozenset(
                     positions[i] for i in scope if i in positions)
@@ -1073,7 +1071,7 @@ class ReviewCoordinator:
                 self.session.failures[pair.index] = "needs_manual_split"
                 continue
             need_term, need_semantic = next_review.term, next_review.semantic
-            self.checking = lambda: locations().get(original)
+            self.checking = lambda: self._edits.locations(locations).get(original)
             self.host.render_semantic_progress()
             report = None
             error: ClientError | str | None = None
@@ -1085,11 +1083,11 @@ class ReviewCoordinator:
                     self.checking = None
                     continue
                 if error is None:
-                    self.session.failures.pop(locations().get(original), None)
+                    self.session.failures.pop(self._edits.locations(locations).get(original), None)
                     self.host.show_segment_term_report()
             try:
                 if error is None and need_semantic and generation == self.semantic_generation:
-                    positions = locations()
+                    positions = self._edits.locations(locations)
                     if original not in positions:
                         self.checking = None
                         continue
@@ -1113,7 +1111,7 @@ class ReviewCoordinator:
             if generation != self.semantic_generation:
                 return
             self.checking = None
-            current = locations().get(original)
+            current = self._edits.locations(locations).get(original)
             if current is None:
                 continue
             if error is not None:
@@ -1176,8 +1174,7 @@ class ReviewCoordinator:
         if report["issues"]:
             source_revision, target_revision = self._remember(source), self._remember(target)
             result.issues = sessions.live_issues_from_report(
-                report, segment_index=pair.index, source_offset=result.source_core[0],
-                target_offset=result.target_core[0], source_revision=source_revision, target_revision=target_revision,
+                result, pair.index, source_revision, target_revision,
             )
             if imported or not self._edits.decisions():
                 for issue in result.issues:
@@ -1206,12 +1203,17 @@ class ReviewCoordinator:
         if edits.payload.get("segments"):
             edits.records(self.term_basis)
         payload = dict(edits.payload)
+        if isinstance(payload["segments"], sr.WindowRecords):
+            payload["segments"] = list(payload["segments"])
         if segment_cursor is not None and edits.long_now() and 0 <= segment_cursor < len(edits.current_pairs()):
             parts = sr.parts_of(payload)
             if not parts.segments:
                 # Save the reader's place as a single sparse row, as for files
                 # over the record limit. It does not belong in undo or a draft edit.
-                parts = sr.normalize(payload, [edits.current_pairs()[segment_cursor]], version=edits.pairs_version)
+                pair = edits.current_pairs()[segment_cursor]
+                hashes, = edits.ownership.native.review_hashes(segment_cursor, segment_cursor + 1)
+                row = sr.new_record(0, sr.pair_core(pair), hashes, edits.pairs_version)
+                parts = parts._replace(segments=[row])
                 segment_cursor = 0
             payload = sr.with_parts(payload, sr.set_current(parts, segment_cursor))
         if payload.get("semantic_decisions"):

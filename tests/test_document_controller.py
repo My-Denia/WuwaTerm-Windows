@@ -462,7 +462,7 @@ async def long_run(client: FakeClient, payload: dict) -> tuple[dc.DocumentRunCon
 
 
 @pytest.mark.parametrize("side", ["source", "target"])
-def test_manual_split_does_not_cache_oversized_cores(side: str) -> None:
+def test_manual_split_uses_native_hashes_for_oversized_cores(side: str) -> None:
     payload = dict(empty_workfile(), source="甲" * SEGMENT_LIMIT, target="a" * SEGMENT_LIMIT)
     payload[side] += "x" * 300
     controller, _, _ = make(payload=payload)
@@ -471,8 +471,6 @@ def test_manual_split_does_not_cache_oversized_cores(side: str) -> None:
     record, = edits.records(None)
     assert record["source_hash"] == sr.content_hash(payload["source"])
     assert record["target_hash"] == sr.content_hash(payload["target"])
-    edits.core_hash(payload[side] + "y")
-    assert edits._cached_core_hash.cache_info().currsize == 1  # Only the side at the limit.
 
 
 def test_a_long_manuscript_probes_the_basis_then_reviews_every_segment() -> None:
@@ -1754,7 +1752,7 @@ def test_headless_controller_tm_provenance_tracks_latest_live_review_across_mode
         client.term = lambda _call: copy.deepcopy(report_b)
         controller.reviews.semantic_generation += 1
         assert await controller.reviews.check_term(
-            0, controller.reviews.semantic_generation, controller.edits.review_locations()) is None
+            0, controller.reviews.semantic_generation, controller.edits.dispatch_keys()) is None
         assert controller.provenance.tm_provenance() == (rev_b, None)
 
         # 3. Document-mode review again with rev_a overrides rev_b.
@@ -2803,3 +2801,67 @@ def test_many_short_confirmed_pairs_survive_request_limits_and_checking_twice() 
         assert len(calls) == 2
 
     asyncio.run(scenario())
+
+
+def test_stream_outlives_native_undo_window_and_keeps_earlier_commands():
+    from wuwaterm_client.document.ownership import mark
+
+    controller, _, _ = make(payload=document_draft("A", ""))
+    edits = controller.edits
+    source = "\n".join(["甲"] * 55)
+    edits.edit_text("source", source, edit=(0, 1, len(source)))
+    edits.ownership = mark(edits.ownership, 7)
+    run = translation_runner.Translation(1, source, "en", "", mark=7, revision=edits.document_revision)
+    for i in range(55):
+        run.target, *_ = controller.translator._write_segment(run, 2 * i, 2 * i + 1, "A", [])
+        run.revision = edits.document_revision
+        run.undo_serial = edits.history.top_serial()
+    assert len(edits.history.undo) == 2
+    assert run.target == "\n".join(["A"] * 55)
+    for command, expected in [(controller.undo, (source, "")), (controller.undo, ("A", "")),
+                              (controller.redo, (source, "")), (controller.redo, (source, run.target))]:
+        assert command()
+        doc = edits.ownership
+        assert (doc.source, doc.target) == expected
+        assert doc.query("text", side="target") == doc.target
+    edits.edit_text("target", run.target + "!", edit=(len(run.target), len(run.target), 1))
+    assert controller.undo() and edits.ownership.target == run.target
+    assert controller.undo() and not edits.ownership.target
+
+
+def test_long_manuscript_end_of_unit_edit_refreshes_only_its_merged_window(monkeypatch):
+    from wuwaterm_client.document import ownership
+
+    calls = []
+
+    class CountedSession:
+        def __init__(self, session):
+            self.session = session
+
+        def __getattr__(self, name):
+            return getattr(self.session, name)
+
+        def review_slice(self, start, end):
+            if start != end:
+                calls.append(("slice", start, end))
+            return self.session.review_slice(start, end)
+
+        def review_hashes(self, start, end):
+            calls.append(("hash", start, end))
+            return self.session.review_hashes(start, end)
+
+    from dataclasses import replace
+    source = "\n".join(["甲" * 40] * 3200)
+    controller, _, _ = make(payload=document_draft(source, source.replace("甲", "a")))
+    store = controller.edits
+    store.ownership = replace(store.ownership, session=CountedSession(store.ownership.native))
+    store.records(None)
+    calls.clear()
+    at = 41 * 50 + 40
+    with monkeypatch.context() as guard:
+        guard.setattr(ownership, "_json", lambda **kw: pytest.fail("JSON on typing path"))
+        store.edit_text("source", source[:at] + "字" + source[at:], edit=(at, at, 1))
+        assert store.records(None)[1]["source_end"] == 41 * 86
+    assert store.ownership.step["delta"]["changed_units"] == [50]
+    assert store.ownership.step["review"]["changed_windows"] == [1]
+    assert calls == [("slice", 1, 2), ("hash", 1, 2)]

@@ -16,11 +16,25 @@ from wuwaterm_client import manuscript
 from wuwaterm_client import segment_records as sr
 from wuwaterm_client import semantic_session as sessions
 from wuwaterm_client.segmentation import pair_segments
+from wuwaterm_client.document.edit_store import DocumentEditStore
 
 NOT_CURRENT_INPUTS = ("valid-v3-hash-not-current.json", "valid-v3-inputs-not-current.json",
                       "valid-v3-2000-core-8-offered.json")
 NOT_SEGMENTATION = ("valid-v3-512-segments.json", "valid-v3-2000-core-8-offered.json")
 EMPTY_LIST_DIGEST = "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+
+
+def _edited(payload, side, changes):
+    store = DocumentEditStore(sessions.Session(), editor_state_provider=dict, on_direction_changed=lambda: False)
+    store.open_document(payload)
+    text = payload[side]
+    for a, b, inserted in reversed(changes):
+        text = text[:a] + inserted + text[b:]
+    if len(changes) == 1:
+        store.edit_text(side, text, edit=(a, b, len(inserted)))
+    else:
+        store.apply_edit({side: text}, edits=[(side, a, b, len(t)) for a, b, t in reversed(changes)])
+    return {**store.payload, "segments": list(store.payload["segments"])}
 
 
 def _fixtures(contract_source) -> dict[str, dict]:
@@ -92,7 +106,7 @@ def test_fixture_reuse_candidates_and_reopening(contract_source) -> None:
             seen.add((name, record["index"]))
         if name in NOT_SEGMENTATION:
             continue
-        parts = sr.normalize(value, pair_segments(value["source"], value["target"], 1800, value["alignments"]))
+        parts = sr.rebuild(value, pair_segments(value["source"], value["target"], 1800, value["alignments"]))
         statuses = [r["status"] for r in parts.segments]
         if name == "valid-v3-inputs-not-current.json":
             assert statuses == ["pending", "pending", "stale"] and parts.progress["completed"] == [2]
@@ -110,7 +124,6 @@ def test_shared_workbench_cases_drive_the_domain_state_and_plan(contract_source)
     assert len(suite["cases"]) == 6
     original = manuscript.parse_workfile((folder / suite["manuscript"]).read_text(encoding="utf-8"))
     matching = original["segments"][suite["basis_record"]]["basis"]
-    views = sr.RecordViews()
 
     for case in suite["cases"]:
         payload = original
@@ -122,19 +135,16 @@ def test_shared_workbench_cases_drive_the_domain_state_and_plan(contract_source)
                 before = original[side]
                 assert edit["find"] in before, case["id"]
                 start = before.index(edit["find"])
-                payload[side] = before[:start] + edit["replace"] + before[start + len(edit["find"]):]
-                parts = sr.apply_edits(sr.parts_of(original), before, side,
-                                       [(start, start + len(edit["find"]), len(edit["replace"]))])
-                payload = sr.with_parts(payload, parts)
+                payload = _edited(original, side, [(start, start + len(edit["find"]), edit["replace"])])
             else:
                 payload.update(edit)
             pairs = pair_segments(payload["source"], payload["target"], 1800, payload["alignments"] or None)
-            payload = sr.with_parts(payload, sr.normalize(payload, pairs))
+            payload = sr.with_parts(payload, sr.rebuild(payload, pairs))
         pairs = pair_segments(payload["source"], payload["target"], 1800, payload["alignments"] or None)
         basis = (None if case["basis"] == "unknown" else matching if case["basis"] == "matching"
                  else {**matching, "matcher_revision": "a" * 64})
-        derived = [views.get(record, payload, basis) for record in payload["segments"]]
-        plan = sr.term_plan(payload, pairs, basis, views=views)
+        derived = [sr.record_view(record, payload, basis) for record in payload["segments"]]
+        plan = sr.term_plan(payload, pairs, basis)
         assert [view.state for view in derived] == case["states"], case["id"]
         assert list(plan.due) == case["due"], case["id"]
         assert plan.probe == case["probe"], case["id"]
@@ -223,7 +233,7 @@ def check(payload: dict, index: int, basis: dict | None, server: dict, **report)
 
 
 def review_all(payload: dict, server: dict, basis: dict | None = None, **report) -> tuple[dict, dict]:
-    payload = sr.with_parts(payload, sr.normalize(payload, pairs_of(payload), basis))
+    payload = sr.with_parts(payload, sr.rebuild(payload, pairs_of(payload), basis))
     attempted: set[int] = set()
     while (index := sr.next_index(payload, pairs_of(payload), basis, attempted)) is not None:
         payload, basis, _ = check(payload, index, basis, server, **report)
@@ -246,23 +256,22 @@ def test_combined_plan_probes_before_semantics_and_skips_attempted_pairs() -> No
     payload = sr.with_parts(payload, sr.set_current(sr.parts_of(payload), 2))
     pairs = pairs_of(payload)
     session = sessions.Session()
-    views = sr.RecordViews()
 
     # All term results are saved on reopen; position 2 is the one probe,
     # even though semantic work also starts at position 0.
-    probe = sr.next_review(payload, pairs, None, session, semantic=True, terms=True, views=views)
+    probe = sr.next_review(payload, pairs, None, session, semantic=True, terms=True)
     assert probe == sr.NextReview(2, term=True, semantic=True)
     # Once the probe matches, the same saved results are current and the
     # earliest semantic request does not repeat the term request.
-    first = sr.next_review(payload, pairs, basis, session, semantic=True, terms=True, views=views)
+    first = sr.next_review(payload, pairs, basis, session, semantic=True, terms=True)
     assert first == sr.NextReview(0, term=False, semantic=True)
     attempted = {0}
     second = sr.next_review(payload, pairs, basis, session, semantic=True,
-                            terms=True, skip=attempted, views=views)
+                            terms=True, skip=attempted)
     assert second == sr.NextReview(1, term=False, semantic=True)
     attempted.update(range(len(pairs)))
     assert sr.next_review(payload, pairs, basis, session, semantic=True,
-                          terms=True, skip=attempted, views=views) is None
+                          terms=True, skip=attempted) is None
 
 
 def test_reopening_costs_one_probe_and_a_matcher_change_makes_done_records_stale() -> None:
@@ -272,7 +281,7 @@ def test_reopening_costs_one_probe_and_a_matcher_change_makes_done_records_stale
     payload = sr.with_parts(payload, sr.set_finished(sr.set_finished(parts, 0, True), 1, True))
     reopened = manuscript.parse_workfile(manuscript.serialize_workfile(payload))
     pairs = pairs_of(reopened)
-    assert sr.normalize(reopened, pairs) == sr.parts_of(reopened)
+    assert sr.rebuild(reopened, pairs) == sr.parts_of(reopened)
     # No basis yet: nothing needs a check, so the probe goes to progress.current.
     probe = sr.plan_request(reopened, sr.next_index(reopened, pairs, None), None)
     assert probe.index == 2 and probe.resolutions == [] and probe.resolution_context is None
@@ -348,12 +357,9 @@ def _fixture_after_target_edit(contract_source, at_core_end: bool) -> tuple[dict
     core = payload["source"][record["source_start"]:record["source_end"]]
     terms = {core[f["source"][0]:f["source"][1]]: f["candidates"] for f in record["result"]["findings"]}
     assert sorted(terms) == ["示例名", "示例物"]
-    before = payload["target"]
-    # Typed right after the core is no hit for apply_edit: only normalize sees the core grow.
+    # Typing at the boundary must also invalidate a growing target core.
     at = record["target_end"] if at_core_end else record["target_start"] + 40
-    edited = sr.with_parts({**payload, "target": before[:at] + "加" + before[at:]},
-                           sr.apply_edits(sr.parts_of(payload), before, "target", [(at, at, 1)]))
-    edited = sr.with_parts(edited, sr.normalize(edited, pairs_of(edited), basis))
+    edited = _edited(payload, "target", [(at, at, "加")])
     assert statuses(edited) == ["pending", "pending", "stale"]
     # SPEC step 6: the choices keep their confirmed values until the re-check ...
     assert [c["confirmed"] for c in edited["segments"][1]["choices"]] == [False, True, False]
@@ -404,7 +410,7 @@ def test_a_new_direction_ends_what_a_target_edit_kept_even_when_it_is_switched_b
     payload, basis, terms = _fixture_after_target_edit(contract_source, False)
     for direction in ("zh", "en"):
         payload = {**payload, "direction": direction}
-        payload = sr.with_parts(payload, sr.normalize(payload, pairs_of(payload), basis))
+        payload = sr.with_parts(payload, sr.rebuild(payload, pairs_of(payload), basis))
         assert [c["confirmed"] for c in payload["segments"][1]["choices"]] == [False, False, False]
         assert "prior" not in payload["segments"][1]
     payload, _, sent = _recheck_record_1(payload, basis, terms)
@@ -426,7 +432,7 @@ def test_a_batch_keeps_the_middle_finished_and_uses_original_coordinates_for_his
     last = parts.segments[3]["source_start"] + 10
     edits = [(a + 506, a + 507, 0), (a + 508, a + 509, 2), (a + 600, a + 600, 3),
              (last, last, 1)]
-    changed = sr.apply_edits(parts, before, "source", edits)
+    changed = sr.parts_of(_edited(sr.with_parts(payload, parts), "source", [(a, b, "增" * n) for a, b, n in edits]))
     assert changed.progress["completed"] == [2]
     assert changed.segments[2]["result"] is parts.segments[2]["result"]
     assert changed.segments[2]["source_start"] == parts.segments[2]["source_start"] + 3
@@ -445,15 +451,12 @@ def test_an_edit_inside_one_segment_makes_only_that_record_pending() -> None:
     payload = sr.with_parts(payload, sr.set_finished(sr.set_finished(sr.parts_of(payload), 0, True), 1, True))
     old = sr.parts_of(payload)
     before = payload["source"]
-    # A scalar typed right after core 0 is no hit, so only normalize finds that core 0 grew.
     end = old.segments[0]["source_end"]
-    typed = sr.with_parts({**payload, "source": before[:end] + "加" + before[end:]},
-                          sr.apply_edits(old, before, "source", [(end, end, 1)]))
-    with pytest.raises(ValueError):
-        sr.next_index(typed, pairs_of(typed), basis)
+    typed = _edited(payload, "source", [(end, end, "加")])
+    assert sr.next_index(typed, pairs_of(typed), basis) == 0
     at = old.segments[1]["source_start"] + 507   # inside the chosen 甲术
-    parts = sr.apply_edits(old, before, "source", [(at, at + 1, 0)])
-    edited = sr.with_parts({**payload, "source": before[:at] + before[at + 1:]}, parts)
+    edited = _edited(payload, "source", [(at, at + 1, "")])
+    parts = sr.parts_of(edited)
     assert statuses(edited) == ["done", "pending", "done", "done"] and parts.segments[0] is old.segments[0]
     assert parts.segments[2]["source_start"] == old.segments[2]["source_start"] - 1
     assert parts.segments[2]["result"] is old.segments[2]["result"]
@@ -464,18 +467,18 @@ def test_an_edit_inside_one_segment_makes_only_that_record_pending() -> None:
     assert parts.history == [{"source_hash": sr.content_hash(before[a:b]), "source_span": {"start": 506, "end": 508,
                               "text": "甲术"}, "choice": "official_pair", "candidate": TERMS["甲术"][0], "offered": []}]
     assert parts.progress["completed"] == [0]
-    normalized = sr.normalize(edited, pairs_of(edited), basis)
+    normalized = sr.rebuild(edited, pairs_of(edited), basis)
     assert statuses(sr.with_parts(edited, normalized)) == ["done", "pending", "done", "done"]
     assert normalized.segments[1]["choices"] == parts.segments[1]["choices"]
     assert normalized.segments[2] is parts.segments[2]
-    assert sr.normalize(sr.with_parts(edited, normalized), pairs_of(edited), basis) == normalized
+    assert sr.rebuild(sr.with_parts(edited, normalized), pairs_of(edited), basis) == normalized
     # The re-check realigns the kept choice against its findings and confirms it in a second request.
     checked, _, applied = check(sr.with_parts(edited, normalized), 1, basis, B1)
     assert applied.outcome == "stored" and statuses(checked)[1] == "done"
     assert [c["confirmed"] for c in sr.parts_of(checked).segments[1]["choices"]] == [True]
     # Typing the scalar back makes the core read as before, so the history entry can come back.
-    retyped = sr.with_parts({**edited, "source": before}, sr.apply_edits(normalized, edited["source"], "source", [(at, at, 1)]))
-    retyped = sr.with_parts(retyped, sr.normalize(retyped, pairs_of(retyped), basis))
+    retyped = _edited(edited, "source", [(at, at, before[at])])
+    retyped = sr.with_parts(retyped, sr.rebuild(retyped, pairs_of(retyped), basis))
     assert sr.restorable(retyped) == [(0, 1)]
     restored = sr.restore(retyped, 0, 1)
     assert restored.history == [] and [(c["source_span"]["start"], c["confirmed"])
@@ -491,21 +494,22 @@ def test_normalize_maps_records_across_a_boundary_shift_and_is_idempotent() -> N
         payload, basis, _ = check(payload, index, basis, B1)
     payload = sr.with_parts(payload, sr.set_finished(sr.set_finished(sr.parts_of(payload), 0, True), 1, True))
     # 400 scalars into paragraph 0 push paragraph 2 into a segment of its own.
-    before = payload["source"]
-    parts = sr.apply_edits(sr.parts_of(payload), before, "source", [(100, 100, 400)])
-    edited = sr.with_parts({**payload, "source": before[:100] + "增" * 400 + before[100:]}, parts)
+    parts = sr.parts_of(payload)
+    edited = _edited(payload, "source", [(100, 100, "增" * 400)])
     pairs = pairs_of(edited)
     assert len(pairs) == 4
-    normalized = sr.normalize(edited, pairs, basis)
+    normalized = sr.rebuild(edited, pairs, basis)
     after = sr.with_parts(edited, normalized)
     assert statuses(after) == ["pending", "pending", "done", "done"]
-    assert normalized.segments[2] == {**parts.segments[1], "index": 2}
-    assert normalized.segments[3] == {**parts.segments[2], "index": 3}
-    alpha = parts.segments[0]["choices"][0]
+    for i in (1, 2):
+        row = parts.segments[i]
+        assert normalized.segments[i+1] == {**row, "index": i+1, "source_start": row["source_start"]+400,
+                                            "source_end": row["source_end"]+400}
+    alpha = {**parts.segments[0]["choices"][0], "confirmed": False}
     assert normalized.segments[1]["choices"] == [{**alpha, "source_span": {"start": 4, "end": 6, "text": "甲术"}}]
     assert normalized.segments[0]["choices"] == [] and normalized.history == []
     assert normalized.progress == {"current": None, "completed": [2]}
-    assert sr.normalize(after, pairs, basis) == normalized
+    assert sr.rebuild(after, pairs, basis) == normalized
 
 
 def _duplicate_pairs() -> tuple[dict, dict]:
@@ -534,9 +538,7 @@ def _duplicate_pairs() -> tuple[dict, dict]:
 def _shifted(payload: dict) -> dict:
     """Apply the actual input transaction. The second source occurrence
     moves with the insertion even though it cannot be identified by text."""
-    before = payload["source"]
-    parts = sr.apply_edits(sr.parts_of(payload), before, "source", [(1190, 1190, 2)])
-    return sr.with_parts({**payload, "source": before[:1190] + "新增" + before[1190:]}, parts)
+    return _edited(payload, "source", [(1190, 1190, "新增")])
 
 
 def test_reopen_does_not_move_a_changed_paragraphs_approval_to_an_appended_copy(contract_source) -> None:
@@ -547,20 +549,20 @@ def test_reopen_does_not_move_a_changed_paragraphs_approval_to_an_appended_copy(
         heading, first, second = value[side].split("\n\n")
         value[side] = "\n\n".join([heading, first[:-1] + "Z", second, first])
     payload = manuscript.parse_workfile(json.dumps(value))
-    parts = sr.normalize(payload, pairs_of(payload), cases["basis"])
+    parts = sr.rebuild(payload, pairs_of(payload), cases["basis"])
     assert [[(c["choice"], c["confirmed"]) for c in r["choices"]] for r in parts.segments] == [
         [], [(sr.OFFICIAL_PAIR, False)], [(sr.NOT_A_TERM, True)], []]
     assert parts.progress["completed"] == [0, 2]
     saved = manuscript.serialize_workfile(sr.with_parts(payload, parts))
     restored = manuscript.parse_workfile(saved)
-    assert sr.normalize(restored, pairs_of(restored), cases["basis"]) == parts
+    assert sr.rebuild(restored, pairs_of(restored), cases["basis"]) == parts
 
 
 def test_identical_paragraphs_keep_their_own_choices_when_the_pairing_shifts() -> None:
     payload, basis = _duplicate_pairs()
     parts = sr.parts_of(payload)
     edited = _shifted(payload)
-    normalized = sr.normalize(edited, pairs_of(edited), basis, reopening=False)
+    normalized = sr.rebuild(edited, pairs_of(edited), basis, reopening=False)
     first, second = normalized.segments
     # The paragraph whose text changed is the one that loses its result, and it
     # keeps its own choice, unconfirmed, where it now sits.
@@ -573,13 +575,13 @@ def test_identical_paragraphs_keep_their_own_choices_when_the_pairing_shifts() -
     assert second["choices"] == parts.segments[1]["choices"]
     assert [(c["choice"], c["confirmed"]) for c in second["choices"]] == [(sr.NOT_A_TERM, True)]
     assert normalized.history == []
-    assert sr.normalize(sr.with_parts(edited, normalized), pairs_of(edited), basis) == normalized
+    assert sr.rebuild(sr.with_parts(edited, normalized), pairs_of(edited), basis) == normalized
 
 
 def test_a_new_direction_on_identical_paragraphs_keeps_each_choice_on_its_own_text() -> None:
     payload, basis = _duplicate_pairs()
     edited = {**_shifted(payload), "direction": "zh"}
-    normalized = sr.normalize(edited, pairs_of(edited), basis, reopening=False)
+    normalized = sr.rebuild(edited, pairs_of(edited), basis, reopening=False)
     # A new direction ends every result; it does not move a choice to the other
     # paragraph that happens to read the same.
     assert [r["status"] for r in normalized.segments] == ["pending", "pending"]
@@ -594,14 +596,15 @@ def _short_after_edit() -> tuple[dict, sr.Parts]:
     payload = choose_all(payload, 0, [(4, sr.OFFICIAL_PAIR, TERMS["甲术"][0]["candidate_id"])])
     payload = choose_all(payload, 1, [(4, sr.OFFICIAL_PAIR, TERMS["丙术"][0]["candidate_id"])])
     before = payload["source"]
-    parts = sr.apply_edits(sr.parts_of(payload), before, "source", [(1000, 1200, 0)])
-    return sr.with_parts({**payload, "source": before[:1000] + before[1200:]}, parts), parts
+    edited = {**payload, "source": before[:1000] + before[1200:]}
+    parts = sr.rebuild(edited, pairs_of(edited), basis, reopening=False, batches={"source": [(1000, 1200, 0)]})
+    return sr.with_parts(edited, parts), parts
 
 
 def test_leaving_long_mode_moves_every_choice_to_history() -> None:
     edited, parts = _short_after_edit()
     # The document supplies no review windows on returning to a single request.
-    normalized = sr.normalize(edited, [])
+    normalized = sr.rebuild(edited, [])
     hashes = [sr.content_hash(edited["source"][r["source_start"]:r["source_end"]]) for r in parts.segments]
     assert normalized.segments == [] and normalized.progress == {"current": None, "completed": []}
     assert [(e["source_hash"], e["source_span"]["text"]) for e in normalized.history] == [
@@ -617,9 +620,9 @@ def test_more_than_512_history_entries_fail_with_the_code() -> None:
              "candidate": None, "offered": []}
     full = {**edited, "segment_choice_history": [entry] * 511}
     with pytest.raises(manuscript.WorkfileError) as error:
-        sr.normalize(full, [])
+        sr.rebuild(full, [])
     assert error.value.code == "workfile_too_many_entries"
-    assert len(sr.normalize(full, [], check_limits=False).history) == 513
+    assert len(sr.rebuild(full, [], check_limits=False).history) == 513
 
 
 # ---- saved results: a reopened manuscript before its live basis check ----
@@ -752,20 +755,17 @@ def test_shared_duplicate_attribution_cases_match_web_contract(contract_source) 
     for case in suite["cases"]:
         case_id = case["id"]
         payload = manuscript.parse_workfile(json.dumps(case["workfile"]))
-        parts = sr.parts_of(payload)
+        batches = {}
         for edit in case["edits"]:
             if "side" in edit:
                 side = edit["side"]
                 before = payload[side]
                 start, old_end, inserted = edit["start"], edit["old_end"], edit["insert"]
-                parts = sr.apply_edits(parts, before, side, [(start, old_end, len(inserted))])
-                payload = sr.with_parts({**payload, side: before[:start] + inserted + before[old_end:]}, parts)
-            elif "direction" in edit:
-                payload = sr.with_parts({**payload, "direction": edit["direction"]}, parts)
+                batches[side] = [(start, old_end, len(inserted))]
+                payload[side] = before[:start] + inserted + before[old_end:]
             else:
-                payload = sr.with_parts({**payload, "alignments": edit["alignments"]}, parts)
-        pairs = pair_segments(payload["source"], payload["target"], alignments=payload["alignments"])
-        normalized = sr.normalize(payload, pairs, basis)
+                payload.update(edit)
+        normalized = sr.rebuild(payload, pairs_of(payload), basis, reopening=not batches, batches=batches)
         saved = manuscript.serialize_workfile(sr.with_parts(payload, normalized))
         written = json.loads(saved)
         expected = case["expected"]
@@ -776,7 +776,7 @@ def test_shared_duplicate_attribution_cases_match_web_contract(contract_source) 
         assert [[h["choice"], h["source_span"]["text"]] for h in written["segment_choice_history"]] == expected[
             "history_choices"], case_id
         reopened = manuscript.parse_workfile(saved)
-        again = sr.normalize(reopened, pair_segments(
+        again = sr.rebuild(reopened, pair_segments(
             reopened["source"], reopened["target"], alignments=reopened["alignments"]), basis)
         assert manuscript.serialize_workfile(sr.with_parts(reopened, again)) == saved, case_id
 
@@ -815,7 +815,7 @@ def test_shared_operation_traces_match_web_contract(contract_source) -> None:
 
     def normalize_payload(payload_now: dict, basis_now: dict | None) -> dict:
         pairs = pair_segments(payload_now["source"], payload_now["target"], alignments=payload_now["alignments"])
-        return sr.with_parts(payload_now, sr.normalize(payload_now, pairs, basis_now))
+        return sr.with_parts(payload_now, sr.rebuild(payload_now, pairs, basis_now))
 
     def delete_paragraph_splice(text: str, index: int) -> tuple[str, int, int]:
         blocks = text.split("\n\n")
@@ -894,16 +894,16 @@ def test_shared_operation_traces_match_web_contract(contract_source) -> None:
                 s_before, t_before = payload["source"], payload["target"]
                 s_after, s_start, s_end = delete_paragraph_splice(s_before, step["paragraph"])
                 t_after, t_start, t_end = delete_paragraph_splice(t_before, step["paragraph"])
-                parts = sr.apply_edits(sr.parts_of(payload), s_before, "source", [(s_start, s_end, 0)])
-                parts = sr.apply_edits(parts, t_before, "target", [(t_start, t_end, 0)])
-                payload = normalize_payload(sr.with_parts({**payload, "source": s_after, "target": t_after}, parts), basis)
+                payload = {**payload, "source": s_after, "target": t_after}
+                parts = sr.rebuild(payload, pairs_of(payload), basis, reopening=False,
+                                   batches={"source": [(s_start, s_end, 0)], "target": [(t_start, t_end, 0)]})
+                payload = sr.with_parts(payload, parts)
             elif op == "replace_text":
                 side = step["side"]
                 before = payload[side]
                 after = before.replace(step["find"], step["replace"], 1)
                 start, old_end, new_len = minimal_splice(before, after)
-                parts = sr.apply_edits(sr.parts_of(payload), before, side, [(start, old_end, new_len)])
-                payload = normalize_payload(sr.with_parts({**payload, side: after}, parts), basis)
+                payload = _edited(payload, side, [(start, old_end, after[start:start + new_len])])
             elif op == "set_direction":
                 payload = normalize_payload({**payload, "direction": step["direction"]}, basis)
             elif op == "set_progress":
@@ -977,7 +977,7 @@ def test_parts_for_file_keeps_at_most_512_stateful_records_and_roundtrips() -> N
     pairs = pairs_of(base)
     assert len(pairs) == 520
 
-    parts = sr.normalize(base, pairs, check_limits=False)
+    parts = sr.rebuild(base, pairs, check_limits=False)
     empty_file, left_out = sr.parts_for_file(parts)
     assert empty_file.segments == [] and not left_out
 
@@ -1009,7 +1009,7 @@ def test_parts_for_file_keeps_at_most_512_stateful_records_and_roundtrips() -> N
     assert sparse.progress == {"current": 0, "completed": [1]}
     raw = manuscript.serialize_workfile(sr.with_parts(base, sparse))
     saved = manuscript.parse_workfile(raw)
-    reopened = sr.normalize(saved, pairs, check_limits=False)
+    reopened = sr.rebuild(saved, pairs, check_limits=False)
     assert reopened.progress == {"current": 3, "completed": [at]}
     assert reopened.segments[at]["status"] == "done" and len(reopened.segments[at]["choices"]) == 1
     assert manuscript.serialize_workfile(sr.with_parts(saved, sr.parts_for_file(reopened)[0])) == raw
@@ -1034,3 +1034,18 @@ def test_parts_for_file_keeps_at_most_512_stateful_records_and_roundtrips() -> N
     trimmed, left_out = sr.parts_for_file(sr.Parts(all_chosen, [], {"current": 519, "completed": []}))
     assert left_out and len(trimmed.segments) == 512 and trimmed.progress["current"] == 511
     assert [e["source_hash"] for e in trimmed.history] == [r["source_hash"] for r in all_chosen[511:519]]
+
+
+def test_choice_in_unread_window_moves_once_after_an_edit_in_an_earlier_window():
+    payload, basis = _duplicate_pairs()
+    store = DocumentEditStore(sessions.Session(), editor_state_provider=dict, on_direction_changed=lambda: False)
+    store.open_document(payload)
+    source = store.payload["source"]
+    store.edit_text("source", "加" + source, edit=(0, 0, 1))
+    at = source.rindex("甲术") + 1
+    text = store.payload["source"]
+    store.edit_text("source", text[:at] + "新" + text[at:], edit=(at, at, 1))
+    row = store.records(basis)[1]
+    assert row["source_start"] == at
+    assert row["choices"][0]["source_span"] == {"start": 1, "end": 3, "text": "甲术"}
+    assert not store.payload["segment_choice_history"]

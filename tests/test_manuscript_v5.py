@@ -303,10 +303,9 @@ def test_a_result_is_current_only_under_the_features_it_was_made_with() -> None:
     v5_payload, _ = _long_payload(None, file_features=[AMB])
     assert sr.record_view(v5_payload["segments"][0], v5_payload, BASIS, (AMB,)).state == "current"
     assert sr.record_view(v5_payload["segments"][0], v5_payload, BASIS, ()).state == "stale"
-    # The plan follows the same rule, and the cached views see a feature change.
-    views = sr.RecordViews()
-    assert sr.term_plan(v4_payload, pairs, BASIS, views=views, features=()).due == ()
-    assert sr.term_plan(v4_payload, pairs, BASIS, views=views, features=(AMB,)).due == (0, 1, 2)
+    # The plan follows the same rule, including a feature change.
+    assert sr.term_plan(v4_payload, pairs, BASIS, features=()).due == ()
+    assert sr.term_plan(v4_payload, pairs, BASIS, features=(AMB,)).due == (0, 1, 2)
 
 
 def test_a_stored_response_carries_the_features_it_was_asked_with() -> None:
@@ -399,19 +398,19 @@ def test_one_invalidated_alignment_leaves_the_other_records_done() -> None:
     payload.update(source=source, target=target, alignments=alignments,
                    segments=[_record(i, source, target, p, [], alignment_input=inputs[i]) for i, p in enumerate(pairs)],
                    segment_choice_history=[], progress={"current": None, "completed": [0, 1, 2]})
-    parts = sr.normalize(payload, pairs, BASIS)
+    parts = sr.rebuild(payload, pairs, BASIS)
     assert [r["status"] for r in parts.segments] == ["done"] * 3
 
     # The middle alignment is invalidated (as an edit crossing its boundary does).
     payload["alignments"] = [alignments[0], alignments[2]]
     # Before: segmentation-v1 had one whole-manuscript manual pair, so nothing stayed done.
-    before = sr.normalize(payload, pair_segments(source, target, alignments=payload["alignments"]), BASIS)
-    assert [r["status"] for r in before.segments] == ["pending"]
+    before = pair_segments(source, target, alignments=payload["alignments"])
+    assert [p.status for p in before] == [STATUS_NEEDS_MANUAL_SPLIT]
     # Now: the two aligned paragraphs keep their done records; the gap waits for a manual split.
     pairs, version = pair_segments_with_gaps(source, target, alignments=payload["alignments"])
     assert version == GAP_SEGMENTATION_VERSION
     assert [p.status for p in pairs] == [STATUS_READY, STATUS_NEEDS_MANUAL_SPLIT, STATUS_READY]
-    parts = sr.normalize(payload, pairs, BASIS, version=version)
+    parts = sr.rebuild(payload, pairs, BASIS, version=version)
     assert [r["status"] for r in parts.segments] == ["done", "pending", "done"]
     assert {r["segmentation_version"] for r in parts.segments} == {GAP_SEGMENTATION_VERSION}
     assert parts.progress["completed"] == [0, 2]
@@ -422,7 +421,7 @@ def test_one_invalidated_alignment_leaves_the_other_records_done() -> None:
     # The alignment comes back (undo): segmentation-v1 again.
     payload["alignments"] = alignments
     pairs, version = pair_segments_with_gaps(source, target, alignments=alignments)
-    parts = sr.normalize(sr.with_parts(payload, parts), pairs, BASIS, version=version)
+    parts = sr.rebuild(sr.with_parts(payload, parts), pairs, BASIS, version=version)
     assert {r["segmentation_version"] for r in parts.segments} == {SEGMENTATION_VERSION}
     reopened = manuscript.parse_workfile(manuscript.serialize_workfile(sr.with_parts(payload, parts)))
     assert {r["segmentation_version"] for r in reopened["segments"]} == {SEGMENTATION_VERSION}

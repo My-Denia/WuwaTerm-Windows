@@ -309,7 +309,7 @@ def test_explicit_cross_paragraph_alignment_maps_protected_target_paragraphs_acc
         "target_index": 1, "target_hash": hashlib.sha256(b"Protected line one.").hexdigest(),
         "source_hash": None, "direction": None, "origin": "manual",
     }])
-    links = ctrl.edits.ownership.snapshot.review_links()
+    links = ctrl.edits.ownership.query("review_links")
     assert [(i, protected) for i, _, _, protected in links] == [(0, True), (1, False)]
 
     req = clqa.ConsistencyPropagationRequest(
@@ -345,7 +345,7 @@ def test_explicit_cross_paragraph_alignment_maps_protected_target_paragraphs_acc
 
 def _mapped(src, tgt, indices):
     ctrl = _controller(src, tgt)
-    spans = [(i, a, b) for i, _, (a, b), _ in ctrl.edits.ownership.snapshot.review_links() if i in indices]
+    spans = [(i, a, b) for i, _, (a, b), _ in ctrl.edits.ownership.query("review_links") if i in indices]
     return clqa.map_lqa_segments_to_review_pairs(ctrl.edits.current_pairs(), spans)
 
 
