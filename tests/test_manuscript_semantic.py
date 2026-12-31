@@ -130,10 +130,11 @@ class Server:
         return [body for p, body in self.requests if p == path]
 
 
-def make_view(server: Server, source: str, target: str, direction: str = "en", *, alignments=None) -> ManuscriptView:
+def make_view(server: Server, source: str, target: str, direction: str = "en", *,
+              alignments=None, memory=None) -> ManuscriptView:
     client = ApiClient("https://example.invalid", token_provider=lambda: "test-token",
                        _test_transport=httpx.MockTransport(server))
-    view = ManuscriptView(client)
+    view = ManuscriptView(client, translation_memory=memory)
     value = empty_workfile()
     value.update(source=source, target=target, direction=direction, alignments=alignments)
     view._replace_document(value)
@@ -162,6 +163,61 @@ def two_issues(source, target):
         issue(source, target, source_quote="不会出发", target_quote="will leave", replace="will leave",
               replacement="will not leave", seed="2"),
     ]
+
+
+def test_single_review_and_edit_keep_the_other_windows_untouched(qapp, monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    from wuwaterm_client import segment_records as sr
+    from wuwaterm_client import translation_memory as tm
+    from wuwaterm_client.ui import editor_widget
+
+    server = Server()
+    memory = tm.TranslationMemory(tmp_path / "tm.sqlite3")
+    memory.add("甲", "A", "en")
+    source, target = "\n\n".join(["甲" * 1500] * 4), "\n\n".join(["A" * 1500] * 4)
+    view = make_view(server, source, target, memory=memory)
+    view.tm_panel.set_expanded(False)
+    reviews = view._controller.reviews
+    reviews.capabilities = frozenset(server.capabilities)
+    view._controller.edits.records(None)
+    view._session.failures[1] = "failed"
+    view._show_track(TRACK_SEGMENTS)
+    model = view.segment_list.source_model
+    before = list(model)
+    assert len(before) == 4
+    with monkeypatch.context() as patch:
+        patch.setattr(sr, "content_hash", Mock(wraps=sr.content_hash))
+        patch.setattr(memory, "_connect", Mock(wraps=memory._connect))
+        view.segment_list.setCurrentRow(1)
+        sr.content_hash.assert_not_called()
+        memory._connect.assert_not_called()
+
+    resets, changed = [], []
+    model.modelReset.connect(lambda: resets.append(True))
+    model.dataChanged.connect(lambda first, last, *_: changed.append((first.row(), last.row())))
+    monkeypatch.setattr(view, "_segment_row", Mock(wraps=view._segment_row))
+
+    async def review():
+        await reviews.run_segments(reviews.semantic_generation, lambda: {1: 1}, supplement=frozenset({1}))
+        await view._api_client.aclose()
+
+    asyncio.run(review())
+    assert len(server.sent("/v1/semantic-reviews")) == 1
+    assert not resets and changed == [(1, 1)]
+    assert view._segment_row.call_count == 1
+    assert all(model.row_at(i) is before[i] for i in (0, 2, 3))
+    assert view.segment_list.currentRow() == 1
+
+    start = view._controller.edits.current_pairs()[1].target.core_start + 5
+    changed_text = target[:start] + "😀" + target[start + 1:]
+    monkeypatch.setattr(editor_widget, "compute_minimal_splice", Mock(wraps=editor_widget.compute_minimal_splice))
+    view._apply_edit({"target": changed_text}, edits=[("target", start, start + 1, 1)])
+    editor_widget.compute_minimal_splice.assert_not_called()
+    assert view.target_edit.toPlainText() == changed_text
+    assert view.target_edit.position_of_raw_offset(start + 1) == start + 2
+    view._undo_replace()
+    assert view.target_edit.raw_text() == target
 
 
 @pytest.mark.parametrize("failure", [None, 500, 401, 429, "not_reviewed"])

@@ -968,13 +968,16 @@ def carry_results(parts: Parts, later: Parts, restored, previous) -> Parts:
 
 # ---- history and progress (SPEC "Runtime" step 8, "Progress") ----
 
-def restorable(payload: Mapping[str, Any]) -> list[tuple[int, int]]:
+def restorable(payload: Mapping[str, Any], index: int | None = None) -> list[tuple[int, int]]:
     """``(history position, record index)`` pairs that ``restore`` accepts: the
     record's source core has the entry's hash, the span reads the same there,
     and the record has no choice at that span."""
     parts, source = parts_of(payload), payload["source"]
+    if not parts.history or (index is not None and not 0 <= index < len(parts.segments)):
+        return []
     by_hash: dict[str, list[int]] = {}
-    for i, record in enumerate(parts.segments):
+    for i in range(len(parts.segments)) if index is None else (index,):
+        record = parts.segments[i]
         by_hash.setdefault(content_hash(source[record["source_start"]:record["source_end"]]), []).append(i)
     out = []
     for position, entry in enumerate(parts.history):
@@ -990,7 +993,7 @@ def restorable(payload: Mapping[str, Any]) -> list[tuple[int, int]]:
 
 def restore(payload: Mapping[str, Any], position: int, index: int) -> Parts:
     """Move a history entry into record ``index`` as an unconfirmed choice."""
-    if (position, index) not in restorable(payload):
+    if (position, index) not in restorable(payload, index):
         raise ValueError("this history entry cannot be restored into this record")
     parts = parts_of(payload)
     entry, record = parts.history[position], parts.segments[index]

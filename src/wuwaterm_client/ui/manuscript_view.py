@@ -274,7 +274,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # The steps themselves are the controller's (document_edits.EditHistory);
         # this half only supplies the editor's own view state.
         self._conflict_mode = False
-        self._conflict_indexes: list[int] = []
         self._document_state: tuple[Path | None, bool, int, object] | None = None
         # Work position (see work_position): the editor last focused, an issue
         # fingerprint waiting for its review to come back, and a counter that
@@ -308,7 +307,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._history_removal = False
         # Layer 1 rows listed: (pair index, finding with whole-text spans), and
         # whether the pairing last rendered had anything to send.
-        self._l1_rows: list[tuple[int, dict]] = []
         self._l1_sendable = False
         # Subtitle QA is session-only: the selected preset is never written to
         # the manuscript, and the last report is just this render's result.
@@ -871,7 +869,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.segment_choice_action.clicked.connect(self._segment_choice_primary)
         self.segment_choice_remove = seg.segment_choice_remove
         self.segment_choice_remove.clicked.connect(self._segment_choice_removed)
-        self._segment_choice_rows: list[tuple] = []
         self.translate_segment_button = seg.translate_segment_button
         self.translate_segment_button.clicked.connect(self._translate_segment)
 
@@ -920,8 +917,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._render_layer_overview()
         running = controller.reviews.structure_running()
         pairs = self._controller.edits.cached_pairs()
-        if pairs is None and (self._l1_rows or self.l1_list.count()):
-            self._l1_rows = []
+        if pairs is None and self.l1_list.count():
             self.l1_list.clear()
             self.l1_list.hide()
         if hasattr(self, "inspector") and self.inspector.isHidden() and not self._covered_count and not state.results:
@@ -991,24 +987,22 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                     side = strings.MANUSCRIPT_L1_SOURCE if finding["source_span"] else strings.MANUSCRIPT_L1_TARGET
                     texts.append(strings.MANUSCRIPT_L1_ITEM.format(number=number, rule=rule, side=side,
                                                                    text=span["text"]))
-        if rows != self._l1_rows or self.l1_list.count() != len(rows):
-            self._l1_rows = rows
-            self.l1_list.blockSignals(True)
-            self.l1_list.set_rows([
-                ReviewRow(text=text, state=review_states.NEEDS_CHECK, tooltip=text)
-                for text in texts
-            ])
-            self.l1_list.setCurrentRow(-1)
-            self.l1_list.blockSignals(False)
+        if rows != [row.user_data for row in self.l1_list.source_model]:
+            with QSignalBlocker(self.l1_list):
+                self.l1_list.set_rows([
+                    ReviewRow(text=text, state=review_states.NEEDS_CHECK, tooltip=text, user_data=data)
+                    for text, data in zip(texts, rows, strict=True)
+                ])
+                self.l1_list.setCurrentRow(-1)
         self.l1_list.setVisible(bool(rows) and not unavailable)
         self.l1_list.fit_height()
 
     def _select_l1_row(self, row: int) -> None:
         """Locate a Layer 1 finding: its span, or the whole segment when the
         finding is about the segment (empty translation, layout counts)."""
-        if not 0 <= row < len(self._l1_rows):
+        if (item := self.l1_list.row_at_proxy(row)) is None:
             return
-        index, finding = self._l1_rows[row]
+        index, finding = item.user_data
         pairs = self._controller.edits.cached_pairs() or []
         with self.scroll_sync.suspended():
             if finding["source_span"] is not None:
@@ -1123,7 +1117,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             # The memory panel is not a row of the segment list: when the terms
             # track is the one showing, nothing above would refresh it.
             self._refresh_tm_panel(following=True)
-        self.workbenchStatusChanged.emit()
+        if not self._derived_timer.isActive():
+            self.workbenchStatusChanged.emit()
 
     def _highlight_segment_row(self, pairs: list, index: int) -> None:
         if pairs is not self._segment_rows or not 0 <= index < self.segment_list.count():
@@ -1363,7 +1358,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._refresh_subtitle_qa()
         self._update_tracks()
         self._render_semantic_progress()
-        self.workbenchStatusChanged.emit()
+        if self._caret_timer.isActive():
+            self._caret_timer.stop()
+            self._follow_caret()
+        else:
+            self.workbenchStatusChanged.emit()
 
     def _has_results(self) -> bool:
         return bool(self._session.results or self._session.targets or self._session.failures) or any(r["status"] != "pending" for r in self._payload.get("segments") or ())
@@ -1418,7 +1417,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def hide_handled(self, value: bool) -> None:
         self.handled_toggle.setChecked(not bool(value))
 
-    def _refresh_semantic(self) -> None:
+    def _refresh_semantic(self, *, refresh_progress: bool = True) -> None:
         """One list in reading order within each confidence and action group."""
         if self.inspector.isHidden() and self._session.results:
             # Never offer a hidden, superseded issue for a shortcut. Rebuild
@@ -1483,7 +1482,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._select_pending_issue()
         self.semantic_list.setVisible(bool(rows))
         self._render_issue(self._current_issue())
-        self._render_semantic_progress()
+        if refresh_progress:
+            self._render_semantic_progress()
         self._render_layer_overview()
 
     def _review_filter_changed(self, _open: bool) -> None:
@@ -1919,36 +1919,46 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             else:
                 self.target_edit.bookmark = pair.target.core_start, pair.target.core_end
 
-    def _refresh_segments(self) -> None:
+    def _segment_row(self, pair, records, status: str) -> ReviewRow:
+        target_info = self._session.targets.get(pair.index)
+        return ReviewRow(
+            row_id=pair,
+            text=strings.MANUSCRIPT_SEGMENT_ITEM.format(
+                number=pair.index + 1,
+                status=self._segment_row_status(pair, records, status),
+                source=pair.source.core_end - pair.source.core_start,
+                target=pair.target.core_end - pair.target.core_start,
+            ),
+            state=review_states.for_segment(status),
+            state_label=strings.MANUSCRIPT_SEGMENT_STATUS[status],
+            tooltip=tr.format_target_reasons(target_info) if target_info is not None else "",
+        )
+
+    def _refresh_segments(self, changed_index: int | None = None) -> None:
         pairs = self._controller.edits.current_pairs()
         records = self._controller.reviews.segment_records()
         pending_row = self._pending_segment_row
+        same_windows = pairs is self._segment_rows
+        if same_windows and changed_index is not None and pending_row is None:
+            pair = pairs[changed_index]
+            status = self._segment_status(pair)
+            self.segment_list.source_model.update_row(changed_index, self._segment_row(pair, records, status))
+            if pair is self._current_segment():
+                self._render_segment(pair, status=status, refresh_memory=False)
+            return
+
         self._pending_segment_row = None
-        if pending_row is not None:
-            row = pending_row
-        else:
-            row = self.segment_list.currentRow()
-            if row < 0 or pairs is not self._segment_rows:
-                row = current if (current := self._segment_cursor) is not None else -1
+        row = pending_row if pending_row is not None else self.segment_list.currentRow()
+        if pending_row is None and (row < 0 or not same_windows):
+            row = current if (current := self._segment_cursor) is not None else -1
+        states = self._segment_statuses(pairs)
+        rows = [self._segment_row(pair, records, status) for pair, status in zip(pairs, states, strict=True)]
         with QSignalBlocker(self.segment_list):
             self._segment_rows = pairs
-            seg_rows = []
-            for pair, status in zip(pairs, self._segment_statuses(pairs), strict=True):
-                target_info = self._session.targets.get(pair.index)
-                seg_rows.append(
-                    ReviewRow(
-                        text=strings.MANUSCRIPT_SEGMENT_ITEM.format(
-                            number=pair.index + 1,
-                            status=self._segment_row_status(pair, records, status),
-                            source=pair.source.core_end - pair.source.core_start,
-                            target=pair.target.core_end - pair.target.core_start,
-                        ),
-                        state=review_states.for_segment(status),
-                        state_label=strings.MANUSCRIPT_SEGMENT_STATUS[status],
-                        tooltip=tr.format_target_reasons(target_info) if target_info is not None else "",
-                    )
-                )
-            self.segment_list.set_rows(seg_rows)
+            if same_windows:
+                self.segment_list.apply_rows(rows)
+            else:
+                self.segment_list.set_rows(rows)
             self.segment_list.setCurrentRow(row if row < len(pairs) else -1)
         pair = self._current_segment()
         if pending_row is not None and pair is not None and pair.index != self._segment_cursor:
@@ -1956,7 +1966,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             # it lists this text, the row is the selected segment.
             self._segment_cursor = pair.index
             self._select_cores(pair)
-        self._render_segment(pair)
+        self._render_segment(pair, status=states[pair.index] if pair else None)
 
     def _segment_row_status(self, pair, records: list | None, state: str) -> str:
         """The row's state, its finished mark and its choices, in words."""
@@ -1992,14 +2002,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         row = self.segment_list.currentRow()
         return self._segment_rows[row] if 0 <= row < len(self._segment_rows) else None
 
-    def _render_segment(self, pair, *, refresh_memory: bool = True) -> None:
+    def _render_segment(self, pair, *, refresh_memory: bool = True, status: str | None = None) -> None:
         records = self._controller.reviews.segment_records() if pair is not None else None
         record = records[pair.index] if records is not None and pair.index < len(records) else None
         if pair is None:
             self.segment_hint.clear()
             self.translate_segment_button.hide()
         else:
-            status = self._segment_status(pair)
+            status = status or self._segment_status(pair)
             hints = []
             if status in strings.MANUSCRIPT_SEGMENT_HINT:
                 hints.append(strings.MANUSCRIPT_SEGMENT_HINT[status])
@@ -2043,38 +2053,32 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         one still confirmed after an edit of the translation alone; the Web
         shows them all as waiting. Only an unconfirmed choice of a record with a
         result needs reconfirmation."""
-        rows: list[tuple] = []
         choice_model_rows: list[ReviewRow] = []
         if index is not None:
             record = self._payload["segments"][index]
             pending = record["status"] == "pending"
             for choice in record["choices"]:
-                rows.append(("choice", choice))
                 template = (strings.MANUSCRIPT_SEGMENT_CHOICE_WAITING if pending
                             else strings.MANUSCRIPT_SEGMENT_CHOICE_ITEM if choice["confirmed"]
                             else strings.MANUSCRIPT_SEGMENT_CHOICE_UNCONFIRMED)
                 choice_model_rows.append(
-                    ReviewRow(text=template.format(text=choice["source_span"]["text"],
-                                                   choice=self._describe_choice(choice)))
+                    ReviewRow(user_data=("choice", choice), text=template.format(
+                        text=choice["source_span"]["text"], choice=self._describe_choice(choice)))
                 )
             history = sr.parts_of(self._payload).history
-            for position, target in sr.restorable(self._payload):
-                if target == index:
-                    entry = history[position]
-                    rows.append(("history", position))
-                    choice_model_rows.append(
-                        ReviewRow(text=strings.MANUSCRIPT_SEGMENT_CHOICE_HISTORY.format(
-                            text=entry["source_span"]["text"], choice=self._describe_choice(entry)))
-                    )
+            for position, _ in sr.restorable(self._payload, index):
+                entry = history[position]
+                choice_model_rows.append(
+                    ReviewRow(user_data=("history", position), text=strings.MANUSCRIPT_SEGMENT_CHOICE_HISTORY.format(
+                        text=entry["source_span"]["text"], choice=self._describe_choice(entry)))
+                )
         self.segment_choices.set_rows(choice_model_rows)
-        self._segment_choice_rows = rows
-        self.segment_choices.setVisible(bool(rows))
-        self.segment_choice_action.setVisible(bool(rows))
-        self.segment_choice_remove.setVisible(bool(rows))
+        for widget in (self.segment_choices, self.segment_choice_action, self.segment_choice_remove):
+            widget.setVisible(bool(choice_model_rows))
 
     def _selected_segment_choice(self) -> tuple | None:
-        row = self.segment_choices.currentRow()
-        return self._segment_choice_rows[row] if 0 <= row < len(self._segment_choice_rows) else None
+        row = self.segment_choices.current_row_data()
+        return row.user_data if row is not None else None
 
     def _reconfirmable(self, index: int, choice: dict) -> bool:
         """An unconfirmed choice can be confirmed again only against a checked
@@ -2771,7 +2775,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._update_replacement()
         self.undo_button.setEnabled(self._controller.edits.can_undo() and not composing)
         self.redo_button.setEnabled(self._controller.edits.can_redo() and not composing)
-        self.remove_choice_button.setEnabled(0 <= self.conflict_list.currentRow() < len(self._conflict_indexes))
+        self.remove_choice_button.setEnabled(self.conflict_list.current_row_data() is not None)
         self.resolve_conflicts_save_button.setEnabled(not composing and not busy)
         self.export_prose_button.setEnabled(not composing)
         self.entity_profiles_button.setText(
@@ -3499,13 +3503,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return
         raw = self._payload["target"]
         changed = raw[:span["start"]] + replacement + raw[span["end"]:]
-        if not self.target_edit.can_display(changed):
+        if not self.target_edit.can_display(changed, splice=(span["start"], span["end"], replacement)):
             self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
             return
         edits = [("target", span["start"], span["end"], len(replacement))]
         self._apply_edit({"target": changed}, edits=edits)
         self.status_label.setText(strings.MANUSCRIPT_REPLACED)
-        self._update_controls()
 
     def _undo_replace(self) -> None:
         self._step_history(undo=True)
@@ -4873,12 +4876,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if history:
             # The same list, for a save refused because the choice history is
             # over its cap: the owner removes entries until it fits.
-            self._conflict_indexes = list(range(len(history)))
             self.conflict_label.setText(strings.MANUSCRIPT_HISTORY_FULL.format(
                 count=len(history), limit=MAX_SEGMENT_CHOICE_HISTORY))
             self.remove_choice_button.setText(strings.MANUSCRIPT_REMOVE_HISTORY_CHOICE)
             self.conflict_list.set_rows([
                 ReviewRow(
+                    user_data=number - 1,
                     text=strings.MANUSCRIPT_HISTORY_ITEM.format(
                         number=number, text=entry["source_span"]["text"], choice=self._describe_choice(entry)
                     )
@@ -4899,7 +4902,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self._conflict_mode and not groups:
             _, remaining_duplicates = sanitize_duplicate_choices(self._payload)
         has_conflicts = self._conflict_mode and (bool(groups) or remaining_duplicates > 0)
-        self._conflict_indexes = [index for group in groups for index in group]
         conflict_rows: list[ReviewRow] = []
         for group_number, group in enumerate(groups, 1):
             for index in group:
@@ -4913,6 +4915,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 context = context.replace("\r\n", " ↵ ").replace("\n", " ↵ ").replace("\r", " ↵ ")
                 conflict_rows.append(
                     ReviewRow(
+                        user_data=index,
                         text=strings.MANUSCRIPT_CHOICE_ITEM.format(
                             group=group_number, number=index + 1, decision=decision, context=context,
                             start=start + 1, end=end,
@@ -4933,15 +4936,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if not self._input_ready():
             return
         row = self.conflict_list.currentRow()
-        if not 0 <= row < len(self._conflict_indexes):
+        if (item := self.conflict_list.current_row_data()) is None:
             return
         if self._history_removal:
-            self._apply_parts_edit(self._controller.edits.remove_history_choice(row),
+            self._apply_parts_edit(self._controller.edits.remove_history_choice(item.user_data),
                                    strings.MANUSCRIPT_HISTORY_CHOICE_REMOVED)
             self._refresh_conflicts()
             self.conflict_list.setCurrentRow(min(row, self.conflict_list.count() - 1))
             return
-        self._commit(self._controller.edits.remove_choice(self._conflict_indexes[row]), editors=True)
+        self._commit(self._controller.edits.remove_choice(item.user_data), editors=True)
         self.status_label.setText(strings.MANUSCRIPT_CHOICE_REMOVED)
 
     def export_prose(self, _checked: bool = False) -> bool:

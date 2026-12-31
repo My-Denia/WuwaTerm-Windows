@@ -498,7 +498,7 @@ class DocumentEditStore:
             self._shift_reviews(before, batches, exempt)
         self.ownership = updated
         changed = landing is not None or any(before[key] != merged[key] for key in REVIEW_KEYS)
-        return EditOutcome(True, cleared, changed, batches if edits and len(edits) > 1 else None)
+        return EditOutcome(True, cleared, changed, batches if edits else None)
 
     def _shift_reviews(self, before, batches, exempt) -> None:
         parts = sr.parts_of(self.payload) if "segments" in self.payload else None
