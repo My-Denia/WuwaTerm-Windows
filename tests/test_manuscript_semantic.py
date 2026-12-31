@@ -314,6 +314,10 @@ def test_long_manuscript_without_semantic_shows_neutral_segment_progress(qapp, m
         monkeypatch.setattr(view._controller.reviews, "segment_statuses", counted)
         view._update_controls()
         assert len(set(visited)) == len(visited) == total
+        view._show_track(TRACK_SEGMENTS)
+        visited.clear()
+        view._refresh_derived()
+        assert len(set(visited)) == len(visited) == total
         assert view.semantic_progress.text() == strings.MANUSCRIPT_SEGMENTS_PROGRESS.format(done=done, total=total)
         assert not view.review_status.isHidden() and view.semantic_track_button.isHidden()
     asyncio.run(scenario())

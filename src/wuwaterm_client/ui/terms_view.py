@@ -204,33 +204,27 @@ class _TermsTableModel(QAbstractTableModel):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._matches: tuple = ()
-        self._columns: tuple[str, ...] = _COLUMNS
-        self._mode: str = "smart"
-        self._localized_result: LocalizedTermsResult | LocalizedTermCandidatesResult | None = None
-        self._localized_has_exact: bool = False
+        self._columns = _COLUMNS
+        self._result: TermsResult | LocalizedTermsResult | LocalizedTermCandidatesResult | None = None
+        self.localized_has_exact = False
         self._korean_font = QFont(_KOREAN_FONT)
 
     @property
     def matches(self) -> tuple:
-        return self._matches
+        return self._result.matches if self._result is not None else ()
 
     @property
     def localized_result(self) -> LocalizedTermsResult | LocalizedTermCandidatesResult | None:
-        return self._localized_result
-
-    @property
-    def localized_has_exact(self) -> bool:
-        return self._localized_has_exact
+        return self._result if isinstance(self._result, (LocalizedTermsResult, LocalizedTermCandidatesResult)) else None
 
     def match_at(self, row: int) -> Any:
-        return self._matches[row] if 0 <= row < len(self._matches) else None
+        return self.matches[row] if 0 <= row < len(self.matches) else None
 
     def categories(self) -> list[str]:
-        return sorted({match.category for match in self._matches})
+        return sorted({match.category for match in self.matches})
 
     def rowCount(self, parent: QModelIndex | None = None) -> int:
-        return 0 if parent is not None and parent.isValid() else len(self._matches)
+        return 0 if parent is not None and parent.isValid() else len(self.matches)
 
     def columnCount(self, parent: QModelIndex | None = None) -> int:
         return 0 if parent is not None and parent.isValid() else len(self._columns)
@@ -254,14 +248,14 @@ class _TermsTableModel(QAbstractTableModel):
             return None
         row = index.row()
         col = index.column()
-        if not (0 <= row < len(self._matches) and 0 <= col < len(self._columns)):
+        if not (0 <= row < len(self.matches) and 0 <= col < len(self._columns)):
             return None
-        match = self._matches[row]
+        match = self.matches[row]
         if role == Qt.ItemDataRole.UserRole:
             return match
         if role == Qt.ItemDataRole.FontRole:
             if (
-                self._mode != "smart"
+                self._columns is not _COLUMNS
                 and _LOCALIZED_COLUMN_LANGS.get(col) == "ko"
                 and getattr(match, "ko", None)
             ):
@@ -269,7 +263,7 @@ class _TermsTableModel(QAbstractTableModel):
             return None
         if role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
             return None
-        if self._mode == "smart":
+        if self._columns is _COLUMNS:
             if col == 0:
                 return match.zh
             if col == 1:
@@ -291,64 +285,33 @@ class _TermsTableModel(QAbstractTableModel):
             return category_display_label(match.category)
         return _match_kind_label(_localized_match_kind(match))
 
-    def set_columns(
+    def set_result(
         self,
-        mode: str,
-        columns: tuple[str, ...],
+        result: TermsResult | LocalizedTermsResult | LocalizedTermCandidatesResult | None,
         *,
-        clear_rows: bool = False,
+        empty_columns: tuple[str, ...] = _COLUMNS,
+        has_exact: bool = False,
     ) -> None:
-        drop_rows = (clear_rows or self._mode != mode) and bool(self._matches)
-        if not drop_rows and self._mode == mode and self._columns == columns:
-            if clear_rows:
-                self._localized_result = None
-                self._localized_has_exact = False
+        if result is None:
+            columns = empty_columns
+        elif isinstance(result, TermsResult):
+            columns = _COLUMNS
+        elif isinstance(result, LocalizedTermCandidatesResult) or any(
+            isinstance(match, LocalizedTermCandidateMatch) for match in result.matches
+        ):
+            columns = _LOCALIZED_CANDIDATE_COLUMNS
+        else:
+            columns = _LOCALIZED_COLUMNS
+        if self._columns is columns and self._result is result:
             return
         self.beginResetModel()
-        self._mode = mode
         self._columns = columns
-        if drop_rows or clear_rows:
-            self._matches = ()
-            self._localized_result = None
-            self._localized_has_exact = False
+        self._result = result
+        self.localized_has_exact = has_exact
         self.endResetModel()
-
-    def set_smart_matches(self, matches: tuple) -> None:
-        self.beginResetModel()
-        self._mode = "smart"
-        self._columns = _COLUMNS
-        self._matches = matches
-        self._localized_result = None
-        self._localized_has_exact = False
-        self.endResetModel()
-
-    def set_localized_result(
-        self,
-        result: LocalizedTermsResult | LocalizedTermCandidatesResult,
-        *,
-        has_exact: bool,
-        is_candidate: bool,
-    ) -> None:
-        self.beginResetModel()
-        self._mode = "localized_candidates" if is_candidate else "localized"
-        self._columns = _LOCALIZED_CANDIDATE_COLUMNS if is_candidate else _LOCALIZED_COLUMNS
-        self._matches = result.matches
-        self._localized_result = result
-        self._localized_has_exact = has_exact
-        self.endResetModel()
-
-    def clear_localized_metadata(self) -> None:
-        self._localized_result = None
-        self._localized_has_exact = False
 
     def clear_rows(self) -> None:
-        self._localized_result = None
-        self._localized_has_exact = False
-        if not self._matches:
-            return
-        self.beginResetModel()
-        self._matches = ()
-        self.endResetModel()
+        self.set_result(None, empty_columns=self._columns)
 
 
 class _TermsCategoryProxy(QSortFilterProxyModel):
@@ -888,7 +851,6 @@ class TermsView(QWidget):
         return self._request_generation
 
     def _clear_localized_summary(self) -> None:
-        self._results_model.clear_localized_metadata()
         self.localized_summary_label.clear()
         self.review_later_button.setVisible(False)
         self.add_personal_term_button.setVisible(False)
@@ -924,13 +886,13 @@ class TermsView(QWidget):
         """Make the controls describe the selected mode, not the last one."""
         localized = self._selected_source_lang() is not None
         candidates = localized and self._localized_candidates_available()
-        mode = "localized_candidates" if candidates else ("localized" if localized else "smart")
         columns = (
             _LOCALIZED_CANDIDATE_COLUMNS
             if candidates
             else (_LOCALIZED_COLUMNS if localized else _COLUMNS)
         )
-        self._results_model.set_columns(mode, columns, clear_rows=clear_rows)
+        if clear_rows or not self._results_model.matches:
+            self._results_model.set_result(None, empty_columns=columns)
         self.query_edit.setPlaceholderText(
             (
                 strings.TERMS_LOCALIZED_CANDIDATES_QUERY_PLACEHOLDER
@@ -1169,7 +1131,7 @@ class TermsView(QWidget):
         self.banner.clear()
         self._localized_blocked = False
         self._clear_localized_summary()
-        self._results_model.set_smart_matches(result.matches)
+        self._results_model.set_result(result)
         self.official_matches_updated.emit(result.matches)
         self._rebuild_category_filter()
         self._apply_request_id(result.request_id)
@@ -1199,23 +1161,15 @@ class TermsView(QWidget):
         """Project one four-language answer into the table and the detail panel."""
         self.banner.clear()
         self._localized_blocked = False
-        is_candidate_result = isinstance(result, LocalizedTermCandidatesResult) or any(
-            isinstance(match, LocalizedTermCandidateMatch) for match in result.matches
-        )
         exact_matches = filter_exact_localized_matches(result.matches)
-        has_exact = bool(exact_matches)
         # Only exact official hits feed the manuscript's collision index; a
         # prefix/contains candidate is a lexical suggestion, not an exact hit
         # of the query the owner typed (Core ADR 0028).
         self.official_matches_updated.emit(exact_matches)
-        self._results_model.set_localized_result(
-            result,
-            has_exact=has_exact,
-            is_candidate=is_candidate_result,
-        )
+        self._results_model.set_result(result, has_exact=bool(exact_matches))
         self._rebuild_category_filter()
         self._apply_request_id(result.request_id)
-        self._render_localized_summary(result, has_exact=has_exact)
+        self._render_localized_summary(result, exact_count=len(exact_matches))
         if result.matches:
             self._filter_results()
             self._show_results()
@@ -1234,12 +1188,11 @@ class TermsView(QWidget):
         self,
         result: LocalizedTermsResult | LocalizedTermCandidatesResult,
         *,
-        has_exact: bool,
+        exact_count: int,
     ) -> None:
         """Put the conclusion first and offer only the actions it supports."""
         total = len(result.matches)
-        if has_exact:
-            exact_count = len(filter_exact_localized_matches(result.matches))
+        if exact_count:
             extra = total - exact_count
             text = (
                 strings.TERMS_LOCALIZED_SUMMARY_EXACT_WITH_CANDIDATES.format(
