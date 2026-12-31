@@ -147,9 +147,8 @@ class InspectorPanelMixin:
         self.knowledge_panel = KnowledgePanel(
             self._api_client,
             inspector_body,
-            compact=True,
-            collapsible=True,
-            expanded=False,
+            on_open_settings=self.connect_requested.emit,
+            on_enter_token=self._on_enter_token,
         )
         self.knowledge_panel.toggle_button.toggled.connect(self._on_knowledge_panel_toggled)
         details.addWidget(self.knowledge_panel)
@@ -199,9 +198,7 @@ class InspectorPanelMixin:
         self.tm_promote_bar.hide()
         details.addWidget(self.tm_promote_bar)
         self._refresh_tm_panel()
-        self.retrieval_bar = RetrievalControlBar(
-            inspector_body, show_local_only_note=True, compact=True, show_memory_toggle=True
-        )
+        self.retrieval_bar = RetrievalControlBar(inspector_body)
         self.retrieval_bar.memory_check.toggled.connect(self._on_memory_toggle_changed)
         details.addWidget(self.retrieval_bar)
         self.retrieval_bar.include_check.clicked.connect(self._show_requested_references)
