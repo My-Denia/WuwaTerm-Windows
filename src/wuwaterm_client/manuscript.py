@@ -579,31 +579,14 @@ def _check_json_native(value: Any) -> None:
         node = stack.pop()
         node_type = type(node)
         if node_type is dict:
-            for key, child in node.items():
+            for key in node:
                 if type(key) is not str:
                     raise _NeedsReparse
                 if key in _FORBIDDEN_KEYS:
                     raise WorkfileError("workfile_forbidden_field", "稿件文件含不支持的字段。")
-                child_type = type(child)
-                if child_type is dict or child_type is list:
-                    stack.append(child)
-                elif child_type is float:
-                    if not math.isfinite(child) or child.is_integer():
-                        raise _NeedsReparse
-                elif (child is not None and child_type is not str
-                      and child_type is not int and child_type is not bool):
-                    raise _NeedsReparse
+            stack.extend(node.values())
         elif node_type is list:
-            for child in node:
-                child_type = type(child)
-                if child_type is dict or child_type is list:
-                    stack.append(child)
-                elif child_type is float:
-                    if not math.isfinite(child) or child.is_integer():
-                        raise _NeedsReparse
-                elif (child is not None and child_type is not str
-                      and child_type is not int and child_type is not bool):
-                    raise _NeedsReparse
+            stack.extend(node)
         elif node_type is float:
             if not math.isfinite(node) or node.is_integer():
                 raise _NeedsReparse

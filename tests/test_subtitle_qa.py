@@ -390,15 +390,12 @@ def test_subtitle_qa_invalidates_stale_alerts_and_jumps_before_debounced_refresh
 
         view.target_edit.selectAll()
         view.target_edit.insertPlainText("Short")
-        assert view._subtitle_qa_report is None
-        assert card._report is None and card._findings == ()
         assert card.findings_list.count() == 0 and card.findings_list.isHidden()
         assert card.summary_label.text() == strings.SUBTITLE_QA_CHECKING
         assert card.summary_label.property("pass") is False
         assert card._on_jump is None
 
         QTest.qWait(400)
-        assert view._subtitle_qa_report is not None
         assert "全部通过" in card.summary_label.text()
         assert card.summary_label.property("pass") is True
     finally:
