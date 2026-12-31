@@ -146,6 +146,10 @@ def test_browsing_leaves_no_checks_and_the_saved_place_moves_with_the_text(qapp,
 def test_scrolling_one_editor_brings_the_same_segment_to_the_top_of_the_other(qapp) -> None:
     view = _view()
     try:
+        # With the inspector closed, fewer wrapped lines follow paragraph seven.
+        # Leave enough text below it for Qt to put it at the top in both panes.
+        view.resize(view.width(), 480)
+        qapp.processEvents()
         pairs = view._controller.edits.current_pairs()
         assert len(pairs) == 8 and all(pair.status == "ready" for pair in pairs)
         assert view.scroll_sync.is_enabled(), "on by default"
@@ -253,7 +257,7 @@ def test_f7_steps_through_conflicts_and_checks_only_and_wraps(qapp, monkeypatch)
     view = _view()
     try:
         verdicts = ["verified_constraint", "confirmed_conflict", "not_evaluated", "needs_review", "verified_constraint"]
-        view._show_term_report(_term_report(SOURCE, TARGET, verdicts))
+        view._controller.host.show_term_report(_term_report(SOURCE, TARGET, verdicts))
         view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
         view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
         view.findings.setCurrentRow(0)
@@ -277,7 +281,7 @@ def test_f7_steps_through_conflicts_and_checks_only_and_wraps(qapp, monkeypatch)
         QTest.keyClick(view.source_edit, Qt.Key.Key_F7, Qt.KeyboardModifier.ShiftModifier)
         assert view.findings.currentRow() == 3
         assert view.current_finding_index() == 3
-        assert view.track_stack.currentIndex() == TRACK_TERMS
+        assert view.track_group.checkedId() == TRACK_TERMS
         assert view.status_label.text().startswith(strings.MANUSCRIPT_TERM_PROBLEM_AT.format(current=2, count=2))
 
         # Under default "unhandled" proxy filter, proxy rows shift (finding 1 -> row 0, finding 3 -> row 2)
@@ -294,6 +298,28 @@ def test_f7_steps_through_conflicts_and_checks_only_and_wraps(qapp, monkeypatch)
         assert view.current_finding_index() == 3
         assert view.findings.currentRow() == 2
         assert not report_renders
+    finally:
+        view.close()
+
+
+def test_inspector_follows_explicit_actions_and_the_first_review_result(qapp) -> None:
+    view = _view("第00段", "Paragraph 00")
+    try:
+        tabs = view.inspector
+        assert tabs.isHidden()
+        assert [tabs.tabText(i) for i in range(tabs.count())] == ["审校", "参考", "记忆"]
+        view.source_edit.selectAll()
+        assert view.lookup_selection_in_terms()
+        assert view.my_terms.isVisible() and not view.tm_panel.isVisible()
+        tabs.setCurrentIndex(2)
+        assert view.tm_panel.isVisible() and not view.my_terms.isVisible()
+        view.inspector_button.click()
+        view._controller.host.show_term_report(_term_report("第00段", "Paragraph 00", ["needs_review"]))
+        assert view.findings.isVisible()
+        tabs.setCurrentIndex(1)
+        view.source_edit.setFocus()
+        QTest.keyClick(view.source_edit, Qt.Key.Key_F7)
+        assert view.findings.isVisible() and view.findings.currentRow() == 0
     finally:
         view.close()
 
@@ -336,15 +362,16 @@ def test_ctrl_alt_digits_switch_tracks_and_leave_an_absent_track_closed(qapp) ->
         QApplication.processEvents()
         QTest.keyClick(view.source_edit, Qt.Key.Key_3,
                        Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
-        assert view.track_stack.currentIndex() == TRACK_SEGMENTS
+        assert view.track_group.checkedId() == TRACK_SEGMENTS
+        assert view.segment_list.isVisible()
         assert view.semantic_track_button.isHidden(), "no semantic capability on this service"
         QTest.keyClick(view.source_edit, Qt.Key.Key_2,
                        Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
-        assert view.track_stack.currentIndex() == TRACK_SEGMENTS
+        assert view.track_group.checkedId() == TRACK_SEGMENTS
         assert view.status_label.text() == strings.MANUSCRIPT_SEMANTIC_TRACK_UNAVAILABLE
         QTest.keyClick(view.source_edit, Qt.Key.Key_1,
                        Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
-        assert view.track_stack.currentIndex() == TRACK_TERMS
+        assert view.track_group.checkedId() == TRACK_TERMS
         assert view._payload["source"] == SOURCE, "no character was typed"
     finally:
         view.close()
@@ -428,7 +455,7 @@ def test_a_resting_caret_selects_its_segment_row_without_moving_the_caret_or_the
 def test_a_resting_caret_inside_a_finding_makes_it_current_without_selecting_text(qapp) -> None:
     view = _view()
     try:
-        view._show_term_report(_term_report(SOURCE, TARGET, ["confirmed_conflict", "needs_review", "needs_review"]))
+        view._controller.host.show_term_report(_term_report(SOURCE, TARGET, ["confirmed_conflict", "needs_review", "needs_review"]))
         view.findings.setCurrentRow(0)
         view.source_edit.setFocus()
         QApplication.processEvents()
@@ -464,7 +491,7 @@ def _adjacent_report(source: str, target: str) -> dict:
 def test_a_chosen_finding_stays_current_when_its_start_touches_the_previous_one(qapp) -> None:
     view = _view("甲乙 rest of the source", "甲乙 rest of the target")
     try:
-        view._show_term_report(_adjacent_report(view._payload["source"], view._payload["target"]))
+        view._controller.host.show_term_report(_adjacent_report(view._payload["source"], view._payload["target"]))
         view.findings.setCurrentRow(1)
         assert view.replacement_edit.text() == "Beta"
         QTest.qWait(400)
@@ -477,7 +504,7 @@ def test_a_chosen_finding_stays_current_when_its_start_touches_the_previous_one(
 def test_following_the_caret_into_another_finding_offers_that_findings_replacement(qapp) -> None:
     view = _view("甲乙 rest of the source", "甲乙 rest of the target")
     try:
-        view._show_term_report(_adjacent_report(view._payload["source"], view._payload["target"]))
+        view._controller.host.show_term_report(_adjacent_report(view._payload["source"], view._payload["target"]))
         view.findings.setCurrentRow(0)
         assert view.replacement_edit.text() == "Alpha"
         view.source_edit.setFocus()

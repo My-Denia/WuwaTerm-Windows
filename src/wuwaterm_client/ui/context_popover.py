@@ -120,6 +120,7 @@ def inspect_selection(view):
     document_direction = view._payload["direction"]
     direction = ({"en": "zh", "zh": "en"}[document_direction] if from_target else document_direction)
     revision = view._controller.edits.document_revision
+    view._open_inspector(view.reference_scroll)
     dialog = view.context_dialog = QDialog(view)
     dialog.setWindowTitle("查证选区")
     dialog.resize(480, 420)
