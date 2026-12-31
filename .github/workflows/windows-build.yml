@@ -122,7 +122,7 @@ jobs:
           # durations line keeps the weights recalibratable from real runs.
           selected=$(.venv/Scripts/python.exe scripts/ci_shards.py --shard "${{ matrix.shard }}" --total 2)
           # Word splitting of $selected is intended: paths contain no spaces.
-          .venv/Scripts/python.exe -m pytest -vv -o faulthandler_timeout=60 --durations=15 $selected
+          .venv/Scripts/python.exe -m pytest --durations=15 $selected
 
   screenshots:
     name: screenshots
