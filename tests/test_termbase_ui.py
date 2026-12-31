@@ -371,6 +371,22 @@ def test_the_workbench_lists_the_terms_found_in_the_source_text_for_the_current_
     assert panel.hit_texts() and "burst window → 爆发窗口" in panel.hit_texts()[0]
 
 
+def test_target_edit_keeps_source_hits_but_refreshes_consistency(qapp, store, monkeypatch) -> None:
+    view = make_view(seeded(store))
+    install(view, "今汐是主C。", "Jinhsi.", "en")
+    hits = view.my_terms.findChildren(QFrame, "termbaseHit")
+    assert len(hits) == 2
+    monkeypatch.setattr(tb, "match_termbase", lambda *_: pytest.fail("rematched unchanged source"))
+    monkeypatch.setattr(view.subtitle_qa_card, "reset", lambda: pytest.fail("reset non-subtitle draft"))
+    view.target_edit.selectAll()
+    view.target_edit.insertPlainText("A different name.")
+    edits = view._controller.edits
+    assert edits.record_alignment(edits.ownership, "confirm")
+    view._refresh_derived()
+    assert view.my_terms.findChildren(QFrame, "termbaseHit") == hits
+    assert view._consistency_scan.snapshot.document.target == "A different name."
+
+
 def test_typing_in_the_source_updates_the_hits_after_a_pause(qapp, store) -> None:
     view = make_view(seeded(store))
     install(view, "", "", "zh")

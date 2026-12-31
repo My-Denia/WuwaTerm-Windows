@@ -112,7 +112,7 @@ class MyTermsPanel(QFrame):
         self._store = store
         self._text = ""
         self._direction = "en"
-        self._matches = tb.TermbaseMatches((), False)
+        self._last_inputs = None
         self._official_terms = official_terms
 
         self.title_label = QLabel(strings.TERMBASE_TITLE, self)
@@ -207,9 +207,7 @@ class MyTermsPanel(QFrame):
 
     def set_context(self, text: str, direction: str) -> None:
         """The source text and translation direction the hits are read from."""
-        self._text = text
-        self._direction = direction if direction in tb.TERMBASE_DIRECTION_VALUES else "en"
-        self.refresh()
+        self.set_context_and_official_terms(text, direction, self._official_terms)
 
     def set_context_and_official_terms(
         self,
@@ -225,7 +223,11 @@ class MyTermsPanel(QFrame):
 
     def refresh(self) -> None:
         entries = self._store.entries
+        inputs = self._text, self._direction, self._official_terms, entries, self._store.error
+        if inputs == self._last_inputs:
+            return
         self._matches = tb.match_termbase(entries, self._text, self._direction)
+        self._last_inputs = inputs
         self.count_label.setText(
             strings.TERMBASE_ENTRY_COUNT.format(n=len(entries))
             + (" · " + strings.TERMBASE_HIT_COUNT.format(n=len(self._matches.matches)) if self._matches.matches else "")
