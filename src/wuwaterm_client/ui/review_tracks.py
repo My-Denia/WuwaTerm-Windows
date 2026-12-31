@@ -1240,12 +1240,12 @@ class ConsistencyLqaCard(QFrame):
         picker.setAccessibleName(strings.MANUSCRIPT_CONSISTENCY_PICK)
         picker.setSizeAdjustPolicy(ChevronComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         picker.addItems(list(groups))
-        picker.setCurrentIndex(picker.findText(active) if active in groups else min(old_row, len(groups) - 1))
+        picker.setCurrentIndex(picker.findText(active) if active in groups else min(max(old_row, 0), len(groups) - 1))
         self._issues_layout.addWidget(picker)
         picker.setVisible(len(groups) > 1)
 
         def show_term(source):
-            if not picker.isEnabledTo(self):
+            if not picker.isEnabledTo(self) or source not in groups:
                 return
             self._clear_issues(keep_picker=True)
             card = QFrame(self.issues_host)
