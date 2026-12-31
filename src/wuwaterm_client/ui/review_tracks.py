@@ -11,7 +11,14 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 
-from PySide6.QtCore import QAbstractListModel, QModelIndex, QSize, Qt, Signal
+from PySide6.QtCore import (
+    QAbstractListModel,
+    QModelIndex,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    Signal,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -1678,7 +1685,8 @@ class SubtitleQaCard(QFrame):
 
     def _apply_findings_filter(self, *_args) -> None:
         key = "error" if self.errors_only_check.isChecked() else "all"
-        self.findings_list.set_filter_key(key)
+        with QSignalBlocker(self.findings_list):
+            self.findings_list.set_filter_key(key)
         self.findings_list.setVisible(self.findings_list.count() > 0)
 
     def _render_findings(self) -> None:
@@ -1784,7 +1792,8 @@ class SubtitleQaCard(QFrame):
         self.errors_only_check.blockSignals(True)
         self.errors_only_check.setChecked(False)
         self.errors_only_check.blockSignals(False)
-        self.findings_list.set_filter_key("all")
+        with QSignalBlocker(self.findings_list):
+            self.findings_list.set_filter_key("all")
         self.summary_label.clear()
         self.findings_list.set_rows(())
         self.findings_list.hide()

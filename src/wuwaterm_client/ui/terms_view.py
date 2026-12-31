@@ -291,12 +291,26 @@ class _TermsTableModel(QAbstractTableModel):
             return category_display_label(match.category)
         return _match_kind_label(_localized_match_kind(match))
 
-    def set_columns(self, mode: str, columns: tuple[str, ...]) -> None:
-        if self._mode == mode and self._columns == columns:
+    def set_columns(
+        self,
+        mode: str,
+        columns: tuple[str, ...],
+        *,
+        clear_rows: bool = False,
+    ) -> None:
+        drop_rows = (clear_rows or self._mode != mode) and bool(self._matches)
+        if not drop_rows and self._mode == mode and self._columns == columns:
+            if clear_rows:
+                self._localized_result = None
+                self._localized_has_exact = False
             return
         self.beginResetModel()
         self._mode = mode
         self._columns = columns
+        if drop_rows or clear_rows:
+            self._matches = ()
+            self._localized_result = None
+            self._localized_has_exact = False
         self.endResetModel()
 
     def set_smart_matches(self, matches: tuple) -> None:
@@ -888,7 +902,7 @@ class TermsView(QWidget):
         it is not. The query text is kept - the owner is refining the same
         lookup - but the answer is not.
         """
-        self._apply_lookup_mode()
+        self._apply_lookup_mode(clear_rows=True)
         self._clear_outcome_surfaces()
         self._clear_localized_summary()
         self._bump_request_generation()
@@ -898,7 +912,6 @@ class TermsView(QWidget):
         if self._task is not None and not self._task.done():
             self._task.cancel()
         self.progress.stop()
-        self._results_model.clear_rows()
         self._rebuild_category_filter()
         self._on_selection_changed()
         self._localized_blocked = False
@@ -907,7 +920,7 @@ class TermsView(QWidget):
         else:
             self._show_idle_state()
 
-    def _apply_lookup_mode(self) -> None:
+    def _apply_lookup_mode(self, *, clear_rows: bool = False) -> None:
         """Make the controls describe the selected mode, not the last one."""
         localized = self._selected_source_lang() is not None
         candidates = localized and self._localized_candidates_available()
@@ -917,7 +930,7 @@ class TermsView(QWidget):
             if candidates
             else (_LOCALIZED_COLUMNS if localized else _COLUMNS)
         )
-        self._results_model.set_columns(mode, columns)
+        self._results_model.set_columns(mode, columns, clear_rows=clear_rows)
         self.query_edit.setPlaceholderText(
             (
                 strings.TERMS_LOCALIZED_CANDIDATES_QUERY_PLACEHOLDER
@@ -1973,7 +1986,7 @@ class TermsView(QWidget):
         # card below with the idle one.
         self._capabilities = None
         self._localized_blocked = False
-        self._apply_lookup_mode()
+        self._apply_lookup_mode(clear_rows=True)
         self.knowledge_panel.reset_for_endpoint_change()
         self._apply_endpoint_state()
         self._show_idle_state(after_endpoint_change=True)

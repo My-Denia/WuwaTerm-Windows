@@ -148,6 +148,59 @@ def test_subtitle_qa_summary_filter_findings_and_jump(qapp, tmp_path: Path) -> N
         view.close()
 
 
+def test_subtitle_qa_errors_only_toggle_preserves_selection_without_jumping(qapp) -> None:
+    from wuwaterm_client.ui.review_tracks import SubtitleQaCard
+
+    warning_finding = sf.SubtitleQaFinding(
+        cue_index=0, slot_start=0, start_ms=1000, end_ms=3000,
+        code="line_too_long", severity="warning", observed=50.0, threshold=42.0,
+    )
+    error_finding = sf.SubtitleQaFinding(
+        cue_index=1, slot_start=1, start_ms=2500, end_ms=4000,
+        code="timing_overlap", severity="error", observed=500.0, detail="prev_cue:0",
+    )
+    report = sf.SubtitleQaReport(
+        qa_version="subtitle-qa-v1",
+        preset="latin_standard",
+        thresholds={},
+        findings=(warning_finding, error_finding),
+        cue_metrics=(),
+        summary={"cue_count": 2, "error_count": 1, "warning_count": 1, "translated_count": 2},
+    )
+    card = SubtitleQaCard()
+    jumps: list[sf.SubtitleQaFinding] = []
+    row_signals: list[int] = []
+    src_resets: list[int] = []
+    proxy_resets: list[int] = []
+    card.findings_list.currentRowChanged.connect(row_signals.append)
+    card.findings_list.source_model.modelReset.connect(lambda: src_resets.append(1))
+    card.findings_list.proxy_model.modelReset.connect(lambda: proxy_resets.append(1))
+    try:
+        card.render_report(report, preset="latin_standard", on_jump=jumps.append)
+        card.findings_list.setCurrentRow(1)
+        assert jumps == [error_finding]
+
+        jumps.clear()
+        row_signals.clear()
+        src_resets.clear()
+        proxy_resets.clear()
+
+        card.errors_only_check.setChecked(True)
+        assert card.findings_list.count() == 1
+        assert card.findings_list.currentRow() == 0
+        assert card.findings_list.current_row_data().user_data == error_finding
+        assert jumps == [] and row_signals == []
+
+        card.errors_only_check.setChecked(False)
+        assert card.findings_list.count() == 2
+        assert card.findings_list.currentRow() == 1
+        assert card.findings_list.current_row_data().user_data == error_finding
+        assert jumps == [] and row_signals == []
+        assert src_resets == [] and proxy_resets == []
+    finally:
+        card.close()
+
+
 def test_subtitle_qa_clean_pass_summary_preset_switch_and_session_state(
     qapp, tmp_path: Path
 ) -> None:

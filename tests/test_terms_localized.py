@@ -1701,3 +1701,59 @@ def test_category_filter_uses_proxy_without_resetting_source_and_routes_actions(
     view.adopt_pair_button.click()
     assert adopted == [("今州", "Jinzhou", "prefix", ctx)]
     assert view.manuscript_context is None
+
+
+def test_switching_between_smart_and_localized_modes_clears_rows_in_same_reset(qapp) -> None:
+    from wuwaterm_client.api import TermMatch, TermsResult
+
+    view, _service = _view(_ok)
+    view.show()
+    try:
+        view._render_result(
+            TermsResult(
+                query="今汐",
+                matches=(TermMatch(zh="今汐", en="Jinhsi", category="resonator", score=100.0, reason="exact"),),
+                request_id="req-smart",
+            )
+        )
+        qapp.processEvents()
+        assert view.table.model().rowCount() == 1
+
+        observed_on_reset: list[tuple[int, int, list[object]]] = []
+
+        def read_all_cells() -> None:
+            model = view.table.model()
+            cells = [
+                model.index(r, c).data()
+                for r in range(model.rowCount())
+                for c in range(model.columnCount())
+            ]
+            observed_on_reset.append((model.rowCount(), model.columnCount(), cells))
+
+        view._results_model.modelReset.connect(read_all_cells)
+
+        _select_mode(view, "ja")
+        qapp.processEvents()
+        assert observed_on_reset == [(0, 5, [])]
+        assert view.table.model().rowCount() == 0
+        assert view.table.model().headerData(2, Qt.Orientation.Horizontal) == strings.TERMS_COLUMN_JA
+
+        observed_on_reset.clear()
+        view._render_localized_result(
+            LocalizedTermsResult(
+                query="今汐",
+                source_lang="ja",
+                matches=(LocalizedTermMatch("今汐", "Jinhsi", "今汐", "금석", "resonator"),),
+                request_id="req-ja",
+            )
+        )
+        qapp.processEvents()
+        observed_on_reset.clear()
+
+        _select_mode(view, None)
+        qapp.processEvents()
+        assert observed_on_reset == [(0, 5, [])]
+        assert view.table.model().rowCount() == 0
+        assert view.table.model().headerData(3, Qt.Orientation.Horizontal) == strings.TERMS_COLUMN_SCORE
+    finally:
+        view.close()
