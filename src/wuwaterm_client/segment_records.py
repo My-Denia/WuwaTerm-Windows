@@ -72,7 +72,7 @@ from __future__ import annotations
 
 import bisect
 from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import json
@@ -408,14 +408,14 @@ def _set_choice(parts: Parts, index: int, place: tuple[int, int], new: dict | No
 
 # ---- reuse and planning (SPEC "Runtime" steps 3 to 5) ----
 
-def content_current(record: Mapping, payload: Mapping[str, Any]) -> bool:
+def content_current(record: Mapping, payload: Mapping[str, Any], *, hash_core=content_hash) -> bool:
     """Whether a result describes the current text and direction at its cores."""
     source, target = payload["source"], payload["target"]
     (a, b), (c, d) = _cores(record)
     return (record["direction"] == payload["direction"]
             and 0 <= a <= b <= len(source) and 0 <= c <= d <= len(target)
-            and content_hash(source[a:b]) == record["source_hash"]
-            and content_hash(target[c:d]) == record["target_hash"])
+            and hash_core(source[a:b]) == record["source_hash"]
+            and hash_core(target[c:d]) == record["target_hash"])
 
 
 def reuse_candidate(record: Mapping, payload: Mapping[str, Any]) -> bool:
@@ -437,12 +437,12 @@ class RecordView:
 
 
 def record_view(record: Mapping, payload: Mapping[str, Any], basis: Mapping | None,
-                features: Sequence[str] | None = ()) -> RecordView:
+                features: Sequence[str] | None = (), *, hash_core=content_hash) -> RecordView:
     """Derive the same freshness for display, grouping and review planning.
     ``features``: the session's review features, ``None`` while unknown."""
     if record["result"] is None:
         return RecordView("pending", False)
-    content = content_current(record, payload)
+    content = content_current(record, payload, hash_core=hash_core)
     if (record["status"] != "done" or not content
             or _input_now(record, payload) != record["alignment_input"]):
         return RecordView("stale", content)
@@ -456,23 +456,34 @@ def record_view(record: Mapping, payload: Mapping[str, Any], basis: Mapping | No
 class RecordViews:
     """Cache derived views while immutable records and their inputs are unchanged."""
 
-    def __init__(self) -> None:
+    def __init__(self, hash_core=content_hash) -> None:
+        self._hash_core = hash_core
         self._key: tuple | None = None
         self._views: dict[int, tuple[Mapping, RecordView]] = {}
 
     def get(self, record: Mapping, payload: Mapping[str, Any], basis: Mapping | None,
             features: Sequence[str] | None = ()) -> RecordView:
-        key = (payload["source"], payload["target"], payload.get("review_windows", payload["alignments"]), payload["direction"], basis,
-               None if features is None else tuple(features), payload.get("review_features"))
-        if (self._key is None or any(a is not b for a, b in zip(self._key[:5], key[:5]))
-                or self._key[3] != key[3] or self._key[5:] != key[5:]):
+        return self.for_payload(payload, basis, features)(record)
+
+    def for_payload(self, payload: Mapping, basis: Mapping | None,
+                    features: Sequence[str] | None) -> Callable[[Mapping], RecordView]:
+        """Check the shared inputs once for a batch of immutable records."""
+        key = (payload["source"], payload["target"], payload.get("review_windows", payload["alignments"]), basis,
+               payload["direction"], None if features is None else tuple(features), payload.get("review_features"))
+        if (self._key is None or any(a is not b for a, b in zip(self._key[:4], key[:4]))
+                or self._key[4:] != key[4:]):
             self._key = key
-            self._views.clear()
-        hit = self._views.get(id(record))
-        if hit is None or hit[0] is not record:
-            hit = record, record_view(record, payload, basis, features)
-            self._views[id(record)] = hit
-        return hit[1]
+            self._views = {}
+        views = self._views
+
+        def lookup(record: Mapping) -> RecordView:
+            hit = views.get(id(record))
+            if hit is None:
+                hit = record, record_view(record, payload, basis, features, hash_core=self._hash_core)
+                views[id(record)] = hit
+            return hit[1]
+
+        return lookup
 
 
 def is_current(record: Mapping, payload: Mapping[str, Any], basis: Mapping | None,
@@ -504,9 +515,9 @@ def term_plan(payload: Mapping[str, Any], pairs: Sequence, basis: Mapping | None
             for r, p in zip(parts.segments, pairs, strict=True)):
         raise ValueError("normalize the parts to the current pairing first")
     source, target = payload["source"], payload["target"]
-    views = views if views is not None else RecordViews()
+    lookup = (views or RecordViews()).for_payload(payload, basis, features)
     ready = [i for i, pair in enumerate(pairs) if i not in skip and pair_is_sendable(pair, source, target)]
-    due = tuple(i for i in ready if views.get(parts.segments[i], payload, basis, features).needs_check)
+    due = tuple(i for i in ready if lookup(parts.segments[i]).needs_check)
     probe = None
     if basis is None and ready:
         current = parts.progress["current"]
@@ -814,7 +825,8 @@ def _new_record(index: int, core: tuple, hashes: tuple[str, str], version: str =
 
 
 def normalize(payload: Mapping[str, Any], pairs: Sequence, basis: Mapping | None = None, *,
-              check_limits: bool = True, version: str = SEGMENTATION_VERSION, reopening: bool = True) -> Parts:
+              check_limits: bool = True, version: str = SEGMENTATION_VERSION, reopening: bool = True,
+              hash_core=content_hash) -> Parts:
     """The parts mapped to ``pairs``, the current pairing of the payload, and
     labelled ``version`` (``segmentation-v1``, or ``segmentation-v1-gaps`` when
     explicit alignments leave text uncovered: v5 SPEC "Gap-tolerant segment
@@ -845,7 +857,7 @@ def normalize(payload: Mapping[str, Any], pairs: Sequence, basis: Mapping | None
     parts = parts_of(payload)
     old = parts.segments
     cores = [((p.source.core_start, p.source.core_end), (p.target.core_start, p.target.core_end)) for p in pairs]
-    hashes = [(content_hash(source[a:b]), content_hash(target[c:d])) for (a, b), (c, d) in cores]
+    hashes = [(hash_core(source[a:b]), hash_core(target[c:d])) for (a, b), (c, d) in cores]
     if not old:
         return Parts([_new_record(i, core, hashes[i], version) for i, core in enumerate(cores)],
                      parts.history, _empty_progress())
@@ -1180,17 +1192,18 @@ def term_review(
         include(document, state)
         report = document
     else:
-        views = views or RecordViews()
+        lookup = (views or RecordViews()).for_payload(payload, basis, features)
         for record in records:
             index = record["index"]
             if pairs and pairs[index].status != STATUS_READY:
                 continue
-            view = views.get(record, payload, basis, features)
+            view = lookup(record)
             if not view.content_current:
                 continue
             checked.add(index)
-            include(expand_result(record, source, target), view.state, record)
             result = record["result"]
+            if result["findings"]:
+                include(expand_result(record, source, target), view.state, record)
             evaluated += result["evaluated"]
             not_evaluated += result["not_evaluated"]
             truncated |= result["truncated"]

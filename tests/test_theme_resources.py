@@ -60,7 +60,6 @@ OBJECT_NAMES = (
     "primaryButton",
     "secondaryButton",
     "linkButton",
-    "scoreBar",
     "workbenchToolbar",
     "findBar",
     "editorSurface",

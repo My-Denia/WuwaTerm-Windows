@@ -45,27 +45,35 @@ class TermReportMixin:
 
     def _show_term_report(self, report: dict, *, state: str = "current") -> None:
         self._show_review(sr.term_review(self._controller.edits.ownership, self._payload, document=report, state=state), state, quiet=False)
+        self._update_controls()
 
-    def _show_segment_term_report(self) -> None:
+    def _show_segment_term_report(self) -> bool:
         if not self._payload.get("segments"):
-            return
+            return False
         edits, reviews = self._controller.edits, self._controller.reviews
         if edits.records(reviews.term_basis) is None:
-            return
+            return False
         terms = sr.term_review(
             edits.ownership, edits.review_payload(), edits.current_pairs(), basis=reviews.term_basis,
             features=reviews.review_features(), views=reviews.record_views, scope=reviews.report_scope_indices,
         )
-        if terms is not None:
-            self._show_review(terms, "saved" if reviews.term_basis is None else "current", quiet=True)
+        if terms is None:
+            return False
+        self._show_review(terms, "saved" if reviews.term_basis is None else "current", quiet=True)
+        return True
 
     def _show_review(self, terms: sr.TermReview, state: str, *, quiet: bool) -> None:
+        empty = self._terms is None and not terms.places and not terms.ambiguous
         self._review_position = self._finding_position()
         self._terms = terms
         self._refresh_tm_panel()
         self._set_review_state(state, request_id=terms.report["request_id"])
 
-        if self.inspector.isHidden() and (terms.places or terms.ambiguous):
+        if quiet and empty:
+            # The edit already cleared both lists. Only the coverage and the
+            # empty-state message can change when no findings survived.
+            self._render_finding(-1)
+        elif self.inspector.isHidden() and (terms.places or terms.ambiguous):
             # Save the selection, never a second copy of the report or a
             # queued render. Reopening projects only the most recent review.
             with QSignalBlocker(self.findings), QSignalBlocker(self.ambiguous_list):
@@ -73,7 +81,6 @@ class TermReportMixin:
                 self.ambiguous_list.clear()
         else:
             self._show_term_rows(quiet=quiet)
-        self._update_controls()
 
     def _show_term_rows(self, *, quiet: bool) -> None:
         previous, ref, row = self._review_position

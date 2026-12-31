@@ -67,9 +67,6 @@ BANNER_SEVERITIES = ("danger", "warn", "info", "muted")
 BADGE_KINDS = ("exact", "fuzzy", "llm", "noop")
 FALLBACK_BADGE_KIND = "noop"
 
-SCORE_MINIMUM = 0.0
-SCORE_MAXIMUM = 100.0
-
 # "This banner is not about a request." Distinct from None, which means "a
 # request happened and produced no id" - those two must not render the same,
 # because only one of them is something an operator could be asked about.
@@ -761,75 +758,6 @@ class ProgressLine(QProgressBar):
         """Tracked rather than read back from visibility, which is False for
         every widget in a window that was never shown."""
         return self._running
-
-
-class ScoreBar(QWidget):
-    """How strong a dictionary match is, as a length rather than a number.
-
-    The number stays in its own column; this is the second encoding of the
-    same fact, for reading a table at a glance. The range is the service's
-    own: `GET /v1/terms` scores an exact hit at 100 and drops fuzzy matches
-    below 45, so the bar is filled against 0-100 and values outside that are
-    clamped rather than rescaled.
-    """
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("scoreBar")
-        # A plain QWidget draws no stylesheet background without this; the
-        # track would be invisible and the fill would float on nothing.
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-
-        self._fill = QFrame(self)
-        self._fill.setObjectName("scoreBarFill")
-        self._fill.setMinimumWidth(0)
-        self._fill.setSizePolicy(
-            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
-        )
-
-        self._remainder = QWidget(self)
-        self._remainder.setMinimumWidth(0)
-        self._remainder.setSizePolicy(
-            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
-        )
-
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        layout.addWidget(self._fill)
-        layout.addWidget(self._remainder)
-        self._layout = layout
-
-        self._score = SCORE_MINIMUM
-        self.set_score(SCORE_MINIMUM)
-
-    def set_score(self, value: float) -> None:
-        # Non-finite values are refused one layer up, in the response parser,
-        # where an unusable body becomes a reported error. This is the second
-        # floor under that: min/max PROPAGATE NaN rather than clamping it, so
-        # a NaN arriving by any other route would reach `round()` and raise
-        # in the middle of drawing. A widget that cannot draw a number should
-        # draw an empty bar, not take the window down with it.
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            number = SCORE_MINIMUM
-        if not math.isfinite(number):
-            number = SCORE_MINIMUM
-        score = min(max(number, SCORE_MINIMUM), SCORE_MAXIMUM)
-        self._score = score
-        filled = int(round(score))
-        self._layout.setStretch(0, filled)
-        self._layout.setStretch(1, 100 - filled)
-        self._fill.setVisible(filled > 0)
-
-    def score(self) -> float:
-        """The clamped score currently drawn, on the service's 0-100 range."""
-        return self._score
-
-    def percent(self) -> int:
-        """The same value as a whole percentage of the bar's width."""
-        return int(round(self._score))
 
 
 def fit_to_workspace(
