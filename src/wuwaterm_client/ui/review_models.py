@@ -90,6 +90,14 @@ class ReviewListModel(QAbstractListModel):
             return -1
         return self._row_id_to_index.get(row_id, -1)
 
+    def update_row(self, index: int, row: ReviewRow) -> None:
+        old = self._rows[index]
+        if old.row_id != row.row_id:
+            raise ValueError("a row update cannot change its identity")
+        if old != row:
+            self._rows[index] = row
+            self.dataChanged.emit(self.index(index, 0), self.index(index, 0))
+
     def set_rows(self, rows: Sequence[ReviewRow]) -> None:
         self.beginResetModel()
         self._rows = list(rows)

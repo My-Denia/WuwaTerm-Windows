@@ -471,23 +471,7 @@ def serialize_tm_export(exported_at: str, entries: Iterable[TmJsonEntry]) -> byt
                 "format": TM_FORMAT,
                 "schema_version": TM_SCHEMA_VERSION,
                 "exported_at": exported_at,
-                "entries": [
-                    {
-                        "direction": entry.direction,
-                        "source_text": entry.source_text,
-                        "target_text": entry.target_text,
-                        "prev_source_hash": entry.prev_source_hash,
-                        "next_source_hash": entry.next_source_hash,
-                        "origin": entry.origin,
-                        "terms_db_revision": entry.terms_db_revision,
-                        "game_version": entry.game_version,
-                        "note": entry.note,
-                        "use_count": entry.use_count,
-                        "created_at": entry.created_at,
-                        "updated_at": entry.updated_at,
-                    }
-                    for entry in clean
-                ],
+                "entries": [{key: getattr(entry, key) for key in _ENTRY_KEYS} for entry in clean],
             },
             indent=2,
             ensure_ascii=False,
@@ -498,6 +482,34 @@ def serialize_tm_export(exported_at: str, entries: Iterable[TmJsonEntry]) -> byt
     if len(data) > MAX_TM_BYTES:
         raise TmError("tm_too_large", f"{len(data)} bytes")
     return data
+
+
+def _serialize_rows(rows: Iterable[sqlite3.Row], stamp: str) -> bytes:
+    def entries() -> Iterator[TmJsonEntry]:
+        for row in rows:
+            _use_count(row["use_count"], "use_count")
+            yield TmJsonEntry(**{key: row[key] for key in _ENTRY_KEYS})
+
+    return serialize_tm_export(stamp, entries())
+
+
+def _check_export(connection: sqlite3.Connection, stamp: str) -> None:
+    # The Web store's conservative bound avoids materialising small memories.
+    # Allow 256 bytes for the envelope, 600 per row for indentation, field
+    # names, hashes, timestamps and scalars, and up to six bytes per input
+    # byte for JSON escapes. Only the canonical encoder can reject a size.
+    count, raw, uses = connection.execute(
+        "SELECT COUNT(*), COALESCE(SUM(length(CAST(source_text AS BLOB))"
+        " + length(CAST(target_text AS BLOB)) + length(CAST(note AS BLOB))"
+        " + length(CAST(COALESCE(terms_db_revision, '') AS BLOB))"
+        " + length(CAST(COALESCE(game_version, '') AS BLOB))), 0), MAX(use_count) FROM tm_entries"
+    ).fetchone()
+    if count > MAX_TM_ENTRIES:
+        raise TmError("tm_too_many_entries", f"{count} entries")
+    if uses is not None:
+        _use_count(uses, "use_count")
+    if 256 + 600 * count + 6 * raw > MAX_TM_BYTES:
+        _serialize_rows(connection.execute("SELECT * FROM tm_entries"), stamp)
 
 
 # -- the records a lookup returns ---------------------------------------------
@@ -959,17 +971,17 @@ class TranslationMemory:
                 # it does not: an omitted revision, note or human origin is
                 # not erased by a pass that did not have them.
                 existing = _entry_from_row(row)
+                revision = values["terms_db_revision"] or existing.terms_db_revision
+                game = values["game_version"]
+                if game is None and revision == existing.terms_db_revision:
+                    game = existing.game_version
                 connection.execute(
                     "UPDATE tm_entries SET origin = ?, terms_db_revision = ?, game_version = ?,"
-                    " note = ?, use_count = use_count + 1, updated_at = ? WHERE id = ?",
+                    " note = ?, use_count = MIN(use_count + 1, ?), updated_at = ? WHERE id = ?",
                     (
                         TM_ORIGIN_HUMAN if TM_ORIGIN_HUMAN in (existing.origin, values["origin"])
                         else TM_ORIGIN_IMPORTED,
-                        values["terms_db_revision"] if values["terms_db_revision"] is not None
-                        else existing.terms_db_revision,
-                        values["game_version"] if values["game_version"] is not None
-                        else existing.game_version,
-                        values["note"] or existing.note,
+                        revision, game, values["note"] or existing.note, _MAX_USE_COUNT,
                         now,
                         existing.id,
                     ),
@@ -990,7 +1002,9 @@ class TranslationMemory:
                      values["game_version"], values["note"], now, now),
                 )
                 entry_id = int(cursor.lastrowid or 0)
-            return self._stored(connection, entry_id)
+            stored = self._stored(connection, entry_id)
+            _check_export(connection, stored.updated_at)
+            return stored
 
     def update(
         self,
@@ -1049,7 +1063,9 @@ class TranslationMemory:
                  values["next_source_hash"], values["origin"], values["terms_db_revision"],
                  values["game_version"], values["note"], self._clock(), entry_id),
             )
-            return self._stored(connection, entry_id)
+            stored = self._stored(connection, entry_id)
+            _check_export(connection, stored.updated_at)
+            return stored
 
     def remove(self, entry_id: int) -> None:
         self._require_usable()
@@ -1570,24 +1586,7 @@ class TranslationMemory:
             "SELECT * FROM tm_entries ORDER BY direction, source_hash,"
             " COALESCE(prev_source_hash, ''), COALESCE(next_source_hash, ''), target_text"
         )
-        entries = [
-            TmJsonEntry(
-                direction=entry.direction,
-                source_text=entry.source_text,
-                target_text=entry.target_text,
-                prev_source_hash=entry.prev_source_hash,
-                next_source_hash=entry.next_source_hash,
-                origin=entry.origin,
-                terms_db_revision=entry.terms_db_revision,
-                game_version=entry.game_version,
-                note=entry.note,
-                use_count=entry.use_count,
-                created_at=entry.created_at,
-                updated_at=entry.updated_at,
-            )
-            for entry in (_entry_from_row(row) for row in rows)
-        ]
-        return serialize_tm_export(self._clock(), entries)
+        return _serialize_rows(rows, self._clock())
 
     def import_tm_json_bytes(self, data: bytes, *, replace: bool = False) -> int:
         """Merges a checked ``wuwaterm-tm-v1`` file into the memory (or replaces
@@ -1613,15 +1612,19 @@ class TranslationMemory:
                 ).fetchone()
                 if row is not None:
                     existing = _entry_from_row(row)
+                    # Keep a single witness. Prefer the local revision, filling
+                    # a missing game only from that very same revision.
+                    same_revision = existing.terms_db_revision == entry.terms_db_revision
+                    use_import = (existing.terms_db_revision is None and entry.terms_db_revision is not None
+                                  or same_revision and existing.game_version is None)
+                    evidence = entry if use_import else existing
                     connection.execute(
                         "UPDATE tm_entries SET origin = ?, terms_db_revision = ?, game_version = ?,"
                         " note = ?, use_count = ?, created_at = ?, updated_at = ? WHERE id = ?",
                         (
                             TM_ORIGIN_HUMAN
                             if TM_ORIGIN_HUMAN in (existing.origin, entry.origin) else TM_ORIGIN_IMPORTED,
-                            existing.terms_db_revision if existing.terms_db_revision is not None
-                            else entry.terms_db_revision,
-                            existing.game_version if existing.game_version is not None else entry.game_version,
+                            evidence.terms_db_revision, evidence.game_version,
                             existing.note or entry.note,
                             max(existing.use_count, entry.use_count),
                             _earlier(existing.created_at, entry.created_at),
@@ -1630,9 +1633,6 @@ class TranslationMemory:
                         ),
                     )
                     continue
-                count = int(connection.execute("SELECT COUNT(*) FROM tm_entries").fetchone()[0])
-                if count >= MAX_TM_ENTRIES:
-                    raise TmError("tm_too_many_entries", f"{count} entries")
                 connection.execute(
                     "INSERT INTO tm_entries (direction, source_text, source_norm, source_masked, source_hash,"
                     " target_text, prev_source_hash, next_source_hash, origin, terms_db_revision, game_version,"
@@ -1643,6 +1643,7 @@ class TranslationMemory:
                      entry.prev_source_hash, entry.next_source_hash, entry.origin, entry.terms_db_revision,
                      entry.game_version, entry.note, entry.use_count, entry.created_at, entry.updated_at),
                 )
+            _check_export(connection, self._clock())
             return len(entries)
 
 

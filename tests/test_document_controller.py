@@ -253,8 +253,10 @@ class StubHost:
     def _record(self, name: str) -> None:
         self.calls.append(name)
 
-    def refresh_semantic(self) -> None:
+    def refresh_semantic(self, *, update_controls: bool = False) -> None:
         self._record("refresh_semantic")
+        if update_controls:
+            self.update_controls()
 
     def render_structure(self) -> None:
         self._record("render_structure")
@@ -262,7 +264,7 @@ class StubHost:
     def refresh_segments(self) -> None:
         self._record("refresh_segments")
 
-    def refresh_segments_if_shown(self) -> None:
+    def refresh_segments_if_shown(self, changed_index: int | None = None) -> None:
         self._record("refresh_segments_if_shown")
 
     def update_controls(self) -> None:

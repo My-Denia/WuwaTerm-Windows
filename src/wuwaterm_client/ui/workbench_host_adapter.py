@@ -38,12 +38,15 @@ class _WorkbenchHostAdapter(WorkbenchHost):
                 for editor in editors:
                     editor.compositionChanged.disconnect(changed.set)
 
-    def refresh_semantic(self) -> None:
-        self._view._refresh_semantic()
+    def refresh_semantic(self, *, update_controls: bool = False) -> None:
+        # _update_controls also renders progress, including when the inspector is hidden.
+        self._view._refresh_semantic(refresh_progress=not update_controls)
+        if update_controls:
+            self._view._update_controls()
 
-    def refresh_segments_if_shown(self) -> None:
+    def refresh_segments_if_shown(self, changed_index: int | None = None) -> None:
         if self._view._showing_segments():
-            self._view._refresh_segments()
+            self._view._refresh_segments(changed_index)
 
     def update_controls(self) -> None:
         self._view._update_controls()

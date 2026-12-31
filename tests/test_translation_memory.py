@@ -382,8 +382,8 @@ def test_stale_flags_name_the_reason_and_distinguish_three_state_freshness(store
     assert missing_entry_game.stale_reasons == (tm.TM_STALE_PROVENANCE_UNKNOWN,)
     assert missing_entry_game.needs_recheck is True
 
-    # Re-confirming without game_version keeps existing game_version intact.
-    reconfirmed = store.add("挑战成功", "Challenge complete", "en", terms_db_revision="r15", game_version=None)
+    # The existing game version still applies to the same dictionary revision.
+    reconfirmed = store.add("挑战成功", "Challenge complete", "en", terms_db_revision="r14", game_version=None)
     assert reconfirmed.game_version == "3.0"
 
 
@@ -633,6 +633,40 @@ def test_the_exported_keys_and_order_are_the_format(tmp_path):
     assert payload["format"] == tm.TM_FORMAT and payload["schema_version"] == 1
 
 
+def test_writes_preserve_a_complete_portable_memory(store, monkeypatch):
+    entry = _entry(terms_db_revision="A", game_version="1", use_count=2_147_483_647)
+    store.import_tm_json_bytes(_bytes(_file([entry])))
+    stored = store.add("source 0", "target 0", "en", terms_db_revision="B")
+    assert (stored.terms_db_revision, stored.game_version, stored.use_count) == ("B", None, 2_147_483_647)
+    store.import_tm_json_bytes(_bytes(_file([entry])))
+    before = store.export_tm_json()
+    (saved,) = tm.parse_tm_json_bytes(before)
+    assert (saved.terms_db_revision, saved.game_version) == ("B", None)
+
+    # An exact fit is writable. Even a one-byte increase must roll back,
+    # including compact imports whose canonical indentation takes more room.
+    monkeypatch.setattr(tm, "MAX_TM_BYTES", len(before))
+    store.add("source 0", "target 0", "en")
+    with pytest.raises(tm.TmError, match="tm_too_large"):
+        store.add("source 0", "target 0", "en", note="a")
+    with pytest.raises(tm.TmError, match="tm_too_large"):
+        store.update(stored.id, "source 0", "target 0", "en", terms_db_revision="B", note="中")
+    with pytest.raises(tm.TmError, match="tm_too_large"):
+        store.add("new", "translation", "en")
+    for replace in (False, True):
+        with pytest.raises(tm.TmError, match="tm_too_large"):
+            store.import_tm_json_bytes(_bytes(_file([_entry(1, note="中" * 8)])), replace=replace)
+    assert store.export_tm_json() == before
+
+    # A legacy oversized database stays readable and can be reduced explicitly.
+    monkeypatch.setattr(tm, "MAX_TM_BYTES", len(before) - 1)
+    with pytest.raises(tm.TmError, match="tm_too_large"):
+        store.export_tm_json()
+    assert store.entries() == [stored]
+    store.remove(stored.id)
+    assert tm.parse_tm_json_bytes(store.export_tm_json()) == []
+
+
 def test_a_second_import_merges_without_doubling_or_losing_provenance(tmp_path):
     source = tm.TranslationMemory(tmp_path / "a.sqlite3", clock=lambda: STAMP)
     source.add("主C", "main DPS", "en", terms_db_revision="r14", note="人工")
@@ -646,7 +680,8 @@ def test_a_second_import_merges_without_doubling_or_losing_provenance(tmp_path):
     assert len(target) == 1
     assert entry.origin == "human_confirmed"  # never downgraded
     assert entry.use_count == 1  # merging is not a use
-    assert entry.terms_db_revision == "r14" and entry.game_version == "3.0"
+    # The imported revision was never confirmed against the local game.
+    assert entry.terms_db_revision == "r14" and entry.game_version is None
     assert entry.note == "人工"
 
     exported = json.loads(target.export_tm_json())
