@@ -12,13 +12,12 @@ from PySide6.QtWidgets import QApplication, QDialog  # noqa: E402
 
 from wuwaterm_client.api import ApiClient  # noqa: E402
 from wuwaterm_client.config import ClientConfig  # noqa: E402
-from wuwaterm_client.errors import message_for  # noqa: E402
 from wuwaterm_client.ui.first_run_dialog import FirstRunDialog  # noqa: E402
 from wuwaterm_client.ui.main_window import MainWindow  # noqa: E402
+from wuwaterm_client.ui.manuscript_view import ManuscriptView  # noqa: E402
 from wuwaterm_client.ui.settings_dialog import SettingsDialog  # noqa: E402
 from wuwaterm_client.ui.status_view import StatusView  # noqa: E402
 from wuwaterm_client.ui.terms_view import TermsView  # noqa: E402
-from wuwaterm_client.ui.translate_view import TranslateView  # noqa: E402
 
 
 @pytest.fixture(scope="session")
@@ -37,14 +36,13 @@ def _dummy_client() -> ApiClient:
 def _assert_the_three_areas_are_reachable(window: MainWindow) -> None:
     from wuwaterm_client.ui import main_window as main_window_module
 
-    assert window.stack.count() == 4
-    assert [window.stack.widget(index) for index in range(4)] == [
-        window.terms_view, window.translate_view, window.status_view,
-        window.manuscript_view,
+    assert window.stack.count() == 3
+    assert [window.stack.widget(index) for index in range(3)] == [
+        window.manuscript_view, window.terms_view, window.status_view,
     ]
     for page, view in (
-        (main_window_module.PAGE_MANUSCRIPT, window.manuscript_view),
-        (main_window_module.PAGE_TRANSLATE, window.translate_view),
+        (main_window_module.PAGE_TRANSLATE, window.manuscript_view),
+        (main_window_module.PAGE_STATUS, window.status_view),
         (main_window_module.PAGE_TERMS, window.terms_view),
     ):
         window._nav_by_page[page].click()
@@ -53,13 +51,7 @@ def _assert_the_three_areas_are_reachable(window: MainWindow) -> None:
         assert sum(button.isChecked() for button in window.nav_buttons) == 1
     window.status_action.trigger()
     assert window.stack.currentWidget() is window.status_view
-    assert not any(button.isChecked() for button in window.nav_buttons)
-
-
-def test_translate_view_constructs(qapp) -> None:
-    view = TranslateView(_dummy_client())
-    assert view.translate_button.isEnabled()
-    assert not view.cancel_button.isEnabled()
+    assert window._nav_by_page[main_window_module.PAGE_STATUS].isChecked()
 
 
 def test_terms_view_constructs(qapp) -> None:
@@ -92,7 +84,7 @@ def test_main_window_constructs(qapp, tmp_path, monkeypatch) -> None:
 
     assert window.windowTitle()
     assert window.stack.currentWidget() is window.manuscript_view
-    assert window._nav_by_page[main_window_module.PAGE_MANUSCRIPT].isChecked()
+    assert window._nav_by_page[main_window_module.PAGE_TRANSLATE].isChecked()
     _assert_the_three_areas_are_reachable(window)
     # An invalid page must leave the current page unchanged.
     current = window.stack.currentWidget()
@@ -348,20 +340,20 @@ def test_cancelling_before_the_task_starts_restores_the_buttons(qapp) -> None:
     """A task cancelled before its first step never runs its own body."""
     import asyncio
 
-    view = TranslateView(_dummy_client())
-    view.input_edit.setPlainText("Jinhsi")
+    view = ManuscriptView(_dummy_client())
+    view.source_edit.insertPlainText("Jinhsi")
 
     async def scenario() -> None:
-        view._on_translate_clicked()
+        view.translate_button.click()
         # No await in between: the task has been scheduled and has not run.
-        view._on_cancel_clicked()
+        view.cancel_button.click()
         await asyncio.sleep(0.01)
 
     asyncio.run(scenario())
 
     assert view.translate_button.isEnabled()
     assert not view.cancel_button.isEnabled()
-    assert view.status_label.text() == message_for("cancelled")
+    assert view._translate_state == "paused" and view.status_label.text()
 
 
 def test_a_status_refresh_does_not_start_while_one_is_running(qapp) -> None:
@@ -434,33 +426,6 @@ def test_settings_that_cannot_be_written_still_apply_and_say_so(
     assert window.config.base_url == "http://127.0.0.1:9999"
 
 
-# -- Codex P2 回归门(PR #63 评审发现) --------------------------------------
-
-
-def test_starting_a_translation_takes_down_the_previous_answer(qapp) -> None:
-    """上一条译文不能留在新请求底下。
-
-    清理只清了徽章、附注、提示条与请求 ID,唯独没清译文本身 —— 于是旧答案原样
-    留在新原文下方,却已经失去了「它从哪来」和「哪次请求produced它」的全部标记,
-    正好会被读成当前输入的回答。
-    """
-    from wuwaterm_client.api import TranslationResult
-
-    view = TranslateView(_dummy_client())
-    view._show_result(
-        TranslationResult(
-            kind="exact", text="Resonance Circuit", direction="en",
-            dictionary_miss=False, request_id="req-1",
-        )
-    )
-    assert view.result_edit.toPlainText() == "Resonance Circuit"
-
-    view._clear_outcome_surfaces()
-
-    assert view.result_edit.toPlainText() == "", "旧译文仍留在屏幕上"
-    assert view.kind_badge.isVisibleTo(view) is False
-
-
 def test_every_area_can_offer_the_token_action(qapp, tmp_path, monkeypatch) -> None:
     """分派表把 unauthorized / forbidden 归类为「输入新令牌」。
 
@@ -471,7 +436,7 @@ def test_every_area_can_offer_the_token_action(qapp, tmp_path, monkeypatch) -> N
     window = MainWindow(config=ClientConfig())
 
     assert callable(window.enter_token)
-    for view in (window.translate_view, window.terms_view, window.status_view):
+    for view in (window.manuscript_view, window.terms_view, window.status_view):
         assert view._on_enter_token is not None, (
             f"{type(view).__name__} 拿不到令牌入口,分派表的动作无人交付"
         )
@@ -511,14 +476,15 @@ def test_translate_submit_is_disabled_without_an_endpoint(qapp, tmp_path, monkey
     monkeypatch.setenv("APPDATA", str(tmp_path))
     window = MainWindow(config=ClientConfig(mode="remote"))
 
-    assert window.translate_view.translate_button.isEnabled() is False
+    window.manuscript_view.source_edit.insertPlainText("今汐")
+    assert window.manuscript_view.translate_button.isEnabled() is False
     assert window.terms_view.search_button.isEnabled() is False
     assert window.status_view.refresh_button.isEnabled() is False
 
     # 配置好之后必须解禁,否则这条门会把一个可用的界面锁死。
     window.api_client.update_base_url("https://example.invalid/api")
-    window.translate_view._apply_endpoint_state()
-    assert window.translate_view.translate_button.isEnabled() is True
+    window.manuscript_view._apply_endpoint_state()
+    assert window.manuscript_view.translate_button.isEnabled() is True
 
 
 def test_ctrl_k_puts_the_caret_in_each_area_input(qapp, tmp_path, monkeypatch) -> None:
@@ -538,8 +504,8 @@ def test_ctrl_k_puts_the_caret_in_each_area_input(qapp, tmp_path, monkeypatch) -
     window.show()
 
     expected = {
-        0: window.terms_view.query_edit,
-        1: window.translate_view.input_edit,
+        0: window.manuscript_view.source_edit,
+        1: window.terms_view.query_edit,
         2: window.status_view.refresh_button,
     }
     for index, widget in expected.items():

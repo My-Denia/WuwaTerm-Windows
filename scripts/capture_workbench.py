@@ -910,16 +910,15 @@ def _states(semantic: bool):
     def short_translation(interrupted=False):
         store_token(CAPTURE_TOKEN, origin=CAPTURE_ORIGIN)
         window = _window(_Server(False))
-        window.show_page(main_window_module.PAGE_TRANSLATE)
         if window.setup_card.isVisible() or window.endpoint_button.text() != strings.WORKBENCH_ENDPOINT_CONFIGURED:
             raise AssertionError("short translation requires a configured server")
-        view = window.translate_view
-        view.prefill("漂泊者提醒众人，声骸的频率仍不稳定。")
-        view._enter_running()
-        view.preview.display("The Rover reminded everyone that the Echoes’ frequency")
+        view = window.manuscript_view
+        view.source_edit.insertPlainText("漂泊者提醒众人，声骸的频率仍不稳定。")
+        view._resolve_direction()
         if interrupted:
-            view._show_error(ClientError(ERROR_OFFLINE))
-            view._set_idle()
+            view.show_translation_error(ClientError(ERROR_OFFLINE))
+        else:
+            view.preview.display("The Rover reminded everyone that the Echoes’ frequency")
         return window
 
     def terms():

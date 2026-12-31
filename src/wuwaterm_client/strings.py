@@ -74,16 +74,11 @@ STATUS_NO = "否"
 STATUS_LOADING = "加载中…"
 
 # -- Navigation and page titles --------------------------------------------
-# The order the owner meets them in: term lookup first, because it is the
-# reflex action; translation second, because it is the one that spends money;
-# service status last, because it is only read when something looks wrong.
-
 NAV_ITEM_TERMS = "查词"
-NAV_ITEM_TRANSLATE = "短译"
-NAV_ITEM_MANUSCRIPT = "稿件"
+NAV_ITEM_TRANSLATE = "翻译"
+NAV_ITEM_STATUS = "状态"
 
 PAGE_TITLE_TERMS = "术语查词"
-PAGE_TITLE_TRANSLATE = "文本翻译"
 
 # -- Local manuscript workbench -----------------------------------------
 MANUSCRIPT_REVIEW = "检查译文"
@@ -234,28 +229,22 @@ DIRECTION_AUTO = "自动"
 DIRECTION_TO_EN = "中译英"
 DIRECTION_TO_ZH = "英译中"
 
-# -- Translate tab -----------------------------------------------------
+# -- Translation -----------------------------------------------------
 
 INPUT_LABEL = "原文"
-INPUT_PLACEHOLDER = "输入要翻译的文本…"
 DIRECTION_LABEL = "方向"
-TRANSLATE_BUTTON = "翻译"
 TRANSLATE_AGAIN = "重新翻译"
 TRANSLATE_AGAIN_TIP = "请求新译文，可能再次计费。成功后才会替换原译文。"
-TRANSLATE_RETRY_AGAIN = "重试重译"
-TRANSLATE_PREVIOUS_KEPT = "已保留原译文。"
 CANCEL_BUTTON = "取消"
 CLOSE_BUTTON = "关闭"
 RESULT_LABEL = "译文"
 TRANSLATION_PREVIEW = "草稿 · 校验后写入"
-RESULT_PLACEHOLDER = "翻译结果会显示在这里。"
 
 KIND_LABEL_EXACT = "官方确认 · 词典精确匹配"
 KIND_LABEL_FUZZY = "词典模糊匹配"
 KIND_LABEL_LLM = "模型翻译"
 KIND_LABEL_NOOP = "无需翻译"
 
-DICTIONARY_MISS_NOTE = "未匹配到官方术语，该结果不具权威性。"
 MODEL_MISS_BADGE = "未收录 · 模型译法"
 DICTIONARY_MISS_BADGE = "未匹配官方术语"
 REQUEST_ID_LABEL = "请求 ID：{request_id}"
@@ -264,14 +253,13 @@ REQUEST_ID_PLACEHOLDER = "—"
 REQUEST_ID_COPY_BUTTON = "复制排查编号"
 
 # -- Cancellation ----------------------------------------------------------
-# client/README.md pins the semantics in English: cancelling ends this
+# Cancelling ends this
 # client's wait. Once the service holds the whole request it finishes it,
 # records it as an ordinary completed request, and bills whatever the model
 # call cost. A dictionary hit never reaches the model and costs nothing
 # either way. So the wording below stops at "stopped waiting", and the note
 # says the rest out loud instead of leaving the owner to assume a refund.
 
-STATUS_CANCELLING = "正在取消…"
 STATUS_CANCELLED = "已取消等待。"
 STATUS_CANCELLED_NOTE = (
     "取消的是本机的等待：服务端可能仍在处理这次请求，已经产生的开销不会退回。"
@@ -312,8 +300,8 @@ TERMS_LOCALIZED_SEARCHING = "正在按所选语种精确查词…"
 # sentence is not sent to the term endpoint at all, and the panel says where
 # such text belongs instead of returning an empty table.
 TERMS_SENTENCE_HINT_TITLE = "这更像是一句话，而不是一个术语"
-TERMS_SENTENCE_HINT_SUBTITLE = "查词只处理短术语。整句请改用文本翻译区。"
-TERMS_TRANSLATE_BRIDGE_BUTTON = "前往文本翻译「{query}」"
+TERMS_SENTENCE_HINT_SUBTITLE = "查词只处理短术语。整句可在「翻译」中打开。"
+TERMS_TRANSLATE_BRIDGE_BUTTON = "在「翻译」中打开「{query}」"
 
 # Four-language exact lookup: mode wording, the capability gate, and the
 # per-language copy affordances. The selector states the language explicitly
@@ -426,11 +414,8 @@ SETUP_CARD_CONNECT_BUTTON = "连接服务器 / 输入令牌"
 SETUP_CARD_DISMISS_BUTTON = "暂不连接（离线编辑）"
 
 # -- Endpoint change -------------------------------------------------------
-# Changing the address clears all three areas. Without a word about it the
-# owner reads the empty screen as data loss rather than as a deliberate
-# discard of another server's answers.
 
-ENDPOINT_CHANGED_BANNER = "服务器地址已更改，上一台服务器的结果已清除。"
+ENDPOINT_CHANGED_BANNER = "服务器地址已更改，已保留稿件正文，请重新查词和检查译文。"
 ENDPOINT_CHANGED_TITLE = "已切换到新的服务器地址"
 ENDPOINT_CHANGED_SUBTITLE = "重新发起请求即可获取新服务器的结果。"
 

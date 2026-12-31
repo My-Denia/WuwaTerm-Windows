@@ -1328,7 +1328,7 @@ def test_manuscript_selection_lookup_candidate_adoption_and_ja_ko_isolation(
 ) -> None:
     from wuwaterm_client.config import ClientConfig
     from wuwaterm_client.manuscript import empty_workfile
-    from wuwaterm_client.ui.main_window import MainWindow, PAGE_MANUSCRIPT, PAGE_TERMS
+    from wuwaterm_client.ui.main_window import MainWindow, PAGE_TRANSLATE, PAGE_TERMS
     from wuwaterm_client.ui.manuscript_view import ManuscriptView
 
     monkeypatch.setenv("APPDATA", str(tmp_path))
@@ -1383,7 +1383,7 @@ def test_manuscript_selection_lookup_candidate_adoption_and_ja_ko_isolation(
         assert window.terms_view.adopt_pair_button.isEnabled()
 
         window.terms_view.adopt_pair_button.click()
-        assert window.stack.currentIndex() == PAGE_MANUSCRIPT
+        assert window.stack.currentIndex() == PAGE_TRANSLATE
         assert len(calls) == 1
         assert calls[-1] == {
             "source": "Rectifier",
@@ -1407,7 +1407,7 @@ def test_manuscript_lookup_return_callback_invalidates_on_cancel_error_and_doc_s
 ) -> None:
     from wuwaterm_client.config import ClientConfig
     from wuwaterm_client.manuscript import empty_workfile
-    from wuwaterm_client.ui.main_window import MainWindow, PAGE_MANUSCRIPT, PAGE_TERMS
+    from wuwaterm_client.ui.main_window import MainWindow, PAGE_TRANSLATE, PAGE_TERMS
     from wuwaterm_client.ui.manuscript_view import ManuscriptView
 
     monkeypatch.setenv("APPDATA", str(tmp_path))
@@ -1433,7 +1433,7 @@ def test_manuscript_lookup_return_callback_invalidates_on_cancel_error_and_doc_s
         assert window.stack.currentIndex() == PAGE_TERMS
         cancelled_ctx = window.terms_view.manuscript_context
         window.terms_view.return_to_manuscript_button.click()
-        assert window.stack.currentIndex() == PAGE_MANUSCRIPT
+        assert window.stack.currentIndex() == PAGE_TRANSLATE
         assert window.terms_view.manuscript_context is None
         window.terms_view.candidate_pair_selected.emit("今州", "Jinzhou", "exact", cancelled_ctx)
         assert calls == []
@@ -1447,7 +1447,7 @@ def test_manuscript_lookup_return_callback_invalidates_on_cancel_error_and_doc_s
         assert calls == []
 
         # 3. Switching to another document invalidates the old lookup context and blocks stale callbacks.
-        window.show_page(PAGE_MANUSCRIPT)
+        window.show_page(PAGE_TRANSLATE)
         c = window.manuscript_view.source_edit.textCursor()
         c.setPosition(0)
         c.setPosition(2, c.MoveMode.KeepAnchor)
@@ -1467,7 +1467,7 @@ def test_manuscript_lookup_return_callback_invalidates_on_cancel_error_and_doc_s
         assert window.manuscript_view.target_edit.raw_text() == "Another draft."
 
         # 4. Same document edited (revision bumped) invalidates lookup context & blocks stale callbacks.
-        window.show_page(PAGE_MANUSCRIPT)
+        window.show_page(PAGE_TRANSLATE)
         c = window.manuscript_view.source_edit.textCursor()
         c.setPosition(0)
         c.setPosition(3, c.MoveMode.KeepAnchor)
@@ -1486,7 +1486,7 @@ def test_manuscript_lookup_return_callback_invalidates_on_cancel_error_and_doc_s
         assert calls == []
 
         # 5. Direction switch on the same document invalidates lookup context & blocks old-direction adoption.
-        window.show_page(PAGE_MANUSCRIPT)
+        window.show_page(PAGE_TRANSLATE)
         c = window.manuscript_view.source_edit.textCursor()
         c.setPosition(0)
         c.setPosition(3, c.MoveMode.KeepAnchor)

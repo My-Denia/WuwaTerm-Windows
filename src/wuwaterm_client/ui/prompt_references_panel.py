@@ -30,7 +30,7 @@ from .components import ChevronComboBox
 from .icons import icon
 from .knowledge_panel import _short_revision, _wrap_label, category_display_label
 
-_TRANSLATION_KIND_LABELS = {
+TRANSLATION_KIND_LABELS = {
     "exact": strings.KIND_LABEL_EXACT,
     "fuzzy": strings.KIND_LABEL_FUZZY,
     "llm": strings.KIND_LABEL_LLM,
@@ -42,7 +42,7 @@ def _no_model_reason(record: knowledge.PromptReferenceRecord) -> str:
     if record.entry_kind == "tm_reuse" or record.translation_kind == "tm":
         return strings.PROMPT_REFS_NO_MODEL_TM
     if record.translation_kind in ("exact", "fuzzy", "noop"):
-        kind_label = _TRANSLATION_KIND_LABELS.get(record.translation_kind, record.translation_kind)
+        kind_label = TRANSLATION_KIND_LABELS.get(record.translation_kind, record.translation_kind)
         return strings.PROMPT_REFS_NO_MODEL_DICT.format(kind=kind_label)
     return strings.PROMPT_REFS_NO_MODEL_DEFAULT
 
@@ -50,35 +50,18 @@ def _no_model_reason(record: knowledge.PromptReferenceRecord) -> str:
 class RetrievalControlBar(QFrame):
     """Capability-gated retrieval-mode selector and prompt-references toggle."""
 
-    def __init__(
-        self,
-        parent: QWidget | None = None,
-        *,
-        show_local_only_note: bool = False,
-        compact: bool = False,
-        show_memory_toggle: bool = False,
-    ) -> None:
+    def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("retrievalControlBar")
-        self._show_local_only_note = show_local_only_note
-        # The user-memory authorization switch only belongs on surfaces that
-        # can actually send memory references (the manuscript workbench).
-        # The standalone translate page reuses this bar but never reads the
-        # switch, so showing it there would promise a control with no effect.
-        self._show_memory_toggle = bool(show_memory_toggle)
         self._capabilities: frozenset[str] | None = None
         self._busy = False
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(10, 6, 10, 6) if not compact else outer.setContentsMargins(10, 8, 10, 8)
+        outer.setContentsMargins(10, 8, 10, 8)
         outer.setSpacing(6)
 
-        self._controls_row = QHBoxLayout() if not compact else QVBoxLayout()
-        self._controls_row.setContentsMargins(0, 0, 0, 0)
-        self._controls_row.setSpacing(8 if not compact else 6)
-
         self._mode_host = QWidget(self)
-        self._mode_host.setObjectName("inspectorBody" if compact else "")
+        self._mode_host.setObjectName("inspectorBody")
         mode_row = QHBoxLayout(self._mode_host)
         mode_row.setContentsMargins(0, 0, 0, 0)
         mode_row.setSpacing(6)
@@ -89,22 +72,21 @@ class RetrievalControlBar(QFrame):
         self.mode_combo.setToolTip(strings.RETRIEVAL_MODE_LABEL)
         for key in knowledge.TRANSLATION_RETRIEVAL_MODES:
             self.mode_combo.addItem(strings.RETRIEVAL_MODE_OPTIONS[key], key)
-        if compact:
-            self.mode_combo.setSizeAdjustPolicy(
-                ChevronComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-            )
-            self.mode_combo.setMinimumContentsLength(4)
-            self.mode_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.mode_combo.setSizeAdjustPolicy(
+            ChevronComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.mode_combo.setMinimumContentsLength(4)
+        self.mode_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.mode_label.setBuddy(self.mode_combo)
         mode_row.addWidget(self.mode_label)
-        mode_row.addWidget(self.mode_combo, 1 if compact else 0)
-        self._controls_row.addWidget(self._mode_host)
+        mode_row.addWidget(self.mode_combo, 1)
+        outer.addWidget(self._mode_host)
 
         self.include_check = QCheckBox(strings.PROMPT_REFS_INCLUDE_TOGGLE, self)
         self.include_check.setToolTip(strings.PROMPT_REFS_INCLUDE_TOOLTIP)
         self.include_check.setAccessibleName(strings.PROMPT_REFS_INCLUDE_TOGGLE)
         self.include_check.setChecked(False)
-        self._controls_row.addWidget(self.include_check)
+        outer.addWidget(self.include_check)
 
         # Privacy authorization for user-memory-context-v1. Off by default and
         # only ever offered when the serving side lists the capability; the
@@ -113,10 +95,7 @@ class RetrievalControlBar(QFrame):
         self.memory_check.setToolTip(strings.USER_MEMORY_SEND_TOOLTIP)
         self.memory_check.setAccessibleName(strings.USER_MEMORY_SEND_TOGGLE)
         self.memory_check.setChecked(False)
-        self._controls_row.addWidget(self.memory_check)
-        if not compact:
-            self._controls_row.addStretch(1)
-        outer.addLayout(self._controls_row)
+        outer.addWidget(self.memory_check)
 
         self.note_label = _wrap_label(QLabel(self))
         self.note_label.setObjectName("captionText")
@@ -191,7 +170,7 @@ class RetrievalControlBar(QFrame):
         knowledge_on = self.knowledge_enabled()
         prompt_refs_on = self.prompt_references_enabled()
         context_on = self.context_enabled()
-        memory_on = self._show_memory_toggle and self.user_memory_enabled()
+        memory_on = self.user_memory_enabled()
 
         visible = knowledge_on or prompt_refs_on or memory_on
         self.setVisible(visible)
@@ -208,7 +187,7 @@ class RetrievalControlBar(QFrame):
         if knowledge_on and not context_on:
             self.note_label.setText(strings.RETRIEVAL_MODE_NO_CONTEXT)
             self.note_label.show()
-        elif knowledge_on and self._show_local_only_note:
+        elif knowledge_on:
             self.note_label.setText(strings.RETRIEVAL_MODE_LOCAL_ONLY_NOTE)
             self.note_label.show()
         else:
