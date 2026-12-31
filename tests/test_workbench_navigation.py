@@ -377,6 +377,34 @@ def test_a_character_typed_with_altgr_goes_to_the_editor_not_to_a_shortcut(qapp)
 
 # -- caret following ----------------------------------------------------------------
 
+def test_typing_updates_only_the_edited_segment_and_keeps_the_caret_highlight(qapp) -> None:
+    view = _view()
+    try:
+        view._show_track(TRACK_SEGMENTS)
+        editor = view.target_edit
+        editor.setFocus()
+        editor.set_raw_cursor_offset(view._segment_rows[3].target.core_start + 5)
+        view._follow_caret()
+        model = view.segment_list.model()
+        resets, changed, selections = [], [], []
+        model.modelReset.connect(lambda: resets.append(True))
+        model.dataChanged.connect(lambda first, last: changed.append((first.row(), last.row())))
+        view.segment_list.selectionModel().currentChanged.connect(lambda *_: selections.append(True))
+        for key in "abc":
+            previous = model.index(3, 0).data()
+            QTest.keyClick(editor, key)
+            view._refresh_derived()
+            assert not resets and not selections
+            assert model.index(3, 0).data() != previous
+            assert view._current_segment() is view._controller.edits.current_pairs()[3]
+            assert view._segment_cursor is None
+        assert changed == [(3, 3)] * 3
+        view._replace_document(dict(empty_workfile(), source="甲", target="A"))
+        assert resets and view.segment_list.count() == 1
+    finally:
+        view.close()
+
+
 def test_a_resting_caret_selects_its_segment_row_without_moving_the_caret_or_the_focus(qapp) -> None:
     view = _view()
     try:
