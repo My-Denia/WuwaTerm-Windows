@@ -2,31 +2,31 @@
   "schema": 1,
   "kind": "github-release",
   "repository": "My-Denia/WuwaTerm",
-  "version": "1.0.19",
-  "tag": "v1.0.19",
-  "source_commit": "4c2376a6f0691950b38efc1bba61c3334dd495ba",
-  "filename": "wuwaterm-1.0.19-py3-none-any.whl",
-  "sha256": "3240aafdf215b403e1fdbd35a321450df0ecadb140638c7802fe988ed2623aa8",
-  "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v1.0.19/wuwaterm-1.0.19-py3-none-any.whl",
+  "version": "1.0.21",
+  "tag": "v1.0.21",
+  "source_commit": "686cd115b98a2224d92efa13825f8c3ebe3cad0b",
+  "filename": "wuwaterm-1.0.21-py3-none-any.whl",
+  "sha256": "8034ecf32ac0d86c2ee48b5e2e2bf5d8623cb6139860058c401bc8d2812cfe3c",
+  "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v1.0.21/wuwaterm-1.0.21-py3-none-any.whl",
   "kernel_version": "0.4.0",
   "kernel_wheel_version": "0.4.25",
   "native_kernels": {
     "win_amd64": {
       "filename": "wuwaterm_text_kernel-0.4.25-cp311-abi3-win_amd64.whl",
-      "sha256": "7c32f4c01e5acc4f2ca90b7677567cb85c2ec627ae86b504a97fd08785634d2d",
-      "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v1.0.19/wuwaterm_text_kernel-0.4.25-cp311-abi3-win_amd64.whl"
+      "sha256": "0ad77c73fc056f1b22734707f8bcd86a3ddfc9afd478be75eeddcbcaf1603791",
+      "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v1.0.21/wuwaterm_text_kernel-0.4.25-cp311-abi3-win_amd64.whl"
     },
     "manylinux": {
       "filename": "wuwaterm_text_kernel-0.4.25-cp311-abi3-manylinux_2_34_x86_64.whl",
-      "sha256": "1ca652870511c6423a0c38091c040ceac411ef544d660e55faec16ea7be49aca",
-      "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v1.0.19/wuwaterm_text_kernel-0.4.25-cp311-abi3-manylinux_2_34_x86_64.whl"
+      "sha256": "b8df9ba777201eaba228f9ce570cf001a23d385bc8944420dc97a7f385162289",
+      "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v1.0.21/wuwaterm_text_kernel-0.4.25-cp311-abi3-manylinux_2_34_x86_64.whl"
     }
   },
   "windows_bundle": {
-    "filename": "wuwaterm-core-1.0.19-windows-x64.zip",
-    "sha256": "e1103e50c8f1a09eb8cfc35e98df510599f4cc8d8cc637eaf3cb2eeae1bd4aff",
-    "size": 22938080,
+    "filename": "wuwaterm-core-1.0.21-windows-x64.zip",
+    "sha256": "2831cdd7209adbf0b3d6806c15d2d71ec34a4b6f29ca9f8a7b7e414c1e5eb917",
+    "size": 22942617,
     "entrypoint": "wuwaterm-core.exe",
-    "web_version": "1.1.13"
+    "web_version": "1.1.15"
   }
 }
