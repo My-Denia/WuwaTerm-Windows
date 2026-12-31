@@ -534,8 +534,10 @@ class MainWindow(QMainWindow):
         edit_menu = self.menuBar().addMenu(strings.MENU_EDIT)
         add(edit_menu, strings.EDIT_PASTE_SOURCE, None, lambda: view.paste_as("source"))
         add(edit_menu, strings.EDIT_PASTE_TARGET, None, lambda: view.paste_as("target"))
-        # Ctrl+Shift+C is free (the manuscript uses Ctrl+Shift+E/I/R/T/S).
-        add(edit_menu, strings.EDIT_COPY_TARGET, "Ctrl+Shift+C", view.copy_target)
+        copy_action = QAction(strings.EDIT_COPY_TARGET, self)
+        copy_action.setShortcut(QKeySequence("Ctrl+Shift+C"))
+        copy_action.triggered.connect(self._copy_current_translation)
+        edit_menu.addAction(copy_action)
         edit_menu.addSeparator()
         add(edit_menu, strings.TERMBASE_MENU, None, view.show_termbase_dialog)
         add(edit_menu, strings.TM_MENU, "Ctrl+M", view.show_tm_dialog)
@@ -655,6 +657,13 @@ class MainWindow(QMainWindow):
             self.manuscript_view.restore_work_position(dataclasses.asdict(previous))
         self._store_recent(path, None)
 
+    def _copy_current_translation(self) -> None:
+        page = self.stack.currentWidget()
+        if page is self.translate_view:
+            self.translate_view.copy_result_button.click()
+        elif page is self.manuscript_view and self.manuscript_view._input_ready():
+            self.manuscript_view.copy_target()
+
     def _run_manuscript_action(self, handler: Callable[[], object]) -> None:
         # Do not change focus while an IME composition is pending. The
         # canonical handlers repeat the same guard before touching the file.
@@ -727,6 +736,7 @@ class MainWindow(QMainWindow):
         self._shortcut_sheet.show()
         self._shortcut_sheet.raise_()
         self._shortcut_sheet.activateWindow()
+        self._shortcut_sheet.table.setFocus()
 
     def _has_direct_llm_ready(self) -> bool:
         return self.api_client.has_llm_configured()

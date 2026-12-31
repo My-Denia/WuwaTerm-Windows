@@ -508,6 +508,41 @@ def test_the_five_states_map_every_source_vocabulary() -> None:
 
 # -- the status bar and the shortcut sheet ---------------------------------------------------
 
+def test_copy_shortcut_uses_only_the_active_translation(qapp) -> None:
+    from wuwaterm_client.config import ClientConfig
+    from wuwaterm_client.ui.main_window import (
+        PAGE_MANUSCRIPT,
+        PAGE_TRANSLATE,
+        MainWindow,
+    )
+
+    window = MainWindow(ClientConfig())
+    try:
+        value = empty_workfile()
+        value.update(source="甲", target="Manuscript A", direction="en")
+        window.manuscript_view._replace_document(value)
+        window.translate_view.result_edit.setPlainText("Short B")
+        window.show()
+        window.activateWindow()
+        window.show_page(PAGE_TRANSLATE)
+        qapp.processEvents()
+        modifiers = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
+        qapp.clipboard().setText("untouched")
+        QTest.keyClick(window, Qt.Key.Key_C, modifiers)
+        assert qapp.clipboard().text() == "Short B"
+        assert window.stack.currentIndex() == PAGE_TRANSLATE
+        window.translate_view.result_edit.clear()
+        QTest.keyClick(window, Qt.Key.Key_C, modifiers)
+        assert qapp.clipboard().text() == "Short B"
+        assert window.stack.currentIndex() == PAGE_TRANSLATE
+        window.show_page(PAGE_MANUSCRIPT)
+        QTest.keyClick(window, Qt.Key.Key_C, modifiers)
+        assert qapp.clipboard().text() == "Manuscript A"
+    finally:
+        window.manuscript_view._controller.edits.mark_saved()
+        window.close()
+
+
 def test_the_status_bar_counts_the_manuscript_switches_scroll_sync_and_opens_the_sheet(qapp) -> None:
     from wuwaterm_client.ui import main_window as main_window_module
     from wuwaterm_client.config import ClientConfig
@@ -533,7 +568,15 @@ def test_the_status_bar_counts_the_manuscript_switches_scroll_sync_and_opens_the
         assert window.scroll_sync_button.text() == strings.STATUS_BAR_SCROLL_SYNC_OFF
         window.shortcuts_action.trigger()
         assert window._shortcut_sheet is not None and window._shortcut_sheet.isVisible()
-        assert window._shortcut_sheet.table.rowCount() == len(SHORTCUTS)
+        table = window._shortcut_sheet.table
+        assert table.rowCount() == len(SHORTCUTS)
+        window._shortcut_sheet.resize(640, 300)
+        qapp.processEvents()
+        assert table.hasFocus()
+        bar = table.verticalScrollBar()
+        assert bar.maximum() > 0
+        QTest.keyClick(table, Qt.Key.Key_End, Qt.KeyboardModifier.ControlModifier)
+        assert bar.value() == bar.maximum()
         # Another page: the manuscript's counts and its switch leave the bar.
         window.show_page(main_window_module.PAGE_TERMS)
         assert window.document_stats_label.isHidden() and window.scroll_sync_button.isHidden()

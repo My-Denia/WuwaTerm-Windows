@@ -847,6 +847,56 @@ def test_a_numbered_template_cannot_make_rank_three_unbounded(tmp_path):
     assert "攻击力提高 299，持续 10 秒" == matches[0].entry.source_text
 
 
+def test_first_write_is_atomic_and_recovers_only_empty_legacy_tables(store, monkeypatch):
+    # Fail after DDL and metadata, before the first entry can commit.
+    with monkeypatch.context() as patch:
+        patch.setattr(tm, "MAX_TM_ENTRIES", 0)
+        with pytest.raises(tm.TmError, match="tm_too_many_entries"):
+            store.add("a", "b", "en")
+    connection = sqlite3.connect(store.path)
+    try:
+        assert not connection.execute("SELECT name FROM sqlite_master").fetchall()
+        connection.execute(tm._SCHEMA_TABLE)
+        connection.execute(tm._ENTRIES_TABLE)
+        recovered = tm.TranslationMemory(store.path)
+        assert recovered.usable
+        recovered.add("a", "b", "en")
+        connection.execute("DELETE FROM tm_schema")
+        connection.commit()
+        assert not tm.TranslationMemory(store.path).usable
+        assert connection.execute("SELECT target_text FROM tm_entries").fetchall() == [("b",)]
+    finally:
+        connection.close()
+
+
+def test_capacity_read_already_holds_the_writer_lock(store, monkeypatch):
+    store.add("a", "b", "en")
+    other = sqlite3.connect(store.path, timeout=0)
+    connect = store._connect
+    locked = []
+
+    def observe(sql):
+        if sql.startswith("SELECT COUNT(*) FROM tm_entries"):
+            try:
+                other.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                locked.append(exc.sqlite_errorcode)
+            else:
+                other.rollback()
+
+    def traced():
+        connection = connect()
+        connection.set_trace_callback(observe)
+        return connection
+
+    try:
+        monkeypatch.setattr(store, "_connect", traced)
+        store.add("c", "d", "en")
+        assert locked == [sqlite3.SQLITE_BUSY]
+    finally:
+        other.close()
+
+
 def test_an_empty_file_is_initialised_rather_than_failing_every_query(tmp_path):
     path = tmp_path / "tm.sqlite3"
     path.touch()

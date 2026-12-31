@@ -744,8 +744,8 @@ class TranslationMemory:
                 if not self._verify_existing():
                     # An empty file (a crash before the first write) has no
                     # schema yet; create it now rather than fail every query.
-                    connection = self._write_connection()
-                    connection.close()
+                    with self._write_transaction():
+                        pass
             except (TmError, OSError) as exc:
                 self.error = exc
 
@@ -773,30 +773,21 @@ class TranslationMemory:
     def _verify_existing(self) -> bool:
         """Refuses a file that is not this format instead of writing into it.
 
-        Returns False for an empty file, which has no schema to verify yet.
+        Returns False for an empty file or an interrupted first initialization.
         """
         try:
             connection = self._connect()
         except sqlite3.Error as exc:
             raise TmError("tm_unreadable", type(exc).__name__) from None
         try:
-            names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-            if not names:
-                return False
-            if "tm_schema" not in names or "tm_entries" not in names:
-                raise TmError("tm_schema_mismatch", "not a translation memory")
-            meta = {row[0]: row[1] for row in connection.execute("SELECT key, value FROM tm_schema")}
-            if meta.get("format") != TM_FORMAT:
-                raise TmError("tm_schema_mismatch", "format")
-            if meta.get("schema_version") != str(TM_SCHEMA_VERSION):
-                raise TmError("tm_schema_mismatch", f"schema version {meta.get('schema_version')!r}")
-            return True
+            return self._schema_ready(connection)
         except sqlite3.Error as exc:
             raise TmError("tm_unreadable", type(exc).__name__) from None
         finally:
             connection.close()
 
-    def _write_connection(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _write_transaction(self) -> Iterator[sqlite3.Connection]:
         # Every write path goes through here: retire derived read indexes now,
         # before the write lands, so no later read can serve pre-write pairs
         # (the WAL sidecar stat in the key covers other connections).
@@ -804,45 +795,50 @@ class TranslationMemory:
         self._legacy_split_cache = None
         self._few_shot_version = getattr(self, "_few_shot_version", 0) + 1
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = self._connect()
-        try:
+        with _sqlite_guard(), contextlib.closing(self._connect()) as connection, connection:
             mode = connection.execute("PRAGMA journal_mode = WAL").fetchone()[0]
             if str(mode).lower() != "wal":
                 raise TmError("tm_unavailable", "the file system does not support WAL")
             connection.execute("PRAGMA synchronous = FULL")
-            self._ensure_schema(connection)
-        except sqlite3.Error as exc:
-            connection.close()
-            raise TmError("tm_store_error", type(exc).__name__) from None
-        except BaseException:
-            connection.close()
-            raise
-        return connection
-
-    def _ensure_schema(self, connection: sqlite3.Connection) -> None:
-        names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        if names:
-            if "tm_schema" not in names or "tm_entries" not in names:
-                raise TmError("tm_schema_mismatch", "not a translation memory")
-            meta = {row[0]: row[1] for row in connection.execute("SELECT key, value FROM tm_schema")}
-            if meta.get("format") != TM_FORMAT:
-                raise TmError("tm_schema_mismatch", "format")
-            if meta.get("schema_version") != str(TM_SCHEMA_VERSION):
-                raise TmError("tm_schema_mismatch", f"schema version {meta.get('schema_version')!r}")
-            with connection:
-                connection.execute(_CANDIDATE_INDEX)
-                connection.execute(_NORM_INDEX)
-                connection.execute(_MASK_INDEX)
-            return
-        with connection:
-            connection.execute(_SCHEMA_TABLE)
-            connection.execute(_ENTRIES_TABLE)
+            # Reserve the writer before checking schema, candidate identity or capacity.
+            connection.execute("BEGIN IMMEDIATE")
+            if not self._schema_ready(connection):
+                connection.execute(_SCHEMA_TABLE)
+                connection.execute(_ENTRIES_TABLE)
+                connection.executemany("INSERT INTO tm_schema (key, value) VALUES (?, ?)", [
+                    ("format", TM_FORMAT), ("schema_version", str(TM_SCHEMA_VERSION)),
+                ])
             connection.execute(_CANDIDATE_INDEX)
             connection.execute(_NORM_INDEX)
             connection.execute(_MASK_INDEX)
-            connection.execute("INSERT INTO tm_schema (key, value) VALUES (?, ?)", ("format", TM_FORMAT))
-            connection.execute("INSERT INTO tm_schema (key, value) VALUES (?, ?)",
-                               ("schema_version", str(TM_SCHEMA_VERSION)))
+            yield connection
+
+    @staticmethod
+    def _schema_ready(connection: sqlite3.Connection) -> bool:
+        objects = connection.execute(
+            "SELECT type, name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'"
+        ).fetchall()
+        if not objects:
+            return False
+        tables = {name for kind, name, _ in objects if kind == "table"}
+        if "tm_schema" not in tables:
+            raise TmError("tm_schema_mismatch", "not a translation memory")
+        meta = dict(connection.execute("SELECT key, value FROM tm_schema"))
+        if not meta:
+            # Older clients committed DDL before inserting metadata. Only finish
+            # our own empty schema, never adopt foreign tables or unversioned data.
+            known = {sql.strip().replace(" IF NOT EXISTS", "") for sql in (
+                _SCHEMA_TABLE, _ENTRIES_TABLE, _CANDIDATE_INDEX, _NORM_INDEX, _MASK_INDEX,
+            )}
+            if all(sql in known for _, _, sql in objects) and (
+                "tm_entries" not in tables or not connection.execute("SELECT 1 FROM tm_entries LIMIT 1").fetchone()
+            ):
+                return False
+        if "tm_entries" not in tables or meta.get("format") != TM_FORMAT:
+            raise TmError("tm_schema_mismatch", "format")
+        if meta.get("schema_version") != str(TM_SCHEMA_VERSION):
+            raise TmError("tm_schema_mismatch", f"schema version {meta.get('schema_version')!r}")
+        return True
 
     # -- reading -----------------------------------------------------------
 
@@ -949,57 +945,52 @@ class TranslationMemory:
         values = _draft(source_text, target_text, direction, prev_source, next_source, origin,
                         terms_db_revision, game_version, note)
         self._require_usable()
-        now = self._clock()
-        connection = self._write_connection()
-        try:
-            with _sqlite_guard(), connection:
-                row = connection.execute(
-                    "SELECT * FROM tm_entries WHERE direction = ? AND source_hash = ?"
-                    " AND COALESCE(prev_source_hash, '') = ? AND COALESCE(next_source_hash, '') = ?"
-                    " AND target_text = ?",
-                    (values["direction"], values["source_hash"], values["prev_source_hash"] or "",
-                     values["next_source_hash"] or "", values["target_text"]),
-                ).fetchone()
-                if row is not None:
-                    # A repeat use refreshes what the caller knows and keeps what
-                    # it does not: an omitted revision, note or human origin is
-                    # not erased by a pass that did not have them.
-                    existing = _entry_from_row(row)
-                    connection.execute(
-                        "UPDATE tm_entries SET origin = ?, terms_db_revision = ?, game_version = ?,"
-                        " note = ?, use_count = use_count + 1, updated_at = ? WHERE id = ?",
-                        (
-                            TM_ORIGIN_HUMAN if TM_ORIGIN_HUMAN in (existing.origin, values["origin"])
-                            else TM_ORIGIN_IMPORTED,
-                            values["terms_db_revision"] if values["terms_db_revision"] is not None
-                            else existing.terms_db_revision,
-                            values["game_version"] if values["game_version"] is not None
-                            else existing.game_version,
-                            values["note"] or existing.note,
-                            now,
-                            existing.id,
-                        ),
-                    )
-                    entry_id = existing.id
-                else:
-                    count = int(connection.execute("SELECT COUNT(*) FROM tm_entries").fetchone()[0])
-                    if count >= MAX_TM_ENTRIES:
-                        raise TmError("tm_too_many_entries", f"{count} entries")
-                    cursor = connection.execute(
-                        "INSERT INTO tm_entries (direction, source_text, source_norm, source_masked, source_hash,"
-                        " target_text, prev_source_hash, next_source_hash, origin, terms_db_revision, game_version,"
-                        " note, use_count, created_at, updated_at)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
-                        (values["direction"], values["source_text"], values["source_norm"], values["source_masked"],
-                         values["source_hash"], values["target_text"], values["prev_source_hash"],
-                         values["next_source_hash"], values["origin"], values["terms_db_revision"],
-                         values["game_version"], values["note"], now, now),
-                    )
-                    entry_id = int(cursor.lastrowid or 0)
-                stored = self._stored(connection, entry_id)
-            return stored
-        finally:
-            connection.close()
+        with self._write_transaction() as connection:
+            now = self._clock()
+            row = connection.execute(
+                "SELECT * FROM tm_entries WHERE direction = ? AND source_hash = ?"
+                " AND COALESCE(prev_source_hash, '') = ? AND COALESCE(next_source_hash, '') = ?"
+                " AND target_text = ?",
+                (values["direction"], values["source_hash"], values["prev_source_hash"] or "",
+                 values["next_source_hash"] or "", values["target_text"]),
+            ).fetchone()
+            if row is not None:
+                # A repeat use refreshes what the caller knows and keeps what
+                # it does not: an omitted revision, note or human origin is
+                # not erased by a pass that did not have them.
+                existing = _entry_from_row(row)
+                connection.execute(
+                    "UPDATE tm_entries SET origin = ?, terms_db_revision = ?, game_version = ?,"
+                    " note = ?, use_count = use_count + 1, updated_at = ? WHERE id = ?",
+                    (
+                        TM_ORIGIN_HUMAN if TM_ORIGIN_HUMAN in (existing.origin, values["origin"])
+                        else TM_ORIGIN_IMPORTED,
+                        values["terms_db_revision"] if values["terms_db_revision"] is not None
+                        else existing.terms_db_revision,
+                        values["game_version"] if values["game_version"] is not None
+                        else existing.game_version,
+                        values["note"] or existing.note,
+                        now,
+                        existing.id,
+                    ),
+                )
+                entry_id = existing.id
+            else:
+                count = int(connection.execute("SELECT COUNT(*) FROM tm_entries").fetchone()[0])
+                if count >= MAX_TM_ENTRIES:
+                    raise TmError("tm_too_many_entries", f"{count} entries")
+                cursor = connection.execute(
+                    "INSERT INTO tm_entries (direction, source_text, source_norm, source_masked, source_hash,"
+                    " target_text, prev_source_hash, next_source_hash, origin, terms_db_revision, game_version,"
+                    " note, use_count, created_at, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                    (values["direction"], values["source_text"], values["source_norm"], values["source_masked"],
+                     values["source_hash"], values["target_text"], values["prev_source_hash"],
+                     values["next_source_hash"], values["origin"], values["terms_db_revision"],
+                     values["game_version"], values["note"], now, now),
+                )
+                entry_id = int(cursor.lastrowid or 0)
+            return self._stored(connection, entry_id)
 
     def update(
         self,
@@ -1031,63 +1022,50 @@ class TranslationMemory:
                         origin, terms_db_revision, game_version, note)
         self._require_usable()
         entry_id = int(entry_id)
-        connection = self._write_connection()
-        try:
-            with _sqlite_guard(), connection:
-                row = connection.execute("SELECT * FROM tm_entries WHERE id = ?", (entry_id,)).fetchone()
-                if row is None:
-                    raise KeyError(entry_id)
-                existing = _entry_from_row(row)
-                if keep_prev:
-                    values["prev_source_hash"] = existing.prev_source_hash
-                if keep_next:
-                    values["next_source_hash"] = existing.next_source_hash
-                clash = connection.execute(
-                    "SELECT id FROM tm_entries WHERE direction = ? AND source_hash = ?"
-                    " AND COALESCE(prev_source_hash, '') = ? AND COALESCE(next_source_hash, '') = ?"
-                    " AND target_text = ? AND id <> ?",
-                    (values["direction"], values["source_hash"], values["prev_source_hash"] or "",
-                     values["next_source_hash"] or "", values["target_text"], entry_id),
-                ).fetchone()
-                if clash is not None:
-                    raise TmError("tm_duplicate_entry", f"entries[{entry_id}]")
-                connection.execute(
-                    "UPDATE tm_entries SET direction = ?, source_text = ?, source_norm = ?, source_masked = ?,"
-                    " source_hash = ?, target_text = ?, prev_source_hash = ?, next_source_hash = ?, origin = ?,"
-                    " terms_db_revision = ?, game_version = ?, note = ?, updated_at = ? WHERE id = ?",
-                    (values["direction"], values["source_text"], values["source_norm"], values["source_masked"],
-                     values["source_hash"], values["target_text"], values["prev_source_hash"],
-                     values["next_source_hash"], values["origin"], values["terms_db_revision"],
-                     values["game_version"], values["note"], self._clock(), entry_id),
-                )
-                stored = self._stored(connection, entry_id)
-            return stored
-        finally:
-            connection.close()
+        with self._write_transaction() as connection:
+            row = connection.execute("SELECT * FROM tm_entries WHERE id = ?", (entry_id,)).fetchone()
+            if row is None:
+                raise KeyError(entry_id)
+            existing = _entry_from_row(row)
+            if keep_prev:
+                values["prev_source_hash"] = existing.prev_source_hash
+            if keep_next:
+                values["next_source_hash"] = existing.next_source_hash
+            clash = connection.execute(
+                "SELECT id FROM tm_entries WHERE direction = ? AND source_hash = ?"
+                " AND COALESCE(prev_source_hash, '') = ? AND COALESCE(next_source_hash, '') = ?"
+                " AND target_text = ? AND id <> ?",
+                (values["direction"], values["source_hash"], values["prev_source_hash"] or "",
+                 values["next_source_hash"] or "", values["target_text"], entry_id),
+            ).fetchone()
+            if clash is not None:
+                raise TmError("tm_duplicate_entry", f"entries[{entry_id}]")
+            connection.execute(
+                "UPDATE tm_entries SET direction = ?, source_text = ?, source_norm = ?, source_masked = ?,"
+                " source_hash = ?, target_text = ?, prev_source_hash = ?, next_source_hash = ?, origin = ?,"
+                " terms_db_revision = ?, game_version = ?, note = ?, updated_at = ? WHERE id = ?",
+                (values["direction"], values["source_text"], values["source_norm"], values["source_masked"],
+                 values["source_hash"], values["target_text"], values["prev_source_hash"],
+                 values["next_source_hash"], values["origin"], values["terms_db_revision"],
+                 values["game_version"], values["note"], self._clock(), entry_id),
+            )
+            return self._stored(connection, entry_id)
 
     def remove(self, entry_id: int) -> None:
         self._require_usable()
         entry_id = int(entry_id)
-        connection = self._write_connection()
-        try:
-            with _sqlite_guard(), connection:
-                cursor = connection.execute("DELETE FROM tm_entries WHERE id = ?", (entry_id,))
-                if cursor.rowcount == 0:
-                    raise KeyError(entry_id)
-        finally:
-            connection.close()
+        with self._write_transaction() as connection:
+            cursor = connection.execute("DELETE FROM tm_entries WHERE id = ?", (entry_id,))
+            if cursor.rowcount == 0:
+                raise KeyError(entry_id)
 
     def clear(self) -> int:
         """Deletes every entry and returns how many were deleted."""
         self._require_usable()
-        connection = self._write_connection()
-        try:
-            with _sqlite_guard(), connection:
-                count = int(connection.execute("SELECT COUNT(*) FROM tm_entries").fetchone()[0])
-                connection.execute("DELETE FROM tm_entries")
+        with self._write_transaction() as connection:
+            count = int(connection.execute("SELECT COUNT(*) FROM tm_entries").fetchone()[0])
+            connection.execute("DELETE FROM tm_entries")
             return count
-        finally:
-            connection.close()
 
     # -- lookup ------------------------------------------------------------
 
@@ -1621,55 +1599,51 @@ class TranslationMemory:
         """
         entries = parse_tm_json_bytes(data)
         self._require_usable()
-        connection = self._write_connection()
-        try:
-            with _sqlite_guard(), connection:
-                if replace:
-                    connection.execute("DELETE FROM tm_entries")
-                for entry in entries:
-                    identity = (entry.direction, source_hash(entry.source_text),
-                                entry.prev_source_hash or "", entry.next_source_hash or "", entry.target_text)
-                    row = connection.execute(
-                        "SELECT * FROM tm_entries WHERE direction = ? AND source_hash = ?"
-                        " AND COALESCE(prev_source_hash, '') = ? AND COALESCE(next_source_hash, '') = ?"
-                        " AND target_text = ?",
-                        identity,
-                    ).fetchone()
-                    if row is not None:
-                        existing = _entry_from_row(row)
-                        connection.execute(
-                            "UPDATE tm_entries SET origin = ?, terms_db_revision = ?, game_version = ?,"
-                            " note = ?, use_count = ?, created_at = ?, updated_at = ? WHERE id = ?",
-                            (
-                                TM_ORIGIN_HUMAN
-                                if TM_ORIGIN_HUMAN in (existing.origin, entry.origin) else TM_ORIGIN_IMPORTED,
-                                existing.terms_db_revision if existing.terms_db_revision is not None
-                                else entry.terms_db_revision,
-                                existing.game_version if existing.game_version is not None else entry.game_version,
-                                existing.note or entry.note,
-                                max(existing.use_count, entry.use_count),
-                                _earlier(existing.created_at, entry.created_at),
-                                _later(existing.updated_at, entry.updated_at),
-                                existing.id,
-                            ),
-                        )
-                        continue
-                    count = int(connection.execute("SELECT COUNT(*) FROM tm_entries").fetchone()[0])
-                    if count >= MAX_TM_ENTRIES:
-                        raise TmError("tm_too_many_entries", f"{count} entries")
+        with self._write_transaction() as connection:
+            if replace:
+                connection.execute("DELETE FROM tm_entries")
+            for entry in entries:
+                identity = (entry.direction, source_hash(entry.source_text),
+                            entry.prev_source_hash or "", entry.next_source_hash or "", entry.target_text)
+                row = connection.execute(
+                    "SELECT * FROM tm_entries WHERE direction = ? AND source_hash = ?"
+                    " AND COALESCE(prev_source_hash, '') = ? AND COALESCE(next_source_hash, '') = ?"
+                    " AND target_text = ?",
+                    identity,
+                ).fetchone()
+                if row is not None:
+                    existing = _entry_from_row(row)
                     connection.execute(
-                        "INSERT INTO tm_entries (direction, source_text, source_norm, source_masked, source_hash,"
-                        " target_text, prev_source_hash, next_source_hash, origin, terms_db_revision, game_version,"
-                        " note, use_count, created_at, updated_at)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (entry.direction, entry.source_text, normalize_source(entry.source_text),
-                         numeric_mask(entry.source_text), source_hash(entry.source_text), entry.target_text,
-                         entry.prev_source_hash, entry.next_source_hash, entry.origin, entry.terms_db_revision,
-                         entry.game_version, entry.note, entry.use_count, entry.created_at, entry.updated_at),
+                        "UPDATE tm_entries SET origin = ?, terms_db_revision = ?, game_version = ?,"
+                        " note = ?, use_count = ?, created_at = ?, updated_at = ? WHERE id = ?",
+                        (
+                            TM_ORIGIN_HUMAN
+                            if TM_ORIGIN_HUMAN in (existing.origin, entry.origin) else TM_ORIGIN_IMPORTED,
+                            existing.terms_db_revision if existing.terms_db_revision is not None
+                            else entry.terms_db_revision,
+                            existing.game_version if existing.game_version is not None else entry.game_version,
+                            existing.note or entry.note,
+                            max(existing.use_count, entry.use_count),
+                            _earlier(existing.created_at, entry.created_at),
+                            _later(existing.updated_at, entry.updated_at),
+                            existing.id,
+                        ),
                     )
+                    continue
+                count = int(connection.execute("SELECT COUNT(*) FROM tm_entries").fetchone()[0])
+                if count >= MAX_TM_ENTRIES:
+                    raise TmError("tm_too_many_entries", f"{count} entries")
+                connection.execute(
+                    "INSERT INTO tm_entries (direction, source_text, source_norm, source_masked, source_hash,"
+                    " target_text, prev_source_hash, next_source_hash, origin, terms_db_revision, game_version,"
+                    " note, use_count, created_at, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (entry.direction, entry.source_text, normalize_source(entry.source_text),
+                     numeric_mask(entry.source_text), source_hash(entry.source_text), entry.target_text,
+                     entry.prev_source_hash, entry.next_source_hash, entry.origin, entry.terms_db_revision,
+                     entry.game_version, entry.note, entry.use_count, entry.created_at, entry.updated_at),
+                )
             return len(entries)
-        finally:
-            connection.close()
 
 
 def export_tm_file(memory: TranslationMemory, path: Path) -> None:

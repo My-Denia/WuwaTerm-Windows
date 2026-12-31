@@ -865,6 +865,33 @@ def test_the_edit_menu_opens_the_translation_memory_dialog(qapp, monkeypatch) ->
         window.close()
 
 
+def test_manager_filters_without_reloading_and_edits_the_matching_row(qapp, memory, monkeypatch):
+    match = memory.add("Straße", "街道", "zh")
+    memory.add("甲", "First", "en")
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(memory, "entries", lambda **kwargs: pytest.fail("reloaded during filtering"))
+            dialog.search_edit.setText("str")
+            dialog.search_edit.setText(" STRASSE ")
+            model = dialog.table.model()
+            assert model.rowCount() == 1
+            assert model.index(0, 1).data() == "街道"
+            dialog.direction_filter.setCurrentIndex(dialog.direction_filter.findData("en"))
+            assert model.rowCount() == 0
+            dialog.direction_filter.setCurrentIndex(0)
+            dialog.table.selectRow(0)
+            dialog.edit_button.click()
+            assert dialog.target_edit.text() == "街道"
+        dialog.target_edit.setText("街")
+        dialog._submit()
+        assert dialog._selected_id() == match.id
+        assert model.index(0, 1).data() == "街"
+        assert memory.entry(match.id).target_text == "街"
+    finally:
+        dialog.close()
+
+
 def test_the_manager_dialog_writes_the_file_the_panel_reads(qapp, memory) -> None:
     dialog = TranslationMemoryDialog(memory)
     try:
