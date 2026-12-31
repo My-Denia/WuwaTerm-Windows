@@ -103,6 +103,7 @@ def make_view(server: Server, source: str, target: str) -> ManuscriptView:
     view = ManuscriptView(client)
     value = empty_workfile()
     value.update(source=source, target=target)
+    view.set_inspector_visible(True)
     view._replace_document(value)
     view._update_controls()
     view._refresh_derived()
@@ -130,7 +131,7 @@ def test_layer_one_runs_when_pressed_locates_and_is_never_written(qapp, tmp_path
         server = Server(capabilities=(STRUCTURE,))
         view = make_view(server, NUMBER_SOURCE, NUMBER_TARGET)
         assert server.requests == [], "nothing is asked for before the owner presses a button"
-        assert view.l1_title.text() == strings.MANUSCRIPT_L1_TITLE
+        assert view.layers_card.l1_title.text() == strings.MANUSCRIPT_L1_TITLE
         assert view.l1_run_button.text() == strings.MANUSCRIPT_L1_RUN.format(count=1)
         assert view.l1_run_button.isEnabled() and view.l1_list.isHidden()
         path = tmp_path / "draft.wuwaterm"
@@ -318,6 +319,7 @@ def test_closing_the_window_cancels_a_structure_check_in_flight(
         value = empty_workfile()
         value.update(source=NUMBER_SOURCE, target=NUMBER_TARGET)
         view._replace_document(value)
+        view.set_inspector_visible(True)
         view._refresh_derived()
         controller = view._controller
         view.l1_run_button.click()
@@ -470,7 +472,7 @@ def test_the_new_text_meets_contrast_in_both_themes(qapp, scheme) -> None:
     tokens = theme.TOKENS_BY_SCHEME[scheme]
     view = make_view(Server(), NUMBER_SOURCE, NUMBER_TARGET)
     names = {widget.objectName() for widget in (
-        view.layers_title, view.l1_title, view.l1_note, view.l1_status, view.l2_overview,
+        view.layers_card.layers_title, view.layers_card.l1_title, view.l1_note, view.l1_status, view.l2_overview,
         view.l2_note, view.l2_covered, view.low_toggle, view.ambiguous_toggle, view.ambiguous_note,
         view.ambiguous_state)}
     colour = {"sectionTitle": "text-secondary", "statusText": "text-primary", "secondaryText": "text-secondary",
@@ -492,8 +494,6 @@ def test_every_layer_open_never_widens_the_inspector(qapp, scheme, font_scale) -
     with every font a quarter larger and asks for 40 px of headroom."""
     import re
 
-    from PySide6.QtWidgets import QScrollArea
-
     async def scenario():
         server = Server(capabilities=(AMB, "semantic-review-v1", STRUCTURE), issues=layered_issues)
         source, target = NUMBER_SOURCE + "椿在城楼。椿点头。", NUMBER_TARGET + " Camellya waited. She nodded."
@@ -507,7 +507,7 @@ def test_every_layer_open_never_widens_the_inspector(qapp, scheme, font_scale) -
         view.ambiguous_toggle.setChecked(True)
         view.ambiguous_list.setCurrentRow(0)
         view.low_toggle.setChecked(True)
-        scroll = view.inspector.findChild(QScrollArea)
+        scroll = view.inspector_scroll
         for track in (0, TRACK_SEMANTIC, 2):
             view._show_track(track)
             for _ in range(3):

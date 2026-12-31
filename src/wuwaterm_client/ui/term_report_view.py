@@ -122,7 +122,7 @@ class TermReportMixin:
             self.findings.apply_rows(rows)
 
         # A segment refresh must not move the caret or scroll the editors.
-        if quiet or self._term_mode == "segments":
+        if quiet or self._controller.reviews.term_mode == "segments":
             resolved = self.findings.source_model.row_for_id(previous)
             if resolved >= 0:
                 row = resolved

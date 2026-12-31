@@ -293,9 +293,6 @@ class MainWindow(QMainWindow):
             on_send_user_memory_toggled=self._on_workbench_memory_toggled,
         )
         self.translate_view.open_manuscript.clicked.connect(self._continue_in_manuscript)
-        self.manuscript_view.set_inspector_visible(False)
-        self.manuscript_view.my_terms.set_expanded(False)
-        self.manuscript_view.tm_panel.set_expanded(False)
         self.manuscript_view.set_send_user_memory_references(
             self.config.send_user_memory_references
         )

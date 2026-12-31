@@ -78,6 +78,7 @@ def install(view: ManuscriptView, source: str, target: str, *, direction: str = 
     value = empty_workfile()
     value.update(source=source, target=target, direction=direction, alignments=alignments)
     view._replace_document(value)
+    view._open_inspector(view.memory_scroll)
     view._update_controls()
     if list_segments:
         view._refresh_segments()
@@ -640,6 +641,7 @@ def test_only_visible_candidates_follow_the_exact_occurrence(qapp, memory, monke
         view.resize(1300, 800)
         view.show()
         panel = view.tm_panel
+        view._open_inspector(view.memory_scroll)
         panel.set_expanded(False)
         reads = []
         lookup = memory.lookup_segment
@@ -679,16 +681,14 @@ def test_only_visible_candidates_follow_the_exact_occurrence(qapp, memory, monke
         view.close()
 
 
-def test_the_panel_follows_the_caret_while_the_terms_track_is_showing(qapp, memory) -> None:
+def test_memory_follows_the_caret_without_building_the_segment_list(qapp, memory) -> None:
     source, target, alignments = two_segments()
     memory.add("First line.", "首句。", "en", next_source="Second line.", origin="human_confirmed")
     memory.add("Second line.", "乙句。", "en", prev_source="First line.", origin="human_confirmed")
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
-        # The terms track is the default; its segment list is never built, so
-        # nothing but the caret follow can refresh the memory panel.
         install(view, source, target, alignments=alignments, list_segments=False)
-        assert view.track_stack.currentIndex() == 0
+        assert view.track_group.checkedId() == 0
         assert not view._segment_rows
         view.target_edit.setFocus()
         view.target_edit.set_raw_cursor_offset(0)
@@ -802,6 +802,9 @@ def test_a_memory_that_cannot_be_opened_leaves_the_workbench_running(qapp, monke
         assert main_window_module.open_translation_memory() is None
         window = MainWindow(config=ClientConfig())
         try:
+            window.show()
+            window.manuscript_view.show_tm_dialog()
+            assert window.manuscript_view.tm_panel.isVisible()
             assert window.manuscript_view.tm_panel.memory is None
             assert window.manuscript_view.tm_panel.notice_label.text() == strings.TM_PANEL_NO_MEMORY
         finally:
@@ -852,7 +855,7 @@ def test_the_revision_comes_from_live_review_only_never_from_historical_report_o
 
 def test_the_edit_menu_opens_the_translation_memory_dialog(qapp, monkeypatch) -> None:
     opened: list[int] = []
-    monkeypatch.setattr(ManuscriptView, "show_tm_dialog", lambda self: opened.append(1))
+    monkeypatch.setattr(TranslationMemoryDialog, "exec", lambda self: opened.append(1))
     window = MainWindow(config=ClientConfig())
     try:
         assert isinstance(window.manuscript_view.tm_panel.memory, tm.TranslationMemory)
@@ -861,6 +864,7 @@ def test_the_edit_menu_opens_the_translation_memory_dialog(qapp, monkeypatch) ->
         assert action.shortcut().toString() == "Ctrl+M"
         action.trigger()
         assert opened == [1]
+        assert window.manuscript_view.inspector.currentWidget() is window.manuscript_view.memory_scroll
     finally:
         window.close()
 
@@ -1419,6 +1423,7 @@ def test_historical_workfile_revision_never_counts_as_live_service_provenance(qa
 
         view._show_track(TRACK_SEGMENTS)
         view.segment_list.setCurrentRow(1)
+        view._open_inspector(view.memory_scroll)
         view._refresh_tm_panel()
         assert len(view.tm_panel.matches) == 1
         match = view.tm_panel.matches[0]
@@ -1466,6 +1471,7 @@ def test_live_meta_game_version_change_marks_old_entries_known_stale_before_revi
 
         view._show_track(TRACK_SEGMENTS)
         view.segment_list.setCurrentRow(1)
+        view._open_inspector(view.memory_scroll)
         view._refresh_tm_panel()
         match = view.tm_panel.matches[0]
         assert match.freshness == tm.TM_FRESHNESS_STALE
@@ -1582,8 +1588,6 @@ def test_startup_silent_meta_and_live_review_end_to_end_tm_confirm_and_reuse(
 
             # Run live document /v1/reviews in this session.
             view = window.manuscript_view
-            view.set_inspector_visible(True)
-            view.tm_panel.set_expanded(True)
             source, target, alignments = two_segments()
             install(view, source, target, alignments=alignments)
             view._start_review()
@@ -1593,6 +1597,7 @@ def test_startup_silent_meta_and_live_review_end_to_end_tm_confirm_and_reuse(
 
             assert view.provenance.tm_provenance() == (REVISION, "3.7.0")
             view.segment_list.setCurrentRow(0)
+            view._open_inspector(view.memory_scroll)
             view._refresh_tm_panel()
             view.tm_panel.confirm_button.click()
 
@@ -1848,8 +1853,6 @@ def test_late_old_review_after_newer_meta_and_503_refetch_preserves_meta_and_blo
             assert window.manuscript_view.provenance.game_version() == "3.7.0"
 
             view = window.manuscript_view
-            view.set_inspector_visible(True)
-            view.tm_panel.set_expanded(True)
             source, target, alignments = two_segments()
             install(view, source, target, alignments=alignments)
             view._start_review()
@@ -1870,6 +1873,7 @@ def test_late_old_review_after_newer_meta_and_503_refetch_preserves_meta_and_blo
             assert view.provenance.tm_provenance() == (None, "3.7.0")
 
             view.segment_list.setCurrentRow(1)
+            view._open_inspector(view.memory_scroll)
             view._refresh_tm_panel()
             assert view.tm_panel.matches[0].freshness == tm.TM_FRESHNESS_STALE
             view._check_memory_reuse()
@@ -3806,6 +3810,7 @@ def test_large_document_adopt_lands_in_place_and_context_matches_before_and_afte
     try:
         wf = manuscript.empty_workfile()
         wf.update(source=doc.source, target=doc.target, direction="en")
+        view._open_inspector(view.memory_scroll)
         view._replace_document(wf, None)
         view._controller.edits.ownership = doc
         view.source_edit.set_raw_cursor_offset(src.index(paras[60]) + 5)
@@ -3932,6 +3937,7 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
         try:
             wf = manuscript.empty_workfile()
             wf.update(source=doc.source, target=doc.target, direction="en")
+            view._open_inspector(view.memory_scroll)
             view._replace_document(wf, None)
             view._controller.edits.ownership = doc
             view.source_edit.set_raw_cursor_offset(offset)
@@ -3999,6 +4005,7 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
         try:
             wf = manuscript.empty_workfile()
             wf.update(source=doc.source, target=doc.target, direction="en")
+            view._open_inspector(view.memory_scroll)
             view._replace_document(wf, None)
             view._controller.edits.ownership = doc
             view.source_edit.set_raw_cursor_offset(1)
@@ -4065,6 +4072,7 @@ def test_realign_over_interleaved_translation_preserves_unrelated_links(qapp, tm
     try:
         wf = empty_workfile()
         wf.update(source=source, target=target, direction="en")
+        view._open_inspector(view.memory_scroll)
         view._replace_document(wf, read=machine_doc())
 
         # Confirm paragraph 1 (乙 -> B.) first so its lock must stay untouched.

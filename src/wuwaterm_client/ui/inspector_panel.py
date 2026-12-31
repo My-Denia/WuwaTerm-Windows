@@ -1,7 +1,6 @@
 """Review and reference controls hosted by the manuscript workbench."""
-from functools import partial
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -10,8 +9,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
-    QStackedWidget,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -31,33 +29,40 @@ PRECEDENTS_DEFAULT_ON = True
 
 
 class InspectorPanelMixin:
+    def _inspector_page(self, title: str) -> QScrollArea:
+        page = QScrollArea()
+        page.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        page.setWidgetResizable(True)
+        body = QWidget()
+        body.setObjectName("inspectorBody")
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(12, 12, 12, 16)
+        layout.setSpacing(12)
+        page.setWidget(body)
+        self.inspector.addTab(page, title)
+        return page
+
+    def _open_inspector(self, page: QScrollArea, card: QWidget | None = None) -> None:
+        self.inspector.setCurrentWidget(page)
+        if self.inspector.isHidden():
+            self.set_inspector_visible(True)
+        if card is not None:
+            # Wait for Qt to lay out the newly visible card before scrolling.
+            QTimer.singleShot(0, card, lambda: page.verticalScrollBar().setValue(card.y() - 12))
+
     def _build_inspector(self) -> None:
-        """The review inspector: its header and every panel under it."""
-        self.inspector = QFrame(self)
+        self.inspector = QTabWidget(self)
         self.inspector.setObjectName("reviewInspector")
+        self.inspector.setAccessibleName(strings.MANUSCRIPT_PANEL_TITLE)
         self.inspector.setMinimumWidth(260)
         self.inspector.setMaximumWidth(330)
-        inspector_layout = QVBoxLayout(self.inspector)
-        inspector_layout.setContentsMargins(0, 0, 0, 0)
-        inspector_layout.setSpacing(0)
-        inspector_header = QFrame(self.inspector)
-        inspector_header.setObjectName("editorHeader")
-        inspector_heading = QHBoxLayout(inspector_header)
-        inspector_heading.setContentsMargins(14, 4, 8, 4)
-        heading = QLabel(strings.MANUSCRIPT_PANEL_TITLE, inspector_header)
-        heading.setObjectName("contextTitle")
-        self.finding_count = QLabel(inspector_header)
-        inspector_heading.addWidget(heading, 1)
-        inspector_heading.addWidget(self.finding_count)
-        inspector_layout.addWidget(inspector_header)
-        self.inspector_scroll = QScrollArea(self.inspector)
-        self.inspector_scroll.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.inspector_scroll.setWidgetResizable(True)
-        inspector_body = QWidget(self.inspector_scroll)
-        inspector_body.setObjectName("inspectorBody")
-        details = QVBoxLayout(inspector_body)
-        details.setContentsMargins(16, 14, 16, 16)
-        details.setSpacing(12)
+        self.inspector.setDocumentMode(True)
+        self.inspector.tabBar().setExpanding(True)
+        self.inspector_scroll = self._inspector_page("审校")
+        self.reference_scroll = self._inspector_page("参考")
+        self.memory_scroll = self._inspector_page("记忆")
+        inspector_body = self.inspector_scroll.widget()
+        details = inspector_body.layout()
         self.review_status = QFrame(inspector_body)
         self.review_status.setObjectName("reviewStatus")
         self.review_status.setProperty("tone", "neutral")
@@ -65,7 +70,6 @@ class InspectorPanelMixin:
         status_layout = QVBoxLayout(self.review_status)
         status_layout.setContentsMargins(12, 8, 12, 10)
         status_layout.setSpacing(6)
-        self.semantic_progress.setParent(self.review_status)
         status_layout.addWidget(self.semantic_progress)
         self.check_screened_button = QPushButton(self.review_status)
         self.check_screened_button.hide()
@@ -81,25 +85,77 @@ class InspectorPanelMixin:
         tracks.setSpacing(4)
         for button in (self.terms_track_button, self.semantic_track_button, self.segments_track_button):
             tracks.addWidget(button)
-        tracks.addStretch(1)
+        self.finding_count = QLabel(inspector_body)
+        self.finding_count.setObjectName("secondaryText")
+        tracks.addWidget(self.finding_count)
         details.addLayout(tracks)
-        self.track_stack = QStackedWidget(inspector_body)
-        self.track_stack.addWidget(self._terms_track)
-        self.track_stack.addWidget(self.semantic_page)
-        self.track_stack.addWidget(self.segments_page)
-        details.addWidget(self.track_stack)
+        # Only the selected track contributes height to the scroll area.
+        for index, track in enumerate((self._terms_track, self.semantic_page, self.segments_page)):
+            button = self.track_group.button(index)
+            details.addWidget(track)
+            track.setVisible(button.isChecked())
+            button.toggled.connect(track.setVisible)
         details.addWidget(self.conflict_label)
         details.addWidget(self.conflict_list)
         details.addWidget(self.remove_choice_button)
         details.addWidget(self.resolve_conflicts_save_button)
         details.addWidget(self.export_prose_button)
-        # Keep the active review above optional reference material.
+
+        details.addWidget(self.layers_card)
+        details.addWidget(self.consistency_card)
+        details.addWidget(self.subtitle_qa_card)
+        self.details_button = QPushButton(strings.MANUSCRIPT_DETAILS, inspector_body)
+        self.details_button.setObjectName("commandButton")
+        self.details_button.setCheckable(True)
+        self.details_button.setIcon(icon("chevron-right"))
+        self.details_button.setIconSize(QSize(16, 16))
+        self.details_button.toggled.connect(
+            lambda shown: self.details_button.setIcon(icon("chevron-down" if shown else "chevron-right")))
+        details.addWidget(self.details_button, 0, Qt.AlignmentFlag.AlignLeft)
+        self.more_details = QWidget(inspector_body)
+        self.more_details.setObjectName("inspectorBody")
+        more = QVBoxLayout(self.more_details)
+        more.setContentsMargins(0, 0, 0, 0)
+        more.addWidget(self.finding_rule)
+        more.addWidget(self.finding_positions)
+        more.addWidget(self.history_label)
+        more.addWidget(self.export_report_button)
+        self.request_id_label.setObjectName("secondaryText")
+        self.request_id_label.setWordWrap(True)
+        more.addWidget(self.request_id_label)
+        self.precedents_check = QCheckBox(strings.MANUSCRIPT_USE_PRECEDENTS, self.more_details)
+        self.precedents_check.setChecked(PRECEDENTS_DEFAULT_ON)
+        self.precedents_check.toggled.connect(self._controller.translator.sync_edits)
+        self.precedents_check.hide()
+        more.addWidget(self.precedents_check)
+        self.more_details.hide()
+        self.details_button.toggled.connect(self.more_details.setVisible)
+        details.addWidget(self.more_details)
+
+        inspector_body = self.reference_scroll.widget()
+        details = inspector_body.layout()
+        self.prompt_references_panel = PromptReferencesPanel(inspector_body, compact=True, expanded=True)
+        self.prompt_references_panel.clear_requested.connect(self._clear_prompt_references)
+        self.prompt_references_panel.clear_requested.connect(self._refresh_my_terms)
+        self.prompt_references_panel.scope_changed.connect(self._on_prompt_ref_scope_changed)
+        details.addWidget(self.prompt_references_panel)
+        self.knowledge_panel = KnowledgePanel(
+            self._api_client,
+            inspector_body,
+            compact=True,
+            collapsible=True,
+            expanded=False,
+        )
+        self.knowledge_panel.toggle_button.toggled.connect(self._on_knowledge_panel_toggled)
+        details.addWidget(self.knowledge_panel)
         self.my_terms = MyTermsPanel(self._termbase_store, inspector_body)
         self.my_terms.manage_requested.connect(self.show_termbase_dialog)
         details.addWidget(self.my_terms)
         self._refresh_my_terms()
-        # Confirmed translations for the segment at the caret: beside the terms,
-        # because both are references read from local files while translating.
+        details.addWidget(self.entity_profiles_bar)
+
+        inspector_body = self.memory_scroll.widget()
+        details = inspector_body.layout()
         self.tm_panel = TranslationMemoryPanel(self._translation_memory, inspector_body)
         self.tm_panel.manage_requested.connect(self.show_tm_dialog)
         self.tm_panel.apply_requested.connect(self._apply_tm_match)
@@ -143,66 +199,13 @@ class InspectorPanelMixin:
         )
         self.retrieval_bar.memory_check.toggled.connect(self._on_memory_toggle_changed)
         details.addWidget(self.retrieval_bar)
-        # The document's character profiles (v7) and the compatible-copy export:
-        # both are document-level, so they sit beside the retrieval controls.
-        details.addWidget(self.entity_profiles_bar)
-        self.prompt_references_panel = PromptReferencesPanel(inspector_body, compact=True, expanded=True)
-        self.prompt_references_panel.clear_requested.connect(self._clear_prompt_references)
-        self.prompt_references_panel.clear_requested.connect(self._refresh_my_terms)
-        self.prompt_references_panel.scope_changed.connect(self._on_prompt_ref_scope_changed)
-        details.addWidget(self.prompt_references_panel)
-        self.knowledge_panel = KnowledgePanel(
-            self._api_client,
-            inspector_body,
-            compact=True,
-            collapsible=True,
-            expanded=False,
-        )
-        self.knowledge_panel.toggle_button.toggled.connect(self._on_knowledge_panel_toggled)
-        details.addWidget(self.knowledge_panel)
-        # Keep review visible while switching reference material. Programmatic
-        # expansion (e.g. after a confirmation) remains independent.
-        references = (self.my_terms, self.tm_panel, self.prompt_references_panel, self.knowledge_panel)
+        self.retrieval_bar.include_check.clicked.connect(self._show_requested_references)
 
-        def focus_reference(current):
-            if current.toggle_button.isChecked():
-                for panel in references:
-                    if panel is not current:
-                        panel.set_expanded(False)
+        for page in (self.inspector_scroll, self.reference_scroll, self.memory_scroll):
+            page.widget().layout().addStretch(1)
+        self.inspector.currentChanged.connect(self._flush_deferred_inspector_refresh)
 
-        for panel in references:
-            panel.toggle_button.clicked.connect(partial(focus_reference, panel))
-
-        details.addWidget(self.layers_card)
-        details.addWidget(self.consistency_card)
-        details.addWidget(self.subtitle_qa_card)
-        self.details_button = QPushButton(strings.MANUSCRIPT_DETAILS, inspector_body)
-        self.details_button.setObjectName("commandButton")
-        self.details_button.setCheckable(True)
-        self.details_button.setIcon(icon("chevron-right"))
-        self.details_button.setIconSize(QSize(16, 16))
-        self.details_button.toggled.connect(
-            lambda shown: self.details_button.setIcon(icon("chevron-down" if shown else "chevron-right")))
-        details.addWidget(self.details_button, 0, Qt.AlignmentFlag.AlignLeft)
-        self.more_details = QWidget(inspector_body)
-        self.more_details.setObjectName("inspectorBody")
-        more = QVBoxLayout(self.more_details)
-        more.setContentsMargins(0, 0, 0, 0)
-        more.addWidget(self.finding_rule)
-        more.addWidget(self.finding_positions)
-        more.addWidget(self.history_label)
-        more.addWidget(self.export_report_button)
-        self.request_id_label.setObjectName("secondaryText")
-        self.request_id_label.setWordWrap(True)
-        more.addWidget(self.request_id_label)
-        self.precedents_check = QCheckBox(strings.MANUSCRIPT_USE_PRECEDENTS, self.more_details)
-        self.precedents_check.setChecked(PRECEDENTS_DEFAULT_ON)
-        self.precedents_check.toggled.connect(self._controller.translator.sync_edits)
-        self.precedents_check.hide()
-        more.addWidget(self.precedents_check)
-        self.more_details.hide()
-        self.details_button.toggled.connect(self.more_details.setVisible)
-        details.addWidget(self.more_details)
-        details.addStretch(1)
-        self.inspector_scroll.setWidget(inspector_body)
-        inspector_layout.addWidget(self.inspector_scroll, 1)
+    def _show_requested_references(self, checked: bool) -> None:
+        if checked and self.prompt_references_panel.record is not None:
+            self.prompt_references_panel.set_expanded(True)
+            self._open_inspector(self.reference_scroll, self.prompt_references_panel)

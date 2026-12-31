@@ -407,6 +407,12 @@ def test_manuscript_view_prompt_references_stale_and_never_persisted_in_workfile
 
     assert view.prompt_references_panel.record is not None
     assert not view.prompt_references_panel.is_stale
+    assert view.inspector.isHidden()
+    view._open_inspector(view.memory_scroll)
+    view.retrieval_bar.include_check.click()
+    assert view.inspector.currentWidget() is view.memory_scroll
+    view.retrieval_bar.include_check.click()
+    assert view.prompt_references_panel.isVisibleTo(view)
     # Prompt references and knowledge hits must never enter the manuscript workfile payload
     assert "prompt_references" not in view._payload
     assert "knowledge" not in json.dumps(view._payload, ensure_ascii=False)

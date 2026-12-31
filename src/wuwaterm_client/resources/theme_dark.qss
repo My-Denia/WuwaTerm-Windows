@@ -1120,6 +1120,29 @@ QSplitter::handle:hover {
     background-color: @accent@;
 }
 
+#reviewInspector::pane {
+    border: none;
+}
+
+#reviewInspector QTabBar::tab {
+    background-color: @bg-surface@;
+    color: @text-secondary@;
+    padding: 9px 8px;
+    border-bottom: 2px solid @border-card@;
+}
+
+#reviewInspector QTabBar::tab:hover {
+    background-color: @bg-layer@;
+    color: @text-primary@;
+}
+
+#reviewInspector QTabBar::tab:selected {
+    background-color: @accent-soft-bg@;
+    color: @accent-soft-fg@;
+    border-bottom-color: @accent@;
+    font-weight: 600;
+}
+
 #inspectorBody {
     background-color: @bg-surface@;
 }

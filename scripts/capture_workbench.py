@@ -69,16 +69,18 @@ from PySide6.QtCore import QItemSelectionModel
 from PySide6.QtGui import QFont, QFontDatabase, QRawFont
 from PySide6.QtWidgets import QApplication, QFileDialog, QPlainTextEdit
 
-from wuwaterm_client import semantic, strings, theme
+from wuwaterm_client import knowledge, semantic, strings, theme
 from wuwaterm_client import structured_formats as sf
 from wuwaterm_client.api import CAPABILITY_INSPECT, ApiClient
 from wuwaterm_client.config import ClientConfig
 from wuwaterm_client.credentials import store_token
+from wuwaterm_client.document.ownership import Document
 from wuwaterm_client.errors import ERROR_OFFLINE, ClientError
 from wuwaterm_client.manuscript import empty_workfile
-from wuwaterm_client.ui.pairing import PairingDialog
+from wuwaterm_client.semantic import CAPABILITY_TRANSLATION_CONTEXT
 from wuwaterm_client.ui import main_window as main_window_module
 from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, TRACK_SEMANTIC, TRACK_TERMS
+from wuwaterm_client.ui.pairing import PairingDialog
 
 
 class _MemoryKeyring(KeyringBackend):
@@ -680,10 +682,7 @@ SRT_QA_CLEAN_TARGET = "Jinhsi\n\nChangli"
 
 
 def _srt_qa_window(source_srt: str, target: str):
-    """An imported SRT draft with the subtitle QA card scrolled into view."""
-    from PySide6.QtCore import QPoint
-    from PySide6.QtWidgets import QScrollArea
-
+    """An imported SRT draft with its two translated cues paired in order."""
     window = _window(_Server(False))
     view = window.manuscript_view
     parsed = sf.parse_srt(source_srt, "pv-ep03.srt")
@@ -694,15 +693,14 @@ def _srt_qa_window(source_srt: str, target: str):
         direction="en",
         alignments=parsed.alignments,
     )
-    view._replace_document(value, imported=parsed.envelope)
-    view.set_inspector_visible(True)
+    doc = Document.reopen(parsed.source, target)
+    doc = Document.reopen(parsed.source, target, doc.planned.proposed)
+    view._replace_document(value, read=doc, imported=parsed.envelope)
+    card = view.subtitle_qa_card
+    if not card.findings_list.count() and not card.summary_label.property("pass"):
+        raise AssertionError("The subtitle fixture did not produce a QA report")
     view._controller.edits.mark_saved()
     QApplication.processEvents()
-    scroll = view.inspector.findChild(QScrollArea)
-    if scroll is not None:
-        top = view.subtitle_qa_card.mapTo(scroll.widget(), QPoint(0, 0)).y()
-        scroll.verticalScrollBar().setValue(max(0, top - 12))
-        QApplication.processEvents()
     return window
 
 
@@ -716,10 +714,6 @@ def _srt_subtitle_qa_clean():
 
 def _term_correction_preview():
     """Unified patch preview in ConsistencyLqaCard with checked rows and skipped reasons."""
-    from PySide6.QtCore import QPoint
-    from PySide6.QtWidgets import QScrollArea
-    from wuwaterm_client.document.ownership import Document
-
     window = _window(_Server(False))
     view = window.manuscript_view
     src = "\n\n".join([
@@ -739,7 +733,6 @@ def _term_correction_preview():
     doc = Document.reopen(src, tgt, Document.reopen(src, tgt).planned.proposed)
     doc = doc.change("approve", ids=[doc.query("memory")[2]["id"]], direction="zh-en")
     view._replace_document(value, read=doc)
-    view.set_inspector_visible(True)
     view._termbase_store.reset()
     entry = view._termbase_store.add(
         source="主C", target="main DPS", direction="en", kind="preferred_term"
@@ -747,18 +740,12 @@ def _term_correction_preview():
     view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
     view._controller.edits.mark_saved()
     QApplication.processEvents()
-    scroll = view.inspector.findChild(QScrollArea)
-    if scroll is not None:
-        top = view.consistency_card.mapTo(scroll.widget(), QPoint(0, 0)).y()
-        scroll.verticalScrollBar().setValue(max(0, top - 12))
-        QApplication.processEvents()
     return window
 
 
 def _term_correction_applied_review():
     """Post-apply state: applied summary, remaining LQA item, and on-demand scoped review button."""
-    from PySide6.QtCore import QPoint, Qt
-    from PySide6.QtWidgets import QScrollArea
+    from PySide6.QtCore import Qt
 
     window = _term_correction_preview()
     view = window.manuscript_view
@@ -771,11 +758,6 @@ def _term_correction_applied_review():
     card.preview_apply_button.click()
     view._controller.edits.mark_saved()
     QApplication.processEvents()
-    scroll = view.inspector.findChild(QScrollArea)
-    if scroll is not None:
-        top = view.consistency_card.mapTo(scroll.widget(), QPoint(0, 0)).y()
-        scroll.verticalScrollBar().setValue(max(0, top - 12))
-        QApplication.processEvents()
     return window
 
 
@@ -881,6 +863,20 @@ def _states(semantic: bool):
     def drafted():
         window = _window(_Server(semantic))
         _load(window, SOURCE, TARGET)
+        return window
+
+    def inspector_page(index):
+        window = _window(_Server(False))
+        view = window.manuscript_view
+        view._termbase_store.reset()
+        view._termbase_store.add(source="残象潮", target="Tacet Discord tide", direction="en", kind="preferred_term")
+        _load(window, SOURCE, TARGET)
+        view.set_capabilities(frozenset({
+            knowledge.CAPABILITY_KNOWLEDGE_RETRIEVAL, knowledge.CAPABILITY_PROMPT_REFERENCES,
+            knowledge.CAPABILITY_USER_MEMORY_CONTEXT, CAPABILITY_TRANSLATION_CONTEXT,
+        }))
+        view.inspector_button.click()
+        view.inspector.setCurrentIndex(index)
         return window
 
     def selection_evidence():
@@ -997,10 +993,7 @@ def _states(semantic: bool):
         window = homograph_groups()
         view = window.manuscript_view
         QApplication.processEvents()
-        from PySide6.QtWidgets import QScrollArea
-        scroll = view.inspector.findChild(QScrollArea)
-        if scroll is not None:
-            scroll.ensureWidgetVisible(view.choice_button, 0, 12)
+        view.inspector_scroll.ensureWidgetVisible(view.choice_button, 0, 12)
         return window
 
     def tuner_and_reason_groups():
@@ -1137,7 +1130,9 @@ def _states(semantic: bool):
                 ("24-first-run", _first_run),
                 ("25-selection-evidence", selection_evidence),
                 ("26-translate-stream", short_translation),
-                ("27-translate-interrupted", lambda: short_translation(interrupted=True))]
+                ("27-translate-interrupted", lambda: short_translation(interrupted=True)),
+                ("28-reference", lambda: inspector_page(1)),
+                ("29-memory", lambda: inspector_page(2))]
     else:
         states = [("04-terms", terms), ("05-semantic-issue", semantic_issue),
                   ("06-quota-paused", quota), ("07-segments", segments),

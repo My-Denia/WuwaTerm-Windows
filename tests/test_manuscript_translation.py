@@ -777,7 +777,7 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
             )
             rep_view._replace_document(rep_payload)
             from test_manuscript_view import _segment_report
-            rep_view._show_term_report(_segment_report(rep_src, rep_tgt, [{
+            rep_view._controller.host.show_term_report(_segment_report(rep_src, rep_tgt, [{
                 "id": "0:2:今汐", "rule_id": "term", "verdict": "confirmed_conflict",
                 "source_span": {"start": 0, "end": 2, "text": "今汐"},
                 "target_span": {"start": 0, "end": 7, "text": "Someone"},
@@ -1799,6 +1799,7 @@ def test_scrolling_a_half_translated_manuscript_keeps_the_two_sides_on_the_same_
 def test_one_edit_scans_the_terms_once(qapp, monkeypatch, tmp_path) -> None:
     async def scenario():
         _, view = await translated_view("Alpha one.\nBeta one.")
+        view.set_inspector_visible(True)
         QTest.qWait(700)  # past what the translation itself left to do
         scans, scan = [], consistency_lqa.scan_consistency_lqa
         monkeypatch.setattr(consistency_lqa, "scan_consistency_lqa",
