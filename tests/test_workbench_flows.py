@@ -13,15 +13,13 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox
 
 from wuwaterm_client import strings
-from wuwaterm_client.api import ApiClient, TermMatch, TermsResult, TranslationResult
+from wuwaterm_client.api import ApiClient, TermMatch, TermsResult
 from wuwaterm_client.config import APPEARANCE_DARK, ClientConfig
 from wuwaterm_client.credentials import CredentialStoreUnavailable
 from wuwaterm_client.ui import settings_dialog, status_view
 from wuwaterm_client.ui.main_window import MainWindow
 from wuwaterm_client.ui.settings_dialog import SettingsDialog
 from wuwaterm_client.ui.terms_view import TermsView
-from wuwaterm_client.ui.translate_view import TranslateView
-from wuwaterm_client.errors import ClientError
 
 
 @pytest.fixture(scope="session")
@@ -116,7 +114,7 @@ def test_unreadable_credential_state_is_unknown(qapp, monkeypatch):
     assert dialog.backend_label.text() == strings.STATUS_UNKNOWN_VALUE
 
 
-def test_term_selection_filter_copy_and_translation_bridge(qapp):
+def test_term_selection_filter_copy_and_translation_bridge(qapp, monkeypatch):
     view = TermsView(ApiClient("https://test.invalid", token_provider=lambda: "example"))
     matches = (
         TermMatch("漂泊者", "Rover", "character", 1.0, "exact"),
@@ -138,9 +136,18 @@ def test_term_selection_filter_copy_and_translation_bridge(qapp):
     assert window.terms_view.query_edit.text() == "Rover"
     assert window.terms_view._task is None
     window.terms_view.translate_requested.emit("Rover")
-    assert window.stack.currentWidget() is window.translate_view
-    assert window.translate_view.input_edit.toPlainText() == "Rover"
-    assert window.translate_view._task is None
+    work = window.manuscript_view
+    assert window.stack.currentWidget() is work
+    assert work.source_edit.raw_text() == "Rover"
+    assert work._controller.translator.translate_task is None
+    work.target_edit.insertPlainText("漂泊者")
+    with monkeypatch.context() as patched:
+        patched.setattr(work, "confirm_discard", lambda: False)
+        window.terms_view.translate_requested.emit("Jinhsi")
+    assert (work.source_edit.raw_text(), work.target_edit.raw_text()) == ("Rover", "漂泊者")
+    assert work.document_dirty
+    work._controller.edits.mark_saved()
+    window.close()
 
 
 def test_repeated_lookup_refreshes_selected_details_and_copies(qapp):
@@ -276,15 +283,3 @@ def test_settings_diagnostics_opens_service_status(qapp):
     dialog.category_buttons[1].click()
     dialog.diagnostics_button.click()
     assert window.stack.currentWidget() is window.status_view
-
-
-def test_translation_copy_uses_result_not_request_id(qapp):
-    view = TranslateView(ApiClient("https://test.invalid", token_provider=lambda: "example"))
-    assert not view.copy_result_button.isEnabled()
-    view._show_result(TranslationResult("llm", "译文内容", "zh", True, "request-handle"))
-    assert view.copy_result_button.isEnabled()
-    view.copy_result_button.click()
-    assert qapp.clipboard().text() == "译文内容"
-    view._show_error(ClientError("offline", request_id="failure-handle"))
-    assert not view.copy_result_button.isEnabled()
-    assert view.result_edit.toPlainText() == ""

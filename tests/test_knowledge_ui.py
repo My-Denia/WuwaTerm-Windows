@@ -12,7 +12,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton  # noqa: E402
 
 from wuwaterm_client import knowledge, semantic, strings  # noqa: E402
 from wuwaterm_client.api import ApiClient  # noqa: E402
@@ -25,7 +25,6 @@ from wuwaterm_client.ui.prompt_references_panel import (  # noqa: E402
     PromptReferencesPanel,
     RetrievalControlBar,
 )
-from wuwaterm_client.ui.translate_view import TranslateView  # noqa: E402
 
 REV_A = "a" * 64
 TERMS_REV = "c" * 64
@@ -330,53 +329,16 @@ def test_retrieval_control_bar_and_prompt_references_panel(qapp) -> None:
     assert any("已锁定术语" in lbl.text() for lbl in panel.findChildren(QLabel))
 
 
-def test_memory_toggle_only_offered_on_the_manuscript_workbench(qapp) -> None:
-    """The standalone translate page never sends local memory, so its shared
-    retrieval bar must not offer the (would-be ineffective) authorization."""
+def test_capabilities_reach_lookup_and_memory_references_require_opt_in(qapp) -> None:
     caps = ALL_CAPS | {knowledge.CAPABILITY_USER_MEMORY_CONTEXT}
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"ok": True})
-
-    translate_view = TranslateView(_client(handler))
-    translate_view.set_capabilities(caps)
-    assert not translate_view.retrieval_bar.memory_check.isVisibleTo(
-        translate_view.retrieval_bar
-    )
-    assert translate_view.retrieval_bar.send_user_memory_references() is False
-
-    manuscript_view = ManuscriptView(_client(handler))
+    window = MainWindow(ClientConfig(mode="remote"))
+    manuscript_view = window.manuscript_view
     manuscript_view.set_capabilities(caps)
-    assert manuscript_view.retrieval_bar.memory_check.isVisibleTo(
-        manuscript_view.retrieval_bar
-    )
-
-
-def test_translate_view_sends_retrieval_mode_and_marks_prompt_refs_stale_on_edit(qapp) -> None:
-    seen_bodies: list[dict[str, Any]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen_bodies.append(json.loads(request.content))
-        return ds.answer(request, "Jinhsi is the Magistrate of Jinzhou.", prompt_references=_prompt_refs_json())
-
-    view = TranslateView(_client(handler))
-    view._api_client._capabilities = ALL_CAPS
-    view.set_capabilities(ALL_CAPS)
-    view.retrieval_bar.set_retrieval_mode("lexical")
-    view.retrieval_bar.set_include_prompt_references(True)
-    view.input_edit.setPlainText("今汐是今州令尹。")
-
-    asyncio.run(view._run_translate("今汐是今州令尹。", "en"))
-
-    body, = seen_bodies
-    assert body["retrieval_mode"] == "lexical" and body["include_prompt_references"]
-    assert view.prompt_references_panel.record is not None
-    assert not view.prompt_references_panel.is_stale
-
-    # Editing source immediately marks prompt references stale
-    view.input_edit.setPlainText("今汐是今州令尹（修订）。")
-    assert view.prompt_references_panel.is_stale
-    assert not view.prompt_references_panel.stale_banner.isHidden()
+    assert window.terms_view.knowledge_panel._capabilities == caps
+    assert not manuscript_view.retrieval_bar.send_user_memory_references()
+    assert manuscript_view.retrieval_bar.memory_check.isVisibleTo(manuscript_view.retrieval_bar)
+    window.close()
 
 
 def test_manuscript_view_prompt_references_stale_and_never_persisted_in_workfile(qapp) -> None:
@@ -387,12 +349,14 @@ def test_manuscript_view_prompt_references_stale_and_never_persisted_in_workfile
                 json={"api_version": "v1", "request_id": "c", "capabilities": sorted(ALL_CAPS)},
             )
         if request.url.path == "/v1/documents/translations":
+            body = json.loads(request.content)
+            assert body["retrieval_mode"] == "lexical" and body["include_prompt_references"]
             return ds.answer(request, "Jinhsi is the Magistrate of Jinzhou.", prompt_references=_prompt_refs_json())
         raise AssertionError(request.url.path)
 
     view = ManuscriptView(_client(handler))
     view.set_capabilities(ALL_CAPS)
-    view.retrieval_bar.set_retrieval_mode("off")
+    view.retrieval_bar.set_retrieval_mode("lexical")
     view.retrieval_bar.set_include_prompt_references(True)
     payload = empty_workfile()
     payload.update(source="今汐是今州令尹。", target="", direction="en")
@@ -425,6 +389,7 @@ def test_manuscript_view_prompt_references_stale_and_never_persisted_in_workfile
     assert view.prompt_references_panel.record and not view.prompt_references_panel.is_stale
     view.source_edit.selectAll()
     view.source_edit.insertPlainText("另一个人物。")
+    assert view.prompt_references_panel.is_stale and not view.prompt_references_panel.stale_banner.isHidden()
     assert not view._collect_official_terms().terms
     view.close()
 
@@ -635,7 +600,84 @@ def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp
     view.close()
 
 
-def test_interrupted_short_translation_discards_draft_and_allows_source_transfer(qapp) -> None:
+@pytest.mark.parametrize(("source", "target"), [
+    ("안녕하세요", "zh"),
+    ("Hello 안녕하세요", "zh"),
+    ("今汐", "en"),
+    ("𠀀", "en"),
+])
+def test_auto_direction_counts_han_but_not_hangul(qapp, source, target):
+    def handler(request):
+        assert json.loads(request.content)["to"] == target
+        return ds.answer(request, "你好" if target == "zh" else "Answer")
+
+    async def run():
+        client = _client(handler)
+        client._capabilities = ALL_CAPS
+        view = ManuscriptView(client)
+        view.source_edit.insertPlainText(source)
+        view.translate_button.click()
+        await view._controller.translator.translate_task
+        assert view.direction_combo.currentData() == target
+        await client.aclose()
+        view.close()
+
+    asyncio.run(run())
+
+
+def test_short_translation_uses_the_same_document_for_copy_retry_and_edit(qapp):
+    requests = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        assert body["to"] == "zh"
+        requests.append(request.headers.get("prefer"))
+        if len(requests) == 1:
+            return ds.answer(request, "漂泊者", kind="exact", request_id="first")
+        if len(requests) == 2:
+            return httpx.Response(503, json={"error": {"code": "llm_unavailable", "detail": "auth_failed"},
+                                             "request_id": "failed"})
+        return ds.answer(request, "旅行者", kind="llm", dictionary_miss=True, request_id="third")
+
+    async def run():
+        client = _client(handler)
+        client._capabilities = ALL_CAPS
+        view = ManuscriptView(client)
+        view.source_edit.insertPlainText("Rover")
+        assert view.direction_combo.currentData() == "auto"
+        assert not view.copy_result_button.isEnabled()
+
+        async def translate():
+            view.translate_button.click()
+            await view._controller.translator.translate_task
+            assert view.inspector.isHidden()
+
+        await translate()
+        assert view.kind_badge.current_kind == "exact" and view.kind_badge.label_text == strings.KIND_LABEL_EXACT
+        view.translation_receipt.click()
+        assert qapp.clipboard().text() == "first"
+        view.copy_result_button.click()
+        assert qapp.clipboard().text() == "漂泊者"
+        assert view.translate_button.text() == strings.TRANSLATE_AGAIN
+        await translate()
+        assert view.target_edit.raw_text() == "漂泊者"
+        assert view.llm_hint_banner.request_id == "failed"
+        assert view.llm_hint_banner.message_text == strings.ERROR_MSG_LLM_DETAIL_AUTH_FAILED
+        await translate()
+        assert view.target_edit.raw_text() == "旅行者"
+        assert view.kind_badge.label_text == strings.MODEL_MISS_BADGE
+        assert not view.llm_hint_banner.is_showing()
+        assert requests[0] is None and requests[1] == requests[2] and requests[1].startswith("retranslate=")
+        view.target_edit.insertPlainText("改")
+        assert view.translation_receipt.isHidden() and view.kind_badge.isHidden()
+        assert view.translate_button.text() != strings.TRANSLATE_AGAIN
+        await client.aclose()
+        view.close()
+
+    asyncio.run(run())
+
+
+def test_interrupted_short_translation_discards_only_the_unchecked_draft(qapp) -> None:
     def handler(request):
         assert request.url.path == "/v1/documents/translations"
         assert json.loads(request.content)["include_drafts"] is True
@@ -646,66 +688,24 @@ def test_interrupted_short_translation_discards_draft_and_allows_source_transfer
 
     client = _client(handler)
     client._capabilities = frozenset({"document-translation-v1"})
-    view = TranslateView(client)
+    view = ManuscriptView(client)
     view.set_capabilities(client.capabilities)
-    view.input_edit.setPlainText("今汐")
+    view.source_edit.insertPlainText("今汐")
 
     async def run():
-        await view._run_translate("今汐", "en")
+        view.translate_button.click()
+        await view._controller.translator.translate_task
         await client.aclose()
 
     asyncio.run(run())
-    assert view.preview.isHidden() and view.result_label.text() == strings.RESULT_LABEL
-    assert not view.result_edit.toPlainText() and not view.copy_result_button.isEnabled()
-    document, _ = view.manuscript_draft()
-    assert view.open_manuscript.isEnabled() and (document.source, document.target) == ("今汐", "")
+    assert view.preview.isHidden() and not view.target_edit.raw_text()
+    assert not view.copy_result_button.isEnabled() and view.source_edit.raw_text() == "今汐"
+    assert view.llm_hint_banner.request_id == "failed"
+    assert view.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RETRY
     view.close()
 
 
-def test_an_interrupted_short_translation_takes_what_was_translated_to_the_manuscript(qapp) -> None:
-    source = "今汐。\n\n忌炎。"
-    head = dict(start=0, end=5, core_start=0, core_end=3)
-    tail = dict(start=5, end=8, core_start=5, core_end=8)
-    sent = []
-
-    def handler(request):
-        sent.append(json.loads(request.content))
-        unit = [ds.begin(1), ds.frame("unit", **tail)]
-        if len(sent) == 1:
-            unit = [ds.begin(2), ds.frame("unit", **head),
-                    ds.frame("segment", **head, kind="llm", dictionary_miss=False, text="first half"),
-                    ds.frame("unit", **tail), ds.frame("error", code="internal", request_id="failed")]
-        else:
-            unit += [ds.frame("segment", **tail, kind="llm", dictionary_miss=False, text="second half"), ds.complete(1)]
-        return httpx.Response(200, content=b"".join(unit))
-
-    client = _client(handler)
-    client._capabilities = frozenset({"document-translation-v1"})
-    window = MainWindow(ClientConfig(mode="remote"))
-    quick, manuscript = window.translate_view, window.manuscript_view
-    quick.set_api_client(client)
-    manuscript.set_api_client(client)
-    quick.input_edit.setPlainText(source)
-
-    async def run():
-        await quick._run_translate(source, "en")
-        assert quick.result_edit.toPlainText() == "first half\n\n"
-        window._continue_in_manuscript()
-        assert manuscript._payload["source"] == source
-        assert manuscript._payload["target"].strip() == "first half"
-        assert manuscript.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RESUME
-        manuscript._translate()
-        await manuscript._controller.translator.translate_task
-        await client.aclose()
-
-    asyncio.run(run())
-    assert [row["start"] for row in sent[1]["done"]] == [0] and len(sent) == 2
-    assert manuscript._payload["target"] == "first half\n\nsecond half"
-    manuscript._controller.edits.mark_saved()
-    window.close()
-
-
-def test_quick_delivery_handoff_keeps_the_checked_snapshot_and_points_to_the_risk(qapp):
+def test_delivery_keeps_the_checked_snapshot_and_points_to_the_risk(qapp):
     from wuwaterm_client.document.ownership import plan
     from wuwaterm_client.document.state import decode, encode
 
@@ -730,19 +730,19 @@ def test_quick_delivery_handoff_keeps_the_checked_snapshot_and_points_to_the_ris
 
     async def run():
         window = MainWindow(ClientConfig(mode="remote"))
-        quick, work = window.translate_view, window.manuscript_view
+        work = window.manuscript_view
         client = _client(handler)
         client._capabilities = ALL_CAPS
-        quick.set_api_client(client)
-        quick.input_edit.setPlainText(source)
+        work.set_api_client(client)
+        work.source_edit.insertPlainText(source)
         try:
-            await quick._run_translate(source, "en")
-            assert "核对第 2 段" in quick.status_label.text()
-            doc, direction = quick.manuscript_draft()
-            assert direction == "en" and doc.target == first + "\n\n  " + second
-            quick.open_manuscript.click()
+            work.translate_button.click()
+            await work._controller.translator.translate_task
+            assert "第 2 段" in work.delivery_banner.message_text
             store = work._controller.edits
-            assert store.ownership is doc and store.dirty
+            doc = store.ownership
+            assert store.dirty and doc.target == first + "\n\n  " + second
+            next(b for b in work.delivery_banner.findChildren(QPushButton) if b.text() == "对照这段").click()
             assert work.target_edit.selected_raw_text() == tail
             assert work.source_edit.selected_raw_text() == right
             saved = decode(encode(doc), source, doc.target)
@@ -759,76 +759,6 @@ def test_quick_delivery_handoff_keeps_the_checked_snapshot_and_points_to_the_ris
             window.close()
 
     asyncio.run(run())
-
-
-def test_a_completed_short_translation_carries_machine_ownership_unless_edited(qapp) -> None:
-    from PySide6.QtGui import QTextCursor
-    from wuwaterm_client.document.ownership import plan as ownership_plan
-
-    source = "今汐。\n\n忌炎。"
-    head = dict(start=0, end=5, core_start=0, core_end=3)
-    tail = dict(start=5, end=8, core_start=5, core_end=8)
-    sent = []
-
-    def handler(request):
-        body = json.loads(request.content)
-        sent.append(body)
-        if len(sent) == 1:
-            return httpx.Response(200, content=b"".join([
-                ds.begin(2),
-                ds.frame("unit", **head),
-                ds.frame("segment", **head, kind="llm", dictionary_miss=False, text="Jinhsi."),
-                ds.frame("unit", **tail),
-                ds.frame("segment", **tail, kind="llm", dictionary_miss=False, text="Jiyan."),
-                ds.complete(2),
-            ]))
-        return ds.answer(request, "Changli.")
-
-    client = _client(handler)
-    client._capabilities = frozenset({"document-translation-v1"})
-    window = MainWindow(ClientConfig(mode="remote"))
-    quick, manuscript = window.translate_view, window.manuscript_view
-    quick.set_api_client(client)
-    manuscript.set_api_client(client)
-    quick.input_edit.setPlainText(source)
-
-    async def run():
-        await quick._run_translate(source, "en")
-        assert quick.result_edit.toPlainText() == "Jinhsi.\n\nJiyan."
-
-        # 1. Untouched machine translation transferred to manuscript keeps ownership and retranslates on source edit.
-        window._continue_in_manuscript()
-        assert manuscript._payload["target"] == "Jinhsi.\n\nJiyan."
-        cur = manuscript.source_edit.textCursor()
-        cur.setPosition(0)
-        cur.setPosition(2, QTextCursor.MoveMode.KeepAnchor)
-        cur.insertText("长离")
-        planned = ownership_plan(manuscript._controller.edits.ownership)
-        assert [n.kind for n in planned.notices] == ["changed"]
-        assert len(planned.pending) == 1 and planned.pending[0].replace is not None
-        assert manuscript.translate_button.text() == strings.MANUSCRIPT_TRANSLATE_RESUME
-        manuscript._translate()
-        await manuscript._controller.translator.translate_task
-        assert manuscript._payload["target"] == "Changli.\n\nJiyan."
-
-        # 2. A result edited on the quick-translate page does NOT carry machine ownership -> rewrite only, never replaced.
-        quick.result_edit.setPlainText("My Jinhsi.\n\nJiyan.")
-        manuscript._controller.edits.mark_saved()
-        window._continue_in_manuscript()
-        assert manuscript._payload["target"] == "My Jinhsi.\n\nJiyan."
-        cur = manuscript.source_edit.textCursor()
-        cur.setPosition(0)
-        cur.setPosition(2, QTextCursor.MoveMode.KeepAnchor)
-        cur.insertText("长离")
-        planned_edited = ownership_plan(manuscript._controller.edits.ownership)
-        assert planned_edited.unresolved and not planned_edited.done
-        assert not planned_edited.pending
-        await client.aclose()
-
-    asyncio.run(run())
-    assert len(sent) == 2
-    manuscript._controller.edits.mark_saved()
-    window.close()
 
 
 def test_stream_preview_cannot_replace_manual_edit(qapp, tmp_path) -> None:

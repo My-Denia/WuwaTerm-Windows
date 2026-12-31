@@ -92,7 +92,7 @@ UI_TEST_PATTERNS = (
     re.compile(r"^tests/test_.*(?:_ui|_view|_views)\.py$"),
     re.compile(r"^tests/test_(?:ui_|qt_|workbench_|workspace_|visual_|theme_|native_input)"),
     re.compile(r"^tests/test_(?:nextgen_workbench_regressions|layered_review_view|"
-               r"manuscript_v3_view|manuscript_view|translate_view_status|"
+               r"manuscript_v3_view|manuscript_view|"
                r"view_parity_with_main|view_sibling_consistency|file_continuity)\.py$"),
 )
 

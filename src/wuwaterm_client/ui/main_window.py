@@ -1,8 +1,7 @@
 """Local-first workbench shell and online configuration flows.
 
-The manuscript owns its file state and canonical actions. Navigation keeps the
-existing page indices and keyboard shortcuts; endpoint metadata is local state,
-not a claim that a service connection has been tested.
+The manuscript owns its file state and canonical actions. Navigation and
+numbered shortcuts follow the same page order.
 """
 
 from __future__ import annotations
@@ -89,7 +88,6 @@ from .shortcut_sheet import ShortcutSheet
 from .status_view import StatusView
 from .terms_view import ManuscriptLookupContext, TermsView, pair_for_direction
 from .token_dialog import TokenDialog
-from .translate_view import TranslateView
 
 # What the widest area (the term table's five columns) wants before a
 # horizontal scrollbar appears. A PREFERENCE, not a floor: see
@@ -101,14 +99,9 @@ WINDOW_DEFAULT_SIZE = (1440, 900)
 # workspaces even this preference must give way to the visible window frame.
 WINDOW_ABSOLUTE_MINIMUM = (640, 380)
 
-# The order the owner meets the areas in, and the index each keeps for the
-# lifetime of the window: term lookup first because it is the reflex action,
-# translation second because it is the one that spends money, and service status
-# third. The manuscript workbench follows without changing existing shortcuts.
-PAGE_TERMS = 0
-PAGE_TRANSLATE = 1
+PAGE_TRANSLATE = 0
+PAGE_TERMS = 1
 PAGE_STATUS = 2
-PAGE_MANUSCRIPT = 3
 
 
 def open_translation_memory() -> TranslationMemory | None:
@@ -262,17 +255,6 @@ class MainWindow(QMainWindow):
             except CredentialStoreUnavailable:
                 pass
 
-        # The two credential-shaped actions the dispatch table classifies are
-        # handed down here. Both dialogs belong to this window, so a view can
-        # only offer them if it is given a way in - and an action the table
-        # names but no view can draw is a promise nothing keeps.
-        self.translate_view = TranslateView(
-            self.api_client,
-            self,
-            on_open_settings=self._on_settings_clicked,
-            on_open_llm_settings=self._open_llm_settings,
-            on_enter_token=self.enter_token,
-        )
         self.terms_view = TermsView(
             self.api_client,
             self,
@@ -290,9 +272,9 @@ class MainWindow(QMainWindow):
             self.api_client, self, recovery_path=default_recovery_path(),
             translation_memory=open_translation_memory(),
             on_open_settings=self._open_llm_settings,
+            on_enter_token=self.enter_token,
             on_send_user_memory_toggled=self._on_workbench_memory_toggled,
         )
-        self.translate_view.open_manuscript.clicked.connect(self._continue_in_manuscript)
         self.manuscript_view.set_send_user_memory_references(
             self.config.send_user_memory_references
         )
@@ -301,12 +283,9 @@ class MainWindow(QMainWindow):
         # The pages adapt or scroll internally on a small workspace. Do not
         # let an inactive page impose its full size hint on the whole window.
         self.stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
-        # Index order is the contract PAGE_* above states; the views are
-        # inserted in that order and never reordered afterwards.
-        self.stack.addWidget(self.terms_view)
-        self.stack.addWidget(self.translate_view)
-        self.stack.addWidget(self.status_view)
         self.stack.addWidget(self.manuscript_view)
+        self.stack.addWidget(self.terms_view)
+        self.stack.addWidget(self.status_view)
 
         self.nav_buttons: list[QPushButton] = []
         self._nav_by_page: dict[int, QPushButton] = {}
@@ -411,7 +390,7 @@ class MainWindow(QMainWindow):
 
         self._build_menu()
         self._build_shortcuts()
-        self._connect_translate_bridge()
+        self.terms_view.translate_requested.connect(self._on_translate_requested)
         self.terms_view.official_matches_updated.connect(self.manuscript_view.set_lookup_official_matches)
         self.terms_view.personal_term_requested.connect(self._on_terms_personal_term_requested)
         self.terms_view.candidate_pair_selected.connect(self._on_terms_candidate_pair_selected)
@@ -431,7 +410,7 @@ class MainWindow(QMainWindow):
         # Only the debounced signal: documentChanged fires on every keystroke.
         self.manuscript_view.workbenchStatusChanged.connect(self._refresh_status_bar)
         self.manuscript_view.serviceMetaRefreshRequested.connect(self._on_service_meta_refresh_requested)
-        self.manuscript_view.capabilitiesChanged.connect(self._on_capabilities_broadcast)
+        self.manuscript_view.capabilitiesChanged.connect(self.terms_view.set_capabilities)
         self.manuscript_view.connect_requested.connect(self._on_endpoint_button_clicked)
         self.status_view.metaChanged.connect(self._on_meta_changed)
         sync = self.manuscript_view.scroll_sync
@@ -441,7 +420,7 @@ class MainWindow(QMainWindow):
         self._on_scroll_sync_toggled(sync.is_enabled())
         self._update_window_title()
 
-        self.show_page(PAGE_MANUSCRIPT)
+        self.show_page(PAGE_TRANSLATE)
         self._refresh_endpoint_state()
         self._fit_to_workspace()
         if starting_client is None:
@@ -466,9 +445,9 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 2, 8, 2)
         layout.setSpacing(4)
         for page, label, name in (
-            (PAGE_MANUSCRIPT, strings.NAV_ITEM_MANUSCRIPT, "file-text"),
-            (PAGE_TERMS, strings.NAV_ITEM_TERMS, "book-open"),
             (PAGE_TRANSLATE, strings.NAV_ITEM_TRANSLATE, "languages"),
+            (PAGE_TERMS, strings.NAV_ITEM_TERMS, "book-open"),
+            (PAGE_STATUS, strings.NAV_ITEM_STATUS, "waves-horizontal"),
         ):
             button = QPushButton(label, nav_bar)
             button.setObjectName("activityItem")
@@ -653,23 +632,20 @@ class MainWindow(QMainWindow):
         self._store_recent(path, None)
 
     def _copy_current_translation(self) -> None:
-        page = self.stack.currentWidget()
-        if page is self.translate_view:
-            self.translate_view.copy_result_button.click()
-        elif page is self.manuscript_view and self.manuscript_view._input_ready():
+        if self.stack.currentWidget() is self.manuscript_view and self.manuscript_view._input_ready():
             self.manuscript_view.copy_target()
 
     def _run_manuscript_action(self, handler: Callable[[], object]) -> None:
         # Do not change focus while an IME composition is pending. The
         # canonical handlers repeat the same guard before touching the file.
         if not self.manuscript_view._input_ready():
-            if self.stack.currentIndex() != PAGE_MANUSCRIPT:
+            if self.stack.currentIndex() != PAGE_TRANSLATE:
                 self._show_global_banner(
                     strings.MANUSCRIPT_FINISH_INPUT,
                     error_presentation.SEVERITY_WARN,
                 )
             return
-        self.show_page(PAGE_MANUSCRIPT)
+        self.show_page(PAGE_TRANSLATE)
         handler()
 
     def _build_shortcuts(self) -> None:
@@ -679,13 +655,8 @@ class MainWindow(QMainWindow):
         keyboard is pointless if the caret then has to be placed by hand.
         """
         self._shortcuts: list[QShortcut] = []
-        for sequence, page in (
-            ("Ctrl+1", PAGE_TERMS),
-            ("Ctrl+2", PAGE_TRANSLATE),
-            ("Ctrl+3", PAGE_STATUS),
-            ("Ctrl+4", PAGE_MANUSCRIPT),
-        ):
-            shortcut = QShortcut(QKeySequence(sequence), self)
+        for page in self._nav_by_page:
+            shortcut = QShortcut(QKeySequence(f"Ctrl+{page + 1}"), self)
             shortcut.activated.connect(lambda target=page: self.show_page(target))
             self._shortcuts.append(shortcut)
         for sequence, delta in (("Ctrl+=", 10), ("Ctrl+-", -10), ("Ctrl+0", 0)):
@@ -705,22 +676,6 @@ class MainWindow(QMainWindow):
         if stored_file_is_replaceable():
             with contextlib.suppress(OSError):
                 self.config.save()
-
-    def _connect_translate_bridge(self) -> None:
-        """Carry a term-lookup query over to translation, if the lookup area
-        offers one.
-
-        The bridge closes the one gap the layout leaves open: a lookup that
-        found nothing is exactly the moment the owner wants the model, and
-        without this they retype the query in another area. It is connected
-        defensively because the signal belongs to the lookup area, and a
-        window that refuses to construct because a signal has not been added
-        yet takes the whole application with it.
-        """
-        signal = getattr(self.terms_view, "translate_requested", None)
-        connect = getattr(signal, "connect", None)
-        if callable(connect):
-            connect(self._on_translate_requested)
 
     # -- status bar and shortcut sheet ------------------------------------
 
@@ -758,7 +713,7 @@ class MainWindow(QMainWindow):
     def _schedule_initial_meta_refresh(self) -> None:
         if self._auto_meta_requested or self._meta is not None:
             return
-        if self.stack.currentIndex() != PAGE_MANUSCRIPT:
+        if self.stack.currentIndex() != PAGE_TRANSLATE:
             return
         if not self._can_fetch_meta():
             return
@@ -868,10 +823,6 @@ class MainWindow(QMainWindow):
             and self.api_client is client and client.current_origin == origin,
         )
 
-    def _on_capabilities_broadcast(self, capabilities: frozenset[str] | None) -> None:
-        self.translate_view.set_capabilities(capabilities)
-        self.terms_view.set_capabilities(capabilities)
-
     def _on_service_meta_refresh_requested(self) -> None:
         # Non-destructive: retain known _meta / _service_meta until a fresh
         # meta call succeeds.
@@ -959,7 +910,7 @@ class MainWindow(QMainWindow):
         self.status_button.setText(
             strings.STATUS_CONNECTED if self._meta is not None else strings.STATUS_TAB_TITLE
         )
-        on_manuscript = self.stack.currentIndex() == PAGE_MANUSCRIPT
+        on_manuscript = self.stack.currentIndex() == PAGE_TRANSLATE
         summary = self.manuscript_view.status_summary() if on_manuscript else None
         text, tooltip = self._dictionary_facts(summary)
         self.dictionary_label.set_full_text(text, tooltip)
@@ -1042,26 +993,6 @@ class MainWindow(QMainWindow):
         dirty = " *" if self.manuscript_view.document_dirty else ""
         self.setWindowTitle(f"{title}{dirty} — {strings.APP_TITLE}")
 
-    def _continue_in_manuscript(self) -> None:
-        document, direction = self.translate_view.manuscript_draft()
-        view = self.manuscript_view
-        if not document.source.strip() or not view._input_ready():
-            return
-        if not view.source_edit.can_display(document.source) or not view.target_edit.can_display(document.target):
-            self.translate_view.status_label.set_text(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
-            return
-        if not view.new_document():
-            return
-        # Undo the answer independently of its source. No second translation run.
-        view._apply_edit({"source": document.source, "direction": direction or "en"})
-        if document.target:
-            view._apply_edit({"target": document.target}, landing=document)
-        view._save_recovery_snapshot()
-        self.show_page(PAGE_MANUSCRIPT)
-        hint = document.delivery_check
-        if hint:
-            view._pair_selection(document, "locate", hint["source"], hint.get("focus", hint["target"]))
-
     def _on_lookup_requested(self, query: str) -> None:
         self.show_page(PAGE_TERMS)
         self.terms_view.query_edit.setText(query)
@@ -1083,7 +1014,7 @@ class MainWindow(QMainWindow):
         if self.terms_view.manuscript_context != context:
             return
         self.terms_view.clear_manuscript_context()
-        self.show_page(PAGE_MANUSCRIPT)
+        self.show_page(PAGE_TRANSLATE)
         if self.manuscript_view.matches_lookup_context(context):
             self.manuscript_view.restore_lookup_view_state(context)
 
@@ -1098,7 +1029,7 @@ class MainWindow(QMainWindow):
             if not self.manuscript_view.matches_lookup_context(context):
                 return
             direction = context.direction if context.direction in ("en", "zh") else self.manuscript_view._payload["direction"]
-            self.show_page(PAGE_MANUSCRIPT)
+            self.show_page(PAGE_TRANSLATE)
             self.manuscript_view.restore_lookup_view_state(context)
         else:
             self.terms_view.clear_manuscript_context()
@@ -1123,7 +1054,7 @@ class MainWindow(QMainWindow):
             self.terms_view.clear_manuscript_context()
             if not self.manuscript_view.matches_lookup_context(context):
                 return
-            self.show_page(PAGE_MANUSCRIPT)
+            self.show_page(PAGE_TRANSLATE)
             self.manuscript_view.restore_lookup_view_state(context)
         self.manuscript_view.show_termbase_dialog(
             source=source,
@@ -1133,14 +1064,9 @@ class MainWindow(QMainWindow):
 
     def _on_translate_requested(self, query: str) -> None:
         self.show_page(PAGE_TRANSLATE)
-        prefill = getattr(self.translate_view, "prefill", None)
-        if callable(prefill):
-            prefill(query)
-            return
-        editor = getattr(self.translate_view, "input_edit", None)
-        if editor is not None:
-            editor.setPlainText(query)
-            editor.setFocus()
+        view = self.manuscript_view
+        if view.source_edit.raw_text() == query or view.new_from_text(query):
+            view.focus_input()
 
     # -- endpoint state ----------------------------------------------------
 
@@ -1367,14 +1293,7 @@ class MainWindow(QMainWindow):
         self.manuscript_view.set_connection_ready(ready)
         if ready:
             self._setup_dismissed = False
-            self.setup_card.setVisible(False)
-            return
-        on_online_page = self.stack.currentIndex() in (
-            PAGE_TERMS,
-            PAGE_TRANSLATE,
-            PAGE_STATUS,
-        )
-        if not on_online_page or self._setup_dismissed:
+        if ready or self.stack.currentIndex() == PAGE_TRANSLATE or self._setup_dismissed:
             self.setup_card.setVisible(False)
             return
         self.setup_card.set_content(
@@ -1497,7 +1416,7 @@ class MainWindow(QMainWindow):
         # The identity names the OLD service's dictionary; even a reply already
         # in flight belongs to that one.
         self._cancel_dictionary_identity_refresh()
-        for view in (self.translate_view, self.terms_view, self.status_view, self.manuscript_view):
+        for view in (self.terms_view, self.status_view, self.manuscript_view):
             view.reset_for_endpoint_change()
         self._meta = None
         self._refresh_status_bar()
@@ -1520,7 +1439,6 @@ class MainWindow(QMainWindow):
             self._bootstrap_task.cancel()
             self._bootstrap_task = None
         self.manuscript_view.cancel_background_work(clear_recovery_draft=True)
-        self.translate_view.cancel_background_work()
         self.terms_view.knowledge_panel.cancel_background_work()
         self._schedule_client_close(self.api_client)
         super().closeEvent(event)
@@ -1666,7 +1584,6 @@ class MainWindow(QMainWindow):
         )
         self._last_dictionary_revision = snap.revision
         self._last_dictionary_knowledge_ready = snap.knowledge_ready
-        self.translate_view._apply_endpoint_state()
         self.terms_view.refresh_for_dictionary_state()
         self.status_view.refresh_for_dictionary_state()
         self.manuscript_view._update_controls()
@@ -1840,7 +1757,6 @@ class MainWindow(QMainWindow):
             self.config = new_config
             self.api_client = new_client
             for view in (
-                self.translate_view,
                 self.terms_view,
                 self.status_view,
                 self.manuscript_view,

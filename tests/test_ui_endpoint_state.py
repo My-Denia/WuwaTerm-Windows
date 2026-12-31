@@ -73,14 +73,13 @@ def _visible_texts(window: MainWindow) -> list[str]:
 def _assert_the_three_areas_are_reachable(window: MainWindow) -> None:
     from wuwaterm_client.ui import main_window as main_window_module
 
-    assert window.stack.count() == 4
-    assert [window.stack.widget(index) for index in range(4)] == [
-        window.terms_view, window.translate_view, window.status_view,
-        window.manuscript_view,
+    assert window.stack.count() == 3
+    assert [window.stack.widget(index) for index in range(3)] == [
+        window.manuscript_view, window.terms_view, window.status_view,
     ]
     for page, view in (
-        (main_window_module.PAGE_MANUSCRIPT, window.manuscript_view),
-        (main_window_module.PAGE_TRANSLATE, window.translate_view),
+        (main_window_module.PAGE_TRANSLATE, window.manuscript_view),
+        (main_window_module.PAGE_STATUS, window.status_view),
         (main_window_module.PAGE_TERMS, window.terms_view),
     ):
         window._nav_by_page[page].click()
@@ -89,7 +88,7 @@ def _assert_the_three_areas_are_reachable(window: MainWindow) -> None:
         assert sum(button.isChecked() for button in window.nav_buttons) == 1
     window.status_action.trigger()
     assert window.stack.currentWidget() is window.status_view
-    assert not any(button.isChecked() for button in window.nav_buttons)
+    assert window._nav_by_page[main_window_module.PAGE_STATUS].isChecked()
 
 
 def test_the_state_logic_distinguishes_the_two_cases() -> None:
@@ -193,16 +192,35 @@ def test_request_without_id_keeps_request_id_text_visible(
     window = MainWindow(ClientConfig(base_url=CONFIGURED))
     window.show_page(main_window_module.PAGE_TRANSLATE)
     window.show()
-    window.translate_view._show_error(ClientError(ERROR_OFFLINE))
+    window.manuscript_view.show_translation_error(ClientError(ERROR_OFFLINE))
     qapp.processEvents()
 
-    assert window.translate_view.diagnostics_button.isVisibleTo(window)
-    window.translate_view.diagnostics_button.click()
+    assert window.manuscript_view.llm_hint_banner._diagnostics.isVisibleTo(window)
+    window.manuscript_view.llm_hint_banner._diagnostics.click()
     qapp.processEvents()
     visible = _visible_texts(window)
     window.hide()
-    assert strings.REQUEST_ID_ROW_LABEL in visible
-    assert strings.REQUEST_ID_PLACEHOLDER in visible
+    assert strings.REQUEST_ID_LABEL.format(request_id=strings.REQUEST_ID_PLACEHOLDER) in visible
+
+
+@pytest.mark.parametrize("hint", ["model", "dictionary"])
+def test_edit_keeps_setup_hint_that_replaced_a_translation_error(qapp, hint):
+    window = MainWindow(ClientConfig(mode="direct"))
+    view = window.manuscript_view
+    try:
+        view.show_translation_error(ClientError(ERROR_OFFLINE))
+        if hint == "model":
+            view.show_llm_not_configured_hint()
+            expected = strings.DIRECT_LLM_MISSING_KEY_BANNER
+        else:
+            view._show_dictionary_hint()
+            expected, _ = view._dictionary_hint()
+        view.source_edit.insertPlainText("今汐")
+        assert view.llm_hint_banner.is_showing()
+        assert view.llm_hint_banner.message_text == expected
+    finally:
+        view._controller.edits.mark_saved()
+        window.close()
 
 
 def test_setting_an_address_updates_what_the_window_shows(
@@ -308,14 +326,6 @@ def _accepting_dialog(config: ClientConfig):
 def test_changing_the_address_cancels_in_flight_work_and_clears_stale_answers(
     qapp, tmp_path, monkeypatch
 ) -> None:
-    """An answer from the OLD server must not render under the NEW address.
-
-    Changing the address does not stop a request already on its way, and a
-    reply carries nothing that marks it stale - so without this the window
-    shows one service's translation, terms and version under another
-    service's name. That is the same defect class as the silent fallback
-    this change removes: the screen asserting something it cannot know.
-    """
     from wuwaterm_client import config as config_module
 
     monkeypatch.setattr(config_module, "app_data_dir", lambda: tmp_path)
@@ -325,9 +335,9 @@ def test_changing_the_address_cancels_in_flight_work_and_clears_stale_answers(
 
     # State that belongs to the address currently configured.
     tasks = [_PendingTask() for _ in range(3)]
-    window.translate_view._task, window.terms_view._task, window.status_view._task = tasks
-    window.translate_view.result_edit.setPlainText("Jinhsi")
-    window.translate_view.status_label.setText("Exact dictionary match")
+    window.manuscript_view._controller.translator.translate_task, window.terms_view._task, window.status_view._task = tasks
+    window.manuscript_view.target_edit.insertPlainText("Jinhsi")
+    window.manuscript_view.status_label.setText("Exact dictionary match")
     window.terms_view._render_result(
         TermsResult(
             "今汐",
@@ -347,8 +357,8 @@ def test_changing_the_address_cancels_in_flight_work_and_clears_stale_answers(
     window._on_settings_clicked()
 
     assert [task.cancelled for task in tasks] == [True, True, True]
-    assert window.translate_view.result_edit.toPlainText() == ""
-    assert window.translate_view.status_label.text() == ""
+    assert window.manuscript_view.target_edit.raw_text() == "Jinhsi"
+    assert window.manuscript_view.status_label.text() == strings.MANUSCRIPT_ENDPOINT_CHANGED
     assert window.terms_view.table.model().rowCount() == 0
     assert window.status_view.status_label.text() == ""
     for stale in ("0.2.1", "1234"):
@@ -362,8 +372,6 @@ def test_changing_the_address_cancels_in_flight_work_and_clears_stale_answers(
     assert window.endpoint_chip.accessibleName() == endpoint_status_text(
         "https://other.example.invalid"
     )
-    # Three areas emptying at once reads as data loss unless something says it
-    # was deliberate.
     assert window.global_banner.message_text == strings.ENDPOINT_CHANGED_BANNER
 
 
@@ -380,8 +388,8 @@ def test_settings_that_leave_the_address_alone_do_not_discard_work(
 
     window = MainWindow(ClientConfig(base_url=CONFIGURED, request_timeout_seconds=5.0))
     task = _PendingTask()
-    window.translate_view._task = task
-    window.translate_view.result_edit.setPlainText("Jinhsi")
+    window.manuscript_view._controller.translator.translate_task = task
+    window.manuscript_view.target_edit.insertPlainText("Jinhsi")
 
     monkeypatch.setattr(
         main_window_module,
@@ -393,7 +401,7 @@ def test_settings_that_leave_the_address_alone_do_not_discard_work(
     window._on_settings_clicked()
 
     assert task.cancelled is False
-    assert window.translate_view.result_edit.toPlainText() == "Jinhsi"
+    assert window.manuscript_view.target_edit.raw_text() == "Jinhsi"
     assert window.api_client._timeout == 42.0
 
 
@@ -405,8 +413,8 @@ def test_a_refused_address_does_not_discard_the_work_in_progress(
 
     window = MainWindow(ClientConfig(base_url=CONFIGURED))
     task = _PendingTask()
-    window.translate_view._task = task
-    window.translate_view.result_edit.setPlainText("Jinhsi")
+    window.manuscript_view._controller.translator.translate_task = task
+    window.manuscript_view.target_edit.insertPlainText("Jinhsi")
 
     monkeypatch.setattr(
         main_window_module,
@@ -416,7 +424,7 @@ def test_a_refused_address_does_not_discard_the_work_in_progress(
     window._on_settings_clicked()
 
     assert task.cancelled is False
-    assert window.translate_view.result_edit.toPlainText() == "Jinhsi"
+    assert window.manuscript_view.target_edit.raw_text() == "Jinhsi"
     # The refusal is on screen all the same, so "nothing changed" is not
     # indistinguishable from "nothing happened".
     assert window.global_banner.message_text == strings.ERROR_MSG_INSECURE_ENDPOINT
@@ -514,7 +522,6 @@ def test_setup_card_is_visible_on_online_pages_only_until_paired_or_dismissed(
         # Online pages surface the non-blocking setup card with both actions.
         for page in (
             main_window_module.PAGE_TERMS,
-            main_window_module.PAGE_TRANSLATE,
             main_window_module.PAGE_STATUS,
         ):
             window.show_page(page)
@@ -656,7 +663,7 @@ def test_pairing_wizard_saves_endpoint_and_keyring_token_from_all_entry_points(
 
     window = MainWindow(ClientConfig(mode="remote"))
     try:
-        window.show_page(main_window_module.PAGE_TRANSLATE)
+        window.show_page(main_window_module.PAGE_TERMS)
         assert window.setup_card.isVisibleTo(window) is True
 
         assert window.ensure_credential() is True

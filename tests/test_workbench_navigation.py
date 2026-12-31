@@ -566,7 +566,8 @@ def test_the_five_states_map_every_source_vocabulary() -> None:
 def test_copy_shortcut_uses_only_the_active_translation(qapp) -> None:
     from wuwaterm_client.config import ClientConfig
     from wuwaterm_client.ui.main_window import (
-        PAGE_MANUSCRIPT,
+        PAGE_STATUS,
+        PAGE_TERMS,
         PAGE_TRANSLATE,
         MainWindow,
     )
@@ -576,23 +577,16 @@ def test_copy_shortcut_uses_only_the_active_translation(qapp) -> None:
         value = empty_workfile()
         value.update(source="甲", target="Manuscript A", direction="en")
         window.manuscript_view._replace_document(value)
-        window.translate_view.result_edit.setPlainText("Short B")
         window.show()
         window.activateWindow()
-        window.show_page(PAGE_TRANSLATE)
         qapp.processEvents()
         modifiers = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
         qapp.clipboard().setText("untouched")
-        QTest.keyClick(window, Qt.Key.Key_C, modifiers)
-        assert qapp.clipboard().text() == "Short B"
-        assert window.stack.currentIndex() == PAGE_TRANSLATE
-        window.translate_view.result_edit.clear()
-        QTest.keyClick(window, Qt.Key.Key_C, modifiers)
-        assert qapp.clipboard().text() == "Short B"
-        assert window.stack.currentIndex() == PAGE_TRANSLATE
-        window.show_page(PAGE_MANUSCRIPT)
-        QTest.keyClick(window, Qt.Key.Key_C, modifiers)
-        assert qapp.clipboard().text() == "Manuscript A"
+        for key, page in ((Qt.Key.Key_2, PAGE_TERMS), (Qt.Key.Key_3, PAGE_STATUS), (Qt.Key.Key_1, PAGE_TRANSLATE)):
+            QTest.keyClick(window, key, Qt.KeyboardModifier.ControlModifier)
+            assert window.stack.currentIndex() == page
+            QTest.keyClick(window, Qt.Key.Key_C, modifiers)
+            assert qapp.clipboard().text() == ("Manuscript A" if page == PAGE_TRANSLATE else "untouched")
     finally:
         window.manuscript_view._controller.edits.mark_saved()
         window.close()

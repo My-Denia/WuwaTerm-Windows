@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import re
+import unicodedata
 import weakref
 from collections import Counter
 from collections.abc import Callable, Collection, Hashable, Mapping
@@ -39,6 +41,7 @@ from ..api import MetaResult
 from ..client_factory import DirectClient
 from ..config import MAX_PANEL_WIDTH, MIN_PANEL_WIDTH
 from ..errors import ClientError
+from . import error_presentation
 from .error_presentation import SEVERITY_INFO, SEVERITY_WARN
 from .. import semantic_session as sessions
 from ..document.edit_store import MemoryPair
@@ -94,7 +97,7 @@ from ..termbase import (
     extract_term_promotion_candidate,
 )
 from . import review_states
-from .components import Banner, ChevronComboBox, ElidedLabel, TranslationPreview, set_dynamic_property
+from .components import Banner, ChevronComboBox, ElidedLabel, KindBadge, TranslationPreview, set_dynamic_property
 from .pairing import PairingDialog
 from .entity_profiles_dialog import EntityProfilesDialog
 from .editor_widget import LosslessEditor
@@ -181,8 +184,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     # A live /v1/reviews response disagreed with the cached /v1/meta snapshot;
     # MainWindow triggers a non-destructive silent refresh while keeping known meta.
     serviceMetaRefreshRequested = Signal()
-    # Emitted whenever server capabilities are learned or cleared so sibling
-    # views (TranslateView / TermsView) stay in sync without duplicate probes.
+    # Keep term lookup in sync without a second capabilities request.
     capabilitiesChanged = Signal(object)
     connect_requested = Signal()
 
@@ -195,10 +197,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         termbase_store: TermbaseStore | None = None,
         translation_memory: tm.TranslationMemory | None = None,
         on_open_settings: Callable[[], None] | None = None,
+        on_enter_token: Callable[[], None] | None = None,
         on_send_user_memory_toggled: Callable[[bool], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._on_open_settings = on_open_settings
+        self._on_enter_token = on_enter_token
         self._on_send_user_memory_toggled = on_send_user_memory_toggled
         self._init_state(api_client, recovery_path=recovery_path, termbase_store=termbase_store,
                          translation_memory=translation_memory)
@@ -397,6 +401,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.direction_combo = ChevronComboBox(self)
         self.direction_combo.addItem(strings.DIRECTION_TO_EN, "en")
         self.direction_combo.addItem(strings.DIRECTION_TO_ZH, "zh")
+        self.direction_combo.addItem(strings.DIRECTION_AUTO, "auto")
+        self.direction_combo.setCurrentIndex(self.direction_combo.findData("auto"))
         self.direction_combo.currentIndexChanged.connect(self._direction_changed)
         self.review_button = QPushButton(strings.MANUSCRIPT_REVIEW, self)
         self.review_button.setObjectName("primaryButton")
@@ -637,6 +643,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 self.pair_button.setMenu(menu)
                 header_layout.addWidget(self.pair_button)
                 header_layout.addWidget(self.promote_editor_button)
+                self.copy_result_button = QPushButton(header)
+                self.copy_result_button.setObjectName("commandButton")
+                self.copy_result_button.setIcon(icon("copy"))
+                self.copy_result_button.setProperty("iconName", "copy")
+                self.copy_result_button.setToolTip(f"{strings.TRANSLATE_COPY_RESULT}（Ctrl+Shift+C）")
+                self.copy_result_button.setAccessibleName(strings.TRANSLATE_COPY_RESULT)
+                self.copy_result_button.clicked.connect(self.copy_target)
+                header_layout.addWidget(self.copy_result_button)
             else:
                 header_layout.addWidget(self.inspect_button)
                 header_layout.addWidget(self.undo_button)
@@ -689,6 +703,17 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.limit_label.setObjectName("secondaryText")
         self.limit_label.setWordWrap(True)
         footer_layout.setSpacing(16)
+        self._single_request_id: str | None = None
+        self.kind_badge = KindBadge(self)
+        self.kind_badge.hide()
+        footer_layout.addWidget(self.kind_badge)
+        self.translation_receipt = QPushButton(strings.REQUEST_ID_COPY_BUTTON, self)
+        self.translation_receipt.setObjectName("linkButton")
+        self.translation_receipt.clicked.connect(
+            lambda: QApplication.clipboard().setText(self._single_request_id) if self._single_request_id else None
+        )
+        self.translation_receipt.hide()
+        footer_layout.addWidget(self.translation_receipt)
         footer_layout.addWidget(self.status_label, 3)
         footer_layout.addWidget(self.limit_label, 3)
         self.report_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -1198,6 +1223,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if callable(self._on_open_settings)
             else ()
         )
+        self.llm_hint_banner.setProperty("translationError", False)
         self.llm_hint_banner.show_message(
             message or strings.DIRECT_LLM_MISSING_KEY_BANNER,
             "warn",
@@ -1205,8 +1231,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         )
 
     def clear_llm_hint_banner(self) -> None:
-        if hasattr(self, "llm_hint_banner") and self.llm_hint_banner.is_showing():
-            self.llm_hint_banner.clear()
+        if hasattr(self, "llm_hint_banner"):
+            self.llm_hint_banner.setProperty("translationError", False)
+            if self.llm_hint_banner.is_showing():
+                self.llm_hint_banner.clear()
 
     def status_summary(self) -> dict:
         """What the status bar shows about the open manuscript."""
@@ -2664,6 +2692,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._sync_translation()
         self._sync_primary_cta()
         busy = self._busy()
+        if self._translating():
+            self._clear_translation_error()
         composing = self.source_edit._ime_active or self.target_edit._ime_active
         # Long manuscripts are reviewed per segmentation-v1 pair, so any
         # non-empty pair of sides can start a review.
@@ -2680,6 +2710,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._controller.edits.ownership.needs_pairing or ready
             or isinstance(self._api_client, DirectClient) and not _blank(self._payload["source"])
         ))
+        self.copy_result_button.setEnabled(bool(self._payload["target"]) and not composing)
         self.translate_segment_button.setEnabled(ready)
         hint = self._controller.edits.ownership.delivery_check
         if hint and not busy and not composing:
@@ -2741,9 +2772,10 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             and not self._controller.reviews.structure_running() and not self._controller.reviews.structure_known_unavailable()))
         self._update_ambiguous_actions()
         source_language, target_language = (("EN", "ZH") if self._payload["direction"] == "zh" else ("ZH", "EN"))
-        self.source_header_label.set_full_text(f"{strings.INPUT_LABEL} · {source_language}")
+        auto = self.direction_combo.currentData() == "auto"
+        self.source_header_label.set_full_text(strings.INPUT_LABEL if auto else f"{strings.INPUT_LABEL} · {source_language}")
         if self.preview.isHidden():
-            self.target_header_label.set_full_text(f"{strings.RESULT_LABEL} · {target_language}")
+            self.target_header_label.set_full_text(strings.RESULT_LABEL if auto else f"{strings.RESULT_LABEL} · {target_language}")
         self.limit_label.setVisible(self._controller.edits.long_now())
         dirty = self.document_dirty
         edits = self._controller.edits
@@ -2856,6 +2888,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         controller), so this only says so: the direction's results are gone,
         the listed report is stale, the rows and the buttons follow.
         """
+        self._clear_translation_feedback()
         self._hide_tm_promote_bar()
         self._consistency_feedback = ""
         self._changed_review = None
@@ -3141,6 +3174,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._update_controls()
 
     def _clear_transient_views(self):
+        self._clear_translation_feedback()
         self.preview.display(None)
         for picker in self.findChildren(PairingDialog):
             picker.reject()
@@ -3172,9 +3206,27 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._update_controls(states=states)
 
     def _direction_changed(self) -> None:
-        if not self._updating:
-            self.preview.display(None)
-            self._finish(self._controller.edits.set_direction(self.direction_combo.currentData()), editors=False)
+        if self._updating:
+            return
+        self.preview.display(None)
+        direction = self.direction_combo.currentData()
+        if direction == "auto" and self._payload["source"].strip():
+            self._resolve_direction()
+        elif direction != "auto" and direction != self._payload["direction"]:
+            self._finish(self._controller.edits.set_direction(direction), editors=False)
+        else:
+            self._update_controls()
+
+    def _resolve_direction(self) -> None:
+        # Resolve once per new draft, before the runner selects direction-specific
+        # memory and glossary entries. Count Han ranges separately to exclude Hangul.
+        if self.direction_combo.currentData() == "auto" and self._payload["source"].strip():
+            text = unicodedata.normalize("NFKC", self._payload["source"])
+            cjk = len(re.findall(
+                r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002ebef]", text
+            ))
+            direction = "zh" if not cjk or len(re.findall("[a-zA-Z]", text)) > 4 * cjk else "en"
+            self.direction_combo.setCurrentIndex(self.direction_combo.findData(direction))
 
     def _on_edit(self, editor: LosslessEditor) -> None:
         if self._updating:
@@ -3198,6 +3250,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """Start the document review from the text as it is now."""
         if not self.review_button.isEnabled() or not self._input_ready():
             return
+        self._resolve_direction()
         self._open_inspector(self.inspector_scroll)
         self.inspector_scroll.verticalScrollBar().setValue(0)
         self._controller.reviews.start_review()
@@ -3287,8 +3340,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         )
         button = self.translate_button
         label = button_offer or ("核对对应" if self._controller.edits.ownership.needs_pairing else strings.MANUSCRIPT_TRANSLATE)
+        if not button_offer and self._single_request_id:
+            label = strings.TRANSLATE_AGAIN
         button.setText(label)
-        button.setToolTip(f"{label}（Ctrl+Shift+T）")
+        tip = strings.TRANSLATE_AGAIN_TIP if label == strings.TRANSLATE_AGAIN else strings.TRANSLATE_COST_NOTE
+        button.setToolTip(f"{label}（Ctrl+Shift+T）\n{tip}")
         button.setAccessibleName(label)
         pair = self._current_segment()
         segment_default = (
@@ -3298,16 +3354,40 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         )
         self.translate_segment_button.setText(offer or segment_default)
 
+    def _clear_translation_feedback(self) -> None:
+        if not self.kind_badge.isHidden():
+            self.kind_badge.hide()
+            self.translation_receipt.hide()
+            self._single_request_id = None
+        self._clear_translation_error()
+
+    def _clear_translation_error(self) -> None:
+        if self.llm_hint_banner.property("translationError"):
+            self.clear_llm_hint_banner()
+
+    def show_translation_error(self, exc: ClientError) -> None:
+        presentation = error_presentation.presentation_for(exc.code)
+        callback = {
+            error_presentation.ACTION_ENTER_TOKEN: self._on_enter_token,
+            error_presentation.ACTION_OPEN_SETTINGS: self.connect_requested.emit,
+            error_presentation.ACTION_RETRY: self._translate,
+        }.get(presentation.action)
+        actions = ((presentation.action_label, callback),) if callback and presentation.action_label else ()
+        self.llm_hint_banner.setProperty("translationError", True)
+        self.llm_hint_banner.show_message(exc.message, presentation.severity, actions, request_id=exc.request_id)
+        if presentation.surface == error_presentation.SURFACE_FIELD:
+            self.focus_input()
+
     def _show_dictionary_hint(self) -> None:
         hint, action = self._dictionary_hint()
+        self.llm_hint_banner.setProperty("translationError", False)
         if self.llm_hint_banner.message_text != hint:
             self.llm_hint_banner.show_message(
                 hint, SEVERITY_INFO, actions=((action, self.connect_requested.emit),) if action else (),
             )
 
     def _translate(self) -> None:
-        """Translate a blank translation or resume remaining untranslated paragraphs;
-        never overwrite text the owner already has."""
+        """Retry interrupted work or explicitly replace an untouched single answer."""
         if not self._input_ready() or self._busy():
             return
         runner = self._controller.translator
@@ -3320,7 +3400,11 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return
         if self._translate_ready():
             self.preview.display(None)
-            runner.start_translation()
+            self._resolve_direction()
+            if self._single_request_id and runner.resumable() is None:
+                runner.translate_range(0, len(self._payload["source"]), whole=True)
+            else:
+                runner.start_translation()
 
     def _show_pairing(self):
         if self._busy() or not self._input_ready():
@@ -3378,6 +3462,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return
         self.preview.display(None)
         start, end = span
+        self._resolve_direction()
         self._controller.translator.translate_range(start, end, whole=whole)
 
     def _translate_segment(self) -> None:
@@ -3385,6 +3470,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if not self._input_ready() or not self._translate_ready():
             return
         self.preview.display(None)
+        self._resolve_direction()
         self._controller.translator.start_translation(single_segment=True)
 
     def _update_replacement(self) -> None:
@@ -3488,7 +3574,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             with self.scroll_sync.suspended():
                 for side, editor in (("source", self.source_edit), ("target", self.target_edit)):
                     editor.set_raw_text(value[side], keep_view=keep_view, changes=changes and changes.get(side))
-            self.direction_combo.setCurrentIndex(self.direction_combo.findData(value["direction"]))
+            if not keep_view or value["target"] or self.direction_combo.currentData() != "auto":
+                self.direction_combo.setCurrentIndex(self.direction_combo.findData(value["direction"]))
         finally:
             self._updating = False
 
@@ -5030,6 +5117,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             if not name:
                 return False
             path = Path(name)
+        self._resolve_direction()
         # Records follow the text being saved; the selected segment becomes
         # progress.current only now, so navigating alone never looked edited.
         edits = self._controller.edits
@@ -5142,6 +5230,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return False
         self.set_inspector_visible(False)
         self._replace_document(empty_workfile(), None)
+        self.direction_combo.setCurrentIndex(self.direction_combo.findData("auto"))
         return True
 
     def _replace_document(self, value: dict, path: Path | None = None, read: Document | None = None,
@@ -5659,6 +5748,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
                 return False
         else:
             text = QApplication.clipboard().text()
+        return self.new_from_text(text)
+
+    def new_from_text(self, text: str) -> bool:
         if not text:
             self.status_label.setText(strings.CLIPBOARD_EMPTY)
             return False
