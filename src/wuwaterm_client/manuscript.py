@@ -4,29 +4,13 @@ Reports and decisions in v1/v2 files, and the document-mode choices in them, sta
 historical data (Core ADR 0015, unchanged): this module does not grant them runtime
 trust, and a presentation layer must request a new review.
 
-v3 to v7 segment records are the one exception.  A saved segment result is reused only
-when the content hashes, the request inputs and the live basis all match (public
-Web ``contracts/manuscript-v3/SPEC.md``, "Design note").  v4 extends v3 with dense
-caps (128 findings, choices and submitted decisions, document-mode choices
-included) and structured ``not_evaluated`` ``reason`` codes while keeping v1, v2
-and v3 byte-identical when their tighter caps suffice.  v5 (public Web
-``contracts/manuscript-v5/SPEC.md``) adds three things v4 cannot hold: the
-``review_features`` a file's results were made with, the ``ambiguous_mention``
-reason, and gap-tolerant segment records (``segmentation-v1-gaps``).  v6 (public
-Web ``contracts/manuscript-v6/SPEC.md``) adds the structured-import
-``format_envelope`` and ``paragraph_protection``, the target paragraphs
-automatic propagation must not overwrite; a manuscript that needs neither keeps
-its lower format and its exact bytes.  This module only parses and writes: it
-checks the shape of the v6 digests but computes no content hash, so whether a
-skeleton or a protected paragraph is still current is decided by the caller.
-v7 (public Web ``contracts/manuscript-v7/SPEC.md``)
-adds ``entity_profiles``, the character profiles a translation keeps names,
-renderings, pronouns and forms of address consistent with; a manuscript without
-profiles keeps its v6 or lower bytes.  v8 is v7 with ``translation_state``, which
-source every translated character belongs to (``document/state.py``). A payload
-that carries one is written as v8 with all of v7's keys; this module keeps the
-state as it is and never refuses a file over what it holds, so the text of a
-manuscript opens even when its state cannot be used.
+Segment results are reused only when their hashes, inputs and live basis
+match. v4 raised the review limits, v5 added review features, v6 added
+structured imports and paragraph protection, and v7 added entity profiles.
+The writer always emits v8. The workbench supplies the native translation
+state. A bare payload uses the same native migration as opening an old
+file. Supplied state passes through unchanged, so even an unreadable
+snapshot cannot prevent recovery of the two texts.
 
 Layer 1 structure checks (Core ``POST /v1/structure-checks``, ADR 0022) never
 reach this module: a manuscript of any version holds no structure finding, and
@@ -136,7 +120,7 @@ _FORBIDDEN_KEYS = frozenset(("__proto__", "constructor", "prototype"))
 
 _MSG_NOT_JSON = "无法读取 JSON 稿件文件。"
 _MSG_TOO_LARGE = "稿件文件超过大小上限（v1/v2 为 1 MiB，v3 至 v8 为 44 MiB）；请把稿件拆成较小的几份。"
-_MSG_TOO_MANY_ENTRIES = "稿件文件条目过多；v6 兼容副本最多保存 512 个受保护的段落，超过时请拆成几份另存；选择历史过多时请先移除部分记录。"
+_MSG_TOO_MANY_ENTRIES = "稿件文件条目过多。逐段选择历史最多保留 512 条，超出时请先移除部分记录。"
 _MSG_SEGMENT_INVALID = "稿件的分段记录无效；当前稿件未被替换。"
 _MSG_SEGMENT_ORDER = "稿件的分段顺序或位置无效；当前稿件未被替换。"
 _MSG_SEGMENT_ANCHOR = "稿件的逐段术语选择位置无效；当前稿件未被替换。"
@@ -1316,18 +1300,6 @@ def _semantic_texts_needed(payload: Mapping[str, Any]) -> list[dict[str, str]]:
     return out
 
 
-def _dump(value: Mapping[str, Any]) -> str:
-    return json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)
-
-
-def _minify(value: Mapping[str, Any]) -> str:
-    """The canonical bytes of a v3 file: minified, no trailing newline (SPEC "Canonical bytes")."""
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-
-
-# Every dict of a v3 part is rebuilt in the SPEC's key order, so the order of the
-# input never leaks into the output.
-
 def _order_span(span: Mapping[str, Any]) -> dict[str, Any]:
     return {"start": span["start"], "end": span["end"], "text": span["text"]}
 
@@ -1428,116 +1400,6 @@ def _order_entity_profiles(entries: Any) -> list[dict[str, Any]]:
     return ordered
 
 
-def _v1_v2_content(payload: Mapping[str, Any], value: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    """v1 bytes without semantic data; otherwise v2, dropping the oldest semantic
-    history snapshot until the file fits 1 MiB. Decisions are never dropped."""
-    decisions = list(payload.get("semantic_decisions") or [])
-    snapshots = list(payload.get("semantic_history") or [])[-MAX_SEMANTIC_HISTORY:]
-    if not decisions and not snapshots:
-        written = {"format": WORKFILE_FORMAT, **value}
-        return written, _dump(written)
-    texts = _semantic_texts_needed(payload)
-
-    def v2(history: list) -> tuple[dict[str, Any], str]:
-        written = {"format": WORKFILE_FORMAT_V2, **value, "semantic_decisions": decisions,
-                   "semantic_texts": texts, "semantic_history": history}
-        return written, _dump(written)
-    written, content = v2(snapshots)
-    while snapshots and len(content.encode("utf-8")) > MAX_WORKFILE_BYTES:
-        snapshots.pop(0)
-        written, content = v2(snapshots)
-    return written, content
-
-
-def _order_document_history(history: list[Any]) -> list[Any]:
-    """Preserve the input key order of document-mode v4 findings (SPEC.md: the
-    writer keeps the order it was given); no reordering is performed."""
-    return list(history)
-
-
-def _v1v2_legacy_fits(value: Mapping[str, Any]) -> bool:
-    choices, history = value["choices"], value["history"]
-    return (
-        isinstance(choices, list)
-        and len(choices) <= MAX_CHOICES
-        and isinstance(history, list)
-        and all(
-            isinstance(h, Mapping)
-            and len(h.get("resolutions") or ()) <= MAX_CHOICES
-            and isinstance(h.get("report"), Mapping)
-            and isinstance(h["report"].get("findings"), list)
-            and len(h["report"]["findings"]) <= MAX_RESULT_FINDINGS
-            and all(isinstance(f, Mapping) and "reason" not in f for f in h["report"]["findings"])
-            for h in history
-        )
-    )
-
-
-def _v3_content(payload: Mapping[str, Any], value: dict[str, Any], *, v5: bool = False,
-                v6: bool = False, v7: bool = False, v8: bool = False) -> tuple[dict[str, Any], str, int]:
-    """Minified canonical v3 to v8 text and its byte count. Without ``v5``/``v6``/``v7``, the
-    lowest of v3 and v4 that holds the payload; v5 appends ``review_features``
-    last; v6 appends ``format_envelope`` and ``paragraph_protection`` after it;
-    v7 appends ``entity_profiles``; v8 ``translation_state``. Only the oldest semantic history
-    snapshots are dropped, and only while the file is over 44 MiB; a file still
-    too large fails."""
-    decisions = list(payload.get("semantic_decisions") or [])
-    snapshots = list(payload.get("semantic_history") or [])[-MAX_SEMANTIC_HISTORY:]
-    texts = _semantic_texts_needed(payload)
-    try:
-        records = [_order_record(r) for r in payload.get("segments") or []]
-    except (KeyError, TypeError) as exc:
-        raise _segment_invalid() from exc
-    try:
-        entries = [_order_history_choice(c) for c in payload.get("segment_choice_history") or []]
-    except (KeyError, TypeError) as exc:
-        raise _segment_invalid() from exc
-    try:
-        progress = payload.get("progress")
-        if progress is None:
-            progress = {"current": None, "completed": []}
-        ordered = {"current": progress["current"], "completed": list(progress["completed"])}
-    except (KeyError, TypeError) as exc:
-        raise WorkfileError("workfile_progress_invalid", _MSG_PROGRESS) from exc
-
-    v3_compatible = _v1v2_legacy_fits(value) and all(
-        len(r["choices"]) <= MAX_SEGMENT_CHOICES
-        and (
-            r["result"] is None
-            or (
-                len(r["result"]["findings"]) <= MAX_RESULT_FINDINGS
-                and all("reason" not in f for f in r["result"]["findings"])
-            )
-        )
-        for r in records
-    )
-    fmt = (WORKFILE_FORMAT_V8 if v8 else WORKFILE_FORMAT_V7 if v7 else WORKFILE_FORMAT_V6 if v6 else WORKFILE_FORMAT_V5 if v5
-           else WORKFILE_FORMAT_V3 if v3_compatible else WORKFILE_FORMAT_V4)
-    if fmt != WORKFILE_FORMAT_V3 and isinstance(value.get("history"), list):
-        value = {**value, "history": _order_document_history(value["history"])}
-    tail = {"review_features": list(payload.get("review_features") or [])} if v5 or v6 else {}
-    if v6:
-        tail["format_envelope"] = _order_format_envelope(payload.get("format_envelope"))
-        tail["paragraph_protection"] = _order_paragraph_protection(payload.get("paragraph_protection"))
-    if v7:
-        tail["entity_profiles"] = _order_entity_profiles(payload.get("entity_profiles", []))
-    if v8:
-        tail["translation_state"] = payload["translation_state"]
-
-    def write(history: list) -> tuple[dict[str, Any], str]:
-        written = {"format": fmt, **value, "semantic_decisions": decisions,
-                   "semantic_texts": texts, "semantic_history": history, "segments": records,
-                   "segment_choice_history": entries, "progress": ordered, **tail}
-        return written, _minify(written)
-    written, content = write(snapshots)
-    size = len(content.encode("utf-8"))
-    while snapshots and size > MAX_V3_BYTES:
-        snapshots.pop(0)
-        written, content = write(snapshots)
-        size = len(content.encode("utf-8"))
-    return written, content, size
-
-
 def record_features(record: Mapping[str, Any], default: Any = ()) -> tuple[str, ...]:
     """The review features a record's result was made with: its runtime
     ``features`` key (set when it was checked in this session, never written),
@@ -1581,69 +1443,60 @@ def with_file_features(payload: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _needs_v7(payload: Mapping[str, Any]) -> bool:
-    """At least one entity profile: what only v7 holds.
-
-    An absent key and ``[]`` take the lower path. Any other value - an explicit
-    ``None`` included - is refused, never dropped (v7 SPEC "Writing" 2).
-    """
-    if "entity_profiles" not in payload:
-        return False
-    profiles = payload["entity_profiles"]
-    if not isinstance(profiles, (list, tuple)):
-        raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
-    return bool(profiles)
-
-
-def _needs_v6(payload: Mapping[str, Any]) -> bool:
-    """A format envelope or at least one protected paragraph: what only v6 holds."""
-    return payload.get("format_envelope") is not None or bool(payload.get("paragraph_protection"))
-
-
-def _needs_v5(payload: Mapping[str, Any]) -> bool:
-    """Recorded review features, or gap-tolerant records: what only v5 holds."""
-    try:
-        return bool(payload["review_features"]) or any(
-            record["segmentation_version"] != SEGMENTATION_VERSION for record in payload.get("segments") or [])
-    except (KeyError, TypeError):
-        return False
-
-
-def _encode_workfile(payload: Mapping[str, Any], *, isolate: bool = True) -> tuple[str, dict[str, Any]]:
-    """v8 for a payload with a ``translation_state``; else the lowest format
-    that holds it (v7, v6, v5, then v1/v2 -> v3 -> v4).
-
-    0) The file's ``review_features`` is set first (``with_file_features``).
-    1) Non-empty entity profiles -> v7.
-    2) A format envelope or protected paragraphs -> v6.
-    2) v5 when the features are not empty or a record carries
-       ``segmentation-v1-gaps``.
-    3) ``v1v2_compatible`` (no segment records/history, <= 32 choices/findings/
-       resolutions, no ``reason``) and UTF-8 bytes <= 1 MiB -> pretty v1 or v2;
-    4) ``v3_compatible`` (all counts <= 32, no ``reason``) -> minified v3;
-    5) Otherwise -> minified v4 (up to 44 MiB).
-    Validate the built output directly with the same validator used for disk
-    reads, falling back to ``_parse_workfile`` only on disagreement or
-    non-JSON-native values."""
+def _encode_v8_workfile(payload: Mapping[str, Any], *, isolate: bool = True) -> tuple[str, dict[str, Any]]:
+    """Emit one compact container. Only old semantic snapshots may yield to the byte limit."""
     if not isinstance(payload, Mapping):
         raise WorkfileError("workfile_invalid_content", "稿件内容无效。")
     try:
         payload = with_file_features(payload)
-        value = {key: payload[key] for key in ("source", "target", "direction", "alignments", "choices")}
-        value["history"] = list(payload["history"])[-MAX_HISTORY:]
-        v8 = payload.get("translation_state") is not None
-        v7 = v8 or _needs_v7(payload)
-        v6 = v7 or _needs_v6(payload)
-        v5 = v6 or _needs_v5(payload)
-        if (not v5 and not payload.get("segments") and not payload.get("segment_choice_history")
-                and _v1v2_legacy_fits(value)):
-            written, content = _v1_v2_content(payload, value)
+        try:
+            records = [_order_record(r) for r in payload.get("segments") or ()]
+            entries = [_order_history_choice(c) for c in payload.get("segment_choice_history") or ()]
+        except (KeyError, TypeError) as exc:
+            raise _segment_invalid() from exc
+        progress = payload.get("progress")
+        if progress is None:
+            progress = {"current": None, "completed": []}
+        try:
+            ordered = {"current": progress["current"], "completed": list(progress["completed"])}
+        except (KeyError, TypeError) as exc:
+            raise WorkfileError("workfile_progress_invalid", _MSG_PROGRESS) from exc
+        snapshots = list(payload.get("semantic_history") or ())[-MAX_SEMANTIC_HISTORY:]
+        written = {
+            "format": WORKFILE_FORMAT_V8,
+            "source": payload["source"],
+            "target": payload["target"],
+            "direction": payload["direction"],
+            "alignments": payload["alignments"],
+            "choices": payload["choices"],
+            "history": list(payload["history"])[-MAX_HISTORY:],
+            "semantic_decisions": list(payload.get("semantic_decisions") or ()),
+            "semantic_texts": _semantic_texts_needed(payload),
+            "semantic_history": snapshots,
+            "segments": records,
+            "segment_choice_history": entries,
+            "progress": ordered,
+            "review_features": payload["review_features"],
+            "format_envelope": _order_format_envelope(payload.get("format_envelope")),
+            "paragraph_protection": _order_paragraph_protection(payload.get("paragraph_protection")),
+            "entity_profiles": _order_entity_profiles(payload.get("entity_profiles", [])),
+            "translation_state": payload.get("translation_state"),
+        }
+        while True:
+            content = json.dumps(written, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
             size = len(content.encode("utf-8"))
-            if size <= MAX_WORKFILE_BYTES:
-                validated, from_memory = _validate_written_workfile(written, content, size)
-                return content, _isolate_written_workfile(validated) if isolate and from_memory else validated
-        written, content, size = _v3_content(payload, value, v5=v5, v6=v6, v7=v7, v8=v8)
-        validated, from_memory = _validate_written_workfile(written, content, size)
+            if size > MAX_V3_BYTES and snapshots:
+                snapshots.pop(0)
+                continue
+            validated, from_memory = _validate_written_workfile(written, content, size)
+            if written["translation_state"] is not None:
+                break
+            # Migrate only validated legacy fields, including normalized offsets.
+            # Keep reads and writes of existing snapshots independent of the kernel.
+            from .document.edit_store import ownership_of
+            from .document.state import encode
+
+            written["translation_state"] = encode(ownership_of(validated), draft=False)
         return content, _isolate_written_workfile(validated) if isolate and from_memory else validated
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
         if isinstance(exc, WorkfileError):
@@ -1652,7 +1505,7 @@ def _encode_workfile(payload: Mapping[str, Any], *, isolate: bool = True) -> tup
 
 
 def serialize_workfile(payload: Mapping[str, Any]) -> str:
-    return _encode_workfile(payload, isolate=False)[0]
+    return _encode_v8_workfile(payload, isolate=False)[0]
 
 
 def semantic_payload_fits(payload: Mapping[str, Any]) -> bool:
@@ -1680,6 +1533,6 @@ def load_workfile(path: str | Path) -> dict[str, Any]:
 
 def save_workfile(path: str | Path, payload: Mapping[str, Any]) -> dict[str, Any]:
     """Atomically write the validated bytes and return a detached workfile matching disk reads."""
-    content, written = _encode_workfile(payload)
+    content, written = _encode_v8_workfile(payload)
     atomic_write_bytes(Path(path), content.encode("utf-8"))
     return written

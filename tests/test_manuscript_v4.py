@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from test_manuscript import assert_upgrade
 from wuwaterm_client import manuscript
 from wuwaterm_client import segment_records as sr
 from wuwaterm_client.segmentation import pair_segments
@@ -223,9 +224,10 @@ def test_v4_constants_and_top_level_key_order() -> None:
     assert tuple(decoded.keys()) == (
         "format", "source", "target", "direction", "alignments", "choices", "history",
         "semantic_decisions", "semantic_texts", "semantic_history",
-        "segments", "segment_choice_history", "progress",
+        "segments", "segment_choice_history", "progress", "review_features", "format_envelope",
+        "paragraph_protection", "entity_profiles", "translation_state",
     )
-    assert decoded["format"] == "wuwaterm-manuscript-v4"
+    assert decoded["format"] == manuscript.WORKFILE_FORMAT_V8
     assert tuple(decoded["history"][0]["report"]["findings"][0].keys()) == (
         "reason", "candidates_truncated", "candidates", "target_span", "source_span",
         "verdict", "rule_id", "id",
@@ -312,7 +314,7 @@ def test_v4_accepts_all_five_not_evaluated_reasons_in_document_and_segment_modes
     ]
     written = manuscript.serialize_workfile(_reversed_keys(payload))
     parsed = manuscript.parse_workfile(written)
-    assert parsed["format"] == manuscript.WORKFILE_FORMAT_V4
+    assert parsed["format"] == manuscript.WORKFILE_FORMAT_V8
     compact = json.loads(written)["segments"][0]["result"]["findings"]
     assert tuple(compact[0].keys()) == (
         "verdict", "source", "target", "candidates", "candidates_truncated", "reason"
@@ -390,7 +392,7 @@ def test_v4_128_caps_and_129_overflow_across_document_and_segment_parts() -> Non
                                          seg_findings_128, seg_choices_128)]
     written = manuscript.serialize_workfile(valid)
     parsed = manuscript.parse_workfile(written)
-    assert parsed["format"] == manuscript.WORKFILE_FORMAT_V4
+    assert parsed["format"] == manuscript.WORKFILE_FORMAT_V8
     assert len(parsed["choices"]) == 128
     assert len(parsed["history"][0]["report"]["findings"]) == 128
     assert len(parsed["history"][0]["resolutions"]) == 128
@@ -425,66 +427,6 @@ def test_v4_128_caps_and_129_overflow_across_document_and_segment_parts() -> Non
         "choice": "not_a_term", "candidate": None, "offered": [], "confirmed": False,
     })
     assert _err(json.dumps(over_seg_choices, ensure_ascii=False)) == "workfile_too_many_entries"
-
-
-def test_three_tier_lowest_format_writer_rule(tmp_path: Path) -> None:
-    source, target = _dense_source_and_target(35)
-    cand = _cand("椿", "Camellya")
-
-    # Tier 1: <= 32, no segments, no reason -> v1 pretty JSON
-    t1 = manuscript.empty_workfile()
-    t1.update(source="椿在今州。", target="Camellya is in Jinzhou.")
-    out_v1 = manuscript.serialize_workfile(t1)
-    assert out_v1.startswith('{\n  "format": "wuwaterm-manuscript-v1"')
-
-    # Tier 2: has segments, all counts <= 32, no reason -> v3 minified JSON
-    t2 = _v4_base(source, target)
-    t2["segments"] = [_segment_record(
-        0, source, target, (0, len(source)), (0, len(target)),
-        [{"verdict": "needs_review", "source": [0, 1], "target": None,
-          "candidates": [cand], "candidates_truncated": False}],
-    )]
-    out_v3 = manuscript.serialize_workfile(t2)
-    assert json.loads(out_v3)["format"] == manuscript.WORKFILE_FORMAT_V3
-
-    # Tier 3a: document mode without segments, 33 choices -> v4 minified JSON
-    t3_doc = manuscript.empty_workfile()
-    t3_doc.update(
-        source=source,
-        target=target,
-        choices=[_doc_choice(source, i * 5, i * 5 + 1) for i in range(33)],
-    )
-    out_v4_doc = manuscript.serialize_workfile(t3_doc)
-    assert json.loads(out_v4_doc)["format"] == manuscript.WORKFILE_FORMAT_V4
-
-    # Tier 3b: document mode without segments, 1 finding with reason -> v4 minified JSON
-    t3_reason = manuscript.empty_workfile()
-    t3_reason.update(
-        source=source,
-        target=target,
-        history=[{
-            "source": source, "target": target, "direction": "en", "alignments": None,
-            "report": _doc_report(source, target, [
-                _doc_finding(source, target, 0, 1, verdict="not_evaluated", candidates=[], reason="no_target_region")
-            ]),
-            "resolutions": [],
-        }],
-    )
-    out_v4_reason = manuscript.serialize_workfile(t3_reason)
-    assert json.loads(out_v4_reason)["format"] == manuscript.WORKFILE_FORMAT_V4
-
-    # Tier 3c: segment mode with 33 findings -> v4; roundtrip via save_workfile/load_workfile
-    t3_seg = _v4_base(source, target)
-    t3_seg["segments"] = [_segment_record(
-        0, source, target, (0, len(source)), (0, len(target)),
-        [{"verdict": "needs_review", "source": [i * 5, i * 5 + 1], "target": None,
-          "candidates": [cand], "candidates_truncated": False} for i in range(33)],
-    )]
-    path = tmp_path / "dense.json"
-    manuscript.save_workfile(path, t3_seg)
-    reloaded = manuscript.load_workfile(path)
-    assert reloaded["format"] == manuscript.WORKFILE_FORMAT_V4
-    assert len(reloaded["segments"][0]["result"]["findings"]) == 33
 
 
 def test_segment_records_runtime_supports_128_choices_and_preserves_reason() -> None:
@@ -528,7 +470,7 @@ def test_segment_records_runtime_supports_128_choices_and_preserves_reason() -> 
     for i in range(128):
         payload = sr.with_parts(payload, sr.choose(payload, 0, i * 5, i * 5 + 1, sr.OFFICIAL_PAIR, cand_id))
     assert len(payload["segments"][0]["choices"]) == 128
-    assert json.loads(manuscript.serialize_workfile(payload))["format"] == manuscript.WORKFILE_FORMAT_V4
+    assert json.loads(manuscript.serialize_workfile(payload))["format"] == manuscript.WORKFILE_FORMAT_V8
 
 
 def _groups(records, pairs, source, target, direction, *, basis):
@@ -703,7 +645,7 @@ def _fixture_bytes(root: Path, case: dict) -> str:
     return raw
 
 
-def test_web_v4_fixture_is_canonical_bytes_or_exact_error_code(v4_case) -> None:
+def test_web_v4_fixture_upgrades_or_returns_exact_error_code(v4_case) -> None:
     root = _v4_contract_root()
     if root is None:
         pytest.skip("set WUWATERM_WEB_ROOT to the pinned web/ directory containing contracts/manuscript-v4")
@@ -711,7 +653,7 @@ def test_web_v4_fixture_is_canonical_bytes_or_exact_error_code(v4_case) -> None:
     if v4_case["valid"]:
         document = manuscript.parse_workfile(raw)
         canonical = (root / v4_case["canonical"]).read_text(encoding="utf-8")
-        assert manuscript.serialize_workfile(document) == canonical, v4_case["note"]
+        assert_upgrade(document, json.loads(canonical))
     else:
         assert _err(raw) == v4_case["error"], v4_case["note"]
 
@@ -731,9 +673,6 @@ def test_web_v4_fixture_index_is_complete() -> None:
 
 
 def test_writer_counts_only_the_two_written_history_snapshots() -> None:
-    """SPEC "Writing": only the last two document reports are written, so only
-    they count when the writer picks the lowest format. A dense third-from-last
-    snapshot is dropped, never a reason to write v4."""
     source, target = _dense_source_and_target(41)
     dense = [*_dense_findings(source, target, 40), _doc_finding(
         source, target, 200, 201, verdict="not_evaluated", candidates=[], reason="ordinary_word")]
@@ -749,28 +688,15 @@ def test_writer_counts_only_the_two_written_history_snapshots() -> None:
     clean.update(source=source, target=target)
     clean["history"] = [snapshot([_doc_finding(source, target, 0, 1)])]
 
-    # The dropped snapshot is the dense one: v1 is still the lowest format.
     dropped = copy.deepcopy(clean)
     dropped["history"] = [snapshot(dense)] + copy.deepcopy(clean["history"]) * 2
     written = json.loads(manuscript.serialize_workfile(dropped))
-    assert written["format"] == manuscript.WORKFILE_FORMAT
     assert len(written["history"]) == 2
     assert '"reason"' not in manuscript.serialize_workfile(dropped)
 
-    # The same snapshot kept (it is one of the last two): v4.
     kept = copy.deepcopy(clean)
     kept["history"] = [copy.deepcopy(clean["history"][0]), snapshot(dense)]
-    assert json.loads(manuscript.serialize_workfile(kept))["format"] == manuscript.WORKFILE_FORMAT_V4
-
-    # With segment state the same rule lands on v3 instead of v1.
-    segmented = copy.deepcopy(clean)
-    segmented["segments"] = [_segment_record(
-        0, source, target, (0, len(source)), (0, len(target)),
-        [{"verdict": "needs_review", "source": [0, 1], "target": None,
-          "candidates": [_cand("椿", "Camellya")], "candidates_truncated": False}],
-    )]
-    segmented["history"] = [snapshot(dense)] + copy.deepcopy(clean["history"]) * 2
-    assert json.loads(manuscript.serialize_workfile(segmented))["format"] == manuscript.WORKFILE_FORMAT_V3
+    assert json.loads(manuscript.serialize_workfile(kept))["history"] == kept["history"]
 
 
 def _dense_findings(source: str, target: str, count: int) -> list[dict]:

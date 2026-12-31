@@ -57,13 +57,15 @@ def test_save_load_and_clear_round_trip(tmp_path: Path) -> None:
     raw = json.loads(path.read_text(encoding="utf-8"))
     assert raw["format"] == recovery.RECOVERY_FORMAT
     assert raw["source_path"] == "/tmp/example.json"
-    assert "wuwaterm-manuscript-v5" not in raw["workfile_json"]
+    assert json.loads(raw["workfile_json"])["format"] == manuscript.WORKFILE_FORMAT_V8
 
     loaded = recovery.load_recovery(path)
     assert loaded.status == "valid"
     assert loaded.source_path == "/tmp/example.json"
     assert loaded.saved_at is not None
-    assert loaded.payload == manuscript.parse_workfile(manuscript.serialize_workfile(payload))
+    assert loaded.payload == json.loads(raw["workfile_json"])
+    assert loaded.payload["translation_state"]["version"] == 3
+    assert loaded.payload["alignments"] == payload["alignments"]
 
     recovery.clear_recovery(path)
     recovery.clear_recovery(path)  # idempotent
@@ -473,7 +475,7 @@ def test_collection_stays_off_until_the_last_holder_leaves() -> None:
 def test_chunked_recovery_write_matches_plain_json_byte_for_byte(tmp_path: Path) -> None:
     """Chunked C-speed envelope encoding must match a single json.dumps across chunk boundaries."""
     path = tmp_path / "recovery" / "draft-chunked.json"
-    # Exceed _STRING_CHUNK (65536), _INT_LIST_CHUNK (4000), and _ITEM_LIST_CHUNK (1000).
+    # Exercise chunk boundaries inside the escaped workfile string.
     line_s = '第"段"：包含\\反斜杠与😀表情。'
     line_t = 'Para "x": backslash \\ and emoji 😀.'
     count = 1200
@@ -503,7 +505,8 @@ def test_chunked_recovery_write_matches_plain_json_byte_for_byte(tmp_path: Path)
     assert loaded.status == "valid"
     assert loaded.payload["source"] == payload["source"]
     assert loaded.payload["target"] == payload["target"]
-    assert loaded.translation_state == ts
+    assert "translation_state" not in parsed
+    assert loaded.payload["translation_state"] == ts
 
 
 def test_oversize_snapshot_keeps_last_readable_draft_until_an_edit_fits(tmp_path, monkeypatch, qapp):

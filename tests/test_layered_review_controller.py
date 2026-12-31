@@ -20,10 +20,11 @@ from test_document_controller import BASIS, CANDIDATE, TERM, FakeClient, StubHos
 from wuwaterm_client import document_controller as dc, structure
 from wuwaterm_client import segment_records as sr
 from wuwaterm_client import strings
+from wuwaterm_client.document.state import file_fields
 from wuwaterm_client.errors import ERROR_INVALID_REQUEST, ClientError
 from wuwaterm_client.segmentation import GAP_SEGMENTATION_VERSION
 from wuwaterm_client.manuscript import (
-    REVIEW_FEATURE_AMBIGUOUS_MENTION as AMB, WORKFILE_FORMAT_V5, empty_workfile, parse_workfile, serialize_workfile,
+    REVIEW_FEATURE_AMBIGUOUS_MENTION as AMB, WORKFILE_FORMAT_V8, empty_workfile, parse_workfile, serialize_workfile,
 )
 
 STRUCTURE = "structure-check-v1"
@@ -117,7 +118,12 @@ def test_structure_results_follow_the_text_and_never_reach_the_manuscript() -> N
         payload = {**empty_workfile(), **manuscript()}
         payload["target"] = "\n\n".join(f"Paragraph {chr(65 + i)} ".ljust(400, "x") for i in range(3))
         controller, client, host = make(client, payload)
-        before_bytes = serialize_workfile(controller.edits.payload)
+
+        def file_bytes():
+            fields = file_fields(controller.edits.ownership, draft=False)
+            return serialize_workfile({**controller.edits.payload, **fields})
+
+        before_bytes = file_bytes()
         before_payload = copy.deepcopy(controller.edits.payload)
         revision = controller.edits.document_revision
         assert controller.reviews.start_structure_check()
@@ -128,7 +134,7 @@ def test_structure_results_follow_the_text_and_never_reach_the_manuscript() -> N
         assert [v.flagged for v in views] == [True, True, True]
         # Nothing of it is in the manuscript, the undo history or the written bytes.
         assert controller.edits.payload == before_payload
-        assert serialize_workfile(controller.edits.payload) == before_bytes
+        assert file_bytes() == before_bytes
         assert not controller.edits.can_undo() and controller.edits.document_revision == revision
         # Editing the second paragraph drops its result at once; the others stay.
         source = controller.edits.payload["source"]
@@ -171,7 +177,7 @@ def test_a_document_check_asks_for_the_feature_and_sends_this_sessions_choice() 
         finding = controller.edits.payload["history"][-1]["report"]["findings"][0]
         assert finding["reason"] == "ambiguous_mention"
         # The file records the feature its results were made with.
-        assert json.loads(serialize_workfile(controller.edits.payload))["format"] == WORKFILE_FORMAT_V5
+        assert json.loads(serialize_workfile(controller.edits.payload))["review_features"] == [AMB]
 
         outcome = controller.edits.choose_document(finding, CANDIDATE)
         assert outcome.committed
@@ -229,7 +235,7 @@ def test_a_short_manuscript_with_32_choices_still_takes_an_ambiguous_choice() ->
         assert controller.edits.choose_document(finding, None).committed  # replaces it, still 33
         assert len(controller.edits.payload["choices"]) == 33
         written = json.loads(serialize_workfile(controller.edits.payload))
-        assert written["format"] == WORKFILE_FORMAT_V5 and len(written["choices"]) == 33
+        assert written["format"] == WORKFILE_FORMAT_V8 and len(written["choices"]) == 33
         controller.reviews.start_review()
         await settle(controller)
         assert client.review_calls[-1]["resolutions"] == [{"mention_id": finding["id"], "choice": "not_a_term"}]
@@ -321,7 +327,7 @@ def test_segment_checks_ask_for_the_feature_and_store_it_with_the_result() -> No
         assert [r["status"] for r in records] == ["done", "done", "done"]
         assert all(r["features"] == (AMB,) for r in records)
         written = json.loads(serialize_workfile(controller.edits.payload))
-        assert written["format"] == WORKFILE_FORMAT_V5 and written["review_features"] == [AMB]
+        assert written["format"] == WORKFILE_FORMAT_V8 and written["review_features"] == [AMB]
         assert all("features" not in r for r in written["segments"])
         # The same results under a session without the feature are checked again.
         views = sr.RecordViews()
@@ -347,7 +353,7 @@ def test_the_pairing_label_reaches_the_records() -> None:
     assert controller.edits.pairs_version == GAP_SEGMENTATION_VERSION
     assert [p.status for p in controller.edits.current_pairs()] == ["ready", "needs_manual_split", "ready"]
     assert {r["segmentation_version"] for r in records} == {"segmentation-v1-gaps"}
-    assert json.loads(serialize_workfile(controller.edits.payload))["format"] == WORKFILE_FORMAT_V5
+    assert json.loads(serialize_workfile(controller.edits.payload))["format"] == WORKFILE_FORMAT_V8
 
 
 def test_the_host_protocol_names_the_layer_one_render() -> None:

@@ -2,7 +2,7 @@
 
 These exercise ``workspace_io`` and ``recovery`` with the real structured
 adapter (the native text kernel, as CI has it): a structured import is saved
-as v6, reopened, and either restored exactly or refused without losing the
+as v8, reopened, and either restored exactly or refused without losing the
 bilingual manuscript.
 """
 
@@ -55,12 +55,12 @@ def _saved(tmp_path: Path) -> dict:
     return manuscript.load_workfile(path)
 
 
-def test_a_structured_import_is_saved_as_v6_and_restored_on_reopen(tmp_path: Path) -> None:
+def test_a_structured_import_is_saved_as_v8_and_restored_on_reopen(tmp_path: Path) -> None:
     payload = _payload()
     path = tmp_path / "draft.wuwaterm.json"
     save_manuscript_file(path, payload)
     written = json.loads(path.read_text(encoding="utf-8"))
-    assert written["format"] == manuscript.WORKFILE_FORMAT_V6
+    assert written["format"] == manuscript.WORKFILE_FORMAT_V8
     assert written["format_envelope"] == payload["format_envelope"]
     assert written["paragraph_protection"] == payload["paragraph_protection"]
 
@@ -126,12 +126,3 @@ def test_an_out_of_range_target_column_costs_only_the_skeleton() -> None:
     assert manuscript.valid_format_envelope(stored)
     restored, reason = restore_structured_envelope(stored)
     assert restored is None and reason is not None
-
-
-def test_a_manuscript_without_v6_fields_keeps_its_lower_format_and_bytes() -> None:
-    payload = manuscript.empty_workfile()
-    payload.update(source="今汐", target="Jinhsi", direction="zh")
-    plain = manuscript.serialize_workfile(payload)
-    with_empty = manuscript.serialize_workfile({**payload, "format_envelope": None, "paragraph_protection": []})
-    assert plain == with_empty
-    assert json.loads(plain)["format"] != manuscript.WORKFILE_FORMAT_V6

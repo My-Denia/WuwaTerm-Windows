@@ -9,9 +9,7 @@ to v3. Pure Python: no Qt, no HTTP.
 State. The manuscript payload carries the v3 parts ``segments``,
 ``segment_choice_history`` and ``progress`` in their file shapes: record
 ranges are whole-document scalar positions of the cores, and choice spans are
-relative to the record's source core. The three keys exist only while there
-are records or history entries (``with_parts``), so a v1/v2 draft stays
-byte-identical. Every function here treats these values as immutable. It
+relative to the record's source core. Every function here treats these values as immutable. It
 returns new lists and dicts and shares the records it did not change, so an
 undo snapshot can hold them by reference. The session's current basis
 (``None`` until a review-v2 response supplies one) and its failures are
@@ -92,7 +90,6 @@ TERM_PAIR_RULE = "review.term_pair"
 COVERAGE_RULES = ("review.term_pair", "review.sentence_meaning")
 OFFICIAL_PAIR = "official_pair"
 NOT_A_TERM = "not_a_term"
-_PART_KEYS = ("segments", "segment_choice_history", "progress")
 
 
 class Parts(NamedTuple):
@@ -130,17 +127,9 @@ def parts_of(payload: Mapping[str, Any]) -> Parts:
 
 
 def with_parts(payload: Mapping[str, Any], parts: Parts) -> dict:
-    """A shallow copy of ``payload`` that carries ``parts``. Without records and
-    history entries the three keys are removed, leaving a plain v1/v2 draft."""
-    value = dict(payload)
-    if parts.segments or parts.history:
-        # The lists themselves, so an unchanged part keeps its identity.
-        value.update(segments=parts.segments, segment_choice_history=parts.history,
-                     progress=parts.progress if parts.segments else _empty_progress())
-    else:
-        for key in _PART_KEYS:
-            value.pop(key, None)
-    return value
+    """Share unchanged records and clear the cursor when no segment remains."""
+    return {**payload, "segments": parts.segments, "segment_choice_history": parts.history,
+            "progress": parts.progress if parts.segments else _empty_progress()}
 
 
 # ---- content and request inputs (SPEC "Terms", "Segment request") ----

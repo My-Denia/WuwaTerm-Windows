@@ -35,12 +35,12 @@ from ..document_edits import (
     draft_of,
     merge_draft,
     narrow_splice,
-    normalize_semantic,
     restore_draft_into,
 )
 from ..manuscript import (
     MAX_SEGMENTS,
     MAX_V4_CHOICES,
+    WORKFILE_FORMAT_V8,
     WorkfileError,
     empty_workfile,
     language_direction_of,
@@ -68,6 +68,14 @@ from .state import decode
 class MemoryPair(SegmentPair):
     revision: object
     record: dict
+
+
+def _draft(value: dict[str, Any]) -> dict[str, Any]:
+    """Give new and historical drafts the same empty fields as undo snapshots."""
+    return {"semantic_decisions": [], "semantic_texts": [], "semantic_history": [],
+            "entity_profiles": [], "segments": [], "segment_choice_history": [],
+            "progress": {"current": None, "completed": []}, "format_envelope": None, "review_features": [],
+            **copy_payload(value), "format": WORKFILE_FORMAT_V8}
 
 
 def ownership_of(value: Mapping[str, Any]) -> Document:
@@ -131,7 +139,7 @@ class DocumentEditStore:
         self._on_direction_changed = on_direction_changed
         self.clock: Callable[[], float] = clock or (lambda: time.monotonic() * 1000.0)
 
-        self._payload: dict[str, Any] = empty_workfile()
+        self._payload = _draft(empty_workfile())
         self._review: tuple[Document, list[SegmentPair], list | None, str, list | None] | None = None
         self._memory: tuple[object, list[dict]] | None = None
         self.ownership: Document = ownership_of(self._payload)
@@ -170,11 +178,10 @@ class DocumentEditStore:
         # offsets into the live draft, history, or the dirty baseline.
         payload["alignments"] = None
         payload.pop("paragraph_protection", None)
-        if not payload.get("entity_profiles"):
-            payload.pop("entity_profiles", None)
-        self._payload = normalize_semantic(copy_payload(payload))
+        self._payload = _draft(payload)
         self.clear_history()
         self.saved_payload = None
+        self._opened_parts = None
         self.trusted_snapshots.clear()
         self._service_start = 0
         self.document_revision += 1
@@ -182,7 +189,16 @@ class DocumentEditStore:
         self._cached_core_hash.cache_clear()
         return saved and read is None
 
-    def mark_saved(self) -> None:
+    def unchanged_parts(self, cursor: int | None) -> sr.Parts | None:
+        if self._opened_parts and cursor == self._opened_cursor and not self.dirty:
+            return self._opened_parts
+        return None
+
+    def mark_saved(self, original: sr.Parts | None = None, cursor: int | None = None) -> None:
+        # The current review partition can invalidate an imported result.
+        # Keep the immutable file records for an unedited save only.
+        self._opened_parts = original if original and original != sr.parts_of(self.payload) else None
+        self._opened_cursor = cursor
         self.saved_payload = copy_payload(self.payload)
         self._saved_revision = self.ownership.revision
 
@@ -239,12 +255,7 @@ class DocumentEditStore:
 
     def put_parts(self, parts: sr.Parts) -> None:
         """Hold ``parts`` in the payload, in place; not an undo step of its own."""
-        value = sr.with_parts(self.payload, parts)
-        for key in PART_KEYS:
-            if key in value:
-                self.payload[key] = value[key]
-            else:
-                self.payload.pop(key, None)
+        self.payload.update(sr.with_parts(self.payload, parts))
 
     def long_now(self) -> bool:
         return self.ownership.info["segmented"]
@@ -514,7 +525,7 @@ class DocumentEditStore:
         return EditOutcome(True, cleared, changed, batches if edits else None)
 
     def _shift_reviews(self, before, batches, exempt) -> None:
-        parts = sr.parts_of(self.payload) if "segments" in self.payload else None
+        parts = sr.parts_of(self.payload) if self.payload.get("segments") else None
         for side, changes in batches.items():
             self._session.apply_edits(side, changes, exempt)
             if parts is not None:

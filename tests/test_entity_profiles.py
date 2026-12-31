@@ -1,7 +1,7 @@
 """Entity profiles (v7): the undo draft, recovery and the card editor.
 
 These import no native kernel and no view, so they run on any host; the
-document lifecycle and the compatible copy are in
+document lifecycle is in
 ``test_entity_profiles_workspace.py``. The Qt tests run offscreen and use only
 synthetic / public game terms and a ``tmp_path`` user state.
 """
@@ -40,7 +40,7 @@ def test_a_draft_carries_profiles_and_restoring_clears_them() -> None:
     assert undo["entity_profiles"] == [dict(PROFILE)]
     redo = {**payload}
     restore_draft_into(redo, {**draft, "entity_profiles": []})
-    assert "entity_profiles" not in redo
+    assert redo["entity_profiles"] == []
 
 
 def test_merge_draft_keeps_profiles_an_edit_does_not_touch() -> None:
@@ -62,9 +62,9 @@ def test_recovery_round_trips_entity_profiles(tmp_path: Path) -> None:
     assert state.status == "valid"
     assert state.payload is not None
     assert state.payload["entity_profiles"] == [dict(PROFILE), dict(OTHER)]
-    # The recovery envelope holds a v7 workfile.
+    # The recovery envelope holds a v8 workfile.
     envelope = json.loads(path.read_text(encoding="utf-8"))
-    assert json.loads(envelope["workfile_json"])["format"] == manuscript.WORKFILE_FORMAT_V7
+    assert json.loads(envelope["workfile_json"])["format"] == manuscript.WORKFILE_FORMAT_V8
 
 
 # ---- the dialog ---------------------------------------------------------------

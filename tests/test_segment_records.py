@@ -607,8 +607,8 @@ def test_leaving_long_mode_moves_every_choice_to_history() -> None:
     assert [(e["source_hash"], e["source_span"]["text"]) for e in normalized.history] == [
         (hashes[0], "甲术"), (hashes[1], "丙术")]
     saved = sr.with_parts(edited, normalized)
-    assert json.loads(manuscript.serialize_workfile(saved))["format"] == manuscript.WORKFILE_FORMAT_V3
-    assert "segments" not in sr.with_parts(saved, sr.Parts([], [], {"current": None, "completed": []}))
+    assert json.loads(manuscript.serialize_workfile(saved))["format"] == manuscript.WORKFILE_FORMAT_V8
+    assert sr.with_parts(saved, sr.Parts([], [], {"current": None, "completed": []}))["segments"] == []
 
 
 def test_more_than_512_history_entries_fail_with_the_code() -> None:
@@ -733,11 +733,12 @@ def test_showing_a_saved_result_changes_nothing_in_the_file() -> None:
     payload as it was, so reopening a manuscript never clears or rewrites a report."""
     payload, _ = _reviewed_term()
     before = manuscript.serialize_workfile(payload)
+    payload["translation_state"] = json.loads(before)["translation_state"]
     for basis in (None, B1, B2):
         groups = _term_groups(payload, basis)
         assert [g["count"] for g in groups] == [len(g["occurrences"]) for g in groups] == [1]
     assert manuscript.serialize_workfile(payload) == before
-    assert json.loads(before)["format"] == manuscript.WORKFILE_FORMAT_V3
+    assert json.loads(before)["format"] == manuscript.WORKFILE_FORMAT_V8
     assert statuses(payload) == ["done"] * len(pairs_of(payload))
     assert sr.parts_of(payload).segments[0]["result"] is not None
 
@@ -1007,10 +1008,11 @@ def test_parts_for_file_keeps_at_most_512_stateful_records_and_roundtrips() -> N
     assert [(r["index"], r["status"], len(r["choices"])) for r in sparse.segments] == [(0, "pending", 0), (1, "done", 1)]
     assert sparse.progress == {"current": 0, "completed": [1]}
     raw = manuscript.serialize_workfile(sr.with_parts(base, sparse))
-    reopened = sr.normalize(manuscript.parse_workfile(raw), pairs, check_limits=False)
+    saved = manuscript.parse_workfile(raw)
+    reopened = sr.normalize(saved, pairs, check_limits=False)
     assert reopened.progress == {"current": 3, "completed": [at]}
     assert reopened.segments[at]["status"] == "done" and len(reopened.segments[at]["choices"]) == 1
-    assert manuscript.serialize_workfile(sr.with_parts(base, sr.parts_for_file(reopened)[0])) == raw
+    assert manuscript.serialize_workfile(sr.with_parts(saved, sr.parts_for_file(reopened)[0])) == raw
 
     # Over 512 checked results: current (519) > choices (518) > finished (517) > others.
     all_done = [

@@ -1,6 +1,6 @@
 """Atomic local crash-recovery draft storage for the Windows desktop workbench.
 
-Saves and reloads an in-progress manuscript workfile in the existing v1-v7
+Saves and reloads an in-progress manuscript workfile in the v8
 JSON representation wrapped in a ``wuwaterm-recovery-v1`` envelope under
 ``%APPDATA%/WuwaTerm/recovery/`` (or an injected path).
 
@@ -12,9 +12,8 @@ folder, ``recovery-done/<draft>.done``, holding the SHA-256 of the dealt-with
 contents, so that no later run offers them.
 ``draft.json`` is the single draft of 0.26.0 and older.
 
-The workfile inside is in a format without translation state, so that an older
-version can still restore the texts. Beside it the envelope carries
-`translation_state` for clients that understand stable translation units.
+Older drafts stored translation state beside a v1–v7 workfile. Only
+those drafts need the outer field when restoring the document.
 """
 
 from __future__ import annotations
@@ -25,7 +24,7 @@ import json
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from concurrent import futures
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -45,8 +44,6 @@ _MAY_HOLD_NOTHING_BYTES = 4096
 # Chunk sizes keep each C json.dumps call below ~2 ms so the background writer
 # releases the GIL between chunks instead of stalling the UI thread.
 _STRING_CHUNK = 65536
-_INT_LIST_CHUNK = 4000
-_ITEM_LIST_CHUNK = 1000
 
 
 def _dump_compact(value: Any) -> str:
@@ -61,16 +58,6 @@ def _write_json_string(handle: Any, text: str) -> None:
     handle.write(b'"')
 
 
-def _write_json_list(handle: Any, items: Sequence[Any], chunk: int) -> None:
-    handle.write(b"[")
-    for i in range(0, len(items), chunk):
-        if i:
-            handle.write(b",")
-        handle.write(_dump_compact(items[i:i + chunk])[1:-1].encode("utf-8"))
-        time.sleep(0)
-    handle.write(b"]")
-
-
 def _write_envelope(handle: Any, envelope: Mapping[str, Any]) -> None:
     """Write ``envelope`` as compact UTF-8 JSON (identical to ``json.dumps``) in
     chunks, releasing the GIL between chunks."""
@@ -83,21 +70,6 @@ def _write_envelope(handle: Any, envelope: Mapping[str, Any]) -> None:
         handle.write((_dump_compact(key) + ":").encode("utf-8"))
         if key == "workfile_json" and isinstance(value, str) and len(value) > _STRING_CHUNK:
             _write_json_string(handle, value)
-        elif key == "translation_state" and isinstance(value, Mapping):
-            handle.write(b"{")
-            tfirst = True
-            for tkey, tval in value.items():
-                if not tfirst:
-                    handle.write(b",")
-                tfirst = False
-                handle.write((_dump_compact(tkey) + ":").encode("utf-8"))
-                if isinstance(tval, Sequence) and not isinstance(tval, (str, bytes, bytearray)):
-                    chunk = _INT_LIST_CHUNK if tkey in ("source", "target") else _ITEM_LIST_CHUNK
-                    if len(tval) > chunk:
-                        _write_json_list(handle, tval, chunk)
-                        continue
-                handle.write(_dump_compact(tval).encode("utf-8"))
-            handle.write(b"}")
         else:
             handle.write(_dump_compact(value).encode("utf-8"))
     handle.write(b"}\n")
@@ -345,11 +317,7 @@ def save_recovery(
     *,
     source_path: Path | str | None = None,
 ) -> None:
-    """Write the compatibility workfile and exact unit snapshot atomically."""
-    # The input has the same fields as a manual save. Keep the exact state
-    # outside the compatibility workfile so older editors can open the text.
-    payload = dict(payload)
-    translation_state = payload.pop("translation_state", None)
+    """Atomically save the workfile, including its local unit snapshot."""
     dropped_conflicts = 0
     try:
         workfile_json = manuscript.serialize_workfile(payload)
@@ -365,13 +333,10 @@ def save_recovery(
         "dropped_conflicting_choices": dropped_conflicts,
         "workfile_json": workfile_json,
     }
-    if translation_state is not None:
-        envelope["translation_state"] = translation_state
     path.parent.mkdir(parents=True, exist_ok=True)
     with atomic_writer(path) as handle:
         _write_envelope(handle, envelope)
-        # The inner workfile can fit while the per-occurrence history
-        # pushes the recovery file past the reader's limit.
+        # The envelope escapes the workfile JSON a second time.
         if handle.tell() > _MAX_ENVELOPE_BYTES:
             raise manuscript.WorkfileError("workfile_too_large", "自动保存的稿件超过大小上限。")
         handle.seek(0)

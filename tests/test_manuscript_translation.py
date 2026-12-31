@@ -1549,8 +1549,9 @@ def test_a_recovered_draft_translates_only_the_paragraph_whose_translation_was_d
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("legacy", [True, False])
 @pytest.mark.parametrize("readable", [True, False])
-def test_a_recovered_draft_knows_which_line_translates_which(qapp, tmp_path, readable) -> None:
+def test_a_recovered_draft_knows_which_line_translates_which(qapp, tmp_path, readable, legacy) -> None:
     async def scenario():
         _, view = await translated_view("甲段。\n乙段。\n丙段。\n")
         cursor = view.source_edit.textCursor()
@@ -1563,10 +1564,17 @@ def test_a_recovered_draft_knows_which_line_translates_which(qapp, tmp_path, rea
         view._recovery_path = path = tmp_path / "draft.json"
         view._save_recovery_snapshot()
         view._drafts.wait()
+        envelope = json.loads(path.read_text(encoding="utf-8"))
+        workfile = json.loads(envelope["workfile_json"])
+        assert workfile["format"] == "wuwaterm-manuscript-v8" and "translation_state" not in envelope
+        assert workfile["translation_state"]["version"] == 3
         if not readable:
-            envelope = json.loads(path.read_text(encoding="utf-8"))
-            envelope["translation_state"]["version"] = 0
-            path.write_text(json.dumps(envelope), encoding="utf-8")
+            workfile["translation_state"]["version"] = 0
+        if legacy:
+            envelope["translation_state"] = workfile.pop("translation_state")
+            workfile["format"] = "wuwaterm-manuscript-v7"
+        envelope["workfile_json"] = json.dumps(workfile)
+        path.write_text(json.dumps(envelope), encoding="utf-8")
         view._restore_recovery_draft(load_recovery(path))
         restored = plan(view._controller.edits.ownership)
         assert (strings.MANUSCRIPT_STATE_UNREADABLE in view.status_label.text()) is not readable

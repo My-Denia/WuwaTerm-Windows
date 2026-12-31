@@ -10,8 +10,10 @@ def encode(doc: Document, *, draft: bool = True) -> dict:
 
 def file_fields(doc: Document, *, draft: bool) -> dict:
     """All persisted pairing fields come from the same immutable revision."""
-    return {"translation_state": encode(doc, draft=draft), "alignments": doc.query("legacy"),
-            "paragraph_protection": doc.protection(listed=True)}
+    # State v3 covers every linked unit. Only restored, unpaired paragraphs
+    # can carry confirmations outside those units.
+    return {"translation_state": encode(doc, draft=draft), "alignments": None,
+            "paragraph_protection": doc.protection(listed=True) if doc.restored_protection else []}
 
 
 def decode(state, source: str, target: str, entries=None) -> Document | None:

@@ -309,25 +309,13 @@ def test_v2_roundtrip_key_order_and_unreferenced_texts_dropped(fixtures, tmp_pat
     payload, _ = _v2_payload(fixtures)
     content = manuscript.serialize_workfile(payload)
     data = json.loads(content)
-    assert list(data) == ["format", "source", "target", "direction", "alignments", "choices", "history",
-                          "semantic_decisions", "semantic_texts", "semantic_history"]
-    assert data["format"] == manuscript.WORKFILE_FORMAT_V2
+    assert data["format"] == manuscript.WORKFILE_FORMAT_V8
     assert data["semantic_texts"] == [{"revision": _sha("旧原文"), "text": "旧原文"}]
     path = tmp_path / "draft.json"
     manuscript.save_workfile(path, payload)
     loaded = manuscript.load_workfile(path)
     assert loaded["semantic_decisions"] == payload["semantic_decisions"]
     assert loaded["semantic_history"] == payload["semantic_history"]
-
-
-def test_without_semantic_data_the_file_is_exactly_v1(fixtures) -> None:
-    payload, _ = _v2_payload(fixtures)
-    plain = {k: v for k, v in payload.items() if not k.startswith("semantic_")}
-    v1 = manuscript.serialize_workfile(plain)
-    empty = {**plain, "semantic_decisions": [], "semantic_texts": [], "semantic_history": []}
-    assert manuscript.serialize_workfile(empty) == v1
-    assert json.loads(v1)["format"] == manuscript.WORKFILE_FORMAT
-    assert manuscript.parse_workfile(v1) == plain
 
 
 def test_invalid_v2_content_is_rejected(fixtures) -> None:
@@ -377,7 +365,7 @@ def test_a_damaged_old_text_is_kept_as_structure_and_not_trusted(fixtures) -> No
     assert verified_texts(loaded["semantic_texts"]) == {}
 
 
-def test_oversized_files_drop_oldest_history_and_never_a_decision(fixtures) -> None:
+def test_exceeding_one_mib_retains_both_reports_and_decisions(fixtures) -> None:
     payload, _ = _v2_payload(fixtures)
     request, report = _pair(fixtures, "max")
     filler = "填" * 150_000
@@ -386,10 +374,8 @@ def test_oversized_files_drop_oldest_history_and_never_a_decision(fixtures) -> N
                          "target_start": 0, "target_end": len(request["target"]), "report": report}]}
     payload["semantic_history"] = [big, copy.deepcopy(big)]
     written = json.loads(manuscript.serialize_workfile(payload))
-    assert len(written["semantic_history"]) == 1
+    assert written["semantic_history"] == payload["semantic_history"]
     assert written["semantic_decisions"] == payload["semantic_decisions"]
-    # Over 1 MiB the writer falls back to v3 (manuscript v3 SPEC "Which
-    # format"), so only a file over the 44 MiB v3 cap still fails.
     payload["source"] = payload["target"] = "长" * 8_000_000
     payload["semantic_history"] = []
     with pytest.raises(manuscript.WorkfileError) as raised:
