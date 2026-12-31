@@ -64,7 +64,7 @@ def test_translate_view_constructs(qapp) -> None:
 
 def test_terms_view_constructs(qapp) -> None:
     view = TermsView(_dummy_client())
-    assert view.table.columnCount() == 5
+    assert view.table.model().columnCount() == 5
 
 
 def test_status_view_constructs(qapp) -> None:

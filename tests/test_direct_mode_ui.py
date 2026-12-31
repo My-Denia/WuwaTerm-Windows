@@ -19,7 +19,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtWidgets import QApplication, QDialog, QLineEdit  # noqa: E402
 
 from wuwaterm_client import credentials, managed_client, strings  # noqa: E402
-from wuwaterm_client.api import ApiClient, MetaResult  # noqa: E402
+from wuwaterm_client.api import ApiClient, MetaResult, TermMatch, TermsResult  # noqa: E402
 from wuwaterm_client.config import (  # noqa: E402
     MODE_DIRECT,
     MODE_REMOTE,
@@ -406,7 +406,16 @@ def test_hot_switch_between_direct_and_remote_closes_old_client_and_clears_all_f
             tasks = [_PendingTask() for _ in range(3)]
             window.translate_view._task, window.terms_view._task, window.status_view._task = tasks
             window.translate_view.result_edit.setPlainText("Remote Answer")
-            window.terms_view.table.setRowCount(2)
+            window.terms_view._render_result(
+                TermsResult(
+                    "今汐",
+                    (
+                        TermMatch("今汐", "Jinhsi", "resonator", 1.0, "exact"),
+                        TermMatch("今州", "Jinzhou", "location", 0.8, "fuzzy"),
+                    ),
+                    "req-remote",
+                )
+            )
             window.status_view._show_meta(
                 MetaResult(
                     service_version="0.22.0",
@@ -438,7 +447,7 @@ def test_hot_switch_between_direct_and_remote_closes_old_client_and_clears_all_f
             assert window.manuscript_view._api_client is new_local
             assert window.manuscript_view.knowledge_panel._api_client is new_local
             assert window.translate_view.result_edit.toPlainText() == ""
-            assert window.terms_view.table.rowCount() == 0
+            assert window.terms_view.table.model().rowCount() == 0
             assert window.status_view.service_version_value.text() == strings.STATUS_UNKNOWN_VALUE
             assert window._meta is None
             assert window.mode_switch_button.text() == strings.WORKBENCH_MODE_DIRECT

@@ -126,7 +126,8 @@ def test_term_selection_filter_copy_and_translation_bridge(qapp):
     assert (view.detail_zh.text(), view.detail_en.text(), view.detail_score.text()) == ("漂泊者", "Rover", "1.00")
     index = view.category_filter.findData("location")
     view.category_filter.setCurrentIndex(index)
-    assert view.table.isRowHidden(0) and not view.table.isRowHidden(1)
+    model = view.table.model()
+    assert model.rowCount() == 1 and model.index(0, 1).data() == "Jinzhou"
     assert view.detail_en.text() == "Jinzhou" and view.detail_score.text() == "0.75"
     view.copy_zh_button.click()
     assert qapp.clipboard().text() == "今州"
@@ -146,7 +147,7 @@ def test_repeated_lookup_refreshes_selected_details_and_copies(qapp):
     view = TermsView(ApiClient("https://test.invalid", token_provider=lambda: "example"))
     for zh, en, category in (("漂泊者", "Rover", "resonator"), ("今州", "Jinzhou", "location")):
         view._render_result(TermsResult(en, (TermMatch(zh, en, category, 100.0, "exact"),), en))
-        assert view.table.item(0, 1).text() == en
+        assert view.table.model().index(0, 1).data() == en
         assert view.detail_en.text() == en and view.detail_zh.text() == zh
         view.copy_en_button.click()
         assert qapp.clipboard().text() == en
