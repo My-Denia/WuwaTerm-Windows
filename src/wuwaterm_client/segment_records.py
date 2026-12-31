@@ -92,53 +92,6 @@ def pair_core(pair):
     return ((pair.source.core_start, pair.source.core_end), (pair.target.core_start, pair.target.core_end))
 
 
-class WindowRecords(Sequence):
-    """Share evidence during typing. Read absolute coordinates from the live window."""
-
-    def __init__(self, rows, windows, changed):
-        self.rows, self.windows, self.changed = rows, windows, changed
-
-    def prior(self):
-        """A coalesced keystroke just split a window. The old native table is gone.
-        Unchanged rows retain the displacement at the previous edited boundary.
-        """
-        ds = dt = 0
-        for i, row in enumerate(self.rows):
-            if i in self.changed:
-                changed = self.changed[i]
-                ds = changed["source_end"] - row["source_end"]
-                dt = changed["target_end"] - row["target_end"]
-                yield changed
-            elif ds or dt:
-                yield {**row, "source_start": row["source_start"] + ds, "source_end": row["source_end"] + ds,
-                       "target_start": row["target_start"] + dt, "target_end": row["target_end"] + dt}
-            else:
-                yield row
-
-    def __len__(self):
-        return len(self.rows)
-
-    def __getitem__(self, i):
-        if isinstance(i, slice):
-            return [self[j] for j in range(*i.indices(len(self)))]
-        if i < 0:
-            i += len(self)
-        if i in self.changed:
-            return self.changed[i]
-        row = self.rows[i]
-        core = pair_core(self.windows[i])
-        if _cores(row) == core:
-            return row
-        (a, b), (x, y) = core
-        return {**row, "source_start": a, "source_end": b, "target_start": x, "target_end": y}
-
-    def __eq__(self, other):
-        return self is other or list(self) == other
-
-    def copy(self):
-        return list(self)
-
-
 class Windows(Sequence):
     """Index the native review table without materializing every pair on a read."""
 
@@ -153,49 +106,77 @@ class Windows(Sequence):
             self.version, self.total = page["version"], page["total"]
             self.explicit = page["windows"] is not None
         self.pages = {}
+        self.hashes = {}
         self.identities = {}
         self._positions = None
 
     def __len__(self):
         return self.total
 
+    def _read(self, start, stop):
+        if start >= stop or all(i in self.pages for i in range(start, stop)):
+            return
+        page = self.doc.native.review_slice(start, stop)
+        for i, status, cut, source, target in page["pairs"]:
+            pair = SegmentPair(i, status, cut, Region(*source), Region(*target))
+            links = page["windows"]
+            self.pages.setdefault(i, (pair, links[i - start] if links is not None else None))
+
+    def __iter__(self):
+        return iter(self[:])
+
     def __getitem__(self, index):
         if isinstance(index, slice):
-            return [self[i] for i in range(*index.indices(self.total))]
+            indices = range(*index.indices(self.total))
+            if indices:
+                self._read(min(indices[0], indices[-1]), max(indices[0], indices[-1]) + 1)
+            return [self.pages[i][0] for i in indices]
         if index < 0:
             index += self.total
         if not 0 <= index < self.total:
             raise IndexError(index)
         if index not in self.pages:
-            page = self.doc.native.review_slice(index, index + 1)
-            i, status, cut, source, target = page["pairs"][0]
-            pair = SegmentPair(i, status, cut, Region(*source), Region(*target))
-            self.pages[i] = pair, page["windows"][0] if page["windows"] is not None else None
+            start = index // 32 * 32
+            self._read(start, min(start + 32, self.total))
         return self.pages[index][0]
+
+    def fingerprints(self, index):
+        if index not in self.hashes:
+            start = index // 32 * 32
+            self.hashes.update(enumerate(self.doc.native.review_hashes(start, min(start + 32, self.total)), start))
+        return self.hashes[index]
 
     def links(self, index):
         self[index]
         return self.pages[index][1]
 
     def keys(self):
-        ready = [p for p in self if p.status == STATUS_READY]
-        keys = self.doc.native.review_keys_for_ranges([pair_core(p) for p in ready])
-        self.identities = {p.index: key for p, key in zip(ready, keys, strict=True)}
+        if self._positions is None:
+            keys = self.doc.native.review_keys()
+            self.identities = {p.index: keys[p.index] for p in self if p.status == STATUS_READY}
+            self._positions = {key: i for i, key in self.identities.items() if key is not None}
         return self.identities
 
     def positions(self):
-        if self._positions is None:
-            keys = self.doc.native.review_keys()
-            self._positions = {key: i for i, key in enumerate(keys) if key is not None}
-            self.identities = {i: key for key, i in self._positions.items()}
+        self.keys()
         return self._positions
+
+    def project(self, records):
+        """Attach current ranges when the caller requests a whole report or file."""
+        projected = []
+        for row, pair in zip(records, self, strict=True):
+            (a, b), (c, d) = core = pair_core(pair)
+            if _cores(row) != core:
+                row = dict(row, source_start=a, source_end=b, target_start=c, target_end=d)
+            projected.append(row)
+        return projected
 
 
 def request_links(payload, record):
     (a, b), (c, d) = _cores(record)
     source, target = payload["source"], payload["target"]
     windows = payload.get("review_windows")
-    if windows is None:
+    if not isinstance(windows, Windows):
         listed = payload.get("alignments")
         if not listed or (a == c == 0 and b == len(source) and d == len(target)):
             return listed
@@ -428,20 +409,19 @@ def _set_choice(parts: Parts, index: int, place: tuple[int, int], new: dict | No
 
 def content_current(record: Mapping, payload: Mapping[str, Any]) -> bool:
     """Whether a result describes the current text and direction at its cores."""
-    if "review_windows" in payload:
-        return record["direction"] == payload["direction"]
     source, target = payload["source"], payload["target"]
     (a, b), (c, d) = _cores(record)
-    return (record["direction"] == payload["direction"]
-            and 0 <= a <= b <= len(source) and 0 <= c <= d <= len(target)
-            and content_hash(source[a:b]) == record["source_hash"]
-            and content_hash(target[c:d]) == record["target_hash"])
-
-
-def reuse_candidate(record: Mapping, payload: Mapping[str, Any]) -> bool:
-    """Rule items 1 to 3 (step 3), recomputed from the current text."""
-    return (record["status"] == "done" and content_current(record, payload)
-            and alignment_input(request_links(payload, record)) == record["alignment_input"])
+    if record["direction"] != payload["direction"] or not (0 <= a <= b <= len(source) and 0 <= c <= d <= len(target)):
+        return False
+    windows = payload.get("review_windows")
+    if isinstance(windows, Windows) and (source, target) == (windows.doc.source, windows.doc.target):
+        i = record["index"]
+        if not 0 <= i < len(windows) or pair_core(windows[i]) != ((a, b), (c, d)):
+            return False
+        hashes = windows.fingerprints(i)
+    else:
+        hashes = content_hash(source[a:b]), content_hash(target[c:d])
+    return tuple(hashes) == (record["source_hash"], record["target_hash"])
 
 
 @dataclass(frozen=True)
@@ -464,25 +444,13 @@ def record_view(record: Mapping, payload: Mapping[str, Any], basis: Mapping | No
         return RecordView("pending", False)
     content = content_current(record, payload)
     if (record["status"] != "done" or not content
-            or ("review_windows" not in payload and alignment_input(request_links(payload, record)) != record["alignment_input"])):
+            or alignment_input(request_links(payload, record)) != record["alignment_input"]):
         return RecordView("stale", content)
     if features is not None and features_of(record, payload) != review_feature_set(features):
         return RecordView("stale", content)
     if basis is None or features is None:
         return RecordView("saved", content)
     return RecordView("current" if same_basis(record["basis"], basis) else "stale", content)
-
-
-def is_current(record: Mapping, payload: Mapping[str, Any], basis: Mapping | None,
-               features: Sequence[str] | None = ()) -> bool:
-    """The whole reuse rule (step 5); never while the session has no basis."""
-    return record_view(record, payload, basis, features).state == "current"
-
-
-def needs_check(record: Mapping, payload: Mapping[str, Any], basis: Mapping | None,
-                features: Sequence[str] | None = ()) -> bool:
-    """Without a basis yet: not a reuse candidate. With one: not current."""
-    return record_view(record, payload, basis, features).needs_check
 
 
 @dataclass(frozen=True)
@@ -498,7 +466,7 @@ def term_plan(payload: Mapping[str, Any], pairs: Sequence, basis: Mapping | None
     """Plan sendable term checks and the single first live-basis probe."""
     parts = parts_of(payload)
     if len(parts.segments) != len(pairs) or any(
-            _cores(r) != ((p.source.core_start, p.source.core_end), (p.target.core_start, p.target.core_end))
+            _cores(r) != pair_core(p)
             for r, p in zip(parts.segments, pairs, strict=True)):
         raise ValueError("normalize the parts to the current pairing first")
     source, target = payload["source"], payload["target"]
@@ -511,18 +479,6 @@ def term_plan(payload: Mapping[str, Any], pairs: Sequence, basis: Mapping | None
                  else current if current in ready else ready[0])
     order = due if probe is None else (probe, *(i for i in due if i != probe))
     return TermPlan(due, probe, order)
-
-
-def next_index(payload: Mapping[str, Any], pairs: Sequence, basis: Mapping | None,
-               skip: Collection[int] = (), features: Sequence[str] | None = ()) -> int | None:
-    """The next segment to check among the sendable pairs not in ``skip``.
-
-    With a basis: the first segment that needs a check. Without one (step 4,
-    the probe): the segment at ``progress.current`` if it needs a check, else
-    the first that does, else ``progress.current`` or the first sendable
-    segment, because the probe must still supply the basis."""
-    plan = term_plan(payload, pairs, basis, skip, features=features)
-    return plan.order[0] if plan.order else None
 
 
 def pair_cores(pair: Any, source: str, target: str) -> tuple[str, str]:
@@ -617,7 +573,7 @@ def plan_request(payload: Mapping[str, Any], index: int, basis: Mapping | None, 
     (a, b), (c, d) = _cores(record)
     source_core, target_core = payload["source"][a:b], payload["target"][c:d]
     items = request_links(payload, record)
-    source_hash = record["source_hash"] if "review_windows" in payload else content_hash(source_core)
+    source_hash = content_hash(source_core)
     carry = (allow_resolutions and basis is not None and record["status"] != "pending"
              and record["source_hash"] == source_hash and record["direction"] == payload["direction"]
              and same_basis(record["basis"], basis))
@@ -676,7 +632,7 @@ def apply_response(payload: Mapping[str, Any], request: Request, report: Mapping
     if request.index >= len(segments) or not _matches(segments[request.index], payload, request):
         return Applied(parts, current, "discarded")
     record = segments[request.index]
-    if is_current(record, payload, current, request.features):
+    if record_view(record, payload, current, request.features).state == "current":
         return Applied(parts, current, "current")
     result = compact_result(report, request.source, request.target)
     if result is None:
@@ -765,9 +721,8 @@ def _check_history(history: list, check_limits: bool) -> None:
 def without_records(payload: Mapping[str, Any], *, check_limits: bool = True) -> Parts:
     """Leave long mode, or save without records by the user's choice: every choice
     moves to the history with its record's source core hash."""
-    parts, source = parts_of(payload), payload["source"]
-    moved = [_history_entry(choice, content_hash(source[r["source_start"]:r["source_end"]]))
-             for r in parts.segments for choice in r["choices"]]
+    parts = parts_of(payload)
+    moved = [_history_entry(c, r["source_hash"]) for r in parts.segments for c in r["choices"]]
     history = [*parts.history, *moved] if moved else parts.history
     _check_history(history, check_limits)
     if not parts.segments and parts.progress == _empty_progress():
@@ -791,43 +746,23 @@ def rebuild(payload, pairs, basis=None, *, check_limits=True, version=SEGMENTATI
         raise manuscript._too_many()
     parts = parts_of(payload)
     old = parts.segments
-    if batches and isinstance(old, WindowRecords):
-        old = list(old.prior())
-    if not old and not pairs:
-        return without_records(payload, check_limits=check_limits)
-    if batches:
-        moved, shifted = [], []
-        for record in old:
-            for side, changes in batches.items():
-                start, end = side + "_start", side + "_end"
-                a, b, hit = move_span((record[start], record[end]), changes)
-                if hit:
-                    choices = moved_choices(record, changes, a, moved) if side == "source" else record["choices"]
-                    record = _pending(record, choices, target_only=side == "target")
-                if (a, b) != (record[start], record[end]):
-                    record = {**record, start: a, end: b}
-            shifted.append(record)
-        old = shifted
-        parts = Parts(old, [*parts.history, *moved], parts.progress)
     if not pairs:
-        return without_records(with_parts(payload, parts), check_limits=check_limits)
+        return without_records(payload, check_limits=check_limits)
     if not isinstance(pairs, Windows):
         pairs = Windows(Document.reopen(source, target, payload.get("alignments")))
     cores = [pair_core(p) for p in pairs]
     hashes = pairs.doc.native.review_hashes(0, len(pairs))
+    pairs.hashes.update(enumerate(hashes))
     if not old:
         return Parts([new_record(i, core, hashes[i], version) for i, core in enumerate(cores)],
                      parts.history, _empty_progress())
-    if reopening:
-        progress = pairs.doc.query("review_map", old=[_cores(r)[0] for r in old], new=[c[0] for c in cores],
-                                   saved=([r["source_hash"] for r in old], [h for h, _ in hashes]), **parts.progress)
-        match = progress.pop("owner")
-    else:
-        previous = {_cores(r)[0]: i for i, r in enumerate(old)}
-        match = [previous.get(c[0]) for c in cores]
-        remap = {i: j for j, i in enumerate(match) if i is not None}
-        progress = {"current": remap.get(parts.progress["current"]),
-                    "completed": [remap[i] for i in parts.progress["completed"] if i in remap]}
+    # Only a file may recover by fingerprint. When a partition changes, let
+    # the kernel follow source occurrences through the actual transaction.
+    edits = (batches or {}).get("source", [])
+    saved = ([r["source_hash"] for r in old], [h for h, _ in hashes]) if reopening else None
+    progress = pairs.doc.query("review_map", old=[_cores(r)[0] for r in old], new=[c[0] for c in cores],
+                               saved=saved, edits=edits, **parts.progress)
+    match = progress.pop("owner")
 
     pool: list[tuple[Mapping, dict]] = []   # (record it was in, choice), placed by absolute position below
     records: list[dict] = []
@@ -846,28 +781,21 @@ def rebuild(payload, pairs, basis=None, *, check_limits=True, version=SEGMENTATI
             else:
                 pool.append((record, choice))
                 lost_confirmed = lost_confirmed or choice["confirmed"]
-        status = record["status"]
-        same_content = status != "pending" and (record["source_hash"], record["target_hash"]) == now
-        if not same_content or pairs[j].status != STATUS_READY or record["direction"] != direction:
-            prior = record.get(PRIOR)
-            # A new direction or source core ends what a pending record remembers (it is pending, unconfirmed).
-            gone = prior is not None and (prior.direction != direction or prior.source_hash != now[0])
-            if status != "pending" or len(choices) != len(record["choices"]) or gone:
-                only_target = (status != "pending" and record["direction"] == direction
-                               and record["source_hash"] == now[0] and record["target_hash"] != now[1])
-                record = _pending(record, choices, target_only=only_target)
-        else:
-            if status == "done" and (lost_confirmed or (basis is not None and not same_basis(record["basis"], basis))
-                                     or alignment_input(request_rows(pairs.links(j), source[a:b], target[c:d]))
-                                     != record["alignment_input"]):
-                status = "stale"
-            if status != record["status"] or len(choices) != len(record["choices"]):
-                record = {**record, "status": status, "choices": choices}
-        updates = {"index": j, "segmentation_version": version, "source_start": a, "source_end": b,
-                   "target_start": c, "target_end": d, "source_hash": now[0], "target_hash": now[1]}
-        if any(record[key] != value for key, value in updates.items()):
-            record = {**record, **updates}
-        records.append(record)
+        prior = record.get(PRIOR)
+        same_source = record["source_hash"] == now[0]
+        same_direction = (prior.direction if prior else record["direction"]) == direction
+        if not (same_source and same_direction and record["target_hash"] == now[1] and pairs[j].status == STATUS_READY):
+            only_target = same_source and same_direction and (prior or record["target_hash"] != now[1])
+            record = _pending(record, choices, target_only=bool(only_target))
+        elif record["status"] == "done" and (
+                lost_confirmed or (basis is not None and not same_basis(record["basis"], basis))
+                or alignment_input(request_rows(pairs.links(j), source[a:b], target[c:d])) != record["alignment_input"]):
+            record = dict(record, status="stale", choices=choices)
+        elif len(choices) != len(record["choices"]):
+            record = dict(record, choices=choices)
+        ready = dict(record, index=j, segmentation_version=version, source_start=a, source_end=b,
+                     target_start=c, target_end=d, source_hash=now[0], target_hash=now[1])
+        records.append(old[i] if old[i] == ready else ready)
 
     # Choices of records no pair took join those that no longer read the same where they were.
     taken = {i for i in match if i is not None}
@@ -877,10 +805,11 @@ def rebuild(payload, pairs, basis=None, *, check_limits=True, version=SEGMENTATI
         starts = [core[0][0] for core in cores]
         for record, choice in pool:
             span = choice["source_span"]
-            begin, end = record["source_start"] + span["start"], record["source_start"] + span["end"]
+            base = record["source_start"]
+            begin, end, hit = move_span((base + span["start"], base + span["end"]), edits)
             j = bisect.bisect_right(starts, begin) - 1
             placed = False
-            if j >= 0 and cores[j][0][0] <= begin and end <= cores[j][0][1] and source[begin:end] == span["text"]:
+            if not hit and j >= 0 and cores[j][0][0] <= begin and end <= cores[j][0][1] and source[begin:end] == span["text"]:
                 into = records[j]
                 place = (begin - cores[j][0][0], end - cores[j][0][0])
                 if len(into["choices"]) < MAX_V4_CHOICES and all(_place(c) != place for c in into["choices"]):
@@ -889,42 +818,31 @@ def rebuild(payload, pairs, basis=None, *, check_limits=True, version=SEGMENTATI
                     records[j] = {**into, "choices": [*into["choices"], relocated]}
                     placed = True
             if not placed:
-                moved.append(_history_entry(choice, content_hash(
-                    source[record["source_start"]:record["source_end"]])))
+                moved.append(_history_entry(choice, record["source_hash"]))
     history = [*parts.history, *moved] if moved else parts.history
     _check_history(history, check_limits)
     progress["completed"] = [i for i in progress["completed"] if records[i]["status"] != "pending"]
-    return Parts(_shared(old, records), history, parts.progress if progress == parts.progress else progress)
-
-
-def _shared(old: list, records: list) -> list:
-    if len(old) == len(records) and all(a is b for a, b in zip(old, records, strict=True)):
-        return old
-    return records
+    return Parts(records, history, progress)
 
 
 def update_windows(parts, windows, review, batches):
     """Refresh only dirty evidence. Unchanged absolute positions come from the native table."""
     changed = review["changed_windows"]
-    rows = parts.segments
-    base = rows.rows if isinstance(rows, WindowRecords) else rows
-    records = rows.changed.copy() if isinstance(rows, WindowRecords) else {}
-    moved = []
+    if not changed:
+        return parts
+    records, moved = list(parts.segments), []
     for i in changed:
-        pair = windows[i]
+        pair, = windows[i:i + 1]
         hashes, = windows.doc.native.review_hashes(i, i + 1)
-        row = records.get(i, base[i])
+        windows.hashes[i] = hashes
+        row = records[i]
         fresh = new_record(i, pair_core(pair), hashes, windows.version)
-        # One ordinary splice cannot move the start of its own window.
-        # The previous immutable row may predate an edit in an earlier window.
-        if isinstance(rows, WindowRecords) and i not in records and row["source_start"] != fresh["source_start"]:
-            row = {**row, "source_start": fresh["source_start"]}
         choices = moved_choices(row, batches.get("source"), fresh["source_start"], moved)
-        records[i] = _pending(row, choices, target_only=hashes[0] == row["source_hash"] and not batches.get("source"),
+        target_only = not batches.get("source") and hashes[0] == row["source_hash"]
+        records[i] = _pending(row, choices, target_only=target_only,
                               **{k: v for k, v in fresh.items() if k.startswith(("source_", "target_"))})
     completed = [i for i in parts.progress["completed"] if i not in changed]
-    return Parts(WindowRecords(base, windows, records), parts.history + moved if moved else parts.history,
-                 {**parts.progress, "completed": completed})
+    return Parts(records, parts.history + moved if moved else parts.history, {**parts.progress, "completed": completed})
 
 
 # ---- history and progress (SPEC "Runtime" step 8, "Progress") ----
@@ -939,7 +857,7 @@ def restorable(payload: Mapping[str, Any], index: int | None = None) -> list[tup
     by_hash: dict[str, list[int]] = {}
     for i in range(len(parts.segments)) if index is None else (index,):
         record = parts.segments[i]
-        by_hash.setdefault(content_hash(source[record["source_start"]:record["source_end"]]), []).append(i)
+        by_hash.setdefault(record["source_hash"], []).append(i)
     out = []
     for position, entry in enumerate(parts.history):
         span = entry["source_span"]
@@ -1277,4 +1195,4 @@ def adopt_file_features(payload: Mapping[str, Any], features: Sequence[str]) -> 
     segments = [{k: v for k, v in record.items() if k != "features"}
                 if "features" in record and review_feature_set(record["features"]) == file_features else record
                 for record in parts.segments]
-    return parts._replace(segments=_shared(parts.segments, segments)), file_features
+    return parts._replace(segments=segments), file_features

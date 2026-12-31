@@ -186,6 +186,9 @@ def test_stale_rule_protected_segment_and_structured_guard_never_push_undo() -> 
     assert res_prot.applied == 0 and not out_prot.committed and not ctrl.edits.can_undo()
 
     ctrl = _controller(src, tgt, "zh")
+    # A rejected preview must not consume the previous native redo branch.
+    ctrl.edits.edit_text("target", tgt + "!")
+    assert ctrl.undo()
     # Structured envelope guard rejects edits that violate displayability or slot integrity.
     parsed_srt = sf.parse_srt("1\n00:00:01,000 --> 00:00:02,000\nSkyward: Watch out.\n", "line.srt")
     preview_live = ctrl.preview_consistency_fix(live_req, personal_terms=[live_rule])
@@ -199,6 +202,9 @@ def test_stale_rule_protected_segment_and_structured_guard_never_push_undo() -> 
     )
     assert res_rej.rejected and res_rej.applied == 0 and not out_rej.committed and not ctrl.edits.can_undo()
 
+    assert ctrl.redo() and ctrl.edits.ownership.query("text", side="target") == tgt + "!"
+    assert ctrl.undo()
+    preview_live = ctrl.preview_consistency_fix(live_req, personal_terms=[live_rule])
     # Valid SRT slot passes guard and commits cleanly in one undo step.
     res_ok, out_ok = ctrl.apply_consistency_preview(
         preview_live,
@@ -620,3 +626,12 @@ def test_clean_control_text_strips_nul_and_lone_surrogates_in_fast_lqa_scan() ->
     assert scan.scanned_segments == 2
     assert len(scan.glossary_drifts) == 1
     assert scan.glossary_drifts[0].segments[0].segment_index == 0
+
+
+def test_delayed_consistency_scan_cannot_read_a_later_coalesced_edit():
+    ctrl = _controller("甲", "A")
+    ctrl.edits.edit_text("target", "AB", edit=(1, 1, 1))
+    old = ctrl.consistency_snapshot()
+    ctrl.edits.edit_text("target", "ABC", edit=(2, 2, 1))
+    scan = clqa.scan_consistency_lqa(old)
+    assert scan.truncated and not scan.issues

@@ -100,9 +100,9 @@ def test_fixture_reuse_candidates_and_reopening(contract_source) -> None:
                 continue
             # A stale record is never a candidate; with its status set aside, the
             # hashes, direction and alignment input alone decide.
-            candidate = sr.reuse_candidate({**record, "status": "done"}, value)
+            candidate = sr.record_view({**record, "status": "done"}, value, None).state == "saved"
             assert candidate == ((name, record["index"]) not in not_candidates), (name, record["index"])
-            assert sr.reuse_candidate(record, value) == (candidate and record["status"] == "done")
+            assert (sr.record_view(record, value, None).state == "saved") == (candidate and record["status"] == "done")
             seen.add((name, record["index"]))
         if name in NOT_SEGMENTATION:
             continue
@@ -235,7 +235,8 @@ def check(payload: dict, index: int, basis: dict | None, server: dict, **report)
 def review_all(payload: dict, server: dict, basis: dict | None = None, **report) -> tuple[dict, dict]:
     payload = sr.with_parts(payload, sr.rebuild(payload, pairs_of(payload), basis))
     attempted: set[int] = set()
-    while (index := sr.next_index(payload, pairs_of(payload), basis, attempted)) is not None:
+    while order := sr.term_plan(payload, pairs_of(payload), basis, attempted).order:
+        index = order[0]
         payload, basis, _ = check(payload, index, basis, server, **report)
         attempted.add(index)
     return payload, basis
@@ -283,20 +284,20 @@ def test_reopening_costs_one_probe_and_a_matcher_change_makes_done_records_stale
     pairs = pairs_of(reopened)
     assert sr.rebuild(reopened, pairs) == sr.parts_of(reopened)
     # No basis yet: nothing needs a check, so the probe goes to progress.current.
-    probe = sr.plan_request(reopened, sr.next_index(reopened, pairs, None), None)
+    probe = sr.plan_request(reopened, sr.term_plan(reopened, pairs, None).probe, None)
     assert probe.index == 2 and probe.resolutions == [] and probe.resolution_context is None
     applied = sr.apply_response(reopened, probe, core_report(probe, B1), None)
     assert (applied.outcome, applied.basis, applied.parts) == ("current", B1, sr.parts_of(reopened))
-    assert sr.next_index(reopened, pairs, B1) is None
+    assert not sr.term_plan(reopened, pairs, B1).order
     # Only the matcher revision changes: that basis becomes current, the other done records turn stale.
     request = sr.plan_request(reopened, 3, B1)
     applied = sr.apply_response(reopened, request, core_report(request, B2), B1)
     after = sr.with_parts(reopened, applied.parts)
     assert applied.basis == B2 and statuses(after) == ["stale", "stale", "stale", "done"]
-    assert [sr.needs_check(r, after, B2) for r in applied.parts.segments] == [True, True, True, False]
+    assert [sr.record_view(r, after, B2).needs_check for r in applied.parts.segments] == [True, True, True, False]
     assert applied.parts.progress == {"current": 2, "completed": [0, 1]}
-    assert sr.next_index(after, pairs, B2) == 0
-    assert sr.next_index(after, pairs, None) == 2   # a probe prefers progress.current when it needs a check
+    assert sr.term_plan(after, pairs, B2).order[0] == 0
+    assert sr.term_plan(after, pairs, None).probe == 2   # a probe prefers progress.current when it needs a check
     # A reused record renders as the report it was compacted from, without request id and sources.
     rebuilt = sr.expand_result(applied.parts.segments[3], after["source"], after["target"])
     assert rebuilt == {**core_report(request, B2), "request_id": None}
@@ -453,7 +454,7 @@ def test_an_edit_inside_one_segment_makes_only_that_record_pending() -> None:
     before = payload["source"]
     end = old.segments[0]["source_end"]
     typed = _edited(payload, "source", [(end, end, "加")])
-    assert sr.next_index(typed, pairs_of(typed), basis) == 0
+    assert sr.term_plan(typed, pairs_of(typed), basis).order[0] == 0
     at = old.segments[1]["source_start"] + 507   # inside the chosen 甲术
     edited = _edited(payload, "source", [(at, at + 1, "")])
     parts = sr.parts_of(edited)

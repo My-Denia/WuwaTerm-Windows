@@ -1203,8 +1203,6 @@ class ReviewCoordinator:
         if edits.payload.get("segments"):
             edits.records(self.term_basis)
         payload = dict(edits.payload)
-        if isinstance(payload["segments"], sr.WindowRecords):
-            payload["segments"] = list(payload["segments"])
         if segment_cursor is not None and edits.long_now() and 0 <= segment_cursor < len(edits.current_pairs()):
             parts = sr.parts_of(payload)
             if not parts.segments:

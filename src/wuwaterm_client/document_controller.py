@@ -96,6 +96,7 @@ class WorkbenchHost(Protocol):
     def precedents_selected(self) -> bool: ...
     def selected_segment(self) -> Any: ...
     def render_structure(self) -> None: ...
+    def can_display_target(self, text: str) -> bool: ...
     def apply_target_edits(
         self,
         document: Document,
@@ -263,7 +264,7 @@ class DocumentRunController:
             return stale_res
 
         self.edits.prepare_step()
-        applied = clqa.apply_consistency_patches_to_draft(self.edits.ownership, patches)
+        applied = clqa.apply_consistency_patches_to_draft(self.edits.ownership.fork(), patches)
         if not applied.applied_count:
             return stale_res
         if (
@@ -276,7 +277,6 @@ class DocumentRunController:
                 )
             )
         ):
-            self.edits.ownership.native_rollback()
             return clqa.ConsistencyPropagationResult(0, 0, (), (), rejected=True), EditOutcome()
         outcome = self.edits.apply_edit(
             {"target": applied.document.target},

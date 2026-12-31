@@ -324,8 +324,8 @@ def test_a_stored_response_carries_the_features_it_was_asked_with() -> None:
     assert stored["features"] == (AMB,)
     assert stored["result"]["findings"][0]["reason"] == "ambiguous_mention"
     after = sr.with_parts(payload, applied.parts)
-    assert sr.is_current(stored, after, BASIS, (AMB,))
-    assert not sr.is_current(stored, after, BASIS, ())
+    assert sr.record_view(stored, after, BASIS, (AMB,)).state == "current"
+    assert sr.record_view(stored, after, BASIS, ()).state == "stale"
 
 
 def test_ambiguous_names_are_no_place_in_a_term_group() -> None:

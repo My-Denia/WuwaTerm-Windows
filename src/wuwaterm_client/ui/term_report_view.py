@@ -127,8 +127,17 @@ class TermReportMixin:
             if resolved >= 0:
                 row = resolved
             elif quiet and ref is not None:
-                row = next((p["finding_index"] for p in terms.places if p["ref"] == ref),
-                           row)
+                owner = self._replacement_owner
+                if (owner and owner[0] == previous and self.replacement_edit.text() != owner[2]
+                        and ref[0] < len(self._payload["segments"])
+                        and self._payload["segments"][ref[0]]["status"] == "pending"):
+                    # The same word in a different window must not take a typed replacement.
+                    with QSignalBlocker(self.findings):
+                        self.findings.setCurrentRow(-1)
+                    self._render_finding(-1)
+                    self._render_ambiguous()
+                    return
+                row = next((p["finding_index"] for p in terms.places if p["ref"] == ref), row)
         else:
             row = -1
         self._refresh_term_list(quiet=quiet, preferred_index=row)

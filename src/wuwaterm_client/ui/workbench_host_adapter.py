@@ -169,6 +169,9 @@ class _WorkbenchHostAdapter(WorkbenchHost):
     def confirm_retranslate_protected(self, count: int) -> bool:
         return self._view._confirm_retranslate_protected(count)
 
+    def can_display_target(self, text: str) -> bool:
+        return self._view.target_edit.can_display(text)
+
     def apply_target_edits(
         self,
         document: Document,

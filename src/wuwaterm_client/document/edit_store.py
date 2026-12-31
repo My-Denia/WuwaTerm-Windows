@@ -66,14 +66,14 @@ def _draft(value: dict[str, Any]) -> dict[str, Any]:
             **copy_payload(value), "format": WORKFILE_FORMAT_V8}
 
 
-def ownership_of(value: Mapping[str, Any]) -> Document:
+def ownership_of(value: Mapping[str, Any], *, key=None) -> Document:
     """Read a legacy file. Only explicit links can carry an approval."""
     records = value.get("segments") or ()
     finished = [(records[i]["target_start"], records[i]["target_end"])
                 for i in (value.get("progress") or {}).get("completed", ())
                 if i < len(records) and sr.content_current(records[i], value)]
-    return Document.reopen(value["source"], value["target"], value.get("alignments"), finished).restore(
-        value.get("paragraph_protection"))
+    return Document.open(value["source"], value["target"], key=key, alignments=value.get("alignments"),
+                         confirmed=finished).restore(value.get("paragraph_protection"))
 
 
 def _splices(side: str, before: str, after: str, edits: list[tuple[Any, ...]] | None):
@@ -127,6 +127,7 @@ class DocumentEditStore:
         self._on_direction_changed = on_direction_changed
         self.clock: Callable[[], float] = clock or (lambda: time.monotonic() * 1000.0)
 
+        self._projection_due = False
         self._payload = _draft(empty_workfile())
         self._review: sr.Windows | None = None
         self._memory: tuple[object, list[dict]] | None = None
@@ -149,7 +150,13 @@ class DocumentEditStore:
 
     @property
     def payload(self) -> dict[str, Any]:
+        self._project_records()
         return self._payload
+
+    def _project_records(self):
+        if self._projection_due:
+            self._payload["segments"] = self.current_pairs().project(self._payload["segments"])
+            self._projection_due = False
 
     def open_document(self, value: dict[str, Any], read: Document | None = None) -> bool:
         """Open files and drafts alike. Report unreadable links without losing either text."""
@@ -165,6 +172,7 @@ class DocumentEditStore:
         # offsets into the live draft, history, or the dirty baseline.
         payload["alignments"] = None
         payload.pop("paragraph_protection", None)
+        self._projection_due = False
         self._payload = _draft(payload)
         self.clear_history()
         self.saved_payload = None
@@ -190,8 +198,6 @@ class DocumentEditStore:
         self._opened_parts = original if original and original != sr.parts_of(self.payload) else None
         self._opened_cursor = cursor
         self.saved_payload = copy_payload(self.payload)
-        if isinstance(self.saved_payload["segments"], sr.WindowRecords):
-            self.saved_payload["segments"] = list(self.saved_payload["segments"])
         self._saved_revision = self.ownership.revision
 
     @property
@@ -212,7 +218,8 @@ class DocumentEditStore:
         if shown is not self.ownership:
             return None
         self.prepare_step()
-        before = self.current_pairs().keys() if self._session.results else {}
+        ranges = [(r.source_core, r.target_core) for r in self._session.results if not r.invalid]
+        before = set(shown.native.review_keys_for_ranges(ranges)) - {None} if ranges else set()
         try:
             if action == "confirm":
                 snapshot = shown.change("confirm_order")
@@ -229,7 +236,7 @@ class DocumentEditStore:
             pairs = self.current_pairs()
             keys = pairs.keys()
             retained = {result for p, result in self._session.live_results(pairs, shown.source, shown.target)
-                        if action == "confirm" or (before.get(p.index) and before[p.index] == keys.get(p.index))}
+                        if keys.get(p.index) in before}
             for result in self._session.results:
                 if result not in retained:
                     result.invalidate()
@@ -352,8 +359,7 @@ class DocumentEditStore:
     def prepare_step(self, *, joining=False, stream=False):
         """Grouped landings can displace a native step before its UI entry expires."""
         doc = self.ownership
-        if not joining and isinstance(self.payload["segments"], sr.WindowRecords):
-            self.payload["segments"] = list(self.payload["segments"])
+        self._project_records()
         self._preserve_expiring(joining)
         if stream and not joining:
             self._stream_start = Checkpoint(doc)
@@ -368,7 +374,7 @@ class DocumentEditStore:
         keep = undo[1:] if not joining and len(undo) == HISTORY_LIMIT else undo
         for entry in keep:
             point = entry.point
-            if point.session is doc.session and doc.depth - point.depth == HISTORY_LIMIT:
+            if point.session is doc.session and doc.depth - point.depth >= HISTORY_LIMIT:
                 point.preserve(doc)
 
     def memory_units(self) -> list[dict]:
@@ -479,8 +485,7 @@ class DocumentEditStore:
                 replacements = _splices(side, before[side], merged[side], edits)
                 rows.extend(dict(side=side, start=a, end=b, text=text) for a, b, text in replacements)
                 changes = [(a, b, len(text)) for a, b, text in reversed(replacements)]
-            # A whole-side replacement has no trusted interior positions.
-            batches[side] = changes if edits and changes else [(0, len(before[side]), len(merged[side]))]
+            batches[side] = changes or [(0, len(before[side]), len(merged[side]))]
 
         updated = landing or edit_ownership(self.ownership, rows, texts=(merged["source"], merged["target"]))
         self._payload = merged
@@ -511,6 +516,8 @@ class DocumentEditStore:
             else:
                 parts = sr.update_windows(parts, windows, review, batches)
             self.put_parts(parts)
+            self._projection_due = not structural and bool(parts.segments) and any(
+                a + n != b for changes in batches.values() for a, b, n in changes)
         if self._session.targets or self._session.failures or self._screening:
             if self._screening is None:
                 self._screening = old.identities if old else {}
@@ -595,7 +602,7 @@ class DocumentEditStore:
             # A whole composition is one replacement of its net change.
             _, owned, span = open_ if open_ is not None else (side, held, None)
             if open_ is not None:
-                owned.native_rollback()
+                owned.session.undo_to(owned.step_id)
                 original = self.history.undo[-1]
                 restore_draft_into(self.payload, original.value)
                 self._session.restore(original.session)
@@ -669,9 +676,6 @@ class DocumentEditStore:
                       if key is not None and i < len(before["segments"]) and before["segments"][i]["status"] == "done"}
         self.ownership, splices = entry.point.restore(previous, current.point)
         restore_draft_into(self.payload, entry.value)
-        rows = self.payload["segments"]
-        if isinstance(rows, sr.WindowRecords):
-            self.payload["segments"] = sr.WindowRecords(rows.rows, self.current_pairs(), rows.changed)
         self.payload.update(source=self.ownership.source, target=self.ownership.target)
         self.document_revision += 1
         if latest and self.long_now():

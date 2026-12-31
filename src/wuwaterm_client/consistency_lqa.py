@@ -127,12 +127,18 @@ class ConsistencyDraftSnapshot:
 
     rules: tuple[str, tuple[_RuleMeta, ...]] | None = field(default=None, compare=False, repr=False)
     review: Any = field(default=None, compare=False, repr=False)
+    positions: dict = field(default_factory=dict, compare=False, repr=False)
 
     def reviewed(self, rules: tuple[str, tuple[_RuleMeta, ...]]) -> ConsistencyDraftSnapshot:
         if rules == self.rules:
             return self
-        links = self.document.query("review_links")
-        return replace(self, rules=rules, review=links)
+        try:
+            links = self.document.query("review_links")
+        except ValueError as error:
+            if str(error) != "obsolete manuscript revision":
+                raise
+            return replace(self, rules=rules, review=None, positions={})
+        return replace(self, rules=rules, review=links, positions={row[0]: i for i, row in enumerate(links)})
 
     def inputs(self):
         return {**json.loads(self.rules[0]), "segments": [
@@ -197,7 +203,7 @@ class ConsistencyPropagationPreview:
     def context(self, patch: ConsistencySegmentPatch) -> tuple[DocSpan | None, str, str]:
         """Resolve an excerpt only for a displayed row or an explicit jump."""
         draft = self.snapshot
-        _, (s, e), (t, u), _ = next(row for row in draft.review if row[0] == patch.segment_index)
+        _, (s, e), (t, u), _ = draft.review[draft.positions[patch.segment_index]]
         source = draft.document.source[s:e]
         span = _locate_doc_span(s, source, self.request.source)
         return (
@@ -511,8 +517,6 @@ def scan_consistency_lqa(
     previous: ConsistencyScanResult | None = None,
 ) -> ConsistencyScanResult:
     doc = draft.document
-    if not doc.info["linked"]:
-        return EMPTY_CONSISTENCY_SCAN
     rules = _prepare_rules(draft.direction, personal_terms, official_terms)
     if previous and previous.snapshot == draft and previous.snapshot.rules == rules:
         return previous
@@ -523,7 +527,8 @@ def scan_consistency_lqa(
     if not review:
         return EMPTY_CONSISTENCY_SCAN
     rules_meta = rules[1]
-    response = json.loads(require_native_module().lqa_scan_v1_json(json.dumps({**draft.inputs(), "include_positions": True}, ensure_ascii=False)))
+    request = json.dumps({**draft.inputs(), "include_positions": True}, ensure_ascii=False)
+    response = json.loads(require_native_module().lqa_scan_v1_json(request))
     if not response["ok"]:
         return replace(EMPTY_CONSISTENCY_SCAN, truncated=True, snapshot=draft)
     data = response["data"]
@@ -616,8 +621,6 @@ def plan_consistency_propagation(
     """Only a selection crosses the binding when the inspected rules still apply."""
     if request.expected_snapshot is not None and draft != request.expected_snapshot:
         return ConsistencyPropagationPlan(request, skipped_segments=(ConsistencySkippedSegment(0, "stale_selection"),))
-    if not draft.document.info["linked"]:
-        return ConsistencyPropagationPlan(request)
     rules = _prepare_rules(
         draft.direction, personal_terms, official_terms,
         preferred_entry_id=request.entry_id if request.kind == "personal_glossary_drift" else "",
@@ -653,8 +656,7 @@ def plan_consistency_propagation(
 
     scope: str | list[int] = "matching"
     if request.segment_indices is not None:
-        selected = set(request.segment_indices)
-        scope = [pos for pos, row in enumerate(review) if row[0] in selected]
+        scope = sorted({draft.positions[i] for i in request.segment_indices if i in draft.positions})
         if not scope:
             return ConsistencyPropagationPlan(request)
 

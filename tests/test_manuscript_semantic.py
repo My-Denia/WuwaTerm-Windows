@@ -1073,7 +1073,7 @@ def test_confirming_proposed_pairs_redoes_cached_segment_term_reviews(qapp) -> N
         await settle(view)
         again = server.sent("/v1/reviews")[terms:]
         assert len(again) == terms and all(body["alignments"] for body in again)
-        assert len(server.sent("/v1/semantic-reviews")) == models, "the model results are kept"
+        assert len(server.sent("/v1/semantic-reviews")) == 2 * models, "explicit pairing changed the request keys"
     asyncio.run(scenario())
 
 

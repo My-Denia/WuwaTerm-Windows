@@ -11,6 +11,8 @@ from uuid import uuid4
 
 from wuwaterm.native_kernel import require_native_module
 
+from ..document_edits import HISTORY_LIMIT
+
 ManuscriptSession = require_native_module().ManuscriptSession
 
 
@@ -36,6 +38,10 @@ class Document:
     revision: object = field(default_factory=object)
     restored_protection: bool = False
     depth: int = 0
+    retained: dict[int, tuple[int, object]] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self):
+        self.retained[self.depth] = (self.step_id, self.revision)
 
     @property
     def step_id(self):
@@ -43,7 +49,7 @@ class Document:
 
     @property
     def native(self):
-        if self.session.step_id != self.step_id:
+        if self.session.step_id != self.step_id or self.retained.get(self.depth) != (self.step_id, self.revision):
             raise ValueError("obsolete manuscript revision")
         return self.session
 
@@ -56,8 +62,8 @@ class Document:
         return self.info["inferred"]
 
     @classmethod
-    def open(cls, source, target, **fields):
-        key = uuid4().hex
+    def open(cls, source, target, *, key=None, **fields):
+        key = key or uuid4().hex
         if fields:
             session = ManuscriptSession.open_json(_json(op="open", key=key, source=source, target=target, **fields))
         else:
@@ -72,14 +78,11 @@ class Document:
     def seed(cls, source, target="", units=()):
         return cls.open(source, target, units=units)
 
-    def native_rollback(self):
-        self.session.undo_to(self.step_id)
-
     def fork(self):
         """Isolate a speculative replacement from the visible document."""
         other = ManuscriptSession.from_v8_state(self.info["id"], self.source, self.target,
                                                  self.native.save_state_json(True))
-        return replace(self, session=other, step={"step_id": other.step_id}, depth=0, request=None)
+        return replace(self, session=other, step={"step_id": other.step_id}, depth=0, retained={}, request=None)
 
     def query(self, op, **fields):
         return json.loads(self.native.request_json(_json(op=op, **fields)))
@@ -90,8 +93,14 @@ class Document:
             step["splices"] = [(r["side"], r["start"], r["end"], r["text"]) for r in splices]
         if texts is None:
             texts = splice_texts(self.source, self.target, step["splices"])
+        depth = self.depth + (step["step_id"] != self.step_id)
+        if depth != self.depth:
+            # Discard the previous branch on a new edit. Undo never restores evicted positions.
+            for index in range(depth + 1, max(self.retained) + 1):
+                del self.retained[index]
+            self.retained.pop(depth - HISTORY_LIMIT - 1, None)
         return Document(*texts, self.session, step, self.request, restored_protection=self.restored_protection,
-                        depth=self.depth + (step["step_id"] != self.step_id))
+                        depth=depth, retained=self.retained)
 
     def change(self, op, *, texts=None, **fields):
         return self.advanced(self.query(op, **fields), texts)

@@ -180,6 +180,9 @@ class Session:
             for result in self.results:
                 original = getattr(result, core)
                 if original[1] <= changes[0][0]:
+                    a, b, n = changes[0]
+                    if a == b == original[1] and n and review and review["changed_windows"]:
+                        result.invalid = True
                     continue
                 a, b, hit = move_span(original, changes)
                 if (a, b) == original and not hit:

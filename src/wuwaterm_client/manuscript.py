@@ -9,8 +9,7 @@ match. v4 raised the review limits, v5 added review features, v6 added
 structured imports and paragraph protection, and v7 added entity profiles.
 The writer always emits v8. The workbench supplies the native translation
 state. A bare payload uses the same native migration as opening an old
-file. Supplied state passes through unchanged, so even an unreadable
-snapshot cannot prevent recovery of the two texts.
+file. Historical unit states migrate with deterministic document ids.
 
 Layer 1 structure checks (Core ``POST /v1/structure-checks``, ADR 0022) never
 reach this module: a manuscript of any version holds no structure finding, and
@@ -19,6 +18,7 @@ the same manuscript state is written to the same bytes with or without them.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -1489,14 +1489,16 @@ def _encode_v8_workfile(payload: Mapping[str, Any], *, isolate: bool = True) -> 
                 snapshots.pop(0)
                 continue
             validated, from_memory = _validate_written_workfile(written, content, size)
-            if written["translation_state"] is not None:
+            state = written["translation_state"]
+            if state is not None and not (isinstance(state, dict) and state.get("version") in (1, 2)):
                 break
-            # Migrate only validated legacy fields, including normalized offsets.
-            # Keep reads and writes of existing snapshots independent of the kernel.
+            # Standalone migration uses the same normalized document key as Web.
             from .document.edit_store import ownership_of
-            from .document.state import encode
+            from .document.state import decode, encode
 
-            written["translation_state"] = encode(ownership_of(validated), draft=False)
+            key = hashlib.sha256(content.encode()).hexdigest()[:32]
+            doc = decode(state, validated["source"], validated["target"], validated["paragraph_protection"], key=key)
+            written["translation_state"] = encode(doc or ownership_of(validated, key=key), draft=False)
         return content, _isolate_written_workfile(validated) if isolate and from_memory else validated
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
         if isinstance(exc, WorkfileError):

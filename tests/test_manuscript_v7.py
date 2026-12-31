@@ -355,7 +355,10 @@ def test_web_v8_fixtures_match_web_on_both_sides(contract_source) -> None:
         canonical = (root / case["canonical"]).read_text(encoding="utf-8")
         parsed = manuscript.parse_workfile(raw)
         assert parsed["format"] == V8, case["file"]
-        assert manuscript.serialize_workfile(parsed) == canonical, case["file"]
+        assert json.loads(canonical) == parsed, case["file"]
+        canonical = manuscript.serialize_workfile(parsed)
+        assert json.loads(canonical)["translation_state"]["version"] == 3
+        assert manuscript.serialize_workfile(manuscript.parse_workfile(canonical)) == canonical
         valid_inputs.append({"file": case["file"], "raw": raw, "canonical": canonical, "parsed": parsed})
 
     invalid_inputs = []

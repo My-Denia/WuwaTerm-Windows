@@ -3502,6 +3502,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
             return
         edits = [("target", span["start"], span["end"], len(replacement))]
+        self._replacement_owner = None
         self._apply_edit({"target": changed}, edits=edits)
         self.status_label.setText(strings.MANUSCRIPT_REPLACED)
 
@@ -3529,10 +3530,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._updating = True
         try:
             with self.scroll_sync.suspended():
-                for side, a, b, text in splices:
-                    editor = self.source_edit if side == "source" else self.target_edit
-                    old = editor.raw_text()
-                    editor.set_raw_text(old[:a] + text + old[b:], keep_view=True, changes=[(a, b, len(text))])
+                if len(splices) == 1:
+                    side, a, b, text = splices[0]
+                    changes = {side: [(a, b, len(text))]}
                 for side, editor in (("source", self.source_edit), ("target", self.target_edit)):
                     editor.set_raw_text(value[side], keep_view=keep_view, changes=changes and changes.get(side))
             if not keep_view or value["target"] or self.direction_combo.currentData() != "auto":
@@ -4755,13 +4755,12 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
     def _use_memory(self, matches) -> bool:
         try:
             self._controller.edits.prepare_step()
-            document, edits = self._controller.edits.ownership.reuse(matches)
+            document, edits = self._controller.edits.ownership.fork().reuse(matches)
         except ValueError:
             self._refresh_tm_panel()
             self.status_label.setText(strings.TM_PANEL_APPLY_MOVED)
             return False
         if not self.target_edit.can_display(document.target):
-            self._controller.edits.ownership.native_rollback()
             self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
             return False
         self._apply_edit({"target": document.target}, edits=edits, landing=document)

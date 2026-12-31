@@ -55,13 +55,6 @@ def blank(text: str) -> bool:
     return all(char in WHITESPACE for char in text)
 
 
-def _landing_base(ownership: Document) -> Document:
-    """A translation of nothing but whitespace is no translation: the first unit replaces it."""
-    if ownership.target and blank(ownership.target):
-        return edit_ownership(ownership, "target", 0, len(ownership.target), "", texts=(ownership.source, ""))
-    return ownership
-
-
 def _landing_text(raw: str, added: str) -> str:
     """``added``, the translation of the unit ``raw``, as the module takes it.
 
@@ -332,10 +325,8 @@ class TranslationRunner:
             if not matches:
                 return False, 0
             self._edits.prepare_step()
-            doc, edits = self._edits.ownership.reuse(matches)
+            doc, edits = self._edits.ownership.fork().reuse(matches)
             ok = self.host.apply_target_edits(doc, edits)
-            if not ok:
-                self._edits.ownership.native_rollback()
             return (not ok), (len(matches) if ok else 0)
         except (tm.TmError, OSError, ValueError):
             return False, 0
@@ -890,17 +881,12 @@ class TranslationRunner:
         key = (run.mark, unit["start"], self._edits.document_revision, edge)
         if run.spot is None or run.spot[0] != key:
             doc = self._edits.ownership
-            base = _landing_base(doc)
-            try:
-                probe = base.query("preview", range=[a, b], text=edge) if base.request == run.mark else None
-            finally:
-                if base is not doc:
-                    doc.native_rollback()
+            probe = doc.query("preview", range=[a, b], text=edge) if doc.request == run.mark else None
             spot = None
             if probe:
                 x = probe["at"]
-                over = probe["over"] or (x, x + len(doc.target) - len(base.target))
-                spot = (*over, probe["prefix"], probe["suffix"])
+                spot = ((0, len(doc.target), "", "") if blank(doc.target) else
+                        (*(probe["over"] or (x, x)), probe["prefix"], probe["suffix"]))
             run.spot = (key, spot)
         return run.spot[1]
 
@@ -914,11 +900,22 @@ class TranslationRunner:
         joining = not changed and run.undo_serial is not None and run.undo_serial == self._edits.history.top_serial()
         if run.staged is None:
             self._edits.prepare_step(joining=joining, stream=True)
-        base = run.staged or _landing_base(ownership)
+        base = run.staged or ownership
+        if run.staged is None and base.request == run.mark:
+            preview = base.query("preview", range=[a, b], text=text)
+            if preview:
+                if base.target and blank(base.target):
+                    # Keep the live ticket and redo stack intact if the host refuses.
+                    cleared = edit_ownership(base.fork(), "target", 0, len(base.target), "")
+                    base = mark(cleared, run.mark, run.scope or None)
+                else:
+                    x = preview["at"]
+                    end = preview["over"][1] if preview["over"] else x
+                    candidate = base.target[:x] + preview["written"] + base.target[end:]
+                    if not self.host.can_display_target(candidate):
+                        raise ClientError("write_rejected")
         landed = land_over(base, run.mark, run.source, a, b, text, evidence)
         if landed is None:
-            if base is not ownership and run.staged is None:
-                ownership.native_rollback()
             if run.replace_revision is not None:
                 raise ClientError("destination_changed")
             if p["source"] != run.source or run.rescoped:
@@ -945,7 +942,6 @@ class TranslationRunner:
         if not self.host.apply_target_edits(
             landing, [("target", x, y, length)], join=None if changed else run.undo_serial,
         ):
-            ownership.native_rollback()
             raise ClientError("write_rejected")
         if run.staged is not None:
             run.staged = None
