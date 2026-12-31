@@ -555,66 +555,114 @@ class _NeedsReparse(Exception):
     """Raised when an in-memory value needs ``_parse_workfile`` for exact JSON parity."""
 
 
-def _check_dict_keys(obj: dict[Any, Any], *, reject_duplicates: bool) -> None:
-    """Apply ``_parse_json``'s forbidden- and duplicate-key checks to ``obj``."""
-    non_str: list[str] | None = None
-    for key in obj:
-        if type(key) is str:
-            if key in _FORBIDDEN_KEYS:
-                raise WorkfileError("workfile_forbidden_field", "稿件文件含不支持的字段。")
-        elif reject_duplicates:
-            if key is None:
-                name = "null"
-            elif type(key) is bool:
-                name = "true" if key else "false"
-            elif type(key) is int:
-                name = str(key)
-            elif type(key) is float:
-                name = json.dumps(key, allow_nan=False)
-            else:
-                raise _NeedsReparse
-            if non_str is None:
-                non_str = []
-            non_str.append(name)
-        elif isinstance(key, str):
-            raise _NeedsReparse
-    if non_str is not None:
-        seen = set(non_str)
-        if len(seen) != len(non_str) or any(
-                type(key) is str and key in seen for key in obj):
-            raise WorkfileError("workfile_invalid_content", _MSG_INVALID_CONTENT)
+_SHARED_MUTABLE_KEYS = (
+    "alignments",
+    "choices",
+    "history",
+    "semantic_decisions",
+    "semantic_history",
+    "translation_state",
+)
 
 
-def _check_written_keys(value: Any, *, reject_duplicates: bool) -> None:
-    """Iteratively check JSON object keys inside an unchecked subtree (v8 ``translation_state``)."""
+def _check_json_native(value: Any) -> None:
+    """Ensure ``value`` matches what ``_parse_json`` returns verbatim.
+
+    Raises ``WorkfileError("workfile_forbidden_field", ...)`` for forbidden
+    object keys and ``_NeedsReparse`` for any value whose JSON round-trip would
+    coerce its key or type (non-``str`` keys, tuples, integral floats,
+    subclasses). Because every dict key is a plain ``str``, duplicate JSON keys
+    cannot exist in ``value``.
+    """
     stack = [value]
     while stack:
         node = stack.pop()
-        if isinstance(node, dict):
-            _check_dict_keys(node, reject_duplicates=reject_duplicates)
-            for child in node.values():
-                if isinstance(child, (dict, list, tuple)):
+        node_type = type(node)
+        if node_type is dict:
+            for key, child in node.items():
+                if type(key) is not str:
+                    raise _NeedsReparse
+                if key in _FORBIDDEN_KEYS:
+                    raise WorkfileError("workfile_forbidden_field", "稿件文件含不支持的字段。")
+                child_type = type(child)
+                if child_type is dict or child_type is list:
                     stack.append(child)
-        elif isinstance(node, (list, tuple)):
+                elif child_type is float:
+                    if not math.isfinite(child) or child.is_integer():
+                        raise _NeedsReparse
+                elif (child is not None and child_type is not str
+                      and child_type is not int and child_type is not bool):
+                    raise _NeedsReparse
+        elif node_type is list:
             for child in node:
-                if isinstance(child, (dict, list, tuple)):
+                child_type = type(child)
+                if child_type is dict or child_type is list:
                     stack.append(child)
+                elif child_type is float:
+                    if not math.isfinite(child) or child.is_integer():
+                        raise _NeedsReparse
+                elif (child is not None and child_type is not str
+                      and child_type is not int and child_type is not bool):
+                    raise _NeedsReparse
+        elif node_type is float:
+            if not math.isfinite(node) or node.is_integer():
+                raise _NeedsReparse
+        elif (node is not None and node_type is not str
+              and node_type is not int and node_type is not bool):
+            raise _NeedsReparse
 
 
-def _safe_tree(value: Any, depth: int = 0, items: int = 128, *, reject_duplicate_keys: bool = False) -> None:
+def _clone_json_value(value: Any) -> Any:
+    """Deep-clone a validated JSON-native container tree iteratively."""
+    value_type = type(value)
+    if value_type is dict or value_type is list:
+        root: Any = value.copy()
+    else:
+        return value
+    stack: list[Any] = [root]
+    while stack:
+        node = stack.pop()
+        if type(node) is dict:
+            for key, child in node.items():
+                child_type = type(child)
+                if child_type is dict or child_type is list:
+                    copy = child.copy()
+                    node[key] = copy
+                    stack.append(copy)
+        else:
+            for idx, child in enumerate(node):
+                child_type = type(child)
+                if child_type is dict or child_type is list:
+                    copy = child.copy()
+                    node[idx] = copy
+                    stack.append(copy)
+    return root
+
+
+def _isolate_written_workfile(written: dict[str, Any]) -> dict[str, Any]:
+    """Detach mutable subtrees shared with the caller's payload."""
+    out = written.copy()
+    for key in _SHARED_MUTABLE_KEYS:
+        if key in out:
+            out[key] = _clone_json_value(out[key])
+    return out
+
+
+def _safe_tree(value: Any, depth: int = 0, items: int = 128) -> None:
     if depth > 16:
         raise WorkfileError("workfile_too_deep", "稿件文件嵌套过深。")
     if isinstance(value, list):
         if len(value) > items:
             raise WorkfileError("workfile_too_many_entries", _MSG_TOO_MANY_ENTRIES)
         for child in value:
-            _safe_tree(child, depth + 1, items, reject_duplicate_keys=reject_duplicate_keys)
+            _safe_tree(child, depth + 1, items)
     elif isinstance(value, dict):
         if len(value) > 32:
             raise WorkfileError("workfile_too_many_fields", "稿件文件字段过多。")
-        _check_dict_keys(value, reject_duplicates=reject_duplicate_keys)
-        for child in value.values():
-            _safe_tree(child, depth + 1, items, reject_duplicate_keys=reject_duplicate_keys)
+        for key, child in value.items():
+            if key in _FORBIDDEN_KEYS:
+                raise WorkfileError("workfile_forbidden_field", "稿件文件含不支持的字段。")
+            _safe_tree(child, depth + 1, items)
 
 
 def _too_large() -> WorkfileError:
@@ -1128,8 +1176,7 @@ def is_ambiguous_mention(finding: Any) -> bool:
 
 
 def _parse_v3(value: dict[str, Any], *, v4: bool = False, v5: bool = False,
-              v6: bool = False, v7: bool = False, v8: bool = False,
-              reject_duplicate_keys: bool = False) -> dict[str, Any]:
+              v6: bool = False, v7: bool = False, v8: bool = False) -> dict[str, Any]:
     """The v3 to v8 reader (v3 SPEC "Reading", steps 3 to 10): v3 and v4
     differ only in their limits; v5 adds ``review_features``, the
     ``ambiguous_mention`` reason (only with ``ambiguous-mention-v1`` recorded)
@@ -1138,7 +1185,7 @@ def _parse_v3(value: dict[str, Any], *, v4: bool = False, v5: bool = False,
     ``entity_profiles``. v8 adds ``translation_state``, which has its own reader
     and limits: none of the tree limits here apply to it."""
     checked = {key: item for key, item in value.items() if key != "translation_state"} if v8 else value
-    _safe_tree(checked, items=MAX_V3_ITEMS, reject_duplicate_keys=reject_duplicate_keys)  # step 3
+    _safe_tree(checked, items=MAX_V3_ITEMS)  # step 3
     top = _TOP_V8 if v8 else _TOP_V7 if v7 else _TOP_V6 if v6 else _TOP_V5 if v5 else _TOP_V3
     if not _keys(value, top):  # step 4
         raise WorkfileError("workfile_unsupported_format", "不支持此稿件格式或版本。")
@@ -1212,7 +1259,7 @@ def parse_workfile(content: str) -> dict[str, Any]:
     return _parse_workfile(content, size)
 
 
-def _validate_workfile_value(value: Any, size: int, *, reject_duplicate_keys: bool = False) -> dict[str, Any]:
+def _validate_workfile_value(value: Any, size: int) -> dict[str, Any]:
     """Validate a parsed or writer-built workfile value using its UTF-8 byte count."""
     if size > MAX_V3_BYTES:
         raise _too_large()
@@ -1223,8 +1270,7 @@ def _validate_workfile_value(value: Any, size: int, *, reject_duplicate_keys: bo
         v7 = fmt in (WORKFILE_FORMAT_V7, WORKFILE_FORMAT_V8)
         v6 = v7 or fmt == WORKFILE_FORMAT_V6
         return _parse_v3(value, v4=fmt == WORKFILE_FORMAT_V4, v5=v6 or fmt == WORKFILE_FORMAT_V5,
-                         v6=v6, v7=v7, v8=fmt == WORKFILE_FORMAT_V8,
-                         reject_duplicate_keys=reject_duplicate_keys)
+                         v6=v6, v7=v7, v8=fmt == WORKFILE_FORMAT_V8)
     # Every other input gets the v2 reader's result, starting with its own 1 MiB check.
     if size > MAX_WORKFILE_BYTES:
         raise _too_large()
@@ -1236,27 +1282,22 @@ def _validate_workfile_value(value: Any, size: int, *, reject_duplicate_keys: bo
     return value
 
 
-def _validate_written_workfile(written: dict[str, Any], content: str, size: int) -> dict[str, Any]:
+def _validate_written_workfile(written: dict[str, Any], content: str, size: int) -> tuple[dict[str, Any], bool]:
     """Validate writer-built output in memory instead of re-parsing JSON bytes.
 
-    Falls back to ``_parse_workfile`` only when the in-memory check rejects a
-    value or encounters a non-standard key type, preserving the reader's exact
-    verdict and error code across Python-vs-JSON representation differences
-    (such as tuples or integral floats).
+    Returns ``(value, from_memory)``. Falls back to ``_parse_workfile`` only
+    when the in-memory check rejects a value, raises ``TypeError``, or sees a
+    non-JSON-native key/container/number (such as tuples, non-``str`` dict keys
+    or integral floats), preserving the reader's exact verdict, error code and
+    normalized return value.
     """
     if size > MAX_V3_BYTES:
         raise _too_large()
     try:
-        fmt = written.get("format")
-        if fmt == WORKFILE_FORMAT_V8:
-            _check_written_keys(written["translation_state"], reject_duplicates=True)
-        return _validate_workfile_value(
-            written,
-            size,
-            reject_duplicate_keys=fmt in (WORKFILE_FORMAT_V6, WORKFILE_FORMAT_V7, WORKFILE_FORMAT_V8),
-        )
-    except (_NeedsReparse, WorkfileError):
-        return _parse_workfile(content, size)
+        _check_json_native(written)
+        return _validate_workfile_value(written, size), True
+    except (_NeedsReparse, WorkfileError, TypeError):
+        return _parse_workfile(content, size), False
 
 
 def _parse_workfile(content: str, size: int) -> dict[str, Any]:
@@ -1585,7 +1626,7 @@ def _needs_v5(payload: Mapping[str, Any]) -> bool:
         return False
 
 
-def _encode_workfile(payload: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+def _encode_workfile(payload: Mapping[str, Any], *, isolate: bool = True) -> tuple[str, dict[str, Any]]:
     """v8 for a payload with a ``translation_state``; else the lowest format
     that holds it (v7, v6, v5, then v1/v2 -> v3 -> v4).
 
@@ -1600,7 +1641,7 @@ def _encode_workfile(payload: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     5) Otherwise -> minified v4 (up to 44 MiB).
     Validate the built output directly with the same validator used for disk
     reads, falling back to ``_parse_workfile`` only on disagreement or
-    non-standard key types."""
+    non-JSON-native values."""
     if not isinstance(payload, Mapping):
         raise WorkfileError("workfile_invalid_content", "稿件内容无效。")
     try:
@@ -1616,9 +1657,11 @@ def _encode_workfile(payload: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
             written, content = _v1_v2_content(payload, value)
             size = len(content.encode("utf-8"))
             if size <= MAX_WORKFILE_BYTES:
-                return content, _validate_written_workfile(written, content, size)
+                validated, from_memory = _validate_written_workfile(written, content, size)
+                return content, _isolate_written_workfile(validated) if isolate and from_memory else validated
         written, content, size = _v3_content(payload, value, v5=v5, v6=v6, v7=v7, v8=v8)
-        return content, _validate_written_workfile(written, content, size)
+        validated, from_memory = _validate_written_workfile(written, content, size)
+        return content, _isolate_written_workfile(validated) if isolate and from_memory else validated
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
         if isinstance(exc, WorkfileError):
             raise
@@ -1626,7 +1669,7 @@ def _encode_workfile(payload: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
 
 
 def serialize_workfile(payload: Mapping[str, Any]) -> str:
-    return _encode_workfile(payload)[0]
+    return _encode_workfile(payload, isolate=False)[0]
 
 
 def semantic_payload_fits(payload: Mapping[str, Any]) -> bool:
@@ -1653,7 +1696,7 @@ def load_workfile(path: str | Path) -> dict[str, Any]:
 
 
 def save_workfile(path: str | Path, payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Atomically write the validated bytes and return the validated workfile."""
+    """Atomically write the validated bytes and return a detached workfile matching disk reads."""
     content, written = _encode_workfile(payload)
     atomic_write_bytes(Path(path), content.encode("utf-8"))
     return written

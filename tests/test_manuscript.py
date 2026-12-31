@@ -485,3 +485,49 @@ def test_save_preserves_json_roundtrip_parity_for_tuple_container() -> None:
     payload["history"][0]["report"]["coverage"]["rules"] = ("term",)
     content = manuscript.serialize_workfile(payload)
     assert manuscript.parse_workfile(content)["history"][0]["report"]["coverage"]["rules"] == ["term"]
+
+
+def test_save_normalizes_integral_float_offsets_and_matches_reload(tmp_path: Path) -> None:
+    payload = _minimal_v3_base()
+    payload["segments"][0]["source_start"] = 0.0
+    payload["segments"][0]["target_end"] = float(len(payload["target"]))
+    payload["progress"]["current"] = 0.0
+    payload["history"][0]["report"]["dictionary"]["term_count"] = 1.0
+    path = tmp_path / "float_offsets.json"
+    written = manuscript.save_workfile(path, payload)
+    loaded = manuscript.load_workfile(path)
+    assert written == loaded
+    assert type(written["segments"][0]["source_start"]) is int
+    assert type(written["segments"][0]["target_end"]) is int
+    assert type(written["progress"]["current"]) is int
+    assert type(written["history"][0]["report"]["dictionary"]["term_count"]) is int
+
+
+def test_save_returns_isolated_snapshot_and_json_normalized_v8(tmp_path: Path) -> None:
+    payload = {
+        **_minimal_v6_base(),
+        "translation_state": {"runs": [{"s": 0, "e": 5, "src": "model"}]},
+    }
+    original = json.loads(json.dumps(payload))
+    path = tmp_path / "isolated_v8.json"
+    written = manuscript.save_workfile(path, payload)
+    assert written == manuscript.load_workfile(path)
+
+    written["history"][0]["report"]["coverage"]["rules"].append("mutated")
+    written["alignments"][0]["source"]["text"] = "mutated"
+    written["choices"][0]["source_span"]["text"] = "mutated"
+    written["segments"][0]["choices"].append({"mutated": True})
+    written["translation_state"]["runs"][0]["src"] = "mutated"
+    assert payload == original
+
+    non_native = {
+        **_minimal_v6_base(),
+        "translation_state": {1: ("x",)},
+    }
+    non_native_path = tmp_path / "normalized_v8.json"
+    normalized = manuscript.save_workfile(non_native_path, non_native)
+    reloaded = manuscript.load_workfile(non_native_path)
+    assert normalized["translation_state"] == {"1": ["x"]}
+    assert type(normalized["translation_state"]["1"]) is list
+    assert normalized == reloaded
+    assert non_native["translation_state"] == {1: ("x",)}
