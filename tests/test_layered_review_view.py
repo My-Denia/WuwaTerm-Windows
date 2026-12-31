@@ -307,7 +307,23 @@ def test_layer_one_leaves_out_a_low_confidence_issue_while_every_issue_is_folded
         assert strings.MANUSCRIPT_L2_OVERVIEW.format(high=0, medium=0, low=0) in view.layers_card.l2_overview.text()
         view.semantic_page.low_toggle.setChecked(True)
         assert visible_issues(view) == []
+        view.reset_for_endpoint_change()
+        assert view.semantic_page.l2_covered.isHidden()
     asyncio.run(scenario())
+
+
+def test_new_document_clears_folded_summary_even_when_no_rows_were_listed(qapp):
+    view = make_view(Server(), NUMBER_SOURCE, NUMBER_TARGET)
+    item = issue(NUMBER_SOURCE, NUMBER_TARGET, confidence="low", target_quote="10")
+    pair = view._controller.edits.current_pairs()[0]
+    view._controller.reviews.store_semantic(pair, semantic_report(NUMBER_SOURCE, NUMBER_TARGET, [item]))
+    page = view.semantic_page
+    assert page.semantic_list.count() == 0
+    assert not page.low_toggle.isHidden() and not page.l2_note.isHidden()
+    view._replace_document(empty_workfile())
+    assert page.low_toggle.isHidden() and page.l2_note.isHidden()
+    assert page.handled_toggle.isHidden() and page.l2_covered.isHidden()
+    assert not page.issue_title.text()
 
 
 def test_closing_the_window_cancels_a_structure_check_in_flight(
@@ -598,6 +614,11 @@ def test_layer_two_handled_low_confidence_only_keeps_handled_toggle_reachable(qa
             view.semantic_page.low_toggle.click()
             assert view.semantic_page.semantic_list.count() == 1
             assert view._issue_state(visible_issues(view)[0]) == "ignored"
+            view.semantic_page.handled_toggle.click()
+            assert view.semantic_page.issue_title.text() == strings.MANUSCRIPT_ALL_HANDLED
+            view.direction_combo.setCurrentIndex(view.direction_combo.findData("zh"))
+            assert view.semantic_page.handled_toggle.isHidden()
+            assert not view.semantic_page.issue_title.text()
         finally:
             view.close()
 

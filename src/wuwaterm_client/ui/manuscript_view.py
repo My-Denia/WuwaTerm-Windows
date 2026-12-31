@@ -142,12 +142,15 @@ _DEFAULT_TERM_FILTER = "unhandled"
 _DRAFT_MISSES_TOLD = 3
 
 
-class _ManuscriptNotice(QLabel):
+class _ManuscriptNotice(ElidedLabel):
     """Reserve space only when there is feedback to read."""
 
+    def text(self) -> str:
+        """Status comparisons and follow-up messages need the unabridged notice."""
+        return self.full_text()
+
     def setText(self, text: str) -> None:  # noqa: N802
-        super().setText(text)
-        self.setToolTip(text)
+        self.set_full_text(text)
         self.setVisible(bool(text) and text not in (
             strings.MANUSCRIPT_REPORT_NOTE, strings.MANUSCRIPT_NO_REPORT, strings.MANUSCRIPT_UNSAVED,
         ))
@@ -381,10 +384,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.save_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.status_label = _ManuscriptNotice(self)
         self.status_label.setText(strings.MANUSCRIPT_REPORT_NOTE)
-        self.report_label = _ManuscriptNotice(self)
+        self.report_label = QLabel(self)
         self.report_label.setWordWrap(True)
         self.report_label.setObjectName("secondaryText")
-        self.report_label.setText(strings.MANUSCRIPT_NO_REPORT)
         self.request_id_label = QLabel(strings.REQUEST_ID_LABEL.format(request_id=strings.REQUEST_ID_PLACEHOLDER), self)
         self.history_label = QLabel(self)
         self.history_label.setWordWrap(True)
@@ -551,8 +553,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         row = QHBoxLayout(self.feedback)
         row.setContentsMargins(0, 0, 0, 0)
         self.status_label.setObjectName("secondaryText")
-        self.status_label.setWordWrap(False)
-        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.kind_badge = KindBadge(self.feedback)
         self.kind_badge.hide()
         row.addWidget(self.kind_badge)
@@ -701,7 +701,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         # affect folded semantic issues, even without a visible row.
         # Clear the old list once when its last result goes away. Normal
         # typing in an unchecked draft has no semantic rows to remap.
-        if self._session.results or (text_changed and self.semantic_page.semantic_list.count()):
+        if self._session.results or (text_changed and self.semantic_page.has_rendered_summary):
             self._refresh_semantic(refresh_progress=refresh_progress)
         elif self.inspector_scroll.isVisibleTo(self):
             self._render_layer_overview()
@@ -1467,7 +1467,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if clicked and pair:
             self._bookmark_segment(pair.index)
             self._select_cores(pair)
-        if changed_index is None or (pair and pair.index == changed_index):
+        if stale or changed_index is None or (pair and pair.index == changed_index):
             self._render_segment(pair, status=states[pair.index] if pair and states else None,
                                  refresh_memory=changed_index is None)
         return states
@@ -1762,12 +1762,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self.layers_card.rendered_revision != self._controller.reviews.revision:
             self._controller.edits.current_pairs()
             self._render_structure()
+        else:
+            self.layers_card.set_busy(self.composing or self._translating(), self._controller.reviews)
         if self.semantic_page.rendered_revision != self._controller.reviews.revision:
             self._refresh_semantic()
         self._update_tracks()
         if self._showing_segments():
             self._refresh_segments()
-        if self.consistency_card.rendered_revision != self._controller.edits.document_revision:
+        if self.consistency_card.rendered_revision != self._controller.consistency_revision:
             self._refresh_consistency_lqa()
 
     def _update_inspector_button(self) -> None:
@@ -2198,11 +2200,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         else:
             label = labels.get(self._review_state, strings.MANUSCRIPT_NO_REPORT)
         self.report_label.setText(label)
+        self.report_label.setVisible(bool(label) and label != strings.MANUSCRIPT_NO_REPORT)
         self.report_label.setToolTip(tooltip)
         request_id = self._controller.reviews.request_id or strings.REQUEST_ID_PLACEHOLDER
         self.request_id_label.setText(strings.REQUEST_ID_LABEL.format(request_id=request_id))
 
     def _set_review_state(self, state: str, *, detail: str = "", request_id: str | None = None) -> None:
+        if state != self._review_state:
+            self.segments_page.document_changed(None)
         self._controller.reviews.set_review_state(state, detail=detail, request_id=request_id)
 
     def _editor_state(self) -> dict:
@@ -3035,7 +3040,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._consistency_scan = clqa.EMPTY_CONSISTENCY_SCAN
             self.consistency_card.rendered_revision = None
             return
-        self.consistency_card.rendered_revision = self._controller.edits.document_revision
+        self.consistency_card.rendered_revision = self._controller.consistency_revision
         personal_entries = self._termbase_store.entries if self._termbase_store.usable else ()
         if official is None:
             official = self._collect_official_terms()

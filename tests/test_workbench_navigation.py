@@ -602,6 +602,23 @@ def test_copy_shortcut_uses_only_the_active_translation(qapp) -> None:
         window.close()
 
 
+def test_narrow_status_notice_elides_only_the_painted_text(qapp):
+    from PySide6.QtWidgets import QLabel
+
+    view = _view("甲", "A")
+    notice = view.status_label
+    message = "稿件保存失败，请检查目标目录。" * 8
+    notice.setFixedWidth(150)
+    notice.setText(message)
+    qapp.processEvents()
+    assert QLabel.text(notice).endswith("…")
+    assert notice.toolTip() == notice.accessibleName() == message
+    assert view._controller.host.current_status() == message
+    notice.setFixedWidth(notice.fontMetrics().horizontalAdvance(message) + 10)
+    qapp.processEvents()
+    assert QLabel.text(notice) == message
+
+
 def test_the_status_bar_counts_the_manuscript_switches_scroll_sync_and_opens_the_sheet(qapp) -> None:
     from wuwaterm_client.ui import main_window as main_window_module
     from wuwaterm_client.config import ClientConfig

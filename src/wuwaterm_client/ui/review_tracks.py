@@ -583,6 +583,7 @@ class SemanticTrackWidget(QWidget):
     ) -> None:
         super().__init__(parent)
         self.rendered_revision = None
+        self.has_rendered_summary = False
         self.setObjectName("inspectorBody")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -754,6 +755,7 @@ class SemanticTrackWidget(QWidget):
     def render_rows(self, summary, revision) -> None:
         self.rendered_revision = revision
         listed, covered, handled = summary.listed, summary.covered, summary.handled
+        self.has_rendered_summary = bool(listed or covered)
         open_low = self.low_toggle.isChecked()
         hide_handled = not self.handled_toggle.isChecked()
         low = 0
@@ -989,9 +991,17 @@ class SegmentsTrackWidget(QWidget):
     def refresh_rows(self, pairs, statuses, make_row, changed_index=None):
         model = self.segment_list.source_model
         same = self.rendered_revision is pairs.revision
-        changed = {changed_index} if same and changed_index is not None else None
-        if not same and model.rowCount() == len(pairs):
-            changed = self._changed_windows
+        # A document review covers every ready window. Only two consecutive
+        # segmented revisions can share the unchanged rows of a native delta.
+        segmented = pairs.doc.info["segmented"]
+        changed = None
+        if segmented and model.rowCount() == len(pairs):
+            if same and changed_index is not None:
+                changed = {changed_index}
+            elif not same and self._changed_windows is not None:
+                changed = self._changed_windows
+                if changed_index is not None:
+                    changed = changed | {changed_index}
         if changed is None:
             states = statuses(pairs)
             rows = [make_row(pair, state) for pair, state in zip(pairs, states, strict=True)]
@@ -1002,7 +1012,7 @@ class SegmentsTrackWidget(QWidget):
             for pair, state in zip(updated, statuses(updated), strict=True):
                 model.update_row(pair.index, make_row(pair, state))
         self.rendered_revision = pairs.revision
-        self._changed_windows = set()
+        self._changed_windows = set() if segmented else None
         return states
 
 

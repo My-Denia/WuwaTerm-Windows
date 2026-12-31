@@ -195,6 +195,23 @@ def test_adopting_a_candidate_is_one_edit_that_ctrl_z_takes_back(qapp, memory) -
 # -- the one way into the memory -------------------------------------------------
 
 
+def test_review_rescans_after_confirmation_in_memory_without_text_changes(qapp, memory):
+    source, target, alignments = two_segments()
+    view = ManuscriptView(ApiClient(None), translation_memory=memory)
+    install(view, source, target, alignments=alignments)
+    view._open_inspector(view.inspector_scroll)
+    before = view._consistency_scan.snapshot
+    assert before is not None and not view._consistency_scan.issues
+    view._open_inspector(view.memory_scroll)
+    view.segments_page.segment_list.setCurrentRow(0)
+    view.tm_panel.confirm_button.click()
+    current = view._controller.consistency_snapshot()
+    assert len(memory) == 1 and current.revision[0] is not before.revision[0]
+    assert current.revision[1] == before.revision[1]
+    view._open_inspector(view.inspector_scroll)
+    assert view._consistency_scan.snapshot == current
+
+
 def test_nothing_is_stored_until_the_person_confirms_the_segment(qapp, memory) -> None:
     source, target, alignments = two_segments()
     view = ManuscriptView(ApiClient(None), translation_memory=memory)

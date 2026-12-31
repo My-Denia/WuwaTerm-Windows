@@ -125,6 +125,27 @@ async def settle(view: ManuscriptView) -> None:
     raise AssertionError("translation did not settle")
 
 
+def test_structure_check_reenabled_after_translation_cancelled_with_inspector_closed(qapp):
+    from test_tm_workbench_ui import two_segments
+
+    async def scenario():
+        transport = Transport(gate={1: asyncio.Event()})
+        view = make_view(transport, *two_segments())
+        view.set_inspector_visible(True)
+        button = view.layers_card.l1_run_button
+        assert button.isEnabled()
+        view.translate_button.click()
+        await transport.reached(1)
+        assert not button.isEnabled()
+        view.set_inspector_visible(False)
+        view.cancel_button.click()
+        await settle(view)
+        view.set_inspector_visible(True)
+        assert button.isEnabled()
+
+    asyncio.run(scenario())
+
+
 async def uninterrupted() -> tuple[str, list[dict]]:
     transport = Transport()
     view = make_view(transport)

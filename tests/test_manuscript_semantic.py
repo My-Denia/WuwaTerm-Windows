@@ -1031,6 +1031,39 @@ def test_segmented_term_review_keeps_the_owners_alignment_choice(qapp) -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(("length", "expected"), [(900, "stale"), (998, "pending")])
+def test_document_review_loses_coverage_on_both_windows_after_one_edit(qapp, length, expected):
+    async def scenario():
+        source = "甲" * length + "\n\n" + "乙" * 1000
+        view = make_view(Server(capabilities=()), source, "a" * 940 + "\n\n" + "b" * 940)
+        view._start_review()
+        await settle(view)
+        view._show_track(TRACK_SEGMENTS)
+        model = view.segments_page.segment_list.source_model
+        assert [r.state_label for r in model] == [strings.MANUSCRIPT_SEGMENT_STATUS["reviewed"]] * 2
+        # The second case crosses the document-review limit without changing the partition.
+        view.source_edit.set_raw_cursor_offset(1)
+        view.source_edit.insertPlainText("x")
+        view._refresh_derived()
+        assert [r.state_label for r in model] == [strings.MANUSCRIPT_SEGMENT_STATUS[expected]] * 2
+
+    asyncio.run(scenario())
+
+
+def test_segment_answer_during_debounce_updates_both_the_answer_and_the_edit(qapp):
+    view = make_view(Server(), LONG_SOURCE, LONG_TARGET)
+    view._show_track(TRACK_SEGMENTS)
+    model = view.segments_page.segment_list.source_model
+    before = list(model)
+    view.target_edit.set_raw_cursor_offset(1)
+    view.target_edit.insertPlainText("x")
+    view._session.failures[2] = "failed"
+    view._controller.host.refresh_segments_if_shown(2)
+    assert model.row_at(0).text != before[0].text
+    assert model.row_at(1) is before[1]
+    assert model.row_at(2).state_label == strings.MANUSCRIPT_SEGMENT_STATUS["failed"]
+
+
 def test_growing_into_segmented_review_requests_every_missing_term_report(qapp) -> None:
     first, second = "第一段。" * 300, "第二段。" * 175
     first_t, second_t = "One. " * 200, "Two. " * 150  # both sides within 2,000: document review first

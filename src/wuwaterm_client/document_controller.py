@@ -189,10 +189,14 @@ class DocumentRunController:
         self.reviews.cancel_repair_preview()
         self.reviews.stop_semantic("paused" if self.reviews.semantic_running() else None)
 
+    @property
+    def consistency_revision(self) -> tuple[object, int]:
+        return self.edits.ownership.revision, self.edits.document_revision
+
     def consistency_snapshot(self) -> clqa.ConsistencyDraftSnapshot:
         edits = self.edits
         return clqa.ConsistencyDraftSnapshot(
-            edits.ownership, edits.payload["direction"], (edits.ownership.revision, edits.document_revision),
+            edits.ownership, edits.payload["direction"], self.consistency_revision,
         )
 
     def preview_consistency_fix(

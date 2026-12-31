@@ -81,7 +81,7 @@ raise SystemExit(app.run(["WuwaTerm"]))
     assert completed.returncode == 0, completed.stderr
 
 
-def test_unconfigured_appearance_save_does_not_change_endpoint(qapp, monkeypatch):
+def test_unconfigured_appearance_save_does_not_change_endpoint(qapp, monkeypatch, preserve_theme):
     dialog = SettingsDialog(ClientConfig(mode="remote"), validator=lambda _value: "unexpected")
     dialog.theme_dark_radio.setChecked(True)
     dialog._on_accepted()

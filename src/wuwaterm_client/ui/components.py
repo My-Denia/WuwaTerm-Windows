@@ -620,7 +620,7 @@ class ElidedLabel(QLabel):
 
     def _elide(self) -> None:
         width = max(0, self.contentsRect().width())
-        self.setText(self.fontMetrics().elidedText(self._full_text, self._mode, width))
+        super().setText(self.fontMetrics().elidedText(self._full_text, self._mode, width))
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
