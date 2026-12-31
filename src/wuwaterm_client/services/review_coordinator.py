@@ -25,7 +25,6 @@ from ..document_edits import (
     REASON_STALE,
     REASON_UNSAFE_REPAIR,
     CommandOutcome,
-    normalize_semantic,
 )
 from ..errors import (
     ERROR_CANCELLED,
@@ -393,7 +392,6 @@ class ReviewCoordinator:
         candidate = {**self._edits.payload, **value}
         candidate.setdefault("semantic_history", [])
         candidate["semantic_texts"] = self.semantic_texts(candidate)
-        normalize_semantic(candidate)
         if len(decisions) > MAX_SEMANTIC_DECISIONS or not semantic_payload_fits(candidate):
             return CommandOutcome(reason=REASON_FULL)
         edits = None
@@ -1203,7 +1201,7 @@ class ReviewCoordinator:
         self.host.refresh_semantic(update_controls=True)
 
     def file_payload(self, segment_cursor: int | None = None) -> dict[str, Any]:
-        """One projection for save, recovery and compatible copies, including a run still in progress."""
+        """One projection for saving and recovery, including a run still in progress."""
         edits = self._edits
         if edits.payload.get("segments"):
             edits.records(self.term_basis)
@@ -1244,4 +1242,4 @@ class ReviewCoordinator:
         if (segments or same_text) and last != snapshot:
             history.append(snapshot)
             payload["semantic_history"] = history[-MAX_SEMANTIC_HISTORY:]
-        return normalize_semantic(payload)
+        return payload

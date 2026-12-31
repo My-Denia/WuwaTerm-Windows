@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 
 import pytest
+from test_manuscript import assert_upgrade
 
 from wuwaterm_client import manuscript
 
@@ -61,12 +62,12 @@ def test_exported_limits_equal_the_contract(contract_source) -> None:
     }
 
 
-def test_every_valid_case_is_read_and_written_back_to_its_canonical_bytes(contract_source) -> None:
+def test_every_valid_case_upgrades_with_canonical_segment_order(contract_source) -> None:
     folder = _folder(contract_source)
     for case in _cases(folder)["valid"]:
         parsed = manuscript.parse_workfile(_content(folder, case))
         canonical = (folder / case["canonical"]).read_text(encoding="utf-8")
-        assert manuscript.serialize_workfile(parsed) == canonical, case["file"]
+        upgraded = assert_upgrade(parsed, json.loads(canonical))
         if parsed["format"] != manuscript.WORKFILE_FORMAT_V3:
             continue
         # The key order of the input must not leak into a v3 file.
@@ -74,7 +75,7 @@ def test_every_valid_case_is_read_and_written_back_to_its_canonical_bytes(contra
             **parsed, "segments": _reversed_keys(parsed["segments"]),
             "segment_choice_history": _reversed_keys(parsed["segment_choice_history"]),
             "progress": _reversed_keys(parsed["progress"])}.items())))
-        assert manuscript.serialize_workfile(shuffled) == canonical, f"{case['file']} (reversed key order)"
+        assert manuscript.serialize_workfile(shuffled) == upgraded, f"{case['file']} (reversed key order)"
 
 
 def test_every_invalid_case_is_rejected_with_its_code(contract_source) -> None:
@@ -83,7 +84,7 @@ def test_every_invalid_case_is_rejected_with_its_code(contract_source) -> None:
         if case["file"] == "invalid-v3-format-v4.json":
             parsed = manuscript.parse_workfile(_content(folder, case))
             assert parsed["format"] == manuscript.WORKFILE_FORMAT_V4
-            assert manuscript.serialize_workfile(parsed) == (folder / "valid-v3-all-parts.json").read_text(encoding="utf-8")
+            assert_upgrade(parsed, json.loads((folder / "valid-v3-all-parts.json").read_text(encoding="utf-8")))
             continue
         assert _code(_content(folder, case)) == case["error"], case["file"]
 
@@ -148,29 +149,12 @@ def test_load_workfile_reads_v3_files_up_to_44_mib(contract_source, tmp_path: Pa
     assert error.value.code == "workfile_not_json"
 
 
-def test_v1_and_v2_payloads_keep_their_bytes(contract_source) -> None:
-    v1 = {"source": "a", "target": "b", "direction": "en", "alignments": None, "choices": [], "history": []}
-    expected = ('{\n  "format": "wuwaterm-manuscript-v1",\n  "source": "a",\n  "target": "b",\n'
-                '  "direction": "en",\n  "alignments": null,\n  "choices": [],\n  "history": []\n}')
-    assert manuscript.serialize_workfile(v1) == expected
-    # Empty v3 state does not change the format; neither does a progress that nothing completed.
-    assert manuscript.serialize_workfile({**v1, "segments": [], "segment_choice_history": [],
-                                          "progress": {"current": 0, "completed": []}}) == expected
-
-    v2_file = (contract_source("web") / "contracts" / "manuscript-v2" / "valid-all-parts.json").read_text(encoding="utf-8")
-    v2 = manuscript.parse_workfile(v2_file)
-    assert v2["format"] == manuscript.WORKFILE_FORMAT_V2
-    assert manuscript.serialize_workfile(v2) == v2_file
-    assert manuscript.serialize_workfile({**v2, "segments": [], "segment_choice_history": []}) == v2_file
-
-
-def test_a_payload_over_1_mib_without_segment_records_is_written_as_v3() -> None:
+def test_a_payload_over_1_mib_without_segment_records_is_written_as_v8() -> None:
     draft = manuscript.empty_workfile()
     draft["source"] = "字" * 1_100_000  # over the v1/v2 file size, and over their 1,048,576-scalar text limit
     content = manuscript.serialize_workfile(draft)
     assert len(content.encode("utf-8")) > manuscript.MAX_WORKFILE_BYTES
-    assert content.startswith('{"format":"wuwaterm-manuscript-v3","source":"字')
-    assert content.endswith('"segments":[],"segment_choice_history":[],"progress":{"current":null,"completed":[]}}')
+    assert content.startswith('{"format":"wuwaterm-manuscript-v8","source":"字')
     parsed = manuscript.parse_workfile(content)
     assert parsed["segments"] == [] and parsed["progress"] == {"current": None, "completed": []}
     assert parsed["source"] == draft["source"]
@@ -236,8 +220,7 @@ def test_segment_records_survive_save_and_load_unchanged(contract_source, tmp_pa
         assert original["segments"] or original["segment_choice_history"], name
         path = tmp_path / name
         manuscript.save_workfile(path, original)
-        assert path.read_bytes() == (folder / name).read_bytes(), name
+        assert path.read_bytes() == assert_upgrade(original, original).encode(), name
         loaded = manuscript.load_workfile(path)
-        assert loaded == original, name
         assert loaded["segments"] == original["segments"] and loaded["progress"] == original["progress"], name
     assert sorted(p.name for p in tmp_path.iterdir()) == sorted(names)

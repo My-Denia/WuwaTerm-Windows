@@ -20,6 +20,14 @@ from wuwaterm_client.manuscript import empty_workfile, load_workfile, save_workf
 from wuwaterm_client.ui.manuscript_view import LosslessEditor, ManuscriptView
 
 
+def _opened_draft(value: dict) -> dict:
+    """Expected editable fields after importing a document-mode manuscript."""
+    return {**value, "format": "wuwaterm-manuscript-v8", "alignments": None,
+            "semantic_decisions": [], "semantic_texts": [], "semantic_history": [],
+            "segments": [], "segment_choice_history": [], "progress": {"current": None, "completed": []},
+            "review_features": [], "format_envelope": None, "entity_profiles": []}
+
+
 def on_disk(path, draft: dict) -> dict:
     """What the saved file holds of the draft's keys; a file names its own format."""
     saved = load_workfile(path)
@@ -291,7 +299,7 @@ def test_editing_an_imported_pair_marks_it_stale_and_undo_restores_the_link(qapp
     assert edits.ownership.query("memory")[0]["trusted"] is False
     assert edits.ownership.planned.unresolved
     view._undo_replace()
-    assert view._payload == dict(value, alignments=None)
+    assert view._payload == _opened_draft(value)
     assert edits.ownership.query("legacy") == value["alignments"]
     cursor = view.source_edit.textCursor()
     cursor.select(QTextCursor.SelectionType.Document)
@@ -300,7 +308,7 @@ def test_editing_an_imported_pair_marks_it_stale_and_undo_restores_the_link(qapp
     assert edits.ownership.target == "词"
     assert view._payload != view._controller.edits.saved_payload
     view._undo_replace()
-    assert view._payload == dict(value, alignments=None)
+    assert view._payload == _opened_draft(value)
     assert edits.ownership.query("legacy") == value["alignments"]
 
 
@@ -420,7 +428,7 @@ def test_full_import_edit_undo_save_review_and_endpoint_lifecycle(qapp, tmp_path
         view = ManuscriptView(client)
         monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
         view.open_document()
-        assert view._payload == view._controller.edits.saved_payload == dict(value, alignments=None)
+        assert view._payload == view._controller.edits.saved_payload == _opened_draft(value)
         assert view._report is None
         assert view.history_label.text() == strings.MANUSCRIPT_SAVED_DETAILS.format(choices=1, history=1)
         cursor = view.source_edit.textCursor()
@@ -430,7 +438,7 @@ def test_full_import_edit_undo_save_review_and_endpoint_lifecycle(qapp, tmp_path
         assert view._payload["choices"] == value["choices"] and view._payload["history"] == value["history"]
         assert view._payload != view._controller.edits.saved_payload
         view._undo_replace()
-        assert view._payload == view._controller.edits.saved_payload == dict(value, alignments=None) and view._report is None
+        assert view._payload == view._controller.edits.saved_payload == _opened_draft(value) and view._report is None
         cursor = view.source_edit.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         cursor.insertText("!")
@@ -503,7 +511,7 @@ def test_ime_selection_commit_and_document_undo_redo_keep_raw_and_metadata(qapp,
     for widget in (editor, reference):
         QCoreApplication.sendEvent(widget, QInputMethodEvent("ni", []))
     assert editor.raw_text() == source
-    assert view._payload == view._controller.edits.saved_payload == dict(value, alignments=None)
+    assert view._payload == view._controller.edits.saved_payload == _opened_draft(value)
     assert view._controller.edits.history.undo == before_undo
     assert editor.toPlainText() == reference.toPlainText()
     assert editor.textCursor().position() == reference.textCursor().position()
@@ -519,14 +527,14 @@ def test_ime_selection_commit_and_document_undo_redo_keep_raw_and_metadata(qapp,
     assert view._controller.edits.ownership.query("memory")[0]["trusted"] is False
     assert view._payload["history"] == value["history"]
     QTest.keyClick(editor, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
-    assert view._payload == dict(value, alignments=None)
+    assert view._payload == _opened_draft(value)
     assert view._payload == view._controller.edits.saved_payload and view._path == tmp_path / "draft.json"
     QTest.keyClick(editor, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
     assert view._payload["source"] == expected
     assert view._payload["history"] == value["history"]
     assert view._payload != view._controller.edits.saved_payload
     view.undo_button.click()
-    assert view._payload == dict(value, alignments=None)
+    assert view._payload == _opened_draft(value)
     view.redo_button.click()
     assert view._payload["source"] == expected
 
@@ -543,7 +551,7 @@ def test_preedit_cancellation_and_relative_replacement_follow_qt(qapp) -> None:
     editor.setTextCursor(cursor)
     QCoreApplication.sendEvent(editor, QInputMethodEvent("ni", []))
     QCoreApplication.sendEvent(editor, QInputMethodEvent())
-    assert editor.raw_text() == source and view._payload == dict(value, alignments=None)
+    assert editor.raw_text() == source and view._payload == _opened_draft(value)
     assert view._controller.edits.history.undo == []
     cursor = editor.textCursor()
     cursor.setPosition(1)
@@ -553,7 +561,7 @@ def test_preedit_cancellation_and_relative_replacement_follow_qt(qapp) -> None:
     QCoreApplication.sendEvent(editor, event)
     assert editor.raw_text() == "字b😀cd term"
     QTest.keyClick(editor, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
-    assert view._payload == dict(value, alignments=None)
+    assert view._payload == _opened_draft(value)
 
 
 @pytest.mark.parametrize("side", ["source", "target"])
@@ -1062,7 +1070,7 @@ def test_keyboard_paste_delete_and_both_undo_routes_share_document_history(qapp)
     QTest.keyClick(editor, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
     assert view._payload["source"] == pasted
     view.undo_button.click()
-    assert view._payload == dict(original, alignments=None) and view._payload == view._controller.edits.saved_payload
+    assert view._payload == _opened_draft(original) and view._payload == view._controller.edits.saved_payload
     view.redo_button.click()
     assert view._payload["source"] == pasted
     QTest.keyClick(editor, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
@@ -1130,7 +1138,7 @@ def test_conflicting_imported_choices_require_explicit_undoable_removal(qapp, tm
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
     view = ManuscriptView(ApiClient(None))
     view.open_document()
-    assert view._payload == dict(value, alignments=None) and view._report is None
+    assert view._payload == _opened_draft(value) and view._report is None
     cursor = view.source_edit.textCursor()
     cursor.setPosition(len(base.encode("utf-16-le")) // 2)
     cursor.setPosition(len((base + "\n" + base).encode("utf-16-le")) // 2, QTextCursor.MoveMode.KeepAnchor)
@@ -1150,13 +1158,11 @@ def test_conflicting_imported_choices_require_explicit_undoable_removal(qapp, tm
     assert view._payload["choices"] == [first] and view._payload["history"] == value["history"]
     assert view.save_document()
     assert on_disk(path, view._payload) == view._payload == view._controller.edits.saved_payload
-    lower = tmp_path / "compatible.json"  # the released Web does not read v8 yet
-    save_workfile(lower, view._payload)
     program = "import fs from 'node:fs'; import {parseWorkfile} from './lib/manuscript.js'; console.log(JSON.stringify(parseWorkfile(fs.readFileSync(process.argv[1], 'utf8'))));"
-    parsed = subprocess.run(["node", "--input-type=module", "-e", program, str(lower)],
+    parsed = subprocess.run(["node", "--input-type=module", "-e", program, str(path)],
                             cwd=os.environ["WUWATERM_WEB_ROOT"], capture_output=True, text=True, encoding="utf-8", check=True, timeout=20)
-    assert json.loads(parsed.stdout) == load_workfile(lower)
-    assert (load_workfile(lower)["choices"], load_workfile(lower)["history"]) == ([first], view._payload["history"])
+    assert json.loads(parsed.stdout) == load_workfile(path)
+    assert (load_workfile(path)["choices"], load_workfile(path)["history"]) == ([first], view._payload["history"])
 
 
 @pytest.mark.parametrize("answer", [QMessageBox.StandardButton.Save, QMessageBox.StandardButton.Discard, QMessageBox.StandardButton.Cancel])
@@ -1182,10 +1188,10 @@ def test_open_same_file_save_discard_cancel_preserves_disk_and_baseline(qapp, tm
         assert path.read_bytes() != original_bytes
     elif answer == QMessageBox.StandardButton.Discard:
         assert path.read_bytes() == original_bytes
-        assert view._payload == view._controller.edits.saved_payload == dict(original, alignments=None)
+        assert view._payload == view._controller.edits.saved_payload == _opened_draft(original)
     else:
         assert path.read_bytes() == original_bytes
-        assert view._payload == edited and view._controller.edits.saved_payload == dict(original, alignments=None)
+        assert view._payload == edited and view._controller.edits.saved_payload == _opened_draft(original)
 
 
 def test_actual_filesystem_failure_preserves_existing_path_bytes_and_dirty(qapp, tmp_path, monkeypatch) -> None:
@@ -1206,7 +1212,7 @@ def test_actual_filesystem_failure_preserves_existing_path_bytes_and_dirty(qapp,
     assert "保存失败" in view.status_label.text()
     assert not missing_parent.exists()
     assert path.read_bytes() == original_bytes and view._path == path
-    assert view._payload == edited and view._controller.edits.saved_payload == dict(original, alignments=None)
+    assert view._payload == edited and view._controller.edits.saved_payload == _opened_draft(original)
 
 
 @pytest.mark.parametrize("operation", ["edit", "endpoint", "new", "second", "source_preedit", "target_preedit"])
@@ -3249,7 +3255,9 @@ def test_v8_reopen_and_recovery_keep_confirmed_protection_and_resave(qapp, tmp_p
         resaved = tmp_path / "resaved.v8.json"
         view._path = resaved
         assert view.save_document()
-        assert load_workfile(resaved)["paragraph_protection"] == [entry]
+        assert load_workfile(resaved)["paragraph_protection"] == []
+        assert view.open_path(resaved)
+        assert view._controller.edits.ownership.protection() == [entry]
 
         # Recovery draft with translation_state + paragraph_protection keeps protection too,
         # and an unsaved hand-edit written by _save_recovery_snapshot survives restore.
@@ -3663,7 +3671,7 @@ def test_goto_official_term_finding_maps_filtered_proxy_rows_and_expands_hidden(
         asyncio.run(client.aclose())
 
 
-def test_opening_sparse_long_manuscript_remaps_selected_segment_and_roundtrips(qapp, tmp_path: Path, monkeypatch) -> None:
+def test_opening_sparse_long_manuscript_remaps_selected_segment_and_roundtrips(qapp, tmp_path: Path) -> None:
     """Opening a >512-segment sparse Web workfile remaps progress.current before
     selecting the segment row, preserves results/protection across save/reopen,
     and notices when >512 checked results exceed the file cap."""
@@ -3724,7 +3732,7 @@ def test_opening_sparse_long_manuscript_remaps_selected_segment_and_roundtrips(q
         saved_disk = json.loads(path.read_text(encoding="utf-8"))
         assert len(saved_disk["segments"]) == 2 and saved_disk["progress"] == {"current": 0, "completed": [1]}
 
-        # >512 checked segments: save and compatible copy both report left-out checks.
+        # >512 checked segments: saving reports left-out checks.
         done_template = {k: view._payload["segments"][done_idx][k] for k in ("status", "direction", "basis", "result")}
         view._payload["segments"] = [
             {**r, **done_template,
@@ -3732,10 +3740,6 @@ def test_opening_sparse_long_manuscript_remaps_selected_segment_and_roundtrips(q
             for r in view._payload["segments"]
         ]
         assert view.save_document()
-        assert strings.MANUSCRIPT_SAVE_CHECKS_LEFT_OUT in view.status_label.text()
-        copy_path = tmp_path / "copy-v5.json"
-        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a, **_kw: (str(copy_path), ""))
-        assert view.write_compatible_copy("v5")
         assert strings.MANUSCRIPT_SAVE_CHECKS_LEFT_OUT in view.status_label.text()
     finally:
         view.cancel_background_work(clear_recovery_draft=True)

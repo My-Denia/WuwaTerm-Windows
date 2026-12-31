@@ -1,5 +1,5 @@
 """Manuscript v7 (``wuwaterm-manuscript-v7``): entity profiles, the frozen name
-key, lowest-format writing and the safety gates.
+key, v8 migration and the safety gates.
 
 Pure Python: imports only ``manuscript``, so it runs without the native kernel,
 PySide6 or keyring, and uses only synthetic / public Wuthering Waves game terms.
@@ -16,6 +16,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from test_manuscript import assert_upgrade
 
 from wuwaterm_client import manuscript
 
@@ -101,7 +102,7 @@ def _padded(raw: str, size: int) -> str:
     return raw + " " * (size - len(raw.encode("utf-8")))
 
 
-def test_web_v7_fixture_is_canonical_bytes_or_exact_error_code(v7_case, contract_source) -> None:
+def test_web_v7_fixture_upgrades_or_returns_exact_error_code(v7_case, contract_source) -> None:
     root = contract_source("web") / "contracts" / "manuscript-v7"
     raw = (root / v7_case["file"]).read_text(encoding="utf-8")
     if v7_case.get("pad_to_bytes"):
@@ -109,7 +110,7 @@ def test_web_v7_fixture_is_canonical_bytes_or_exact_error_code(v7_case, contract
     if v7_case["group"] == "valid":
         document = manuscript.parse_workfile(raw)
         canonical = (root / v7_case["canonical"]).read_text(encoding="utf-8")
-        assert manuscript.serialize_workfile(document) == canonical, v7_case.get("note")
+        assert_upgrade(document, json.loads(canonical))
     else:
         assert _err(raw) == v7_case["error"], v7_case.get("note")
 
@@ -165,36 +166,14 @@ def test_strasse_and_strasse_are_two_storable_names() -> None:
         _profile(name="Straße"), _profile(name="STRASSE")]
 
 
-# ---- lowest format, exact bytes ---------------------------------------------
-
-def test_no_profiles_keeps_the_lower_format_and_its_bytes() -> None:
-    plain = manuscript.empty_workfile()
-    plain.update(source="今汐", target="Jinhsi", direction="zh")
-    with_empty = {**plain, "entity_profiles": []}
-    assert manuscript.serialize_workfile(with_empty) == manuscript.serialize_workfile(plain)
-    assert "entity_profiles" not in manuscript.parse_workfile(manuscript.serialize_workfile(with_empty))
-
-
-def test_no_profiles_keeps_a_v6_envelope_and_protection_byte_for_byte() -> None:
-    envelope = {"kind": "csv", "raw": "id,zh,en\n1,今汐,Jinhsi\n", "columns": {"source": 1, "target": 2},
-                "raw_sha256": "a" * 64, "slot_count": 1, "source_slots_sha256": "b" * 64}
-    protection = [{"target_index": 0, "target_hash": "c" * 64, "origin": "manual",
-                   "source_hash": None, "direction": None}]
-    without = _payload(envelope=envelope, protection=protection)
-    with_empty = {**without, "entity_profiles": []}
-    content = manuscript.serialize_workfile(without)
-    assert json.loads(content)["format"] == V6
-    assert manuscript.serialize_workfile(with_empty) == content
-
-
-def test_one_profile_makes_a_17_key_v7_file_that_round_trips() -> None:
+def test_one_profile_round_trips_in_the_fixed_v8_layout() -> None:
     content = manuscript.serialize_workfile(_payload([_profile()]))
     value = json.loads(content)
-    assert value["format"] == V7
+    assert value["format"] == V8
     assert list(value) == ["format", "source", "target", "direction", "alignments", "choices", "history",
                            "semantic_decisions", "semantic_texts", "semantic_history", "segments",
                            "segment_choice_history", "progress", "review_features", "format_envelope",
-                           "paragraph_protection", "entity_profiles"]
+                           "paragraph_protection", "entity_profiles", "translation_state"]
     assert value["format_envelope"] is None and value["paragraph_protection"] == []
     assert manuscript.serialize_workfile(manuscript.parse_workfile(content)) == content
 
@@ -219,7 +198,6 @@ def test_the_writer_rebuilds_profiles_from_their_whitelist() -> None:
 
 @pytest.mark.parametrize("profiles", ["今汐", {"name": "今汐"}, 3, True, None])
 def test_a_non_array_entity_profiles_is_refused_never_dropped(profiles) -> None:
-    # An explicit value, None included: only an absent key or [] takes the lower path.
     payload = _payload()
     payload["entity_profiles"] = profiles
     with pytest.raises(manuscript.WorkfileError) as exc_info:
@@ -307,7 +285,7 @@ def test_a_v6_file_carrying_entity_profiles_is_unsupported() -> None:
 # ---- the safety gates --------------------------------------------------------
 
 def test_an_escaped_v7_label_still_triggers_the_duplicate_check() -> None:
-    content = manuscript.serialize_workfile(_payload([_profile()]))
+    content = _bare_v7()
     escaped = content.replace('"wuwaterm-manuscript-v7"', '"wuwaterm-manuscript-v\\u0037"', 1)
     assert escaped != content
     duplicated_target = escaped.replace('"target":', '"target": "x", "target":', 1)
@@ -317,25 +295,9 @@ def test_an_escaped_v7_label_still_triggers_the_duplicate_check() -> None:
 
 
 def test_a_lower_format_still_collapses_a_duplicate_key() -> None:
-    plain = manuscript.serialize_workfile(_payload())
+    plain = json.dumps(_payload())
     duplicated = plain[:-1] + ', "source": "again"}'
     assert manuscript.parse_workfile(duplicated)["source"] == "again"
-
-
-# ---- zero regression: every v1-v6 canonical fixture keeps its bytes --------
-
-def test_every_v1_to_v6_canonical_fixture_round_trips_byte_for_byte(contract_source) -> None:
-    web = contract_source("web")
-    checked = 0
-    for version in ("v3", "v4", "v5", "v6"):
-        root = web / "contracts" / f"manuscript-{version}"
-        index = json.loads((root / "cases.json").read_text(encoding="utf-8"))
-        for case in index["valid"]:
-            raw = (root / case["file"]).read_text(encoding="utf-8")
-            canonical = (root / case["canonical"]).read_text(encoding="utf-8")
-            assert manuscript.serialize_workfile(manuscript.parse_workfile(raw)) == canonical, case["file"]
-            checked += 1
-    assert checked >= 40
 
 
 # ---- the generated cross-repository contract --------------------------------

@@ -493,7 +493,6 @@ class MainWindow(QMainWindow):
         add(file_menu, strings.MANUSCRIPT_OPEN, "Ctrl+O", view.open_document)
         add(file_menu, strings.MANUSCRIPT_SAVE, "Ctrl+S", view.save_document)
         add(file_menu, strings.MANUSCRIPT_SAVE_AS, "Ctrl+Shift+S", lambda: view.save_document(save_as=True))
-        add(file_menu, strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY, None, view.save_compatible_copy)
         add(file_menu, strings.MANUSCRIPT_EXPORT_PROSE, None, view.export_prose)
         add(file_menu, strings.MANUSCRIPT_EXPORT_REPORT, None, view.export_report)
         add(file_menu, strings.MANUSCRIPT_EXPORT_STRUCTURED, None, view.export_structured)

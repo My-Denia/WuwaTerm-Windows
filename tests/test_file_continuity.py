@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 from wuwaterm_client import file_io, strings
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.config import ClientConfig, config_path
-from wuwaterm_client.manuscript import empty_workfile, save_workfile, serialize_workfile
+from wuwaterm_client.manuscript import empty_workfile, load_workfile, save_workfile, serialize_workfile
 from wuwaterm_client.ui.main_window import MainWindow
 from wuwaterm_client.ui.manuscript_view import MAX_IMPORT_BYTES, ManuscriptView
 from wuwaterm_client.ui.review_models import ReviewRow
@@ -23,6 +23,44 @@ from wuwaterm_client.ui.review_models import ReviewRow
 @pytest.fixture(scope="module")
 def qapp():
     return QApplication.instance() or QApplication([])
+
+
+@pytest.mark.parametrize(("version", "fixture"), [
+    (1, "valid-v1-from-v4.json"),
+    (2, "valid-all-parts.json"),
+    (3, "valid-v3-hash-not-current.json"),
+    (3, "valid-v3-2000-core-8-offered.json"),
+    (4, "valid-v4-document-dense.json"),
+    (5, "valid-v5-segments-ambiguous.json"),
+    (6, "valid-v6-protected.json"),
+    (7, "valid-v7-one-profile.json"),
+])
+def test_untouched_legacy_file_upgrades_only_on_save(qapp, tmp_path, contract_source, version, fixture):
+    from wuwaterm_client.document.state import decode
+
+    folder = 4 if version == 1 else version
+    raw = (contract_source("web") / "contracts" / f"manuscript-v{folder}" / fixture).read_bytes()
+    path = tmp_path / "draft.json"
+    path.write_bytes(raw)
+    old = load_workfile(path)
+    assert old["format"] == f"wuwaterm-manuscript-v{version}"
+    view = ManuscriptView(ApiClient(None))
+    try:
+        assert view.open_path(path) and not view.document_dirty
+        assert path.read_bytes() == raw
+        doc = view._controller.edits.ownership
+        assert view.save_document() and not view.document_dirty
+        saved = load_workfile(path)
+        assert len(saved) == 18 and saved["format"] == "wuwaterm-manuscript-v8"
+        assert saved["translation_state"]["version"] == 3 and saved["alignments"] is None
+        for key in old.keys() - {"format", "alignments", "paragraph_protection"}:
+            assert saved[key] == old[key], key
+        restored = decode(saved["translation_state"], saved["source"], saved["target"], saved["paragraph_protection"])
+        assert restored is not None and restored.protection() == doc.protection()
+        assert restored.query("memory") == doc.query("memory")
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
 
 
 def _view(source: str = "src", target: str = "tgt") -> ManuscriptView:

@@ -607,8 +607,8 @@ def test_leaving_long_mode_moves_every_choice_to_history() -> None:
     assert [(e["source_hash"], e["source_span"]["text"]) for e in normalized.history] == [
         (hashes[0], "甲术"), (hashes[1], "丙术")]
     saved = sr.with_parts(edited, normalized)
-    assert json.loads(manuscript.serialize_workfile(saved))["format"] == manuscript.WORKFILE_FORMAT_V3
-    assert "segments" not in sr.with_parts(saved, sr.Parts([], [], {"current": None, "completed": []}))
+    assert json.loads(manuscript.serialize_workfile(saved))["format"] == manuscript.WORKFILE_FORMAT_V8
+    assert sr.with_parts(saved, sr.Parts([], [], {"current": None, "completed": []}))["segments"] == []
 
 
 def test_more_than_512_history_entries_fail_with_the_code() -> None:
@@ -737,7 +737,7 @@ def test_showing_a_saved_result_changes_nothing_in_the_file() -> None:
         groups = _term_groups(payload, basis)
         assert [g["count"] for g in groups] == [len(g["occurrences"]) for g in groups] == [1]
     assert manuscript.serialize_workfile(payload) == before
-    assert json.loads(before)["format"] == manuscript.WORKFILE_FORMAT_V3
+    assert json.loads(before)["format"] == manuscript.WORKFILE_FORMAT_V8
     assert statuses(payload) == ["done"] * len(pairs_of(payload))
     assert sr.parts_of(payload).segments[0]["result"] is not None
 

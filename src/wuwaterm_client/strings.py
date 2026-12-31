@@ -191,19 +191,6 @@ ENTITY_PROFILES_BACKEND_LEGACY = ("当前后端未启用人物档案背景（lon
 ENTITY_PROFILES_BACKEND_READY = "当前后端支持人物档案背景（long-doc-ledger-v1），开启「翻译和检查时沿用前面段落的译名和你的处理」翻译时会随稿件发送。"
 ENTITY_PROFILES_SAVED = "已更新人物档案（{count} 张）；可撤销，保存稿件后写入文件。"
 ENTITY_PROFILES_CLEARED = "已清空人物档案；可撤销。"
-MANUSCRIPT_SAVE_COMPATIBLE_COPY = "另存兼容副本"
-MANUSCRIPT_SAVE_COMPATIBLE_COPY_TITLE = "另存兼容副本"
-MANUSCRIPT_SAVE_COMPATIBLE_COPY_QUESTION = (
-    "兼容副本供旧版客户端打开，不含翻译进度、人工修改标记和人物档案，旧版再翻译可能重译或漏译；当前稿件的保存状态不变。选择要另存的格式："
-)
-MANUSCRIPT_SAVE_COMPATIBLE_COPY_V6 = "v6 兼容副本（保留原格式骨架与保护段）"
-MANUSCRIPT_SAVE_COMPATIBLE_COPY_V5 = "v5 及更早兼容副本（不含骨架与保护段）"
-MANUSCRIPT_SAVE_COMPATIBLE_COPY_DONE = "已另存兼容副本（{format}）：{path}；当前稿件的保存状态不变。"
-MANUSCRIPT_SAVE_COMPATIBLE_COPY_FAILED = "无法另存兼容副本：{reason}"
-MANUSCRIPT_SAVE_COMPATIBLE_COPY_V6_TOO_MANY_PROTECTED = (
-    "受保护段落超过 512 段，v6 兼容副本存不下；请改选「v5 及更早兼容副本」（不含骨架与保护段），或直接保存为当前 v8 稿件。"
-)
-MANUSCRIPT_SAVE_COMPATIBLE_COPY_OVER_MANUSCRIPT = "不能把兼容副本写到当前打开的稿件文件，请换一个文件名。"
 RECOVERY_DROPPED_CONFLICTS_NOTE = "（自动恢复时已移除 {count} 条位置冲突的历史选择以保全当前正文。）"
 CREDENTIAL_NEEDS_SERVER_MESSAGE = "尚未配置服务器地址，请先在设置中填写服务器地址，再保存设备令牌。"
 MANUSCRIPT_ENDPOINT_CHANGED = "已切换服务器。稿件已保留，请重新检查。"

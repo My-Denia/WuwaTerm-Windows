@@ -661,7 +661,8 @@ def test_recovery_retains_the_manuscript_without_reviving_retired_invalidation_l
     envelope["alignment_invalidations"] = [{"reason": "source_emptied", "original_index": 1}]
     path.write_text(json.dumps(envelope), encoding="utf-8")
     state = load_recovery(path)
-    assert state.payload == payload
+    assert state.payload == json.loads(envelope["workfile_json"])
+    assert state.payload["source"] == payload["source"] and state.payload["target"] == payload["target"]
     save_recovery(path, state.payload)
     assert "alignment_invalidations" not in json.loads(path.read_text(encoding="utf-8"))
 

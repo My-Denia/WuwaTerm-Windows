@@ -17,7 +17,6 @@ from .. import strings
 from .. import structured_formats as sf
 from ..file_io import atomic_write_bytes as atomic_write_bytes
 from ..document.ownership import Document
-from ..document_edits import copy_payload
 from ..manuscript import save_workfile, valid_format_envelope
 from ..segmentation import STATUS_READY
 from ..semantic_session import _offset as offset_span
@@ -147,30 +146,6 @@ def read_json_import(
         return "structured", sf.parse_structured_json(text, path.name), None
     except sf.StructuredFormatError as exc:
         return "error", None, structured_error_text(exc.code)
-
-
-# The two compatible copies the Web offers: v6 keeps the skeleton and the
-# protection while dropping v7 profiles; v5 drops the v6 fields as well.
-COMPATIBLE_COPY_V6 = "v6"
-COMPATIBLE_COPY_V5 = "v5"
-
-
-def compatible_copy_payload(payload: Mapping[str, Any], target: str = COMPATIBLE_COPY_V6) -> dict[str, Any]:
-    """A copy for older clients; the open manuscript and its save state are untouched.
-
-    ``translation_state`` (only v8 holds it) and ``entity_profiles`` (v7 and up)
-    are always dropped. The v5 target also
-    drops the v6 ``format_envelope`` and ``paragraph_protection``; the v6 target
-    keeps them, and the writer still picks the lowest format that holds what is
-    left, so a payload without v6 fields becomes a v5 or lower file.
-    """
-    copy = copy_payload(dict(payload))
-    copy.pop("translation_state", None)
-    copy.pop("entity_profiles", None)
-    if target == COMPATIBLE_COPY_V5:
-        for key in ("format_envelope", "paragraph_protection"):
-            copy.pop(key, None)
-    return copy
 
 
 def format_envelope_payload(envelope: sf.StructuredEnvelope) -> dict[str, Any]:
@@ -337,12 +312,15 @@ def build_proofsheet_export(
 def save_manuscript_file(
     path: Path,
     payload: dict[str, Any],
+    original: sr.Parts | None = None,
 ) -> tuple[dict[str, Any], sr.Parts, tuple[str, ...], bool]:
     """Save ``payload`` to ``path`` and return normalized post-save metadata.
 
     Raises ``WorkfileError`` or ``OSError`` on failure without mutating ``payload``.
     """
-    to_write, checks_left_out = sr.with_file_parts(payload)
+    # Preserve file records on an untouched upgrade without adopting stale
+    # results into the live review session.
+    to_write, checks_left_out = sr.with_file_parts(sr.with_parts(payload, original) if original else payload)
     written = save_workfile(path, to_write)
     adopted_parts, features = sr.adopt_file_features(payload, written.get("review_features") or ())
     return written, adopted_parts, features, checks_left_out

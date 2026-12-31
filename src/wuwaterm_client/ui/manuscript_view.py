@@ -53,9 +53,9 @@ from ..document_edits import (
     REASON_REJECTED, REASON_STALE, REASON_UNSAFE_REPAIR, CommandOutcome, EditOutcome, copy_payload,
 )
 from ..manuscript import (
-    MAX_PROTECTED_PARAGRAPHS, MAX_SEGMENT_CHOICE_HISTORY, WorkfileError, choice_conflict_groups,
+    MAX_SEGMENT_CHOICE_HISTORY, WorkfileError, choice_conflict_groups,
     empty_workfile, load_workfile,
-    sanitize_duplicate_choices, save_workfile,
+    sanitize_duplicate_choices,
 )
 from ..recovery import (LEGACY_DRAFT_NAME, REFUSED, DraftOffer, DraftWriter, RecoveryState, claim_draft,
                         offer_draft, release_lock, remove_draft, save_recovery)
@@ -67,8 +67,6 @@ from ..services.dictionary_bootstrap import STATE_ERROR
 from ..services.provenance_service import DictionaryProvenanceService
 from ..services.translation_runner import blank as _blank
 from ..services.workspace_io import (
-    COMPATIBLE_COPY_V5,
-    COMPATIBLE_COPY_V6,
     MAX_IMPORT_BYTES,
     STRUCTURED_SUFFIXES as _STRUCTURED_SUFFIXES,
     TEXT_SUFFIXES as _TEXT_SUFFIXES,
@@ -76,7 +74,6 @@ from ..services.workspace_io import (
     build_proofsheet_export,
     build_prose_export,
     build_structured_export,
-    compatible_copy_payload,
     format_envelope_payload,
     has_recovery_content,
     is_report_file,
@@ -505,7 +502,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.export_prose_button = QPushButton(strings.MANUSCRIPT_EXPORT_PROSE, self)
         self.export_prose_button.clicked.connect(self.export_prose)
         # The document's character profiles (v7): one button, so the inspector
-        # never widens. The compatible copy is a file action, in the File menu.
+        # never widens.
         self.entity_profiles_bar = QFrame(self)
         profiles_row = QHBoxLayout(self.entity_profiles_bar)
         profiles_row.setContentsMargins(0, 0, 0, 0)
@@ -3029,7 +3026,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if state.payload is None:
             return
         payload = dict(state.payload)
-        if state.translation_state is not None:
+        if "translation_state" not in payload and state.translation_state is not None:
             payload["translation_state"] = state.translation_state
         if not self.source_edit.can_display(payload["source"]) or not self.target_edit.can_display(payload["target"]):
             self.status_label.setText(strings.MANUSCRIPT_UNSUPPORTED_TEXT)
@@ -5030,67 +5027,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self.status_label.setText(strings.ENTITY_PROFILES_SAVED.format(count=len(profiles))
                                   if profiles else strings.ENTITY_PROFILES_CLEARED)
 
-    def save_compatible_copy(self, _checked: bool = False) -> bool:
-        """Write a copy for older clients; the open manuscript is not touched.
-
-        ``entity_profiles`` is always dropped. The v6 copy keeps the skeleton
-        and the protection, the v5 copy drops them too; either way the writer
-        picks the lowest format that holds what is left.
-        """
-        if not self._input_ready():
-            return False
-        box = QMessageBox(self)
-        box.setWindowTitle(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_TITLE)
-        box.setText(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_QUESTION)
-        v6_button = box.addButton(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_V6, QMessageBox.ButtonRole.AcceptRole)
-        v5_button = box.addButton(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_V5, QMessageBox.ButtonRole.AcceptRole)
-        box.addButton(strings.CANCEL_BUTTON, QMessageBox.ButtonRole.RejectRole)
-        box.exec()
-        clicked = box.clickedButton()
-        if clicked is v6_button:
-            return self.write_compatible_copy(COMPATIBLE_COPY_V6)
-        if clicked is v5_button:
-            return self.write_compatible_copy(COMPATIBLE_COPY_V5)
-        return False
-
-    def write_compatible_copy(self, target: str) -> bool:
-        """Ask for a destination and write the compatible copy there."""
-        default_name = ("wuwaterm-manuscript-v6-compatible.json" if target == COMPATIBLE_COPY_V6
-                        else "wuwaterm-manuscript-compatible.json")
-        name, _ = QFileDialog.getSaveFileName(
-            self, strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_TITLE, default_name,
-            strings.MANUSCRIPT_FILE_FILTER,
-        )
-        if not name:
-            return False
-        destination = Path(name)
-        if self._path is not None and destination.resolve() == self._path.resolve():
-            self.status_label.setText(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_OVER_MANUSCRIPT)
-            return False
-        copy = compatible_copy_payload(self._controller.reviews.file_payload(self._segment_cursor), target)
-        copy, checks_left_out = sr.with_file_parts(copy)
-        copy["alignments"] = self._controller.edits.ownership.query("legacy")
-        if target == COMPATIBLE_COPY_V6:
-            protection = self._controller.edits.ownership.protection()
-            if len(protection) > MAX_PROTECTED_PARAGRAPHS:
-                self.status_label.setText(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_V6_TOO_MANY_PROTECTED)
-                return False
-            if protection:
-                copy["paragraph_protection"] = protection
-            else:
-                copy.pop("paragraph_protection", None)
-        try:
-            written_format = save_workfile(destination, copy)["format"]
-        except (WorkfileError, OSError) as exc:
-            self.status_label.setText(strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_FAILED.format(reason=str(exc)))
-            return False
-        done_text = strings.MANUSCRIPT_SAVE_COMPATIBLE_COPY_DONE.format(
-            format=written_format, path=destination.name)
-        if checks_left_out:
-            done_text = f"{done_text} {strings.MANUSCRIPT_SAVE_CHECKS_LEFT_OUT}"
-        self.status_label.setText(done_text)
-        return True
-
     def confirm_discard(self) -> bool:
         if not self._input_ready():
             return False
@@ -5131,7 +5067,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         if self._structured is not None:
             to_write["format_envelope"] = format_envelope_payload(self._structured)
         try:
-            written, adopted_parts, features, checks_left_out = save_manuscript_file(path, to_write)
+            original = None if dropped else edits.unchanged_parts(self._segment_cursor)
+            written, adopted_parts, features, checks_left_out = save_manuscript_file(path, to_write, original)
         except WorkfileError as exc:
             if exc.code == "workfile_duplicate_choices":
                 self._conflict_mode = True
@@ -5153,22 +5090,15 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             # picker or failed write must not consume the reader's undo or redo.
             choices = {key: to_write[key] for key in ("choices", "semantic_decisions", "segments") if key in to_write}
             self._finish(edits.apply_edit(choices), editors=False)
-        for key in ("semantic_decisions", "semantic_texts", "semantic_history", "format_envelope",
-                    "entity_profiles"):
-            empty = key in ("format_envelope", "entity_profiles") and not written.get(key)
-            if key in written and not empty:
-                self._payload[key] = written[key]
-            else:
-                self._payload.pop(key, None)
-        if features:
-            self._payload["review_features"] = list(features)
-        else:
-            self._payload.pop("review_features", None)
+        self._payload.update({key: written[key] for key in (
+            "semantic_decisions", "semantic_texts", "semantic_history", "format_envelope", "entity_profiles",
+        )})
+        self._payload["review_features"] = list(features)
         if payload.get("segments"):
             edits.put_parts(adopted_parts)
         self._refresh_conflicts()
         self._path = path
-        self._controller.edits.mark_saved()
+        edits.mark_saved(original, self._segment_cursor)
         saved = strings.MANUSCRIPT_CONFLICTS_RESOLVED_SAVED if dropped else strings.MANUSCRIPT_SAVE_DONE
         self.status_label.setText(f"{saved} {strings.MANUSCRIPT_SAVE_CHECKS_LEFT_OUT}" if checks_left_out else saved)
         self._update_controls()
@@ -5309,7 +5239,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._refresh_my_terms()
         if not recovered:
             if imported is None:
-                edits.mark_saved()
+                edits.mark_saved(sr.parts_of(value), self._segment_cursor)
             self._clear_recovery_draft()
         self._update_controls(states=states)
         self.workbenchStatusChanged.emit()

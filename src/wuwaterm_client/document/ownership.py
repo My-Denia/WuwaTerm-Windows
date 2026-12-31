@@ -49,6 +49,7 @@ class Document:
     request: Any = None
     # Dispatching a request changes only its ticket, never what is saved.
     revision: object = field(default_factory=object)
+    restored_protection: bool = False
 
     @property
     def inferred(self):
@@ -71,6 +72,7 @@ class Document:
         """Keep the ropes in history. A live operation may still hold this exact view."""
         held = weakref.ref(self)
         snapshot, info, request, revision = self.snapshot, self.info, self.request, self.revision
+        restored_protection = self.restored_protection
 
         def restore(current: Document) -> Document:
             if (live := held()) is not None:
@@ -79,7 +81,7 @@ class Document:
             return Document(
                 current.source if source is None else source,
                 current.target if target is None else target,
-                snapshot, info, request, revision,
+                snapshot, info, request, revision, restored_protection,
             )
 
         return restore
@@ -90,8 +92,15 @@ class Document:
     def change(self, op, *, texts=None, token=None, **fields):
         handle, info, _ = _call(self.snapshot, op=op, **fields)
         source, target = texts or (self.source, self.target)
+        detached = self.restored_protection
+        if op == "restore_protection":
+            # The native layout distinguishes loose text and unaccepted
+            # proposals from actual links. Only the former need legacy data.
+            detached = not self.info["linked"] or any(
+                row["kind"] in ("loose", "proposal") for row in self.query("layout")[1]
+            )
         return Document(source, target, handle, info, self.request if token is None else token,
-                        self.revision if op == "mark" else object())
+                        self.revision if op == "mark" else object(), detached)
 
     def reuse(self, matches) -> tuple[Document, list[tuple[str, int, int, int]]]:
         """Apply the kernel's ascending original target edits in a single pass."""
@@ -104,7 +113,7 @@ class Document:
             cursor = end
         chunks.append(self.target[cursor:])
         edits.reverse()
-        return Document(self.source, "".join(chunks), handle, info), edits
+        return Document(self.source, "".join(chunks), handle, info, restored_protection=self.restored_protection), edits
 
     @cached_property
     def planned(self):
@@ -139,7 +148,7 @@ def edit(doc, side, start=None, end=None, text=None, *, texts=None):
         changed = {item["side"] for item in edits}
         source = _call(handle, op="text", side="source")[2] if "source" in changed else doc.source
         target = _call(handle, op="text", side="target")[2] if "target" in changed else doc.target
-        return Document(source, target, handle, info, doc.request)
+        return Document(source, target, handle, info, doc.request, restored_protection=doc.restored_protection)
     return doc.change("edit", texts=texts, edits=edits)
 
 
@@ -234,5 +243,5 @@ def land_over(doc, request, sent, start, end, text, refs=(), *, human=False):
     x = reply["at"]
     over = tuple(reply["over"]) if reply["over"] else None
     target = doc.target[:x] + reply["written"] + doc.target[over[1] if over else x:]
-    return Landing(Document(doc.source, target, handle, info, request), tuple(reply["source"]),
-                   x, over, reply["prefix"], reply["suffix"])
+    updated = Document(doc.source, target, handle, info, request, restored_protection=doc.restored_protection)
+    return Landing(updated, tuple(reply["source"]), x, over, reply["prefix"], reply["suffix"])

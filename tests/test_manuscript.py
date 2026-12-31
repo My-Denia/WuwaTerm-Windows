@@ -14,6 +14,19 @@ import pytest
 from wuwaterm_client import manuscript
 
 
+def assert_upgrade(payload: dict, expected: dict) -> str:
+    """Compare each historical field with its published canonical value."""
+    content = manuscript.serialize_workfile(payload)
+    upgraded = manuscript.parse_workfile(content)
+    assert upgraded["format"] == manuscript.WORKFILE_FORMAT_V8
+    assert len(upgraded) == 18
+    assert {k: upgraded[k] for k in expected if k != "format"} == {
+        k: v for k, v in expected.items() if k != "format"
+    }
+    assert manuscript.serialize_workfile(upgraded) == content
+    return content
+
+
 def sample() -> dict:
     source, target = "🌊 glass harbor", "抵达玻璃港。"
     start = source.index("glass harbor")
@@ -47,7 +60,7 @@ def test_real_file_roundtrip_preserves_user_data_and_history(tmp_path: Path) -> 
     path = tmp_path / "draft.json"
     manuscript.save_workfile(path, original)
     loaded = manuscript.load_workfile(path)
-    assert loaded == original
+    assert loaded == json.loads(assert_upgrade(original, original))
     assert not any("trusted" in snapshot or "active" in snapshot for snapshot in loaded["history"])
     assert [p.name for p in tmp_path.iterdir()] == [path.name]
 
@@ -57,7 +70,7 @@ def test_serializing_runtime_fields_never_exports_trust() -> None:
     original["trusted"] = True
     original["active"] = True
     exported = json.loads(manuscript.serialize_workfile(original))
-    assert set(exported) == {"format", "source", "target", "direction", "alignments", "choices", "history"}
+    assert len(exported) == 18 and "trusted" not in exported and "active" not in exported
     with pytest.raises(manuscript.WorkfileError) as error:
         manuscript.parse_workfile(json.dumps(original))
     assert error.value.code == "workfile_unsupported_format"
@@ -69,7 +82,7 @@ def test_a_long_draft_is_saved_without_applying_review_limit(tmp_path: Path) -> 
     draft["target"] = "字" * 3000
     path = tmp_path / "long.json"
     manuscript.save_workfile(path, draft)
-    assert manuscript.load_workfile(path) == draft
+    assert manuscript.load_workfile(path) == json.loads(assert_upgrade(draft, draft))
 
 
 def test_failed_replace_preserves_original_and_removes_temporary_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -202,7 +215,7 @@ def test_actual_web_and_client_read_each_others_files(contract_source) -> None:
                                               "conflictingPayload": conflicting_payload}),
                             text=True, encoding="utf-8", capture_output=True, check=True, timeout=30)
     response = json.loads(result.stdout)
-    assert response["parsed"] == payload
+    assert response["parsed"] == json.loads(assert_upgrade(payload, payload))
     assert manuscript.parse_workfile(response["webFile"]) == payload
     web_draft = manuscript.parse_workfile(response["webConflictFile"])
     assert manuscript.choice_conflict_groups(web_draft) == []
@@ -230,7 +243,7 @@ def test_web_v2_fixtures_are_accepted_and_rejected_with_the_same_codes(contract_
         parsed = manuscript.parse_workfile(raw)
         assert parsed["format"] == manuscript.WORKFILE_FORMAT_V2 == cases["format"]
         assert parsed == json.loads(raw)
-        assert manuscript.parse_workfile(manuscript.serialize_workfile(parsed)) == parsed
+        assert_upgrade(parsed, parsed)
     for case in cases["invalid"]:
         with pytest.raises(manuscript.WorkfileError) as error:
             manuscript.parse_workfile((folder / case["file"]).read_text(encoding="utf-8"))
@@ -259,9 +272,9 @@ def test_actual_web_and_client_read_each_others_v2_files(contract_source) -> Non
                                               for p in payloads]),
                             text=True, encoding="utf-8", capture_output=True, check=True, timeout=30)
     for payload, answer in zip(payloads, json.loads(result.stdout), strict=True):
-        assert answer["parsed"] == payload
+        assert answer["parsed"] == json.loads(assert_upgrade(payload, payload))
         assert manuscript.parse_workfile(answer["webFile"]) == payload
-        assert answer["webFile"] == manuscript.serialize_workfile(payload), "both writers produce the same bytes"
+        assert manuscript.serialize_workfile(manuscript.parse_workfile(answer["webFile"])) == manuscript.serialize_workfile(payload)
 
 
 def test_integral_float_alignment_offsets_are_read_as_int() -> None:
@@ -359,31 +372,22 @@ def test_save_and_serialize_skip_json_loads_for_valid_v1_to_v8(
         **v7,
         "translation_state": {"version": 1, "runs": [{"s": 0, "e": 5, "src": "model"}]},
     }
-    cases = [
-        ("v1", v1, manuscript.WORKFILE_FORMAT),
-        ("v2", v2, manuscript.WORKFILE_FORMAT_V2),
-        ("v3", v3, manuscript.WORKFILE_FORMAT_V3),
-        ("v4", v4, manuscript.WORKFILE_FORMAT_V4),
-        ("v5", v5, manuscript.WORKFILE_FORMAT_V5),
-        ("v6", v6, manuscript.WORKFILE_FORMAT_V6),
-        ("v7", v7, manuscript.WORKFILE_FORMAT_V7),
-        ("v8", v8, manuscript.WORKFILE_FORMAT_V8),
-    ]
+    cases = [v1, v2, v3, v4, v5, v6, v7, v8]
 
     def forbid_loads(*_args, **_kwargs):
         raise AssertionError("save/serialize must not re-parse valid workfiles with json.loads")
 
     monkeypatch.setattr(manuscript.json, "loads", forbid_loads)
-    for label, payload, expected_format in cases:
+    for label, payload in enumerate(cases, 1):
         content = manuscript.serialize_workfile(payload)
         path = tmp_path / f"{label}.json"
         written = manuscript.save_workfile(path, payload)
-        assert written["format"] == expected_format, label
+        assert written["format"] == manuscript.WORKFILE_FORMAT_V8, label
         assert path.read_text(encoding="utf-8") == content, label
-        assert orig_loads(content)["format"] == expected_format, label
+        assert orig_loads(content)["format"] == manuscript.WORKFILE_FORMAT_V8, label
 
     monkeypatch.setattr(manuscript.json, "loads", orig_loads)
-    for label, payload, _expected_format in cases:
+    for label, payload in enumerate(cases, 1):
         content = (tmp_path / f"{label}.json").read_text(encoding="utf-8")
         loaded = manuscript.load_workfile(tmp_path / f"{label}.json")
         assert manuscript.serialize_workfile(loaded) == content, label

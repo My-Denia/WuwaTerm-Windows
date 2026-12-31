@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from test_manuscript import assert_upgrade
 from wuwaterm_client import manuscript
 from wuwaterm_client import segment_records as sr
 from wuwaterm_client import structure
@@ -159,13 +160,13 @@ def _fixture_bytes(root: Path, case: dict) -> str:
     return raw
 
 
-def test_web_v5_fixture_is_canonical_bytes_or_exact_error_code(v5_case, contract_source) -> None:
+def test_web_v5_fixture_upgrades_or_returns_exact_error_code(v5_case, contract_source) -> None:
     root = contract_source("web") / "contracts" / "manuscript-v5"
     raw = _fixture_bytes(root, v5_case)
     if v5_case["valid"]:
         document = manuscript.parse_workfile(raw)
         canonical = (root / v5_case["canonical"]).read_text(encoding="utf-8")
-        assert manuscript.serialize_workfile(document) == canonical, v5_case["note"]
+        assert_upgrade(document, json.loads(canonical))
     else:
         assert _err(raw) == v5_case["error"], v5_case["note"]
 
@@ -205,29 +206,32 @@ def test_web_gap_fixture_records_are_this_pairing(contract_source) -> None:
 def test_the_v4_reader_still_refuses_each_v5_addition() -> None:
     """A file labelled v4 may hold none of the three v5 additions."""
     written = json.loads(manuscript.serialize_workfile(_document_payload()))
-    assert written["format"] == manuscript.WORKFILE_FORMAT_V5
+    assert written["format"] == manuscript.WORKFILE_FORMAT_V8
     assert written["review_features"] == [AMB]
-    as_v4 = {**written, "format": manuscript.WORKFILE_FORMAT_V4}
+    as_v4 = {k: v for k, v in written.items()
+             if k not in ("format_envelope", "paragraph_protection", "entity_profiles", "translation_state")}
+    as_v4["format"] = manuscript.WORKFILE_FORMAT_V4
     assert _err(json.dumps(as_v4, ensure_ascii=False)) == "workfile_unsupported_format"  # 14 keys
     del as_v4["review_features"]
     assert _err(json.dumps(as_v4, ensure_ascii=False)) == "workfile_invalid_content"  # the reason
 
 
 def test_v1_to_v4_files_still_read_and_carry_no_features() -> None:
-    v1 = manuscript.serialize_workfile(_document_payload(findings_reason=None))
-    assert json.loads(v1)["format"] == manuscript.WORKFILE_FORMAT
-    assert "review_features" not in manuscript.parse_workfile(v1)
-    v4 = manuscript.serialize_workfile(_document_payload(findings_reason="ordinary_word"))
-    assert json.loads(v4)["format"] == manuscript.WORKFILE_FORMAT_V4
-    assert "review_features" not in manuscript.parse_workfile(v4)
+    v1 = _document_payload(findings_reason=None)
+    v4 = dict(_document_payload(findings_reason="ordinary_word"), format=manuscript.WORKFILE_FORMAT_V4,
+              semantic_decisions=[], semantic_texts=[], semantic_history=[], segments=[], segment_choice_history=[],
+              progress={"current": None, "completed": []})
+    for legacy in (v1, v4):
+        parsed = manuscript.parse_workfile(json.dumps(legacy))
+        assert "review_features" not in parsed
+        assert_upgrade(parsed, legacy)
 
 
 # ---- the writer (v5 SPEC "Writing") -------------------------------------------
 
-def test_an_ambiguous_finding_alone_makes_the_file_v5_and_records_the_feature() -> None:
+def test_an_ambiguous_finding_alone_records_the_feature() -> None:
     content = manuscript.serialize_workfile(_document_payload())
     value = json.loads(content)
-    assert list(value)[-1] == "review_features" and len(value) == 14
     assert value["review_features"] == [AMB]
     assert manuscript.serialize_workfile(manuscript.parse_workfile(content)) == content
 
@@ -257,11 +261,11 @@ def _long_payload(records_features: list | None, *, file_features: list | None =
     return payload, pairs
 
 
-def test_records_made_under_the_feature_make_v5_and_mixed_features_write_stale() -> None:
-    # Every done record made with the feature: v5, all done.
+def test_mixed_features_write_stale_records() -> None:
+    # Every done record made with the feature: all done.
     payload, _ = _long_payload([[AMB], [AMB], [AMB]])
     value = json.loads(manuscript.serialize_workfile(payload))
-    assert value["format"] == manuscript.WORKFILE_FORMAT_V5 and value["review_features"] == [AMB]
+    assert value["format"] == manuscript.WORKFILE_FORMAT_V8 and value["review_features"] == [AMB]
     assert [r["status"] for r in value["segments"]] == ["done", "done", "done"]
     # The runtime key never reaches the file.
     assert all("features" not in r for r in value["segments"])
@@ -271,9 +275,6 @@ def test_records_made_under_the_feature_make_v5_and_mixed_features_write_stale()
     value = json.loads(manuscript.serialize_workfile(payload))
     assert value["review_features"] == [AMB]
     assert [r["status"] for r in value["segments"]] == ["stale", "done", "stale"]
-    # No feature anywhere: the lowest format, v3.
-    payload, _ = _long_payload([None, None, None])
-    assert json.loads(manuscript.serialize_workfile(payload))["format"] == manuscript.WORKFILE_FORMAT_V3
     # A file's features describe records without their own key.
     payload, _ = _long_payload(None, file_features=[AMB])
     value = json.loads(manuscript.serialize_workfile(payload))
@@ -416,15 +417,15 @@ def test_one_invalidated_alignment_leaves_the_other_records_done() -> None:
     assert parts.progress["completed"] == [0, 2]
     content = manuscript.serialize_workfile(sr.with_parts(payload, parts))
     value = json.loads(content)
-    assert value["format"] == manuscript.WORKFILE_FORMAT_V5 and value["review_features"] == []
+    assert value["format"] == manuscript.WORKFILE_FORMAT_V8 and value["review_features"] == []
     assert manuscript.serialize_workfile(manuscript.parse_workfile(content)) == content
-    # The alignment comes back (undo): segmentation-v1 again, and the file is v3.
+    # The alignment comes back (undo): segmentation-v1 again.
     payload["alignments"] = alignments
     pairs, version = pair_segments_with_gaps(source, target, alignments=alignments)
     parts = sr.normalize(sr.with_parts(payload, parts), pairs, BASIS, version=version)
     assert {r["segmentation_version"] for r in parts.segments} == {SEGMENTATION_VERSION}
-    assert json.loads(manuscript.serialize_workfile(sr.with_parts(payload, parts)))["format"] == \
-        manuscript.WORKFILE_FORMAT_V3
+    reopened = manuscript.parse_workfile(manuscript.serialize_workfile(sr.with_parts(payload, parts)))
+    assert {r["segmentation_version"] for r in reopened["segments"]} == {SEGMENTATION_VERSION}
 
 
 # ---- Layer 1 is never stored (ADR 0022, v5 SPEC) ------------------------------

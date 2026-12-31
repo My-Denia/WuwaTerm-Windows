@@ -509,7 +509,7 @@ def test_inserting_a_copy_during_review_saves_the_current_segment_numbers(monkey
         # A partial run is already saveable. No speculative round-trips
         # through the writer for each result or on final completion.
         with monkeypatch.context() as guard:
-            guard.setattr(files, "_encode_workfile", lambda *_: pytest.fail("unexpected file write"))
+            guard.setattr(files, "_encode_v8_workfile", lambda *_, **__: pytest.fail("unexpected file write"))
             controller.reviews.start_review()
             await until(lambda: len(client.semantic_calls) == 2)
             first = controller.reviews.file_payload()["semantic_history"][-1]
@@ -660,7 +660,7 @@ def test_cancelling_mid_segment_keeps_the_stored_results_and_stops_the_loop() ->
         assert controller.edits.payload["segments"][0]["status"] == "done"
         assert controller.edits.payload["segments"][1]["result"] is None
         assert len(client.semantic_calls) == 1
-        assert controller.edits.payload.get("semantic_history") is None
+        assert controller.edits.payload["semantic_history"] == []
         assert "refresh_semantic" in host.calls and "update_controls" in host.calls
     asyncio.run(scenario())
 
@@ -993,7 +993,7 @@ def test_profile_edits_preserve_the_checked_segment_and_its_term_choice() -> Non
         assert edits.payload["segments"] is checked
         assert edits.payload["entity_profiles"][0]["rendering"] == "Jinhsi"
         controller.undo()
-        assert "entity_profiles" not in edits.payload
+        assert edits.payload["entity_profiles"] == []
         assert choices(controller)[0]["choice"] == sr.NOT_A_TERM
         controller.redo()
         assert choices(controller)[0]["choice"] == sr.NOT_A_TERM

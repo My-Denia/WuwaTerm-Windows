@@ -1,5 +1,5 @@
 """Manuscript v6 (``wuwaterm-manuscript-v6``): the format envelope, paragraph
-protection, lowest-format writing and the safety gates.
+protection, v8 migration and the safety gates.
 
 Pure Python: imports only ``manuscript``, so it runs without the native kernel,
 PySide6 or keyring, and uses only synthetic / public Wuthering Waves game terms.
@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 
 import pytest
+from test_manuscript import assert_upgrade
 
 from wuwaterm_client import manuscript
 
@@ -87,18 +88,17 @@ def pytest_generate_tests(metafunc):
                              ids=[case["file"] for case in cases] or ["<unconfigured>"])
 
 
-def test_web_v6_fixture_is_canonical_bytes_or_exact_error_code(v6_case, contract_source) -> None:
+def test_web_v6_fixture_upgrades_or_returns_exact_error_code(v6_case, contract_source) -> None:
     root = contract_source("web") / "contracts" / "manuscript-v6"
     raw = (root / v6_case["file"]).read_text(encoding="utf-8")
     if v6_case["group"] == "valid":
         document = manuscript.parse_workfile(raw)
         canonical = (root / v6_case["canonical"]).read_text(encoding="utf-8")
-        assert manuscript.serialize_workfile(document) == canonical, v6_case.get("note")
+        assert_upgrade(document, json.loads(canonical))
     elif v6_case["group"] == "tampered":
         # The container reads it and keeps its bytes; only the runtime may
         # reject the skeleton (test_workspace_v6, which has the kernel).
-        content = manuscript.serialize_workfile(manuscript.parse_workfile(raw))
-        assert content == raw, v6_case.get("note")
+        assert_upgrade(manuscript.parse_workfile(raw), json.loads(raw))
     else:
         assert _err(raw) == v6_case["error"], v6_case.get("note")
 
@@ -122,32 +122,21 @@ def test_web_v6_fixture_index_is_complete(contract_source) -> None:
     assert index["limits"]["max_paragraph_protection"] == manuscript.MAX_PROTECTED_PARAGRAPHS
 
 
-# ---- lowest format, exact bytes ----------------------------------------------
-
-def test_empty_v6_fields_keep_the_lower_format_and_its_bytes() -> None:
-    plain = manuscript.empty_workfile()
-    plain.update(source="今汐", target="Jinhsi", direction="zh")
-    with_empty_fields = {**plain, "format_envelope": None, "paragraph_protection": []}
-    assert manuscript.serialize_workfile(with_empty_fields) == manuscript.serialize_workfile(plain)
-    assert "format_envelope" not in manuscript.parse_workfile(manuscript.serialize_workfile(with_empty_fields))
-
-
-def test_a_protected_paragraph_alone_makes_the_file_v6() -> None:
+def test_protection_round_trips_without_an_envelope() -> None:
     content = manuscript.serialize_workfile(_payload(protection=[_protection()]))
     value = json.loads(content)
-    assert value["format"] == V6
-    assert list(value)[-2:] == ["format_envelope", "paragraph_protection"]
+    assert value["format"] == manuscript.WORKFILE_FORMAT_V8
     assert value["format_envelope"] is None
     document = manuscript.parse_workfile(content)
     assert document["paragraph_protection"] == [_protection()]
     assert manuscript.serialize_workfile(document) == content
 
 
-def test_an_envelope_alone_makes_the_file_v6_and_round_trips_verbatim() -> None:
+def test_an_envelope_alone_round_trips_verbatim() -> None:
     envelope = _envelope()
     content = manuscript.serialize_workfile(_payload(envelope=envelope))
     value = json.loads(content)
-    assert value["format"] == V6 and value["format_envelope"] == envelope
+    assert value["format"] == manuscript.WORKFILE_FORMAT_V8 and value["format_envelope"] == envelope
     assert value["paragraph_protection"] == []
     assert manuscript.serialize_workfile(manuscript.parse_workfile(content)) == content
 
@@ -173,8 +162,15 @@ def test_an_over_cap_payload_fails_closed_instead_of_dropping_v6_fields(monkeypa
 
 # ---- the safety gates --------------------------------------------------------
 
+def _v6_content() -> str:
+    value = dict(_payload(envelope=_envelope()), format=V6, semantic_decisions=[], semantic_texts=[],
+                 semantic_history=[], segments=[], segment_choice_history=[], progress={"current": None, "completed": []},
+                 review_features=[], paragraph_protection=[])
+    return json.dumps(value, separators=(",", ":"))
+
+
 def test_a_repeated_key_is_rejected_before_json_can_hide_it() -> None:
-    content = manuscript.serialize_workfile(_payload(envelope=_envelope()))
+    content = _v6_content()
     duplicated = content[:-1] + ', "format": "wuwaterm-manuscript-v5"}'
     assert _err(duplicated) == "workfile_invalid_content"
     nested = content.replace('"slot_count":1', '"slot_count":1, "slot_count":1', 1)
@@ -182,7 +178,7 @@ def test_a_repeated_key_is_rejected_before_json_can_hide_it() -> None:
 
 
 def test_an_escaped_v6_label_still_triggers_the_duplicate_check() -> None:
-    content = manuscript.serialize_workfile(_payload(envelope=_envelope()))
+    content = _v6_content()
     escaped = content.replace('"wuwaterm-manuscript-v6"', '"wuwaterm-manuscript-v\\u0036"', 1)
     assert escaped != content
     duplicated_target = escaped.replace('"target":', '"target": "x", "target":', 1)
@@ -192,7 +188,7 @@ def test_an_escaped_v6_label_still_triggers_the_duplicate_check() -> None:
 
 
 def test_a_dangerous_key_is_forbidden_before_duplicates() -> None:
-    content = manuscript.serialize_workfile(_payload(envelope=_envelope()))
+    content = _v6_content()
     for key in ("__proto__", "constructor", "prototype"):
         assert _err(content.replace('"kind":', f'"{key}": 1, "kind":', 1)) == "workfile_forbidden_field"
     escaped = content.replace('"kind":', '"\\u005f_proto__": 1, "kind":', 1)
@@ -346,13 +342,17 @@ def test_the_generated_python_contract_carries_the_v6_dtos(contract_source) -> N
 
 def test_reopen_preserves_protection_for_aligned_and_unaligned_old_files() -> None:
     from wuwaterm_client.document.ownership import Document, edit
-    from wuwaterm_client.document.state import decode, encode
+    from wuwaterm_client.document.state import decode, encode, file_fields
 
     for source in ("S0", "S0\n\nS1", "S0\n\nS1\n\nS2"):
         entry = _protection(1, "P1")
         doc = Document.reopen(source, "P0\n\nP1").restore([entry])
         assert doc.protection() == [entry]
         assert not any(row["trusted"] for row in doc.query("memory"))
+        for draft in (True, False):
+            fields = file_fields(doc, draft=draft)
+            reopened = decode(fields["translation_state"], source, doc.target, fields["paragraph_protection"])
+            assert reopened.protection() == [entry]
 
     # Splitting \r and \n across adjacent pieces must not shift line indices.
     s_cr, t_cr = "a\r\n\r\nb\r\n\r\nc", "m1\r\n\r\nH2\r\n\r\nm3"

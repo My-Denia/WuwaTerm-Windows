@@ -53,30 +53,12 @@ def copy_payload(value: Mapping[str, Any]) -> dict[str, Any]:
     return {key: item if key in PART_KEYS else copy.deepcopy(item) for key, item in value.items()}
 
 
-def normalize_semantic(payload: dict) -> dict:
-    """Semantic keys are present together, and only with semantic data.
-
-    A manuscript without semantic data stays byte-for-byte a v1 workfile, so
-    an untouched draft never looks edited because of an empty list.
-    """
-    decisions = payload.get("semantic_decisions") or []
-    history = payload.get("semantic_history") or []
-    if decisions or history:
-        payload["semantic_decisions"], payload["semantic_history"] = decisions, history
-        payload["semantic_texts"] = payload.get("semantic_texts") or []
-    else:
-        for key in ("semantic_decisions", "semantic_texts", "semantic_history"):
-            payload.pop(key, None)
-    return payload
-
-
 def draft_of(payload: Mapping[str, Any]) -> dict[str, Any]:
     """The undoable draft of ``payload``: editable keys and decisions copied,
     the long-mode parts shared by reference. The history entry itself holds
     the immutable unit snapshot, including pairing and approval."""
     value = {key: payload[key] for key in DRAFT_KEYS}
-    if payload.get("entity_profiles"):
-        value["entity_profiles"] = payload["entity_profiles"]
+    value["entity_profiles"] = payload.get("entity_profiles", [])
     # Decisions are part of the draft, so undo and redo take them back too.
     value["semantic_decisions"] = payload.get("semantic_decisions", [])
     value = copy.deepcopy(value)
@@ -87,29 +69,13 @@ def draft_of(payload: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def restore_draft_into(payload: dict[str, Any], value: Mapping[str, Any]) -> None:
-    """Write ``value`` into ``payload`` in place, normalized as the payload
-    holds semantic keys."""
-    value = copy_payload(dict(value))
-    decisions = value.pop("semantic_decisions", [])
-    for key in PART_KEYS:
-        payload.pop(key, None)
-    payload.update(value)
-    if not value.get("entity_profiles"):
-        # An empty list and an absent key are the same file state: only a
-        # non-empty list is kept, so clearing profiles is never a phantom edit.
-        payload.pop("entity_profiles", None)
-    payload["semantic_decisions"] = decisions
-    payload.setdefault("semantic_history", [])
-    payload.setdefault("semantic_texts", [])
-    normalize_semantic(payload)
+    """Restore editable fields without replacing later review history."""
+    payload.update(copy_payload(value))
 
 
 def merge_draft(before: Mapping[str, Any], value: Mapping[str, Any]) -> dict[str, Any]:
     """Copy changed fields. Only an explicit parts edit can clear long-mode records."""
-    merged = {**before, **copy_payload(value)}
-    if not merged.get("entity_profiles"):
-        merged.pop("entity_profiles", None)
-    return normalize_semantic(merged)
+    return {**before, **copy_payload(value)}
 
 
 @dataclass(frozen=True)
