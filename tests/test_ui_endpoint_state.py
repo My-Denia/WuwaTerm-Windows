@@ -36,6 +36,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtWidgets import QApplication, QDialog, QWidget  # noqa: E402
 
 from wuwaterm_client import strings  # noqa: E402
+from wuwaterm_client.api import TermMatch, TermsResult
 from wuwaterm_client.config import ClientConfig  # noqa: E402
 from wuwaterm_client.errors import ERROR_OFFLINE, ClientError  # noqa: E402
 from wuwaterm_client.ui import main_window as main_window_module  # noqa: E402
@@ -327,7 +328,13 @@ def test_changing_the_address_cancels_in_flight_work_and_clears_stale_answers(
     window.translate_view._task, window.terms_view._task, window.status_view._task = tasks
     window.translate_view.result_edit.setPlainText("Jinhsi")
     window.translate_view.status_label.setText("Exact dictionary match")
-    window.terms_view.table.setRowCount(4)
+    window.terms_view._render_result(
+        TermsResult(
+            "今汐",
+            tuple(TermMatch(f"今汐{i}", f"Jinhsi{i}", "resonator", 1.0, "exact") for i in range(4)),
+            "req-old",
+        )
+    )
     window.status_view.service_version_value.setText("0.2.1")
     window.status_view.term_count_value.setText("1234")
     window.status_view.status_label.setText("Loading...")
@@ -342,7 +349,7 @@ def test_changing_the_address_cancels_in_flight_work_and_clears_stale_answers(
     assert [task.cancelled for task in tasks] == [True, True, True]
     assert window.translate_view.result_edit.toPlainText() == ""
     assert window.translate_view.status_label.text() == ""
-    assert window.terms_view.table.rowCount() == 0
+    assert window.terms_view.table.model().rowCount() == 0
     assert window.status_view.status_label.text() == ""
     for stale in ("0.2.1", "1234"):
         assert stale not in (

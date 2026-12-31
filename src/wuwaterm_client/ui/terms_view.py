@@ -42,7 +42,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt, Signal
 from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QFrame,
@@ -55,8 +55,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSplitter,
-    QTableWidget,
-    QTableWidgetItem,
+    QTableView,
     QVBoxLayout,
     QWidget,
 )
@@ -200,6 +199,179 @@ def pair_for_direction(zh: str, en: str, direction: str) -> tuple[str, str]:
     return clean_zh, clean_en
 
 
+class _TermsTableModel(QAbstractTableModel):
+    """Single result model for smart, four-language exact and candidate lookups."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._matches: tuple = ()
+        self._columns: tuple[str, ...] = _COLUMNS
+        self._mode: str = "smart"
+        self._localized_result: LocalizedTermsResult | LocalizedTermCandidatesResult | None = None
+        self._localized_has_exact: bool = False
+        self._korean_font = QFont(_KOREAN_FONT)
+
+    @property
+    def matches(self) -> tuple:
+        return self._matches
+
+    @property
+    def localized_result(self) -> LocalizedTermsResult | LocalizedTermCandidatesResult | None:
+        return self._localized_result
+
+    @property
+    def localized_has_exact(self) -> bool:
+        return self._localized_has_exact
+
+    def match_at(self, row: int) -> Any:
+        return self._matches[row] if 0 <= row < len(self._matches) else None
+
+    def categories(self) -> list[str]:
+        return sorted({match.category for match in self._matches})
+
+    def rowCount(self, parent: QModelIndex | None = None) -> int:
+        return 0 if parent is not None and parent.isValid() else len(self._matches)
+
+    def columnCount(self, parent: QModelIndex | None = None) -> int:
+        return 0 if parent is not None and parent.isValid() else len(self._columns)
+
+    def headerData(
+        self,
+        section: int,
+        orientation: Qt.Orientation,
+        role: int = Qt.ItemDataRole.DisplayRole,
+    ) -> Any:
+        if (
+            orientation == Qt.Orientation.Horizontal
+            and role == Qt.ItemDataRole.DisplayRole
+            and 0 <= section < len(self._columns)
+        ):
+            return self._columns[section]
+        return super().headerData(section, orientation, role)
+
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
+        if not index.isValid():
+            return None
+        row = index.row()
+        col = index.column()
+        if not (0 <= row < len(self._matches) and 0 <= col < len(self._columns)):
+            return None
+        match = self._matches[row]
+        if role == Qt.ItemDataRole.UserRole:
+            return match
+        if role == Qt.ItemDataRole.FontRole:
+            if (
+                self._mode != "smart"
+                and _LOCALIZED_COLUMN_LANGS.get(col) == "ko"
+                and getattr(match, "ko", None)
+            ):
+                return self._korean_font
+            return None
+        if role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+            return None
+        if self._mode == "smart":
+            if col == 0:
+                return match.zh
+            if col == 1:
+                return match.en
+            if col == 2:
+                return category_display_label(match.category)
+            if col == 3:
+                return f"{match.score:.2f}"
+            return _REASON_LABELS.get(match.reason, match.reason)
+        if col == 0:
+            return match.zh
+        if col == 1:
+            return match.en
+        if col == 2:
+            return match.ja or strings.TERMS_MISSING_SURFACE
+        if col == 3:
+            return match.ko or strings.TERMS_MISSING_SURFACE
+        if col == 4:
+            return category_display_label(match.category)
+        return _match_kind_label(_localized_match_kind(match))
+
+    def set_columns(self, mode: str, columns: tuple[str, ...]) -> None:
+        if self._mode == mode and self._columns == columns:
+            return
+        self.beginResetModel()
+        self._mode = mode
+        self._columns = columns
+        self.endResetModel()
+
+    def set_smart_matches(self, matches: tuple) -> None:
+        self.beginResetModel()
+        self._mode = "smart"
+        self._columns = _COLUMNS
+        self._matches = matches
+        self._localized_result = None
+        self._localized_has_exact = False
+        self.endResetModel()
+
+    def set_localized_result(
+        self,
+        result: LocalizedTermsResult | LocalizedTermCandidatesResult,
+        *,
+        has_exact: bool,
+        is_candidate: bool,
+    ) -> None:
+        self.beginResetModel()
+        self._mode = "localized_candidates" if is_candidate else "localized"
+        self._columns = _LOCALIZED_CANDIDATE_COLUMNS if is_candidate else _LOCALIZED_COLUMNS
+        self._matches = result.matches
+        self._localized_result = result
+        self._localized_has_exact = has_exact
+        self.endResetModel()
+
+    def clear_localized_metadata(self) -> None:
+        self._localized_result = None
+        self._localized_has_exact = False
+
+    def clear_rows(self) -> None:
+        self._localized_result = None
+        self._localized_has_exact = False
+        if not self._matches:
+            return
+        self.beginResetModel()
+        self._matches = ()
+        self.endResetModel()
+
+
+class _TermsCategoryProxy(QSortFilterProxyModel):
+    """Non-destructive category filter over :class:`_TermsTableModel`."""
+
+    def __init__(self, source: _TermsTableModel, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._source = source
+        self._category: str | None = None
+        self.setSourceModel(source)
+
+    def set_category(self, category: str | None) -> None:
+        normalized = category if isinstance(category, str) else None
+        if normalized == self._category:
+            return
+        if hasattr(self, "beginFilterChange") and hasattr(self, "endFilterChange"):
+            self.beginFilterChange()
+            self._category = normalized
+            self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
+        else:
+            self._category = normalized
+            self.invalidateFilter()
+
+    def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
+        category = self._category
+        if category is None:
+            return True
+        match = self._source.match_at(source_row)
+        return match is not None and match.category == category
+
+    def match_at_proxy(self, proxy_row: int) -> Any:
+        if not 0 <= proxy_row < self.rowCount():
+            return None
+        src = self.mapToSource(self.index(proxy_row, 0))
+        return self._source.match_at(src.row()) if src.isValid() else None
+
+
 class TermsView(QWidget):
     """The term lookup area: one field, one button, one table."""
 
@@ -215,7 +387,6 @@ class TermsView(QWidget):
     # match_kind and optional ManuscriptLookupContext. Never carries ja/ko query.
     candidate_pair_selected = Signal(str, str, str, object)
     manuscript_return_requested = Signal(object)
-    manuscript_context_invalidated = Signal()
 
     def __init__(
         self,
@@ -237,7 +408,6 @@ class TermsView(QWidget):
         self._api_client = api_client
         self._task: asyncio.Task | None = None
         self._request_id: str | None = None
-        self._matches: tuple = ()
         # ``None`` means "not known yet": before the first capability
         # broadcast the four-language mode is attempted, and a server that
         # cannot serve it answers with its explicit 503 instead of an empty
@@ -251,8 +421,6 @@ class TermsView(QWidget):
         # Session-only pending review list, deduplicated by (source_lang, query).
         # Never persisted, never auto-filled; only an explicit click adds one.
         self._pending_items: list[tuple[str, str]] = []
-        self._last_localized_result: LocalizedTermCandidatesResult | LocalizedTermsResult | None = None
-        self._last_localized_has_exact = False
         self._manuscript_context: ManuscriptLookupContext | None = None
         self._manuscript_context_generation: int | None = None
 
@@ -334,24 +502,20 @@ class TermsView(QWidget):
 
         self.empty_card = EmptyStateCard(self)
 
-        self.table = QTableWidget(0, len(_COLUMNS), self)
-        self.table.setHorizontalHeaderLabels(list(_COLUMNS))
+        self._results_model = _TermsTableModel(self)
+        self._proxy_model = _TermsCategoryProxy(self._results_model, self)
+        self.table = QTableView(self)
+        self.table.setModel(self._proxy_model)
         self.table.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.Stretch
         )
         self.table.verticalHeader().setVisible(False)
-        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.table.itemSelectionChanged.connect(self._on_selection_changed)
-        self.table.cellDoubleClicked.connect(self._on_cell_double_clicked)
-        # One line per term. With wrapping left on, `resizeRowsToContents`
-        # below measures the longest cell against whatever width the column
-        # happens to have at that moment and gives that ONE row two or three
-        # lines of height - measured here as a 117px first row beside 45px
-        # neighbours, which reads as the top match being emphasised when it is
-        # only longer. A dictionary table is scanned down a column, so equal
-        # rows are the point; text too long for its column elides.
+        self.table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableView.SelectionMode.SingleSelection)
+        self.table.selectionModel().selectionChanged.connect(self._on_selection_changed)
+        self.table.doubleClicked.connect(self._on_index_double_clicked)
+        # One line per term, equal row height, elided when wider than its column.
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
         self.table.setWordWrap(False)
@@ -710,8 +874,7 @@ class TermsView(QWidget):
         return self._request_generation
 
     def _clear_localized_summary(self) -> None:
-        self._last_localized_result = None
-        self._last_localized_has_exact = False
+        self._results_model.clear_localized_metadata()
         self.localized_summary_label.clear()
         self.review_later_button.setVisible(False)
         self.add_personal_term_button.setVisible(False)
@@ -735,8 +898,7 @@ class TermsView(QWidget):
         if self._task is not None and not self._task.done():
             self._task.cancel()
         self.progress.stop()
-        self._matches = ()
-        self.table.setRowCount(0)
+        self._results_model.clear_rows()
         self._rebuild_category_filter()
         self._on_selection_changed()
         self._localized_blocked = False
@@ -749,13 +911,13 @@ class TermsView(QWidget):
         """Make the controls describe the selected mode, not the last one."""
         localized = self._selected_source_lang() is not None
         candidates = localized and self._localized_candidates_available()
+        mode = "localized_candidates" if candidates else ("localized" if localized else "smart")
         columns = (
             _LOCALIZED_CANDIDATE_COLUMNS
             if candidates
             else (_LOCALIZED_COLUMNS if localized else _COLUMNS)
         )
-        self.table.setColumnCount(len(columns))
-        self.table.setHorizontalHeaderLabels(list(columns))
+        self._results_model.set_columns(mode, columns)
         self.query_edit.setPlaceholderText(
             (
                 strings.TERMS_LOCALIZED_CANDIDATES_QUERY_PLACEHOLDER
@@ -785,8 +947,7 @@ class TermsView(QWidget):
         """
         self._localized_blocked = True
         self._clear_localized_summary()
-        self._matches = ()
-        self.table.setRowCount(0)
+        self._results_model.clear_rows()
         self._on_selection_changed()
         self._apply_request_id()
         direct = isinstance(self._api_client, DirectClient)
@@ -903,13 +1064,13 @@ class TermsView(QWidget):
         except ClientError as exc:
             if exc.code == ERROR_CANCELLED:
                 if generation == self._manuscript_context_generation:
-                    self.invalidate_manuscript_context()
+                    self.clear_manuscript_context()
                 return
             if generation == self._request_generation:
                 self._render_error(exc)
         except asyncio.CancelledError:
             if generation == self._manuscript_context_generation:
-                self.invalidate_manuscript_context()
+                self.clear_manuscript_context()
             return
         else:
             if generation == self._request_generation:
@@ -927,18 +1088,18 @@ class TermsView(QWidget):
         except ClientError as exc:
             if exc.code == ERROR_CANCELLED:
                 # Only `reset_for_endpoint_change` or a superseding lookup
-                # cancels. Drop silently, invalidating manuscript context only
+                # cancels. Drop silently, clearing manuscript context only
                 # when this generation still owns it.
                 if generation == self._manuscript_context_generation:
-                    self.invalidate_manuscript_context()
+                    self.clear_manuscript_context()
                 return
             if generation == self._request_generation:
                 self._render_error(exc)
         except asyncio.CancelledError:
             # Cancelled between awaits, outside the API client's own handler.
-            # Same silence, invalidating manuscript context only if current.
+            # Same silence, clearing manuscript context only if current.
             if generation == self._manuscript_context_generation:
-                self.invalidate_manuscript_context()
+                self.clear_manuscript_context()
             return
         else:
             if generation == self._request_generation:
@@ -963,8 +1124,7 @@ class TermsView(QWidget):
 
     def _clear_stale_candidates(self) -> None:
         """Drop previous rows and selection so old candidates cannot be adopted while loading."""
-        self._matches = ()
-        self.table.setRowCount(0)
+        self._results_model.clear_rows()
         self.table.clearSelection()
         self._rebuild_category_filter()
         self._on_selection_changed()
@@ -996,26 +1156,12 @@ class TermsView(QWidget):
         self.banner.clear()
         self._localized_blocked = False
         self._clear_localized_summary()
-        self.table.setColumnCount(len(_COLUMNS))
-        self.table.setHorizontalHeaderLabels(list(_COLUMNS))
-        self._matches = result.matches
+        self._results_model.set_smart_matches(result.matches)
         self.official_matches_updated.emit(result.matches)
         self._rebuild_category_filter()
-        self.table.setRowCount(len(result.matches))
-        for row, match in enumerate(result.matches):
-            values = (
-                match.zh, match.en, category_display_label(match.category),
-                f"{match.score:.2f}", _REASON_LABELS.get(match.reason, match.reason),
-            )
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                item.setToolTip(value)
-                self.table.setItem(row, column, item)
-        self.table.resizeRowsToContents()
         self._apply_request_id(result.request_id)
         if result.matches:
             self._filter_results()
-            self.table.selectRow(0)
             self._show_results()
             self.status_label.set_text(strings.STATUS_BAR_DONE)
         else:
@@ -1030,8 +1176,8 @@ class TermsView(QWidget):
             )
             self._show_empty_card()
             self.status_label.set_text(strings.TERMS_EMPTY)
-        # Replacing items can retain the same selected row without emitting
-        # itemSelectionChanged. Details must describe this response anyway.
+        # Replacing the model can retain row 0 without emitting a fresh
+        # selection change. Details must describe this response anyway.
         self._on_selection_changed()
 
     def _render_localized_result(
@@ -1040,7 +1186,6 @@ class TermsView(QWidget):
         """Project one four-language answer into the table and the detail panel."""
         self.banner.clear()
         self._localized_blocked = False
-        self._matches = result.matches
         is_candidate_result = isinstance(result, LocalizedTermCandidatesResult) or any(
             isinstance(match, LocalizedTermCandidateMatch) for match in result.matches
         )
@@ -1050,35 +1195,16 @@ class TermsView(QWidget):
         # prefix/contains candidate is a lexical suggestion, not an exact hit
         # of the query the owner typed (Core ADR 0028).
         self.official_matches_updated.emit(exact_matches)
-        columns = _LOCALIZED_CANDIDATE_COLUMNS if is_candidate_result else _LOCALIZED_COLUMNS
-        self.table.setColumnCount(len(columns))
-        self.table.setHorizontalHeaderLabels(list(columns))
+        self._results_model.set_localized_result(
+            result,
+            has_exact=has_exact,
+            is_candidate=is_candidate_result,
+        )
         self._rebuild_category_filter()
-        self.table.setRowCount(len(result.matches))
-        missing = strings.TERMS_MISSING_SURFACE
-        korean_font = QFont(_KOREAN_FONT)
-        for row, match in enumerate(result.matches):
-            values: tuple[str, ...] = (
-                match.zh,
-                match.en,
-                match.ja or missing,
-                match.ko or missing,
-                category_display_label(match.category),
-            )
-            if is_candidate_result:
-                values = (*values, _match_kind_label(_localized_match_kind(match)))
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                if _LOCALIZED_COLUMN_LANGS.get(column) == "ko" and match.ko:
-                    item.setFont(korean_font)
-                item.setToolTip(value)
-                self.table.setItem(row, column, item)
-        self.table.resizeRowsToContents()
         self._apply_request_id(result.request_id)
         self._render_localized_summary(result, has_exact=has_exact)
         if result.matches:
             self._filter_results()
-            self.table.selectRow(0)
             self._show_results()
             self.status_label.set_text(strings.STATUS_BAR_DONE)
         else:
@@ -1098,8 +1224,6 @@ class TermsView(QWidget):
         has_exact: bool,
     ) -> None:
         """Put the conclusion first and offer only the actions it supports."""
-        self._last_localized_result = result
-        self._last_localized_has_exact = has_exact
         total = len(result.matches)
         if has_exact:
             exact_count = len(filter_exact_localized_matches(result.matches))
@@ -1122,10 +1246,10 @@ class TermsView(QWidget):
         self.localized_summary_host.setVisible(True)
 
     def _refresh_summary_action_state(self) -> None:
-        result = self._last_localized_result
+        result = self._results_model.localized_result
         if result is None:
             return
-        show_miss = (not self._last_localized_has_exact) and bool(result.query)
+        show_miss = (not self._results_model.localized_has_exact) and bool(result.query)
         added = (result.source_lang, result.query) in self._pending_items
         self.review_later_button.setVisible(show_miss)
         self.review_later_button.setText(
@@ -1148,28 +1272,29 @@ class TermsView(QWidget):
         self.category_filter.blockSignals(True)
         self.category_filter.clear()
         self.category_filter.addItem(strings.TERMS_FILTER_ALL, None)
-        for category in sorted({match.category for match in self._matches}):
+        for category in self._results_model.categories():
             self.category_filter.addItem(category_display_label(category), category)
         self.category_filter.blockSignals(False)
+        self._proxy_model.set_category(None)
 
     def _filter_results(self) -> None:
         category = self.category_filter.currentData()
-        first_visible = -1
-        for row, match in enumerate(self._matches):
-            visible = category is None or match.category == category
-            self.table.setRowHidden(row, not visible)
-            if visible and first_visible < 0:
-                first_visible = row
-        if first_visible >= 0:
-            self.table.selectRow(first_visible)
+        self._proxy_model.set_category(category if isinstance(category, str) else None)
+        if self._proxy_model.rowCount() > 0:
+            self.table.selectRow(0)
         else:
             self.table.clearSelection()
         self._on_selection_changed()
 
+    def _selected_match(self) -> Any:
+        selection = self.table.selectionModel()
+        selected = selection.selectedRows() if selection is not None else []
+        if not selected:
+            return None
+        return self._proxy_model.match_at_proxy(selected[0].row())
+
     def _on_selection_changed(self) -> None:
-        selected = self.table.selectionModel().selectedRows()
-        row = selected[0].row() if selected else -1
-        match = self._matches[row] if 0 <= row < len(self._matches) else None
+        match = self._selected_match()
         self.detail_prompt.setVisible(match is None)
         self.detail_ko_label.setText(
             f"{strings.TERMS_COLUMN_KO}：" if isinstance(match, LocalizedTermMatch) else ""
@@ -1244,14 +1369,14 @@ class TermsView(QWidget):
 
     def _selected_surface(self, lang: str) -> str:
         """The selected row's surface for ``lang``, or an empty string."""
-        selected = self.table.selectionModel().selectedRows()
-        row = selected[0].row() if selected else -1
-        if not 0 <= row < len(self._matches):
-            return ""
-        match = self._matches[row]
+        match = self._selected_match()
         if not isinstance(match, LocalizedTermMatch):
             return ""
         return match.surface(lang) or ""
+
+    def _on_index_double_clicked(self, index: QModelIndex) -> None:
+        if index.isValid():
+            self._on_cell_double_clicked(index.row(), index.column())
 
     def _on_cell_double_clicked(self, row: int, column: int) -> None:
         """Copy one cell's language, in four-language mode only.
@@ -1264,9 +1389,9 @@ class TermsView(QWidget):
         if self._selected_source_lang() is None:
             return
         lang = _LOCALIZED_COLUMN_LANGS.get(column)
-        if lang is None or not 0 <= row < len(self._matches):
+        if lang is None:
             return
-        match = self._matches[row]
+        match = self._proxy_model.match_at_proxy(row)
         if not isinstance(match, LocalizedTermMatch):
             return
         surface = match.surface(lang)
@@ -1315,36 +1440,24 @@ class TermsView(QWidget):
             self._on_search_clicked(replace_in_flight=True)
 
     def clear_manuscript_context(self) -> None:
-        """Drop active manuscript lookup context without emitting invalidation."""
+        """Drop active manuscript lookup context."""
         self._manuscript_context = None
         self._manuscript_context_generation = None
         self.manuscript_context_bar.setVisible(False)
         self.manuscript_context_label.clear()
-
-    def invalidate_manuscript_context(self) -> None:
-        """Drop active manuscript return callback after error, cancellation or document switch."""
-        if self._manuscript_context is None:
-            self._manuscript_context_generation = None
-            return
-        self._manuscript_context = None
-        self._manuscript_context_generation = None
-        self.manuscript_context_bar.setVisible(False)
-        self.manuscript_context_label.clear()
-        self.manuscript_context_invalidated.emit()
 
     def _on_return_to_manuscript_clicked(self) -> None:
         ctx = self._manuscript_context
-        self.clear_manuscript_context()
         if ctx is not None:
             self.manuscript_return_requested.emit(ctx)
+            if self._manuscript_context == ctx:
+                self.clear_manuscript_context()
 
     def _on_adopt_pair_clicked(self) -> None:
         """Explicitly adopt the selected row's complete zh/en pair (never ja/ko query)."""
-        selected = self.table.selectionModel().selectedRows()
-        row = selected[0].row() if selected else -1
-        if not 0 <= row < len(self._matches):
+        match = self._selected_match()
+        if match is None:
             return
-        match = self._matches[row]
         zh = str(getattr(match, "zh", "") or "").strip()
         en = str(getattr(match, "en", "") or "").strip()
         if not zh or not en:
@@ -1355,18 +1468,19 @@ class TermsView(QWidget):
             else str(getattr(match, "reason", "exact") or "exact")
         )
         ctx = self._manuscript_context
-        self.clear_manuscript_context()
         self.candidate_pair_selected.emit(zh, en, match_kind, ctx)
+        if ctx is not None and self._manuscript_context == ctx:
+            self.clear_manuscript_context()
 
     def set_capabilities(self, capabilities: frozenset[str] | None) -> None:
         self._capabilities = capabilities
         self.knowledge_panel.set_capabilities(capabilities)
-        if not self._matches:
+        if not self._results_model.matches:
             self._apply_lookup_mode()
         self._on_selection_changed()
         if (
             self._selected_source_lang() is None
-            or self._matches
+            or self._results_model.matches
             or (self._task is not None and not self._task.done())
         ):
             return
@@ -1386,7 +1500,7 @@ class TermsView(QWidget):
 
     def _summary_copy_text(self) -> str:
         lines = [self.localized_summary_label.text()]
-        for match in self._matches:
+        for match in self._results_model.matches:
             if not isinstance(match, LocalizedTermMatch):
                 continue
             kind = _match_kind_label(_localized_match_kind(match))
@@ -1407,13 +1521,13 @@ class TermsView(QWidget):
         self._copy_detail(self._summary_copy_text())
 
     def _on_add_pending_clicked(self) -> None:
-        result = self._last_localized_result
-        if result is None or self._last_localized_has_exact:
+        result = self._results_model.localized_result
+        if result is None or self._results_model.localized_has_exact:
             return
         self.add_pending_item(result.source_lang, result.query)
 
     def _on_add_personal_term_clicked(self) -> None:
-        result = self._last_localized_result
+        result = self._results_model.localized_result
         if result is not None:
             self._request_personal_term(result.source_lang, result.query)
 
@@ -1438,7 +1552,8 @@ class TermsView(QWidget):
             self._refresh_summary_action_state()
             return False
         self._pending_items.append(key)
-        self._refresh_pending_panel()
+        self.pending_rows_layout.addWidget(self._create_pending_row(source_lang, clean))
+        self._update_pending_header()
         self._refresh_summary_action_state()
         self.status_label.set_text(strings.TERMS_PENDING_REVIEW_ADDED_NOTICE)
         return True
@@ -1446,67 +1561,69 @@ class TermsView(QWidget):
     def remove_pending_item(self, source_lang: str, query: str) -> bool:
         key = (source_lang, str(query or "").strip())
         try:
-            self._pending_items.remove(key)
+            index = self._pending_items.index(key)
         except ValueError:
             return False
-        self._refresh_pending_panel()
-        self._refresh_summary_action_state()
-        self.status_label.set_text(strings.TERMS_PENDING_REVIEW_REMOVED_NOTICE)
-        return True
-
-    def _refresh_pending_panel(self) -> None:
-        while self.pending_rows_layout.count():
-            item = self.pending_rows_layout.takeAt(0)
+        del self._pending_items[index]
+        item = self.pending_rows_layout.takeAt(index)
+        if item is not None:
             widget = item.widget()
             if widget is not None:
                 widget.setParent(None)
                 widget.deleteLater()
+        self._update_pending_header()
+        self._refresh_summary_action_state()
+        self.status_label.set_text(strings.TERMS_PENDING_REVIEW_REMOVED_NOTICE)
+        return True
+
+    def _update_pending_header(self) -> None:
         count = len(self._pending_items)
         if count == 0:
             self.pending_panel.setVisible(False)
             return
         self.pending_title_label.setText(strings.TERMS_PENDING_REVIEW_TITLE.format(n=count))
         self.pending_note_label.setText(strings.TERMS_PENDING_REVIEW_NOTE)
-        for source_lang, query in self._pending_items:
-            row = QFrame(self.pending_list_host)
-            row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(0, 0, 0, 0)
-            row_layout.setSpacing(8)
-            lang_label = _LOCALIZED_LANG_LABELS.get(source_lang, source_lang)
-            label = QLabel(f"{lang_label} · {query}", row)
-            label.setObjectName("secondaryText")
-            label.setWordWrap(True)
-            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-            label.setToolTip(query)
-            row_layout.addWidget(label, 1)
-            retry_button = QPushButton(strings.TERMS_PENDING_REVIEW_RETRY, row)
-            retry_button.setObjectName("linkButton")
-            retry_button.clicked.connect(
-                lambda _checked=False, lang=source_lang, text=query: self._requery_pending(lang, text)
-            )
-            copy_button = QPushButton(strings.TERMS_PENDING_REVIEW_COPY, row)
-            copy_button.setObjectName("linkButton")
-            copy_button.clicked.connect(
-                lambda _checked=False, text=query: self._copy_detail(text)
-            )
-            row_layout.addWidget(retry_button)
-            row_layout.addWidget(copy_button)
-            if source_lang in ("zh", "en"):
-                add_button = QPushButton(strings.TERMS_ADD_PERSONAL_TERM, row)
-                add_button.setObjectName("linkButton")
-                add_button.clicked.connect(
-                    lambda _checked=False, lang=source_lang, text=query: self._request_personal_term(lang, text)
-                )
-                row_layout.addWidget(add_button)
-            remove_button = QPushButton(strings.TERMS_PENDING_REVIEW_REMOVE, row)
-            remove_button.setObjectName("linkButton")
-            remove_button.clicked.connect(
-                lambda _checked=False, lang=source_lang, text=query: self.remove_pending_item(lang, text)
-            )
-            row_layout.addWidget(remove_button)
-            self.pending_rows_layout.addWidget(row)
         self.pending_panel.setVisible(True)
+
+    def _create_pending_row(self, source_lang: str, query: str) -> QFrame:
+        row = QFrame(self.pending_list_host)
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.setSpacing(8)
+        lang_label = _LOCALIZED_LANG_LABELS.get(source_lang, source_lang)
+        label = QLabel(f"{lang_label} · {query}", row)
+        label.setObjectName("secondaryText")
+        label.setWordWrap(True)
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        label.setToolTip(query)
+        row_layout.addWidget(label, 1)
+        retry_button = QPushButton(strings.TERMS_PENDING_REVIEW_RETRY, row)
+        retry_button.setObjectName("linkButton")
+        retry_button.clicked.connect(
+            lambda _checked=False, lang=source_lang, text=query: self._requery_pending(lang, text)
+        )
+        copy_button = QPushButton(strings.TERMS_PENDING_REVIEW_COPY, row)
+        copy_button.setObjectName("linkButton")
+        copy_button.clicked.connect(
+            lambda _checked=False, text=query: self._copy_detail(text)
+        )
+        row_layout.addWidget(retry_button)
+        row_layout.addWidget(copy_button)
+        if source_lang in ("zh", "en"):
+            add_button = QPushButton(strings.TERMS_ADD_PERSONAL_TERM, row)
+            add_button.setObjectName("linkButton")
+            add_button.clicked.connect(
+                lambda _checked=False, lang=source_lang, text=query: self._request_personal_term(lang, text)
+            )
+            row_layout.addWidget(add_button)
+        remove_button = QPushButton(strings.TERMS_PENDING_REVIEW_REMOVE, row)
+        remove_button.setObjectName("linkButton")
+        remove_button.clicked.connect(
+            lambda _checked=False, lang=source_lang, text=query: self.remove_pending_item(lang, text)
+        )
+        row_layout.addWidget(remove_button)
+        return row
 
     def _requery_pending(self, source_lang: str, query: str) -> None:
         if self._task is not None and not self._task.done():
@@ -1545,7 +1662,7 @@ class TermsView(QWidget):
 
     def _render_error(self, exc: ClientError) -> None:
         """Put a failed search where its own error code says it belongs."""
-        self.invalidate_manuscript_context()
+        self.clear_manuscript_context()
         presentation = presentation_for(exc.code)
         # The rows on screen answered the PREVIOUS query and this one has no
         # answer at all, so they are taken down before anything else is drawn.
@@ -1617,8 +1734,7 @@ class TermsView(QWidget):
         different claim from "there is no answer on this screen".
         """
         self._clear_localized_summary()
-        self._matches = ()
-        self.table.setRowCount(0)
+        self._results_model.clear_rows()
         self._on_selection_changed()
         # Not the first-launch wording: the owner HAS typed a term and asked
         # for it. "Type any term to start" under a failure banner reads as
@@ -1637,8 +1753,7 @@ class TermsView(QWidget):
         other describes a client that has never been asked anything.
         """
         self._clear_localized_summary()
-        self._matches = ()
-        self.table.setRowCount(0)
+        self._results_model.clear_rows()
         self._on_selection_changed()
         self._apply_request_id()
         if not self._api_client.is_configured:
@@ -1708,8 +1823,7 @@ class TermsView(QWidget):
         """
         self._clear_outcome_surfaces()
         self._clear_localized_summary()
-        self._matches = ()
-        self.table.setRowCount(0)
+        self._results_model.clear_rows()
         self._on_selection_changed()
         self._apply_request_id()
         self.empty_card.set_content(
@@ -1758,7 +1872,7 @@ class TermsView(QWidget):
         explanation the owner has.
         """
         self._apply_endpoint_state()
-        if self._matches or self.empty_card.isHidden():
+        if self._results_model.matches or self.empty_card.isHidden():
             return
         if (
             self._api_client.is_configured
@@ -1844,7 +1958,7 @@ class TermsView(QWidget):
         # longer has any machinery to defend against. Leaving it set means the
         # in-flight guard refuses that submit, which is what main did too.
         self._bump_request_generation()
-        self.invalidate_manuscript_context()
+        self.clear_manuscript_context()
         if self._task is not None and not self._task.done():
             self._task.cancel()
         self.progress.stop()

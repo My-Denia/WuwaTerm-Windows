@@ -830,6 +830,51 @@ class ConsistencyLqaCard(QFrame):
         self._issues_layout = QVBoxLayout(self.issues_host)
         self._issues_layout.setContentsMargins(0, 0, 0, 0)
         self._issues_layout.setSpacing(8)
+        self.term_picker = ChevronComboBox(self.issues_host)
+        self.term_picker.setAccessibleName(strings.MANUSCRIPT_CONSISTENCY_PICK)
+        self.term_picker.setSizeAdjustPolicy(
+            ChevronComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.term_picker.currentTextChanged.connect(self._on_term_picked)
+        self.term_picker.hide()
+        self._issues_layout.addWidget(self.term_picker)
+
+        self.issue_card = QFrame(self.issues_host)
+        self.issue_card.setObjectName("consistencyItem")
+        card_layout = QVBoxLayout(self.issue_card)
+        card_layout.setContentsMargins(8, 6, 8, 6)
+        card_layout.setSpacing(4)
+        self._collision_candidate_label = QLabel(self.issue_card)
+        self._collision_notice_label = QLabel(self.issue_card)
+        self._collision_notice_label.setObjectName("noticeText")
+        for label in (self._collision_candidate_label, self._collision_notice_label):
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            label.hide()
+            card_layout.addWidget(label)
+
+        self._retry_collision_button = _ElidingButton(
+            strings.MANUSCRIPT_CONSISTENCY_RETRY_COLLISION, self.issue_card
+        )
+        self._retry_collision_button.setObjectName("secondaryButton")
+        self._retry_collision_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self._retry_collision_button.setToolTip(strings.MANUSCRIPT_CONSISTENCY_RETRY_COLLISION)
+        self._retry_collision_button.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred
+        )
+        self._retry_collision_button.setEnabled(False)
+        self._retry_collision_button.clicked.connect(self._on_retry_collision_clicked)
+        self._retry_collision_button.hide()
+        card_layout.addWidget(self._retry_collision_button, 0, Qt.AlignmentFlag.AlignLeft)
+
+        self._issue_body = QWidget(self.issue_card)
+        self._issue_body_layout = QVBoxLayout(self._issue_body)
+        self._issue_body_layout.setContentsMargins(0, 0, 0, 0)
+        self._issue_body_layout.setSpacing(4)
+        card_layout.addWidget(self._issue_body)
+        self.issue_card.hide()
+        self._issues_layout.addWidget(self.issue_card)
         layout.addWidget(self.issues_host)
 
         self._on_preview_jump: Callable[[clqa.DocSpan | None, clqa.DocSpan | None], None] | None = None
@@ -837,16 +882,49 @@ class ConsistencyLqaCard(QFrame):
         self._on_preview_recheck: Callable[[], None] | None = None
         self._on_preview_cancel: Callable[[], None] | None = None
         self._on_preview_goto_official: Callable[[], None] | None = None
+        self._scan: clqa.ConsistencyScanResult | None = None
+        self._groups: dict[str, tuple[clqa.ConsistencyIssue, ...]] = {}
+        self._collisions: dict[str, str | clqa.KnownOfficialTerm] = {}
+        self._scan_enabled: bool = True
+        self._on_unify: Callable[[clqa.ConsistencyPropagationRequest, str, str], None] | None = None
+        self._on_jump: Callable[[clqa.DocSpan | None, clqa.DocSpan | None], None] | None = None
+        self._on_retry_collision: Callable[[str], None] | None = None
+        self._action_buttons: list[tuple[_ElidingButton, str]] = []
+        self._rendered_issue_key: tuple[str, tuple[clqa.ConsistencyIssue, ...]] | None = None
         self._has_scan_content: bool = False
         self.hide()
 
-    def _clear_issues(self, *, keep_picker: bool = False) -> None:
-        while self._issues_layout.count() > int(keep_picker):
-            item = self._issues_layout.takeAt(int(keep_picker))
+    @classmethod
+    def _clear_layout(cls, layout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
             if widget := item.widget():
                 widget.setEnabled(False)
                 widget.setParent(None)
                 widget.deleteLater()
+            elif child := item.layout():
+                cls._clear_layout(child)
+                child.deleteLater()
+
+    def _clear_issue_body(self) -> None:
+        self._clear_layout(self._issue_body_layout)
+        self._action_buttons.clear()
+        self._rendered_issue_key = None
+
+    def _reset_issue_detail(self) -> None:
+        self._clear_issue_body()
+        self._collision_candidate_label.clear()
+        self._collision_candidate_label.hide()
+        self._collision_notice_label.clear()
+        self._collision_notice_label.hide()
+        self._retry_collision_button.setEnabled(False)
+        self._retry_collision_button.hide()
+        if self.term_picker.count():
+            self.term_picker.blockSignals(True)
+            self.term_picker.clear()
+            self.term_picker.blockSignals(False)
+        self.term_picker.hide()
+        self.issue_card.hide()
 
     @staticmethod
     def _format_segments(indices: tuple[int, ...]) -> str:
@@ -857,7 +935,30 @@ class ConsistencyLqaCard(QFrame):
             return shown
         return strings.MANUSCRIPT_CONSISTENCY_SEGMENTS_ELLIPSIS.format(shown=shown)
 
-    def _add_places(self, column: QVBoxLayout, places: tuple[clqa.Occurrence, ...], on_jump, name: str) -> None:
+    def _trigger_jump(
+        self,
+        source_span: clqa.DocSpan | None,
+        target_span: clqa.DocSpan | None,
+    ) -> None:
+        if self._on_jump is not None:
+            self._on_jump(source_span, target_span)
+
+    def _trigger_unify(
+        self,
+        request: clqa.ConsistencyPropagationRequest,
+        source: str,
+        target: str,
+    ) -> None:
+        if self._on_unify is None or self._scan is None:
+            return
+        self._on_unify(replace(request, expected_snapshot=self._scan.snapshot), source, target)
+
+    def _on_retry_collision_clicked(self) -> None:
+        source = self.term_picker.currentText()
+        if self._retry_collision_button.isEnabled() and self._on_retry_collision is not None and source:
+            self._on_retry_collision(source)
+
+    def _add_places(self, column: QVBoxLayout, places: tuple[clqa.Occurrence, ...], name: str) -> None:
         """One control per visible spelling, including repeated hits in one unit."""
         if not places:
             return
@@ -868,21 +969,21 @@ class ConsistencyLqaCard(QFrame):
         if direct:
             for place in places:
                 label = strings.MANUSCRIPT_CONSISTENCY_JUMP_SEGMENT.format(n=place.segment_index + 1)
-                button = _ElidingButton(label)
+                button = _ElidingButton(label, self._issue_body)
                 button.setObjectName("commandButton")
                 button.setAccessibleName(f"{name} · {label}")
                 button.clicked.connect(
-                    lambda _=False, p=place, b=button: b.isEnabled() and on_jump(p.source_span, p.target_span)
+                    lambda _=False, p=place, b=button: b.isEnabled() and self._trigger_jump(p.source_span, p.target_span)
                 )
                 row.addWidget(button)
         else:
-            number = ChevronSpinBox()
+            number = ChevronSpinBox(self._issue_body)
             number.setAccessibleName(strings.MANUSCRIPT_CONSISTENCY_OCCURRENCE.format(name=name))
             number.setRange(1, len(places))
             number.setSuffix(f" / {len(places)}")
             number.setWrapping(True)
             number.setKeyboardTracking(False)
-            jump = _ElidingButton()
+            jump = _ElidingButton(parent=self._issue_body)
             jump.setObjectName("commandButton")
             number.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             row.addWidget(number)
@@ -892,7 +993,7 @@ class ConsistencyLqaCard(QFrame):
                 place = places[number.value() - 1]
                 jump.setText(strings.MANUSCRIPT_CONSISTENCY_JUMP_SEGMENT.format(n=place.segment_index + 1))
                 if reveal and jump.isEnabled():
-                    on_jump(place.source_span, place.target_span)
+                    self._trigger_jump(place.source_span, place.target_span)
 
             go(reveal=False)
             number.valueChanged.connect(go)
@@ -1172,6 +1273,121 @@ class ConsistencyLqaCard(QFrame):
         if self._on_preview_goto_official is not None:
             self._on_preview_goto_official()
 
+    def _on_term_picked(self, source: str) -> None:
+        if not self.term_picker.isEnabledTo(self) or not source or source not in self._groups:
+            return
+        self._show_term(source)
+
+    def _rebuild_issue_body(
+        self,
+        source: str,
+        issues: tuple[clqa.ConsistencyIssue, ...],
+    ) -> None:
+        self._clear_issue_body()
+        column = self._issue_body_layout
+
+        def add_label(text: str) -> None:
+            line = QLabel(text, self._issue_body)
+            line.setTextFormat(Qt.TextFormat.PlainText)
+            line.setWordWrap(True)
+            line.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            column.addWidget(line)
+
+        def add_action(
+            text: str,
+            request: clqa.ConsistencyPropagationRequest,
+            target: str,
+        ) -> None:
+            btn = _ElidingButton(text, self._issue_body)
+            btn.setObjectName("secondaryButton")
+            btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            btn.setToolTip(text)
+            btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+            btn.clicked.connect(
+                lambda _=False, b=btn, r=request, s=source, t=target: b.isEnabled() and self._trigger_unify(r, s, t)
+            )
+            column.addWidget(btn, 0, Qt.AlignmentFlag.AlignLeft)
+            self._action_buttons.append((btn, text))
+
+        for issue in issues:
+            if isinstance(issue, clqa.SourceInconsistencyIssue):
+                add_label(strings.MANUSCRIPT_CONSISTENCY_SUMMARY_INCONSISTENCY.format(
+                    source=source, n=len(issue.variants)))
+                for variant in issue.variants:
+                    add_action(
+                        strings.MANUSCRIPT_CONSISTENCY_UNIFY_TO.format(target=variant.display),
+                        clqa.ConsistencyPropagationRequest(
+                            kind=issue.kind,
+                            source=source,
+                            chosen_target=variant.display,
+                            segment_indices=issue.segment_indices,
+                        ),
+                        variant.display,
+                    )
+                    self._add_places(column, variant.occurrences, variant.display)
+            else:
+                avoid = issue.entry_kind == "avoid"
+                template = (
+                    strings.MANUSCRIPT_CONSISTENCY_SUMMARY_GLOSSARY_AVOID
+                    if avoid
+                    else strings.MANUSCRIPT_CONSISTENCY_SUMMARY_GLOSSARY
+                )
+                add_label(template.format(source=source, target=issue.expected_target))
+                if not avoid:
+                    add_action(
+                        strings.MANUSCRIPT_CONSISTENCY_APPLY_GLOSSARY.format(target=issue.expected_target),
+                        clqa.ConsistencyPropagationRequest(
+                            kind=issue.kind,
+                            source=source,
+                            entry_id=issue.entry_id,
+                            raw_target=issue.raw_target,
+                            expected_target=issue.expected_target,
+                            entry_kind=issue.entry_kind,
+                            segment_indices=issue.segment_indices,
+                        ),
+                        issue.expected_target,
+                    )
+                self._add_places(column, issue.segments, source)
+
+    def _sync_collision_and_actions(self, source: str) -> None:
+        state = self._collisions.get(clqa._collision_key(source))
+        candidate_text = ""
+        notice = ""
+        if isinstance(state, clqa.KnownOfficialTerm):
+            notice = strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=source)
+            if state.zh and state.en:
+                candidate_text = strings.MANUSCRIPT_CONSISTENCY_CANDIDATE.format(zh=state.zh, en=state.en)
+        elif state:
+            notice = strings.MANUSCRIPT_CONSISTENCY_WARNINGS[state].format(source=source)
+
+        if self._collision_candidate_label.text() != candidate_text:
+            self._collision_candidate_label.setText(candidate_text)
+        self._collision_candidate_label.setVisible(bool(candidate_text))
+
+        if self._collision_notice_label.text() != notice:
+            self._collision_notice_label.setText(notice)
+        self._collision_notice_label.setVisible(bool(notice))
+
+        show_retry = state in ("failed", "unready") and self._on_retry_collision is not None
+        self._retry_collision_button.setVisible(show_retry)
+        self._retry_collision_button.setEnabled(show_retry and self._scan_enabled)
+
+        truncated = bool(self._scan and self._scan.truncated)
+        can_unify = self._scan_enabled and not truncated and state is None
+        for btn, default_tip in self._action_buttons:
+            btn.setEnabled(can_unify)
+            btn.setToolTip(notice or default_tip)
+
+    def _show_term(self, source: str) -> None:
+        issues = self._groups.get(source)
+        if not issues:
+            return
+        issue_key = (source, issues)
+        if issue_key != self._rendered_issue_key:
+            self._rebuild_issue_body(source, issues)
+            self._rendered_issue_key = issue_key
+        self._sync_collision_and_actions(source)
+
     def render_scan(
         self,
         scan: clqa.ConsistencyScanResult,
@@ -1185,13 +1401,20 @@ class ConsistencyLqaCard(QFrame):
     ) -> None:
         # Group by the spelling the reader sees. Never transfer a decision,
         # collision status or patch scope between the entries in a group.
-        groups: dict[str, list[clqa.ConsistencyIssue]] = {}
+        grouped: dict[str, list[clqa.ConsistencyIssue]] = {}
         for issue in scan.issues:
-            groups.setdefault(issue.source, []).append(issue)
-        previous = self.issues_host.findChild(ChevronComboBox)
-        active = previous.currentText() if previous else ""
-        old_row = previous.currentIndex() if previous else 0
-        self._clear_issues()
+            grouped.setdefault(issue.source, []).append(issue)
+        groups = {source: tuple(items) for source, items in grouped.items()}
+
+        previous_sources = tuple(self._groups)
+        self._scan = scan
+        self._groups = groups
+        self._collisions = dict(collisions) if collisions else {}
+        self._scan_enabled = enabled
+        self._on_unify = on_unify
+        self._on_jump = on_jump
+        self._on_retry_collision = on_retry_collision
+
         self.issues_host.setEnabled(True)
         self.issues_host.setVisible(bool(groups))
         feedback = feedback_text or (strings.MANUSCRIPT_CONSISTENCY_TRUNCATED_NOTE if scan.truncated else "")
@@ -1203,94 +1426,26 @@ class ConsistencyLqaCard(QFrame):
         self._has_scan_content = bool(groups or feedback)
         self._sync_visibility()
         if not groups:
+            self._reset_issue_detail()
             return
 
-        picker = ChevronComboBox(self.issues_host)
-        picker.setAccessibleName(strings.MANUSCRIPT_CONSISTENCY_PICK)
-        picker.setSizeAdjustPolicy(ChevronComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        picker.addItems(list(groups))
-        picker.setCurrentIndex(picker.findText(active) if active in groups else min(old_row, len(groups) - 1))
-        self._issues_layout.addWidget(picker)
-        picker.setVisible(len(groups) > 1)
-
-        def show_term(source):
-            if not picker.isEnabledTo(self):
-                return
-            self._clear_issues(keep_picker=True)
-            card = QFrame(self.issues_host)
-            card.setObjectName("consistencyItem")
-            column = QVBoxLayout(card)
-            column.setContentsMargins(8, 6, 8, 6)
-            column.setSpacing(4)
-
-            def label(text, style=""):
-                line = QLabel(text, card)
-                line.setObjectName(style)
-                line.setTextFormat(Qt.TextFormat.PlainText)
-                line.setWordWrap(True)
-                line.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-                column.addWidget(line)
-
-            def button(text, allowed, click):
-                btn = _ElidingButton(text, card)
-                btn.setObjectName("secondaryButton")
-                btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-                btn.setEnabled(allowed)
-                btn.setToolTip(text)
-                btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-                btn.clicked.connect(lambda: btn.isEnabled() and click())
-                column.addWidget(btn, 0, Qt.AlignmentFlag.AlignLeft)
-                return btn
-
-            state = collisions.get(clqa._collision_key(source)) if collisions else None
-            notice = ""
-            if isinstance(state, clqa.KnownOfficialTerm):
-                notice = strings.MANUSCRIPT_CONSISTENCY_BLOCKED_OFFICIAL.format(source=source)
-                if state.zh and state.en:
-                    label(strings.MANUSCRIPT_CONSISTENCY_CANDIDATE.format(zh=state.zh, en=state.en))
-            elif state:
-                notice = strings.MANUSCRIPT_CONSISTENCY_WARNINGS[state].format(source=source)
-            if notice:
-                label(notice, "noticeText")
-                if state in ("failed", "unready") and on_retry_collision:
-                    button(strings.MANUSCRIPT_CONSISTENCY_RETRY_COLLISION, enabled,
-                           lambda _=False: on_retry_collision(source))
-
-            def preview(text, request, target):
-                btn = button(text, enabled and not scan.truncated and state is None,
-                             lambda _=False: on_unify(request, source, target))
-                if notice:
-                    btn.setToolTip(notice)
-
-            for issue in groups[source]:
-                if isinstance(issue, clqa.SourceInconsistencyIssue):
-                    label(strings.MANUSCRIPT_CONSISTENCY_SUMMARY_INCONSISTENCY.format(
-                        source=source, n=len(issue.variants)))
-                    for variant in issue.variants:
-                        preview(strings.MANUSCRIPT_CONSISTENCY_UNIFY_TO.format(target=variant.display),
-                                clqa.ConsistencyPropagationRequest(
-                                    kind=issue.kind, source=source, chosen_target=variant.display,
-                                    segment_indices=issue.segment_indices, expected_snapshot=scan.snapshot,
-                                ), variant.display)
-                        self._add_places(column, variant.occurrences, on_jump, variant.display)
-                else:
-                    avoid = issue.entry_kind == "avoid"
-                    template = (strings.MANUSCRIPT_CONSISTENCY_SUMMARY_GLOSSARY_AVOID if avoid
-                                else strings.MANUSCRIPT_CONSISTENCY_SUMMARY_GLOSSARY)
-                    label(template.format(source=source, target=issue.expected_target))
-                    if not avoid:
-                        preview(strings.MANUSCRIPT_CONSISTENCY_APPLY_GLOSSARY.format(target=issue.expected_target),
-                                clqa.ConsistencyPropagationRequest(
-                                    kind=issue.kind, source=source, entry_id=issue.entry_id,
-                                    raw_target=issue.raw_target, expected_target=issue.expected_target,
-                                    entry_kind=issue.entry_kind, segment_indices=issue.segment_indices,
-                                    expected_snapshot=scan.snapshot,
-                                ), issue.expected_target)
-                    self._add_places(column, issue.segments, on_jump, source)
-            self._issues_layout.addWidget(card)
-
-        picker.currentTextChanged.connect(show_term)
-        show_term(picker.currentText())
+        sources = tuple(groups)
+        if sources != previous_sources:
+            active = self.term_picker.currentText()
+            old_row = self.term_picker.currentIndex()
+            self.term_picker.blockSignals(True)
+            self.term_picker.clear()
+            self.term_picker.addItems(list(sources))
+            target_idx = (
+                self.term_picker.findText(active)
+                if active in groups
+                else min(max(old_row, 0), len(sources) - 1)
+            )
+            self.term_picker.setCurrentIndex(target_idx)
+            self.term_picker.blockSignals(False)
+        self.term_picker.setVisible(len(sources) > 1)
+        self.issue_card.show()
+        self._show_term(self.term_picker.currentText())
 
 
 
@@ -1467,7 +1622,7 @@ class SubtitleQaCard(QFrame):
         self.errors_only_check = QCheckBox(strings.SUBTITLE_QA_ERRORS_ONLY, self)
         self.errors_only_check.setAccessibleName(strings.SUBTITLE_QA_ERRORS_ONLY)
         self.errors_only_check.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        self.errors_only_check.toggled.connect(self._render_findings)
+        self.errors_only_check.toggled.connect(self._apply_findings_filter)
         controls.addWidget(self.errors_only_check)
         layout.addLayout(controls)
 
@@ -1521,12 +1676,14 @@ class SubtitleQaCard(QFrame):
             message=_subtitle_finding_message(finding),
         )
 
-    def _render_findings(self, *_args) -> None:
-        errors_only = self.errors_only_check.isChecked()
+    def _apply_findings_filter(self, *_args) -> None:
+        key = "error" if self.errors_only_check.isChecked() else "all"
+        self.findings_list.set_filter_key(key)
+        self.findings_list.setVisible(self.findings_list.count() > 0)
+
+    def _render_findings(self) -> None:
         rows: list[ReviewRow] = []
-        for finding in self._findings:
-            if errors_only and finding.severity != "error":
-                continue
+        for idx, finding in enumerate(self._findings):
             text = self._finding_text(finding)
             is_error = finding.severity == "error"
             rows.append(
@@ -1536,10 +1693,12 @@ class SubtitleQaCard(QFrame):
                     state_label=strings.MANUSCRIPT_VERDICT_CONFLICT if is_error else strings.MANUSCRIPT_VERDICT_NEEDS_REVIEW,
                     tooltip=text,
                     user_data=finding,
+                    filter_keys=frozenset({"all", "error"}) if is_error else frozenset({"all"}),
+                    row_id=(idx, finding.cue_index, finding.code, finding.detail, finding.severity),
                 )
             )
         self.findings_list.set_rows(rows)
-        self.findings_list.setVisible(bool(rows))
+        self._apply_findings_filter()
 
     def _jump_current(self) -> None:
         if self._on_jump is None:
@@ -1625,6 +1784,7 @@ class SubtitleQaCard(QFrame):
         self.errors_only_check.blockSignals(True)
         self.errors_only_check.setChecked(False)
         self.errors_only_check.blockSignals(False)
+        self.findings_list.set_filter_key("all")
         self.summary_label.clear()
         self.findings_list.set_rows(())
         self.findings_list.hide()

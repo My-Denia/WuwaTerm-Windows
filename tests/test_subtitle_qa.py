@@ -126,7 +126,13 @@ def test_subtitle_qa_summary_filter_findings_and_jump(qapp, tmp_path: Path) -> N
         for internal in ("cps_exceeded", "line_too_long", "timing_overlap", "invalid_duration"):
             assert internal not in joined
 
+        src_resets: list[int] = []
+        proxy_resets: list[int] = []
+        card.findings_list.source_model.modelReset.connect(lambda: src_resets.append(1))
+        card.findings_list.proxy_model.modelReset.connect(lambda: proxy_resets.append(1))
+
         card.errors_only_check.setChecked(True)
+        assert src_resets == [] and proxy_resets == []
         filtered = [
             card.findings_list.row_at_proxy(i).text
             for i in range(card.findings_list.count())
@@ -136,6 +142,7 @@ def test_subtitle_qa_summary_filter_findings_and_jump(qapp, tmp_path: Path) -> N
         assert view.target_edit.selected_raw_text() == target_two
 
         card.errors_only_check.setChecked(False)
+        assert src_resets == [] and proxy_resets == []
         assert card.findings_list.count() == 3
     finally:
         view.close()

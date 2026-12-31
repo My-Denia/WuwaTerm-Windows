@@ -129,12 +129,101 @@ def test_review_chooses_any_name_and_occurrence_without_building_every_card(qapp
         last = next(button for button in host.findChildren(QPushButton)
                     if button.text() == strings.MANUSCRIPT_CONSISTENCY_JUMP_SEGMENT.format(n=432))
         view._refresh_consistency_lqa()
-        assert host.findChild(QComboBox).currentText() == names[-1]
-        assert not last.isEnabled()
+        assert host.findChild(QComboBox) is picker
+        assert picker.currentText() == names[-1]
+        assert last in host.findChildren(QPushButton) and last.isEnabled()
         view.consistency_card.invalidate_actions()
+        assert not last.isEnabled()
         view.target_edit.set_raw_cursor_offset(0)
         host.findChild(QSpinBox).setValue(4)
         assert view.target_edit.raw_selection() is None and view.target_edit.raw_cursor_offset() == 0
+    finally:
+        view.cancel_background_work(clear_recovery_draft=True)
+        view.close()
+
+
+def test_consistency_card_reuses_detail_widgets_when_unchanged_and_isolates_same_spelling(
+    qapp, tmp_path
+) -> None:
+    store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-14T00:00:00Z")
+    store.add(source="秧秧", target="Yangyang", direction="en", kind="preferred_term")
+    view = ManuscriptView(_dummy_client(), termbase_store=store)
+    try:
+        src = "秧秧：请看这里。\n\n秧秧：快跟我来。\n\n秧秧：等等我。"
+        tgt = "Yangyang: Look over here.\n\nYanyang: Follow me.\n\nYanying: Wait."
+        payload = empty_workfile()
+        payload.update(source=src, target=tgt, direction="en")
+        view._replace_document(payload, None, _paired(payload))
+
+        card = view.consistency_card
+        picker_before = card.term_picker
+        card_before = card.issue_card
+        buttons_before = list(card.issues_host.findChildren(QPushButton))
+        labels_before = list(card.issues_host.findChildren(QLabel))
+
+        # Repeated identical notifications must reuse picker, detail card, labels, and buttons.
+        for _ in range(3):
+            view._refresh_consistency_lqa()
+        assert card.term_picker is picker_before
+        assert card.issue_card is card_before
+        assert list(card.issues_host.findChildren(QPushButton)) == buttons_before
+        assert list(card.issues_host.findChildren(QLabel)) == labels_before
+
+        # Collision-state-only change updates controls in place without rebuilding detail widgets.
+        scan = view._consistency_scan
+        card.render_scan(
+            scan,
+            on_unify=view._open_consistency_preview,
+            on_jump=view._jump_to_span,
+            enabled=True,
+            collisions={clqa._collision_key("秧秧"): "checking"},
+            on_retry_collision=view.retry_official_collision_check,
+        )
+        assert list(card.issues_host.findChildren(QPushButton)) == buttons_before
+        unify_btns = [
+            b for b in buttons_before
+            if b.objectName() == "secondaryButton" and b is not card._retry_collision_button
+        ]
+        assert len(unify_btns) >= 4  # 3 variants + 1 personal glossary entry under same spelling
+        assert all(not b.isEnabled() for b in unify_btns)
+
+        card.render_scan(
+            scan,
+            on_unify=view._open_consistency_preview,
+            on_jump=view._jump_to_span,
+            enabled=True,
+            collisions={},
+            on_retry_collision=view.retry_official_collision_check,
+        )
+        assert list(card.issues_host.findChildren(QPushButton)) == buttons_before
+        assert all(b.isEnabled() for b in unify_btns)
+
+        # Same-spelling entries (inconsistency vs personal glossary drift) keep distinct requests/scopes.
+        captured: list[tuple[clqa.ConsistencyPropagationRequest, str, str]] = []
+        card.render_scan(
+            scan,
+            on_unify=lambda req, s, t: captured.append((req, s, t)),
+            on_jump=view._jump_to_span,
+            enabled=True,
+            collisions={},
+        )
+        variant_btn = next(
+            b for b in unify_btns
+            if b.text() == strings.MANUSCRIPT_CONSISTENCY_UNIFY_TO.format(target="Yangyang")
+        )
+        glossary_btn = next(
+            b for b in unify_btns
+            if b.text() == strings.MANUSCRIPT_CONSISTENCY_APPLY_GLOSSARY.format(target="Yangyang")
+        )
+        variant_btn.click()
+        glossary_btn.click()
+        assert [req.kind for req, _, _ in captured] == [
+            "source_rendering_inconsistency",
+            "personal_glossary_drift",
+        ]
+        assert captured[0][0].entry_id == "" and captured[1][0].entry_id != ""
+        assert captured[0][0].expected_snapshot is scan.snapshot
+        assert captured[1][0].expected_snapshot is scan.snapshot
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()

@@ -82,7 +82,7 @@ def test_a_sentence_is_not_a_term_lookup(qapp) -> None:
     view._on_search_clicked()
 
     assert service.queries == []
-    assert view.table.rowCount() == 0
+    assert view.table.model().rowCount() == 0
     assert view.empty_card.title_text == strings.TERMS_SENTENCE_HINT_TITLE
     assert view.empty_card.subtitle_text == strings.TERMS_SENTENCE_HINT_SUBTITLE
 
@@ -250,6 +250,6 @@ def test_failed_lookup_clears_previous_matches(qapp):
     view = TermsView(_client(_Service()))
     hit = TermMatch(zh="今汐", en="Jinhsi", category="resonator", score=100.0, reason="exact")
     view._render_result(TermsResult(query="今汐", matches=(hit,), request_id="req-ok"))
-    assert view.table.rowCount() == 1
+    assert view.table.model().rowCount() == 1
     view._render_error(ClientError("offline"))
-    assert view.table.rowCount() == 0
+    assert view.table.model().rowCount() == 0
