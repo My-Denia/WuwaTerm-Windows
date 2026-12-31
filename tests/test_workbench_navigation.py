@@ -106,11 +106,11 @@ def test_browsing_leaves_no_checks_and_the_saved_place_moves_with_the_text(qapp,
         assert view.save_document()
         original = path.read_bytes()
         view._show_track(TRACK_SEGMENTS)
-        assert view.segment_list.count() == 8
+        assert view.segments_page.segment_list.count() == 8
         assert not view.document_dirty and not view._payload.get("segments")
         assert view.save_document() and path.read_bytes() == original
 
-        view.segment_list.setCurrentRow(3)
+        view.segments_page.segment_list.setCurrentRow(3)
         view.set_inspector_visible(False)
         for editor, lead in ((view.source_edit, "🐉" * 1200), (view.target_edit, "intro " * 200)):
             editor.set_raw_cursor_offset(0)
@@ -119,7 +119,7 @@ def test_browsing_leaves_no_checks_and_the_saved_place_moves_with_the_text(qapp,
             assert not view._payload.get("segments")
             assert view._controller.edits.cached_pairs() is None
         view.set_inspector_visible(True)
-        assert view.segment_list.currentRow() == 4
+        assert view.segments_page.segment_list.currentRow() == 4
         assert view._save_recovery_snapshot() and view._drafts.wait()
         saved = load_recovery(draft).payload
         row, = saved["segments"]
@@ -128,15 +128,15 @@ def test_browsing_leaves_no_checks_and_the_saved_place_moves_with_the_text(qapp,
 
         other.set_inspector_visible(False)
         assert other.open_path(path)
-        assert other._segment_cursor == 4
+        assert other.bookmarked_segment() == 4
         other.target_edit.set_raw_cursor_offset(len(other.target_edit.raw_text()))
         other.target_edit.insertPlainText("!")
         other._refresh_derived()
         assert other._controller.edits.cached_pairs() is None
         assert not other._payload.get("segments")
         other._show_track(TRACK_SEGMENTS)
-        assert other.segment_list.count() == 9
-        assert other.segment_list.currentRow() == 4
+        assert other.segments_page.segment_list.count() == 9
+        assert other.segments_page.segment_list.currentRow() == 4
     finally:
         for window in (view, other):
             window.cancel_background_work(clear_recovery_draft=True)
@@ -258,9 +258,9 @@ def test_f7_steps_through_conflicts_and_checks_only_and_wraps(qapp, monkeypatch)
     try:
         verdicts = ["verified_constraint", "confirmed_conflict", "not_evaluated", "needs_review", "verified_constraint"]
         view._controller.host.show_term_report(_term_report(SOURCE, TARGET, verdicts))
-        view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
-        view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
-        view.findings.setCurrentRow(0)
+        view.terms_page.term_filter_combo.setCurrentIndex(view.terms_page.term_filter_combo.findData("all"))
+        view.terms_page.term_view_combo.setCurrentIndex(view.terms_page.term_view_combo.findData("order"))
+        view.terms_page.findings.setCurrentRow(0)
         view.source_edit.setFocus()
         QApplication.processEvents()
         report_renders = []
@@ -268,35 +268,35 @@ def test_f7_steps_through_conflicts_and_checks_only_and_wraps(qapp, monkeypatch)
         scroll = view.inspector_scroll
         scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
         QTest.keyClick(view.source_edit, Qt.Key.Key_F7)
-        assert view.findings.currentRow() == 1
-        assert scroll.viewport().rect().intersects(view.findings.rect().translated(
-            view.findings.mapTo(scroll.viewport(), view.findings.rect().topLeft())))
+        assert view.terms_page.findings.currentRow() == 1
+        assert scroll.viewport().rect().intersects(view.terms_page.findings.rect().translated(
+            view.terms_page.findings.mapTo(scroll.viewport(), view.terms_page.findings.rect().topLeft())))
         assert view.current_finding_index() == 1
         QTest.keyClick(view.source_edit, Qt.Key.Key_F7)
-        assert view.findings.currentRow() == 3
+        assert view.terms_page.findings.currentRow() == 3
         assert view.current_finding_index() == 3
         QTest.keyClick(view.source_edit, Qt.Key.Key_F7)
-        assert view.findings.currentRow() == 1, "wraps to the first problem"
+        assert view.terms_page.findings.currentRow() == 1, "wraps to the first problem"
         assert view.current_finding_index() == 1
         QTest.keyClick(view.source_edit, Qt.Key.Key_F7, Qt.KeyboardModifier.ShiftModifier)
-        assert view.findings.currentRow() == 3
+        assert view.terms_page.findings.currentRow() == 3
         assert view.current_finding_index() == 3
         assert view.track_group.checkedId() == TRACK_TERMS
         assert view.status_label.text().startswith(strings.MANUSCRIPT_TERM_PROBLEM_AT.format(current=2, count=2))
 
         # Under default "unhandled" proxy filter, proxy rows shift (finding 1 -> row 0, finding 3 -> row 2)
         # while F7 / Shift+F7 still cycle between business finding indices 1 and 3 cleanly.
-        view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("unhandled"))
+        view.terms_page.term_filter_combo.setCurrentIndex(view.terms_page.term_filter_combo.findData("unhandled"))
         QApplication.processEvents()
-        assert view.findings.count() == 3
+        assert view.terms_page.findings.count() == 3
         assert view.current_finding_index() == 3
-        assert view.findings.currentRow() == 2
+        assert view.terms_page.findings.currentRow() == 2
         QTest.keyClick(view.source_edit, Qt.Key.Key_F7)
         assert view.current_finding_index() == 1
-        assert view.findings.currentRow() == 0
+        assert view.terms_page.findings.currentRow() == 0
         QTest.keyClick(view.source_edit, Qt.Key.Key_F7)
         assert view.current_finding_index() == 3
-        assert view.findings.currentRow() == 2
+        assert view.terms_page.findings.currentRow() == 2
         assert not report_renders
     finally:
         view.close()
@@ -315,11 +315,11 @@ def test_inspector_follows_explicit_actions_and_the_first_review_result(qapp) ->
         assert view.tm_panel.isVisible() and not view.my_terms.isVisible()
         view.inspector_button.click()
         view._controller.host.show_term_report(_term_report("第00段", "Paragraph 00", ["needs_review"]))
-        assert view.findings.isVisible()
+        assert view.terms_page.findings.isVisible()
         tabs.setCurrentIndex(1)
         view.source_edit.setFocus()
         QTest.keyClick(view.source_edit, Qt.Key.Key_F7)
-        assert view.findings.isVisible() and view.findings.currentRow() == 0
+        assert view.terms_page.findings.isVisible() and view.terms_page.findings.currentRow() == 0
     finally:
         view.close()
 
@@ -327,7 +327,7 @@ def test_inspector_follows_explicit_actions_and_the_first_review_result(qapp) ->
 def test_closed_inspector_keeps_only_latest_report_until_navigation(qapp, monkeypatch) -> None:
     view = _view()
     try:
-        listing = view.findings
+        listing = view.terms_page.findings
         built = []
         apply = listing.apply_rows
 
@@ -363,7 +363,7 @@ def test_ctrl_alt_digits_switch_tracks_and_leave_an_absent_track_closed(qapp) ->
         QTest.keyClick(view.source_edit, Qt.Key.Key_3,
                        Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
         assert view.track_group.checkedId() == TRACK_SEGMENTS
-        assert view.segment_list.isVisible()
+        assert view.segments_page.segment_list.isVisible()
         assert view.semantic_track_button.isHidden(), "no semantic capability on this service"
         QTest.keyClick(view.source_edit, Qt.Key.Key_2,
                        Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
@@ -393,7 +393,7 @@ def test_a_character_typed_with_altgr_goes_to_the_editor_not_to_a_shortcut(qapp)
         view.source_edit.event(same)
         assert not same.isAccepted(), "the key's own digit is not AltGr text"
         # The inspector's own text fields: "#" is AltGr+3 on a French layout.
-        for field in (view.replacement_edit, view.adjust_edit):
+        for field in (view.terms_page.replacement_edit, view.semantic_page.adjust_edit):
             hash_key = QKeyEvent(QEvent.Type.ShortcutOverride, Qt.Key.Key_3, both, "#")
             hash_key.ignore()
             QApplication.sendEvent(field, hash_key)
@@ -404,19 +404,28 @@ def test_a_character_typed_with_altgr_goes_to_the_editor_not_to_a_shortcut(qapp)
 
 # -- caret following ----------------------------------------------------------------
 
-def test_typing_updates_only_the_edited_segment_and_keeps_the_caret_highlight(qapp) -> None:
+def test_typing_updates_only_the_edited_segment_and_keeps_the_caret_highlight(qapp, monkeypatch) -> None:
     view = _view()
     try:
         view._show_track(TRACK_SEGMENTS)
         editor = view.target_edit
         editor.setFocus()
-        editor.set_raw_cursor_offset(view._segment_rows[3].target.core_start + 5)
+        editor.set_raw_cursor_offset(view._controller.edits.current_pairs()[3].target.core_start + 5)
         view._follow_caret()
-        model = view.segment_list.model()
+        model = view.segments_page.segment_list.model()
+        # Equal rows suppress dataChanged even if the view rebuilt the whole list.
+        built = []
+        make_row = view._segment_row
+
+        def record_row(pair, records, state):
+            built.append(pair.index)
+            return make_row(pair, records, state)
+
+        monkeypatch.setattr(view, "_segment_row", record_row)
         resets, changed, selections = [], [], []
         model.modelReset.connect(lambda: resets.append(True))
         model.dataChanged.connect(lambda first, last: changed.append((first.row(), last.row())))
-        view.segment_list.selectionModel().currentChanged.connect(lambda *_: selections.append(True))
+        view.segments_page.segment_list.selectionModel().currentChanged.connect(lambda *_: selections.append(True))
         for key in "abc":
             previous = model.index(3, 0).data()
             QTest.keyClick(editor, key)
@@ -424,10 +433,11 @@ def test_typing_updates_only_the_edited_segment_and_keeps_the_caret_highlight(qa
             assert not resets and not selections
             assert model.index(3, 0).data() != previous
             assert view._current_segment() is view._controller.edits.current_pairs()[3]
-            assert view._segment_cursor is None
+            assert view.bookmarked_segment() is None
         assert changed == [(3, 3)] * 3
+        assert built == [3, 3, 3]
         view._replace_document(dict(empty_workfile(), source="甲", target="A"))
-        assert resets and view.segment_list.count() == 1
+        assert resets and view.segments_page.segment_list.count() == 1
     finally:
         view.close()
 
@@ -443,10 +453,10 @@ def test_a_resting_caret_selects_its_segment_row_without_moving_the_caret_or_the
         caret = view.target_edit.textCursor().position()
         assert view._caret_timer.isActive() and view._caret_timer.interval() == 300
         QTest.qWait(400)
-        assert view.segment_list.currentRow() == 5
+        assert view.segments_page.segment_list.currentRow() == 5
         assert view.target_edit.textCursor().position() == caret
         assert QApplication.focusWidget() is view.target_edit
-        assert view._segment_cursor is None, "following never records a selection"
+        assert view.bookmarked_segment() is None, "following never records a selection"
         assert not view.document_dirty
     finally:
         view.close()
@@ -456,14 +466,14 @@ def test_a_resting_caret_inside_a_finding_makes_it_current_without_selecting_tex
     view = _view()
     try:
         view._controller.host.show_term_report(_term_report(SOURCE, TARGET, ["confirmed_conflict", "needs_review", "needs_review"]))
-        view.findings.setCurrentRow(0)
+        view.terms_page.findings.setCurrentRow(0)
         view.source_edit.setFocus()
         QApplication.processEvents()
         finding = view._report["findings"][2]
         view.source_edit.set_raw_cursor_offset(finding["source_span"]["start"] + 1)
         cursor = view.source_edit.textCursor()
         view._follow_caret()
-        assert view.findings.currentRow() == 2
+        assert view.terms_page.findings.currentRow() == 2
         assert view.source_edit.textCursor().position() == cursor.position()
         assert not view.source_edit.textCursor().hasSelection()
         assert QApplication.focusWidget() is view.source_edit
@@ -492,11 +502,11 @@ def test_a_chosen_finding_stays_current_when_its_start_touches_the_previous_one(
     view = _view("甲乙 rest of the source", "甲乙 rest of the target")
     try:
         view._controller.host.show_term_report(_adjacent_report(view._payload["source"], view._payload["target"]))
-        view.findings.setCurrentRow(1)
-        assert view.replacement_edit.text() == "Beta"
+        view.terms_page.findings.setCurrentRow(1)
+        assert view.terms_page.replacement_edit.text() == "Beta"
         QTest.qWait(400)
-        assert view.findings.currentRow() == 1, "the caret at B's start is inside B, not at A's end"
-        assert view.replacement_edit.text() == "Beta"
+        assert view.terms_page.findings.currentRow() == 1, "the caret at B's start is inside B, not at A's end"
+        assert view.terms_page.replacement_edit.text() == "Beta"
     finally:
         view.close()
 
@@ -505,14 +515,14 @@ def test_following_the_caret_into_another_finding_offers_that_findings_replaceme
     view = _view("甲乙 rest of the source", "甲乙 rest of the target")
     try:
         view._controller.host.show_term_report(_adjacent_report(view._payload["source"], view._payload["target"]))
-        view.findings.setCurrentRow(0)
-        assert view.replacement_edit.text() == "Alpha"
+        view.terms_page.findings.setCurrentRow(0)
+        assert view.terms_page.replacement_edit.text() == "Alpha"
         view.source_edit.setFocus()
         view.source_edit.set_raw_cursor_offset(1)
         view._caret_side = "source"
         view._follow_caret()
-        assert view.findings.currentRow() == 1
-        assert view.replacement_edit.text() == "Beta", "never the previous finding's candidate"
+        assert view.terms_page.findings.currentRow() == 1
+        assert view.terms_page.replacement_edit.text() == "Beta", "never the previous finding's candidate"
         assert _caret(view.source_edit) == 1
     finally:
         view.close()
@@ -524,23 +534,23 @@ def test_every_row_carries_one_of_the_five_states_and_a_saved_result_is_never_ve
     view = _view()
     try:
         view._show_track(TRACK_SEGMENTS)
-        assert view.segment_list.count() == 8
-        assert all(view.segment_list.model().index(i, 0).data(review_states.STATE_ROLE) in review_states.STATES
-                   for i in range(view.segment_list.count()))
+        assert view.segments_page.segment_list.count() == 8
+        assert all(view.segments_page.segment_list.model().index(i, 0).data(review_states.STATE_ROLE) in review_states.STATES
+                   for i in range(view.segments_page.segment_list.count()))
         report = _term_report(SOURCE, TARGET, ["verified_constraint", "confirmed_conflict"])
         view._show_term_report(report, state="saved")
-        states = [view.findings.model().index(i, 0).data(review_states.STATE_ROLE) for i in range(2)]
+        states = [view.terms_page.findings.model().index(i, 0).data(review_states.STATE_ROLE) for i in range(2)]
         assert states == [review_states.STALE, review_states.STALE]
-        assert not view.findings.model().index(0, 0).data(Qt.ItemDataRole.DecorationRole).isNull()
-        assert view.findings.model().index(0, 0).data(Qt.ItemDataRole.ToolTipRole).startswith(strings.REVIEW_STATE_STALE)
-        view.findings.setCurrentRow(0)
-        assert view.finding_verdict.property("reviewState") == review_states.STALE
+        assert not view.terms_page.findings.model().index(0, 0).data(Qt.ItemDataRole.DecorationRole).isNull()
+        assert view.terms_page.findings.model().index(0, 0).data(Qt.ItemDataRole.ToolTipRole).startswith(strings.REVIEW_STATE_STALE)
+        view.terms_page.findings.setCurrentRow(0)
+        assert view.terms_page.finding_verdict.property("reviewState") == review_states.STALE
         view._show_term_report(report)
-        view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("all"))
-        states = [view.findings.model().index(i, 0).data(review_states.STATE_ROLE) for i in range(2)]
+        view.terms_page.term_filter_combo.setCurrentIndex(view.terms_page.term_filter_combo.findData("all"))
+        states = [view.terms_page.findings.model().index(i, 0).data(review_states.STATE_ROLE) for i in range(2)]
         assert states == [review_states.CONFLICT, review_states.VERIFIED]
-        view.term_view_combo.setCurrentIndex(view.term_view_combo.findData("order"))
-        assert [view.findings.model().index(i, 0).data(review_states.STATE_ROLE) for i in range(2)] == [review_states.VERIFIED, review_states.CONFLICT]
+        view.terms_page.term_view_combo.setCurrentIndex(view.terms_page.term_view_combo.findData("order"))
+        assert [view.terms_page.findings.model().index(i, 0).data(review_states.STATE_ROLE) for i in range(2)] == [review_states.VERIFIED, review_states.CONFLICT]
     finally:
         view.close()
 
@@ -590,6 +600,23 @@ def test_copy_shortcut_uses_only_the_active_translation(qapp) -> None:
     finally:
         window.manuscript_view._controller.edits.mark_saved()
         window.close()
+
+
+def test_narrow_status_notice_elides_only_the_painted_text(qapp):
+    from PySide6.QtWidgets import QLabel
+
+    view = _view("甲", "A")
+    notice = view.status_label
+    message = "稿件保存失败，请检查目标目录。" * 8
+    notice.setFixedWidth(150)
+    notice.setText(message)
+    qapp.processEvents()
+    assert QLabel.text(notice).endswith("…")
+    assert notice.toolTip() == notice.accessibleName() == message
+    assert view._controller.host.current_status() == message
+    notice.setFixedWidth(notice.fontMetrics().horizontalAdvance(message) + 10)
+    qapp.processEvents()
+    assert QLabel.text(notice) == message
 
 
 def test_the_status_bar_counts_the_manuscript_switches_scroll_sync_and_opens_the_sheet(qapp) -> None:

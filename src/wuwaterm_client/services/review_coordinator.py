@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Any
 
 from .. import segment_records as sr
@@ -82,6 +84,18 @@ def issue_pair_index(issue: sessions.LiveIssue, pairs: Sequence[Any]) -> int | N
     return None
 
 
+@dataclass(frozen=True)
+class IssueSummary:
+    listed: tuple[tuple[sessions.LiveIssue, str], ...]
+    covered: int
+    pending: Mapping[str, int]
+    handled: int
+
+    @property
+    def pending_count(self) -> int:
+        return len(self.listed) - self.handled
+
+
 class ReviewCoordinator:
     """Coordinates document term review, segmented term/semantic review, and Layer 1 checks."""
 
@@ -120,6 +134,8 @@ class ReviewCoordinator:
         # Layer 1 deterministic structure check
         self.structure = structure.State()
         self.structure_generation = 0
+        self._structure_plan_revision = None
+        self._summary_revision = None
         self.structure_task: asyncio.Task | None = None
         self._structure_progress_status: str | None = None
 
@@ -229,6 +245,8 @@ class ReviewCoordinator:
     def reset_session(self) -> None:
         """Discard results for an outgoing document or service before rendering the new one."""
         self.clear_semantic()
+        self._structure_plan_revision = self._plan = None
+        self._summary_revision = self._summary = None
         self.term_basis = None
         self._edits.reset_session_tracking()
         self.cancel_structure_check()
@@ -691,7 +709,7 @@ class ReviewCoordinator:
             return False
         self._edits.payload["history"] = history
         self._edits.trusted_snapshots.append(copy.deepcopy(snapshot))
-        self._edits.document_revision += 1
+        self._edits.changed()
         self.set_review_state("current", request_id=report["request_id"])
         self.host.show_term_report(report)
         self.host.report_status(strings.MANUSCRIPT_REPORT_NOTE)
@@ -712,8 +730,32 @@ class ReviewCoordinator:
         return self.structure_task is not None and not self.structure_task.done()
 
     def structure_plan(self) -> tuple[list[Any], list[dict[str, Any]], list[str]]:
-        payload = self._edits.payload
-        return structure.plan(self._edits.current_pairs(), payload["source"], payload["target"])
+        doc = self._edits.ownership
+        if self._structure_plan_revision is not doc.revision:
+            self._plan = structure.plan(self._edits.current_pairs(), doc.source, doc.target)
+            self._structure_plan_revision = doc.revision
+        return self._plan
+
+    def has_structure_batches(self) -> bool:
+        return self._edits.cached_pairs() is not None and bool(self.structure_plan()[1])
+
+    @property
+    def revision(self):
+        # New checks and session resets can change coverage without editing text.
+        return (self._edits.document_revision, self.session.revision, self.structure_generation,
+                self.structure.phase, len(self.structure.results),
+                bool(self.structure.results) and self._edits.cached_pairs() is not None)
+
+    @property
+    def summary(self) -> IssueSummary:
+        revision = self.revision
+        if self._summary_revision != revision:
+            listed, covered = self.visible_issues()
+            pending = Counter(issue.issue["confidence"] for issue, state in listed if state in sessions.UNHANDLED)
+            self._summary = IssueSummary(tuple(listed), covered, MappingProxyType(pending),
+                                         len(listed) - pending.total())
+            self._summary_revision = revision
+        return self._summary
 
     def visible_issues(self) -> tuple[list[tuple[sessions.LiveIssue, str]], int]:
         """Read each issue once against the same text and decision set.
@@ -965,7 +1007,7 @@ class ReviewCoordinator:
             applied = sr.apply_response(self._edits.review_payload(), request, report, self.term_basis)
             self.term_basis = applied.basis
             self._edits.put_parts(applied.parts)
-            self._edits.document_revision += 1
+            self._edits.changed()
             if applied.outcome == "discarded":
                 return "changed"
             if applied.outcome == "not_storable":
@@ -1193,7 +1235,7 @@ class ReviewCoordinator:
             sessions.apply_reconcile(issues, self._edits.decisions(), self.texts_for_reconcile(),
                                      payload["source"], payload["target"])
         self._edits.saved_payload = None
-        self._edits.document_revision += 1
+        self._edits.changed()
         self.session.failures.pop(pair.index, None)
         self.host.refresh_semantic(update_controls=True)
 

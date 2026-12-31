@@ -361,11 +361,7 @@ class MainWindow(QMainWindow):
         self.scroll_sync_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         footer_layout.addWidget(self.mode_switch_button)
         footer_layout.addWidget(self.endpoint_button)
-        self.status_button = QPushButton(strings.STATUS_TAB_TITLE, footer)
-        self.status_button.setObjectName("statusChip")
-        self.status_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.status_button.clicked.connect(lambda: self.show_page(PAGE_STATUS))
-        footer_layout.addWidget(self.status_button)
+        footer_layout.addWidget(self.manuscript_view.feedback, 3)
         footer_layout.addWidget(self.dictionary_label, 1)
         footer_layout.addWidget(self.document_stats_label, 3)
         footer_layout.addWidget(self.scroll_sync_button)
@@ -906,9 +902,6 @@ class MainWindow(QMainWindow):
         """Restate the status bar from the views; it never asks the service."""
         if not hasattr(self, "dictionary_label"):
             return
-        self.status_button.setText(
-            strings.STATUS_CONNECTED if self._meta is not None else strings.STATUS_TAB_TITLE
-        )
         on_manuscript = self.stack.currentIndex() == PAGE_TRANSLATE
         summary = self.manuscript_view.status_summary() if on_manuscript else None
         text, tooltip = self._dictionary_facts(summary)
@@ -916,6 +909,7 @@ class MainWindow(QMainWindow):
         self.dictionary_label.setVisible(
             not self.config.is_direct_mode or self.dictionary_bootstrap.snapshot().terms_ready
         )
+        self.manuscript_view.feedback.setVisible(on_manuscript)
         self.document_stats_label.setVisible(on_manuscript)
         self.scroll_sync_button.setVisible(on_manuscript)
         if not on_manuscript or summary is None:
@@ -1585,7 +1579,7 @@ class MainWindow(QMainWindow):
         self._last_dictionary_knowledge_ready = snap.knowledge_ready
         self.terms_view.refresh_for_dictionary_state()
         self.status_view.refresh_for_dictionary_state()
-        self.manuscript_view._update_controls()
+        self.manuscript_view._apply_endpoint_state()
         self._refresh_endpoint_state()
         if snap.terms_ready and (revision_changed or force_meta_refresh or self._meta is None):
             self._auto_meta_requested = False

@@ -17,7 +17,6 @@ from wuwaterm_client.config import ClientConfig, config_path
 from wuwaterm_client.manuscript import empty_workfile, load_workfile, save_workfile, serialize_workfile
 from wuwaterm_client.ui.main_window import MainWindow
 from wuwaterm_client.ui.manuscript_view import MAX_IMPORT_BYTES, ManuscriptView
-from wuwaterm_client.ui.review_models import ReviewRow
 
 
 @pytest.fixture(scope="module")
@@ -179,8 +178,8 @@ def test_a_file_dropped_on_an_inspector_field_is_not_typed_into_it(qapp, tmp_pat
     view.show()
     path = tmp_path / "in.txt"
     path.write_text("body")
-    _drop(view.replacement_edit, path, text=str(path))
-    assert view.replacement_edit.text() == "" and view.source_edit.raw_text() == "body"
+    _drop(view.terms_page.replacement_edit, path, text=str(path))
+    assert view.terms_page.replacement_edit.text() == "" and view.source_edit.raw_text() == "body"
 
 
 def test_a_dropped_file_is_refused_during_composition(qapp, tmp_path) -> None:
@@ -396,41 +395,36 @@ def test_saving_as_a_new_path_lists_it(qapp, tmp_path, monkeypatch) -> None:
     assert [e.path for e in _entries(window)] == [str(target)]
 
 
-def test_pending_issue_is_selected_only_if_the_owner_has_not_chosen(qapp) -> None:
-    class Issue:
-        def __init__(self, fingerprint, start):
-            self.issue = {"fingerprint": fingerprint}
-            self.source_span = None
-            self.target_span = {"start": start, "end": start + 1}
+def _two_issues():
+    from test_manuscript_semantic import issue, semantic_report
 
-    view = _view()
-    first, second = Issue("a" * 32, 0), Issue("b" * 32, 1)
-    view.semantic_list.set_rows([ReviewRow(text="one", row_id=first), ReviewRow(text="two", row_id=second)])
+    view = _view("src", "abc")
+    view.set_inspector_visible(True)
+    pair = view._controller.edits.current_pairs()[0]
+    issues = [issue("src", "abc", target_quote=letter) for letter in "ab"]
+    view._controller.reviews.store_semantic(pair, semantic_report("src", "abc", issues))
+    return view, view._session.issues()[1]
+
+
+def test_pending_issue_is_selected_only_if_the_owner_has_not_chosen(qapp) -> None:
+    view, second = _two_issues()
     anchor = view._issue_anchor(second)
     view.restore_work_position({"selected_issue_id": anchor})
     view._select_pending_issue()
     assert view.work_position()["selected_issue_id"] == anchor
-    assert view.semantic_list.currentRow() == 1
-    view.semantic_list.setCurrentRow(0)
+    assert view.semantic_page.semantic_list.currentRow() == 1
+    view.semantic_page.semantic_list.setCurrentRow(0)
     view._pending_issue_id = anchor
     view._select_pending_issue()
-    assert view.semantic_list.currentRow() == 0
+    assert view.semantic_page.semantic_list.currentRow() == 0
 
 
 def test_a_stored_issue_is_not_restored_into_other_texts_or_by_fingerprint_alone(qapp) -> None:
-    class Issue:
-        def __init__(self, start):
-            self.issue = {"fingerprint": "b" * 32}
-            self.source_span = None
-            self.target_span = {"start": start, "end": start + 1}
-
-    view = _view()
-    second = Issue(1)
-    view.semantic_list.set_rows([ReviewRow(text="one", row_id=Issue(0)), ReviewRow(text="two", row_id=second)])
-    for stored in ("b" * 32, "0" * 16 + "|" + view._occurrence(second)):
+    view, second = _two_issues()
+    for stored in (second.issue["fingerprint"], "0" * 16 + "|" + view._occurrence(second)):
         view._pending_issue_id = stored
         view._select_pending_issue()
-        assert view.semantic_list.currentRow() == -1 and view._pending_issue_id is None
+        assert view.semantic_page.semantic_list.currentRow() == -1 and view._pending_issue_id is None
 
 
 @pytest.mark.parametrize("spelling", ["urls", "text"])

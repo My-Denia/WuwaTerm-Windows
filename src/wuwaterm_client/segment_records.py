@@ -97,6 +97,7 @@ class Windows(Sequence):
 
     def __init__(self, doc, previous=None):
         self.doc = doc
+        self.revision = doc.revision  # Local approvals keep these same review windows.
         review = doc.step.get("review")
         if previous is not None and review and not review["window_structural_change"]:
             self.version, self.total = previous.version, review["window_count"]

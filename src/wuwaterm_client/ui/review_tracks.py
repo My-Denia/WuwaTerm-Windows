@@ -37,11 +37,16 @@ from PySide6.QtWidgets import (
 )
 
 from .. import consistency_lqa as clqa
+from .. import segment_records as sr
+from .. import semantic_session as sessions
+from .. import structure as l1
 from .. import strings
+from .. import targeted_review as tr
 from .. import structured_formats as sf
 from . import review_states
 from .components import ChevronComboBox, ChevronSpinBox, set_dynamic_property
 from .icons import icon
+from .knowledge_panel import category_display_label
 from .review_models import GROUP_ORDER_ROLE, ModelListView, ReviewRow
 from .term_report_view import TERM_FILTER_LABELS
 
@@ -86,6 +91,7 @@ class LayersCardWidget(QFrame):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.rendered_revision = None
         self.setObjectName("reviewStatus")
         self.setProperty("tone", "neutral")
         layout = QVBoxLayout(self)
@@ -137,6 +143,84 @@ class LayersCardWidget(QFrame):
         self.consistency_overview.setTextFormat(Qt.TextFormat.PlainText)
         self.consistency_overview.setWordWrap(True)
         layout.addWidget(self.consistency_overview)
+
+    def set_busy(self, busy: bool, review) -> None:
+        self.l1_run_button.setEnabled(not busy and not review.structure_running()
+                                      and not review.structure_known_unavailable()
+                                      and review.has_structure_batches())
+
+    def render_structure(self, review, pairs, busy: bool) -> None:
+        if self.rendered_revision == review.revision:
+            self.set_busy(busy, review)
+            return
+        self.rendered_revision = review.revision
+        state, running = review.structure, review.structure_running()
+        unavailable = review.structure_known_unavailable()
+        lines: list[str] = []
+        items, _, skipped = review.structure_plan()
+        views = review.structure_views(pairs)
+        summary = l1.summary(views)
+        sendable = len(items) - len(skipped)
+        if running:
+            self.l1_run_button.setText(strings.MANUSCRIPT_L1_RUNNING)
+        else:
+            self.l1_run_button.setText((strings.MANUSCRIPT_L1_RERUN if summary.checked else strings.MANUSCRIPT_L1_RUN)
+                                       .format(count=sendable))
+        self.set_busy(busy, review)
+        if unavailable:
+            lines.append(strings.MANUSCRIPT_L1_UNAVAILABLE)
+        elif state.phase == "failed" and state.error is not None:
+            lines.append(strings.MANUSCRIPT_L1_FAILED.format(reason=state.error[0]))
+        if not items:
+            lines.append(strings.MANUSCRIPT_L1_NONE)
+        elif summary.checked:
+            if summary.findings == 0 and summary.omitted == 0:
+                lines.append(strings.MANUSCRIPT_L1_CLEAN.format(checked=summary.checked))
+            else:
+                lines.append(strings.MANUSCRIPT_L1_SUMMARY.format(
+                    checked=summary.checked, segments=summary.with_findings, count=summary.findings + summary.omitted))
+            if summary.omitted:
+                lines.append(strings.MANUSCRIPT_L1_OMITTED.format(count=summary.omitted))
+            if summary.unchecked:
+                lines.append(strings.MANUSCRIPT_L1_UNCHECKED.format(count=summary.unchecked))
+        elif not running and not unavailable and state.phase != "failed":
+            lines.append(strings.MANUSCRIPT_L1_NOT_RUN)
+        if skipped:
+            lines.append(strings.MANUSCRIPT_L1_SKIPPED.format(count=len(skipped)))
+        self.l1_status.setText("\n".join(lines))
+        self.l1_status.setVisible(bool(lines))
+        self.l1_note.setVisible(not unavailable)
+        self.l1_run_button.setVisible(not unavailable)
+        rows = []
+
+        def add(text, finding):
+            rows.append(ReviewRow(text=text, state=review_states.NEEDS_CHECK, tooltip=text,
+                                  user_data=(view.index, finding)))
+
+        for view in views:
+            if not view.flagged:
+                continue
+            number = view.index + 1
+            layout = view.result["layout"]
+            if view.layout_differs:
+                add(strings.MANUSCRIPT_L1_LAYOUT.format(
+                    number=number, sp=layout["source_paragraphs"], tp=layout["target_paragraphs"],
+                    sl=layout["source_lines"], tl=layout["target_lines"]),
+                    {"rule_id": None, "source_span": None, "target_span": None})
+            for finding in view.result["findings"]:
+                rule = strings.MANUSCRIPT_L1_RULES.get(finding["rule_id"], finding["rule_id"])
+                span = finding["source_span"] or finding["target_span"]
+                if span is None:
+                    add(strings.MANUSCRIPT_L1_ITEM_SEGMENT.format(number=number, rule=rule), finding)
+                else:
+                    side = strings.MANUSCRIPT_L1_SOURCE if finding["source_span"] else strings.MANUSCRIPT_L1_TARGET
+                    add(strings.MANUSCRIPT_L1_ITEM.format(number=number, rule=rule, side=side,
+                                                          text=span["text"]), finding)
+        if rows != list(self.l1_list.source_model):
+            with QSignalBlocker(self.l1_list):
+                self.l1_list.set_rows(rows)
+        self.l1_list.setVisible(bool(rows) and not unavailable)
+        self.l1_list.fit_height()
 
 
 class TermsTrackWidget(QWidget):
@@ -356,6 +440,136 @@ class TermsTrackWidget(QWidget):
 
         term_details.addStretch(1)
 
+    def render_finding(self, terms, index, records, empty_message, *, verified, reliable) -> None:
+        report = terms.report if terms else None
+        total = len(report["findings"]) if report else 0
+        finding = report["findings"][index] if 0 <= index < total else None
+        if finding is None:
+            self.choice_area.hide()
+            if self.findings.count():
+                prompt = strings.MANUSCRIPT_FINDING_PROMPT
+            elif total and self.term_filter_combo.currentData() == "unhandled":
+                prompt = strings.MANUSCRIPT_TERM_FILTER_UNHANDLED_EMPTY.format(count=total)
+            elif total:
+                prompt = strings.MANUSCRIPT_TERM_FILTER_EMPTY
+            elif report is not None:
+                prompt = strings.MANUSCRIPT_NO_FINDINGS
+            else:
+                prompt = empty_message
+            self.finding_title.setText(prompt)
+            for label in (
+                self.finding_verdict, self.finding_pair, self.finding_reason,
+                self.finding_rule, self.finding_positions, self.candidates_label,
+            ):
+                label.clear()
+            for widget in (self.finding_verdict, self.finding_pair, self.finding_reason, self.lookup_button,
+                           self.promote_term_button, self.manual_edit_label, self.replacement_area):
+                widget.hide()
+            return
+        place = terms.places[index]
+        source, target = place["source_span"], place["target_span"]
+        verdict = place["verdict"]
+        reason = finding.get("reason") if verdict == "not_evaluated" else None
+        self.finding_verdict.show()
+        self.finding_title.setText(source.get("text", ""))
+        # A saved result is not this session's verification: the badge names the
+        # check this place waits for instead of a verdict nothing has confirmed.
+        saved = place["freshness"] == "saved"
+        self.finding_verdict.setText(strings.MANUSCRIPT_TERM_GROUP_STATUS_SAVED if saved else place["verdict_label"])
+        state = self.findings.source_model.row_at(index).state
+        set_dynamic_property(self.finding_verdict, "reviewState", state)
+        self.finding_pair.setText(place["target_context"] if target else "")
+        self.finding_pair.setVisible(bool(target))
+        self.finding_reason.setText((sr.localized_not_evaluated_detail(reason) or "") if reason else "")
+        self.finding_reason.setVisible(bool(self.finding_reason.text()))
+        rule = strings.MANUSCRIPT_RULE_TERM_PAIR if finding["rule_id"] == "review.term_pair" else finding["rule_id"]
+        self.finding_rule.setText(strings.MANUSCRIPT_RULE.format(rule=rule))
+        positions = []
+        for side, span in ((strings.INPUT_LABEL, source), (strings.RESULT_LABEL, target)):
+            if isinstance(span, dict) and type(span.get("start")) is int and type(span.get("end")) is int:
+                positions.append(strings.MANUSCRIPT_POSITION.format(side=side, start=span["start"] + 1, end=span["end"]))
+        self.finding_positions.setText("\n".join(positions))
+        candidates = finding["candidates"]
+        ref = place["ref"]
+        # Long reviews already have an interactive candidate list. Short
+        # reports show the same evidence directly, without a choice action.
+        self.choice_area.setVisible(bool(ref and candidates))
+        if ref and candidates:
+            self._render_choice(place["choice"], candidates, verified)
+        pairs = [] if ref and verified else [self._candidate_text(item) for item in candidates]
+        # Choices stay open on what is shown; the notes say what is not.
+        notes = [strings.MANUSCRIPT_CANDIDATES_TRUNCATED] if finding["candidates_truncated"] else []
+        record = records[ref[0]] if ref is not None else None
+        if record is not None and record["result"] is not None and record["result"]["truncated"]:
+            notes.append(strings.MANUSCRIPT_SEGMENT_TERMS_TRUNCATED.format(
+                number=ref[0] + 1, count=len(record["result"]["findings"])))
+        elif ref is None and report is not None and report.get("truncated"):
+            notes.append(strings.MANUSCRIPT_DOCUMENT_TERMS_TRUNCATED.format(
+                count=len(report["findings"])))
+        if pairs or notes:
+            self.candidates_label.setText("\n".join([strings.MANUSCRIPT_CANDIDATES, *pairs, *notes]))
+            self.candidates_label.show()
+        else:
+            self.candidates_label.clear()
+            self.candidates_label.hide()
+        self.lookup_button.setVisible(bool(source.get("text")))
+        self.promote_term_button.setVisible(bool(source.get("text")))
+        skip_manual_notice = verdict == "not_evaluated" and reason in ("not_a_term", "ordinary_word")
+        self.manual_edit_label.setVisible(not reliable and not skip_manual_notice)
+        self.replacement_area.setVisible(reliable and verdict not in ("verified_constraint", "not_evaluated"))
+
+    @staticmethod
+    def _candidate_text(item: dict) -> str:
+        return f'{item["zh"]} ↔ {item["en"]} · {category_display_label(item["category"])}'
+
+    def describe_choice(self, choice: dict) -> str:
+        if choice["choice"] == sr.OFFICIAL_PAIR:
+            return strings.MANUSCRIPT_CHOICE_OFFICIAL_SHORT.format(candidate=self._candidate_text(choice["candidate"]))
+        return strings.MANUSCRIPT_CHOICE_NOT_TERM
+
+    def fill_candidates(self, combo, candidates, choice, *, allow_ignore=False):
+        with QSignalBlocker(combo):
+            combo.clear()
+            for item in candidates:
+                label = self._candidate_text(item)
+                combo.addItem(label, item["candidate_id"])
+                combo.setItemData(combo.count() - 1, label, Qt.ItemDataRole.ToolTipRole)
+            if allow_ignore:
+                combo.addItem(strings.MANUSCRIPT_CHOICE_NOT_TERM, "")
+            if choice:
+                selected = (choice.get("candidate") or {}).get("candidate_id", "")
+                combo.setCurrentIndex(max(0, combo.findData(selected)))
+
+    def _render_choice(self, choice, candidates, verified) -> None:
+        self.fill_candidates(self.choice_combo, candidates, choice, allow_ignore=True)
+        if not verified:
+            state = strings.MANUSCRIPT_TERM_CHOICE_WAIT
+        elif choice is None:
+            state = ""
+        elif choice["confirmed"]:
+            state = strings.MANUSCRIPT_TERM_CHOICE_CHOSEN.format(choice=self.describe_choice(choice))
+        else:
+            state = strings.MANUSCRIPT_TERM_CHOICE_UNCONFIRMED.format(choice=self.describe_choice(choice))
+        self.choice_state.setText(state)
+        self.choice_state.setVisible(bool(state))
+        self.choice_button.setText(strings.MANUSCRIPT_TERM_CHOICE_RECONFIRM if choice is not None
+                                   and not choice["confirmed"] else strings.MANUSCRIPT_TERM_CHOICE_RECORD)
+        self.unchoice_button.setVisible(choice is not None)
+
+    def set_busy(self, busy: bool, composing: bool, *, can_choose: bool, can_remove: bool,
+                 can_resolve: bool) -> None:
+        for widget in (self.findings, self.term_view_combo, self.term_filter_combo, self.lookup_button,
+                       self.promote_term_button):
+            widget.setEnabled(not composing)
+        free = not busy and not composing
+        self.choice_combo.setEnabled(free and can_choose)
+        self.choice_button.setEnabled(free and can_choose)
+        self.unchoice_button.setEnabled(free and can_remove)
+        adopt = free and can_resolve and self.ambiguous_combo.count() > 0
+        self.ambiguous_combo.setEnabled(adopt)
+        self.ambiguous_adopt_button.setEnabled(adopt)
+        self.ambiguous_ignore_button.setEnabled(free and can_resolve)
+
 
 class SemanticTrackWidget(QWidget):
     """Semantic suspicion review sub-track with accept/adjust/ignore workflow."""
@@ -368,6 +582,8 @@ class SemanticTrackWidget(QWidget):
         promote_tooltip: str = "",
     ) -> None:
         super().__init__(parent)
+        self.rendered_revision = None
+        self.has_rendered_summary = False
         self.setObjectName("inspectorBody")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -522,12 +738,180 @@ class SemanticTrackWidget(QWidget):
         layout.addWidget(self.shortcuts_label)
         layout.addStretch(1)
 
+    @staticmethod
+    def _issue_row_text(issue: sessions.LiveIssue, label: str) -> str:
+        record = issue.issue
+        return strings.MANUSCRIPT_ISSUE_ITEM.format(
+            state=label,
+            category=strings.MANUSCRIPT_CATEGORY.get(record["category"], record["category"]),
+            source=" ".join(record["source_excerpt"].splitlines()) if record["source_excerpt"] else strings.MANUSCRIPT_ISSUE_NO_SIDE,
+            target=" ".join(record["target_excerpt"].splitlines()) if record["target_excerpt"] else strings.MANUSCRIPT_ISSUE_NO_SIDE)
+
+    @staticmethod
+    def issue_position(issue: sessions.LiveIssue) -> tuple[bool, int, int]:
+        span = issue.source_span or issue.target_span
+        return issue.issue.get("confidence") == "low", issue.segment_index, span["start"] if span else 0
+
+    def render_rows(self, summary, revision) -> None:
+        self.rendered_revision = revision
+        listed, covered, handled = summary.listed, summary.covered, summary.handled
+        self.has_rendered_summary = bool(listed or covered)
+        open_low = self.low_toggle.isChecked()
+        hide_handled = not self.handled_toggle.isChecked()
+        low = 0
+        rows = []
+        for issue, state in listed:
+            confidence = issue.issue.get("confidence")
+            done = state not in sessions.UNHANDLED
+            if done and hide_handled:
+                continue
+            if confidence == "low":
+                low += 1
+                if not open_low:
+                    continue
+            folded, segment, start = self.issue_position(issue)
+            rows.append(((folded, done, segment, start), issue, state))
+        rows.sort(key=lambda item: item[0])
+        self.l2_covered.setText(strings.MANUSCRIPT_L2_COVERED.format(count=covered))
+        self.l2_covered.setVisible(bool(covered))
+        self.low_toggle.setText((strings.MANUSCRIPT_L2_LOW_HIDE if open_low else strings.MANUSCRIPT_L2_LOW_SHOW)
+                                .format(count=low))
+        self.low_toggle.setIcon(icon("chevron-down" if open_low else "chevron-right"))
+        self.low_toggle.setVisible(bool(low))
+        self.l2_note.setVisible(bool(low) and not open_low)
+        show_handled = not hide_handled
+        self.handled_toggle.setText(
+            (strings.MANUSCRIPT_L2_HANDLED_HIDE if show_handled else strings.MANUSCRIPT_L2_HANDLED_SHOW)
+            .format(count=handled)
+        )
+        self.handled_toggle.setIcon(icon("chevron-down" if show_handled else "chevron-right"))
+        self.handled_toggle.setVisible(bool(handled))
+        # LiveIssue has identity semantics. The text on the model row names
+        # the original excerpts, only the displayed decision can change.
+        listing = self.semantic_list
+        model_rows = []
+        changed = len(rows) != listing.count()
+        for position, (_, issue, state) in enumerate(rows):
+            label = strings.MANUSCRIPT_ISSUE_STATE[state]
+            row = listing.source_model.row_at(position)
+            if row is None or row.row_id is not issue or row.state_label != label:
+                row = ReviewRow(text=self._issue_row_text(issue, label), row_id=issue,
+                                state=review_states.for_issue(state), state_label=label)
+                changed = True
+            model_rows.append(row)
+        if changed:
+            with QSignalBlocker(listing):
+                listing.apply_rows(model_rows)
+        listing.setVisible(bool(rows))
+
+    def render_issue(self, issue: sessions.LiveIssue | None, review) -> None:
+        widgets = (self.issue_confidence, self.issue_excerpts, self.issue_rationale, self.issue_suggestion,
+                   self.issue_term_effect, self.issue_repair_preview, self.issue_notice)
+        if issue is None:
+            if self.semantic_list.count():
+                self.issue_title.setText(strings.MANUSCRIPT_SEMANTIC_PROMPT)
+            elif review.summary.handled and not review.summary.pending:
+                self.issue_title.setText(strings.MANUSCRIPT_ALL_HANDLED)
+            else:
+                self.issue_title.setText("")
+            self.issue_state.hide()
+            for widget in widgets:
+                widget.clear()
+                widget.hide()
+            for widget in (self.issue_alternative_button, self.accept_button, self.repair_preview_button,
+                           self.adjust_button, self.ignore_button, self.semantic_promote_button, self.adjust_area):
+                widget.hide()
+            return
+        record = issue.issue
+        state = review.issue_state(issue)
+        self.issue_title.setText(strings.MANUSCRIPT_CATEGORY.get(record["category"], record["category"]))
+        self.issue_state.setText(strings.MANUSCRIPT_ISSUE_STATE[state])
+        set_dynamic_property(self.issue_state, "reviewState", review_states.for_issue(state))
+        self.issue_state.show()
+        self.issue_confidence.setText(strings.MANUSCRIPT_CONFIDENCE.get(record["confidence"], record["confidence"]))
+        self.issue_excerpts.setText(f'{record["source_excerpt"] or strings.MANUSCRIPT_ISSUE_NO_SIDE}\n'
+                                    f'→ {record["target_excerpt"] or strings.MANUSCRIPT_ISSUE_NO_SIDE}')
+        self.issue_rationale.setText(strings.MANUSCRIPT_ISSUE_RATIONALE.format(rationale=record["rationale"]))
+        suggestion = record["suggestion"]
+        alternatives = record["alternatives"]
+        if suggestion is None or not alternatives:
+            with QSignalBlocker(self.issue_alternative_button):
+                self.issue_alternative_button.setChecked(False)
+        option = review.selected_option(issue, self.issue_alternative_button.isChecked())
+        if suggestion is not None and option is not None:
+            self.issue_suggestion.setText(strings.MANUSCRIPT_ISSUE_SUGGESTION.format(
+                old=suggestion["target_span"]["text"], new=option[0]))
+            self.issue_term_effect.setText(strings.MANUSCRIPT_TERM_EFFECT.get(option[1], ""))
+        else:
+            self.issue_suggestion.clear()
+            self.issue_term_effect.clear()
+        if alternatives and suggestion is not None:
+            self.issue_alternative_button.setText(
+                strings.MANUSCRIPT_ISSUE_PRIMARY if self.issue_alternative_button.isChecked()
+                else strings.MANUSCRIPT_ISSUE_ALTERNATIVE.format(new=alternatives[0]["replacement"]))
+        result = review.session.report_for(issue)
+        notices = [strings.MANUSCRIPT_HISTORY] if result and result.imported else []
+        if record["suggestion_withheld"] is not None:
+            notices.append(strings.MANUSCRIPT_ISSUE_WITHHELD)
+        elif suggestion is None and issue.target_span is None:
+            notices.append(strings.MANUSCRIPT_ISSUE_NO_TARGET)
+        elif suggestion is None:
+            notices.append(strings.MANUSCRIPT_ISSUE_NO_SUGGESTION)
+        if state == sessions.STATE_STALE:
+            notices.append(strings.MANUSCRIPT_ISSUE_STALE)
+        elif state == sessions.STATE_NEEDS_RECONFIRM and issue.previous is not None:
+            notices.append(strings.MANUSCRIPT_ISSUE_RECONFIRM.format(
+                decision=strings.MANUSCRIPT_ISSUE_STATE[issue.previous["decision"]]))
+        elif state == sessions.STATE_IGNORED_CARRIED:
+            notices.append(strings.MANUSCRIPT_ISSUE_CARRIED)
+        if issue.previously_applied and state in sessions.UNHANDLED:
+            notices.append(strings.MANUSCRIPT_ISSUE_PREVIOUSLY_APPLIED)
+        self.issue_notice.setText("\n".join(notices))
+        alt_checked = self.issue_alternative_button.isChecked()
+        preview = review.repair_preview_for(issue, alternative=alt_checked)
+        if isinstance(preview, str):
+            self.issue_repair_preview.setText(strings.MANUSCRIPT_REPAIR_PREVIEW_FAILED.format(reason=preview))
+        elif preview is not None:
+            self.issue_repair_preview.setText(tr.format_repair_preview(preview))
+        else:
+            self.issue_repair_preview.clear()
+        for widget in widgets:
+            widget.setVisible(bool(widget.text()))
+        self.issue_alternative_button.setVisible(bool(alternatives) and suggestion is not None)
+        for button in (self.adjust_button, self.ignore_button, self.semantic_promote_button):
+            button.show()
+        # suggestion_withheld leaves only adjust and ignore (plan §2.3).
+        self.accept_button.setVisible(suggestion is not None)
+        self.repair_preview_button.setVisible(
+            suggestion is not None and review.targeted_repair_available()
+            and not isinstance(preview, tr.TargetedRepairPreviewResult)
+        )
+        if not review.can_adjust(issue):
+            self.adjust_area.hide()
+
+    def set_busy(self, busy: bool, composing: bool, *, issue, review) -> None:
+        free = not composing and not busy
+        previewing = review.repair_preview_running()
+        can_edit = free and not previewing and review.can_adjust(issue)
+        self.accept_button.setEnabled(can_edit and review.can_accept(
+            issue, alternative=self.issue_alternative_button.isChecked()))
+        self.repair_preview_button.setText(
+            strings.MANUSCRIPT_REPAIR_PREVIEW_RUNNING if previewing else strings.MANUSCRIPT_REPAIR_PREVIEW)
+        self.repair_preview_button.setEnabled(
+            can_edit and review.targeted_repair_available() and issue.issue["suggestion"] is not None)
+        self.adjust_button.setEnabled(can_edit)
+        self.ignore_button.setEnabled(free and review.can_ignore(issue))
+        self.adjust_apply_button.setEnabled(can_edit)
+        self.semantic_promote_button.setEnabled(not composing and issue is not None)
+        self.semantic_list.setEnabled(not composing)
+
 
 class SegmentsTrackWidget(QWidget):
     """Paragraph pairing & segment progress sub-track."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.rendered_revision = None
         self.setObjectName("inspectorBody")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -538,6 +922,7 @@ class SegmentsTrackWidget(QWidget):
         self.segments_note.setWordWrap(True)
         layout.addWidget(self.segments_note)
 
+        self._changed_windows: set[int] | None = None
         self.segment_list = ModelListView(self)
         self.segment_list.setMinimumHeight(76)
         self.segment_list.setMaximumHeight(220)
@@ -581,6 +966,54 @@ class SegmentsTrackWidget(QWidget):
         self.translate_segment_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.translate_segment_button)
         layout.addStretch(1)
+
+    def set_busy(self, busy: bool, composing: bool, *, pair, records, reconfirmable, ready: bool) -> None:
+        free = not busy and not composing
+        self.translate_segment_button.setEnabled(ready and pair is not None)
+        status = records[pair.index]["status"] if records and pair and pair.index < len(records) else "pending"
+        self.finish_button.setEnabled(free and status in ("done", "stale"))
+        self.next_pending_button.setEnabled(not composing)
+        row = self.segment_choices.current_row_data()
+        selected = row.user_data if row else None
+        history = selected is not None and selected[0] == "history"
+        self.segment_choice_action.setText(strings.MANUSCRIPT_SEGMENT_CHOICE_RESTORE if history
+                                           else strings.MANUSCRIPT_TERM_CHOICE_RECONFIRM)
+        self.segment_choice_action.setEnabled(bool(free and selected and pair and
+                                                   (history or reconfirmable(pair.index, selected[1]))))
+        self.segment_choice_remove.setEnabled(free and selected is not None and not history)
+
+    def document_changed(self, review) -> None:
+        if not review or review["window_structural_change"]:
+            self._changed_windows = None
+        elif self._changed_windows is not None:
+            self._changed_windows.update(review["changed_windows"])
+
+    def refresh_rows(self, pairs, statuses, make_row, changed_index=None):
+        model = self.segment_list.source_model
+        same = self.rendered_revision is pairs.revision
+        # A document review covers every ready window. Only two consecutive
+        # segmented revisions can share the unchanged rows of a native delta.
+        segmented = pairs.doc.info["segmented"]
+        changed = None
+        if segmented and model.rowCount() == len(pairs):
+            if same and changed_index is not None:
+                changed = {changed_index}
+            elif not same and self._changed_windows is not None:
+                changed = self._changed_windows
+                if changed_index is not None:
+                    changed = changed | {changed_index}
+        if changed is None:
+            states = statuses(pairs)
+            rows = [make_row(pair, state) for pair, state in zip(pairs, states, strict=True)]
+            model.apply_rows(rows)
+        else:
+            states = None
+            updated = [pairs[i] for i in sorted(changed)]
+            for pair, state in zip(updated, statuses(updated), strict=True):
+                model.update_row(pair.index, make_row(pair, state))
+        self.rendered_revision = pairs.revision
+        self._changed_windows = set() if segmented else None
+        return states
 
 
 _CONSISTENCY_SEGMENTS_SHOWN = 6
@@ -669,6 +1102,7 @@ class ConsistencyLqaCard(QFrame):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.rendered_revision = None
         self.setObjectName("reviewStatus")
         self.setProperty("tone", "neutral")
         layout = QVBoxLayout(self)
@@ -923,7 +1357,6 @@ class ConsistencyLqaCard(QFrame):
         self.issues_host.setEnabled(False)
         if self.active_preview is not None:
             self.mark_preview_stale()
-
 
     def _sync_visibility(self) -> None:
         visible = (

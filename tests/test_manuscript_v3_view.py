@@ -157,14 +157,14 @@ def choose(view: ManuscriptView, segment: int, occurrence: int, option: int = 0)
     rows = [row for row, p in enumerate(view._terms.places) if p["ref"][0] == segment]
     assert view.select_finding_index(rows[occurrence])
     assert view.current_finding_index() == rows[occurrence]
-    view.choice_combo.setCurrentIndex(option)
-    assert view.choice_button.isEnabled()
-    view.choice_button.click()
+    view.terms_page.choice_combo.setCurrentIndex(option)
+    assert view.terms_page.choice_button.isEnabled()
+    view.terms_page.choice_button.click()
 
 
 def select_segment(view: ManuscriptView, index: int) -> None:
     view._show_track(TRACK_SEGMENTS)
-    view.segment_list.setCurrentRow(index)
+    view.segments_page.segment_list.setCurrentRow(index)
 
 
 def type_at(editor, position: int, text: str) -> None:
@@ -183,10 +183,10 @@ def test_reopening_restores_choices_marks_and_position_and_one_probe_confirms_ev
         choose(view, 1, 0)
         await review(view)
         select_segment(view, 0)
-        assert strings.MANUSCRIPT_VERDICT_VERIFIED not in view.segment_list.model().index(0, 0).data(Qt.ItemDataRole.ToolTipRole)
-        view.finish_button.click()
+        assert strings.MANUSCRIPT_VERDICT_VERIFIED not in view.segments_page.segment_list.model().index(0, 0).data(Qt.ItemDataRole.ToolTipRole)
+        view.segments_page.finish_button.click()
         select_segment(view, 2)
-        assert strings.MANUSCRIPT_SEGMENT_FINISHED_MARK in view.segment_list.model().index(0, 0).data()
+        assert strings.MANUSCRIPT_SEGMENT_FINISHED_MARK in view.segments_page.segment_list.model().index(0, 0).data()
         sent = len(core.requests)
         reopened = reopen(view, tmp_path / "long.json", core)
         assert len(core.requests) == sent, "opening sends nothing"
@@ -195,8 +195,8 @@ def test_reopening_restores_choices_marks_and_position_and_one_probe_confirms_ev
         assert statuses(reopened) == ["saved"] * 3 and reopened._review_state == "saved"
         assert reopened.report_label.text() == strings.MANUSCRIPT_SAVED_REPORT.format(count=7)
         reopened._show_track(TRACK_SEGMENTS)
-        assert reopened.segment_list.currentRow() == 2
-        assert not reopened.choice_button.isEnabled(), "no choice against a result not checked yet"
+        assert reopened.segments_page.segment_list.currentRow() == 2
+        assert not reopened.terms_page.choice_button.isEnabled(), "no choice against a result not checked yet"
         before = len(core.sent())
         await review(reopened)
         [probe] = core.sent()[before:]
@@ -224,7 +224,7 @@ def test_a_choice_goes_out_as_a_resolution_and_is_not_raised_again_after_reopeni
         await review(reopened)
         row = next(row for row, p in enumerate(reopened._terms.places) if p["ref"] == (1, 0, 2))
         assert reopened._report["findings"][row]["verdict"] == "verified_constraint"
-        assert strings.MANUSCRIPT_VERDICT_CONFLICT not in reopened.findings.model().index(row, 0).data()
+        assert strings.MANUSCRIPT_VERDICT_CONFLICT not in reopened.terms_page.findings.model().index(row, 0).data()
     asyncio.run(scenario())
 
 
@@ -236,7 +236,7 @@ def test_a_matcher_change_re_checks_every_record_keeps_marks_and_sends_choices_a
         choose(view, 1, 0)
         await review(view)
         select_segment(view, 0)
-        view.finish_button.click()
+        view.segments_page.finish_button.click()
         reopened = reopen(view, tmp_path / "matcher.json", core)
         core.matcher = "d" * 64
         before = len(core.sent())
@@ -279,7 +279,7 @@ def test_an_edit_inside_one_segment_makes_only_it_pending_and_drops_only_its_mar
         await review(view)
         for index in (0, 1):
             select_segment(view, index)
-            view.finish_button.click()
+            view.segments_page.finish_button.click()
         choose(view, 1, 2, option=2)  # 乙术 in paragraph 3: not a term
         records = list(view._payload["segments"])
         assert view._controller.edits.draft_snapshot()["segments"] is view._payload["segments"], "snapshots share the records"
@@ -293,9 +293,9 @@ def test_an_edit_inside_one_segment_makes_only_it_pending_and_drops_only_its_mar
         [kept] = view._payload["segments"][1]["choices"]
         start = view._payload["segments"][1]["source_start"] + kept["source_span"]["start"]
         assert view._payload["source"][start:start + 2] == "乙术" and not kept["confirmed"], "kept, to reconfirm"
-        view.segment_list.setCurrentRow(2)
+        view.segments_page.segment_list.setCurrentRow(2)
         view._next_pending()
-        assert view.segment_list.currentRow() == 1
+        assert view.segments_page.segment_list.currentRow() == 1
         view._undo_replace()
         view._refresh_derived()
         # Back to the choice just made: its segment awaits the check that sends it.
@@ -394,8 +394,8 @@ def test_a_handled_semantic_suggestion_stays_handled_after_reopening_the_file(qa
         view = make_view(core)
         await review(view)
         view._show_track(TRACK_SEMANTIC)
-        view.semantic_list.setCurrentRow(0)
-        view.ignore_button.click()
+        view.semantic_page.semantic_list.setCurrentRow(0)
+        view.semantic_page.ignore_button.click()
         reopened = reopen(view, tmp_path / "semantic.json", core)
         assert reopened.inspector_scroll.isVisibleTo(reopened)
         await review(reopened)
@@ -525,7 +525,7 @@ def test_the_running_label_names_the_segment_in_flight_not_the_count_plus_one(qa
             await asyncio.sleep(0)
         view._render_semantic_progress()
         # Two of three are already reviewed; the one being checked is the first.
-        assert view.semantic_progress.text().startswith(
+        assert view.semantic_page.semantic_progress.text().startswith(
             strings.MANUSCRIPT_SEMANTIC_RUNNING.format(index=1, count=3, done=2, total=3))
         core.gate.set()
         for _ in range(200):
@@ -619,23 +619,23 @@ def test_a_truncated_segment_says_it_has_more_findings_and_still_takes_choices(q
         view = make_view(TruncatingCore("甲术段02"))
         await review(view)
         view._show_track(TRACK_SEGMENTS)
-        rows = [view.segment_list.model().index(i, 0).data() for i in range(view.segment_list.count())]
+        rows = [view.segments_page.segment_list.model().index(i, 0).data() for i in range(view.segments_page.segment_list.count())]
         shown = len(view._payload["segments"][1]["result"]["findings"])
         mark = strings.MANUSCRIPT_SEGMENT_TRUNCATED_MARK.format(count=shown)
         assert [mark in row for row in rows] == [False, True, False]
         note = strings.MANUSCRIPT_SEGMENT_TERMS_TRUNCATED.format(number=2, count=shown)
         select_segment(view, 1)
-        assert note in view.segment_hint.text()
+        assert note in view.segments_page.segment_hint.text()
         view._show_track(TRACK_TERMS)
         row = next(r for r, p in enumerate(view._terms.places) if p["ref"][0] == 1)
-        view.findings.setCurrentRow(row)
-        notes = view.candidates_label.text()
+        view.terms_page.findings.setCurrentRow(row)
+        notes = view.terms_page.candidates_label.text()
         assert strings.MANUSCRIPT_CANDIDATES_TRUNCATED in notes and note in notes
         choose(view, 1, 0)  # the shown finding still takes a choice
         assert [c["confirmed"] for c in view._payload["segments"][1]["choices"]] == [True]
         other = next(r for r, p in enumerate(view._terms.places) if p["ref"][0] == 0)
-        view.findings.setCurrentRow(other)
-        assert note not in view.candidates_label.text()
+        view.terms_page.findings.setCurrentRow(other)
+        assert note not in view.terms_page.candidates_label.text()
     asyncio.run(scenario())
 
 
@@ -750,8 +750,8 @@ def choice_labels(view: ManuscriptView, index: int) -> tuple[str, list[str]]:
     view._refresh_derived()
     select_segment(view, 1 if index == 0 else 0)
     select_segment(view, index)
-    return (view.segment_list.model().index(index, 0).data(),
-            [view.segment_choices.model().index(row, 0).data() for row in range(view.segment_choices.count())])
+    return (view.segments_page.segment_list.model().index(index, 0).data(),
+            [view.segments_page.segment_choices.model().index(row, 0).data() for row in range(view.segments_page.segment_choices.count())])
 
 
 def test_choices_of_a_pending_segment_wait_for_its_check_and_are_not_raised_for_reconfirmation(qapp, tmp_path) -> None:
@@ -773,10 +773,10 @@ def test_choices_of_a_pending_segment_wait_for_its_check_and_are_not_raised_for_
             row, items = choice_labels(view, 1)
             assert strings.MANUSCRIPT_SEGMENT_WAITING_MARK in row and "待重新确认" not in row
             assert items == [strings.MANUSCRIPT_SEGMENT_CHOICE_WAITING.format(
-                text="甲术", choice=view._describe_choice(record["choices"][0]),
+                text="甲术", choice=view.terms_page.describe_choice(record["choices"][0]),
             )]
-            view.segment_choices.setCurrentRow(0)
-            assert not view.segment_choice_action.isEnabled()
+            view.segments_page.segment_choices.setCurrentRow(0)
+            assert not view.segments_page.segment_choice_action.isEnabled()
 
         assert_waiting([True])
         assert reopen(view, tmp_path / "waiting.json", core) is view
@@ -787,7 +787,7 @@ def test_choices_of_a_pending_segment_wait_for_its_check_and_are_not_raised_for_
         row, items = choice_labels(view, 1)
         assert strings.MANUSCRIPT_SEGMENT_WAITING_MARK not in row and "待重新确认" not in row
         assert items == [strings.MANUSCRIPT_SEGMENT_CHOICE_ITEM.format(
-            text="甲术", choice=view._describe_choice(record["choices"][0]))]
+            text="甲术", choice=view.terms_page.describe_choice(record["choices"][0]))]
     asyncio.run(scenario())
 
 
@@ -814,7 +814,7 @@ def test_an_unconfirmed_choice_of_a_checked_segment_still_asks_for_reconfirmatio
             assert strings.MANUSCRIPT_SEGMENT_RECONFIRM_MARK.format(count=1) in row
             assert strings.MANUSCRIPT_SEGMENT_WAITING_MARK not in row
             assert items == [strings.MANUSCRIPT_SEGMENT_CHOICE_UNCONFIRMED.format(
-                text="甲术", choice=view._describe_choice(record["choices"][0]))]
+                text="甲术", choice=view.terms_page.describe_choice(record["choices"][0]))]
 
         assert_reconfirm("reviewed")
         reopen(view, tmp_path / "moved.json", core)
@@ -836,12 +836,12 @@ def test_opening_another_long_manuscript_lists_its_segments_and_marks_the_one_se
     def assert_lists(view: ManuscriptView, count: int) -> None:
         pairs, records = view._controller.edits.current_pairs(), view._controller.edits.records(view._term_basis)
         assert len(pairs) == count
-        assert [view.segment_list.model().index(row, 0).data() for row in range(view.segment_list.count())] == [
+        assert [view.segments_page.segment_list.model().index(row, 0).data() for row in range(view.segments_page.segment_list.count())] == [
             strings.MANUSCRIPT_SEGMENT_ITEM.format(
                 number=pair.index + 1, status=view._segment_row_status(pair, records, view._segment_status(pair)),
                 source=pair.source.core_end - pair.source.core_start,
                 target=pair.target.core_end - pair.target.core_start) for pair in pairs]
-        row = view.segment_list.currentRow()
+        row = view.segments_page.segment_list.currentRow()
         assert view.finding_count.text() == strings.MANUSCRIPT_FINDING_COUNT.format(
             current=row + 1 if row >= 0 else 0, total=count)
         assert view.segments_track_button.text() == strings.MANUSCRIPT_TRACK_SEGMENTS.format(count=count)
@@ -859,16 +859,16 @@ def test_opening_another_long_manuscript_lists_its_segments_and_marks_the_one_se
             assert view.open_path(tmp_path / name)
             assert_lists(view, count)
         pair = view._controller.edits.current_pairs()[1]
-        assert view.segment_list.currentRow() != 1
-        view.segment_list.setCurrentRow(1)  # as a click: no track switch that would rebuild the list
+        assert view.segments_page.segment_list.currentRow() != 1
+        view.segments_page.segment_list.setCurrentRow(1)  # as a click: no track switch that would rebuild the list
         for editor, region in ((view.source_edit, pair.source), (view.target_edit, pair.target)):
             cursor = editor.textCursor()  # BMP text without CR: scalar == Qt position
             assert (cursor.selectionStart(), cursor.selectionEnd()) == (region.core_start, region.core_end), editor.side
-        assert view.finish_button.isEnabled()
-        view.finish_button.click()
+        assert view.segments_page.finish_button.isEnabled()
+        view.segments_page.finish_button.click()
         assert view._payload["progress"]["completed"] == [1]
-        assert [strings.MANUSCRIPT_SEGMENT_FINISHED_MARK in view.segment_list.model().index(row, 0).data()
-                for row in range(view.segment_list.count())] == [False, True, False]
+        assert [strings.MANUSCRIPT_SEGMENT_FINISHED_MARK in view.segments_page.segment_list.model().index(row, 0).data()
+                for row in range(view.segments_page.segment_list.count())] == [False, True, False]
         assert view.save_document()
         assert load_workfile(tmp_path / "three.json")["progress"]["completed"] == [1]
         assert view.new_document()
@@ -889,21 +889,21 @@ def test_a_row_listed_before_an_undo_into_long_mode_does_nothing_until_the_list_
         view._show_track(TRACK_SEGMENTS)
         assert view._replace_side("source", "\n\n".join(f"甲术段{i:02d}" + "文" * 100 for i in range(6)))
         view._refresh_derived()
-        assert not view._controller.edits.long_now() and view.segment_list.count() > 1
+        assert not view._controller.edits.long_now() and view.segments_page.segment_list.count() > 1
         view._undo_replace()
-        assert view._controller.edits.long_now() and view.segment_list.currentRow() != 1
-        view.segment_list.setCurrentRow(1)  # within the debounce: the short text's row
-        assert not view.finish_button.isEnabled()
+        assert view._controller.edits.long_now() and view.segments_page.segment_list.currentRow() != 1
+        view.segments_page.segment_list.setCurrentRow(1)  # within the debounce: the short text's row
+        assert not view.segments_page.finish_button.isEnabled()
         assert not view.source_edit.textCursor().hasSelection() and not view.target_edit.textCursor().hasSelection()
         view._refresh_derived()
         pair = view._controller.edits.current_pairs()[1]
-        view.segment_list.setCurrentRow(0)
-        view.segment_list.setCurrentRow(1)
+        view.segments_page.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(1)
         for editor, region in ((view.source_edit, pair.source), (view.target_edit, pair.target)):
             cursor = editor.textCursor()
             assert (cursor.selectionStart(), cursor.selectionEnd()) == (region.core_start, region.core_end), editor.side
-        assert view.finish_button.isEnabled()
-        view.finish_button.click()
+        assert view.segments_page.finish_button.isEnabled()
+        view.segments_page.finish_button.click()
         assert view._payload["progress"]["completed"] == [1]
     asyncio.run(scenario())
 
@@ -921,11 +921,11 @@ def test_a_row_clicked_before_the_list_follows_an_edit_is_the_selected_segment_a
         path = tmp_path / "position.json"
         reopen(view, path, core)
         view._show_track(TRACK_SEGMENTS)
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         type_at(view.target_edit, TARGET.index("Paragraph 00") + 20, "改")
-        view.segment_list.setCurrentRow(2)  # within the debounce
+        view.segments_page.segment_list.setCurrentRow(2)  # within the debounce
         view._refresh_derived()
-        assert view.segment_list.currentRow() == 2
+        assert view.segments_page.segment_list.currentRow() == 2
         pair = view._controller.edits.current_pairs()[2]
         for editor, region in ((view.source_edit, pair.source), (view.target_edit, pair.target)):
             cursor = editor.textCursor()
@@ -946,7 +946,7 @@ def test_a_segment_row_wraps_instead_of_ending_in_an_ellipsis(qapp) -> None:
         view._show_track(TRACK_SEGMENTS)
         view._refresh_segments()
         qapp.processEvents()
-        listing = view.segment_list
+        listing = view.segments_page.segment_list
         assert listing.wordWrap()
         assert listing.textElideMode() == Qt.TextElideMode.ElideNone
         assert not listing.uniformItemSizes()
@@ -981,23 +981,23 @@ def test_noop_save_after_opening_preserves_null_progress_current(qapp, tmp_path,
             QApplication.processEvents()
             assert view.open_path(source_path)
             QTest.qWait(400)
-            assert view.segment_list.currentRow() == -1
-            assert view._segment_cursor is None
+            assert view.segments_page.segment_list.currentRow() == -1
+            assert view.bookmarked_segment() is None
 
             # Switching to the segments track and letting caret-following
             # highlight another segment must not record a persisted cursor.
             view._show_track(TRACK_SEGMENTS)
-            assert view._segment_cursor is None
+            assert view.bookmarked_segment() is None
             pairs = view._controller.edits.current_pairs()
             view.target_edit.setFocus()
             view.target_edit.set_raw_cursor_offset(pairs[2].target.core_start + 5)
             QTest.qWait(400)
-            assert view.segment_list.currentRow() == 2
-            assert view._segment_cursor is None
+            assert view.segments_page.segment_list.currentRow() == 2
+            assert view.bookmarked_segment() is None
 
             view._show_track(TRACK_TERMS)
             view._show_track(TRACK_SEGMENTS)
-            assert view._segment_cursor is None
+            assert view.bookmarked_segment() is None
 
             resaved_path = tmp_path / "w1-resaved.json"
             monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *_a, **_k: (str(resaved_path), "")))
@@ -1032,8 +1032,8 @@ def test_noop_save_after_opening_preserves_existing_progress_current(qapp, tmp_p
             QApplication.processEvents()
             assert view.open_path(source_path)
             QTest.qWait(400)
-            assert view.segment_list.currentRow() == 2
-            assert view._segment_cursor == 2
+            assert view.segments_page.segment_list.currentRow() == 2
+            assert view.bookmarked_segment() == 2
 
             # Caret-following to segment 1 visually tracks the caret without
             # overwriting the saved progress.current=2 on track switch or save.
@@ -1041,11 +1041,11 @@ def test_noop_save_after_opening_preserves_existing_progress_current(qapp, tmp_p
             view.source_edit.setFocus()
             view.source_edit.set_raw_cursor_offset(pairs[1].source.core_start + 5)
             QTest.qWait(400)
-            assert view.segment_list.currentRow() == 1
-            assert view._segment_cursor == 2
+            assert view.segments_page.segment_list.currentRow() == 1
+            assert view.bookmarked_segment() == 2
 
             view._show_track(TRACK_SEGMENTS)
-            assert view._segment_cursor == 2
+            assert view.bookmarked_segment() == 2
 
             resaved_path = tmp_path / "w1-cursor-2-resaved.json"
             monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *_a, **_k: (str(resaved_path), "")))
@@ -1081,7 +1081,7 @@ def test_explicit_segment_switch_and_edit_update_progress_current_on_save(qapp, 
             select_segment(view, 1)
             type_at(view.target_edit, TARGET.index("Paragraph 02") + 15, "改")
             view._refresh_derived()
-            assert view._segment_cursor == 1
+            assert view.bookmarked_segment() == 1
             assert view.save_document()
             assert load_workfile(path)["progress"]["current"] == 1
         finally:

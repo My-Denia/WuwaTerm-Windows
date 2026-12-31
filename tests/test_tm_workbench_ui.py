@@ -113,7 +113,7 @@ def test_the_panel_lists_the_confirmed_pair_for_the_segment_at_the_caret(qapp, m
     try:
         view.provenance.record_live_review_dictionary({"revision": REVISION})
         install(view, source, target, alignments=alignments)
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
         panel = view.tm_panel
         assert len(panel.matches) == 1
@@ -138,7 +138,7 @@ def test_a_changed_number_is_shown_as_a_reference_to_check(qapp, memory) -> None
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
         install(view, source, target, alignments=alignments)
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
         match = view.tm_panel.matches[0]
         assert match.match_kind == tm.TM_MATCH_NUMERIC_VARIANT
@@ -157,7 +157,7 @@ def test_an_entry_confirmed_under_another_dictionary_says_the_revision_moved(qap
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
         install(view, source, target, alignments=alignments)
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         # Nothing known yet: no revision to compare against.
         view._refresh_tm_panel()
         assert strings.TM_STALE_TERMS not in first_hit_text(view.tm_panel)
@@ -176,7 +176,7 @@ def test_adopting_a_candidate_is_one_edit_that_ctrl_z_takes_back(qapp, memory) -
     try:
         view.provenance.record_live_review_dictionary({"revision": REVISION})
         install(view, source, target, alignments=alignments)
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
         # Listed, and nothing has changed: a match never replaces text by itself.
         assert view.target_edit.raw_text() == target
@@ -195,12 +195,29 @@ def test_adopting_a_candidate_is_one_edit_that_ctrl_z_takes_back(qapp, memory) -
 # -- the one way into the memory -------------------------------------------------
 
 
+def test_review_rescans_after_confirmation_in_memory_without_text_changes(qapp, memory):
+    source, target, alignments = two_segments()
+    view = ManuscriptView(ApiClient(None), translation_memory=memory)
+    install(view, source, target, alignments=alignments)
+    view._open_inspector(view.inspector_scroll)
+    before = view._consistency_scan.snapshot
+    assert before is not None and not view._consistency_scan.issues
+    view._open_inspector(view.memory_scroll)
+    view.segments_page.segment_list.setCurrentRow(0)
+    view.tm_panel.confirm_button.click()
+    current = view._controller.consistency_snapshot()
+    assert len(memory) == 1 and current.revision[0] is not before.revision[0]
+    assert current.revision[1] == before.revision[1]
+    view._open_inspector(view.inspector_scroll)
+    assert view._consistency_scan.snapshot == current
+
+
 def test_nothing_is_stored_until_the_person_confirms_the_segment(qapp, memory) -> None:
     source, target, alignments = two_segments()
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
         install(view, source, target, alignments=alignments)
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         # Typing a translation is not a confirmation.
         view.target_edit.textCursor().insertText("。")
         view._refresh_derived()
@@ -210,7 +227,7 @@ def test_nothing_is_stored_until_the_person_confirms_the_segment(qapp, memory) -
 
         # Only the explicit button writes, and it writes what is on screen now.
         view._refresh_segments()
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         pair = view._current_segment()
         assert pair is not None
         shown = view._payload["target"][pair.target.core_start:pair.target.core_end]
@@ -232,7 +249,7 @@ def test_a_segment_without_a_translation_is_never_confirmed(qapp, memory) -> Non
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
         install(view, source, target, alignments=alignments)
-        view.segment_list.setCurrentRow(1)
+        view.segments_page.segment_list.setCurrentRow(1)
         view._refresh_tm_panel()
         assert view._active_segment_context().target == ""
         # Nothing to confirm: the button is off, and the refusal behind it says why.
@@ -249,7 +266,7 @@ def test_without_a_memory_the_panel_says_so_and_writes_nothing(qapp, tmp_path) -
     try:
         assert view.tm_panel.memory is None
         install(view, *two_segments()[:2], alignments=two_segments()[2])
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
         assert view.tm_panel.notice_label.text() == strings.TM_PANEL_NO_MEMORY
         assert view.tm_panel.confirm_button.isEnabled() is False
@@ -265,7 +282,7 @@ def test_a_confirmed_pair_stays_out_of_the_saved_manuscript(qapp, memory, tmp_pa
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
         install(view, source, target, alignments=alignments)
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         view.tm_panel.confirm_button.click()
         assert len(memory) == 1
         path = tmp_path / "draft.json"
@@ -487,7 +504,7 @@ def test_a_segment_with_only_a_translation_is_not_read_as_a_broken_memory(qapp, 
     try:
         view.provenance.record_live_review_dictionary({"revision": REVISION})
         install(view, source, target, alignments=alignments)
-        view.segment_list.setCurrentRow(1)
+        view.segments_page.segment_list.setCurrentRow(1)
         view._refresh_tm_panel()
         assert view._active_segment_context().source == ""
         # A blank source is not a lookup: the notice says so instead of
@@ -608,7 +625,7 @@ def test_adopting_a_candidate_fills_an_untranslated_segment_into_its_alignment(q
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
         install(view, source, target, alignments=alignments)
-        view.segment_list.setCurrentRow(1)
+        view.segments_page.segment_list.setCurrentRow(1)
         view._refresh_tm_panel()
         assert view._active_segment_context().target == ""
         apply_first_hit(view.tm_panel)
@@ -690,7 +707,7 @@ def test_memory_follows_the_caret_without_building_the_segment_list(qapp, memory
     try:
         install(view, source, target, alignments=alignments, list_segments=False)
         assert view.track_group.checkedId() == 0
-        assert not view._segment_rows
+        assert view.segments_page.segment_list.count() == 0
         view.target_edit.setFocus()
         view.target_edit.set_raw_cursor_offset(0)
         view._caret_side = "target"
@@ -773,7 +790,7 @@ def test_a_long_next_segment_is_no_context_not_a_broken_file(qapp, memory) -> No
         install(view, source, target, alignments=alignments)
         assert len(view._active_segment_context().source) == len(short)
         assert view._active_segment_context().next_source is None
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
         # The stored pair is found, and neither action is disabled.
         assert view.tm_panel.matches and view.tm_panel.matches[0].entry.target_text == "首句。"
@@ -822,7 +839,7 @@ def test_the_revision_comes_from_live_review_only_never_from_historical_report_o
     view = ManuscriptView(ApiClient(None), translation_memory=memory)
     try:
         install(view, source, target, alignments=alignments)
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
         # Nothing has named a live revision yet, so nothing can be out of date.
         assert view.provenance.terms_db_revision() is None
@@ -1052,7 +1069,7 @@ def test_homograph_encore_with_different_context_is_reference_only_never_batch_f
         assert view.tm_panel.fill_button.isVisible() is False
 
         # Manual adoption in the panel remains available as reference.
-        view.segment_list.setCurrentRow(1)
+        view.segments_page.segment_list.setCurrentRow(1)
         view._refresh_tm_panel()
         assert len(view.tm_panel.matches) == 1
         assert view.tm_panel.matches[0].match_kind == tm.TM_MATCH_EXACT
@@ -1084,7 +1101,7 @@ def test_provenance_unknown_shows_badge_and_never_enters_trusted_fill(qapp, memo
     try:
         view.provenance.record_live_review_dictionary({"revision": REVISION, "source_commit": "c" * 40})
         install(view, source, target, alignments=alignments)
-        view.segment_list.setCurrentRow(1)
+        view.segments_page.segment_list.setCurrentRow(1)
         view._refresh_tm_panel()
         match = view.tm_panel.matches[0]
         assert match.freshness == tm.TM_FRESHNESS_UNKNOWN
@@ -1122,7 +1139,7 @@ def test_reconfirming_with_a_new_live_revision_overrides_basis_and_clears_old_ga
         assert view.provenance.terms_db_revision() == OTHER_REVISION
         assert view.provenance.tm_provenance() == (OTHER_REVISION, None)
 
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
         view.tm_panel.confirm_button.click()
         (entry,) = memory.entries()
@@ -1147,7 +1164,7 @@ def test_overlong_neighbour_never_grants_context_exact_in_panel_or_reuse_check(q
     try:
         view.provenance.record_live_review_dictionary({"revision": REVISION})
         install(view, source, target, alignments=alignments)
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
         assert view.tm_panel.matches[0].match_kind == tm.TM_MATCH_EXACT
         view._check_memory_reuse()
@@ -1225,7 +1242,7 @@ def test_confirming_segment_beside_overlong_neighbour_stores_no_context(qapp, me
     try:
         view.provenance.record_live_review_dictionary({"revision": REVISION})
         install(view, source, target, alignments=alignments)
-        view.segment_list.setCurrentRow(1)
+        view.segments_page.segment_list.setCurrentRow(1)
         active = view._active_segment_context()
         assert active is not None
         assert active.prev_source == "First line."
@@ -1245,7 +1262,7 @@ def test_confirming_segment_beside_overlong_neighbour_stores_no_context(qapp, me
         view._check_memory_reuse()
         assert view.tm_panel.summary.fillable == 0
         assert view.tm_panel.summary.stale == 1
-        view.segment_list.setCurrentRow(1)
+        view.segments_page.segment_list.setCurrentRow(1)
         assert [m.match_kind for m in view.tm_panel.matches] == [tm.TM_MATCH_EXACT]
         assert view.tm_panel.fill_button.isHidden()
     finally:
@@ -1328,7 +1345,7 @@ def test_editing_during_inflight_layer_one_clears_running_status_when_stale_resp
             assert view._controller.reviews.structure.phase == "idle"
             assert strings.TM_AUTO_CHECK_RUNNING not in view.status_label.text()
             assert view.status_label.text() == strings.MANUSCRIPT_L1_NOT_RUN
-            assert strings.MANUSCRIPT_L1_NOT_RUN in view.l1_status.text()
+            assert strings.MANUSCRIPT_L1_NOT_RUN in view.layers_card.l1_status.text()
         finally:
             await client.aclose()
             view.close()
@@ -1471,7 +1488,7 @@ def test_historical_workfile_revision_never_counts_as_live_service_provenance(qa
         assert view.provenance.tm_provenance() == (None, None)
 
         view._show_track(TRACK_SEGMENTS)
-        view.segment_list.setCurrentRow(1)
+        view.segments_page.segment_list.setCurrentRow(1)
         view._open_inspector(view.memory_scroll)
         view._refresh_tm_panel()
         assert len(view.tm_panel.matches) == 1
@@ -1485,7 +1502,7 @@ def test_historical_workfile_revision_never_counts_as_live_service_provenance(qa
         assert view.tm_panel.fill_button.isHidden()
 
         # Confirming segment 0 does NOT stamp the historical file's OTHER_REVISION onto the new TM row.
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
         view.tm_panel.confirm_button.click()
         new_entry = next(e for e in memory.entries() if e.source_text == "First line.")
@@ -1519,7 +1536,7 @@ def test_live_meta_game_version_change_marks_old_entries_known_stale_before_revi
         assert view.provenance.tm_provenance() == (None, "3.7.0")
 
         view._show_track(TRACK_SEGMENTS)
-        view.segment_list.setCurrentRow(1)
+        view.segments_page.segment_list.setCurrentRow(1)
         view._open_inspector(view.memory_scroll)
         view._refresh_tm_panel()
         match = view.tm_panel.matches[0]
@@ -1566,7 +1583,7 @@ def test_live_meta_dictionary_fingerprint_change_invalidates_live_review_diction
             "revision": REVISION,
         })
         install(view, source, target, alignments=alignments)
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
         assert view.tm_panel.matches[0].freshness == tm.TM_FRESHNESS_VERIFIED
 
@@ -1645,7 +1662,7 @@ def test_startup_silent_meta_and_live_review_end_to_end_tm_confirm_and_reuse(
             await asyncio.sleep(0)
 
             assert view.provenance.tm_provenance() == (REVISION, "3.7.0")
-            view.segment_list.setCurrentRow(0)
+            view.segments_page.segment_list.setCurrentRow(0)
             view._open_inspector(view.memory_scroll)
             view._refresh_tm_panel()
             view.tm_panel.confirm_button.click()
@@ -1659,7 +1676,7 @@ def test_startup_silent_meta_and_live_review_end_to_end_tm_confirm_and_reuse(
             target2 = ""
             align2 = alignments_for(source2, target2, [("First line.", ""), ("Second line.", "")])
             install(view, source2, target2, alignments=align2)
-            view.segment_list.setCurrentRow(0)
+            view.segments_page.segment_list.setCurrentRow(0)
             view._refresh_tm_panel()
             assert view.tm_panel.matches[0].freshness == tm.TM_FRESHNESS_VERIFIED
 
@@ -1921,7 +1938,7 @@ def test_late_old_review_after_newer_meta_and_503_refetch_preserves_meta_and_blo
             assert view.provenance.live_review_dictionary is None
             assert view.provenance.tm_provenance() == (None, "3.7.0")
 
-            view.segment_list.setCurrentRow(1)
+            view.segments_page.segment_list.setCurrentRow(1)
             view._open_inspector(view.memory_scroll)
             view._refresh_tm_panel()
             assert view.tm_panel.matches[0].freshness == tm.TM_FRESHNESS_STALE
@@ -2136,7 +2153,7 @@ def test_invalid_game_version_with_nul_or_surrogate_never_breaks_healthy_tm(qapp
     try:
         view.provenance.record_live_review_dictionary({"revision": REVISION})
         install(view, source, target, alignments=alignments)
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
 
         for bad_version in ("3.7.0\x00", "3.7.\ud800", "v" * 129):
             view.set_service_meta(MetaResult(
@@ -2433,7 +2450,7 @@ def test_a_confirmation_records_the_served_dictionary_identity(qapp, memory) -> 
             revision=REVISION, schema_version="1", source_commit="a" * 40,
             source_game_version="3.7.0", term_count=42, request_id="req-dictionary",
         ))
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
         view.tm_panel.confirm_button.click()
 
@@ -2487,7 +2504,7 @@ def test_a_dictionary_edit_with_the_same_meta_tuple_still_makes_entries_stale(qa
                 revision=OTHER_REVISION, schema_version="1", source_commit="a" * 40,
                 source_game_version="3.7.0", term_count=42, request_id="req-dictionary",
             ))
-            view.segment_list.setCurrentRow(1)
+            view.segments_page.segment_list.setCurrentRow(1)
             view._refresh_tm_panel()
 
             assert view.provenance.terms_db_revision() == OTHER_REVISION

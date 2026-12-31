@@ -132,6 +132,7 @@ class DocumentEditStore:
         self._review: sr.Windows | None = None
         self._memory: tuple[object, list[dict]] | None = None
         self.ownership: Document = ownership_of(self._payload)
+        self.on_changed: Callable[[dict | None], None] | None = None
         self.mark_saved()
         self.history = EditHistory()
         self._stream_start = None
@@ -179,12 +180,12 @@ class DocumentEditStore:
         self._opened_parts = None
         self.trusted_snapshots.clear()
         self._service_start = 0
-        self.document_revision += 1
         self._memory = self._review = None
         self._basis = None
         self._screening = None
         if self._payload["segments"]:
             self.records(None, reopening=True)
+        self.changed()
         return saved and read is None
 
     def unchanged_parts(self, cursor: int | None) -> sr.Parts | None:
@@ -199,6 +200,14 @@ class DocumentEditStore:
         self._opened_cursor = cursor
         self.saved_payload = copy_payload(self.payload)
         self._saved_revision = self.ownership.revision
+        self.changed(revise=False)
+
+    def changed(self, review: dict | None = None, *, revise: bool = True) -> None:
+        """Notify only after text, ownership and review evidence agree."""
+        if revise:
+            self.document_revision += 1
+        if self.on_changed:
+            self.on_changed(review)
 
     @property
     def dirty(self) -> bool:
@@ -429,6 +438,8 @@ class DocumentEditStore:
             self._review.doc = updated
         self._memory = None
         self.ownership, self._typing, self._composition = updated, None, None
+        # Protection changes dirty state, not the text revision of a pending retry.
+        self.changed(revise=False)
         return True
 
     def apply_edit(
@@ -468,7 +479,7 @@ class DocumentEditStore:
             self.history.record(checkpoint)
         if same_text and landing is not None:
             self._advance(landing, {}, exempt)
-            self.document_revision += 1
+            self.changed()
             return EditOutcome(committed=True, review_inputs_changed=True)
         # Check editor ranges once, before committing. A native landing already
         # contains its edits. Never replay those on a second document.
@@ -489,7 +500,6 @@ class DocumentEditStore:
 
         updated = landing or edit_ownership(self.ownership, rows, texts=(merged["source"], merged["target"]))
         self._payload = merged
-        self.document_revision += 1
         cleared = False
         if before["direction"] != merged["direction"]:
             cleared = bool(self._on_direction_changed())
@@ -500,6 +510,7 @@ class DocumentEditStore:
         elif updated is not self.ownership:
             self._advance(updated, batches, exempt)
         changed = landing is not None or any(before[key] != merged[key] for key in REVIEW_KEYS)
+        self.changed(updated.step.get("review") if batches and not cleared and landing is None else None)
         return EditOutcome(True, cleared, changed, batches if edits else None)
 
     def _advance(self, updated, batches, exempt):
@@ -631,9 +642,9 @@ class DocumentEditStore:
         # start of an undo group needs a draft. Restoring every other field
         # here also threw away the decision index on every keystroke.
         self.payload[side] = text
-        self.document_revision += 1
         if landing is not self.ownership:
             self._advance(landing, {side: [final if open_ is not None else splice]}, exempt)
+        self.changed(landing.step.get("review") if landing is not held and open_ is None else None)
         return EditOutcome(committed=True, review_inputs_changed=True)
 
     def end_composition(self) -> None:
@@ -677,7 +688,6 @@ class DocumentEditStore:
         self.ownership, splices = entry.point.restore(previous, current.point)
         restore_draft_into(self.payload, entry.value)
         self.payload.update(source=self.ownership.source, target=self.ownership.target)
-        self.document_revision += 1
         if latest and self.long_now():
             records = self.records(self._basis).copy()
             for i, key in self.current_pairs().keys().items():
@@ -691,6 +701,7 @@ class DocumentEditStore:
         self._screening = None
         cleared = switched and bool(self._on_direction_changed())
         changed = previous.revision is not self.ownership.revision or switched or before["choices"] != entry.value["choices"]
+        self.changed()
         return HistoryOutcome(entry, EditOutcome(True, cleared, changed, splices=splices))
 
     # -- term choices & document choices ------------------------------------

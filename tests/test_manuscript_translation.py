@@ -125,6 +125,27 @@ async def settle(view: ManuscriptView) -> None:
     raise AssertionError("translation did not settle")
 
 
+def test_structure_check_reenabled_after_translation_cancelled_with_inspector_closed(qapp):
+    from test_tm_workbench_ui import two_segments
+
+    async def scenario():
+        transport = Transport(gate={1: asyncio.Event()})
+        view = make_view(transport, *two_segments())
+        view.set_inspector_visible(True)
+        button = view.layers_card.l1_run_button
+        assert button.isEnabled()
+        view.translate_button.click()
+        await transport.reached(1)
+        assert not button.isEnabled()
+        view.set_inspector_visible(False)
+        view.cancel_button.click()
+        await settle(view)
+        view.set_inspector_visible(True)
+        assert button.isEnabled()
+
+    asyncio.run(scenario())
+
+
 async def uninterrupted() -> tuple[str, list[dict]]:
     transport = Transport()
     view = make_view(transport)
@@ -325,7 +346,7 @@ def test_the_four_states_and_their_buttons_read_differently(qapp) -> None:
         def look(state):
             assert view._translate_state == state
             seen[state] = (view.status_label.text(), view.cancel_button.text(), view.translate_button.text(),
-                           view.translate_button.accessibleName(), view.translate_segment_button.text())
+                           view.translate_button.accessibleName(), view.segments_page.translate_segment_button.text())
 
         view._translate()
         await transport.reached(1)
@@ -474,22 +495,22 @@ def test_a_failed_single_segment_is_offered_again(qapp) -> None:
         transport = Transport(fail={1: failure()})
         view = make_view(transport, source, target, alignments)
         view._show_track(TRACK_SEGMENTS)
-        view.segment_list.setCurrentRow([p.status for p in view._segment_rows].index("untranslated"))
-        view.translate_segment_button.click()
+        view.segments_page.segment_list.setCurrentRow([p.status for p in view._controller.edits.current_pairs()].index("untranslated"))
+        view.segments_page.translate_segment_button.click()
         await settle(view)
         assert view._translate_state == "failed" and view._payload["target"] == target
         assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_SEGMENT_EMPTY_FAILED.format(
             reason=strings.ERROR_MSG_INTERNAL)
-        assert view.translate_segment_button.text() == strings.MANUSCRIPT_TRANSLATE_RETRY
-        view.translate_segment_button.click()
+        assert view.segments_page.translate_segment_button.text() == strings.MANUSCRIPT_TRANSLATE_RETRY
+        view.segments_page.translate_segment_button.click()
         await settle(view)
         assert [b["text"] for b in transport.sent] == ["乙。", "乙。"]
         assert view._payload["target"] == "A.\n\n[乙。]\n\nC."
         # The review service now groups all three sentences. The completed
         # middle sentence must not select that larger retranslation scope.
         assert view._current_segment() is None
-        assert view.translate_segment_button.isHidden()
-        assert view.translate_segment_button.text() == strings.MANUSCRIPT_TRANSLATE_SEGMENT
+        assert view.segments_page.translate_segment_button.isHidden()
+        assert view.segments_page.translate_segment_button.text() == strings.MANUSCRIPT_TRANSLATE_SEGMENT
     asyncio.run(scenario())
 
 
@@ -562,7 +583,7 @@ def test_a_resumed_run_does_not_report_pairs_it_cannot_judge_yet(qapp) -> None:
             assert view._payload["target"] == written(1)
             assert not view._translating()
             assert [p.status for p in view._controller.edits.current_pairs()] == ["ready"] + ["untranslated"] * 3
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["untranslated"] in view.segment_list.model().index(1, 0).data()
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["untranslated"] in view.segments_page.segment_list.model().index(1, 0).data()
 
             view.translate_button.click()
             await transport.reached(3)
@@ -570,10 +591,10 @@ def test_a_resumed_run_does_not_report_pairs_it_cannot_judge_yet(qapp) -> None:
             pairs = view._controller.edits.current_pairs()
             assert [pair.status for pair in pairs] == ["ready"] + ["untranslated"] * 3
             assert [view._segment_status(pair) for pair in pairs[1:]] == ["translating"] * 3
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["translating"] in view.segment_list.model().index(2, 0).data()
-            view.segment_list.setCurrentRow(2)
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["translating"] in view.segments_page.segment_list.model().index(2, 0).data()
+            view.segments_page.segment_list.setCurrentRow(2)
             qapp.processEvents()
-            assert view.segment_hint.text() == strings.MANUSCRIPT_SEGMENT_HINT["translating"]
+            assert view.segments_page.segment_hint.text() == strings.MANUSCRIPT_SEGMENT_HINT["translating"]
 
             resume.set()
             await settle(view)
@@ -582,7 +603,7 @@ def test_a_resumed_run_does_not_report_pairs_it_cannot_judge_yet(qapp) -> None:
             pairs = view._controller.edits.current_pairs()
             assert [pair.status for pair in pairs] == ["ready", "ready", "ready", "ready"]
             assert "translating" not in [view._segment_status(pair) for pair in pairs]
-            assert strings.MANUSCRIPT_SEGMENT_STATUS["translating"] not in view.segment_list.model().index(0, 0).data()
+            assert strings.MANUSCRIPT_SEGMENT_STATUS["translating"] not in view.segments_page.segment_list.model().index(0, 0).data()
         finally:
             view.close()
 
@@ -620,7 +641,7 @@ def test_a_failed_run_that_writes_nothing_puts_the_real_verdict_back(qapp) -> No
             pairs = view._controller.edits.current_pairs()
             assert [pair.status for pair in pairs] == ["ready"] + ["untranslated"] * 3
             assert all(view._segment_status(pair) == "untranslated" for pair in pairs[1:])
-            row = view.segment_list.model().index(1, 0).data()
+            row = view.segments_page.segment_list.model().index(1, 0).data()
             assert strings.MANUSCRIPT_SEGMENT_STATUS["untranslated"] in row
             assert strings.MANUSCRIPT_SEGMENT_STATUS["translating"] not in row
         finally:
@@ -679,14 +700,14 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
 
             # Single-segment retranslate + undo restores prior target and alignments.
             view._show_track(TRACK_SEGMENTS)
-            view.segment_list.setCurrentRow(0)
+            view.segments_page.segment_list.setCurrentRow(0)
             qapp.processEvents()
-            assert view.translate_segment_button.isVisible()
-            assert view.translate_segment_button.text() == strings.MANUSCRIPT_RETRANSLATE_SEGMENT
+            assert view.segments_page.translate_segment_button.isVisible()
+            assert view.segments_page.translate_segment_button.text() == strings.MANUSCRIPT_RETRANSLATE_SEGMENT
             # This translation came from a file. Replacing it needs consent.
             consent = []
             view._confirm_retranslate_protected = lambda n: consent.append(n) or True
-            view.translate_segment_button.click()
+            view.segments_page.translate_segment_button.click()
             await settle(view)
             assert len(consent) == 1
             t1 = f"[{p1}]"
@@ -785,7 +806,7 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
                 "candidates_truncated": False,
             }]))
             assert rep_view.select_finding_index(0)
-            rep_view.replacement_edit.setText("Jinhsi")
+            rep_view.terms_page.replacement_edit.setText("Jinhsi")
             rep_view._replace_one()
             t_a_new = "Jinhsi." + "x" * 980
             assert rep_view._payload["target"] == f"{t_a_new}\n\n{t_b}"
@@ -948,7 +969,7 @@ def test_failed_segment_retranslation_reveals_original_without_undo(qapp) -> Non
 
     async def run():
         view._show_track(TRACK_SEGMENTS)
-        view.segment_list.setCurrentRow(1)
+        view.segments_page.segment_list.setCurrentRow(1)
         view._translate_segment()
         await asyncio.wait_for(stream.visible.wait(), 2)
         assert view.preview.isVisible() and "Still translating" in view.preview.toPlainText()
@@ -1007,9 +1028,9 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         qapp.processEvents()
 
         # 1. Edited segment 0 via button click prompts and respects cancel (text untouched).
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
-        view.translate_segment_button.click()
+        view.segments_page.translate_segment_button.click()
         assert asked == [1] and not launched
         assert view.target_edit.toPlainText() == edited_target
         assert view.status_label.text() == strings.MANUSCRIPT_RETRANSLATE_PROTECTED_CANCELLED
@@ -1024,21 +1045,21 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
             return True
 
         view._confirm_retranslate_protected = mutate_while_open
-        view.translate_segment_button.click()
+        view.segments_page.translate_segment_button.click()
         assert asked == [1, 1] and not launched
         assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_CHANGED
 
         # 3. Pure machine segment 1 via button click launches without prompting.
         view._refresh_segments()
-        view.segment_list.setCurrentRow(1)
+        view.segments_page.segment_list.setCurrentRow(1)
         view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
-        view.translate_segment_button.click()
+        view.segments_page.translate_segment_button.click()
         assert asked == [1, 1] and len(launched) == 1
 
         # 4. Confirming segment 1 makes the same button click prompt and respect cancel.
         edits = view._controller.edits
         assert edits.confirm(edits.active_memory_context(None, 1)[0], "en")
-        view.translate_segment_button.click()
+        view.segments_page.translate_segment_button.click()
         assert asked == [1, 1, 1] and len(launched) == 1
 
         # 5. A file without a confirmed link never authorises a replacement.
@@ -1048,13 +1069,13 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         asked.clear()
         launched.clear()
         view._show_track(TRACK_SEGMENTS)
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
-        view.translate_segment_button.click()
+        view.segments_page.translate_segment_button.click()
         assert not asked and not launched
         assert view._controller.edits.record_alignment(view._controller.edits.ownership, "confirm")
         view._refresh_segments()
-        view.translate_segment_button.click()
+        view.segments_page.translate_segment_button.click()
         assert asked == [1] and not launched
 
         # 6. Equal counts after an insertion propose a check, not a replacement.
@@ -1091,11 +1112,11 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
         view._replace_document(wf_retry, None, doc)
         view._show_track(TRACK_SEGMENTS)
         view._refresh_segments()
-        view.segment_list.setCurrentRow(1)
+        view.segments_page.segment_list.setCurrentRow(1)
         asked.clear()
         launched.clear()
         view._confirm_retranslate_protected = lambda n: (asked.append(n), False)[1]
-        view.translate_segment_button.click()
+        view.segments_page.translate_segment_button.click()
         assert asked == [] and len(launched) == 1
         failed_run = launched.pop()
         view._controller.translator.translation_stopped(failed_run, "failed", "boom")
@@ -1150,8 +1171,8 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
             else:
                 view._show_track(TRACK_SEGMENTS)
                 view._refresh_segments()
-                view.segment_list.setCurrentRow(0)
-                view.translate_segment_button.click()
+                view.segments_page.segment_list.setCurrentRow(0)
+                view.segments_page.translate_segment_button.click()
             assert len(launched) == 1
             run = launched.pop()
             view._controller.translator.translation_stopped(run, "failed", "boom")
@@ -1186,8 +1207,8 @@ def test_single_segment_retranslate_prompts_for_human_text_and_aborts_on_change(
             try:
                 pview._show_track(TRACK_SEGMENTS)
                 pview._refresh_segments()
-                pview.segment_list.setCurrentRow(1)
-                pview.translate_segment_button.click()
+                pview.segments_page.segment_list.setCurrentRow(1)
+                pview.segments_page.translate_segment_button.click()
                 await transport.reached(2)
                 pview._cancel_review()
                 gate.set()

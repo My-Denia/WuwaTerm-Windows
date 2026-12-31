@@ -264,7 +264,7 @@ def test_manuscript_view_consistency_card_unify_jump_and_single_step_undo(qapp, 
         view._replace_document(payload, None, _paired(payload))
 
         assert not view.consistency_card.isHidden()
-        assert view.consistency_overview.text() == strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=1)
+        assert view.layers_card.consistency_overview.text() == strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=1)
 
         jump_btns = [
             b for b in view.consistency_card.findChildren(QPushButton)
@@ -373,10 +373,10 @@ def test_async_collision_four_state_machine_revision_swap_and_cancel(qapp, tmp_p
             client.gate = asyncio.Event()
             view.set_inspector_visible(True)
             view._replace_document(payload, None, _paired(payload))
-            task1 = view._official_collision_task
+            task1 = view.provenance._official_collision_task
             assert task1 is not None
             await asyncio.sleep(0)
-            assert view._official_collision_state("Skyward", "zh") == "checking"
+            assert view.provenance.official_collision_state("Skyward", "zh") == "checking"
             assert client.calls == [("rev-1", (("Skyward", "zh"),))]
             checking_btns = [
                 b for b in view.consistency_card.findChildren(QPushButton)
@@ -389,7 +389,7 @@ def test_async_collision_four_state_machine_revision_swap_and_cancel(qapp, tmp_p
             client.gate.set()
             await task1
             client.gate = None
-            assert view._official_collision_state("Skyward", "zh") == "checked"
+            assert view.provenance.official_collision_state("Skyward", "zh") == "checked"
             apply_btns = [
                 b for b in view.consistency_card.findChildren(QPushButton)
                 if b.text() == strings.MANUSCRIPT_CONSISTENCY_APPLY_GLOSSARY.format(target="天际")
@@ -400,9 +400,9 @@ def test_async_collision_four_state_machine_revision_swap_and_cancel(qapp, tmp_p
             client.dictionary_revision = "rev-2"
             client.fail_on = {"rev-2"}
             view._refresh_my_terms()
-            assert view._official_collision_task is not None
-            await view._official_collision_task
-            assert view._official_collision_state("Skyward", "zh") == "failed"
+            assert view.provenance._official_collision_task is not None
+            await view.provenance._official_collision_task
+            assert view.provenance.official_collision_state("Skyward", "zh") == "failed"
             assert any(
                 strings.MANUSCRIPT_CONSISTENCY_COLLISION_FAILED.format(source="Skyward") in lbl.text()
                 for lbl in view.consistency_card.findChildren(QLabel)
@@ -420,9 +420,9 @@ def test_async_collision_four_state_machine_revision_swap_and_cancel(qapp, tmp_p
             ]
             assert len(retry_btns) == 1 and retry_btns[0].isEnabled()
             retry_btns[0].click()
-            assert view._official_collision_task is not None
-            await view._official_collision_task
-            assert view._official_collision_state("Skyward", "zh") == "checked"
+            assert view.provenance._official_collision_task is not None
+            await view.provenance._official_collision_task
+            assert view.provenance.official_collision_state("Skyward", "zh") == "checked"
 
             # Unified preview/apply path for a colliding rule reports explicit official block.
             blocked_preview = view._open_consistency_preview(
@@ -450,7 +450,7 @@ def test_async_collision_four_state_machine_revision_swap_and_cancel(qapp, tmp_p
             gate_v3 = asyncio.Event()
             client.gate = gate_v3
             view._refresh_my_terms()
-            old_task = view._official_collision_task
+            old_task = view.provenance._official_collision_task
             assert old_task is not None
             await asyncio.sleep(0)
             client.dictionary_revision = "rev-4"
@@ -459,18 +459,18 @@ def test_async_collision_four_state_machine_revision_swap_and_cancel(qapp, tmp_p
             client.gate = gate_v4
             gate_v3.set()
             await old_task
-            new_task = view._official_collision_task
+            new_task = view.provenance._official_collision_task
             assert new_task is not None and new_task is not old_task
             gate_v4.set()
             await new_task
-            assert view._official_collision_state("Skyward", "zh") == "checked"
+            assert view.provenance.official_collision_state("Skyward", "zh") == "checked"
 
             # 5. Document switch cancels in-flight lookup cleanly without polluting next draft.
             client.dictionary_revision = "rev-5"
             gate_v5 = asyncio.Event()
             client.gate = gate_v5
             view._refresh_my_terms()
-            in_flight = view._official_collision_task
+            in_flight = view.provenance._official_collision_task
             assert in_flight is not None
             await asyncio.sleep(0)
             payload2 = empty_workfile()
@@ -478,10 +478,10 @@ def test_async_collision_four_state_machine_revision_swap_and_cancel(qapp, tmp_p
             view._replace_document(payload2, None, _paired(payload2))
             gate_v5.set()
             await in_flight
-            if view._official_collision_task is not None:
-                await view._official_collision_task
+            if view.provenance._official_collision_task is not None:
+                await view.provenance._official_collision_task
             assert view.target_edit.raw_text() == "另一段。"
-            assert view._official_collision_task is None
+            assert view.provenance._official_collision_task is None
             assert all(queries == (("Skyward", "zh"),) for _, queries in client.calls)
         finally:
             view.cancel_background_work(clear_recovery_draft=True)
@@ -548,10 +548,10 @@ def test_coexisting_variant_and_personal_rule_share_collision_gate_across_checki
             # 1. checking state: BOTH variant unify and personal glossary buttons disabled; direct calls blocked.
             client.gate = asyncio.Event()
             view._replace_document(payload, None, _paired(payload))
-            in_flight = view._official_collision_task
+            in_flight = view.provenance._official_collision_task
             assert in_flight is not None
             await asyncio.sleep(0)
-            assert view._official_collision_state("秧秧", "en") == "checking"
+            assert view.provenance.official_collision_state("秧秧", "en") == "checking"
             action_btns = [
                 b for b in view.consistency_card.findChildren(QPushButton)
                 if b.objectName() == "secondaryButton"
@@ -573,7 +573,7 @@ def test_coexisting_variant_and_personal_rule_share_collision_gate_across_checki
             client.gate.set()
             await in_flight
             client.gate = None
-            assert view._official_collision_state("秧秧", "en") == "failed"
+            assert view.provenance.official_collision_state("秧秧", "en") == "failed"
             unify_btns = [
                 b for b in view.consistency_card.findChildren(QPushButton)
                 if b.objectName() == "secondaryButton" and b.text() != strings.MANUSCRIPT_CONSISTENCY_RETRY_COLLISION
@@ -598,10 +598,10 @@ def test_coexisting_variant_and_personal_rule_share_collision_gate_across_checki
             client.should_fail = False
             client.official_hit = {"zh": "秧秧", "en": "Yangyang"}
             retry_btns[0].click()
-            retry_task = view._official_collision_task
+            retry_task = view.provenance._official_collision_task
             assert retry_task is not None
             await retry_task
-            assert view._official_collision_state("秧秧", "en") == "checked"
+            assert view.provenance.official_collision_state("秧秧", "en") == "checked"
             blocked_btns = [
                 b for b in view.consistency_card.findChildren(QPushButton)
                 if b.objectName() == "secondaryButton"
@@ -1295,7 +1295,7 @@ def test_preview_pending_and_failed_collision_blocks_apply_and_recovers_on_reche
             client.gate = asyncio.Event()
             client.should_fail = True
             preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
-            task1 = view._official_collision_task
+            task1 = view.provenance._official_collision_task
             assert preview is not None and task1 is not None
             await asyncio.sleep(0)
             assert preview.collision_state in ("checking", "unscheduled")
@@ -1315,7 +1315,7 @@ def test_preview_pending_and_failed_collision_blocks_apply_and_recovers_on_reche
             # 3. Clicking Recheck retries collision lookup; once clean, preview unlocks apply.
             client.should_fail = False
             view.consistency_card.preview_recheck_button.click()
-            task2 = view._official_collision_task
+            task2 = view.provenance._official_collision_task
             assert task2 is not None
             await task2
             assert view.consistency_card.preview_apply_button.isEnabled()
@@ -1367,7 +1367,7 @@ def test_unready_local_dictionary_blocks_preview_apply_until_ready_and_unknown_s
             view._refresh_my_terms()
 
             # Unready local dictionary must NEVER report "checked" or allow apply.
-            assert view._official_collision_state("主C", "en") == "unready"
+            assert view.provenance.official_collision_state("主C", "en") == "unready"
             preview = view._open_termbase_entry_preview(entry, expected_identity=view._current_manuscript_identity())
             assert preview is not None and preview.collision_state == "unready"
             assert not view.consistency_card.preview_apply_button.isEnabled()
@@ -1383,11 +1383,11 @@ def test_unready_local_dictionary_blocks_preview_apply_until_ready_and_unknown_s
             # Once local dictionary becomes ready, Recheck queries collisions and unlocks apply.
             client.terms_ready = True
             view.consistency_card.preview_recheck_button.click()
-            task = view._official_collision_task
+            task = view.provenance._official_collision_task
             assert task is not None
             await task
             assert client.calls == 1
-            assert view._official_collision_state("主C", "en") == "checked"
+            assert view.provenance.official_collision_state("主C", "en") == "checked"
             assert view.consistency_card.preview_apply_button.isEnabled()
             view.consistency_card.preview_apply_button.click()
             assert view.target_edit.raw_text() == "main DPS: Ready."
@@ -1498,8 +1498,8 @@ def test_hidden_inspector_defers_its_cards_until_opened(
         # Opening the inspector flushes the deferred scan once.
         view.set_inspector_visible(True)
         assert len(calls) == 1
-        assert view.consistency_overview.text() == strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=1)
-        assert view.l1_run_button.isEnabled()
+        assert view.layers_card.consistency_overview.text() == strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_COUNT.format(n=1)
+        assert view.layers_card.l1_run_button.isEnabled()
 
         # Closing and reopening with no edits does not rescan.
         view.set_inspector_visible(False)

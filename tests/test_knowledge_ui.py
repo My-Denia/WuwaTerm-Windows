@@ -421,7 +421,7 @@ def test_one_remaining_unit_has_its_own_evidence_and_never_claims_the_whole_draf
         await client.aclose()
 
     def read(at):
-        view.segment_list.setCurrentRow(-1)
+        view.segments_page.segment_list.setCurrentRow(-1)
         view.source_edit.set_raw_cursor_offset(at)
         view._caret_side = "source"
         view._render_prompt_references()
@@ -550,7 +550,7 @@ def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp
     units = view._controller.edits.ownership.query("memory")
     assert set(view._segment_prompt_refs) == {units[0]["receipt"], units[2]["receipt"]}
     assert view._segment_prompt_refs[units[0]["receipt"]].document_revision is None
-    view._segment_cursor = 0
+    view.source_edit.set_raw_cursor_offset(units[0]["source"][0])
     view._on_prompt_ref_scope_changed("segment")
     assert view.prompt_references_panel.record is not None
     assert view.prompt_references_panel.record.segment_index == 0
@@ -559,7 +559,7 @@ def test_manuscript_batch_translation_segment_prompt_refs_not_falsely_stale(qapp
     # The review service can group the three units. Each answer still
     # belongs to a particular occurrence, reachable from either editor.
     def inspect(index):
-        view.segment_list.setCurrentRow(-1)
+        view.segments_page.segment_list.setCurrentRow(-1)
         view.source_edit.set_raw_cursor_offset(units[index]["source"][0])
         view._caret_side = "source"
         view._render_prompt_references()
@@ -654,8 +654,13 @@ def test_short_translation_uses_the_same_document_for_copy_retry_and_edit(qapp):
 
         await translate()
         assert view.kind_badge.current_kind == "exact" and view.kind_badge.label_text == strings.KIND_LABEL_EXACT
-        view.translation_receipt.click()
+        assert not view.copy_request_button.isVisibleTo(view)
+        view.set_inspector_visible(True)
+        view.details_button.click()
+        assert view.copy_request_button.isVisibleTo(view)
+        view.copy_request_button.click()
         assert qapp.clipboard().text() == "first"
+        view.set_inspector_visible(False)
         view.copy_result_button.click()
         assert qapp.clipboard().text() == "漂泊者"
         assert view.translate_button.text() == strings.TRANSLATE_AGAIN
@@ -669,7 +674,7 @@ def test_short_translation_uses_the_same_document_for_copy_retry_and_edit(qapp):
         assert not view.llm_hint_banner.is_showing()
         assert requests[0] is None and requests[1] == requests[2] and requests[1].startswith("retranslate=")
         view.target_edit.insertPlainText("改")
-        assert view.translation_receipt.isHidden() and view.kind_badge.isHidden()
+        assert view.copy_request_button.isHidden() and view.kind_badge.isHidden()
         assert view.translate_button.text() != strings.TRANSLATE_AGAIN
         await client.aclose()
         view.close()

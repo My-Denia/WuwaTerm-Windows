@@ -153,6 +153,7 @@ class Session:
     """Semantic results for the open manuscript."""
 
     def __init__(self) -> None:
+        self.revision = 0
         self.results: list[SegmentResult] = []
         # Indices are relative to current windows. Missing means not screened.
         # None is a negative deterministic screen, never an AI report.
@@ -160,6 +161,7 @@ class Session:
         self.failures: dict[int, str] = {}
 
     def clear(self) -> None:
+        self.revision += 1
         self.results.clear()
         self.targets.clear()
         self.failures.clear()
@@ -217,6 +219,7 @@ class Session:
 
     # -- results ---------------------------------------------------------
     def add(self, result: SegmentResult) -> None:
+        self.revision += 1
         self.results.append(result)
         self.results.sort(key=lambda r: r.source_core)
 
@@ -247,6 +250,7 @@ class Session:
                     issue.basis_lost = True
             if result.report is not None or result.issues:
                 kept.append(result)
+        self.revision += 1
         self.results = kept
 
     def result_for(self, pair, source: str, target: str) -> SegmentResult | None:

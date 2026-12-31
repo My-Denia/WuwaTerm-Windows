@@ -925,7 +925,7 @@ def _states(semantic: bool):
         window = drafted()
         _review(window)
         window.manuscript_view._show_track(0)
-        window.manuscript_view.findings.setCurrentRow(-1)  # Visible results, no selection.
+        window.manuscript_view.terms_page.findings.setCurrentRow(-1)  # Visible results, no selection.
         return window
 
     def semantic_issue():
@@ -933,7 +933,7 @@ def _states(semantic: bool):
         _review(window)
         view = window.manuscript_view
         view._show_track(TRACK_SEMANTIC)
-        view.semantic_list.setCurrentRow(0)
+        view.semantic_page.semantic_list.setCurrentRow(0)
         return window
 
     def long_reviewed():
@@ -952,7 +952,7 @@ def _states(semantic: bool):
     def segments():
         window = quota()
         window.manuscript_view._show_track(TRACK_SEGMENTS)
-        window.manuscript_view.segment_list.setCurrentRow(1)
+        window.manuscript_view.segments_page.segment_list.setCurrentRow(1)
         return window
 
     def short_unreviewed():
@@ -978,21 +978,21 @@ def _states(semantic: bool):
         view = window.manuscript_view
         view._refresh_derived()
         view._show_track(TRACK_TERMS)
-        for r in range(view.findings.count()):
-            text = view.findings.model().index(r, 0).data()
+        for r in range(view.terms_page.findings.count()):
+            text = view.terms_page.findings.model().index(r, 0).data()
             if "#3" in text and "Camelia" in text:
-                view.findings.setCurrentRow(r)
+                view.terms_page.findings.setCurrentRow(r)
                 break
         QApplication.processEvents()
-        view.findings.doItemsLayout()
-        view.findings.verticalScrollBar().setValue(0)
+        view.terms_page.findings.doItemsLayout()
+        view.terms_page.findings.verticalScrollBar().setValue(0)
         return window
 
     def homograph_replace():
         window = homograph_groups()
         view = window.manuscript_view
         QApplication.processEvents()
-        view.inspector_scroll.ensureWidgetVisible(view.choice_button, 0, 12)
+        view.inspector_scroll.ensureWidgetVisible(view.terms_page.choice_button, 0, 12)
         return window
 
     def tuner_and_reason_groups():
@@ -1002,12 +1002,12 @@ def _states(semantic: bool):
         view = window.manuscript_view
         view._refresh_derived()
         view._show_track(TRACK_TERMS)
-        for r in range(view.findings.count()):
-            text = view.findings.model().index(r, 0).data()
+        for r in range(view.terms_page.findings.count()):
+            text = view.terms_page.findings.model().index(r, 0).data()
             if "普通词义" in text:
-                view.findings.setCurrentRow(r)
+                view.terms_page.findings.setCurrentRow(r)
                 break
-        view.findings.verticalScrollBar().setValue(0)
+        view.terms_page.findings.verticalScrollBar().setValue(0)
         return window
 
     def term_group_pending_filter():
@@ -1015,9 +1015,9 @@ def _states(semantic: bool):
         view = window.manuscript_view
         # 椿 is 不一致 (Camellya ×1 · Camelia ×1) and one of its places is a
         # conflict: the 待处理 filter must still list it.
-        view.term_filter_combo.setCurrentIndex(view.term_filter_combo.findData("pending"))
+        view.terms_page.term_filter_combo.setCurrentIndex(view.terms_page.term_filter_combo.findData("pending"))
         QApplication.processEvents()
-        view.findings.verticalScrollBar().setValue(0)
+        view.terms_page.findings.verticalScrollBar().setValue(0)
         return window
 
     def term_groups_saved_reopen():
@@ -1037,7 +1037,7 @@ def _states(semantic: bool):
         if not view.open_path(path):
             raise AssertionError("the written workfile did not open again")
         QApplication.processEvents()
-        view.findings.verticalScrollBar().setValue(0)
+        view.terms_page.findings.verticalScrollBar().setValue(0)
         return window
 
     def term_group_after_replace():
@@ -1055,15 +1055,15 @@ def _states(semantic: bool):
         QApplication.processEvents()
         # Replace the second place only: that segment goes back to pending, so the
         # group header may no longer call the term settled.
-        for r in range(view.findings.count()):
-            if "#2" in view.findings.model().index(r, 0).data():
-                view.findings.setCurrentRow(r)
+        for r in range(view.terms_page.findings.count()):
+            if "#2" in view.terms_page.findings.model().index(r, 0).data():
+                view.terms_page.findings.setCurrentRow(r)
                 break
-        view.replacement_edit.setText("attuned Resonators")
+        view.terms_page.replacement_edit.setText("attuned Resonators")
         view._replace_one()
         QApplication.processEvents()
         view._refresh_derived()
-        view.findings.verticalScrollBar().setValue(0)
+        view.terms_page.findings.verticalScrollBar().setValue(0)
         return window
 
     def match_passages():

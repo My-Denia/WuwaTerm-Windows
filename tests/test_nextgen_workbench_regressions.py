@@ -176,7 +176,7 @@ def test_switching_l1_source_finding_to_target_finding_does_not_resurrect_source
             (0, {"rule_id": "number_unexpected", "source_span": None, "target_span": {"start": 7, "end": 10, "text": "456"}}),
         ]
 
-        view.l1_list.set_rows([ReviewRow(text="", user_data=data) for data in findings])
+        view.layers_card.l1_list.set_rows([ReviewRow(text="", user_data=data) for data in findings])
         view._select_l1_row(0)
         assert len(view.source_edit.extraSelections()) == 1
         assert view.source_edit._locate_pulse_timer.isActive()

@@ -588,10 +588,10 @@ def test_promote_to_personal_termbase_prefills_from_term_finding_semantic_and_ed
     }
     view._show_term_report(report)
     view._show_track(TRACK_TERMS)
-    view.findings.setCurrentRow(0)
-    view.replacement_edit.setText("Camellya")
-    assert view.promote_term_button.isVisibleTo(view) and view.promote_term_button.isEnabled()
-    view.promote_term_button.click()
+    view.terms_page.findings.setCurrentRow(0)
+    view.terms_page.replacement_edit.setText("Camellya")
+    assert view.terms_page.promote_term_button.isVisibleTo(view) and view.terms_page.promote_term_button.isEnabled()
+    view.terms_page.promote_term_button.click()
     assert captured[-1] == {"source": "椿", "target": "Camellya", "direction": "en", "kind": "preferred_term"}
     assert store.entries[-1]["source"] == "椿" and store.entries[-1]["target"] == "Camellya"
     assert store.entries[-1]["kind"] == "preferred_term"
@@ -638,9 +638,9 @@ def test_promote_to_personal_termbase_prefills_from_term_finding_semantic_and_ed
     view._session.add(result)
     view._refresh_semantic()
     view._show_track(TRACK_SEMANTIC)
-    view.semantic_list.setCurrentRow(0)
-    assert view.semantic_promote_button.isVisibleTo(view) and view.semantic_promote_button.isEnabled()
-    view.semantic_promote_button.click()
+    view.semantic_page.semantic_list.setCurrentRow(0)
+    assert view.semantic_page.semantic_promote_button.isVisibleTo(view) and view.semantic_page.semantic_promote_button.isEnabled()
+    view.semantic_page.semantic_promote_button.click()
     assert captured[-1] == {"source": "椿", "target": "Camellya", "direction": "en", "kind": "preferred_term"}
 
     # 3) Editor selection promote button
@@ -870,7 +870,7 @@ def _two_segment_tm_view(store: tb.TermbaseStore, memory: tm.TranslationMemory):
              right=r["target"]["end"], drafted=True) for r in pairs])
     view._replace_document(value, None, read=read)
     view._show_track(TRACK_SEGMENTS)
-    assert view.segment_list.count() == 3
+    assert view.segments_page.segment_list.count() == 3
     return view, seg_source, machine
 
 
@@ -885,7 +885,7 @@ def test_same_source_segments_do_not_share_a_baseline_and_replace_path_still_off
         view.target_edit.select_raw_span(dict(start=second, end=len(payload_target), text=payload_target[second:]))
         view.target_edit.insertPlainText('Visit "Black Shores".')
         view._refresh_segments()
-        view.segment_list.setCurrentRow(2)
+        view.segments_page.segment_list.setCurrentRow(2)
         view._refresh_tm_panel()
         view.tm_panel.confirm_button.click()
         assert not view.tm_promote_bar.isHidden()
@@ -893,7 +893,7 @@ def test_same_source_segments_do_not_share_a_baseline_and_replace_path_still_off
         assert view.tm_promote_bar.isHidden() and len(store) == 0
 
         # Confirming the untouched first segment offers nothing.
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
         view.tm_panel.confirm_button.click()
         assert view.tm_promote_bar.isHidden() and len(store) == 0
@@ -906,7 +906,7 @@ def test_same_source_segments_do_not_share_a_baseline_and_replace_path_still_off
         changed = raw[:start] + "Black Shores" + raw[start + len("Dark Coast"):]
         view._apply_edit({"target": changed}, edits=[("target", start, start + len("Dark Coast"), len("Black Shores"))])
         view._refresh_segments()
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
         view.tm_panel.confirm_button.click()
         assert not view.tm_promote_bar.isHidden()
@@ -946,14 +946,14 @@ def test_single_segment_machine_write_does_not_wash_another_segments_baseline(qa
         view._undo_replace()
         assert view._payload["target"] == raw
         view._refresh_segments()
-        view.segment_list.setCurrentRow(2)
+        view.segments_page.segment_list.setCurrentRow(2)
         view._refresh_tm_panel()
         view.tm_panel.confirm_button.click()
         assert view.tm_promote_bar.isHidden()
         assert len(memory) == 1
 
         view._refresh_segments()
-        view.segment_list.setCurrentRow(0)
+        view.segments_page.segment_list.setCurrentRow(0)
         view._refresh_tm_panel()
         view.tm_panel.confirm_button.click()
         assert not view.tm_promote_bar.isHidden()

@@ -2,6 +2,7 @@
 
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QFrame,
     QHBoxLayout,
@@ -71,7 +72,7 @@ class InspectorPanelMixin:
         status_layout = QVBoxLayout(self.review_status)
         status_layout.setContentsMargins(12, 8, 12, 10)
         status_layout.setSpacing(6)
-        status_layout.addWidget(self.semantic_progress)
+        status_layout.addWidget(self.semantic_page.semantic_progress)
         self.check_screened_button = QPushButton(self.review_status)
         self.check_screened_button.hide()
         self.check_screened_button.clicked.connect(self._check_screened)
@@ -82,6 +83,7 @@ class InspectorPanelMixin:
         self.review_progress.hide()
         status_layout.addWidget(self.review_progress)
         details.addWidget(self.review_status)
+        details.addWidget(self.report_label)
         tracks = QHBoxLayout()
         tracks.setSpacing(2)
         for button in (self.terms_track_button, self.semantic_track_button, self.segments_track_button):
@@ -95,17 +97,11 @@ class InspectorPanelMixin:
         navigation.addWidget(self.finding_count, 0, Qt.AlignmentFlag.AlignRight)
         details.addLayout(navigation)
         # Only the selected track contributes height to the scroll area.
-        for index, track in enumerate((self._terms_track, self.semantic_page, self.segments_page)):
+        for index, track in enumerate((self.terms_page, self.semantic_page, self.segments_page)):
             button = self.track_group.button(index)
             details.addWidget(track)
             track.setVisible(button.isChecked())
             button.toggled.connect(track.setVisible)
-        details.addWidget(self.conflict_label)
-        details.addWidget(self.conflict_list)
-        details.addWidget(self.remove_choice_button)
-        details.addWidget(self.resolve_conflicts_save_button)
-        details.addWidget(self.export_prose_button)
-
         details.addWidget(self.layers_card)
         details.addWidget(self.consistency_card)
         details.addWidget(self.subtitle_qa_card)
@@ -121,13 +117,19 @@ class InspectorPanelMixin:
         self.more_details.setObjectName("inspectorBody")
         more = QVBoxLayout(self.more_details)
         more.setContentsMargins(0, 0, 0, 0)
-        more.addWidget(self.finding_rule)
-        more.addWidget(self.finding_positions)
+        more.addWidget(self.terms_page.finding_rule)
+        more.addWidget(self.terms_page.finding_positions)
         more.addWidget(self.history_label)
         more.addWidget(self.export_report_button)
         self.request_id_label.setObjectName("secondaryText")
         self.request_id_label.setWordWrap(True)
         more.addWidget(self.request_id_label)
+        self.copy_request_button = QPushButton(strings.REQUEST_ID_COPY_BUTTON, self.more_details)
+        self.copy_request_button.clicked.connect(
+            lambda: QApplication.clipboard().setText(self.copy_request_button.property("requestId") or "")
+        )
+        self.copy_request_button.hide()
+        more.addWidget(self.copy_request_button)
         self.precedents_check = QCheckBox(strings.MANUSCRIPT_USE_PRECEDENTS, self.more_details)
         self.precedents_check.setChecked(PRECEDENTS_DEFAULT_ON)
         self.precedents_check.toggled.connect(self._controller.translator.sync_edits)

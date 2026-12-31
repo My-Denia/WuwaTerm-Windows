@@ -280,16 +280,16 @@ def test_add_remove_findings_touches_only_the_rows_it_changed(qapp) -> None:
     view.resize(1280, 760)
     view.show()
     qapp.processEvents()
-    findings_spy = _ModelSignalSpy(view.findings)
+    findings_spy = _ModelSignalSpy(view.terms_page.findings)
     try:
         view._controller.reviews.capabilities = frozenset()
         view._term_basis = basis
         view._replace_document(payload)
         view._controller.edits.records(view._term_basis)
         view._show_track(0)
-        index = view.term_filter_combo.findData("all")
+        index = view.terms_page.term_filter_combo.findData("all")
         if index >= 0:
-            view.term_filter_combo.setCurrentIndex(index)
+            view.terms_page.term_filter_combo.setCurrentIndex(index)
         view._show_segment_term_report()
         qapp.processEvents()
 
@@ -320,7 +320,7 @@ def test_add_remove_findings_touches_only_the_rows_it_changed(qapp) -> None:
         view.select_finding_index(0)
         qapp.processEvents()
         assert view.current_finding_index() == 0
-        assert view.findings.source_model.row_at(view.findings.current_source_row()) is not None
+        assert view.terms_page.findings.source_model.row_at(view.terms_page.findings.current_source_row()) is not None
     finally:
         findings_spy.close()
         view._derived_timer.stop()
