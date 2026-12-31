@@ -114,6 +114,7 @@ class Translation:
     units: dict[int, dict] = field(default_factory=dict)
     deliveries: list[knowledge.PromptReferenceRecord] = field(default_factory=list)
     request_id: str | None = None
+    single_result: tuple[str, bool] | None = None
     # The request identity the pending source pieces carry.
     mark: int | None = None
     notices: list[Notice] = field(default_factory=list)
@@ -1019,6 +1020,9 @@ class TranslationRunner:
                     run.revision = self._edits.document_revision
                     return "skipped"
                 target, live_a, live_b = written
+                if (run.segment is None and not run.done and (live_a, live_b) == (0, len(run.source))
+                        and not changed and (not before or run.replace_revision is not None)):
+                    run.single_result = (item["kind"], item.get("dictionary_miss", False))
                 run.undo_serial = self._edits.history.top_serial() if target != before else None
                 if run.undo_serial is not None:
                     run.serials.add(run.undo_serial)
@@ -1138,6 +1142,10 @@ class TranslationRunner:
             if self._is_direct_llm_unconfigured(exc):
                 self._notify_llm_not_configured()
                 reason = strings.DIRECT_LLM_MISSING_KEY_STATUS
+            elif exc.code != ERROR_CANCELLED and exc.code not in QUOTA_CODES:
+                report = getattr(self.host, "report_translation_error", None)
+                if report:
+                    report(exc)
             paused = exc.code in QUOTA_CODES or exc.code == ERROR_CANCELLED
             self.translation_stopped(run, "paused" if paused else "failed", reason, quota=exc.code in QUOTA_CODES)
             return
@@ -1168,6 +1176,11 @@ class TranslationRunner:
         await self._wait_for_composition()
         if run.generation != self.translate_generation:
             return
+        if (run.single_result and run.done == 1 and self.translation_basis_unchanged(run)
+                and run.revision == self._edits.document_revision and not run.rescoped):
+            receipt = getattr(self.host, "report_translation_receipt", None)
+            if receipt:
+                receipt(*run.single_result, run.request_id)
         planned = plan(self._edits.ownership, split=bool(self._edits.payload.get("format_envelope")))
         notices = planned.notices
         unchanged = self._edits.ownership.info.get("unchanged")

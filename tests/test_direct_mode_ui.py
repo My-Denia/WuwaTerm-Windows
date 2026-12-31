@@ -404,8 +404,9 @@ def test_hot_switch_between_direct_and_remote_closes_old_client_and_clears_all_f
 
             # Populate stale remote state and pending tasks across views.
             tasks = [_PendingTask() for _ in range(3)]
-            window.translate_view._task, window.terms_view._task, window.status_view._task = tasks
-            window.translate_view.result_edit.setPlainText("Remote Answer")
+            window.manuscript_view._controller.translator.translate_task, window.terms_view._task, window.status_view._task = tasks
+            window.manuscript_view.target_edit.insertPlainText("Remote Answer")
+            window.manuscript_view._controller.edits.mark_saved()
             window.terms_view._render_result(
                 TermsResult(
                     "今汐",
@@ -439,14 +440,12 @@ def test_hot_switch_between_direct_and_remote_closes_old_client_and_clears_all_f
             assert closed_clients == [old_remote]
             assert isinstance(window.api_client, ManagedClient)
             new_local = window.api_client
-            assert window.translate_view._api_client is new_local
-            assert window.translate_view.knowledge_panel._api_client is new_local
             assert window.terms_view._api_client is new_local
             assert window.terms_view.knowledge_panel._api_client is new_local
             assert window.status_view._api_client is new_local
             assert window.manuscript_view._api_client is new_local
             assert window.manuscript_view.knowledge_panel._api_client is new_local
-            assert window.translate_view.result_edit.toPlainText() == ""
+            assert window.manuscript_view.target_edit.raw_text() == "Remote Answer"
             assert window.terms_view.table.model().rowCount() == 0
             assert window.status_view.service_version_value.text() == strings.STATUS_UNKNOWN_VALUE
             assert window._meta is None
@@ -1276,24 +1275,12 @@ def test_local_only_onboarding_persists_mirror_and_guides_gentle_settings_on_llm
         assert isinstance(window.api_client, ManagedClient)
         assert window.api_client.has_llm_configured() is False
 
-        # Triggering LLM-backed translation in TranslateView shows a gentle Settings prompt.
         opened_categories: list[int | None] = []
         monkeypatch.setattr(
             window,
             "_on_settings_clicked",
             lambda *, initial_category=None: opened_categories.append(initial_category),
         )
-        window.translate_view._show_error(ClientError(ERROR_LLM_UNAVAILABLE))
-        assert window.translate_view.banner.is_showing() is True
-        assert window.translate_view.banner.property("severity") == SEVERITY_WARN
-        assert window.translate_view.banner.message_text == strings.DIRECT_LLM_MISSING_KEY_BANNER
-        banner_buttons = window.translate_view.banner.findChildren(QPushButton)
-        settings_btn = next(
-            btn for btn in banner_buttons if btn.text() == strings.ACTION_OPEN_LLM_SETTINGS
-        )
-        settings_btn.click()
-        assert opened_categories == [1]
-
         # Triggering semantic track shortcut in ManuscriptView without LLM shows gentle hint.
         window.manuscript_view._shortcut_track(1)
         assert window.manuscript_view.llm_hint_banner.is_showing() is True
@@ -1337,6 +1324,14 @@ def test_local_only_onboarding_persists_mirror_and_guides_gentle_settings_on_llm
             == strings.DIRECT_LLM_MISSING_KEY_BANNER
         )
         assert strings.DIRECT_LLM_MISSING_KEY_STATUS in window.manuscript_view.status_label.text()
+        assert window.manuscript_view.llm_hint_banner.property("severity") == SEVERITY_WARN
+        assert window.manuscript_view.llm_hint_banner.message_text == strings.DIRECT_LLM_MISSING_KEY_BANNER
+        banner_buttons = window.manuscript_view.llm_hint_banner.findChildren(QPushButton)
+        settings_btn = next(
+            btn for btn in banner_buttons if btn.text() == strings.ACTION_OPEN_LLM_SETTINGS
+        )
+        settings_btn.click()
+        assert opened_categories == [1]
     finally:
         window.close()
 

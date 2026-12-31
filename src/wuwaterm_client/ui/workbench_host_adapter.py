@@ -16,6 +16,8 @@ from .. import knowledge
 from .. import strings
 from ..document.ownership import Document
 from ..document_controller import WorkbenchHost
+from ..errors import ClientError
+from .prompt_references_panel import TRANSLATION_KIND_LABELS
 
 if TYPE_CHECKING:  # the view imports this module, so only the annotation needs it
     from .manuscript_view import ManuscriptView
@@ -91,6 +93,20 @@ class _WorkbenchHostAdapter(WorkbenchHost):
 
     def report_status(self, text: str) -> None:
         self._view.status_label.setText(text)
+
+    def report_translation_error(self, exc: ClientError) -> None:
+        self._view.show_translation_error(exc)
+
+    def report_translation_receipt(self, kind: str, miss: bool, request_id: str | None) -> None:
+        label = TRANSLATION_KIND_LABELS.get(kind, kind)
+        if miss:
+            label = strings.MODEL_MISS_BADGE if kind == "llm" else strings.DICTIONARY_MISS_BADGE
+        button = self._view.translation_receipt
+        self._view.kind_badge.set_kind(kind, label)
+        self._view.kind_badge.show()
+        self._view._single_request_id = request_id
+        button.setToolTip(strings.REQUEST_ID_LABEL.format(request_id=request_id))
+        button.setVisible(bool(request_id))
 
     def report_llm_not_configured(self, message: str | None = None) -> None:
         self._view.show_llm_not_configured_hint(message)

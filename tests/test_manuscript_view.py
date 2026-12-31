@@ -576,7 +576,7 @@ def test_mouse_save_during_preedit_keeps_focus_and_does_not_save(qapp, tmp_path,
         view = window.manuscript_view
         view.set_api_client(client)
         try:
-            window.show_page(main_window.PAGE_MANUSCRIPT)
+            window.show_page(main_window.PAGE_TRANSLATE)
             window.resize(1100, 800)
             window.show()
             window.activateWindow()
