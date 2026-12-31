@@ -367,7 +367,7 @@ def build_report_input(controller: DocumentRunController) -> dict[str, Any]:
         for index, record in enumerate(records):
             if record["result"] is None and not record["choices"]:
                 continue
-            state = reviews.record_views.get(record, payload, reviews.term_basis, features).state
+            state = sr.record_view(record, payload, reviews.term_basis, features).state
             current_count += state == "current"
             findings = []
             if record["result"] is not None:

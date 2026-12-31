@@ -77,7 +77,7 @@ def supplied_for_selection(view, side, start, surface, direction):
     if not view._segment_prompt_refs:
         return []
     doc = view._controller.edits.ownership
-    focus = doc.query("focus", side=side, at=start)
+    focus = doc.native.focus(side, start)
     row = (focus or {}).get("row")
     record = view._segment_prompt_refs.get(row["receipt"]) if row else None
     if not record or not record.references:

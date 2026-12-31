@@ -1,7 +1,6 @@
 """Present the native manuscript's consistency findings and checked corrections.
 
-The live review owns one analysis of trusted links. Only rules, visible
-findings and selections cross the binding. All offsets are Unicode scalars.
+Scans and proposals share the inspected links and rules. Offsets are Unicode scalars.
 """
 
 from __future__ import annotations
@@ -12,6 +11,8 @@ import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
+
+from wuwaterm.native_kernel import require_native_module
 
 from . import segmentation as seg
 from .document.ownership import Document, edit
@@ -126,17 +127,25 @@ class ConsistencyDraftSnapshot:
 
     rules: tuple[str, tuple[_RuleMeta, ...]] | None = field(default=None, compare=False, repr=False)
     review: Any = field(default=None, compare=False, repr=False)
+    positions: dict = field(default_factory=dict, compare=False, repr=False)
 
     def reviewed(self, rules: tuple[str, tuple[_RuleMeta, ...]]) -> ConsistencyDraftSnapshot:
         if rules == self.rules:
             return self
         try:
-            review = self.document.snapshot.consistency(rules[0])
+            links = self.document.query("review_links")
         except ValueError as error:
-            if str(error) != "request_limit":
+            if str(error) != "obsolete manuscript revision":
                 raise
-            review = None  # above the input budget, no findings authorize a write
-        return replace(self, rules=rules, review=review)
+            return replace(self, rules=rules, review=None, positions={})
+        return replace(self, rules=rules, review=links, positions={row[0]: i for i, row in enumerate(links)})
+
+    def inputs(self):
+        return {**json.loads(self.rules[0]), "segments": [
+            {"source": clean_control_text(self.document.source[a:b]),
+             "target": clean_control_text(self.document.target[x:y]), "protected": protected}
+            for _, (a, b), (x, y), protected in self.review
+        ]}
 
 
 @dataclass(frozen=True)
@@ -194,7 +203,7 @@ class ConsistencyPropagationPreview:
     def context(self, patch: ConsistencySegmentPatch) -> tuple[DocSpan | None, str, str]:
         """Resolve an excerpt only for a displayed row or an explicit jump."""
         draft = self.snapshot
-        _, (s, e), (t, u), _ = draft.review[draft.review.position(patch.segment_index)]
+        _, (s, e), (t, u), _ = draft.review[draft.positions[patch.segment_index]]
         source = draft.document.source[s:e]
         span = _locate_doc_span(s, source, self.request.source)
         return (
@@ -508,8 +517,6 @@ def scan_consistency_lqa(
     previous: ConsistencyScanResult | None = None,
 ) -> ConsistencyScanResult:
     doc = draft.document
-    if not doc.info["linked"]:
-        return EMPTY_CONSISTENCY_SCAN
     rules = _prepare_rules(draft.direction, personal_terms, official_terms)
     if previous and previous.snapshot == draft and previous.snapshot.rules == rules:
         return previous
@@ -520,7 +527,11 @@ def scan_consistency_lqa(
     if not review:
         return EMPTY_CONSISTENCY_SCAN
     rules_meta = rules[1]
-    data = json.loads(review.scan())["data"]
+    request = json.dumps({**draft.inputs(), "include_positions": True}, ensure_ascii=False)
+    response = json.loads(require_native_module().lqa_scan_v1_json(request))
+    if not response["ok"]:
+        return replace(EMPTY_CONSISTENCY_SCAN, truncated=True, snapshot=draft)
+    data = response["data"]
     truncated = bool(data.get("truncated"))
     collisions = tuple(int(i) for i in (data.get("collisions") or ()))
 
@@ -610,8 +621,6 @@ def plan_consistency_propagation(
     """Only a selection crosses the binding when the inspected rules still apply."""
     if request.expected_snapshot is not None and draft != request.expected_snapshot:
         return ConsistencyPropagationPlan(request, skipped_segments=(ConsistencySkippedSegment(0, "stale_selection"),))
-    if not draft.document.info["linked"]:
-        return ConsistencyPropagationPlan(request)
     rules = _prepare_rules(
         draft.direction, personal_terms, official_terms,
         preferred_entry_id=request.entry_id if request.kind == "personal_glossary_drift" else "",
@@ -647,12 +656,12 @@ def plan_consistency_propagation(
 
     scope: str | list[int] = "matching"
     if request.segment_indices is not None:
-        scope = [pos for i in set(request.segment_indices)
-                 if i >= 0 and (pos := review.position(i)) is not None]
+        scope = sorted({draft.positions[i] for i in request.segment_indices if i in draft.positions})
         if not scope:
             return ConsistencyPropagationPlan(request)
 
-    response = json.loads(review.plan(json.dumps({
+    response = json.loads(require_native_module().lqa_plan_v1_json(json.dumps({
+        "snapshot": draft.inputs(),
         "source": req_source, "replacement": replacement,
         "segment_indices": scope, "omit_expected_target": True,
     }, ensure_ascii=False)))

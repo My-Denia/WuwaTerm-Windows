@@ -17,6 +17,8 @@ from PySide6.QtWidgets import QApplication
 
 from wuwaterm_client import gc_pause, manuscript, recovery, strings
 from wuwaterm_client.api import ApiClient
+from wuwaterm_client.document.ownership import plan
+from wuwaterm_client.document.state import decode
 from wuwaterm_client.services.workspace_io import has_recovery_content
 from wuwaterm_client.ui import manuscript_view
 from wuwaterm_client.ui.manuscript_view import ManuscriptView
@@ -485,20 +487,24 @@ def test_chunked_recovery_write_matches_plain_json_byte_for_byte(tmp_path: Path)
         target="\n\n".join(f"{line_t}{i}" for i in range(count)),
         direction="en",
     )
-    ts = {
+    # One machine translation spans all paragraphs. Rebuilding from the two
+    # texts alone would lose this link. Legacy runs count Unicode scalars.
+    source_len, target_len = len(payload["source"]), len(payload["target"])
+    legacy = {
         "version": 2,
         "flags": 0,
-        "source": [1, 0] * 2500,
-        "target": [1, 0] * 2500,
-        "attrs": [[0]] + [[1, i] for i in range(1200)],
-        "owners": list(range(1200)),
-        "units": [[[0, 1], [0, 1], [0, 1], 0, 1, 1, []] for _ in range(1200)],
+        "source": [source_len, 1],
+        "target": [target_len, 1],
+        "attrs": [[0], [1, 0]],
+        "owners": [0],
+        "units": [[[0, source_len], [0, target_len], [0, target_len], 0, 1, 1, []]],
         "removed_source": [],
         "removed_target": [],
     }
-    recovery.save_recovery(path, payload | {"translation_state": ts})
+    recovery.save_recovery(path, payload | {"translation_state": legacy})
     raw = path.read_bytes()
     parsed = json.loads(raw.decode("utf-8"))
+    assert len(parsed["workfile_json"]) > recovery._STRING_CHUNK
     expected = (json.dumps(parsed, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     assert raw == expected
     loaded = recovery.load_recovery(path)
@@ -506,7 +512,15 @@ def test_chunked_recovery_write_matches_plain_json_byte_for_byte(tmp_path: Path)
     assert loaded.payload["source"] == payload["source"]
     assert loaded.payload["target"] == payload["target"]
     assert "translation_state" not in parsed
-    assert loaded.payload["translation_state"] == ts
+    state = loaded.payload["translation_state"]
+    assert state["version"] == 3
+    restored = decode(state, loaded.payload["source"], loaded.payload["target"])
+    assert restored is not None
+    result = plan(restored)
+    assert not result.pending and not result.unresolved
+    (unit,) = result.done
+    assert (unit["start"], unit["end"], unit["origin"]) == (0, source_len, "machine")
+    assert unit["target"] == payload["target"]
 
 
 def test_oversize_snapshot_keeps_last_readable_draft_until_an_edit_fits(tmp_path, monkeypatch, qapp):

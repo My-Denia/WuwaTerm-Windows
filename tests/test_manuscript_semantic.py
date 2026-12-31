@@ -199,7 +199,7 @@ def test_single_review_and_edit_keep_the_other_windows_untouched(qapp, monkeypat
     monkeypatch.setattr(view, "_segment_row", Mock(wraps=view._segment_row))
 
     async def review():
-        await reviews.run_segments(reviews.semantic_generation, lambda: {1: 1}, supplement=frozenset({1}))
+        await reviews.run_segments(reviews.semantic_generation, view._controller.edits.dispatch_keys(), supplement=frozenset({1}))
         await view._api_client.aclose()
 
     asyncio.run(review())
@@ -458,7 +458,7 @@ def test_a_truncated_span_is_never_executed(qapp) -> None:
         view._show_track(TRACK_SEMANTIC)
         view.semantic_list.setCurrentRow(0)
         [live] = view._session.issues()
-        live.suggestion_span = {"start": len(head), "end": len(head) + 300, "text": old[:200]}
+        live.result.local[live, "suggestion_span"] = {"start": len(head), "end": len(head) + 300, "text": old[:200]}
         view._render_issue(live)
         assert not view.accept_button.isEnabled()
         view.target_edit.setFocus()
@@ -1073,7 +1073,7 @@ def test_confirming_proposed_pairs_redoes_cached_segment_term_reviews(qapp) -> N
         await settle(view)
         again = server.sent("/v1/reviews")[terms:]
         assert len(again) == terms and all(body["alignments"] for body in again)
-        assert len(server.sent("/v1/semantic-reviews")) == models, "the model results are kept"
+        assert len(server.sent("/v1/semantic-reviews")) == 2 * models, "explicit pairing changed the request keys"
     asyncio.run(scenario())
 
 
@@ -1318,15 +1318,15 @@ def test_cannot_reuse_a_positional_check_after_confirming_the_same_text(qapp):
     view = make_view(Server(capabilities=()), "今汐🙂。\n\n漂泊者。", "Jinhsi🙂.\n\nRover.")
     edits = view._controller.edits
     try:
-        before = edits.current_pairs()
-        where = edits.review_locations()
-        assert where() == {0: 0}
+        before = list(edits.current_pairs())
+        where = edits.dispatch_keys()
+        assert edits.locations(where) == {0: 0}
         view._pair_selection(edits.ownership, "confirm", None, None)
-        assert edits.current_pairs() == before
+        assert list(edits.current_pairs()) == before
         assert len(edits.review_rows()) == 2
-        assert where() == {}
+        assert edits.locations(where) == {}
         view._undo_replace()
-        assert where() == {0: 0}
+        assert edits.locations(where) == {0: 0}
     finally:
         view.cancel_background_work(clear_recovery_draft=True)
         view.close()
@@ -1366,7 +1366,7 @@ def test_a_workfile_with_float_alignment_offsets_reviews_in_segments(qapp, tmp_p
     async def scenario():
         server = Server(capabilities=())
         view = _reopen(path, server, monkeypatch)
-        assert type(view._controller.edits.review_windows()[0][0][1]) is int
+        assert type(view._controller.edits.current_pairs().links(0)[0][1]) is int
         view._start_review()
         await settle(view)
         assert view._semantic_state == "done"
@@ -1487,7 +1487,7 @@ def _many_issues_view(n_segments: int = 64, per_segment: int = 16, n_decisions: 
                       "suggestion_withheld": None, "alternatives": [], "segment_index": seg}
             result.issues.append(sessions.LiveIssue(
                 issue=record, segment_index=seg, source_revision=revisions[0], target_revision=revisions[1],
-                term_basis=basis, source_span=dict(ss), target_span=dict(ts), suggestion_span=None,
+                term_basis=basis, result=result,
                 preexisting=frozenset()))
         view._session.add(result)
     issues = view._session.issues()

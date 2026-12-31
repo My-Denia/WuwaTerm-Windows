@@ -221,7 +221,7 @@ def _build_populated_payload(segments: int = SEGMENTS) -> tuple[dict[str, Any], 
     payload = manuscript.empty_workfile()
     payload.update(source=source, target=target, direction="en")
     pairs = pair_segments(source, target)
-    payload = sr.with_parts(payload, sr.normalize(payload, pairs, basis, check_limits=False))
+    payload = sr.with_parts(payload, sr.rebuild(payload, pairs, basis, check_limits=False))
     for idx in range(len(pairs)):
         req = sr.plan_request(payload, idx, basis)
         echo_verdict = "confirmed_conflict" if idx % 2 == 0 else "needs_review"

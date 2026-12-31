@@ -266,7 +266,7 @@ def test_actual_web_and_client_read_each_others_files(contract_source) -> None:
                             text=True, encoding="utf-8", capture_output=True, check=True, timeout=30)
     response = json.loads(result.stdout)
     assert response["parsed"] == json.loads(content)
-    assert manuscript.parse_workfile(response["webFile"]) == payload
+    assert manuscript.parse_workfile(response["webFile"]) == response["parsed"]
     web_draft = manuscript.parse_workfile(response["webConflictFile"])
     assert manuscript.choice_conflict_groups(web_draft) == []
     web_draft["source"] = payload["source"]
@@ -323,7 +323,7 @@ def test_actual_web_and_client_read_each_others_v2_files(contract_source) -> Non
                             text=True, encoding="utf-8", capture_output=True, check=True, timeout=30)
     for sent, answer in zip(inputs, json.loads(result.stdout), strict=True):
         assert answer["parsed"] == json.loads(sent["pythonFile"])
-        assert manuscript.parse_workfile(answer["webFile"]) == sent["payload"]
+        assert manuscript.parse_workfile(answer["webFile"]) == answer["parsed"]
         assert manuscript.serialize_workfile(answer["parsed"]) == sent["pythonFile"]
 
 

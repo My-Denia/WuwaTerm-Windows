@@ -1,4 +1,6 @@
 """Compare native units in each editor's reading order. The editor owns undo."""
+from bisect import bisect_right
+
 from PySide6.QtCore import QAbstractListModel, QItemSelectionModel, QModelIndex, QPoint, QSignalBlocker, Qt
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QTableView, QPushButton, QVBoxLayout
@@ -113,7 +115,9 @@ class PairingDialog(QDialog):
     def render(self):
         previous = getattr(self, "lanes", None)
         self.document = doc = self.edits.ownership
-        self.lanes, self.proposals, self.together, self.attention = doc.snapshot.pairing()
+        pairing = doc.query("pairing")
+        self.lanes, self.proposals = pairing["lanes"], pairing["proposals"]
+        self.together, self.attention = pairing["together"], pairing["attention"]
         self.buttons["confirm"].setText(f"按顺序确认 {self.proposals} 对")
         self.buttons["next"].setText(f"下一处待核对（{len(self.attention)}）")
         self.buttons["next"].setShortcut(QKeySequence("F4"))
@@ -125,7 +129,7 @@ class PairingDialog(QDialog):
             top = previous[side][row]["span"][0] if previous and row >= 0 else None
             with QSignalBlocker(body.selectionModel()):
                 body.model().display(lane, text)
-            first = lane.first_row(top)
+            first = max(0, bisect_right(lane, top, key=lambda cell: cell["span"][0]) - 1) if lane and top is not None else None
             if first is not None:
                 body.scrollTo(body.model().index(first), QTableView.ScrollHint.PositionAtTop)
         self.refresh()

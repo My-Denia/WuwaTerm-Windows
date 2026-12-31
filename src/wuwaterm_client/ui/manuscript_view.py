@@ -286,7 +286,6 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         self._inspector_requested = False
         self._rows_dirty = False
         self._segment_rows: list = []
-        self._side_char_counts: dict[str, tuple[str, int] | None] = {"source": None, "target": None}
         self._consistency_lqa_dirty: bool = False
         self._structure_dirty: bool = False
         # Pairing a long manuscript is not free; typing never waits for it.
@@ -1257,46 +1256,9 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             "dictionary": dictionary,
         }
 
-    @staticmethod
-    def _non_ws_count(text: str) -> int:
-        return sum(len(word) for word in text.split())
-
-    def _update_char_count_for_edit(
-        self,
-        side: str,
-        old_text: str,
-        new_text: str,
-        edit: tuple[int, int, int] | None,
-    ) -> None:
-        if edit is None:
-            return
-        cached = self._side_char_counts.get(side)
-        if cached is None or cached[0] is not old_text:
-            return
-        start, old_end, added = edit
-        if not (0 <= start <= old_end <= len(old_text) and start + added <= len(new_text)):
-            return
-        delta = self._non_ws_count(new_text[start:start + added]) - self._non_ws_count(old_text[start:old_end])
-        self._side_char_counts[side] = (new_text, cached[1] + delta)
-
     def _char_counts(self) -> tuple[int, int]:
-        """Non-whitespace scalar counts of both sides.
-
-        Each side is cached independently by string object identity and updated
-        in O(|edit|) on keystrokes via the exact splice delta; any full text
-        replacement falls back to ``str.split`` on that side only.
-        """
-        counts = []
-        for side in ("source", "target"):
-            text = self._payload[side]
-            cached = self._side_char_counts.get(side)
-            if cached is not None and cached[0] is text:
-                counts.append(cached[1])
-            else:
-                count = self._non_ws_count(text)
-                self._side_char_counts[side] = (text, count)
-                counts.append(count)
-        return counts[0], counts[1]
+        stats = self._controller.edits.ownership.native.unit_stats()
+        return stats["source_non_ws_chars"], stats["target_non_ws_chars"]
 
     # -- semantic review: derived state --------------------------------------
     def _decisions(self) -> list[dict]:
@@ -2873,7 +2835,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(strings.MANUSCRIPT_UNSAVED)
         if editors:
             with self.scroll_sync.suspended():
-                self.preview.write_through(lambda: self._show_payload(keep_view=True, changes=edit.changes))
+                self.preview.write_through(lambda: self._show_payload(keep_view=True, changes=edit.changes, splices=edit.splices))
         elif not self.preview.isHidden():
             self.preview.display(None)
         self._after_edit(edit)
@@ -3230,9 +3192,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return
         self.preview.display(None)
         side, reported = editor.side, editor.last_edit
-        old_text, text = self._payload[side], editor.raw_text()
-        if text != old_text:
-            self._update_char_count_for_edit(side, old_text, text, reported)
+        text = editor.raw_text()
         outcome = self._controller.edits.edit_text(
             side, text, edit=reported, transfer=editor.transfer, pasted=editor.pasting,
             composing=editor.composition_continues,
@@ -3542,6 +3502,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.status_label.setText(strings.MANUSCRIPT_EDIT_REJECTED)
             return
         edits = [("target", span["start"], span["end"], len(replacement))]
+        self._replacement_owner = None
         self._apply_edit({"target": changed}, edits=edits)
         self.status_label.setText(strings.MANUSCRIPT_REPLACED)
 
@@ -3564,11 +3525,14 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self._restore_editor_state(outcome.entry.view)
         self.find_bar.refresh_pending()
 
-    def _show_payload(self, *, keep_view: bool, changes=None) -> None:
+    def _show_payload(self, *, keep_view: bool, changes=None, splices=()) -> None:
         value = self._payload
         self._updating = True
         try:
             with self.scroll_sync.suspended():
+                if len(splices) == 1:
+                    side, a, b, text = splices[0]
+                    changes = {side: [(a, b, len(text))]}
                 for side, editor in (("source", self.source_edit), ("target", self.target_edit)):
                     editor.set_raw_text(value[side], keep_view=keep_view, changes=changes and changes.get(side))
             if not keep_view or value["target"] or self.direction_combo.currentData() != "auto":
@@ -3772,7 +3736,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             reports=reports,
             segments=self._payload.get("segments"),
             prompt_records=(
-                self._segment_prompt_refs[key] for key in self._controller.edits.ownership.snapshot.receipts()
+                self._segment_prompt_refs[key] for key in self._controller.edits.ownership.query("receipts")
                 if key in self._segment_prompt_refs
             ) if self._segment_prompt_refs else (),
             lookup_matches=self._lookup_official_matches,
@@ -4790,7 +4754,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _use_memory(self, matches) -> bool:
         try:
-            document, edits = self._controller.edits.ownership.reuse(matches)
+            self._controller.edits.prepare_step()
+            document, edits = self._controller.edits.ownership.fork().reuse(matches)
         except ValueError:
             self._refresh_tm_panel()
             self.status_label.setText(strings.TM_PANEL_APPLY_MOVED)

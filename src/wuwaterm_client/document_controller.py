@@ -96,6 +96,7 @@ class WorkbenchHost(Protocol):
     def precedents_selected(self) -> bool: ...
     def selected_segment(self) -> Any: ...
     def render_structure(self) -> None: ...
+    def can_display_target(self, text: str) -> bool: ...
     def apply_target_edits(
         self,
         document: Document,
@@ -262,7 +263,8 @@ class DocumentRunController:
         if not patches:
             return stale_res
 
-        applied = clqa.apply_consistency_patches_to_draft(self.edits.ownership, patches)
+        self.edits.prepare_step()
+        applied = clqa.apply_consistency_patches_to_draft(self.edits.ownership.fork(), patches)
         if not applied.applied_count:
             return stale_res
         if (

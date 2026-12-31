@@ -42,10 +42,13 @@ def played(case):
         if op == "undo":
             redo.append(d)
             d = undo.pop()
+            d.session.undo_to(d.step_id)
             continue
         if op == "redo":
             undo.append(d)
             d = redo.pop()
+            while d.session.step_id != d.step_id:
+                d.session.redo()
             continue
         undo.append(d)
         redo.clear()
@@ -132,7 +135,9 @@ def test_land_rechecks_text_and_destination_after_composition():
     sent = mark(doc, 1)
     shifted = edit(sent, "source", 0, 0, "old ")
     assert land_over(shifted, 1, doc.source, 2, 3, "b").document.target == "a\nb"
+    sent.session.undo_to(sent.step_id)
     assert land_over(edit(sent, "target", 1, 1, "\nmanual"), 1, doc.source, 2, 3, "b") is None
+    sent.session.undo_to(sent.step_id)
     assert land_over(edit(sent, "source", 2, 3, "B"), 1, doc.source, 2, 3, "b") is None
     assert land_over(doc, 1, doc.source, 2, 3, "b") is None  # undo
 
@@ -143,7 +148,7 @@ def test_continuation_preserves_checked_ranges_and_references():
     refs = [{"kind": "locked_term", "source": "A", "target": "a"}]
     first = land_over(sent, 1, doc.source, 0, 3, "a", refs).document
     assert plan(first).done == [dict(start=0, end=3, origin="machine", target="a", refs=refs)]
-    resumed = mark(first, 2)
+    resumed = mark(first.fork(), 2)
     continuous = land_over(first, 1, doc.source, 3, 5, "bc").document
     restarted = land_over(resumed, 2, doc.source, 3, 5, "bc").document
     assert continuous.target == restarted.target == "a\n\nbc"
@@ -202,6 +207,7 @@ def test_two_memory_writes_in_reverse_order_leave_the_middle_review_live_across_
     store = DocumentEditStore(session, editor_state_provider=dict, on_direction_changed=lambda: False)
     store.open_document(dict(manuscript.empty_workfile(), source=source, target=target, direction="en"), doc)
     session.results.append(semantic_session.SegmentResult("乙", "Keep", (2, 3), (2, 6), None))
+    identities = [u["id"] for u in doc.query("memory")]
     new, edits = doc.reuse([([0, 1], [7, 8], "last"), ([4, 5], [0, 1], "🌙first")])
     assert store.apply_edit(dict(store.draft_snapshot(), target=new.target), edits=edits, landing=new).committed
     for undo, expected in [(None, "🌙first\nKeep\nlast"), (True, target), (False, new.target)]:
@@ -209,4 +215,4 @@ def test_two_memory_writes_in_reverse_order_leave_the_middle_review_live_across_
             assert store.step_history(undo=undo)
         assert store.payload["target"] == store.ownership.target == expected
         assert session.results[0].current(source, expected)
-        assert [u["id"] for u in store.memory_units()] == [u["id"] for u in doc.query("memory")]
+        assert [u["id"] for u in store.memory_units()] == identities

@@ -1,25 +1,13 @@
-"""The workbench document's editable state: drafts, history and edit results.
-
-Pure Python: no Qt, no HTTP, standard library only. ``DocumentRunController``
-owns one document and composes these pieces with the runs; the commands
-themselves are methods there, because an edit must commit through the same
-payload and the same semantic session a run does.
-
-A *draft* is what undo and redo restore: the editable keys of the manuscript,
-the semantic decisions, entity profiles and the immutable long-mode parts (``segment_records``). Reports,
-the saved baseline and the path are deliberately not part of it: undoing an
-edit must never erase a report added afterwards or undo a save.
-
-The Qt half keeps nothing of this: it hands its own view state (caret, focus,
-scroll) in as an opaque value, gets it back on undo or redo, and renders what
-an :class:`EditOutcome` says changed.
+"""Undo restores native edits, review evidence and the editor state together.
+Reports, the saved baseline and the file path survive history navigation.
 """
 from __future__ import annotations
 
 import copy
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
+from weakref import ref
 
 if TYPE_CHECKING:
     from .document.ownership import Document
@@ -54,18 +42,8 @@ def copy_payload(value: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def draft_of(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """The undoable draft of ``payload``: editable keys and decisions copied,
-    the long-mode parts shared by reference. The history entry itself holds
-    the immutable unit snapshot, including pairing and approval."""
-    value = {key: payload[key] for key in DRAFT_KEYS}
-    value["entity_profiles"] = payload.get("entity_profiles", [])
-    # Decisions are part of the draft, so undo and redo take them back too.
-    value["semantic_decisions"] = payload.get("semantic_decisions", [])
-    value = copy.deepcopy(value)
-    for key in PART_KEYS:
-        if key in payload:
-            value[key] = payload[key]
-    return value
+    keys = (*DRAFT_KEYS, "entity_profiles", "semantic_decisions", *PART_KEYS)
+    return copy_payload({key: payload[key] for key in keys if key in payload})
 
 
 def restore_draft_into(payload: dict[str, Any], value: Mapping[str, Any]) -> None:
@@ -91,8 +69,9 @@ class EditOutcome:
     committed: bool = False
     semantic_cleared: bool = False
     review_inputs_changed: bool = False
-    # Reuse original-coordinate ranges for the editor, never for undo.
+    # Batch edits use original coordinates, native history splices are sequential.
     changes: dict[str, list[tuple[int, int, int]]] | None = None
+    splices: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -117,19 +96,64 @@ class CommandOutcome:
         return self.committed
 
 
+class Checkpoint:
+    """A native history position. Flat texts are only retained for overflow."""
+
+    def __init__(self, doc: Document):
+        self.held = ref(doc)
+        self.session, self.step_id, self.depth = doc.session, doc.step_id, doc.depth
+        self.revision, self.request = doc.revision, doc.request
+        self.protection = doc.restored_protection
+        self.retained = doc.retained
+        self.backup = None
+
+    def preserve(self, current):
+        """Save a visible history step before a grouped translation evicts it."""
+        from .document.ownership import splice_texts
+        if self.backup is not None:
+            return
+        session = current.native
+        step = session.undo_to(self.step_id)
+        try:
+            texts = splice_texts(current.source, current.target, step["splices"])
+            self.backup = (*texts, session.save_state_json(True))
+        finally:
+            while session.step_id != current.step_id:
+                session.redo()
+
+    def restore(self, current, reverse):
+        from .document.ownership import Document, ManuscriptSession, splice_texts
+        native = self.session
+        splices = []
+        if native is current.session and self.retained.get(self.depth) == (self.step_id, self.revision):
+            if self.depth < current.depth:
+                splices = native.undo_to(self.step_id)["splices"]
+            else:
+                while native.step_id != self.step_id:
+                    splices.extend(native.redo()["splices"])
+            if (doc := self.held()) is None:
+                doc = Document(*splice_texts(current.source, current.target, splices), native,
+                               {"step_id": self.step_id}, self.request, self.revision, self.protection, self.depth, self.retained)
+            return doc, tuple(splices)
+        reverse.preserve(current)
+        source, target, state = self.backup
+        if native.step_id == self.step_id:
+            doc = self.held() or Document(source, target, native, {"step_id": self.step_id}, self.request,
+                                          self.revision, self.protection, self.depth, self.retained)
+            return doc, ()
+        session = ManuscriptSession.from_v8_state(current.info["id"], source, target, state)
+        return Document(source, target, session, {"step_id": session.step_id},
+                        revision=self.revision, restored_protection=self.protection), ()
+
+
 @dataclass(frozen=True)
 class HistoryEntry:
-    """One step of the undo/redo history: the draft, the semantic session at
-    that step, and the host's own view state (opaque here).
-
-    ``serial`` names the step; a typing run joins the step it opened only
-    while that step is still the newest one.
-    """
+    """Only the latest serial may accept more typing or stream deliveries."""
 
     value: dict[str, Any]
     session: dict[str, Any]
     view: dict[str, Any] | None
-    restore: Callable[[Document], Document]
+    point: Checkpoint
     serial: int = 0
 
 
@@ -142,12 +166,7 @@ class HistoryOutcome:
 
 
 class EditHistory:
-    """The undo and redo stacks of one document, bounded to ``limit`` steps.
-
-    ``record`` is what an edit does; ``step`` is what undo and redo do, and it
-    records the state it leaves on the other stack, so both directions keep
-    working after a mix of edits, undos and redos.
-    """
+    """Bounded user history, with one entry per command or typing group."""
 
     def __init__(self, limit: int = HISTORY_LIMIT) -> None:
         self.limit = limit
@@ -189,6 +208,21 @@ class EditHistory:
 
     def can_redo(self) -> bool:
         return bool(self.redo)
+
+
+def move_span(span, edits):
+    """Map one selection or local annotation through original-coordinate splices."""
+    start, end = span
+    hit = False
+    for a, b, n in reversed(edits):
+        if a >= end and a > start:
+            continue
+        if b <= start:
+            start, end = start + n - (b - a), end + n - (b - a)
+        elif a < end:
+            hit = True
+            start, end = min(start, a), a + n + max(0, end - b)
+    return start, end, hit
 
 
 _CHUNK = 4096

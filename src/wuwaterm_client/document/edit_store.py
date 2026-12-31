@@ -1,17 +1,10 @@
-"""Manuscript edit store: payload, revision, history, and transactions.
-
-Owns the editable manuscript draft, undo/redo history, typing coalescing,
-input-method composition grouping, segment record
-normalization, term choices, and document-mode choices. Holds no Qt and no HTTP
-dependencies.
-"""
+"""Document edits, history and decisions. The native session owns text and review geometry."""
 from __future__ import annotations
 
 import copy
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from functools import lru_cache
-from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from .. import markdown_report as mdr
@@ -19,7 +12,8 @@ from .. import segment_records as sr
 from .. import semantic
 from .. import semantic_session as sessions
 from ..document_edits import (
-    PART_KEYS,
+    Checkpoint,
+    HISTORY_LIMIT,
     REASON_FAILED,
     REASON_FULL,
     REASON_NOT_APPLICABLE,
@@ -38,7 +32,6 @@ from ..document_edits import (
     restore_draft_into,
 )
 from ..manuscript import (
-    MAX_SEGMENTS,
     MAX_V4_CHOICES,
     WORKFILE_FORMAT_V8,
     WorkfileError,
@@ -47,8 +40,6 @@ from ..manuscript import (
     recover_span,
 )
 from ..segmentation import (
-    SEGMENTATION_VERSION,
-    SEGMENT_LIMIT,
     STATUS_NEEDS_MANUAL_SPLIT,
     STATUS_READY,
     STATUS_UNPAIRED_TARGET,
@@ -56,10 +47,7 @@ from ..segmentation import (
     Region,
     SegmentPair,
 )
-from .ownership import (
-    Document,
-    realign,
-)
+from .ownership import Document, realign
 from .ownership import edit as edit_ownership
 from .state import decode
 
@@ -78,14 +66,14 @@ def _draft(value: dict[str, Any]) -> dict[str, Any]:
             **copy_payload(value), "format": WORKFILE_FORMAT_V8}
 
 
-def ownership_of(value: Mapping[str, Any]) -> Document:
+def ownership_of(value: Mapping[str, Any], *, key=None) -> Document:
     """Read a legacy file. Only explicit links can carry an approval."""
     records = value.get("segments") or ()
     finished = [(records[i]["target_start"], records[i]["target_end"])
                 for i in (value.get("progress") or {}).get("completed", ())
                 if i < len(records) and sr.content_current(records[i], value)]
-    return Document.reopen(value["source"], value["target"], value.get("alignments"), finished).restore(
-        value.get("paragraph_protection"))
+    return Document.open(value["source"], value["target"], key=key, alignments=value.get("alignments"),
+                         confirmed=finished).restore(value.get("paragraph_protection"))
 
 
 def _splices(side: str, before: str, after: str, edits: list[tuple[Any, ...]] | None):
@@ -139,21 +127,21 @@ class DocumentEditStore:
         self._on_direction_changed = on_direction_changed
         self.clock: Callable[[], float] = clock or (lambda: time.monotonic() * 1000.0)
 
+        self._projection_due = False
         self._payload = _draft(empty_workfile())
-        self._review: tuple[Document, list[SegmentPair], list | None, str, list | None] | None = None
+        self._review: sr.Windows | None = None
         self._memory: tuple[object, list[dict]] | None = None
         self.ownership: Document = ownership_of(self._payload)
         self.mark_saved()
         self.history = EditHistory()
+        self._stream_start = None
         self.document_revision = 0
         self._typing: tuple[str, float, int, int] | None = None
         # Side, initial document and net splice for one composition.
         self._composition: tuple[str, Document, tuple[int, int, int]] | None = None
         self.decision_cache: sessions.DecisionIndex | None = None
-        self.records_seen: tuple[Any, ...] | None = None
-        # Exact core text survives offset shifts. Bound both sides to one
-        # workfile's worth of segments and release them on document change.
-        self._cached_core_hash = lru_cache(maxsize=2 * MAX_SEGMENTS)(sr.content_hash)
+        self._basis = None
+        self._screening = None
         self.session_choices: list[dict[str, Any]] = []
         self.trusted_snapshots: list[dict[str, Any]] = []
         self._service_start = 0
@@ -162,7 +150,13 @@ class DocumentEditStore:
 
     @property
     def payload(self) -> dict[str, Any]:
+        self._project_records()
         return self._payload
+
+    def _project_records(self):
+        if self._projection_due:
+            self._payload["segments"] = self.current_pairs().project(self._payload["segments"])
+            self._projection_due = False
 
     def open_document(self, value: dict[str, Any], read: Document | None = None) -> bool:
         """Open files and drafts alike. Report unreadable links without losing either text."""
@@ -178,6 +172,7 @@ class DocumentEditStore:
         # offsets into the live draft, history, or the dirty baseline.
         payload["alignments"] = None
         payload.pop("paragraph_protection", None)
+        self._projection_due = False
         self._payload = _draft(payload)
         self.clear_history()
         self.saved_payload = None
@@ -186,7 +181,10 @@ class DocumentEditStore:
         self._service_start = 0
         self.document_revision += 1
         self._memory = self._review = None
-        self._cached_core_hash.cache_clear()
+        self._basis = None
+        self._screening = None
+        if self._payload["segments"]:
+            self.records(None, reopening=True)
         return saved and read is None
 
     def unchanged_parts(self, cursor: int | None) -> sr.Parts | None:
@@ -219,6 +217,9 @@ class DocumentEditStore:
         """Commit the decision against the exact snapshot the author inspected."""
         if shown is not self.ownership:
             return None
+        self.prepare_step()
+        ranges = [(r.source_core, r.target_core) for r in self._session.results if not r.invalid]
+        before = set(shown.native.review_keys_for_ranges(ranges)) - {None} if ranges else set()
         try:
             if action == "confirm":
                 snapshot = shown.change("confirm_order")
@@ -230,13 +231,15 @@ class DocumentEditStore:
                 return None
         except ValueError:
             return None
-        # The texts can be identical on both sides of a re-pairing.
-        # Capture the old windows before committing the undoable change.
-        if self._session.results:
-            self.current_pairs()
         outcome = self.apply_edit(None, landing=snapshot)
         if self._session.results:
-            self.current_pairs(pairing=action)
+            pairs = self.current_pairs()
+            keys = pairs.keys()
+            retained = {result for p, result in self._session.live_results(pairs, shown.source, shown.target)
+                        if keys.get(p.index) in before}
+            for result in self._session.results:
+                if result not in retained:
+                    result.invalidate()
         return outcome
 
     # -- snapshots & normalization ------------------------------------------
@@ -271,118 +274,61 @@ class DocumentEditStore:
             self.ownership.target[prev.target.core_start:prev.target.core_end],
         )
 
-    def cached_pairs(self) -> list[SegmentPair] | None:
-        return self._review[1] if self._review and self._review[0].revision is self.ownership.revision else None
+    def cached_pairs(self):
+        if self._review is not None and self._review.doc.revision is self.ownership.revision:
+            return self._review
+        return None
 
-    def current_pairs(self, *, pairing: str | None = None) -> list[SegmentPair]:
-        cached = self.cached_pairs()
-        if cached is None:
-            doc = self.ownership
-            review = doc.query("review", limit=SEGMENT_LIMIT, merge=True)
-            cached = [SegmentPair(r["index"], r["status"], r["hard_cut"], Region(**r["source"]), Region(**r["target"]))
-                      for r in review["pairs"]]
-            rows = sr.request_rows(review["whole"], doc.source, doc.target)
-            session = self._session
-            if self._review and (pairing or session.targets or session.failures):
-                old, pairs = self._review[:2]
-                positions = sr.review_indices(old, pairs, doc, cached)
-                if pairing:
-                    # Confirming the proposed order can change the links in a
-                    # term request, but leaves an exact AI request intact.
-                    retained = ({r for _, r in session.live_results(cached, doc.source, doc.target)}
-                                if pairing == "confirm" else
-                                {r for p, r in session.live_results(pairs, old.source, old.target)
-                                 if p.index in positions})
-                    for result in session.results:
-                        if result not in retained:
-                            result.invalid = True
-                            for issue in result.issues:
-                                issue.invalid = True
-                session.targets = {positions[i]: value for i, value in session.targets.items() if i in positions}
-                session.failures = {positions[i]: value for i, value in session.failures.items() if i in positions}
-            self._review = doc, cached, rows, review["version"], review["windows"]
-        return cached
+    def current_pairs(self) -> sr.Windows:
+        if self.cached_pairs() is None:
+            self._review = sr.Windows(self.ownership)
+        if self._screening is not None:
+            positions = self._review.positions()
+            self._session.remap({i: positions[k] for i, k in self._screening.items() if k in positions})
+            self._screening = None
+        return self._review
 
     @property
     def pairs_version(self) -> str:
-        self.current_pairs()
-        return self._review[3]
+        return self.current_pairs().version
 
-    def review_rows(self) -> list | None:
-        """Whole-document alignments exist only for a short request."""
-        self.current_pairs()
-        return self._review[2]
+    def review_rows(self):
+        doc = self.ownership
+        if doc.info["segmented"] or not self.current_pairs().explicit:
+            return None
+        return sr.request_rows([[a, b, x, y] for _, (a, b), (x, y), _ in doc.query("review_links")],
+                               doc.source, doc.target)
 
-    def review_windows(self) -> list | None:
-        self.current_pairs()
-        return self._review[4]
+    def dispatch_keys(self):
+        return self.ownership.info["id"], self.ownership.revision, self.payload["direction"], self.current_pairs().keys()
 
-    def review_locations(self) -> Callable[[], Mapping[int, int]]:
-        """Resolve indices of one review run. No lookups until the editor changes."""
-        sent, pairs, direction = self.ownership, self.current_pairs(), self.payload["direction"]
-        original = {p.index: p.index for p in pairs if p.status == STATUS_READY}
-        revision, positions = sent.revision, original
-
-        def locations():
-            nonlocal revision, positions
-            doc = self.ownership
-            if doc.info["id"] != sent.info["id"] or direction != self.payload["direction"]:
-                return {}
-            if revision is not doc.revision:
-                revision = doc.revision
-                positions = original if revision is sent.revision else sr.review_indices(
-                    sent, pairs, doc, self.current_pairs())
-            return positions
-
-        return locations
+    def locations(self, sent):
+        document, identity, direction, keys = sent
+        if document != self.ownership.info["id"] or direction != self.payload["direction"]:
+            return {}
+        if identity is self.ownership.revision:
+            return {i: i for i in keys}
+        current = self.current_pairs().positions()
+        return {i: current[k] for i, k in keys.items() if k is not None and k in current}
 
     def review_payload(self) -> dict:
-        return {**self.payload, "alignments": self.review_rows(), "review_windows": self.review_windows()}
+        return {**self.payload, "alignments": self.review_rows(), "review_windows": self.current_pairs()}
 
-    def core_hash(self, text: str) -> str:
-        # A window awaiting a manual split can span the entire manuscript.
-        if len(text) > SEGMENT_LIMIT:
-            return sr.content_hash(text)
-        return self._cached_core_hash(text)
-
-    def records(self, term_basis: dict[str, Any] | None, *, reopening: bool = False) -> list[dict[str, Any]] | None:
-        """Normalize and return long-mode segment records, or None in document mode."""
-        payload = self.payload
+    def records(self, term_basis, *, reopening=False):
         long = self.long_now()
-        if not long and not payload.get("segments"):
+        if not long and not self.payload["segments"]:
             return None
-        pairs = self.current_pairs() if long else []
-
-        def now() -> tuple[Any, ...]:
-            return (
-                payload["source"],
-                payload["target"],
-                self.ownership,
-                term_basis,
-                pairs,
-                *(payload.get(key) for key in PART_KEYS),
-            )
-
-        seen = self.records_seen
-        if seen is None or seen[-1] != payload["direction"] or any(a is not b for a, b in zip(seen, now())):
-            self.put_parts(
-                sr.normalize(
-                    self.review_payload() if long else payload,
-                    pairs,
-                    term_basis,
-                    hash_core=self.core_hash,
-                    check_limits=False,
-                    version=self.pairs_version if long else SEGMENTATION_VERSION, reopening=reopening,
-                )
-            )
-            self.records_seen = (*now(), payload["direction"])
-        return payload.get("segments") or [] if long else None
+        self._basis = term_basis
+        if reopening or not long or not self.payload["segments"]:
+            self.put_parts(sr.rebuild(self.payload, self.current_pairs() if long else [], term_basis,
+                                      check_limits=False, version=self.pairs_version, reopening=reopening))
+        return self.payload["segments"] if long else None
 
     def restore_progress(self, term_basis: dict[str, Any] | None) -> int | None:
         parts = sr.parts_of(self.payload)
         if not parts.segments:
             return None
-        self.records(term_basis, reopening=True)
+        self.records(term_basis)
         current = sr.parts_of(self.payload).progress["current"]
         # A reading position alone is not a session of checks. Discard
         # only empty placeholders, after mapping the sparse file position.
@@ -390,11 +336,10 @@ class DocumentEditStore:
             r["status"] == "pending" and not r["choices"] and not r.get("features") for r in parts.segments
         ):
             self.put_parts(sr.without_records(self.payload))
-            self.records_seen = None
         return current
 
     def reset_session_tracking(self) -> None:
-        self.records_seen = None
+        self._basis = self._screening = None
         self.session_choices = []
         # Older reports still came from this session (for export), but a different
         # service must never use their choices or evidence as current.
@@ -408,8 +353,29 @@ class DocumentEditStore:
         return HistoryEntry(
             fields, self._session.snapshot(),
             self._editor_state_provider(),
-            self.ownership.checkpoint(),
+            Checkpoint(self.ownership),
         )
+
+    def prepare_step(self, *, joining=False, stream=False):
+        """Grouped landings can displace a native step before its UI entry expires."""
+        doc = self.ownership
+        self._project_records()
+        self._preserve_expiring(joining)
+        if stream and not joining:
+            self._stream_start = Checkpoint(doc)
+            self._stream_start.preserve(doc)
+
+    def _preserve_expiring(self, joining):
+        doc = self.ownership
+        if doc.depth < HISTORY_LIMIT:
+            return
+        undo = self.history.undo
+        # A new UI command also discards the oldest entry at capacity.
+        keep = undo[1:] if not joining and len(undo) == HISTORY_LIMIT else undo
+        for entry in keep:
+            point = entry.point
+            if point.session is doc.session and doc.depth - point.depth >= HISTORY_LIMIT:
+                point.preserve(doc)
 
     def memory_units(self) -> list[dict]:
         """The complete unit table is needed only for batch operations."""
@@ -427,7 +393,7 @@ class DocumentEditStore:
     def active_memory_context(self, side: str | None, offset: int):
         """Resolve the selected occurrence and its two neighbours in the document."""
         doc = self.ownership
-        focus = doc.query("focus", side=side, at=offset)
+        focus = doc.native.focus(side, offset)
         if not focus:
             return None
         if "loose" in focus:
@@ -455,11 +421,12 @@ class DocumentEditStore:
 
     def protect(self, identity: str, direction: str) -> bool:
         """A local approval does not by itself write an entry into translation memory."""
+        self.prepare_step()
+        checkpoint = self._checkpoint()
         updated = self.ownership.change("approve", ids=[identity], direction=language_direction_of(direction))
-        self.history.record(self._checkpoint())
-        # Approval changes the next correction's baseline, not the layout.
+        self.history.record(checkpoint)
         if self.cached_pairs() is not None:
-            self._review = updated, *self._review[1:]
+            self._review.doc = updated
         self._memory = None
         self.ownership, self._typing, self._composition = updated, None, None
         return True
@@ -475,6 +442,8 @@ class DocumentEditStore:
     ) -> EditOutcome:
         # Commands describe the change, never a second copy of the workfile.
         # An in-flight translation needs one undo checkpoint for the whole run.
+        if landing is None:
+            self.prepare_step()
         before = self.payload
         if isinstance(value, sr.Parts):
             merged = sr.with_parts(before, value)
@@ -489,9 +458,16 @@ class DocumentEditStore:
         self._composition = None
         # Consecutive checked segments form one undo step until a person edits.
         if join is None or join != self.history.top_serial():
-            self.history.record(self._checkpoint())
+            checkpoint = self._checkpoint()
+            start = self._stream_start
+            if start and start.revision is self.ownership.revision:
+                checkpoint.point.backup = start.backup
+            self._stream_start = None
+            if landing is not None and landing.session is not self.ownership.session:
+                checkpoint.point.preserve(self.ownership)
+            self.history.record(checkpoint)
         if same_text and landing is not None:
-            self.ownership = landing
+            self._advance(landing, {}, exempt)
             self.document_revision += 1
             return EditOutcome(committed=True, review_inputs_changed=True)
         # Check editor ranges once, before committing. A native landing already
@@ -509,8 +485,7 @@ class DocumentEditStore:
                 replacements = _splices(side, before[side], merged[side], edits)
                 rows.extend(dict(side=side, start=a, end=b, text=text) for a, b, text in replacements)
                 changes = [(a, b, len(text)) for a, b, text in reversed(replacements)]
-            # A whole-side replacement has no trusted interior positions.
-            batches[side] = changes if edits and changes else [(0, len(before[side]), len(merged[side]))]
+            batches[side] = changes or [(0, len(before[side]), len(merged[side]))]
 
         updated = landing or edit_ownership(self.ownership, rows, texts=(merged["source"], merged["target"]))
         self._payload = merged
@@ -518,20 +493,47 @@ class DocumentEditStore:
         cleared = False
         if before["direction"] != merged["direction"]:
             cleared = bool(self._on_direction_changed())
-        elif batches:
-            self._shift_reviews(before, batches, exempt)
-        self.ownership = updated
+            self.ownership = updated
+            if merged["segments"]:
+                self.put_parts(sr.rebuild(merged, self.current_pairs(), self._basis, check_limits=False,
+                                          version=self.pairs_version, reopening=False, batches=batches))
+        elif updated is not self.ownership:
+            self._advance(updated, batches, exempt)
         changed = landing is not None or any(before[key] != merged[key] for key in REVIEW_KEYS)
         return EditOutcome(True, cleared, changed, batches if edits else None)
 
-    def _shift_reviews(self, before, batches, exempt) -> None:
-        parts = sr.parts_of(self.payload) if self.payload.get("segments") else None
-        for side, changes in batches.items():
-            self._session.apply_edits(side, changes, exempt)
-            if parts is not None:
-                parts = sr.apply_edits(parts, before[side], side, changes)
-        if parts is not None:
+    def _advance(self, updated, batches, exempt):
+        old, self._review = self._review, None
+        self.ownership = updated
+        review = updated.step.get("review")
+        structural = not review or review["window_structural_change"]
+        if self.payload["segments"]:
+            windows = self._review = sr.Windows(updated, old)
+            parts = sr.parts_of(self.payload)
+            if structural or not self.long_now() or len(parts.segments) != review["window_count"]:
+                parts = sr.rebuild(self.payload, windows if self.long_now() else [], self._basis,
+                                   check_limits=False, version=windows.version, reopening=False, batches=batches)
+            else:
+                parts = sr.update_windows(parts, windows, review, batches)
             self.put_parts(parts)
+            self._projection_due = not structural and bool(parts.segments) and any(
+                a + n != b for changes in batches.values() for a, b, n in changes)
+        if self._session.targets or self._session.failures or self._screening:
+            if self._screening is None:
+                self._screening = old.identities if old else {}
+            if structural:
+                # Two successive pane edits can temporarily leave no sendable
+                # windows. Resolve the dispatch keys when the table is read.
+                self._review = None
+            else:
+                keep = {i: key for i, key in self._screening.items() if i not in review["changed_windows"]}
+                self._screening = None
+                self.current_pairs().identities = keep
+                self._session.remap({i: i for i in keep})
+        self._session.update(review, batches, exempt)
+        if updated.request is not None and updated.step.get("splices"):
+            # A landing may be followed immediately by another one in this group.
+            self._preserve_expiring(joining=True)
 
     def edit_text(
         self,
@@ -584,6 +586,8 @@ class DocumentEditStore:
             and delta <= 1
             and self.history.top_serial() == typing[2]
         )
+        if open_ is None:
+            self.prepare_step(joining=can_join)
         if open_ is None and not can_join:
             serial = self.history.record(self._checkpoint())
         else:
@@ -597,6 +601,13 @@ class DocumentEditStore:
         if open_ is not None or composing:
             # A whole composition is one replacement of its net change.
             _, owned, span = open_ if open_ is not None else (side, held, None)
+            if open_ is not None:
+                owned.session.undo_to(owned.step_id)
+                original = self.history.undo[-1]
+                restore_draft_into(self.payload, original.value)
+                self._session.restore(original.session)
+                self.ownership = owned
+                self._review = None
             span = _compose(span, *(edit if edit is not None else (start, old_end, new_length)))
             final = narrow_splice(getattr(owned, side), text, *span)
             if final is None:
@@ -610,15 +621,19 @@ class DocumentEditStore:
             # With a real selection the range, not the longest common prefix,
             # identifies a cut. Unlocated edits cannot choose among duplicates.
             a, b, n = splice
-            update = dict(side=side, start=a, end=b, text=text[a:a+n], transfer=transfer, pasted=pasted, inferred=edit is None)
-            landing = edit_ownership(held, [update], texts=texts)
+            if transfer or pasted or (edit is None and not can_join and delta > 1):
+                update = dict(side=side, start=a, end=b, text=text[a:a + n],
+                              transfer=transfer, pasted=pasted, inferred=edit is None)
+                landing = edit_ownership(held, [update], texts=texts)
+            else:
+                landing = edit_ownership(held, side, a, b, text[a:a + n], texts=texts, coalesce=can_join)
         # Native edit and editor text are already authoritative. Only the
         # start of an undo group needs a draft. Restoring every other field
         # here also threw away the decision index on every keystroke.
         self.payload[side] = text
         self.document_revision += 1
-        self._shift_reviews({side: current}, {side: [splice]}, exempt)
-        self.ownership = landing
+        if landing is not self.ownership:
+            self._advance(landing, {side: [final if open_ is not None else splice]}, exempt)
         return EditOutcome(committed=True, review_inputs_changed=True)
 
     def end_composition(self) -> None:
@@ -641,6 +656,7 @@ class DocumentEditStore:
 
     def clear_history(self) -> None:
         self.history.clear()
+        self._stream_start = None
         self._typing = None
         self._composition = None
 
@@ -652,31 +668,30 @@ class DocumentEditStore:
             return None
         self._typing = None
         self._composition = None
-        later = sr.parts_of(self.payload)
         previous = self.ownership
-        self.ownership = entry.restore(previous)
+        switched = before["direction"] != entry.value["direction"]
+        latest = {}
+        if not switched and any(r["status"] == "done" for r in before["segments"]):
+            latest = {key: before["segments"][i] for i, key in self.current_pairs().keys().items()
+                      if key is not None and i < len(before["segments"]) and before["segments"][i]["status"] == "done"}
+        self.ownership, splices = entry.point.restore(previous, current.point)
         restore_draft_into(self.payload, entry.value)
         self.payload.update(source=self.ownership.source, target=self.ownership.target)
         self.document_revision += 1
-        if (self.long_now() and self.ownership.info["id"] == previous.info["id"]
-                and before["direction"] == self.payload["direction"]
-                and any(r["status"] == "done" for r in later.segments)):
-            # A snapshot taken before the first check has no review records.
-            # Only materialise these if a later result can survive the undo.
-            restored = sr.parts_of(self.payload)
-            if not restored.segments:
-                restored = sr.normalize(
-                    self.review_payload(), self.current_pairs(), check_limits=False,
-                    version=self.pairs_version, reopening=False,
-                )
-            carried = sr.carry_results(restored, later, self.ownership, previous)
-            if carried is not restored:
-                self.put_parts(carried)
+        if latest and self.long_now():
+            records = self.records(self._basis).copy()
+            for i, key in self.current_pairs().keys().items():
+                row, result = records[i], latest.get(key)
+                if row["status"] == "pending" and result and all(
+                        row[k] == result[k] for k in ("source_hash", "target_hash", "choices")):
+                    records[i] = {**result, **{k: row[k] for k in (
+                        "index", "source_start", "source_end", "target_start", "target_end")}}
+            self.payload["segments"] = records
         self._session.restore(entry.session)
-        switched = before["direction"] != entry.value["direction"]
+        self._screening = None
         cleared = switched and bool(self._on_direction_changed())
         changed = previous.revision is not self.ownership.revision or switched or before["choices"] != entry.value["choices"]
-        return HistoryOutcome(entry, EditOutcome(True, cleared, changed))
+        return HistoryOutcome(entry, EditOutcome(True, cleared, changed, splices=splices))
 
     # -- term choices & document choices ------------------------------------
 

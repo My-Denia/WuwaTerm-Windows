@@ -1,24 +1,7 @@
-"""Runtime state of a segmented semantic review, kept apart from widgets.
-
-A semantic report belongs to the exact segment texts that were sent. The
-workbench keeps those results while the owner edits the manuscript. Every edit
-arrives as the range the editor (or the workbench itself) actually replaced; it
-is never guessed from a text difference, because repeated text makes such a
-guess ambiguous. Positions after the edit shift; anything the edit overlaps is
-invalidated for good and needs reconfirmation. Undo restores a snapshot of
-these positions together with the text.
-
-Identity is a whole-document occurrence plus a text version: an issue's
-reported spans and the revisions of the whole texts it was reported against.
-A request-local issue id or the text content is never an identity, because
-identical paragraphs produce identical ids and texts.
-
-Offsets are Unicode scalar indices into the whole manuscript side. Report
-offsets are relative to the segment core that was sent and are converted once,
-on arrival, by adding the core start.
-
-No Qt or HTTP. The native document maps all ranges for an edited side at once.
+"""Semantic evidence follows its review window. Report identity is immutable:
+the original occurrence and both text revisions, never just a model issue id.
 """
+
 from __future__ import annotations
 
 import copy
@@ -28,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, TYPE_CHECKING
 
 from . import semantic
-from .document.ownership import review_positions
+from .document_edits import move_span
 from .semantic import occurrence_tuple, text_revision as revision
 
 if TYPE_CHECKING:
@@ -65,9 +48,7 @@ class LiveIssue:
     source_revision: str           # whole source when the report arrived
     target_revision: str           # whole target the issue was reported against
     term_basis: dict[str, str]
-    source_span: dict | None       # current positions (shifted by edits)
-    target_span: dict | None
-    suggestion_span: dict | None
+    result: SegmentResult = field(repr=False)
     base_state: str = STATE_PENDING
     previous: dict | None = None
     previously_applied: bool = False
@@ -75,8 +56,6 @@ class LiveIssue:
     # state through the merge rules; they never count as a decision on this
     # report by themselves.
     preexisting: frozenset | None = None
-    # An edit overlapped this occurrence. Undoable: snapshots restore it.
-    invalid: bool = False
     # The result it came from lost its basis (capability withdrawn, report
     # dropped by the reuse rule, contract changed). Not part of any snapshot,
     # so undo and redo can never make such an issue actionable again.
@@ -84,6 +63,33 @@ class LiveIssue:
     # Evidence belongs to this occurrence. Keep at most one answer per
     # offered wording, only for the exact local request it checked.
     previews: dict[str, tuple[tuple, TargetedRepairPreviewResult | str]] = field(default_factory=dict)
+
+    def _span(self, name):
+        anchor = self.result
+        side = "source" if name == "source_span" else "target"
+        span = anchor.local.get((self, name))
+        if span is None:
+            span = (self.issue.get("suggestion") or {}).get("target_span") if name == "suggestion_span" else self.issue[name]
+            if span is None:
+                return None
+            return _offset(span, getattr(anchor, side + "_core")[0] - anchor.origin[side])
+        return _offset(span, getattr(anchor, side + "_core")[0])
+
+    @property
+    def source_span(self):
+        return self._span("source_span")
+
+    @property
+    def target_span(self):
+        return self._span("target_span")
+
+    @property
+    def suggestion_span(self):
+        return self._span("suggestion_span")
+
+    @property
+    def invalid(self):
+        return self in self.result.stale
 
     @property
     def id(self) -> str:
@@ -119,6 +125,19 @@ class SegmentResult:
     issues: list[LiveIssue] = field(default_factory=list)
     invalid: bool = False
     imported: bool = False
+    local: dict = field(default_factory=dict, repr=False)
+    stale: frozenset = frozenset()
+
+    def __post_init__(self):
+        self.start_report()
+
+    def start_report(self):
+        self.origin = {"source": self.source_core[0], "target": self.target_core[0]}
+        self.local, self.stale = {}, frozenset()
+
+    def invalidate(self):
+        self.invalid = True
+        self.stale = frozenset(self.issues)
 
     def current(self, source: str, target: str) -> bool:
         (a, b), (c, d) = self.source_core, self.target_core
@@ -146,54 +165,55 @@ class Session:
         self.failures.clear()
 
     # -- edits -----------------------------------------------------------
-    def apply_edits(self, side: str, edits: list[tuple[int, int, int]], exempt: LiveIssue | None = None) -> None:
-        """Move live suggestions with their text. An issue cannot invalidate its own acceptance."""
-        if not self.results:
+    def remap(self, mapping):
+        self.targets = {mapping[i]: value for i, value in self.targets.items() if i in mapping}
+        self.failures = {mapping[i]: value for i, value in self.failures.items() if i in mapping}
+
+    def update(self, review, batches, exempt=None):
+        if not self.results or not batches:
             return
-        core = side + "_core"
-        keys = ("source_span",) if side == "source" else ("target_span", "suggestion_span")
-        spans = [(issue, key, span) for result in self.results for issue in result.issues for key in keys
-                 if (span := getattr(issue, key)) is not None]
-        ranges = [getattr(result, core) for result in self.results]
-        ranges.extend((s["start"], s["end"]) for _, _, s in spans)
-        positions = iter(review_positions(edits, ranges))
-        for result in self.results:
-            a, b, hit = next(positions)
-            setattr(result, core, (a, b))
-            result.invalid |= hit
-        for issue, key, span in spans:
-            a, b, hit = next(positions)
-            if hit:
-                if issue is not exempt:
-                    issue.invalid = True
-            elif a != span["start"]:
-                setattr(issue, key, {**span, "start": a, "end": b})
+        if review and not review["window_structural_change"] and not review["changed_windows"]:
+            return
+        for side, changes in batches.items():
+            core = side + "_core"
+            fields = ("source_span",) if side == "source" else ("target_span", "suggestion_span")
+            for result in self.results:
+                original = getattr(result, core)
+                if original[1] <= changes[0][0]:
+                    a, b, n = changes[0]
+                    if a == b == original[1] and n and review and review["changed_windows"]:
+                        result.invalid = True
+                    continue
+                a, b, hit = move_span(original, changes)
+                if (a, b) == original and not hit:
+                    continue
+                if hit:
+                    result.invalid = True
+                    local = result.local.copy()
+                    for issue in result.issues:
+                        for name in fields:
+                            span = getattr(issue, name)
+                            if span is None:
+                                continue
+                            x, y, touched = move_span((span["start"], span["end"]), changes)
+                            if touched and issue is not exempt:
+                                result.stale |= {issue}
+                            elif not touched:
+                                local[issue, name] = {**span, "start": x - a, "end": y - a}
+                    result.local = local
+                setattr(result, core, (a, b))
 
     def snapshot(self) -> dict:
-        """Positions and validity, so undo can restore them with the text."""
-        state: dict[int, Any] = {}
-        for result in self.results:
-            state[id(result)] = (result, result.source_core, result.target_core, result.invalid)
-            for issue in result.issues:
-                state[id(issue)] = (issue, issue.source_span, issue.target_span, issue.suggestion_span, issue.invalid)
-        return state
+        return {r: (r.source_core, r.target_core, r.invalid, r.local, r.stale, r.issues) for r in self.results}
 
     def restore(self, state: dict) -> None:
-        """Objects created after the snapshot cannot be mapped back: invalid."""
         for result in self.results:
-            saved = state.get(id(result))
-            if saved is None or saved[0] is not result:
-                result.invalid = True
-                for issue in result.issues:
-                    issue.invalid = True
+            if result not in state:
+                result.invalidate()
                 continue
-            _, result.source_core, result.target_core, result.invalid = saved
-            for issue in result.issues:
-                kept = state.get(id(issue))
-                if kept is None or kept[0] is not issue:
-                    issue.invalid = True
-                else:
-                    _, issue.source_span, issue.target_span, issue.suggestion_span, issue.invalid = kept
+            result.source_core, result.target_core, result.invalid, result.local, result.stale, issues = state[result]
+            if issues is not result.issues:
+                result.stale = frozenset(result.issues)
 
     # -- results ---------------------------------------------------------
     def add(self, result: SegmentResult) -> None:
@@ -254,7 +274,7 @@ class Session:
 #   ``make_decision``, ``_matches_decision``). These never change.
 # * Every position comparison uses current coordinates: ``LiveIssue``
 #   ``source_span``/``target_span``/``suggestion_span`` and the result cores,
-#   which edits shift (``Session.apply_edits``) and undo/redo restore
+#   which edits shift (``Session.update``) and undo/redo restore
 #   (``Session.snapshot``/``restore``). Re-review compares recovered decision
 #   spans with ``_current_view`` of each issue; highlighting, liveness and
 #   accept/adjust use the current spans.
@@ -266,8 +286,11 @@ def semantic_part_valid(result: SegmentResult) -> bool:
             and result.report["review_version"] == semantic.REVIEW_VERSION)
 
 
-def live_issues_from_report(report: semantic.SemanticReviewReport, *, segment_index: int, source_offset: int,
-                            target_offset: int, source_revision: str, target_revision: str) -> list[LiveIssue]:
+def live_issues_from_report(result: SegmentResult, segment_index: int, source_revision: str,
+                            target_revision: str) -> list[LiveIssue]:
+    result.start_report()
+    report = result.report
+    source_offset, target_offset = result.source_core[0], result.target_core[0]
     issues = []
     for raw in report["issues"]:
         full = copy.deepcopy(raw)
@@ -276,13 +299,11 @@ def live_issues_from_report(report: semantic.SemanticReviewReport, *, segment_in
         full["target_span"] = _offset(raw["target_span"], target_offset)
         if raw["suggestion"] is not None:
             full["suggestion"]["target_span"] = _offset(raw["suggestion"]["target_span"], target_offset)
-        suggestion_span = full["suggestion"]["target_span"] if full["suggestion"] is not None else None
         issues.append(LiveIssue(
             issue=full, segment_index=segment_index,
             source_revision=source_revision, target_revision=target_revision,
             term_basis=dict(report["term_basis"]),
-            source_span=copy.deepcopy(full["source_span"]), target_span=copy.deepcopy(full["target_span"]),
-            suggestion_span=copy.deepcopy(suggestion_span),
+            result=result,
         ))
     return issues
 

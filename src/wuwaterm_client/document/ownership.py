@@ -1,64 +1,74 @@
-"""Qt's immutable snapshot reference. The native module owns the bilingual model.
-
-Editor offsets are Unicode scalar indices. The editor already has both strings,
-so only transaction deltas cross the native boundary. Undo retains a snapshot,
-never a diff guessed from the restored text. Request tokens stay in this process.
+"""One native manuscript session per open document. Revisions retain scalar texts
+and metadata. A session may only be queried at its current step.
 """
 from __future__ import annotations
 
 import json
-import weakref
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Any, NamedTuple
 from uuid import uuid4
 
 from wuwaterm.native_kernel import require_native_module
 
-_kernel = require_native_module().manuscript
+from ..document_edits import HISTORY_LIMIT
+
+ManuscriptSession = require_native_module().ManuscriptSession
 
 
-def _call(snapshot, **args):
-    handle, reply = _kernel(json.dumps(args, ensure_ascii=False, allow_nan=False), snapshot)
-    info, value = json.loads(reply)
-    return handle, info, value
+def _json(**args):
+    return json.dumps(args, ensure_ascii=False, allow_nan=False)
 
 
-def review_positions(edits, ranges):
-    """Follow scalar ranges through one transaction. A touched range is stale."""
-    return _call(None, op="review_positions", edits=edits, ranges=ranges)[2] if ranges else []
-
-
-def review_map(records, cores, progress, saved):
-    """Source ranges already follow the Qt transactions. Only a file can need fingerprint recovery."""
-    return _call(
-        None, op="review_map",
-        old=[(r["source_start"], r["source_end"]) for r in records],
-        new=[source for source, _ in cores],
-        saved=saved, current=progress["current"], completed=progress["completed"],
-    )[2]
+def splice_texts(source, target, splices):
+    texts = {"source": source, "target": target}
+    for side, a, b, text in splices:
+        old = texts[side]
+        texts[side] = old[:a] + text + old[b:]
+    return texts["source"], texts["target"]
 
 
 @dataclass(frozen=True, eq=False)
 class Document:
     source: str
     target: str
-    snapshot: Any
-    info: dict
+    session: Any
+    step: dict
     request: Any = None
-    # Dispatching a request changes only its ticket, never what is saved.
     revision: object = field(default_factory=object)
     restored_protection: bool = False
+    depth: int = 0
+    retained: dict[int, tuple[int, object]] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self):
+        self.retained[self.depth] = (self.step_id, self.revision)
+
+    @property
+    def step_id(self):
+        return self.step["step_id"]
+
+    @property
+    def native(self):
+        if self.session.step_id != self.step_id or self.retained.get(self.depth) != (self.step_id, self.revision):
+            raise ValueError("obsolete manuscript revision")
+        return self.session
+
+    @cached_property
+    def info(self):
+        return self.native.info()
 
     @property
     def inferred(self):
         return self.info["inferred"]
 
     @classmethod
-    def open(cls, source, target, **fields):
-        handle, info, _ = _call(None, op="open", key=uuid4().hex, source=source, target=target, **fields)
-        return cls(source, target, handle, info)
+    def open(cls, source, target, *, key=None, **fields):
+        key = key or uuid4().hex
+        if fields:
+            session = ManuscriptSession.open_json(_json(op="open", key=key, source=source, target=target, **fields))
+        else:
+            session = ManuscriptSession(key, source, target)
+        return cls(source, target, session, {"step_id": session.step_id})
 
     @classmethod
     def reopen(cls, source, target, alignments=None, confirmed=()):
@@ -68,52 +78,36 @@ class Document:
     def seed(cls, source, target="", units=()):
         return cls.open(source, target, units=units)
 
-    def checkpoint(self) -> Callable[[Document], Document]:
-        """Keep the ropes in history. A live operation may still hold this exact view."""
-        held = weakref.ref(self)
-        snapshot, info, request, revision = self.snapshot, self.info, self.request, self.revision
-        restored_protection = self.restored_protection
-
-        def restore(current: Document) -> Document:
-            if (live := held()) is not None:
-                return live
-            source, target = snapshot.changed_texts(current.snapshot)
-            return Document(
-                current.source if source is None else source,
-                current.target if target is None else target,
-                snapshot, info, request, revision, restored_protection,
-            )
-
-        return restore
+    def fork(self):
+        """Isolate a speculative replacement from the visible document."""
+        other = ManuscriptSession.from_v8_state(self.info["id"], self.source, self.target,
+                                                 self.native.save_state_json(True))
+        return replace(self, session=other, step={"step_id": other.step_id}, depth=0, retained={}, request=None)
 
     def query(self, op, **fields):
-        return _call(self.snapshot, op=op, **fields)[2]
+        return json.loads(self.native.request_json(_json(op=op, **fields)))
 
-    def change(self, op, *, texts=None, token=None, **fields):
-        handle, info, _ = _call(self.snapshot, op=op, **fields)
-        source, target = texts or (self.source, self.target)
-        detached = self.restored_protection
-        if op == "restore_protection":
-            # The native layout distinguishes loose text and unaccepted
-            # proposals from actual links. Only the former need legacy data.
-            detached = not self.info["linked"] or any(
-                row["kind"] in ("loose", "proposal") for row in self.query("layout")[1]
-            )
-        return Document(source, target, handle, info, self.request if token is None else token,
-                        self.revision if op == "mark" else object(), detached)
+    def advanced(self, step, texts=None):
+        splices = step["splices"]
+        if splices and isinstance(splices[0], dict):
+            step["splices"] = [(r["side"], r["start"], r["end"], r["text"]) for r in splices]
+        if texts is None:
+            texts = splice_texts(self.source, self.target, step["splices"])
+        depth = self.depth + (step["step_id"] != self.step_id)
+        if depth != self.depth:
+            # Discard the previous branch on a new edit. Undo never restores evicted positions.
+            for index in range(depth + 1, max(self.retained) + 1):
+                del self.retained[index]
+            self.retained.pop(depth - HISTORY_LIMIT - 1, None)
+        return Document(*texts, self.session, step, self.request, restored_protection=self.restored_protection,
+                        depth=depth, retained=self.retained)
 
-    def reuse(self, matches) -> tuple[Document, list[tuple[str, int, int, int]]]:
-        """Apply the kernel's ascending original target edits in a single pass."""
-        handle, info, changes = _call(self.snapshot, op="reuse", matches=matches)
-        chunks, edits = [], []
-        cursor = 0
-        for start, end, inserted in changes:
-            chunks.extend((self.target[cursor:start], inserted))
-            edits.append(("target", start, end, len(inserted)))
-            cursor = end
-        chunks.append(self.target[cursor:])
-        edits.reverse()
-        return Document(self.source, "".join(chunks), handle, info, restored_protection=self.restored_protection), edits
+    def change(self, op, *, texts=None, **fields):
+        return self.advanced(self.query(op, **fields), texts)
+
+    def reuse(self, matches):
+        changed = self.change("reuse", matches=matches)
+        return changed, [(side, a, b, len(text)) for side, a, b, text in changed.step["splices"]]
 
     @cached_property
     def planned(self):
@@ -121,7 +115,8 @@ class Document:
 
     @property
     def delivery_check(self):
-        return self.info.get("unchanged") or self.info.get("repeated")
+        hints = self.native.delivery_check()
+        return hints.get("unchanged") or hints.get("repeated")
 
     @property
     def resumable(self) -> bool:
@@ -132,24 +127,29 @@ class Document:
         return bool(self.target and self.info["pending"] and not self.resumable)
 
     def protection(self, *, listed=False):
-        """Compatibility field for v6 files. New decisions live on the units."""
         return self.query("protection", listed=listed)
 
     def restore(self, entries, version=None):
-        return self.change("restore_protection", entries=entries, version=version) if entries else self
+        if not entries:
+            return self
+        detached = not self.info["linked"] or any(
+            row["kind"] in ("loose", "proposal") for row in self.query("layout")[1])
+        return replace(self.change("restore_protection", entries=entries, version=version),
+                       restored_protection=detached)
 
 
-def edit(doc, side, start=None, end=None, text=None, *, texts=None):
-    edits = [dict(side=side, start=start, end=end, text=text)] if isinstance(side, str) else side
-    if not edits:
+def edit(doc, side, start=None, end=None, text=None, *, texts=None, coalesce=False):
+    if isinstance(side, str):
+        step = doc.native.edit_text(side, start, end, text, coalesce)
+        edits = [(side, start, end, text)]
+    elif not side:
         return doc
-    if texts is None:
-        handle, info, _ = _call(doc.snapshot, op="edit", edits=edits)
-        changed = {item["side"] for item in edits}
-        source = _call(handle, op="text", side="source")[2] if "source" in changed else doc.source
-        target = _call(handle, op="text", side="target")[2] if "target" in changed else doc.target
-        return Document(source, target, handle, info, doc.request, restored_protection=doc.restored_protection)
-    return doc.change("edit", texts=texts, edits=edits)
+    else:
+        edits = [(r["side"], r["start"], r["end"], r["text"]) for r in side]
+        if any(r.get(k) for r in side for k in ("hand", "transfer", "pasted", "inferred")):
+            return doc.change("edit", edits=side, texts=texts or splice_texts(doc.source, doc.target, edits))
+        step = doc.native.edit_batch(edits)
+    return doc.advanced(step, texts or splice_texts(doc.source, doc.target, edits))
 
 
 class Slot(NamedTuple):
@@ -189,7 +189,7 @@ class Plan(NamedTuple):
 
 
 def _plan(doc, split=False):
-    p = doc.query("plan", split=split)
+    p = json.loads(doc.native.plan_json(split))
     return Plan([Slot(r["start"], r["end"], r["at"], tuple(r["replace"]) if r.get("replace") else None)
                  for r in p["pending"]],
                 [Notice(**n) for n in p["notices"]], p["done"],
@@ -217,7 +217,8 @@ def realign(doc, alignments, *, action="align"):
 def mark(doc, request, ranges=None, *, over=None):
     if request is None:
         raise ValueError("missing request identity")
-    return doc.change("mark", token=request, ranges=ranges, over=over)
+    doc.query("mark", ranges=ranges, over=over)
+    return replace(doc, request=request)
 
 
 def asked(doc, request):
@@ -236,12 +237,12 @@ class Landing(NamedTuple):
 def land_over(doc, request, sent, start, end, text, refs=(), *, human=False):
     if request is None or doc.request != request or not 0 <= start < end <= len(sent):
         return None
-    handle, info, reply = _call(doc.snapshot, op="land", range=[start, end],
-                                sent=sent[start:end], text=text, refs=refs, human=human)
-    if reply is None:
+    result = json.loads(doc.native.land_json(_json(op="land", range=[start, end],
+                                                  sent=sent[start:end], text=text, refs=refs, human=human)))
+    if result is None:
         return None
+    reply = result["landing"]
     x = reply["at"]
     over = tuple(reply["over"]) if reply["over"] else None
-    target = doc.target[:x] + reply["written"] + doc.target[over[1] if over else x:]
-    updated = Document(doc.source, target, handle, info, request, restored_protection=doc.restored_protection)
+    updated = doc.advanced(result["step"])
     return Landing(updated, tuple(reply["source"]), x, over, reply["prefix"], reply["suffix"])

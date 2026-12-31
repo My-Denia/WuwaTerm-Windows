@@ -103,7 +103,7 @@ class ScrollSync(QObject):
             if top is None:
                 return
             doc = self._document()
-            bounds = doc.query("reading", side=origin.side, at=top) if doc.info["linked"] else None
+            bounds = doc.native.reading(origin.side, top) if doc.info["linked"] else None
             position = map_offset(origin, follower, top, bounds)
             if position is None:
                 self._by_ratio(origin, follower)

@@ -606,37 +606,35 @@ def test_promote_to_personal_termbase_prefills_from_term_finding_semantic_and_ed
         source_core=(0, len(source)),
         target_core=(0, len(target)),
         report={"status": "complete", "review_version": "semantic-review-v1"},
-        issues=[
-            sessions.LiveIssue(
-                issue={
-                    "id": "sem-1",
-                    "fingerprint": "1" * 32,
-                    "category": "term_sense",
-                    "confidence": "high",
-                    "source_span": {"start": 5, "end": 6, "text": "椿"},
-                    "target_span": {"start": 28, "end": 35, "text": "Camelia"},
-                    "source_excerpt": "椿",
-                    "target_excerpt": "Camelia",
-                    "rationale": "r",
-                    "suggestion": {
-                        "target_span": {"start": 28, "end": 35, "text": "Camelia"},
-                        "replacement": "Camellya",
-                        "term_effect": "none",
-                    },
-                    "suggestion_withheld": None,
-                    "alternatives": [],
-                    "segment_index": 0,
-                },
-                segment_index=0,
-                source_revision=sessions.revision(source),
-                target_revision=sessions.revision(target),
-                term_basis={"dictionary_revision": "e" * 64, "matcher_revision": "c" * 64},
-                source_span={"start": 5, "end": 6, "text": "椿"},
-                target_span={"start": 28, "end": 35, "text": "Camelia"},
-                suggestion_span={"start": 28, "end": 35, "text": "Camelia"},
-            )
-        ],
     )
+    result.issues = [
+        sessions.LiveIssue(
+            issue={
+                "id": "sem-1",
+                "fingerprint": "1" * 32,
+                "category": "term_sense",
+                "confidence": "high",
+                "source_span": {"start": 5, "end": 6, "text": "椿"},
+                "target_span": {"start": 28, "end": 35, "text": "Camelia"},
+                "source_excerpt": "椿",
+                "target_excerpt": "Camelia",
+                "rationale": "r",
+                "suggestion": {
+                    "target_span": {"start": 28, "end": 35, "text": "Camelia"},
+                    "replacement": "Camellya",
+                    "term_effect": "none",
+                },
+                "suggestion_withheld": None,
+                "alternatives": [],
+                "segment_index": 0,
+            },
+            segment_index=0,
+            source_revision=sessions.revision(source),
+            target_revision=sessions.revision(target),
+            term_basis={"dictionary_revision": "e" * 64, "matcher_revision": "c" * 64},
+            result=result,
+        )
+    ]
     view._session.add(result)
     view._refresh_semantic()
     view._show_track(TRACK_SEMANTIC)

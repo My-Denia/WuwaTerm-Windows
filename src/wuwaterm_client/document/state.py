@@ -1,11 +1,13 @@
 """Portable manuscript snapshots. Only the shared kernel reads historical layouts."""
+import json
+
 from .ownership import Document
 
 VERSION = 3
 
 
 def encode(doc: Document, *, draft: bool = True) -> dict:
-    return doc.query("save", draft=draft)
+    return json.loads(doc.native.save_state_json(draft))
 
 
 def file_fields(doc: Document, *, draft: bool) -> dict:
@@ -16,10 +18,10 @@ def file_fields(doc: Document, *, draft: bool) -> dict:
             "paragraph_protection": doc.protection(listed=True) if doc.restored_protection else []}
 
 
-def decode(state, source: str, target: str, entries=None) -> Document | None:
+def decode(state, source: str, target: str, entries=None, *, key=None) -> Document | None:
     if not isinstance(state, dict):
         return None
     try:
-        return Document.open(source, target, state=state).restore(entries, state.get("version"))
+        return Document.open(source, target, state=state, key=key).restore(entries, state.get("version"))
     except (ValueError, TypeError, OverflowError, RecursionError):
         return None

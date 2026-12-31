@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 from wuwaterm.native_kernel import require_native_module
 
-KERNEL_SOURCE_COMMIT = "fefc235825b083200500de0dc1284350fc363f54"
+KERNEL_SOURCE_COMMIT = "3ef575317f879a626f70f11080cb98d4825430bb"
 EXPECTED_KERNEL_VERSION = "0.4.0"
 
 SEGMENTATION_VERSION = "segmentation-v1"
@@ -106,7 +106,7 @@ def verify_native_kernel(expected_commit: str = KERNEL_SOURCE_COMMIT) -> str:
             f"_wuwaterm_text_kernel KERNEL_VERSION mismatch: expected {EXPECTED_KERNEL_VERSION!r}, got {version!r}"
         )
     for fn_name in (
-        "manuscript",
+        "ManuscriptSession",
         "tm_dispatch",
         "formats_parse_v1",
         "formats_export_v1",

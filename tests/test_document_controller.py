@@ -308,6 +308,9 @@ class StubHost:
     def selected_segment(self):
         return self.segment
 
+    def can_display_target(self, text):
+        return not self.refuse_write
+
     def apply_target_edits(self, document, edits, *, join=None) -> bool:
         if self.refuse_write:
             return False
@@ -462,7 +465,7 @@ async def long_run(client: FakeClient, payload: dict) -> tuple[dc.DocumentRunCon
 
 
 @pytest.mark.parametrize("side", ["source", "target"])
-def test_manual_split_does_not_cache_oversized_cores(side: str) -> None:
+def test_manual_split_uses_native_hashes_for_oversized_cores(side: str) -> None:
     payload = dict(empty_workfile(), source="甲" * SEGMENT_LIMIT, target="a" * SEGMENT_LIMIT)
     payload[side] += "x" * 300
     controller, _, _ = make(payload=payload)
@@ -471,8 +474,6 @@ def test_manual_split_does_not_cache_oversized_cores(side: str) -> None:
     record, = edits.records(None)
     assert record["source_hash"] == sr.content_hash(payload["source"])
     assert record["target_hash"] == sr.content_hash(payload["target"])
-    edits.core_hash(payload[side] + "y")
-    assert edits._cached_core_hash.cache_info().currsize == 1  # Only the side at the limit.
 
 
 def test_a_long_manuscript_probes_the_basis_then_reviews_every_segment() -> None:
@@ -1140,6 +1141,8 @@ def test_repairing_the_same_text_revokes_only_the_obsolete_check_and_undo_restor
         edits, review = controller.edits, controller.reviews
         issue = only_issue(controller)
         assert edits.record_alignment(edits.ownership, "confirm")
+        assert not review.can_accept(issue)
+        controller.undo()
         assert review.can_accept(issue)
         for action in ("release", "omit", "pending", "align"):
             assert edits.record_alignment(edits.ownership, action, (7, 12), (0, 2))
@@ -1754,7 +1757,7 @@ def test_headless_controller_tm_provenance_tracks_latest_live_review_across_mode
         client.term = lambda _call: copy.deepcopy(report_b)
         controller.reviews.semantic_generation += 1
         assert await controller.reviews.check_term(
-            0, controller.reviews.semantic_generation, controller.edits.review_locations()) is None
+            0, controller.reviews.semantic_generation, controller.edits.dispatch_keys()) is None
         assert controller.provenance.tm_provenance() == (rev_b, None)
 
         # 3. Document-mode review again with rev_a overrides rev_b.
@@ -2803,3 +2806,116 @@ def test_many_short_confirmed_pairs_survive_request_limits_and_checking_twice() 
         assert len(calls) == 2
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("count", [50, 55])
+def test_stream_outlives_native_undo_window_and_keeps_earlier_commands(count):
+    from wuwaterm_client.document.ownership import mark
+
+    controller, _, _ = make(payload=document_draft("A", ""))
+    edits = controller.edits
+    source = "\n".join(["甲"] * count)
+    edits.edit_text("source", source, edit=(0, 1, len(source)))
+    edits.ownership = mark(edits.ownership, 7)
+    run = translation_runner.Translation(1, source, "en", "", mark=7, revision=edits.document_revision)
+    for i in range(count):
+        run.target, *_ = controller.translator._write_segment(run, 2 * i, 2 * i + 1, "A", [])
+        run.revision = edits.document_revision
+        run.undo_serial = edits.history.top_serial()
+    assert len(edits.history.undo) == 2
+    assert run.target == "\n".join(["A"] * count)
+    for command, expected in [(controller.undo, (source, "")), (controller.undo, ("A", "")),
+                              (controller.redo, (source, "")), (controller.redo, (source, run.target))]:
+        assert command()
+        doc = edits.ownership
+        assert (doc.source, doc.target) == expected
+        assert doc.query("text", side="target") == doc.target
+    edits.edit_text("target", run.target + "!", edit=(len(run.target), len(run.target), 1))
+    assert controller.undo() and edits.ownership.target == run.target
+    assert controller.undo() and not edits.ownership.target
+
+
+def test_long_manuscript_end_of_unit_edit_refreshes_only_its_merged_window(monkeypatch):
+    from wuwaterm_client.document import ownership
+
+    calls = []
+
+    class CountedSession:
+        def __init__(self, session):
+            self.session = session
+
+        def __getattr__(self, name):
+            return getattr(self.session, name)
+
+        def review_slice(self, start, end):
+            if start != end:
+                calls.append(("slice", start, end))
+            return self.session.review_slice(start, end)
+
+        def review_hashes(self, start, end):
+            calls.append(("hash", start, end))
+            return self.session.review_hashes(start, end)
+
+    from dataclasses import replace
+    source = "\n".join(["甲" * 40] * 3200)
+    controller, _, _ = make(payload=document_draft(source, source.replace("甲", "a")))
+    store = controller.edits
+    store.ownership = replace(store.ownership, session=CountedSession(store.ownership.native))
+    store.records(None)
+    calls.clear()
+    at = 41 * 50 + 40
+    with monkeypatch.context() as guard:
+        guard.setattr(ownership, "_json", lambda **kw: pytest.fail("JSON on typing path"))
+        store.edit_text("source", source[:at] + "字" + source[at:], edit=(at, at, 1))
+        assert store.current_pairs()[1].source.core_end == 41 * 86
+    assert store.ownership.step["delta"]["changed_units"] == [50]
+    assert store.ownership.step["review"]["changed_windows"] == [1]
+    assert calls == [("slice", 1, 2), ("hash", 1, 2)]
+    records = store.records(None)
+    assert records[1]["source_end"] == 41 * 86
+    assert records[2]["source_start"] == 41 * 86 + 1
+    assert calls[2:] == [("slice", 0, len(records))]
+
+
+def test_first_landing_over_whitespace_keeps_all_49_earlier_edits():
+    from wuwaterm_client.document.ownership import mark
+
+    controller, _, _ = make(payload=document_draft("甲", " "))
+    store = controller.edits
+    for i in range(49):
+        store.edit_text("source", "甲" * (i + 2), edit=(i + 1, i + 1, 1), pasted=True)
+    store.ownership = mark(store.ownership, 7)
+    run = translation_runner.Translation(1, "甲" * 50, "en", " ", mark=7, revision=store.document_revision)
+    assert controller.translator._write_segment(run, 0, 50, "A", [])[0] == "A"
+    for n in range(50, 0, -1):
+        assert controller.undo()
+        assert (store.ownership.source, store.ownership.target) == ("甲" * n, " ")
+    for _ in range(50):
+        assert controller.redo()
+    assert store.ownership.target == "A"
+
+
+def test_preview_of_blank_target_does_not_consume_redo():
+    from wuwaterm_client.document.ownership import mark
+
+    controller, _, _ = make(payload=document_draft("甲", " "))
+    store = controller.edits
+    store.ownership = mark(store.ownership, 1)
+    store.edit_text("target", "手写")
+    assert controller.undo()
+    run = translation_runner.Translation(1, "甲", "en", " ", mark=1)
+    assert controller.translator._draft_spot(run, {"start": 0}, 0, 1, "A") == (0, 1, "", "")
+    assert controller.redo()
+    assert store.ownership.query("text", side="target") == "手写"
+
+
+def test_append_to_reviewed_core_invalidates_that_result_and_undo_restores_it():
+    controller, _, _ = make(payload=document_draft("甲", "A"))
+    edits = controller.edits
+    pair, = edits.current_pairs()
+    result = sessions.SegmentResult("甲", "A", (0, 1), (0, 1), None)
+    controller.session.add(result)
+    end = pair.target.core_end
+    edits.edit_text("target", "AB", edit=(end, end, 1))
+    assert result.invalid
+    assert controller.undo() and not result.invalid
