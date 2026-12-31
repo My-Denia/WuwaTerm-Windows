@@ -891,7 +891,7 @@ class TermsView(QWidget):
             if candidates
             else (_LOCALIZED_COLUMNS if localized else _COLUMNS)
         )
-        if clear_rows or not self._results_model.matches:
+        if clear_rows or (not self._results_model.matches and self._results_model.localized_result is None):
             self._results_model.set_result(None, empty_columns=columns)
         self.query_edit.setPlaceholderText(
             (
