@@ -930,6 +930,29 @@ def test_loading_state_is_not_a_miss_or_pending_entry(qapp) -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("candidates", [False, True])
+def test_empty_lookup_actions_survive_capability_refresh(qapp, candidates) -> None:
+    caps = frozenset({CAPABILITY_LOCALIZED_TERMS})
+    if candidates:
+        caps |= {CAPABILITY_LOCALIZED_TERMS_CANDIDATES}
+    body = _candidate_body if candidates else _body
+    view, _ = _view(lambda request: httpx.Response(200, json=body("新词", "zh", [])))
+    view.set_capabilities(caps)
+    _select_mode(view, "zh")
+    view.query_edit.setText("新词")
+    _run_search(view)
+    assert view.table.model().rowCount() == 0
+
+    view.set_capabilities(caps)
+    requested = []
+    view.personal_term_requested.connect(lambda text, direction: requested.append((text, direction)))
+    assert not view.review_later_button.isHidden() and not view.add_personal_term_button.isHidden()
+    view.review_later_button.click()
+    view.add_personal_term_button.click()
+    assert view.pending_items == (("zh", "新词"),)
+    assert requested == [("新词", "en")]
+
+
 def test_pending_review_dedupes_requeries_copies_and_removes(qapp) -> None:
     def reply(request: httpx.Request) -> httpx.Response:
         lang = request.url.params.get("source_lang", "zh")

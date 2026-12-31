@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -260,19 +261,16 @@ def test_one_edit_renders_the_layer_two_rows_once(qapp) -> None:
         # refreshes the issue rows itself.
         assert view._controller.reviews.structure.results and view._session.issues()
         assert [i.issue["confidence"] for i in visible_issues(view)] == ["medium"]
-        refreshed: list[int] = []
-        rebuild = view._refresh_semantic
-
-        def counting() -> None:
-            refreshed.append(1)
-            rebuild()
-
-        view._refresh_semantic = counting
         cursor = view.target_edit.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         view.target_edit.setTextCursor(cursor)
-        view.target_edit.insertPlainText("!")
-        assert len(refreshed) == 1, "one committed edit renders the Layer 2 rows once"
+        with (
+            patch.object(view, "_refresh_semantic", wraps=view._refresh_semantic) as refresh,
+            patch.object(view, "_render_semantic_progress", wraps=view._render_semantic_progress) as progress,
+        ):
+            view.target_edit.insertPlainText("!")
+        refresh.assert_called_once()
+        progress.assert_called_once()
         # The one pass is the one that shows what the edit left: rebuilding
         # again changes nothing and no rows are left waiting for a redraw.
         rows = list(visible_issues(view))

@@ -11,7 +11,7 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QPushButton, QSpinBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QComboBox, QFrame, QLabel, QPushButton, QSpinBox  # noqa: E402
 
 from wuwaterm_client import consistency_lqa as clqa  # noqa: E402
 from wuwaterm_client import strings  # noqa: E402
@@ -156,16 +156,17 @@ def test_consistency_card_reuses_detail_widgets_when_unchanged_and_isolates_same
         view._replace_document(payload, None, _paired(payload))
 
         card = view.consistency_card
-        picker_before = card.term_picker
-        card_before = card.issue_card
+        picker_before = card.issues_host.findChild(QComboBox)
+        card_before = card.issues_host.findChild(QFrame, "consistencyItem")
+        assert picker_before is not None and card_before is not None
         buttons_before = list(card.issues_host.findChildren(QPushButton))
         labels_before = list(card.issues_host.findChildren(QLabel))
 
         # Repeated identical notifications must reuse picker, detail card, labels, and buttons.
         for _ in range(3):
             view._refresh_consistency_lqa()
-        assert card.term_picker is picker_before
-        assert card.issue_card is card_before
+        assert card.issues_host.findChild(QComboBox) is picker_before
+        assert card.issues_host.findChild(QFrame, "consistencyItem") is card_before
         assert list(card.issues_host.findChildren(QPushButton)) == buttons_before
         assert list(card.issues_host.findChildren(QLabel)) == labels_before
 
@@ -182,7 +183,7 @@ def test_consistency_card_reuses_detail_widgets_when_unchanged_and_isolates_same
         assert list(card.issues_host.findChildren(QPushButton)) == buttons_before
         unify_btns = [
             b for b in buttons_before
-            if b.objectName() == "secondaryButton" and b is not card._retry_collision_button
+            if b.objectName() == "secondaryButton" and b.text() != strings.MANUSCRIPT_CONSISTENCY_RETRY_COLLISION
         ]
         assert len(unify_btns) >= 4  # 3 variants + 1 personal glossary entry under same spelling
         assert all(not b.isEnabled() for b in unify_btns)
