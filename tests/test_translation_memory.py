@@ -3,8 +3,8 @@
 The store is a real SQLite file, so these tests reopen it, read it with the
 ``sqlite3`` module directly, and check the guarantees the module states: only
 confirmed origins enter, distinct candidates coexist, ranking names the right
-kind, a changed number or revision is never certified, and an exported file is
-either accepted whole or refused whole.
+kind, a changed number or revision is never certified, and legacy controls are reported without
+weakening validation of the rest of the file.
 
 Exercises the pinned native extension and SQLite without Qt or HTTP.
 """
@@ -608,22 +608,99 @@ def test_json_round_trip_is_canonical_and_reimportable(tmp_path):
                next_source="另一段", terms_db_revision="r14", game_version="3.0", note="确认")
     imported = source.add("另一段", "another segment", "en", prev_source="攻击力提高 20%，持续 10 秒")
     assert imported.prev_source_hash == tm.source_hash("攻击力提高 20%，持续 10 秒")
-    data = source.export_tm_json()
+    data = source.export_tm_json().data
     parsed = tm.parse_tm_json_bytes(data)
     assert len(parsed) == 2
     assert all(entry.origin == "human_confirmed" for entry in parsed)
 
     target = tm.TranslationMemory(tmp_path / "b.sqlite3", clock=lambda: STAMP)
-    assert target.import_tm_json_bytes(data) == 2
-    assert target.export_tm_json() == data
+    assert target.import_tm_json_bytes(data) == tm.TmTransfer(2)
+    assert target.export_tm_json().data == data
     (match,) = target.lookup_segment("攻击力提高 20%，持续 10 秒", "en", next_source="另一段")
     assert match.match_kind == "context_exact" and match.entry.note == "确认"
+
+
+def test_round_trip_keeps_the_first_context_match_on_a_same_second_tie(store, tmp_path):
+    for target in ("Z", "A"):
+        store.add("原文", target, "en", prev_source="前文", terms_db_revision="r")
+
+    def preferred(memory):
+        hit = memory.lookup_segment("原文", "en", prev_source="前文", current_terms_db_revision="r", limit=1)[0]
+        assert hit.match_kind == tm.TM_MATCH_CONTEXT_EXACT and not hit.needs_recheck
+        return hit.entry.target_text
+
+    assert preferred(store) == "Z"
+    restored = tm.TranslationMemory(tmp_path / "restored.sqlite3")
+    restored.import_tm_json_bytes(store.export_tm_json().data)
+    assert preferred(restored) == "Z"
+
+
+def test_legacy_controls_are_reported_without_changing_the_store_or_backup(store, tmp_path):
+    good = _entry(source_text="valid\t\r\n", target_text=r"literal \u0001")
+    bad_source = _entry(1, source_text="old\x01source")
+    bad_target = _entry(2, target_text="old\x02target")
+    data = _bytes(_file([good, bad_source, bad_target]))
+    _refuses(data, "tm_invalid_content")
+    for item in (good, bad_source, bad_target):
+        store.add(item["source_text"].replace("\x01", ""), item["target_text"].replace("\x02", ""), "en")
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE tm_entries SET source_text = ? WHERE id = 2", (bad_source["source_text"],))
+        db.execute("UPDATE tm_entries SET target_text = ? WHERE id = 3", (bad_target["target_text"],))
+    original = store.entries()
+    path = tmp_path / "backup.json"
+    result = tm.export_tm_file(store, path)
+    assert store.entries() == original
+    assert tm.parse_tm_json_bytes(path.read_bytes()) == [tm.TmJsonEntry(**good)]
+    assert result.count == 1
+    assert [(s.number, s.preview) for s in result.skipped] == [(2, "old␁source"), (3, "source 2")]
+
+    restored = tm.TranslationMemory(tmp_path / "restored.sqlite3")
+    assert restored.import_tm_json_bytes(data) == result
+    assert tm.parse_tm_json_bytes(restored.export_tm_json().data) == [tm.TmJsonEntry(**good)]
+    with pytest.raises(tm.TmError, match="tm_invalid_content"):
+        restored.add("new", "bad\x02target", "en")
+
+
+def test_legacy_control_checks_keep_literal_symbols_and_escaped_backslashes_distinct(store):
+    texts = ["old␁", "oldĀ", r"old\u0001", "old\x01", "old\b", "old\f", "old\x1f"]
+    data = json.dumps(_file([_entry(source_text=text) for text in texts])).encode()
+    result = store.import_tm_json_bytes(data)
+    assert [item.number for item in result.skipped] == [4, 5, 6, 7]
+    assert [e.source_text for e in tm.parse_tm_json_bytes(store.export_tm_json().data)] == texts[:3]
+
+
+def test_legacy_controls_do_not_hide_other_errors_or_allow_partial_replacement(store, monkeypatch):
+    saved = store.add("keep", "kept", "en")
+    old = _entry(1, source_text="old\x01")
+    mixed = _bytes(_file([_entry(), old]))
+    for invalid in (
+        mixed[:-1],
+        mixed.replace(b'"note":', b'"n\\u006fte": "", "note":'),
+        mixed.replace(b'"schema_version": 1', b'"schema_version": 2'),
+        mixed.replace(b'"entries":', b'"extra": 1, "entries":'),
+        _bytes(_file([_entry(), old, old])),
+        _bytes(_file([_entry(), old | {"created_at": "yesterday"}])),
+        _bytes(_file([_entry(), old | {"note": "x" * 161}])),
+        _bytes(_file([_entry(), old | {"origin": "machine_translated"}])),
+        _bytes(_file([_entry(), old | {"target_text": "bad\x00"}])),
+        _bytes(_file([_entry(), old | {"target_text": "bad\x7f"}])),
+        _bytes(_file([_entry(), old, _entry(2, direction="fr")])),
+    ):
+        with pytest.raises(tm.TmError):
+            store.import_tm_json_bytes(invalid)
+    with pytest.raises(tm.TmError):
+        store.import_tm_json_bytes(mixed, replace=True)
+    monkeypatch.setattr(tm, "MAX_TM_BYTES", len(mixed))
+    for oversized in (mixed, mixed + b" "):  # canonical size and raw size
+        with pytest.raises(tm.TmError, match="tm_too_large"):
+            store.import_tm_json_bytes(oversized)
+    assert store.entries() == [saved]
 
 
 def test_the_exported_keys_and_order_are_the_format(tmp_path):
     store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
     store.add("a", "b", "en")
-    payload = json.loads(store.export_tm_json())
+    payload = json.loads(store.export_tm_json().data)
     assert list(payload) == ["format", "schema_version", "exported_at", "entries"]
     assert list(payload["entries"][0]) == [
         "direction", "source_text", "target_text", "prev_source_hash", "next_source_hash",
@@ -638,7 +715,7 @@ def test_writes_preserve_a_complete_portable_memory(store, monkeypatch):
     stored = store.add("source 0", "target 0", "en", terms_db_revision="B")
     assert (stored.terms_db_revision, stored.game_version, stored.use_count) == ("B", None, 2_147_483_647)
     store.import_tm_json_bytes(_bytes(_file([entry])))
-    before = store.export_tm_json()
+    before = store.export_tm_json().data
     (saved,) = tm.parse_tm_json_bytes(before)
     assert (saved.terms_db_revision, saved.game_version) == ("B", None)
 
@@ -655,7 +732,7 @@ def test_writes_preserve_a_complete_portable_memory(store, monkeypatch):
     for replace in (False, True):
         with pytest.raises(tm.TmError, match="tm_too_large"):
             store.import_tm_json_bytes(_bytes(_file([_entry(1, note="中" * 8)])), replace=replace)
-    assert store.export_tm_json() == before
+    assert store.export_tm_json().data == before
 
     # A legacy oversized database stays readable and can be reduced explicitly.
     monkeypatch.setattr(tm, "MAX_TM_BYTES", len(before) - 1)
@@ -663,13 +740,13 @@ def test_writes_preserve_a_complete_portable_memory(store, monkeypatch):
         store.export_tm_json()
     assert store.entries() == [stored]
     store.remove(stored.id)
-    assert tm.parse_tm_json_bytes(store.export_tm_json()) == []
+    assert tm.parse_tm_json_bytes(store.export_tm_json().data) == []
 
 
 def test_a_second_import_merges_without_doubling_or_losing_provenance(tmp_path):
     source = tm.TranslationMemory(tmp_path / "a.sqlite3", clock=lambda: STAMP)
     source.add("主C", "main DPS", "en", terms_db_revision="r14", note="人工")
-    data = source.export_tm_json()
+    data = source.export_tm_json().data
 
     target = tm.TranslationMemory(tmp_path / "b.sqlite3", clock=lambda: STAMP)
     target.add("主C", "main DPS", "en", origin="imported_confirmed", game_version="3.0")
@@ -683,7 +760,7 @@ def test_a_second_import_merges_without_doubling_or_losing_provenance(tmp_path):
     assert entry.terms_db_revision == "r14" and entry.game_version is None
     assert entry.note == "人工"
 
-    exported = json.loads(target.export_tm_json())
+    exported = json.loads(target.export_tm_json().data)
     assert exported["entries"][0]["origin"] == "human_confirmed"
     assert exported["entries"][0]["use_count"] == 1
 
@@ -692,12 +769,12 @@ def test_importing_the_same_file_into_a_replaced_memory_is_stable(tmp_path):
     source = tm.TranslationMemory(tmp_path / "a.sqlite3", clock=lambda: STAMP)
     for index in range(3):
         source.add(f"source {index}", f"target {index}", "en")
-    data = source.export_tm_json()
+    data = source.export_tm_json().data
     target = tm.TranslationMemory(tmp_path / "b.sqlite3", clock=lambda: STAMP)
-    assert target.import_tm_json_bytes(data, replace=True) == 3
-    first = target.export_tm_json()
+    assert target.import_tm_json_bytes(data, replace=True) == tm.TmTransfer(3)
+    first = target.export_tm_json().data
     target.import_tm_json_bytes(data, replace=True)
-    assert target.export_tm_json() == first
+    assert target.export_tm_json().data == first
 
 
 # -- strict JSON refusals ----------------------------------------------------
@@ -760,7 +837,7 @@ def test_the_size_and_entry_limits_are_refused_before_anything_is_read_or_writte
 def test_a_refused_import_changes_nothing(tmp_path):
     store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
     store.add("保留", "kept", "en")
-    before = store.export_tm_json()
+    before = store.export_tm_json().data
     for data, code in (
         (_bytes(_file([_entry(origin="machine_translated")])), "tm_unconfirmed_origin"),
         (b"not json", "tm_not_json"),
@@ -769,7 +846,7 @@ def test_a_refused_import_changes_nothing(tmp_path):
         with pytest.raises(tm.TmError) as caught:
             store.import_tm_json_bytes(data)
         assert caught.value.code == code
-        assert store.export_tm_json() == before
+        assert store.export_tm_json().data == before
 
 
 def test_a_file_over_the_limit_from_disk_is_refused_without_being_loaded_whole(tmp_path):

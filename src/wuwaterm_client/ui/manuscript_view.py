@@ -5168,6 +5168,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         """Install a new, opened, recovered or imported document before projecting any rows."""
         self.documentLeaving.emit()
         self._clear_transient_views()
+        self.status_label.setText("")
         self._document_token += 1
         self._changed_review = None
         if hasattr(self, "consistency_card"):
