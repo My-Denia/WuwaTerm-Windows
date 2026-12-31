@@ -88,6 +88,7 @@ def test_grouped_speaker_jump_does_not_land_on_an_earlier_mention(qapp):
     doc = Document.seed(source, target, [dict(start=0, end=len(source), left=0, right=len(target))])
     view = ManuscriptView(ApiClient(None))
     try:
+        view.set_inspector_visible(True)
         view._replace_document(dict(empty_workfile(), source=source, target=target, direction="en"), None, doc)
         issue, = view._consistency_scan.inconsistencies
         expected = {"Heart": (9, 16), "Hsin": (16, 30)}
@@ -115,6 +116,7 @@ def test_review_chooses_any_name_and_occurrence_without_building_every_card(qapp
     payload = dict(empty_workfile(), source=source, target=target, direction="en")
     view = ManuscriptView(ApiClient(None))
     try:
+        view.set_inspector_visible(True)
         view._replace_document(payload, None, _paired(payload))
         host = view.consistency_card.issues_host
         picker = host.findChild(QComboBox)
@@ -153,6 +155,7 @@ def test_consistency_card_reuses_detail_widgets_when_unchanged_and_isolates_same
         tgt = "Yangyang: Look over here.\n\nYanyang: Follow me.\n\nYanying: Wait."
         payload = empty_workfile()
         payload.update(source=src, target=tgt, direction="en")
+        view.set_inspector_visible(True)
         view._replace_document(payload, None, _paired(payload))
 
         card = view.consistency_card
@@ -236,6 +239,7 @@ def test_review_distinguishes_repeated_speakers_inside_one_translation_unit(qapp
     doc = Document.seed(source, target, [dict(start=0, end=len(source), left=0, right=len(target))])
     view = ManuscriptView(ApiClient(None))
     try:
+        view.set_inspector_visible(True)
         view._replace_document(dict(empty_workfile(), source=source, target=target, direction="en"), None, doc)
         number = view.consistency_card.issues_host.findChild(QSpinBox)
         assert number.maximum() == 2
@@ -256,6 +260,7 @@ def test_manuscript_view_consistency_card_unify_jump_and_single_step_undo(qapp, 
         tgt = "Yangyang: Look over here.\n\nYanyang: Follow me quickly.\n\nYanyang: Wait for me."
         payload = empty_workfile()
         payload.update(source=src, target=tgt, direction="en")
+        view.set_inspector_visible(True)
         view._replace_document(payload, None, _paired(payload))
 
         assert not view.consistency_card.isHidden()
@@ -366,6 +371,7 @@ def test_async_collision_four_state_machine_revision_swap_and_cancel(qapp, tmp_p
             payload = empty_workfile()
             payload.update(source="Skyward: Watch out.", target="苍穹：小心。", direction="zh")
             client.gate = asyncio.Event()
+            view.set_inspector_visible(True)
             view._replace_document(payload, None, _paired(payload))
             task1 = view._official_collision_task
             assert task1 is not None
@@ -634,6 +640,7 @@ def test_stale_button_in_debounce_window_cannot_modify_newly_added_segment(qapp,
         tgt = "Yangyang: Look over here.\n\nYanyang: Follow me."
         payload = empty_workfile()
         payload.update(source=src, target=tgt, direction="en")
+        view.set_inspector_visible(True)
         view._replace_document(payload, None, _paired(payload))
 
         old_btn = next(
@@ -763,7 +770,7 @@ def test_preview_official_collision_blocks_even_official_rendering_and_guides_to
         assert not view.consistency_card.preview_official_guide_button.isHidden()
 
         view.consistency_card.preview_official_guide_button.click()
-        assert view.track_stack.currentIndex() == 0
+        assert view.track_group.checkedId() == 0
         assert view.target_edit.raw_text() == tgt
     finally:
         view.cancel_background_work(clear_recovery_draft=True)

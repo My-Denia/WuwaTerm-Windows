@@ -39,10 +39,13 @@ class _WorkbenchHostAdapter(WorkbenchHost):
                     editor.compositionChanged.disconnect(changed.set)
 
     def refresh_semantic(self, *, update_controls: bool = False) -> None:
+        view = self._view
+        if view.inspector.isHidden() and view._semantic_running() and view._session.results:
+            view._open_inspector(view.inspector_scroll)
         # _update_controls also renders progress, including when the inspector is hidden.
-        self._view._refresh_semantic(refresh_progress=not update_controls)
+        view._refresh_semantic(refresh_progress=not update_controls)
         if update_controls:
-            self._view._update_controls()
+            view._update_controls()
 
     def refresh_segments_if_shown(self, changed_index: int | None = None) -> None:
         if self._view._showing_segments():
@@ -55,13 +58,19 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         self._view._render_semantic_progress()
 
     def show_segment_term_report(self) -> None:
-        if self._view._show_segment_term_report():
-            self._view._update_controls()
-        self._view._refresh_my_terms()
+        view = self._view
+        if view._show_segment_term_report():
+            if view.inspector.isHidden():
+                view._open_inspector(view.inspector_scroll)
+            view._update_controls()
+        view._refresh_my_terms()
 
     def show_term_report(self, report: dict) -> None:
-        self._view._show_term_report(report)
-        self._view._refresh_my_terms()
+        view = self._view
+        if view.inspector.isHidden():
+            view._open_inspector(view.inspector_scroll)
+        view._show_term_report(report)
+        view._refresh_my_terms()
 
     def editor_state(self) -> dict:
         return self._view._editor_state()
@@ -101,7 +110,10 @@ class _WorkbenchHostAdapter(WorkbenchHost):
         view._update_controls()
 
     def render_structure(self) -> None:
-        self._view._render_structure()
+        view = self._view
+        if view.inspector.isHidden() and view._controller.reviews.structure.results:
+            view._open_inspector(view.inspector_scroll, view.layers_card)
+        view._render_structure()
 
     def precedents_selected(self) -> bool:
         return self._view.precedents_check.isChecked()
