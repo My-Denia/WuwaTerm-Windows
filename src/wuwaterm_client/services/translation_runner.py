@@ -287,24 +287,6 @@ class TranslationRunner:
             return []
         return [entry for entry in entries or () if isinstance(entry, Mapping)]
 
-    @staticmethod
-    def _memory_references(memory, text, direction, provenance):
-        if memory is None or not memory.usable:
-            return []
-        if not text.strip() or len(text) > tm.SOURCE_SCALARS[1]:
-            return []
-        terms_rev, game_ver = provenance
-        try:
-            references = memory.select_tm_few_shot_references(
-                text,
-                direction,
-                current_terms_db_revision=terms_rev,
-                current_game_version=game_ver,
-            )
-        except Exception:
-            return []
-        return [dict(reference) for reference in references]
-
     def _translation_ui(self) -> None:
         self.host.refresh_segments_if_shown()
         self.host.update_controls()
@@ -842,7 +824,7 @@ class TranslationRunner:
             body.update(glossary=[], examples=[])
             return
         ends = [end for _, end in pending]
-        hits, examples = set(), []
+        hits, spans = set(), []
         payload = self._edits.payload
         if payload["source"] == run.source:
             source_spans = [u["source"] for u in self._edits.memory_units()]
@@ -860,8 +842,21 @@ class TranslationRunner:
                 continue
             if entries:
                 hits.update(m.entry["id"] for m in _match_termbase(entries, text, run.direction).matches)
-            if text not in run.examples:
-                run.examples[text] = self._memory_references(memory, text, run.direction, provenance)
+            if memory is not None and memory.usable and tm.memory_neighbour(text)[0] is not None:
+                spans.append((start, end, text))
+
+        # Send distinct pending texts together so each memory snapshot crosses
+        # the native boundary once, then attach the results to every occurrence.
+        missing = list(dict.fromkeys(text for _, _, text in spans if text not in run.examples))
+        if missing:
+            try:
+                rows = memory.few_shot_batch(missing, run.direction, *provenance)
+            except (tm.TmError, OSError):
+                # Local examples are optional. A refused store must not block translation.
+                rows = [[] for _ in missing]
+            run.examples.update(zip(missing, rows, strict=True))
+        examples = []
+        for start, end, text in spans:
             for ref in run.examples[text]:
                 src, tgt = visible(ref["source"]), visible(ref["target"])
                 if src.strip() and tgt.strip():
