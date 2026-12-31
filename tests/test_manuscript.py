@@ -277,3 +277,257 @@ def test_integral_float_alignment_offsets_are_read_as_int() -> None:
     with pytest.raises(manuscript.WorkfileError) as error:
         manuscript.parse_workfile(json.dumps(bad))
     assert error.value.code == "workfile_invalid_content"
+
+
+def _minimal_v3_base() -> dict:
+    base = sample()
+    source, target = base["source"], base["target"]
+    return {
+        **base,
+        "semantic_decisions": [],
+        "semantic_texts": [],
+        "semantic_history": [],
+        "segments": [{
+            "index": 0,
+            "segmentation_version": manuscript.SEGMENTATION_VERSION,
+            "source_start": 0,
+            "source_end": len(source),
+            "target_start": 0,
+            "target_end": len(target),
+            "source_hash": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+            "target_hash": hashlib.sha256(target.encode("utf-8")).hexdigest(),
+            "status": "pending",
+            "direction": None,
+            "alignment_input": None,
+            "basis": None,
+            "result": None,
+            "choices": [],
+        }],
+        "segment_choice_history": [],
+        "progress": {"current": 0, "completed": []},
+    }
+
+
+def _minimal_v6_base() -> dict:
+    raw = "1\n00:00:00,000 --> 00:00:01,000\nhello\n"
+    raw_sha = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    slot_sha = hashlib.sha256(b"hello").hexdigest()
+    return {
+        **_minimal_v3_base(),
+        "review_features": [],
+        "format_envelope": {
+            "kind": "srt",
+            "raw": raw,
+            "columns": None,
+            "raw_sha256": raw_sha,
+            "slot_count": 1,
+            "source_slots_sha256": slot_sha,
+        },
+        "paragraph_protection": [],
+    }
+
+
+def test_save_and_serialize_skip_json_loads_for_valid_v1_to_v8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    orig_loads = json.loads
+    v1 = sample()
+    v2 = {
+        **v1,
+        "semantic_decisions": [],
+        "semantic_texts": [],
+        "semantic_history": [{
+            "source": v1["source"],
+            "target": v1["target"],
+            "direction": v1["direction"],
+            "segments": [],
+        }],
+    }
+    v3 = _minimal_v3_base()
+    v4 = json.loads(json.dumps(v3))
+    v4["history"][0]["report"]["findings"][0]["verdict"] = "not_evaluated"
+    v4["history"][0]["report"]["findings"][0]["reason"] = "ordinary_word"
+    v5 = json.loads(json.dumps(v4))
+    v5["review_features"] = [manuscript.REVIEW_FEATURE_AMBIGUOUS_MENTION]
+    v5["history"][0]["report"]["findings"][0]["reason"] = manuscript.REASON_AMBIGUOUS_MENTION
+    v6 = _minimal_v6_base()
+    v7 = {
+        **v6,
+        "entity_profiles": [{"name": "今汐", "rendering": "Jinhsi", "pronoun": "she", "address": ""}],
+    }
+    v8 = {
+        **v7,
+        "translation_state": {"version": 1, "runs": [{"s": 0, "e": 5, "src": "model"}]},
+    }
+    cases = [
+        ("v1", v1, manuscript.WORKFILE_FORMAT),
+        ("v2", v2, manuscript.WORKFILE_FORMAT_V2),
+        ("v3", v3, manuscript.WORKFILE_FORMAT_V3),
+        ("v4", v4, manuscript.WORKFILE_FORMAT_V4),
+        ("v5", v5, manuscript.WORKFILE_FORMAT_V5),
+        ("v6", v6, manuscript.WORKFILE_FORMAT_V6),
+        ("v7", v7, manuscript.WORKFILE_FORMAT_V7),
+        ("v8", v8, manuscript.WORKFILE_FORMAT_V8),
+    ]
+
+    def forbid_loads(*_args, **_kwargs):
+        raise AssertionError("save/serialize must not re-parse valid workfiles with json.loads")
+
+    monkeypatch.setattr(manuscript.json, "loads", forbid_loads)
+    for label, payload, expected_format in cases:
+        content = manuscript.serialize_workfile(payload)
+        path = tmp_path / f"{label}.json"
+        written = manuscript.save_workfile(path, payload)
+        assert written["format"] == expected_format, label
+        assert path.read_text(encoding="utf-8") == content, label
+        assert orig_loads(content)["format"] == expected_format, label
+
+    monkeypatch.setattr(manuscript.json, "loads", orig_loads)
+    for label, payload, _expected_format in cases:
+        content = (tmp_path / f"{label}.json").read_text(encoding="utf-8")
+        loaded = manuscript.load_workfile(tmp_path / f"{label}.json")
+        assert manuscript.serialize_workfile(loaded) == content, label
+        # Check serialized content matches what the reader accepts byte-for-byte.
+        assert manuscript.parse_workfile(content) == loaded, label
+
+
+@pytest.mark.parametrize(("label", "make_payload", "expected_code"), [
+    ("lone_surrogate", lambda: {**sample(), "source": "\ud800"}, "workfile_invalid_content"),
+    ("bad_direction", lambda: {**sample(), "direction": "fr"}, "workfile_invalid_content"),
+    (
+        "v6_envelope_control_char",
+        lambda: {
+            **_minimal_v6_base(),
+            "format_envelope": {**_minimal_v6_base()["format_envelope"], "raw": "ok\x07bad"},
+        },
+        "workfile_invalid_content",
+    ),
+    (
+        "v6_envelope_nul_char",
+        lambda: {
+            **_minimal_v6_base(),
+            "format_envelope": {**_minimal_v6_base()["format_envelope"], "raw": "ok\x00bad"},
+        },
+        "workfile_invalid_content",
+    ),
+    (
+        "v8_forbidden_proto",
+        lambda: {**_minimal_v6_base(), "translation_state": {"nested": {"__proto__": 1}}},
+        "workfile_forbidden_field",
+    ),
+    (
+        "v8_forbidden_constructor",
+        lambda: {**_minimal_v6_base(), "translation_state": [{"constructor": 1}]},
+        "workfile_forbidden_field",
+    ),
+    (
+        "v8_duplicate_int_str_key",
+        lambda: {**_minimal_v6_base(), "translation_state": {1: "a", "1": "b"}},
+        "workfile_invalid_content",
+    ),
+    (
+        "v8_duplicate_bool_str_key",
+        lambda: {**_minimal_v6_base(), "translation_state": {True: "a", "true": "b"}},
+        "workfile_invalid_content",
+    ),
+    (
+        "v8_duplicate_null_str_key",
+        lambda: {**_minimal_v6_base(), "translation_state": {None: "a", "null": "b"}},
+        "workfile_invalid_content",
+    ),
+    (
+        "v8_nan_value",
+        lambda: {**_minimal_v6_base(), "translation_state": {"score": float("nan")}},
+        "workfile_invalid_content",
+    ),
+    (
+        "v6_duplicate_nested_key",
+        lambda: {
+            **_minimal_v6_base(),
+            "history": [{
+                **_minimal_v6_base()["history"][0],
+                "report": {
+                    **_minimal_v6_base()["history"][0]["report"],
+                    "extra": {1: "a", "1": "b"},
+                },
+            }],
+        },
+        "workfile_invalid_content",
+    ),
+])
+def test_save_rejects_invalid_workfiles_with_expected_codes(
+    tmp_path: Path, label: str, make_payload, expected_code: str,
+) -> None:
+    path = tmp_path / f"{label}.json"
+    with pytest.raises(manuscript.WorkfileError) as error:
+        manuscript.save_workfile(path, make_payload())
+    assert error.value.code == expected_code
+    assert not path.exists()
+
+
+def test_save_rejects_over_limit_workfile_without_json_loads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def forbid_loads(*_args, **_kwargs):
+        raise AssertionError("over-limit save must not call json.loads")
+
+    monkeypatch.setattr(manuscript.json, "loads", forbid_loads)
+    monkeypatch.setattr(manuscript, "MAX_V3_BYTES", 256)
+    path = tmp_path / "too_large.json"
+    with pytest.raises(manuscript.WorkfileError) as error:
+        manuscript.save_workfile(path, {**_minimal_v3_base(), "source": "a" * 512, "target": "b" * 512})
+    assert error.value.code == "workfile_too_large"
+    assert not path.exists()
+
+
+def test_save_preserves_json_roundtrip_parity_for_tuple_container() -> None:
+    payload = _minimal_v3_base()
+    payload["history"][0]["report"]["coverage"]["rules"] = ("term",)
+    content = manuscript.serialize_workfile(payload)
+    assert manuscript.parse_workfile(content)["history"][0]["report"]["coverage"]["rules"] == ["term"]
+
+
+def test_save_normalizes_integral_float_offsets_and_matches_reload(tmp_path: Path) -> None:
+    payload = _minimal_v3_base()
+    payload["segments"][0]["source_start"] = 0.0
+    payload["segments"][0]["target_end"] = float(len(payload["target"]))
+    payload["progress"]["current"] = 0.0
+    payload["history"][0]["report"]["dictionary"]["term_count"] = 1.0
+    path = tmp_path / "float_offsets.json"
+    written = manuscript.save_workfile(path, payload)
+    loaded = manuscript.load_workfile(path)
+    assert written == loaded
+    assert type(written["segments"][0]["source_start"]) is int
+    assert type(written["segments"][0]["target_end"]) is int
+    assert type(written["progress"]["current"]) is int
+    assert type(written["history"][0]["report"]["dictionary"]["term_count"]) is int
+
+
+def test_save_returns_isolated_snapshot_and_json_normalized_v8(tmp_path: Path) -> None:
+    payload = {
+        **_minimal_v6_base(),
+        "translation_state": {"runs": [{"s": 0, "e": 5, "src": "model"}]},
+    }
+    original = json.loads(json.dumps(payload))
+    path = tmp_path / "isolated_v8.json"
+    written = manuscript.save_workfile(path, payload)
+    assert written == manuscript.load_workfile(path)
+
+    written["history"][0]["report"]["coverage"]["rules"].append("mutated")
+    written["alignments"][0]["source"]["text"] = "mutated"
+    written["choices"][0]["source_span"]["text"] = "mutated"
+    written["segments"][0]["choices"].append({"mutated": True})
+    written["translation_state"]["runs"][0]["src"] = "mutated"
+    assert payload == original
+
+    non_native = {
+        **_minimal_v6_base(),
+        "translation_state": {1: ("x",)},
+    }
+    non_native_path = tmp_path / "normalized_v8.json"
+    normalized = manuscript.save_workfile(non_native_path, non_native)
+    reloaded = manuscript.load_workfile(non_native_path)
+    assert normalized["translation_state"] == {"1": ["x"]}
+    assert type(normalized["translation_state"]["1"]) is list
+    assert normalized == reloaded
+    assert non_native["translation_state"] == {1: ("x",)}
