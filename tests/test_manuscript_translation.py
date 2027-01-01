@@ -542,7 +542,7 @@ def test_failure_or_pause_after_source_edit_keeps_real_reason_and_continues_on_e
                 gate.set()
                 await settle(view)
                 assert view.status_label.text() == failed_text(3, 2)
-                assert len(edits.history.undo) == 2
+                assert edits.ownership.native.step_id == 2
             assert view.target_edit.raw_text() == written(2)
             view.translate_button.click()
             await settle(view)

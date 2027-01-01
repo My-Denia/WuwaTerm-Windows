@@ -46,7 +46,7 @@ python -m pytest tests/test_manuscript.py
 
 ### 契约来源校验
 
-跨产品契约测试还需 Node 及 [固定的 Core 和 Web 源码](../contracts/sources.json)。`WUWATERM_CORE_ROOT` 指向固定 Core 提交的仓库根目录，`WUWATERM_WEB_ROOT` 指向固定 Web 提交下包含 `package.json`、`lib/` 和 `contracts/` 的 `web/` 目录。源码文件哈希与记录不符会失败；设置 `WUWATERM_CONTRACTS_REQUIRED=1` 后，缺少源码或 Node 也会失败。CI 强制执行 Core API 和 Web 双向稿件测试。
+跨产品契约测试还需 Node 22.19+ 及 [固定的 Core 和 Web 源码](../contracts/sources.json)。`WUWATERM_CORE_ROOT` 指向固定 Core 提交的仓库根目录，`WUWATERM_WEB_ROOT` 指向固定 Web 提交下包含 `package.json`、`lib/` 和 `contracts/` 的 `web/` 目录。先在该 Web 目录运行 `npm ci --omit=dev --omit=optional --ignore-scripts`，安装稿件解析和校验所需的运行依赖。源码文件哈希与记录不符会失败；设置 `WUWATERM_CONTRACTS_REQUIRED=1` 后，缺少源码或 Node 也会失败。CI 强制执行 Core API 和 Web 双向稿件测试。
 
 重构前（`e6835f3`）与当前工作台架构（`bd239c7`）的 6 项量化性能对照结果见 [工作台性能对照基准报告](benchmarks/workbench-before-after.md)；500 / 1000 / 2000 段大稿的后续两轮定向优化分别见 [D2 报告](benchmarks/d2-before-after.md) 与 [D3 报告](benchmarks/d3-before-after.md)（一次性性能对比脚本已退役，最后所在提交 `04a58c7`）。
 

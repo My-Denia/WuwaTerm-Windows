@@ -49,6 +49,15 @@ class Document:
         return self.step["step_id"]
 
     @property
+    def transaction(self) -> tuple[object, int]:
+        # A fork inherits transaction IDs. A replacement starts a new namespace.
+        return self.journal, self.step_id
+
+    def mark_step(self):
+        """A client-only decision advances history without changing text or review geometry."""
+        return replace(self, step=self.native.mark_step())
+
+    @property
     def native(self):
         if self.session.step_id != self.step_id or not self.revision.current:
             raise ValueError("obsolete manuscript revision")
@@ -97,6 +106,11 @@ class Document:
         if texts is None:
             texts = splice_texts(self.source, self.target, step["splices"])
         if step["step_id"] == self.step_id:
+            # A speculative group may make several writes before it lands.
+            # Only its first receipt reports discarded transactions.
+            for name in ("evicted_tx_ids", "truncated_tx_ids"):
+                if self.step.get(name):
+                    step[name] = self.step[name]
             self.revision.current = False
         return Document(*texts, self.session, step, self.request, restored_protection=self.restored_protection,
                         journal=self.journal)

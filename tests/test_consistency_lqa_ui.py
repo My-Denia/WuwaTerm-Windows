@@ -721,7 +721,7 @@ def test_stale_button_in_debounce_window_cannot_modify_newly_added_segment(qapp,
 
 def test_save_and_preview_12_patch_batch_partial_uncheck_single_undo_and_skips(qapp, tmp_path) -> None:
     """12 applicable patches + 1 protected + 1 not_found: partial uncheck applies only selected
-    in one EditHistory step, one Ctrl+Z restores draft while keeping saved personal term."""
+    in one manuscript step, one Ctrl+Z restores draft while keeping saved personal term."""
     import hashlib
 
     store = tb.TermbaseStore(tmp_path / "termbase.json", clock=lambda: "2026-12-15T00:00:00Z")

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from weakref import ref
 
@@ -20,8 +20,6 @@ REVIEW_KEYS = DRAFT_KEYS
 # The v3 long-mode parts. Their values are never changed in place, so copies of
 # the payload share them instead of copying hundreds of records on every keystroke.
 PART_KEYS = ("segments", "segment_choice_history", "progress")
-# How many steps undo keeps (contracts/workbench-state/edit-transactions.json R8).
-HISTORY_LIMIT = 50
 # A one-scalar edit on the same side within this many milliseconds of the last
 # one joins its undo step (R8).
 TYPING_COALESCE_MS = 1200
@@ -97,79 +95,31 @@ class CommandOutcome:
 
 
 class Checkpoint:
-    """Keep the native position, retaining full documents only across replacements."""
+    """Client state opposite the current side of a native transaction."""
 
-    def __init__(self, doc: Document, *, replacement=False):
+    def __init__(self, doc: Document, value, session, view, results_version, *, replacement=False):
+        self.value, self.session, self.view = value, session, view
+        self.results_version = results_version
         self.held = ref(doc)
         self.replacement = doc if replacement else None
-        self.step_id, self.revision = doc.step_id, doc.revision
+        self.revision = doc.revision
         self.request, self.protection = doc.request, doc.restored_protection
 
-    def restore(self, current, *, undo):
+    def restore(self, current, step):
         from .document.ownership import Document, splice_texts
-        if self.replacement is not None:
-            return self.replacement, (), None
-        native = current.native
-        # Decision-only commands leave the text journal at the same position.
-        if current.step_id == self.step_id:
-            step = current.step
-            splices = ()
-            review = None
-        else:
-            step = native.undo_to(self.step_id) if undo else native.redo_to(self.step_id)
-            splices = tuple(step["splices"])
-            review = step.get("review")
         doc = self.held()
-        if doc is None or doc.session is not native:
-            doc = Document(*splice_texts(current.source, current.target, splices), native, step,
+        if doc is None or doc.session is not current.session:
+            doc = Document(*splice_texts(current.source, current.target, step["splices"]), current.session, step,
                            self.request, self.revision, self.protection, current.journal)
-        return doc, splices, review
-
-
-@dataclass(frozen=True)
-class HistoryEntry:
-    """A snapshot and a token identifying its originating command."""
-
-    value: dict[str, Any]
-    session: dict[str, Any]
-    view: dict[str, Any] | None
-    point: Checkpoint
-    token: object = field(default_factory=object)
-    results_version: int = 0
+        return doc
 
 
 @dataclass(frozen=True)
 class HistoryOutcome:
     """One undo or redo: the step the host restores, and what it refreshes."""
 
-    entry: HistoryEntry
+    entry: Checkpoint
     edit: EditOutcome
-
-
-class EditHistory:
-    """Bounded user history, with one entry per command or typing group."""
-
-    def __init__(self, limit: int = HISTORY_LIMIT) -> None:
-        self.limit = limit
-        self.undo: list[HistoryEntry] = []
-        self.redo: list[HistoryEntry] = []
-
-    def record(self, entry: HistoryEntry) -> None:
-        self.undo.append(entry)
-        del self.undo[:-self.limit]
-        self.redo.clear()
-
-    def step(self, *, undo: bool, current: HistoryEntry) -> HistoryEntry | None:
-        source = self.undo if undo else self.redo
-        if not source:
-            return None
-        entry = source.pop()
-        target = self.redo if undo else self.undo
-        target.append(current)
-        return entry
-
-    def clear(self) -> None:
-        self.undo, self.redo = [], []
 
 
 def move_span(span, edits):

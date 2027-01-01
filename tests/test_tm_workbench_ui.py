@@ -3199,9 +3199,9 @@ def test_memory_pairing_groups_ready_locate_and_window_invariants(case: str, qap
             ])
         assert ow.translation_of(doc, 0, 11) == (0, 3)
     elif case == "6":
-        # P2 and what was typed for it are not paired yet: P0 and P1 stay confirmable, P2 is not filled over it.
-        doc = ow.edit(confirmed("P0\n\nP1", "T0\n\nT1"), "source", 6, 6, "\n\nP2")
-        doc = ow.edit(doc, "target", 6, 6, "\n\nT2")
+        # Enter T2 before P2 exists so it stays unpaired. Typing it into an empty P2 slot would pair it.
+        doc = ow.edit(confirmed("P0\n\nP1", "T0\n\nT1"), "target", 6, 6, "\n\nT2")
+        doc = ow.edit(doc, "source", 6, 6, "\n\nP2")
         assert ow.plan(doc).unresolved
         st = store_for(doc)
         cold = st.active_memory_context("source", 1)
