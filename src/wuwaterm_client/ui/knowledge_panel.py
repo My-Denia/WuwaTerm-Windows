@@ -1,14 +1,4 @@
-"""Read-only domain knowledge lookup panel (``knowledge-retrieval-v1``).
-
-Implements the ADR 0025 lookup surface:
-* Submits explicit user-triggered queries with fixed ``mode="lexical"``.
-* Never auto-locks terms and never writes hits into manuscript files, local
-  user glossaries, or translation memory.
-* Renders knowledge evidence fields
-  (``source_provenance``, ``match_reason``, collapsible ``contexts`` and
-  ``relations``), and Wave 1 abstention metadata (``abstained`` +
-  ``decision_reason``).
-"""
+"""Read-only domain knowledge lookup panel (``knowledge-retrieval-v1``)."""
 
 from __future__ import annotations
 
@@ -16,7 +6,6 @@ import asyncio
 from collections.abc import Callable
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -36,7 +25,13 @@ from .components import (
     ChevronComboBox,
     FieldError,
     ProgressLine,
-    mark_field_invalid,
+    _clear_layout,
+    clear_field_error,
+    copy_to_clipboard,
+    make_button,
+    make_label,
+    repolish,
+    show_field_error,
 )
 from .error_presentation import (
     ACTION_ENTER_TOKEN,
@@ -85,13 +80,6 @@ def _preview_gloss(text: str) -> tuple[str, bool]:
     return text[:_GLOSS_PREVIEW_SCALARS] + "…", True
 
 
-def _repolish(widget: QWidget) -> None:
-    style = widget.style()
-    if style is not None:
-        style.unpolish(widget)
-        style.polish(widget)
-
-
 def _wrap_label(label: QLabel) -> QLabel:
     label.setWordWrap(True)
     label.setTextFormat(Qt.TextFormat.PlainText)
@@ -99,12 +87,33 @@ def _wrap_label(label: QLabel) -> QLabel:
     return label
 
 
+def _plain_label(
+    text: str,
+    parent: QWidget,
+    *,
+    object_name: str | None = None,
+    selectable: bool = False,
+) -> QLabel:
+    return _wrap_label(make_label(text, parent, object_name=object_name, selectable=selectable))
+
+
+def _sub_card(parent: QWidget, *, spacing: int = 6) -> tuple[QFrame, QVBoxLayout]:
+    frame = QFrame(parent)
+    frame.setObjectName("knowledgeSubCard")
+    layout = QVBoxLayout(frame)
+    layout.setContentsMargins(8, 6, 8, 6)
+    layout.setSpacing(spacing)
+    return frame, layout
+
+
 class KnowledgeHitCard(QFrame):
     """One read-only knowledge hit card with collapsible K1 evidence."""
 
     copied = Signal(str)
 
-    def __init__(self, hit: knowledge.KnowledgeHit, parent: QWidget | None = None, *, query: str = "") -> None:
+    def __init__(
+        self, hit: knowledge.KnowledgeHit, parent: QWidget | None = None, *, query: str = ""
+    ) -> None:
         super().__init__(parent)
         self.hit = hit
         self.setObjectName("knowledgeHitCard")
@@ -113,71 +122,55 @@ class KnowledgeHitCard(QFrame):
         layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(6)
 
-        # Pair heading (zh / en)
         pair_text = f"{hit.zh}  /  {hit.en}" if hit.zh and hit.en else (hit.zh or hit.en)
-        self.pair_label = _wrap_label(QLabel(pair_text, self))
-        self.pair_label.setObjectName("findingTitle")
-        self.pair_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.pair_label = _plain_label(pair_text, self, object_name="findingTitle", selectable=True)
         layout.addWidget(self.pair_label)
 
-        # Badges row: trust_tier + explicit no-auto-lock badge
         badges = QHBoxLayout()
         badges.setContentsMargins(0, 0, 0, 0)
         badges.setSpacing(6)
-        self.trust_badge = QLabel(
-            strings.KNOWLEDGE_TRUST_TIER.get(hit.trust_tier, hit.trust_tier), self
+        self.trust_badge = make_label(
+            strings.KNOWLEDGE_TRUST_TIER.get(hit.trust_tier, hit.trust_tier), self, object_name="knowledgeTrustBadge"
         )
-        self.trust_badge.setObjectName("knowledgeTrustBadge")
         self.trust_badge.setProperty("trustTier", hit.trust_tier)
         self.trust_badge.setTextFormat(Qt.TextFormat.PlainText)
         self.trust_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        _repolish(self.trust_badge)
-        self.no_lock_badge = QLabel(strings.KNOWLEDGE_LOCK_NOTE, self)
-        self.no_lock_badge.setObjectName("knowledgeNoLockBadge")
+        repolish(self.trust_badge)
+        self.no_lock_badge = make_label(strings.KNOWLEDGE_LOCK_NOTE, self, object_name="knowledgeNoLockBadge")
         self.no_lock_badge.setTextFormat(Qt.TextFormat.PlainText)
         self.no_lock_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        badges.addWidget(self.trust_badge, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        badges.addWidget(self.no_lock_badge, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        for badge in (self.trust_badge, self.no_lock_badge):
+            badges.addWidget(badge, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         badges.addStretch(1)
         layout.addLayout(badges)
 
-        # Metadata line: entity_type · retrieval_channel · score
-        entity_label = category_display_label(hit.entity_type)
-        channel_label = strings.KNOWLEDGE_CHANNEL.get(hit.retrieval_channel, hit.retrieval_channel)
-        self.meta_label = _wrap_label(
-            QLabel(
-                strings.KNOWLEDGE_META_LINE.format(
-                    entity_type=entity_label,
-                    channel=channel_label,
-                    score=f"{hit.score:.2f}",
-                ),
-                self,
-            )
+        self.meta_label = _plain_label(
+            strings.KNOWLEDGE_META_LINE.format(
+                entity_type=category_display_label(hit.entity_type),
+                channel=strings.KNOWLEDGE_CHANNEL.get(hit.retrieval_channel, hit.retrieval_channel),
+                score=f"{hit.score:.2f}",
+            ),
+            self,
+            object_name="secondaryText",
         )
-        self.meta_label.setObjectName("secondaryText")
         layout.addWidget(self.meta_label)
 
         self.surface_label: QLabel | None = None
         if hit.source_surface:
-            self.surface_label = _wrap_label(
-                QLabel(strings.KNOWLEDGE_SURFACE_LINE.format(surface=hit.source_surface), self)
+            self.surface_label = _plain_label(
+                strings.KNOWLEDGE_SURFACE_LINE.format(surface=hit.source_surface), self, object_name="captionText"
             )
-            self.surface_label.setObjectName("captionText")
             layout.addWidget(self.surface_label)
 
-        # Source location (source_file · source_id)
         self.source_label: QLabel | None = None
-        location_parts = [part for part in (hit.source_file, hit.source_id) if part]
-        if location_parts:
+        if location_parts := [part for part in (hit.source_file, hit.source_id) if part]:
             location = " · ".join(location_parts)
-            self.source_label = _wrap_label(
-                QLabel(strings.KNOWLEDGE_SOURCE_LINE.format(location=location), self)
+            self.source_label = _plain_label(
+                strings.KNOWLEDGE_SOURCE_LINE.format(location=location), self, object_name="captionText"
             )
-            self.source_label.setObjectName("captionText")
             self.source_label.setToolTip(location)
             layout.addWidget(self.source_label)
 
-        # Context gloss (with preview/expand toggle for long glosses)
         self.gloss_label: QLabel | None = None
         self.gloss_toggle: QPushButton | None = None
         self._gloss_full = hit.context_gloss
@@ -185,74 +178,55 @@ class KnowledgeHitCard(QFrame):
         if hit.context_gloss:
             preview, clipped = _preview_gloss(hit.context_gloss)
             self._gloss_preview = preview
-            gloss_box = QFrame(self)
-            gloss_box.setObjectName("knowledgeSubCard")
-            gloss_layout = QVBoxLayout(gloss_box)
-            gloss_layout.setContentsMargins(8, 6, 8, 6)
-            gloss_layout.setSpacing(4)
-            gloss_heading = _wrap_label(QLabel(strings.KNOWLEDGE_GLOSS_HEADING, gloss_box))
-            gloss_heading.setObjectName("captionText")
-            self.gloss_label = _wrap_label(QLabel(preview, gloss_box))
-            self.gloss_label.setObjectName("statusText")
-            self.gloss_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            gloss_layout.addWidget(gloss_heading)
+            gloss_box, gloss_layout = _sub_card(self, spacing=4)
+            gloss_layout.addWidget(_plain_label(strings.KNOWLEDGE_GLOSS_HEADING, gloss_box, object_name="captionText"))
+            self.gloss_label = _plain_label(preview, gloss_box, object_name="statusText", selectable=True)
             gloss_layout.addWidget(self.gloss_label)
             if clipped:
-                self.gloss_toggle = QPushButton(strings.KNOWLEDGE_GLOSS_SHOW, gloss_box)
-                self.gloss_toggle.setObjectName("linkButton")
-                self.gloss_toggle.setCheckable(True)
+                self.gloss_toggle = make_button(
+                    strings.KNOWLEDGE_GLOSS_SHOW, gloss_box, object_name="linkButton", checkable=True
+                )
                 self.gloss_toggle.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
                 self.gloss_toggle.toggled.connect(self._on_gloss_toggled)
                 gloss_layout.addWidget(self.gloss_toggle, 0, Qt.AlignmentFlag.AlignLeft)
             layout.addWidget(gloss_box)
 
         reason = hit.match_reason
-        mr_frame = QFrame(self)
-        mr_frame.setObjectName("knowledgeSubCard")
-        mr_layout = QVBoxLayout(mr_frame)
-        mr_layout.setContentsMargins(8, 6, 8, 6)
-        mr_layout.setSpacing(3)
-        mr_heading = _wrap_label(QLabel(strings.KNOWLEDGE_MATCH_REASON_HEADING, mr_frame))
-        mr_heading.setObjectName("captionText")
-        mr_layout.addWidget(mr_heading)
-        evidence_text = strings.KNOWLEDGE_EVIDENCE_KIND.get(reason.evidence_kind, reason.evidence_kind)
-        channels_text = strings.LIST_SEPARATOR.join(
-            strings.KNOWLEDGE_CHANNEL.get(ch, ch) for ch in reason.channels
+        self.match_reason_frame, mr_layout = _sub_card(self, spacing=3)
+        mr_layout.addWidget(
+            _plain_label(strings.KNOWLEDGE_MATCH_REASON_HEADING, self.match_reason_frame, object_name="captionText")
         )
-        mr_summary = _wrap_label(
-            QLabel(
+        mr_layout.addWidget(
+            _plain_label(
                 strings.KNOWLEDGE_MATCH_REASON_SUMMARY.format(
-                    evidence_kind=evidence_text,
-                    channels=channels_text,
+                    evidence_kind=strings.KNOWLEDGE_EVIDENCE_KIND.get(reason.evidence_kind, reason.evidence_kind),
+                    channels=strings.LIST_SEPARATOR.join(
+                        strings.KNOWLEDGE_CHANNEL.get(ch, ch) for ch in reason.channels
+                    ),
                 ),
-                mr_frame,
+                self.match_reason_frame,
+                object_name="secondaryText",
             )
         )
-        mr_summary.setObjectName("secondaryText")
-        mr_layout.addWidget(mr_summary)
         if reason.matched_spans:
             excerpts = dict.fromkeys(
-                query[span.start:span.end] for span in reason.matched_spans
-                if span.end <= len(query)
+                query[span.start:span.end] for span in reason.matched_spans if span.end <= len(query)
             )
-            if excerpts:
-                matched = _wrap_label(QLabel(mr_frame))
-                matched.setObjectName("findingTitle")
-                matched.setText(strings.KNOWLEDGE_MATCH_TEXT.format(
-                    text=strings.LIST_SEPARATOR.join(excerpts)
-                ))
-                mr_layout.addWidget(matched)
             spans_text = strings.LIST_SEPARATOR.join(
                 strings.KNOWLEDGE_MATCH_SPAN_ITEM.format(start=span.start, end=span.end)
                 for span in reason.matched_spans
             )
             positions = strings.KNOWLEDGE_MATCH_SPANS.format(spans=spans_text)
             if excerpts:
+                matched = _plain_label(
+                    strings.KNOWLEDGE_MATCH_TEXT.format(text=strings.LIST_SEPARATOR.join(excerpts)),
+                    self.match_reason_frame,
+                    object_name="findingTitle",
+                )
                 matched.setToolTip(positions)
+                mr_layout.addWidget(matched)
             else:
-                spans_label = _wrap_label(QLabel(positions, mr_frame))
-                spans_label.setObjectName("captionText")
-                mr_layout.addWidget(spans_label)
+                mr_layout.addWidget(_plain_label(positions, self.match_reason_frame, object_name="captionText"))
         graph_text = (
             strings.KNOWLEDGE_MATCH_GRAPH_YES.format(
                 anchors=strings.LIST_SEPARATOR.join(reason.anchor_entity_ids)
@@ -260,117 +234,100 @@ class KnowledgeHitCard(QFrame):
             if reason.graph_boosted
             else strings.KNOWLEDGE_MATCH_GRAPH_NO
         )
-        graph_label = _wrap_label(QLabel(graph_text, mr_frame))
-        graph_label.setObjectName("captionText")
-        mr_layout.addWidget(graph_label)
-        self.match_reason_frame = mr_frame
-        layout.addWidget(mr_frame)
+        mr_layout.addWidget(_plain_label(graph_text, self.match_reason_frame, object_name="captionText"))
+        layout.addWidget(self.match_reason_frame)
 
-        # Collapsible contexts (K1)
         self.contexts_toggle: QPushButton | None = None
         self.contexts_body: QFrame | None = None
         if hit.contexts:
-            self.contexts_toggle = QPushButton(
-                strings.KNOWLEDGE_CONTEXTS_SHOW.format(n=len(hit.contexts)), self
+            self.contexts_toggle, self.contexts_body, ctx_layout = self._add_collapsible_section(
+                layout,
+                len(hit.contexts),
+                strings.KNOWLEDGE_CONTEXTS_SHOW,
+                strings.KNOWLEDGE_CONTEXTS_HIDE,
             )
-            self.contexts_toggle.setObjectName("linkButton")
-            self.contexts_toggle.setCheckable(True)
-            self.contexts_toggle.setIcon(icon("chevron-right"))
-            self.contexts_toggle.setIconSize(QSize(14, 14))
-            self.contexts_toggle.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-            self.contexts_body = QFrame(self)
-            self.contexts_body.setObjectName("knowledgeSubCard")
-            ctx_layout = QVBoxLayout(self.contexts_body)
-            ctx_layout.setContentsMargins(8, 6, 8, 6)
-            ctx_layout.setSpacing(6)
             for ctx in hit.contexts:
                 header = strings.KNOWLEDGE_CONTEXT_HEADER.format(
                     kind=ctx.context_kind, file=ctx.source_file, key=ctx.text_key
                 )
                 if ctx.truncated:
                     header += f" · {strings.KNOWLEDGE_CONTEXTS_TRUNCATED}"
-                header_label = _wrap_label(QLabel(header, self.contexts_body))
-                header_label.setObjectName("captionText")
-                ctx_layout.addWidget(header_label)
+                ctx_layout.addWidget(_plain_label(header, self.contexts_body, object_name="captionText"))
                 if ctx.zh_text:
-                    zh_label = _wrap_label(QLabel(ctx.zh_text, self.contexts_body))
-                    zh_label.setObjectName("statusText")
-                    zh_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-                    ctx_layout.addWidget(zh_label)
+                    ctx_layout.addWidget(
+                        _plain_label(ctx.zh_text, self.contexts_body, object_name="statusText", selectable=True)
+                    )
                 if ctx.en_text:
-                    en_label = _wrap_label(QLabel(ctx.en_text, self.contexts_body))
-                    en_label.setObjectName("secondaryText")
-                    en_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-                    ctx_layout.addWidget(en_label)
-            self.contexts_body.hide()
-            self.contexts_toggle.toggled.connect(self._on_contexts_toggled)
-            layout.addWidget(self.contexts_toggle, 0, Qt.AlignmentFlag.AlignLeft)
-            layout.addWidget(self.contexts_body)
+                    ctx_layout.addWidget(
+                        _plain_label(ctx.en_text, self.contexts_body, object_name="secondaryText", selectable=True)
+                    )
 
-        # Collapsible relations (K1)
         self.relations_toggle: QPushButton | None = None
         self.relations_body: QFrame | None = None
         if hit.relations:
-            self.relations_toggle = QPushButton(
-                strings.KNOWLEDGE_RELATIONS_SHOW.format(n=len(hit.relations)), self
+            self.relations_toggle, self.relations_body, rel_layout = self._add_collapsible_section(
+                layout,
+                len(hit.relations),
+                strings.KNOWLEDGE_RELATIONS_SHOW,
+                strings.KNOWLEDGE_RELATIONS_HIDE,
             )
-            self.relations_toggle.setObjectName("linkButton")
-            self.relations_toggle.setCheckable(True)
-            self.relations_toggle.setIcon(icon("chevron-right"))
-            self.relations_toggle.setIconSize(QSize(14, 14))
-            self.relations_toggle.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-            self.relations_body = QFrame(self)
-            self.relations_body.setObjectName("knowledgeSubCard")
-            rel_layout = QVBoxLayout(self.relations_body)
-            rel_layout.setContentsMargins(8, 6, 8, 6)
-            rel_layout.setSpacing(6)
             for rel in hit.relations:
-                direction_label = strings.KNOWLEDGE_RELATION_DIRECTION.get(rel.direction, rel.direction)
-                en_part = f" ({rel.related_en})" if rel.related_en else ""
                 rel_line = strings.KNOWLEDGE_RELATION_HEADER.format(
-                    direction=direction_label,
+                    direction=strings.KNOWLEDGE_RELATION_DIRECTION.get(rel.direction, rel.direction),
                     rel_type=rel.relation_type,
                     zh=rel.related_zh,
-                    en_part=en_part,
+                    en_part=f" ({rel.related_en})" if rel.related_en else "",
                     entity_id=rel.related_entity_id,
                 )
-                rel_label = _wrap_label(QLabel(rel_line, self.relations_body))
-                rel_label.setObjectName("statusText")
-                rel_layout.addWidget(rel_label)
-                ev_label = _wrap_label(
-                    QLabel(
-                        strings.KNOWLEDGE_RELATION_EVIDENCE.format(
-                            file=rel.source_file, key=rel.evidence_key
-                        ),
+                rel_layout.addWidget(_plain_label(rel_line, self.relations_body, object_name="statusText"))
+                rel_layout.addWidget(
+                    _plain_label(
+                        strings.KNOWLEDGE_RELATION_EVIDENCE.format(file=rel.source_file, key=rel.evidence_key),
                         self.relations_body,
+                        object_name="captionText",
                     )
                 )
-                ev_label.setObjectName("captionText")
-                rel_layout.addWidget(ev_label)
-            self.relations_body.hide()
-            self.relations_toggle.toggled.connect(self._on_relations_toggled)
-            layout.addWidget(self.relations_toggle, 0, Qt.AlignmentFlag.AlignLeft)
-            layout.addWidget(self.relations_body)
 
-        # Read-only copy actions (never auto-locks or writes to local glossaries)
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 2, 0, 0)
         actions.setSpacing(6)
-        self.copy_zh_button = QPushButton(strings.KNOWLEDGE_COPY_ZH, self)
-        self.copy_en_button = QPushButton(strings.KNOWLEDGE_COPY_EN, self)
-        self.copy_pair_button = QPushButton(strings.KNOWLEDGE_COPY_PAIR, self)
-        for button, value in (
-            (self.copy_zh_button, hit.zh),
-            (self.copy_en_button, hit.en),
-            (self.copy_pair_button, f"{hit.zh} ({hit.en})" if hit.zh and hit.en else (hit.zh or hit.en)),
-        ):
-            button.setObjectName("linkButton")
-            button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-            button.setEnabled(bool(value))
-            button.clicked.connect(lambda _checked=False, text=value: self._copy(text))
+        pair_copy = f"{hit.zh} ({hit.en})" if hit.zh and hit.en else (hit.zh or hit.en)
+        self.copy_zh_button = make_button(
+            strings.KNOWLEDGE_COPY_ZH, self, object_name="linkButton",
+            focus_policy=Qt.FocusPolicy.TabFocus, enabled=bool(hit.zh), clicked=lambda: self._copy(hit.zh),
+        )
+        self.copy_en_button = make_button(
+            strings.KNOWLEDGE_COPY_EN, self, object_name="linkButton",
+            focus_policy=Qt.FocusPolicy.TabFocus, enabled=bool(hit.en), clicked=lambda: self._copy(hit.en),
+        )
+        self.copy_pair_button = make_button(
+            strings.KNOWLEDGE_COPY_PAIR, self, object_name="linkButton",
+            focus_policy=Qt.FocusPolicy.TabFocus, enabled=bool(pair_copy), clicked=lambda: self._copy(pair_copy),
+        )
+        for button in (self.copy_zh_button, self.copy_en_button, self.copy_pair_button):
             actions.addWidget(button)
         actions.addStretch(1)
         layout.addLayout(actions)
+
+    def _add_collapsible_section(
+        self, parent_layout: QVBoxLayout, count: int, show_tpl: str, hide_tpl: str
+    ) -> tuple[QPushButton, QFrame, QVBoxLayout]:
+        toggle = make_button(show_tpl.format(n=count), self, object_name="linkButton", checkable=True)
+        toggle.setIcon(icon("chevron-right"))
+        toggle.setIconSize(QSize(14, 14))
+        toggle.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        body, body_layout = _sub_card(self)
+        body.hide()
+
+        def on_toggle(expanded: bool) -> None:
+            body.setVisible(expanded)
+            toggle.setText((hide_tpl if expanded else show_tpl).format(n=count))
+            toggle.setIcon(icon("chevron-down" if expanded else "chevron-right"))
+
+        toggle.toggled.connect(on_toggle)
+        parent_layout.addWidget(toggle, 0, Qt.AlignmentFlag.AlignLeft)
+        parent_layout.addWidget(body)
+        return toggle, body, body_layout
 
     def _on_gloss_toggled(self, expanded: bool) -> None:
         if self.gloss_label is not None:
@@ -378,34 +335,8 @@ class KnowledgeHitCard(QFrame):
         if self.gloss_toggle is not None:
             self.gloss_toggle.setText(strings.KNOWLEDGE_GLOSS_HIDE if expanded else strings.KNOWLEDGE_GLOSS_SHOW)
 
-    def _on_contexts_toggled(self, expanded: bool) -> None:
-        if self.contexts_body is not None:
-            self.contexts_body.setVisible(expanded)
-        if self.contexts_toggle is not None:
-            n = len(self.hit.contexts)
-            self.contexts_toggle.setText(
-                strings.KNOWLEDGE_CONTEXTS_HIDE.format(n=n)
-                if expanded
-                else strings.KNOWLEDGE_CONTEXTS_SHOW.format(n=n)
-            )
-            self.contexts_toggle.setIcon(icon("chevron-down" if expanded else "chevron-right"))
-
-    def _on_relations_toggled(self, expanded: bool) -> None:
-        if self.relations_body is not None:
-            self.relations_body.setVisible(expanded)
-        if self.relations_toggle is not None:
-            n = len(self.hit.relations)
-            self.relations_toggle.setText(
-                strings.KNOWLEDGE_RELATIONS_HIDE.format(n=n)
-                if expanded
-                else strings.KNOWLEDGE_RELATIONS_SHOW.format(n=n)
-            )
-            self.relations_toggle.setIcon(icon("chevron-down" if expanded else "chevron-right"))
-
     def _copy(self, text: str) -> None:
-        clipboard = QGuiApplication.clipboard()
-        if clipboard is not None and text:
-            clipboard.setText(text)
+        if copy_to_clipboard(text):
             self.copied.emit(text)
 
 
@@ -441,29 +372,27 @@ class KnowledgePanel(QFrame):
         outer.setContentsMargins(0, 8, 0, 8) if compact else outer.setContentsMargins(12, 10, 12, 10)
         outer.setSpacing(6)
 
-        # Header row
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(6)
-        self.toggle_button = QPushButton(self)
-        self.toggle_button.setObjectName("commandButton")
-        self.toggle_button.setCheckable(True)
+        self.toggle_button = make_button(
+            "",
+            self,
+            object_name="commandButton",
+            checkable=True,
+            visible=collapsible,
+            focus_policy=Qt.FocusPolicy.TabFocus,
+        )
         self.toggle_button.setFixedWidth(34)
-        self.toggle_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.toggle_button.setAccessibleName(strings.KNOWLEDGE_PANEL_TITLE)
         self.toggle_button.setIconSize(QSize(16, 16))
         self.toggle_button.toggled.connect(self.set_expanded)
-        if not collapsible:
-            self.toggle_button.hide()
-        self.title_label = QLabel(strings.KNOWLEDGE_PANEL_TITLE, self)
-        self.title_label.setObjectName("sectionTitle")
-        self.title_label.setWordWrap(True)
+        self.title_label = make_label(strings.KNOWLEDGE_PANEL_TITLE, self, object_name="sectionTitle", word_wrap=True)
         self.title_label.setSizePolicy(
             QSizePolicy.Policy.Ignored if compact else QSizePolicy.Policy.Preferred,
             QSizePolicy.Policy.Preferred if compact else QSizePolicy.Policy.Fixed,
         )
-        self.lock_badge = QLabel(strings.KNOWLEDGE_LOCK_NOTE, self)
-        self.lock_badge.setObjectName("knowledgeNoLockBadge")
+        self.lock_badge = make_label(strings.KNOWLEDGE_LOCK_NOTE, self, object_name="knowledgeNoLockBadge")
         self.lock_badge.setTextFormat(Qt.TextFormat.PlainText)
         self.lock_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         header.addWidget(self.toggle_button, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -472,7 +401,6 @@ class KnowledgePanel(QFrame):
             header.addWidget(self.lock_badge, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         outer.addLayout(header)
 
-        # Collapsible body
         self._body = QWidget(self)
         self._body.setObjectName("inspectorBody")
         body = QVBoxLayout(self._body)
@@ -485,75 +413,56 @@ class KnowledgePanel(QFrame):
             self.lock_badge.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             body.addWidget(self.lock_badge)
 
-        self.subtitle_label = _wrap_label(QLabel(strings.KNOWLEDGE_PANEL_SUBTITLE, self._body))
-        self.subtitle_label.setObjectName("secondaryText")
-        body.addWidget(self.subtitle_label)
-
-        self.capability_notice = _wrap_label(QLabel(strings.KNOWLEDGE_CAPABILITY_UNAVAILABLE, self._body))
-        self.capability_notice.setObjectName("noticeText")
+        self.subtitle_label = _plain_label(strings.KNOWLEDGE_PANEL_SUBTITLE, self._body, object_name="secondaryText")
+        self.capability_notice = _plain_label(strings.KNOWLEDGE_CAPABILITY_UNAVAILABLE, self._body, object_name="noticeText")
         self.capability_notice.hide()
+        body.addWidget(self.subtitle_label)
         body.addWidget(self.capability_notice)
 
-        # Query input
-        query_label = QLabel(strings.KNOWLEDGE_QUERY_LABEL, self._body)
-        query_label.setObjectName("captionText")
         self.query_edit = QLineEdit(self._body)
         self.query_edit.setObjectName("searchField")
         self.query_edit.setPlaceholderText(strings.KNOWLEDGE_QUERY_PLACEHOLDER)
         self.query_edit.setAccessibleName(strings.KNOWLEDGE_QUERY_LABEL)
-        query_label.setBuddy(self.query_edit)
         self.query_edit.returnPressed.connect(self.submit_query)
         self.query_edit.textChanged.connect(self._on_query_changed)
-        body.addWidget(query_label)
+        body.addWidget(make_label(strings.KNOWLEDGE_QUERY_LABEL, self._body, object_name="captionText", buddy=self.query_edit))
         body.addWidget(self.query_edit)
 
-        # Controls row: top_k + category filter
         filters_row = QHBoxLayout()
         filters_row.setContentsMargins(0, 0, 0, 0)
         filters_row.setSpacing(6)
-        topk_label = QLabel(strings.KNOWLEDGE_TOPK_LABEL, self._body)
-        topk_label.setObjectName("captionText")
         self.top_k_combo = ChevronComboBox(self._body)
         self.top_k_combo.setAccessibleName(strings.KNOWLEDGE_TOPK_LABEL)
         self.top_k_combo.setToolTip(strings.KNOWLEDGE_TOPK_LABEL)
         for value in range(knowledge.TOP_K_MIN, knowledge.TOP_K_MAX + 1):
             self.top_k_combo.addItem(str(value), value)
         self.top_k_combo.setCurrentIndex(knowledge.DEFAULT_TOP_K - knowledge.TOP_K_MIN)
-        topk_label.setBuddy(self.top_k_combo)
-
-        cat_label = QLabel(strings.KNOWLEDGE_CATEGORY_LABEL, self._body)
-        cat_label.setObjectName("captionText")
         self.category_combo = ChevronComboBox(self._body)
         self.category_combo.setAccessibleName(strings.KNOWLEDGE_CATEGORY_LABEL)
         self.category_combo.setToolTip(strings.KNOWLEDGE_CATEGORY_LABEL)
         self.category_combo.addItem(strings.KNOWLEDGE_CATEGORY_ALL, None)
         for key, text in _CATEGORY_OPTIONS:
             self.category_combo.addItem(text, key)
-        self.category_combo.setSizeAdjustPolicy(
-            ChevronComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-        )
+        self.category_combo.setSizeAdjustPolicy(ChevronComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.category_combo.setMinimumContentsLength(4)
         self.category_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        cat_label.setBuddy(self.category_combo)
-
-        filters_row.addWidget(topk_label)
+        filters_row.addWidget(make_label(strings.KNOWLEDGE_TOPK_LABEL, self._body, object_name="captionText", buddy=self.top_k_combo))
         filters_row.addWidget(self.top_k_combo)
-        filters_row.addWidget(cat_label)
+        filters_row.addWidget(make_label(strings.KNOWLEDGE_CATEGORY_LABEL, self._body, object_name="captionText", buddy=self.category_combo))
         filters_row.addWidget(self.category_combo, 1)
         body.addLayout(filters_row)
 
-        # Submit & clear buttons
         buttons_row = QHBoxLayout()
         buttons_row.setContentsMargins(0, 0, 0, 0)
         buttons_row.setSpacing(6)
-        self.submit_button = QPushButton(strings.KNOWLEDGE_SUBMIT_BUTTON, self._body)
-        self.submit_button.setObjectName("primaryButton")
-        self.submit_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.submit_button.clicked.connect(self.submit_query)
-        self.clear_button = QPushButton(strings.KNOWLEDGE_CLEAR_BUTTON, self._body)
-        self.clear_button.setObjectName("secondaryButton")
-        self.clear_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.clear_button.clicked.connect(self.clear_query)
+        self.submit_button = make_button(
+            strings.KNOWLEDGE_SUBMIT_BUTTON, self._body, object_name="primaryButton",
+            focus_policy=Qt.FocusPolicy.TabFocus, clicked=self.submit_query,
+        )
+        self.clear_button = make_button(
+            strings.KNOWLEDGE_CLEAR_BUTTON, self._body, object_name="secondaryButton",
+            focus_policy=Qt.FocusPolicy.TabFocus, clicked=self.clear_query,
+        )
         buttons_row.addWidget(self.submit_button)
         buttons_row.addWidget(self.clear_button)
         buttons_row.addStretch(1)
@@ -562,31 +471,23 @@ class KnowledgePanel(QFrame):
         self.field_error = FieldError(self._body)
         self.progress_line = ProgressLine(self._body)
         self.banner = Banner(self._body)
-        body.addWidget(self.field_error)
-        body.addWidget(self.progress_line)
-        body.addWidget(self.banner)
+        self.status_label = _plain_label("", self._body, object_name="secondaryText")
+        for widget in (self.field_error, self.progress_line, self.banner, self.status_label):
+            body.addWidget(widget)
 
-        self.status_label = _wrap_label(QLabel(self._body))
-        self.status_label.setObjectName("secondaryText")
-        body.addWidget(self.status_label)
-
-        # Abstention / no-hits status card
         self.abstain_card = QFrame(self._body)
         self.abstain_card.setObjectName("reviewStatus")
         self.abstain_card.setProperty("tone", "neutral")
         abstain_layout = QVBoxLayout(self.abstain_card)
         abstain_layout.setContentsMargins(10, 8, 10, 8)
         abstain_layout.setSpacing(4)
-        self.abstain_title = _wrap_label(QLabel(self.abstain_card))
-        self.abstain_title.setObjectName("statusText")
-        self.abstain_reason = _wrap_label(QLabel(self.abstain_card))
-        self.abstain_reason.setObjectName("secondaryText")
+        self.abstain_title = _plain_label("", self.abstain_card, object_name="statusText")
+        self.abstain_reason = _plain_label("", self.abstain_card, object_name="secondaryText")
         abstain_layout.addWidget(self.abstain_title)
         abstain_layout.addWidget(self.abstain_reason)
         self.abstain_card.hide()
         body.addWidget(self.abstain_card)
 
-        # Hit cards container
         self._hits_host = QWidget(self._body)
         self._hits_host.setObjectName("inspectorBody")
         self._hits_layout = QVBoxLayout(self._hits_host)
@@ -594,32 +495,17 @@ class KnowledgePanel(QFrame):
         self._hits_layout.setSpacing(8)
         body.addWidget(self._hits_host)
 
-        # Provenance & request ID summary card
-        self.provenance_card = QFrame(self._body)
-        self.provenance_card.setObjectName("knowledgeSubCard")
-        prov_layout = QVBoxLayout(self.provenance_card)
-        prov_layout.setContentsMargins(8, 6, 8, 6)
-        prov_layout.setSpacing(3)
-        prov_heading = _wrap_label(QLabel(strings.KNOWLEDGE_PROVENANCE_HEADING, self.provenance_card))
-        prov_heading.setObjectName("captionText")
-        self.provenance_rev_label = _wrap_label(QLabel(self.provenance_card))
-        self.provenance_rev_label.setObjectName("captionText")
-        self.provenance_detail_label = _wrap_label(QLabel(self.provenance_card))
-        self.provenance_detail_label.setObjectName("captionText")
-        self.request_id_label = _wrap_label(QLabel(self.provenance_card))
-        self.request_id_label.setObjectName("captionText")
-        self.request_id_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        prov_layout.addWidget(prov_heading)
-        diagnostics = QPushButton(strings.TRANSLATE_DIAGNOSTICS, self.provenance_card)
-        diagnostics.setObjectName("linkButton")
-        diagnostics.setCheckable(True)
+        self.provenance_card, prov_layout = _sub_card(self._body, spacing=3)
+        prov_layout.addWidget(_plain_label(strings.KNOWLEDGE_PROVENANCE_HEADING, self.provenance_card, object_name="captionText"))
+        diagnostics = make_button(strings.TRANSLATE_DIAGNOSTICS, self.provenance_card, object_name="linkButton", checkable=True)
         prov_layout.addWidget(diagnostics, 0, Qt.AlignmentFlag.AlignLeft)
+        self.provenance_rev_label = _plain_label("", self.provenance_card, object_name="captionText")
+        self.provenance_detail_label = _plain_label("", self.provenance_card, object_name="captionText")
+        self.request_id_label = _plain_label("", self.provenance_card, object_name="captionText", selectable=True)
         for label in (self.provenance_rev_label, self.provenance_detail_label, self.request_id_label):
             label.hide()
             diagnostics.toggled.connect(label.setVisible)
-        prov_layout.addWidget(self.provenance_rev_label)
-        prov_layout.addWidget(self.provenance_detail_label)
-        prov_layout.addWidget(self.request_id_label)
+            prov_layout.addWidget(label)
         self.provenance_card.hide()
         body.addWidget(self.provenance_card)
 
@@ -642,9 +528,7 @@ class KnowledgePanel(QFrame):
         show = True if not self._collapsible else bool(expanded)
         self._body.setVisible(show)
         self.toggle_button.setIcon(icon("chevron-down" if show else "chevron-right"))
-        self.toggle_button.setToolTip(
-            strings.KNOWLEDGE_PANEL_COLLAPSE if show else strings.KNOWLEDGE_PANEL_EXPAND
-        )
+        self.toggle_button.setToolTip(strings.KNOWLEDGE_PANEL_COLLAPSE if show else strings.KNOWLEDGE_PANEL_EXPAND)
         if self.toggle_button.isChecked() != show:
             self.toggle_button.blockSignals(True)
             self.toggle_button.setChecked(show)
@@ -655,10 +539,7 @@ class KnowledgePanel(QFrame):
         self._sync_controls()
 
     def is_capability_unavailable(self) -> bool:
-        return (
-            self._capabilities is not None
-            and knowledge.CAPABILITY_KNOWLEDGE_RETRIEVAL not in self._capabilities
-        )
+        return self._capabilities is not None and knowledge.CAPABILITY_KNOWLEDGE_RETRIEVAL not in self._capabilities
 
     def prefill(self, query: str, *, expand: bool = True, submit: bool = False) -> None:
         if expand:
@@ -680,8 +561,7 @@ class KnowledgePanel(QFrame):
 
     def _on_query_changed(self) -> None:
         if self.field_error.is_showing():
-            self.field_error.clear()
-            mark_field_invalid(self.query_edit, False)
+            clear_field_error(self.query_edit, self.field_error)
 
     def clear_query(self) -> None:
         self._cancel_in_flight()
@@ -694,22 +574,16 @@ class KnowledgePanel(QFrame):
         self._sync_controls()
 
     def submit_query(self) -> None:
-        if self._task is not None and not self._task.done():
-            return
-        if not self._api_client.is_configured or self.is_capability_unavailable():
+        if (self._task is not None and not self._task.done()) or not self._api_client.is_configured or self.is_capability_unavailable():
             return
         raw = self.query_edit.text().strip()
         if not raw:
-            self.field_error.show_error(strings.FIELD_ERROR_EMPTY_INPUT)
-            mark_field_invalid(self.query_edit, True)
-            self.query_edit.setFocus()
+            show_field_error(self.query_edit, self.field_error, strings.FIELD_ERROR_EMPTY_INPUT)
             return
         if len(raw) > knowledge.MAX_QUERY_SCALARS:
-            self.field_error.show_error(
-                strings.KNOWLEDGE_QUERY_TOO_LONG.format(max=knowledge.MAX_QUERY_SCALARS)
+            show_field_error(
+                self.query_edit, self.field_error, strings.KNOWLEDGE_QUERY_TOO_LONG.format(max=knowledge.MAX_QUERY_SCALARS)
             )
-            mark_field_invalid(self.query_edit, True)
-            self.query_edit.setFocus()
             return
         self._generation += 1
         generation = self._generation
@@ -723,16 +597,10 @@ class KnowledgePanel(QFrame):
         self._task = asyncio.ensure_future(self._run_query(generation, raw, top_k, categories))
 
     async def _run_query(
-        self,
-        generation: int,
-        query: str,
-        top_k: int,
-        categories: tuple[str, ...] | None,
+        self, generation: int, query: str, top_k: int, categories: tuple[str, ...] | None
     ) -> None:
         try:
-            response = await self._api_client.query_knowledge(
-                query, top_k=top_k, categories=categories
-            )
+            response = await self._api_client.query_knowledge(query, top_k=top_k, categories=categories)
         except ClientError as exc:
             if generation != self._generation or exc.code == ERROR_CANCELLED:
                 return
@@ -754,14 +622,12 @@ class KnowledgePanel(QFrame):
         self._clear_results()
         self._last_response = response
         self.banner.clear()
-        self.field_error.clear()
-        mark_field_invalid(self.query_edit, False)
+        clear_field_error(self.query_edit, self.field_error)
 
         if response.abstained or not response.hits:
             self.status_label.hide()
-            tone = "warn" if response.abstained else "neutral"
-            self.abstain_card.setProperty("tone", tone)
-            _repolish(self.abstain_card)
+            self.abstain_card.setProperty("tone", "warn" if response.abstained else "neutral")
+            repolish(self.abstain_card)
             self.abstain_title.setText(
                 strings.KNOWLEDGE_ABSTAINED_TITLE if response.abstained else strings.KNOWLEDGE_NO_HITS_TITLE
             )
@@ -777,11 +643,8 @@ class KnowledgePanel(QFrame):
                 self._hits_layout.addWidget(card)
                 self.hit_cards.append(card)
 
-        # Provenance & request id
         self.provenance_rev_label.setText(
-            strings.KNOWLEDGE_PROVENANCE_KNOWLEDGE_REV.format(
-                rev=_short_revision(response.knowledge_revision)
-            )
+            strings.KNOWLEDGE_PROVENANCE_KNOWLEDGE_REV.format(rev=_short_revision(response.knowledge_revision))
         )
         self.provenance_rev_label.setToolTip(response.knowledge_revision)
         prov = response.source_provenance
@@ -794,53 +657,34 @@ class KnowledgePanel(QFrame):
             )
         )
         self.provenance_detail_label.setToolTip(prov.terms_db_revision)
-        self.request_id_label.setText(
-            strings.REQUEST_ID_LABEL.format(request_id=response.request_id)
-        )
+        self.request_id_label.setText(strings.REQUEST_ID_LABEL.format(request_id=response.request_id))
         self.provenance_card.show()
 
     def render_error(self, exc: ClientError) -> None:
         self._clear_results()
         presentation = presentation_for(exc.code)
+        self.status_label.setText(strings.STATUS_BAR_LAST_REQUEST_FAILED)
+        self.status_label.show()
         if presentation.surface == SURFACE_FIELD:
-            self.field_error.show_error(presentation.message)
-            mark_field_invalid(self.query_edit, True)
-            self.query_edit.setFocus()
-            self.status_label.setText(strings.STATUS_BAR_LAST_REQUEST_FAILED)
-            self.status_label.show()
+            show_field_error(self.query_edit, self.field_error, presentation.message)
             return
         actions: list[tuple[str, Callable[[], None]]] = []
         if presentation.action == ACTION_RETRY and presentation.action_label:
             actions.append((presentation.action_label, self.submit_query))
-        elif (
-            presentation.action == ACTION_ENTER_TOKEN
-            and presentation.action_label
-            and callable(self._on_enter_token)
-        ):
+        elif presentation.action == ACTION_ENTER_TOKEN and presentation.action_label and callable(self._on_enter_token):
             actions.append((presentation.action_label, self._on_enter_token))
-        elif (
-            presentation.action == ACTION_OPEN_SETTINGS
-            and presentation.action_label
-            and callable(self._on_open_settings)
-        ):
+        elif presentation.action == ACTION_OPEN_SETTINGS and presentation.action_label and callable(self._on_open_settings):
             actions.append((presentation.action_label, self._on_open_settings))
         self.banner.show_message(
-            presentation.message,
-            presentation.severity,
-            actions=actions,
-            request_id=exc.request_id,
+            presentation.message, presentation.severity, actions=actions, request_id=exc.request_id
         )
-        self.status_label.setText(strings.STATUS_BAR_LAST_REQUEST_FAILED)
-        self.status_label.show()
 
     def cancel_background_work(self) -> None:
-        """Stop any in-flight knowledge query (window close or reset)."""
         self._generation += 1
         self._cancel_in_flight()
         self._task = None
 
     def set_api_client(self, api_client: Client) -> None:
-        """Replace the active client during a direct/remote hot switch."""
         self._api_client = api_client
         self._sync_controls()
 
@@ -861,17 +705,11 @@ class KnowledgePanel(QFrame):
         self._idle = idle
         self._last_response = None
         self.banner.clear()
-        self.field_error.clear()
-        mark_field_invalid(self.query_edit, False)
+        clear_field_error(self.query_edit, self.field_error)
         self.abstain_card.hide()
         self.provenance_card.hide()
         self.hit_cards.clear()
-        while self._hits_layout.count():
-            item = self._hits_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.deleteLater()
+        _clear_layout(self._hits_layout)
 
     def _sync_controls(self, *, busy: bool = False) -> None:
         configured = self._api_client.is_configured
@@ -889,12 +727,8 @@ class KnowledgePanel(QFrame):
             self.status_label.show()
         self.capability_notice.setVisible(unavailable)
         can_interact = configured and not unavailable and not busy
-        self.query_edit.setEnabled(can_interact)
-        self.top_k_combo.setEnabled(can_interact)
-        self.category_combo.setEnabled(can_interact)
-        self.submit_button.setEnabled(can_interact)
-        self.submit_button.setText(
-            strings.KNOWLEDGE_SUBMIT_LOADING if busy else strings.KNOWLEDGE_SUBMIT_BUTTON
-        )
+        for widget in (self.query_edit, self.top_k_combo, self.category_combo, self.submit_button):
+            widget.setEnabled(can_interact)
+        self.submit_button.setText(strings.KNOWLEDGE_SUBMIT_LOADING if busy else strings.KNOWLEDGE_SUBMIT_BUTTON)
         self.submit_button.setToolTip(tooltip)
         self.clear_button.setEnabled(not busy)

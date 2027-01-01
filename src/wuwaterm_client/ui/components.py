@@ -28,9 +28,11 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSpinBox,
     QStyle,
@@ -134,13 +136,141 @@ def apply_credential_backend(label: QLabel, raw_backend: str) -> None:
 
 
 def _clear_layout(layout: QHBoxLayout | QVBoxLayout) -> None:
-    """Remove and destroy every widget currently in a layout."""
+    """Remove and destroy every item currently in a layout."""
     while layout.count():
         item = layout.takeAt(0)
         widget = item.widget()
         if widget is not None:
             widget.setParent(None)
             widget.deleteLater()
+
+
+PROVIDER_LABELS = {
+    "deepseek": strings.LLM_PROVIDER_DEEPSEEK,
+    "openai": strings.LLM_PROVIDER_OPENAI,
+    "custom": strings.LLM_PROVIDER_CUSTOM,
+}
+
+
+class BootstrapBridge(QObject):
+    """Marshals worker-thread dictionary progress onto the Qt main thread."""
+
+    progressReceived = Signal(object)
+
+
+def copy_to_clipboard(text: str) -> bool:
+    clipboard = QGuiApplication.clipboard()
+    if clipboard is None or not text:
+        return False
+    clipboard.setText(text)
+    return True
+
+
+def make_card(
+    title: str, parent: QWidget, *, spacing: int = 8
+) -> tuple[QFrame, QVBoxLayout]:
+    """A titled card surface (``objectName="card"``) and its content layout."""
+    frame = QFrame(parent)
+    frame.setObjectName("card")
+    layout = QVBoxLayout(frame)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(spacing)
+    caption = QLabel(title, frame)
+    caption.setObjectName("cardTitle")
+    layout.addWidget(caption)
+    return frame, layout
+
+
+def make_scroll_area(
+    widget: QWidget, parent: QWidget, *, object_name: str | None = None
+) -> QScrollArea:
+    area = QScrollArea(parent)
+    if object_name:
+        area.setObjectName(object_name)
+    area.setWidget(widget)
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    return area
+
+
+def make_label(
+    text: str = "",
+    parent: QWidget | None = None,
+    *,
+    object_name: str | None = None,
+    word_wrap: bool = False,
+    buddy: QWidget | None = None,
+    selectable: bool = False,
+    visible: bool = True,
+) -> QLabel:
+    label = QLabel(text, parent) if text else QLabel(parent)
+    if object_name:
+        label.setObjectName(object_name)
+    if word_wrap:
+        label.setWordWrap(True)
+    if buddy is not None:
+        label.setBuddy(buddy)
+    if selectable:
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    if not visible:
+        label.setVisible(False)
+    return label
+
+
+def make_button(
+    text: str = "",
+    parent: QWidget | None = None,
+    *,
+    object_name: str | None = None,
+    clicked=None,
+    checkable: bool = False,
+    visible: bool = True,
+    enabled: bool = True,
+    tooltip: str | None = None,
+    focus_policy: Qt.FocusPolicy | None = None,
+) -> QPushButton:
+    button = QPushButton(text, parent) if text else QPushButton(parent)
+    if object_name:
+        button.setObjectName(object_name)
+    if checkable:
+        button.setCheckable(True)
+    if not visible:
+        button.setVisible(False)
+    if not enabled:
+        button.setEnabled(False)
+    if tooltip is not None:
+        button.setToolTip(tooltip)
+    if focus_policy is not None:
+        button.setFocusPolicy(focus_policy)
+    if clicked is not None:
+        button.clicked.connect(clicked)
+    return button
+
+
+def show_field_error(edit: QWidget, error: "FieldError", text: str) -> None:
+    error.show_error(text)
+    mark_field_invalid(edit, True)
+    edit.setFocus()
+
+
+def clear_field_error(edit: QWidget, error: "FieldError") -> None:
+    error.clear()
+    mark_field_invalid(edit, False)
+
+
+def confirm_yes_no(parent: QWidget, title: str, message: str) -> bool:
+    question = QMessageBox(parent)
+    question.setWindowTitle(title)
+    question.setText(message)
+    question.setIcon(QMessageBox.Icon.Question)
+    question.setStandardButtons(
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+    )
+    question.button(QMessageBox.StandardButton.Yes).setText(strings.DIALOG_YES_BUTTON)
+    question.button(QMessageBox.StandardButton.No).setText(strings.DIALOG_NO_BUTTON)
+    question.setDefaultButton(QMessageBox.StandardButton.No)
+    return question.exec() == QMessageBox.StandardButton.Yes
 
 
 class Banner(QFrame):
@@ -341,11 +471,8 @@ class Banner(QFrame):
         self._copy_button.setEnabled(self._request_id is not None)
 
     def _on_copy_clicked(self) -> None:
-        if not self._request_id:
-            return
-        clipboard = QGuiApplication.clipboard()
-        if clipboard is not None:
-            clipboard.setText(self._request_id)
+        if self._request_id:
+            copy_to_clipboard(self._request_id)
 
 
 class KindBadge(QFrame):
@@ -549,14 +676,7 @@ class EmptyStateCard(QFrame):
         *,
         secondary_action: tuple[str, Callable[[], None]] | None = None,
     ) -> None:
-        # The stretch that keeps the button centred is rebuilt with the row,
-        # so the whole layout is emptied rather than only its widgets.
-        while self._action_layout.count():
-            item = self._action_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.deleteLater()
+        _clear_layout(self._action_layout)
         if action is None and secondary_action is None:
             self._action_host.setVisible(False)
             return
