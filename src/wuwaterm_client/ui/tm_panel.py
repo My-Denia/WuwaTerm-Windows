@@ -19,7 +19,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 
 from .. import strings
 from .. import translation_memory as tm
@@ -133,21 +141,13 @@ class TranslationMemoryPanel(QFrame):
         self._summary: ReuseSummary | None = None
         self._loaded_lookup: tuple[tuple[object, ...], object] | None = None
 
-        self.title_label = QLabel(strings.TM_PANEL_TITLE, self)
-        self.title_label.setObjectName("sectionTitle")
+        self.title_label = QLabel(strings.TM_PANEL_TITLE, self, objectName="sectionTitle")
         # Wraps in the narrowest inspector instead of widening it.
         self.title_label.setWordWrap(True)
         self.count_label = QLabel(self)
-        self.count_label.setObjectName("secondaryText")
-        self.count_label.setWordWrap(True)
-        self.manage_button = QPushButton(strings.TM_PANEL_MANAGE, self)
-        self.manage_button.setObjectName("commandButton")
-        self.manage_button.setToolTip(strings.TM_DIALOG_TITLE)
+        self.manage_button = QPushButton(strings.TM_PANEL_MANAGE, self, objectName="commandButton", toolTip=strings.TM_DIALOG_TITLE)
         self.manage_button.clicked.connect(self.manage_requested.emit)
-        self.toggle_button = QPushButton(self)
-        self.toggle_button.setObjectName("commandButton")
-        self.toggle_button.setCheckable(True)
-        self.toggle_button.setChecked(True)
+        self.toggle_button = QPushButton(self, objectName="commandButton", checkable=True, checked=True)
         self.toggle_button.setFixedWidth(34)
         self.toggle_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.toggle_button.setAccessibleName(strings.TM_PANEL_TITLE)
@@ -161,38 +161,27 @@ class TranslationMemoryPanel(QFrame):
         header.addWidget(self.manage_button)
 
         self.badge_label = QLabel(strings.TM_PANEL_BADGE, self)
-        self.badge_label.setObjectName("secondaryText")
-        self.badge_label.setWordWrap(True)
         self.notice_label = QLabel(self)
-        self.notice_label.setObjectName("secondaryText")
-        self.notice_label.setWordWrap(True)
         self.reuse_label = QLabel(self)
-        self.reuse_label.setObjectName("secondaryText")
-        self.reuse_label.setWordWrap(True)
         self.reuse_label.hide()
         # A long source or target wraps inside the inspector; it never widens it.
         for label in (self.count_label, self.badge_label, self.notice_label, self.reuse_label):
+            label.setObjectName("secondaryText")
+            label.setWordWrap(True)
             label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
-        self._hits_host = QWidget(self)
-        self._hits_host.setObjectName("inspectorBody")
+        self._hits_host = QWidget(self, objectName="inspectorBody")
         self._hits_layout = QVBoxLayout(self._hits_host)
         self._hits_layout.setContentsMargins(0, 0, 0, 0)
         self._hits_layout.setSpacing(5)
 
-        self.confirm_button = QPushButton(strings.TM_PANEL_CONFIRM, self)
-        self.confirm_button.setObjectName("secondaryButton")
-        self.confirm_button.setToolTip(strings.TM_PANEL_CONFIRM_TOOLTIP)
-        self.confirm_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.confirm_button = QPushButton(strings.TM_PANEL_CONFIRM, self,
+                                          objectName="secondaryButton", toolTip=strings.TM_PANEL_CONFIRM_TOOLTIP, focusPolicy=Qt.FocusPolicy.TabFocus)
         self.confirm_button.clicked.connect(self.confirm_requested.emit)
-        self.check_button = QPushButton(strings.TM_PANEL_CHECK, self)
-        self.check_button.setObjectName("secondaryButton")
-        self.check_button.setToolTip(strings.TM_PANEL_CHECK_TOOLTIP)
-        self.check_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.check_button = QPushButton(strings.TM_PANEL_CHECK, self,
+                                        objectName="secondaryButton", toolTip=strings.TM_PANEL_CHECK_TOOLTIP, focusPolicy=Qt.FocusPolicy.TabFocus)
         self.check_button.clicked.connect(self.check_requested.emit)
-        self.fill_button = QPushButton(self)
-        self.fill_button.setObjectName("secondaryButton")
-        self.fill_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.fill_button = QPushButton(self, objectName="secondaryButton", focusPolicy=Qt.FocusPolicy.TabFocus)
         self.fill_button.setVisible(False)
         self.fill_button.clicked.connect(self.fill_requested.emit)
         # One action per row, hugging its own text: both labels are longer than
@@ -209,8 +198,7 @@ class TranslationMemoryPanel(QFrame):
         layout.setContentsMargins(0, 8, 0, 8)
         layout.setSpacing(6)
         layout.addLayout(header)
-        self._body = QWidget(self)
-        self._body.setObjectName("inspectorBody")
+        self._body = QWidget(self, objectName="inspectorBody")
         body = QVBoxLayout(self._body)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(6)
@@ -235,14 +223,12 @@ class TranslationMemoryPanel(QFrame):
         self.toggle_button.setIcon(icon("chevron-down" if expanded else "chevron-right"))
         self.toggle_button.setToolTip(strings.TM_PANEL_COLLAPSE if expanded else strings.TM_PANEL_EXPAND)
         if expanded:
-            if self._can_reuse_matches(self._active):
-                self._sync_active_controls()
-            else:
-                self._read_candidates()
+            self._read_candidates()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         if self.is_expanded():
+            self._loaded_lookup = None
             self._read_candidates()
 
     def is_expanded(self) -> bool:
@@ -266,132 +252,71 @@ class TranslationMemoryPanel(QFrame):
     def summary(self) -> ReuseSummary | None:
         return self._summary
 
-    def _can_reuse_matches(self, active: ActiveSegment | None) -> bool:
-        memory = self._memory
-        if (
-            active is None
-            or memory is None
-            or not memory.usable
-            or self._loaded_lookup is None
-            or not self._body.isVisibleTo(self.window())
-            or not active.source.strip()
-            or len(active.source) > MAX_SOURCE
-        ):
-            return False
-        return self._loaded_lookup == (active.lookup_key(), memory.reference_revision())
-
-    def _sync_active_controls(self) -> None:
-        active = self._active
-        if active is None:
-            return
-        self._set_actions_enabled(active.confirmable and bool(active.target.strip()), True)
-        if not self._matches:
-            self._set_notice(
-                strings.TM_PANEL_CONFIRM_NOT_READY
-                if not active.confirmable and active.target.strip()
-                else strings.TM_PANEL_NO_MATCH
-            )
-
     def set_context(self, active: ActiveSegment | None) -> None:
         """The segment the matches are read for, or None when there is none."""
         self._active = active
         self.clear_reuse()
-        if self._can_reuse_matches(active):
-            self._sync_active_controls()
-            return
         self._read_candidates()
 
     def refresh(self) -> None:
-        """Re-read the memory for the current segment. Reads only.
-
-        The notice goes back to the state of this segment: an outcome line (a
-        confirmation, a refusal) belongs to the moment it was shown, and the
-        workbench sets it again after a refresh when it still applies.
-        """
+        """Explicit store refresh. Discard the lookup even if the caret stayed put."""
         self.clear_reuse()
         self._loaded_lookup = None
         self._read_candidates()
 
     def _read_candidates(self) -> None:
         if not self._body.isVisibleTo(self.window()):
-            if self._loaded_lookup is not None and (
-                self._active is None or self._active.lookup_key() != self._loaded_lookup[0]
-            ):
-                self._loaded_lookup = None
             return
-        self._matches = []
-        self._loaded_lookup = None
-        self._clear_hits()
-        memory = self._memory
-        if memory is None:
-            self.count_label.setText("")
-            self._set_notice(strings.TM_PANEL_NO_MEMORY)
-            self._set_actions_enabled(False, False)
-            return
-        if not memory.usable:
-            self.count_label.setText(strings.TM_PANEL_COUNT.format(n=0))
-            self._set_notice(strings.TM_PANEL_UNUSABLE.format(reason=refusal_text(memory.error)))
-            self._set_actions_enabled(False, False)
-            return
-        active = self._active
-        if active is None:
-            self.count_label.setText(strings.TM_PANEL_COUNT.format(n=len(memory)))
-            self._set_notice(strings.TM_PANEL_NO_SEGMENT)
-            self._set_actions_enabled(False, True)
-            return
-        if not active.source.strip():
-            # A target-only gap (a pairing's unpaired target): nothing to look
-            # up, and a lookup of blank text is a refused value, not a broken
-            # file. Saying the file is broken here would be a false alarm.
-            self.count_label.setText(strings.TM_PANEL_COUNT.format(n=len(memory)))
-            self._set_notice(strings.TM_PANEL_NO_SOURCE)
-            self._set_actions_enabled(False, True)
-            return
-        if len(active.source) > MAX_SOURCE:
-            # Longer than the store holds: skip memory lookup, but keep Confirm
-            # enabled so a recognized long paragraph can still be protected.
-            self.count_label.setText(strings.TM_PANEL_COUNT.format(n=len(memory)))
-            self._set_notice(strings.TM_PANEL_SOURCE_TOO_LONG.format(
-                length=len(active.source), max=MAX_SOURCE))
-            self._set_actions_enabled(active.confirmable and bool(active.target.strip()), True)
-            return
-        self._set_actions_enabled(active.confirmable and bool(active.target.strip()), True)
-        count_out: list[int] = []
-        try:
-            self._matches = memory.lookup_segment(
-                active.source,
-                active.direction,
-                prev_source=active.prev_source,
-                next_source=active.next_source,
-                prev_unhashable=active.prev_unhashable,
-                next_unhashable=active.next_unhashable,
-                current_terms_db_revision=active.terms_db_revision,
-                current_game_version=active.game_version,
-                limit=MAX_LISTED_MATCHES,
-                count_out=count_out,
-            )
-        except (tm.TmError, OSError) as error:
-            self.count_label.setText(strings.TM_PANEL_COUNT.format(n=0))
-            self._set_notice(strings.TM_PANEL_UNUSABLE.format(reason=refusal_text(error)))
-            self._set_actions_enabled(False, False)
-            return
-        total_count = count_out[0] if count_out else len(memory)
-        total = strings.TM_PANEL_COUNT.format(n=total_count)
-        self._loaded_lookup = (active.lookup_key(), memory.reference_revision())
-        if not self._matches:
+        memory, active = self._memory, self._active
+        usable = memory is not None and memory.usable
+        source = active.source if active else ""
+        confirm = bool(active and source.strip() and active.confirmable and active.target.strip())
+        # Editing a translation changes actions, never the SQL lookup identity.
+        key = (active.lookup_key(), memory.reference_revision()) if usable and active else None
+        if key is None or key != self._loaded_lookup:
+            self._matches = []
+            self._loaded_lookup = None
+            self._clear_hits()
+            self._set_actions_enabled(usable and confirm, usable)
+            if not usable:
+                self.count_label.setText("" if memory is None else strings.TM_PANEL_COUNT.format(n=0))
+                self._set_notice(strings.TM_PANEL_NO_MEMORY if memory is None else
+                                 strings.TM_PANEL_UNUSABLE.format(reason=refusal_text(memory.error)))
+                return
+            if not source.strip() or len(source) > MAX_SOURCE:
+                # A target-only gap cannot be confirmed. A long source can
+                # still be protected locally even though it cannot be stored.
+                self.count_label.setText(strings.TM_PANEL_COUNT.format(n=len(memory)))
+                self._set_notice(strings.TM_PANEL_NO_SEGMENT if active is None else
+                                 strings.TM_PANEL_NO_SOURCE if not source.strip() else
+                                 strings.TM_PANEL_SOURCE_TOO_LONG.format(length=len(source), max=MAX_SOURCE))
+                return
+            count: list[int] = []
+            try:
+                self._matches = memory.lookup_segment(
+                    source, active.direction, prev_source=active.prev_source, next_source=active.next_source,
+                    prev_unhashable=active.prev_unhashable, next_unhashable=active.next_unhashable,
+                    current_terms_db_revision=active.terms_db_revision, current_game_version=active.game_version,
+                    limit=MAX_LISTED_MATCHES, count_out=count,
+                )
+            except (tm.TmError, OSError) as error:
+                self.count_label.setText(strings.TM_PANEL_COUNT.format(n=0))
+                self._set_notice(strings.TM_PANEL_UNUSABLE.format(reason=refusal_text(error)))
+                self._set_actions_enabled(False, False)
+                return
+            self._loaded_lookup = key
+            total = strings.TM_PANEL_COUNT.format(n=count[0] if count else len(memory))
+            if self._matches:
+                total += " · " + strings.TM_PANEL_MATCH_COUNT.format(n=len(self._matches))
+                self._set_notice("")
+                for match in self._matches:
+                    self._hits_layout.addWidget(self._match_card(match))
             self.count_label.setText(total)
-            self._set_notice(
-                strings.TM_PANEL_CONFIRM_NOT_READY
-                if not active.confirmable and active.target.strip()
-                else strings.TM_PANEL_NO_MATCH
-            )
-            return
-        self.count_label.setText(
-            total
-            + " · " + strings.TM_PANEL_MATCH_COUNT.format(n=len(self._matches)))
-        self._set_notice("")
-        for match in self._matches:
-            self._hits_layout.addWidget(self._match_card(match))
+        else:
+            self._set_actions_enabled(confirm, True)
+        if not self._matches:
+            self._set_notice(strings.TM_PANEL_CONFIRM_NOT_READY if not active.confirmable and active.target.strip()
+                             else strings.TM_PANEL_NO_MATCH)
 
     def show_notice(self, text: str) -> None:
         """One line about what just happened (a confirmation, a refusal)."""
@@ -484,5 +409,7 @@ class TranslationMemoryPanel(QFrame):
         footer.addWidget(apply_button, 0, Qt.AlignmentFlag.AlignRight)
         lines.addLayout(footer)
         for label in card.findChildren(QLabel):
+            label.setObjectName("secondaryText")
+            label.setWordWrap(True)
             label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         return card

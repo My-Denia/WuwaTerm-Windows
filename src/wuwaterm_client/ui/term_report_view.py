@@ -34,10 +34,8 @@ class TermReportMixin:
         self.terms_page.replacement_edit.clear()
 
     def _finding_position(self):
-        index = self.current_finding_index()
-        if index < 0:
-            return self._review_position
-        return self.terms_page.findings.current_row_id(), self._finding_record(index), index
+        place = self._current_place()
+        return (place["row_id"], place["ref"], place["finding_index"]) if place else self._review_position
 
     @property
     def _report(self) -> dict | None:
@@ -47,19 +45,24 @@ class TermReportMixin:
         self._review_position = self._finding_position()
         self._terms = None
         self._term_summary = None
-        if not force and not self.terms_page.isVisibleTo(self) and self._payload.get("segments"):
-            # Retain the hidden model rows so reopening diffs incrementally
-            # via apply_rows() instead of cold-inserting and re-sorting every row.
-            self._term_rows_dirty = True
-            return
-        self._term_rows_dirty = False
-        self._render_ambiguous()
-        self.terms_page.findings.clear()
-        self.terms_page.findings.hide()
-        self.terms_page.term_toolbar.hide()
+        self._term_rows_dirty = not force and not self.terms_page.isVisibleTo(self) and bool(self._payload.get("segments"))
+        if not self._term_rows_dirty:
+            self._clear_term_lists()
+
+    def _clear_term_lists(self) -> None:
+        page = self.terms_page
+        with QSignalBlocker(page.findings), QSignalBlocker(page.ambiguous_list):
+            for listing in (page.findings, page.ambiguous_list):
+                if listing.source_model.rowCount():
+                    listing.clear()
+        page.findings.hide()
+        page.term_toolbar.hide()
+        page.ambiguous_area.hide()
+        page.ambiguous_toggle.hide()
 
     def _show_term_report(self, report: dict, *, state: str = "current") -> None:
-        self._show_review(sr.term_review(self._controller.edits.ownership, self._payload, document=report, state=state), state, quiet=False)
+        terms = sr.term_review(self._controller.edits.ownership, self._payload, document=report, state=state)
+        self._show_review(terms, state, quiet=False)
         self._update_controls()
 
     def _can_restore_segment_terms(self) -> bool:
@@ -80,82 +83,47 @@ class TermReportMixin:
                 report = sr.expand_result(record, payload["source"], payload["target"])
                 yield from (f for f in report["findings"] if not sr.is_ambiguous_mention(f))
 
-    def _restore_segment_terms(self, *, details: bool = False) -> bool:
+    def _restore_segment_terms(self, *, details: bool = False) -> None:
         """A cleared report stays deferred until its header or rows are needed."""
-        if self._terms is not None or not self._can_restore_segment_terms():
-            return False
-        if details or self.terms_page.isVisibleTo(self):
-            return self._show_segment_term_report()
-        if self._term_summary is not None or not self.inspector_scroll.isVisibleTo(self):
-            return False
-        return self._show_segment_term_report(summary_only=True)
+        if self._terms is None and self._can_restore_segment_terms() and (
+                details or self.terms_page.isVisibleTo(self) or
+                (self._term_summary is None and self.inspector_scroll.isVisibleTo(self))):
+            self._show_segment_term_report(details=details)
 
-    def _show_segment_term_report(self, *, summary_only: bool = False) -> bool:
-        if not self._payload.get("segments"):
-            return False
+    def _show_segment_term_report(self, *, details: bool = False) -> bool:
         edits, reviews = self._controller.edits, self._controller.reviews
-        if edits.records(reviews.term_basis) is None:
+        if not self._payload.get("segments") or edits.records(reviews.term_basis) is None:
             return False
         state = "saved" if reviews.term_basis is None else "current"
-        if summary_only:
-            self._term_summary = sr.segment_term_summary(
-                edits.review_payload(), edits.current_pairs(), reviews.term_basis,
-                reviews.review_features(), reviews.report_scope_indices,
-            )
-            if self._term_summary is None:
-                return False
-            self._set_review_state(state)
-            return True
-        terms = sr.term_review(
-            edits.ownership, edits.review_payload(), edits.current_pairs(), basis=reviews.term_basis,
-            features=reviews.review_features(), scope=reviews.report_scope_indices,
-        )
+        payload, pairs = edits.review_payload(), edits.current_pairs()
+        features, scope = reviews.review_features(), reviews.report_scope_indices
+        if not details and not self.terms_page.isVisibleTo(self):
+            self._clear_term_rows()
+            self._term_summary = sr.segment_term_summary(payload, pairs, reviews.term_basis, features, scope)
+            if self._term_summary is not None:
+                self._controller.reviews.set_review_state(state)
+            return self._term_summary is not None
+        terms = sr.term_review(edits.ownership, payload, pairs, basis=reviews.term_basis, features=features, scope=scope)
         if terms is None:
             return False
         self._show_review(terms, state, quiet=True)
         return True
 
     def _show_review(self, terms: sr.TermReview, state: str, *, quiet: bool) -> None:
-        empty = self._terms is None and not terms.places and not terms.ambiguous
         self._review_position = self._finding_position()
-        self._terms = terms
-        self._term_summary = terms.summary()
+        self._terms, self._term_summary = terms, terms.summary()
         if self.memory_scroll.isVisibleTo(self) or self.reference_scroll.isVisibleTo(self):
-            self._refresh_tm_panel()
-        self._set_review_state(state, request_id=terms.report["request_id"])
+            self._follow_references()
+        self._controller.reviews.set_review_state(state, request_id=terms.report["request_id"])
 
-        if quiet and empty:
-            if self.terms_page.findings.source_model.rowCount():
-                with QSignalBlocker(self.terms_page.findings):
-                    self.terms_page.findings.clear()
-                self.terms_page.findings.hide()
-                self.terms_page.term_toolbar.hide()
-            if self.terms_page.ambiguous_list.source_model.rowCount():
-                with QSignalBlocker(self.terms_page.ambiguous_list):
-                    self.terms_page.ambiguous_list.clear()
-                self._render_ambiguous()
-            self._term_rows_dirty = False
-            # The edit already cleared both lists. Only the coverage and the
-            # empty-state message can change when no findings survived.
-            self._render_finding(-1)
-        elif not self.terms_page.isVisibleTo(self) and (terms.places or terms.ambiguous):
-            if quiet and self._payload.get("segments"):
-                # Keep segmented rows intact while hidden; reopening diffs into
-                # them incrementally instead of resetting and re-sorting all rows.
-                self._term_rows_dirty = True
-            else:
-                # Fresh document report while hidden: drop previous report's rows
-                # and project only the latest report when the inspector opens.
-                with QSignalBlocker(self.terms_page.findings), QSignalBlocker(self.terms_page.ambiguous_list):
-                    self.terms_page.findings.clear()
-                    self.terms_page.ambiguous_list.clear()
-                self._term_rows_dirty = True
-        else:
+        self._term_rows_dirty = not self.terms_page.isVisibleTo(self)
+        if not self._term_rows_dirty:
             self._show_term_rows(quiet=quiet)
+        elif not quiet:  # Only segmented reports can reconcile retained rows.
+            self._clear_term_lists()
 
     def _show_term_rows(self, *, quiet: bool) -> None:
         self._term_rows_dirty = False
-        previous, ref, row = self._review_position
         terms = self._terms
         # The source model stays in manuscript order. Qt maps this same
         # selection through both the status filter and the term sort.
@@ -190,58 +158,44 @@ class TermReportMixin:
                     state=review_states.for_verdict(place["verdict"], saved=saved, recheck=stale),
                     user_data=fid, group=rank, filter_keys=keys, row_id=fid,
                 )
-        with QSignalBlocker(self.terms_page.findings):
-            self.terms_page.findings.set_filter_key(self.terms_page.term_filter_combo.currentData())
-            self.terms_page.findings.apply_rows(rows)
-
-        # A segment refresh must not move the caret or scroll the editors.
-        if quiet or self._controller.reviews.term_mode == "segments":
-            resolved = self.terms_page.findings.source_model.row_for_id(previous)
-            if resolved >= 0:
-                row = resolved
-            elif quiet and ref is not None:
-                owner = self._replacement_owner
-                if (owner and owner[0] == previous and self.terms_page.replacement_edit.text() != owner[2]
-                        and ref[0] < len(self._payload["segments"])
-                        and self._payload["segments"][ref[0]]["status"] == "pending"):
-                    # The same word in a different window must not take a typed replacement.
-                    with QSignalBlocker(self.terms_page.findings):
-                        self.terms_page.findings.setCurrentRow(-1)
-                    self._render_finding(-1)
-                    self._render_ambiguous()
-                    return
-                row = next((p["finding_index"] for p in terms.places if p["ref"] == ref), row)
-        else:
-            row = -1
-        self._refresh_term_list(quiet=quiet, preferred_index=row)
+        self._refresh_term_list(quiet=quiet, rows=rows)
         self._render_ambiguous()
 
-    def _group_status_label(self, group: dict) -> str:
-        """The group header's status word. A saved result's basis is not the live
-        one yet, so a group that waits only for that check names the check
-        rather than a state this session cannot vouch for."""
-        if group.get("saved_count") and group["status"] == "pending":
-            return strings.MANUSCRIPT_TERM_GROUP_STATUS_SAVED
-        return strings.MANUSCRIPT_TERM_GROUP_STATUS.get(group["status"], group["status"])
+    def _restored_finding(self, quiet: bool) -> int | None:
+        if not quiet and self._controller.reviews.term_mode != "segments":
+            return -1
+        previous, ref, row = self._review_position
+        resolved = self.terms_page.findings.source_model.row_for_id(previous)
+        if resolved >= 0:
+            return resolved
+        if not quiet or ref is None:
+            return row
+        owner = self._replacement_owner
+        if (owner and owner[0] == previous and self.terms_page.replacement_edit.text() != owner[2]
+                and ref[0] < len(self._payload["segments"]) and self._payload["segments"][ref[0]]["status"] == "pending"):
+            return None  # Never hand a typed replacement to another occurrence.
+        return next((p["finding_index"] for p in self._terms.places if p["ref"] == ref), row)
 
-    def _refresh_term_list(self, *, quiet: bool = False, preferred_index: int = -1) -> None:
-        listing = self.terms_page.findings
+    def _refresh_term_list(self, *, quiet: bool = False, rows: list[ReviewRow] | None = None) -> None:
+        page, listing = self.terms_page, self.terms_page.findings
         mode = self._effective_term_view()
-        with QSignalBlocker(self.terms_page.term_view_combo), QSignalBlocker(listing):
-            self.terms_page.term_view_combo.setCurrentIndex(self.terms_page.term_view_combo.findData(mode))
-            listing.set_filter_key(self.terms_page.term_filter_combo.currentData())
-            target_col = 0 if mode == "grouped" else -1
-            if listing.proxy_model.sortColumn() != target_col:
-                listing.proxy_model.sort(target_col)
-            if not self.select_finding_index(preferred_index) and listing.count():
+        index = self.current_finding_index()
+        with QSignalBlocker(page.term_view_combo), QSignalBlocker(listing):
+            page.term_view_combo.setCurrentIndex(page.term_view_combo.findData(mode))
+            listing.set_filter_key(page.term_filter_combo.currentData())
+            if rows is not None:
+                listing.apply_rows(rows)
+                index = self._restored_finding(quiet)
+            column = 0 if mode == "grouped" else -1
+            if listing.proxy_model.sortColumn() != column:
+                listing.proxy_model.sort(column)
+            if index is None:
+                listing.setCurrentRow(-1)
+            elif not self.select_finding_index(index) and listing.count():
                 listing.setCurrentRow(0)
-            self.terms_page.term_toolbar.setVisible(bool(listing.source_model.rowCount()))
+            page.term_toolbar.setVisible(bool(listing.source_model.rowCount()))
             listing.setVisible(bool(listing.count()))
-        selected = self.current_finding_index()
-        if quiet or selected < 0:
-            self._render_finding(selected)
-        else:
-            self._select_finding(selected)
+        self._render_finding(self.current_finding_index(), locate=not quiet)
 
     def _show_distribution(self, index: int) -> None:
         """Keep the selected term's other renderings visible as the reader scrolls."""
@@ -255,8 +209,11 @@ class TermReportMixin:
             return
         unchecked = group["unverified_segments"]
         self.terms_page.terms_note.setVisible(len(group["distribution"]) > 1 or bool(unchecked) or bool(group["saved_count"]))
+        status = group["status"]
+        label = (strings.MANUSCRIPT_TERM_GROUP_STATUS_SAVED if group["saved_count"] and status == "pending"
+                 else strings.MANUSCRIPT_TERM_GROUP_STATUS.get(status, status))
         header = strings.MANUSCRIPT_TERM_GROUP_HEADER.format(
-            surface=group["surface"], count=group["count"], status=self._group_status_label(group),
+            surface=group["surface"], count=group["count"], status=label,
             distribution=group["distribution_text"],
         )
         if group["saved_count"]:

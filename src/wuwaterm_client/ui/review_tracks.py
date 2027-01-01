@@ -39,10 +39,10 @@ from PySide6.QtWidgets import (
 from .. import consistency_lqa as clqa
 from .. import segment_records as sr
 from .. import semantic_session as sessions
-from .. import structure as l1
 from .. import strings
-from .. import targeted_review as tr
+from .. import structure as l1
 from .. import structured_formats as sf
+from .. import targeted_review as tr
 from . import review_states
 from .components import ChevronComboBox, ChevronSpinBox, set_dynamic_property
 from .icons import icon
@@ -60,14 +60,14 @@ class _ElidingButton(QPushButton):
         policy.setHorizontalPolicy(QSizePolicy.Policy.Preferred)
         self.setSizePolicy(policy)
 
-    def minimumSizeHint(self) -> QSize:  # noqa: N802
+    def minimumSizeHint(self) -> QSize:
         hint = super().minimumSizeHint()
         metrics = self.fontMetrics()
         icon_w = self.iconSize().width() + 6 if not self.icon().isNull() else 0
         least = icon_w + metrics.horizontalAdvance(self.text()[:1] + "…") + 26
         return QSize(min(hint.width(), least), hint.height())
 
-    def paintEvent(self, event) -> None:  # noqa: N802
+    def paintEvent(self, event) -> None:
         if self.width() >= self.sizeHint().width():
             super().paintEvent(event)
             return
@@ -98,20 +98,15 @@ class LayersCardWidget(QFrame):
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(6)
 
-        self.layers_title = QLabel(strings.MANUSCRIPT_LAYERS_TITLE, self)
-        self.layers_title.setObjectName("sectionTitle")
+        self.layers_title = QLabel(strings.MANUSCRIPT_LAYERS_TITLE, self, objectName="sectionTitle")
         layout.addWidget(self.layers_title)
 
-        self.l1_title = QLabel(strings.MANUSCRIPT_L1_TITLE, self)
-        self.l1_title.setObjectName("statusText")
-        self.l1_title.setWordWrap(True)
-        self.l1_title.setToolTip(strings.MANUSCRIPT_L1_NOTE_DETAIL)
+        self.l1_title = QLabel(strings.MANUSCRIPT_L1_TITLE, self,
+                               objectName="statusText", wordWrap=True, toolTip=strings.MANUSCRIPT_L1_NOTE_DETAIL)
         layout.addWidget(self.l1_title)
 
-        self.l1_note = QLabel(strings.MANUSCRIPT_L1_NOTE, self)
-        self.l1_note.setObjectName("secondaryText")
-        self.l1_note.setWordWrap(True)
-        self.l1_note.setToolTip(strings.MANUSCRIPT_L1_NOTE_DETAIL)
+        self.l1_note = QLabel(strings.MANUSCRIPT_L1_NOTE, self,
+                              objectName="secondaryText", wordWrap=True, toolTip=strings.MANUSCRIPT_L1_NOTE_DETAIL)
         layout.addWidget(self.l1_note)
 
         self.l1_run_button = _ElidingButton(strings.MANUSCRIPT_L1_RUN.format(count=0), self)
@@ -119,10 +114,8 @@ class LayersCardWidget(QFrame):
         self.l1_run_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.l1_run_button, 0, Qt.AlignmentFlag.AlignLeft)
 
-        self.l1_status = QLabel(strings.MANUSCRIPT_L1_NOT_RUN, self)
-        self.l1_status.setObjectName("secondaryText")
-        self.l1_status.setTextFormat(Qt.TextFormat.PlainText)
-        self.l1_status.setWordWrap(True)
+        self.l1_status = QLabel(strings.MANUSCRIPT_L1_NOT_RUN, self,
+                                objectName="secondaryText", textFormat=Qt.TextFormat.PlainText, wordWrap=True)
         layout.addWidget(self.l1_status)
 
         self.l1_list = ModelListView(self, fit_rows=3)
@@ -132,17 +125,12 @@ class LayersCardWidget(QFrame):
         self.l1_list.hide()
         layout.addWidget(self.l1_list)
 
-        self.l2_overview = QLabel(self)
-        self.l2_overview.setObjectName("secondaryText")
-        self.l2_overview.setTextFormat(Qt.TextFormat.PlainText)
-        self.l2_overview.setWordWrap(True)
+        self.l2_overview = QLabel(self, objectName="secondaryText", textFormat=Qt.TextFormat.PlainText, wordWrap=True)
         self.l2_overview.hide()
         layout.addWidget(self.l2_overview)
 
-        self.consistency_overview = QLabel(strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_NONE, self)
-        self.consistency_overview.setObjectName("secondaryText")
-        self.consistency_overview.setTextFormat(Qt.TextFormat.PlainText)
-        self.consistency_overview.setWordWrap(True)
+        self.consistency_overview = QLabel(strings.MANUSCRIPT_CONSISTENCY_OVERVIEW_NONE, self,
+                                           objectName="secondaryText", textFormat=Qt.TextFormat.PlainText, wordWrap=True)
         layout.addWidget(self.consistency_overview)
 
     def set_busy(self, busy: bool, review) -> None:
@@ -234,6 +222,26 @@ class LayersCardWidget(QFrame):
         self.l1_list.fit_height()
 
 
+def _review_toggle(parent, layout):
+    button = _ElidingButton(parent=parent)
+    button.setObjectName("commandButton")
+    button.setCheckable(True)
+    button.setIconSize(QSize(16, 16))
+    button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+    button.hide()
+    layout.addWidget(button, 0, Qt.AlignmentFlag.AlignLeft)
+    return button
+
+
+def _review_combo(parent, name, width=8):
+    combo = ChevronComboBox(parent)
+    combo.setAccessibleName(name)
+    combo.setSizeAdjustPolicy(ChevronComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+    combo.setMinimumContentsLength(width)
+    combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+    return combo
+
+
 class TermsTrackWidget(QWidget):
     """Inspect one occurrence in the manuscript or grouped by term."""
 
@@ -250,33 +258,22 @@ class TermsTrackWidget(QWidget):
         term_details.setContentsMargins(0, 0, 0, 0)
         term_details.setSpacing(8)
 
-        self.terms_note = QLabel(strings.MANUSCRIPT_TERMS_NOTE, self)
-        self.terms_note.setObjectName("secondaryText")
-        self.terms_note.setWordWrap(True)
-        self.terms_note.setTextFormat(Qt.TextFormat.PlainText)
+        self.terms_note = QLabel(strings.MANUSCRIPT_TERMS_NOTE, self,
+                                 objectName="secondaryText", wordWrap=True, textFormat=Qt.TextFormat.PlainText)
 
-        self.term_toolbar = QWidget(self)
-        self.term_toolbar.setObjectName("inspectorBody")
+        self.term_toolbar = QWidget(self, objectName="inspectorBody")
         term_bar = QHBoxLayout(self.term_toolbar)
         term_bar.setContentsMargins(0, 0, 0, 0)
         term_bar.setSpacing(6)
-        self.term_view_combo = ChevronComboBox(self.term_toolbar)
+        self.term_view_combo = _review_combo(self.term_toolbar, strings.MANUSCRIPT_TERM_VIEW_LABEL, 5)
         self.term_view_combo.addItem(strings.MANUSCRIPT_TERM_VIEW_GROUPED, "grouped")
         self.term_view_combo.addItem(strings.MANUSCRIPT_TERM_VIEW_ORDER, "order")
-        self.term_view_combo.setAccessibleName(strings.MANUSCRIPT_TERM_VIEW_LABEL)
         self.term_view_combo.setToolTip(strings.MANUSCRIPT_TERM_VIEW_LABEL)
-        self.term_view_combo.setSizeAdjustPolicy(ChevronComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.term_view_combo.setMinimumContentsLength(5)
-        self.term_view_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
 
-        self.term_filter_combo = ChevronComboBox(self.term_toolbar)
+        self.term_filter_combo = _review_combo(self.term_toolbar, strings.MANUSCRIPT_TERM_FILTER_LABEL, 3)
         for key, label_text in TERM_FILTER_LABELS.items():
             self.term_filter_combo.addItem(label_text, key)
-        self.term_filter_combo.setAccessibleName(strings.MANUSCRIPT_TERM_FILTER_LABEL)
         self.term_filter_combo.setToolTip(strings.MANUSCRIPT_TERM_FILTER_LABEL)
-        self.term_filter_combo.setSizeAdjustPolicy(ChevronComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.term_filter_combo.setMinimumContentsLength(3)
-        self.term_filter_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         term_bar.addWidget(self.term_view_combo, 1)
         term_bar.addWidget(self.term_filter_combo, 1)
         self.term_toolbar.hide()
@@ -284,14 +281,11 @@ class TermsTrackWidget(QWidget):
 
         self.findings = ModelListView(self, fit_rows=3)
         self.findings.proxy_model.setSortRole(GROUP_ORDER_ROLE)
-        self.findings.setUniformItemSizes(True)
-        self.findings.setWordWrap(False)
-        self.findings.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.findings.set_uniform_rows(elide=Qt.TextElideMode.ElideRight)
         self.findings.setToolTip(strings.MANUSCRIPT_TERMS_NOTE)
         self.findings.setAccessibleName(strings.MANUSCRIPT_INSPECTOR_TITLE)
         term_details.addWidget(self.findings)
-        self.replacement_area = QWidget(self)
-        self.replacement_area.setObjectName("inspectorBody")
+        self.replacement_area = QWidget(self, objectName="inspectorBody")
         replacement = QHBoxLayout(self.replacement_area)
         replacement.setContentsMargins(0, 0, 0, 0)
         self.replacement_edit = QLineEdit(self.replacement_area)
@@ -303,22 +297,13 @@ class TermsTrackWidget(QWidget):
         self.replacement_area.hide()
         self.replacement_edit.returnPressed.connect(self.replace_button.click)
 
-        self.ambiguous_toggle = _ElidingButton(parent=self)
-        self.ambiguous_toggle.setObjectName("commandButton")
-        self.ambiguous_toggle.setCheckable(True)
-        self.ambiguous_toggle.setIconSize(QSize(16, 16))
-        self.ambiguous_toggle.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.ambiguous_toggle.hide()
-        term_details.addWidget(self.ambiguous_toggle, 0, Qt.AlignmentFlag.AlignLeft)
-
-        self.ambiguous_area = QWidget(self)
-        self.ambiguous_area.setObjectName("inspectorBody")
+        self.ambiguous_toggle = _review_toggle(self, term_details)
+        self.ambiguous_area = QWidget(self, objectName="inspectorBody")
         ambiguous = QVBoxLayout(self.ambiguous_area)
         ambiguous.setContentsMargins(0, 0, 0, 0)
         ambiguous.setSpacing(6)
-        self.ambiguous_note = QLabel(strings.MANUSCRIPT_AMBIGUOUS_NOTE, self.ambiguous_area)
-        self.ambiguous_note.setObjectName("secondaryText")
-        self.ambiguous_note.setWordWrap(True)
+        self.ambiguous_note = QLabel(strings.MANUSCRIPT_AMBIGUOUS_NOTE, self.ambiguous_area,
+                                     objectName="secondaryText", wordWrap=True)
         ambiguous.addWidget(self.ambiguous_note)
 
         self.ambiguous_list = ModelListView(self.ambiguous_area, fit_rows=3)
@@ -327,16 +312,11 @@ class TermsTrackWidget(QWidget):
         self.ambiguous_list.setAccessibleName(strings.MANUSCRIPT_AMBIGUOUS_LIST)
         ambiguous.addWidget(self.ambiguous_list)
 
-        self.ambiguous_actions = QWidget(self.ambiguous_area)
-        self.ambiguous_actions.setObjectName("inspectorBody")
+        self.ambiguous_actions = QWidget(self.ambiguous_area, objectName="inspectorBody")
         actions = QVBoxLayout(self.ambiguous_actions)
         actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(6)
-        self.ambiguous_combo = ChevronComboBox(self.ambiguous_actions)
-        self.ambiguous_combo.setAccessibleName(strings.MANUSCRIPT_AMBIGUOUS_CANDIDATE)
-        self.ambiguous_combo.setSizeAdjustPolicy(ChevronComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.ambiguous_combo.setMinimumContentsLength(8)
-        self.ambiguous_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.ambiguous_combo = _review_combo(self.ambiguous_actions, strings.MANUSCRIPT_AMBIGUOUS_CANDIDATE)
         actions.addWidget(self.ambiguous_combo)
         self.ambiguous_adopt_button = _ElidingButton(strings.MANUSCRIPT_AMBIGUOUS_ADOPT_BUTTON, self.ambiguous_actions)
         self.ambiguous_ignore_button = _ElidingButton(strings.MANUSCRIPT_AMBIGUOUS_IGNORE, self.ambiguous_actions)
@@ -346,71 +326,45 @@ class TermsTrackWidget(QWidget):
             actions.addWidget(button, 0, Qt.AlignmentFlag.AlignLeft)
         ambiguous.addWidget(self.ambiguous_actions)
 
-        self.ambiguous_state = QLabel(self.ambiguous_area)
-        self.ambiguous_state.setObjectName("secondaryText")
-        self.ambiguous_state.setTextFormat(Qt.TextFormat.PlainText)
-        self.ambiguous_state.setWordWrap(True)
+        self.ambiguous_state = QLabel(self.ambiguous_area,
+                                      objectName="secondaryText", textFormat=Qt.TextFormat.PlainText, wordWrap=True)
         ambiguous.addWidget(self.ambiguous_state)
         self.ambiguous_area.hide()
         term_details.addWidget(self.ambiguous_area)
 
         summary = QHBoxLayout()
         pair = QVBoxLayout()
-        self.finding_title = QLabel(strings.MANUSCRIPT_FINDING_PROMPT, self)
-        self.finding_title.setObjectName("findingTitle")
-        self.finding_title.setWordWrap(True)
-        self.finding_title.setTextFormat(Qt.TextFormat.PlainText)
+        self.finding_title = QLabel(strings.MANUSCRIPT_FINDING_PROMPT, self,
+                                    objectName="findingTitle", wordWrap=True, textFormat=Qt.TextFormat.PlainText)
         pair.addWidget(self.finding_title)
-        self.inspector_hint = QLabel(self)
-        self.inspector_hint.setObjectName("secondaryText")
-        self.inspector_hint.setWordWrap(True)
+        self.inspector_hint = QLabel(self, objectName="secondaryText", wordWrap=True)
         pair.addWidget(self.inspector_hint)
-        self.inspector_connect_button = QPushButton(strings.SETUP_CARD_CONNECT_BUTTON, self)
-        self.inspector_connect_button.setObjectName("linkButton")
+        self.inspector_connect_button = QPushButton(strings.SETUP_CARD_CONNECT_BUTTON, self, objectName="linkButton")
         self.inspector_connect_button.setVisible(False)
         pair.addWidget(self.inspector_connect_button, 0, Qt.AlignmentFlag.AlignLeft)
-        self.finding_pair = QLabel(self)
-        self.finding_pair.setObjectName("findingPair")
-        self.finding_pair.setTextFormat(Qt.TextFormat.PlainText)
-        self.finding_pair.setWordWrap(True)
+        self.finding_pair = QLabel(self, objectName="findingPair", textFormat=Qt.TextFormat.PlainText, wordWrap=True)
         summary.addLayout(pair, 1)
-        self.finding_verdict = QLabel(self)
-        self.finding_verdict.setObjectName("findingVerdict")
-        self.finding_verdict.setWordWrap(True)
+        self.finding_verdict = QLabel(self, objectName="findingVerdict", wordWrap=True)
         summary.addWidget(self.finding_verdict, 0, Qt.AlignmentFlag.AlignTop)
         term_details.addLayout(summary)
         term_details.addWidget(self.finding_pair)
         term_details.addWidget(self.replacement_area)
 
-        self.finding_reason = QLabel(self)
-        self.finding_reason.setObjectName("secondaryText")
-        self.finding_reason.setTextFormat(Qt.TextFormat.PlainText)
-        self.finding_reason.setWordWrap(True)
+        self.finding_reason = QLabel(self, objectName="secondaryText", textFormat=Qt.TextFormat.PlainText, wordWrap=True)
         self.finding_reason.hide()
         term_details.addWidget(self.finding_reason)
 
-        self.finding_rule = QLabel(self)
-        self.finding_rule.setObjectName("secondaryText")
-        self.finding_rule.setWordWrap(True)
-        self.finding_positions = QLabel(self)
-        self.finding_positions.setObjectName("secondaryText")
-        self.finding_positions.setWordWrap(True)
-        self.candidates_label = QLabel(self)
-        self.candidates_label.setWordWrap(True)
-        self.candidates_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.finding_rule = QLabel(self, objectName="secondaryText", wordWrap=True)
+        self.finding_positions = QLabel(self, objectName="secondaryText", wordWrap=True)
+        self.candidates_label = QLabel(self, wordWrap=True, textFormat=Qt.TextFormat.PlainText)
         term_details.addWidget(self.candidates_label)
 
-        self.choice_area = QWidget(self)
-        self.choice_area.setObjectName("inspectorBody")
+        self.choice_area = QWidget(self, objectName="inspectorBody")
         choice_layout = QVBoxLayout(self.choice_area)
         choice_layout.setContentsMargins(0, 0, 0, 0)
         choice_layout.setSpacing(6)
-        self.choice_combo = ChevronComboBox(self.choice_area)
-        self.choice_combo.setAccessibleName(strings.MANUSCRIPT_TERM_CHOICE_LABEL)
+        self.choice_combo = _review_combo(self.choice_area, strings.MANUSCRIPT_TERM_CHOICE_LABEL)
         self.choice_combo.currentTextChanged.connect(self.choice_combo.setToolTip)
-        self.choice_combo.setSizeAdjustPolicy(ChevronComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.choice_combo.setMinimumContentsLength(8)
-        self.choice_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.choice_button = _ElidingButton(strings.MANUSCRIPT_TERM_CHOICE_RECORD, self.choice_area)
         self.unchoice_button = _ElidingButton(strings.MANUSCRIPT_TERM_CHOICE_REMOVE, self.choice_area)
         choice_buttons = QHBoxLayout()
@@ -420,10 +374,7 @@ class TermsTrackWidget(QWidget):
             button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         choice_buttons.addWidget(self.choice_button)
-        self.choice_state = QLabel(self.choice_area)
-        self.choice_state.setObjectName("secondaryText")
-        self.choice_state.setTextFormat(Qt.TextFormat.PlainText)
-        self.choice_state.setWordWrap(True)
+        self.choice_state = QLabel(self.choice_area, objectName="secondaryText", textFormat=Qt.TextFormat.PlainText, wordWrap=True)
         self.choice_button.setToolTip(strings.MANUSCRIPT_TERM_CHOICE_NONE)
         self.choice_button.setAccessibleDescription(strings.MANUSCRIPT_TERM_CHOICE_NONE)
         choice_layout.addLayout(choice_buttons)
@@ -446,8 +397,7 @@ class TermsTrackWidget(QWidget):
         term_actions.addStretch(1)
         term_details.addLayout(term_actions)
 
-        self.manual_edit_label = QLabel(strings.MANUSCRIPT_MANUAL_EDIT, self)
-        self.manual_edit_label.setWordWrap(True)
+        self.manual_edit_label = QLabel(strings.MANUSCRIPT_MANUAL_EDIT, self, wordWrap=True)
         term_details.addWidget(self.manual_edit_label)
 
         term_details.addStretch(1)
@@ -602,75 +552,48 @@ class SemanticTrackWidget(QWidget):
         layout.setSpacing(10)
 
         notice = QHBoxLayout()
-        self.semantic_badge = QLabel(strings.MANUSCRIPT_SEMANTIC_EXPERIMENTAL, self)
-        self.semantic_badge.setObjectName("experimentalBadge")
-        self.semantic_badge.setToolTip(strings.MANUSCRIPT_SEMANTIC_EXPERIMENTAL_NOTE)
+        self.semantic_badge = QLabel(strings.MANUSCRIPT_SEMANTIC_EXPERIMENTAL, self,
+                                     objectName="experimentalBadge", toolTip=strings.MANUSCRIPT_SEMANTIC_EXPERIMENTAL_NOTE)
         notice.addWidget(self.semantic_badge)
-        self.semantic_note = QLabel(strings.MANUSCRIPT_SEMANTIC_NOTE, self)
-        self.semantic_note.setObjectName("secondaryText")
-        self.semantic_note.setWordWrap(True)
+        self.semantic_note = QLabel(strings.MANUSCRIPT_SEMANTIC_NOTE, self, objectName="secondaryText", wordWrap=True)
         notice.addWidget(self.semantic_note, 1)
         layout.addLayout(notice)
 
-        self.l2_note = QLabel(strings.MANUSCRIPT_L2_NOTE, self)
-        self.l2_note.setObjectName("secondaryText")
-        self.l2_note.setWordWrap(True)
+        self.l2_note = QLabel(strings.MANUSCRIPT_L2_NOTE, self, objectName="secondaryText", wordWrap=True)
         self.l2_note.hide()
         layout.addWidget(self.l2_note)
 
-        self.l2_covered = QLabel(self)
-        self.l2_covered.setObjectName("secondaryText")
-        self.l2_covered.setWordWrap(True)
+        self.l2_covered = QLabel(self, objectName="secondaryText", wordWrap=True)
         self.l2_covered.hide()
         layout.addWidget(self.l2_covered)
 
-        self.semantic_progress = QLabel(strings.MANUSCRIPT_SEMANTIC_NOT_RUN, self)
-        self.semantic_progress.setObjectName("statusText")
-        self.semantic_progress.setWordWrap(True)
+        self.semantic_progress = QLabel(strings.MANUSCRIPT_SEMANTIC_NOT_RUN, self, objectName="statusText", wordWrap=True)
 
         heading = QHBoxLayout()
-        self.issue_title = QLabel(strings.MANUSCRIPT_SEMANTIC_PROMPT, self)
-        self.issue_title.setObjectName("findingTitle")
-        self.issue_title.setTextFormat(Qt.TextFormat.PlainText)
-        self.issue_title.setWordWrap(True)
+        self.issue_title = QLabel(strings.MANUSCRIPT_SEMANTIC_PROMPT, self,
+                                  objectName="findingTitle", textFormat=Qt.TextFormat.PlainText, wordWrap=True)
         heading.addWidget(self.issue_title, 1)
-        self.issue_state = QLabel(self)
-        self.issue_state.setObjectName("findingVerdict")
+        self.issue_state = QLabel(self, objectName="findingVerdict")
         self.issue_state.setProperty("reviewState", review_states.UNEVALUATED)
         heading.addWidget(self.issue_state, 0, Qt.AlignmentFlag.AlignTop)
         layout.addLayout(heading)
 
-        self.issue_confidence = QLabel(self)
-        self.issue_confidence.setObjectName("secondaryText")
-        self.issue_confidence.setToolTip(strings.MANUSCRIPT_CONFIDENCE_NOTE)
-        self.issue_excerpts = QLabel(self)
-        self.issue_excerpts.setObjectName("findingPair")
-        self.issue_rationale = QLabel(self)
-        self.issue_suggestion = QLabel(self)
-        self.issue_suggestion.setObjectName("suggestionText")
-        self.issue_term_effect = QLabel(self)
-        self.issue_term_effect.setObjectName("secondaryText")
-        self.issue_repair_preview = QLabel(self)
-        self.issue_repair_preview.setObjectName("noticeText")
-        self.issue_repair_preview.hide()
-        self.issue_notice = QLabel(self)
-        self.issue_notice.setObjectName("noticeText")
-        for label in (
-            self.issue_confidence,
-            self.issue_excerpts,
-            self.issue_rationale,
-            self.issue_suggestion,
-            self.issue_term_effect,
-            self.issue_repair_preview,
-            self.issue_notice,
-        ):
-            label.setTextFormat(Qt.TextFormat.PlainText)
-            label.setWordWrap(True)
+        def detail(style=""):
+            label = QLabel(self, objectName=style, textFormat=Qt.TextFormat.PlainText, wordWrap=True)
             layout.addWidget(label)
+            return label
 
-        self.issue_alternative_button = QPushButton(self)
-        self.issue_alternative_button.setObjectName("linkButton")
-        self.issue_alternative_button.setCheckable(True)
+        self.issue_confidence = detail("secondaryText")
+        self.issue_confidence.setToolTip(strings.MANUSCRIPT_CONFIDENCE_NOTE)
+        self.issue_excerpts = detail("findingPair")
+        self.issue_rationale = detail()
+        self.issue_suggestion = detail("suggestionText")
+        self.issue_term_effect = detail("secondaryText")
+        self.issue_repair_preview = detail("noticeText")
+        self.issue_repair_preview.hide()
+        self.issue_notice = detail("noticeText")
+
+        self.issue_alternative_button = QPushButton(self, objectName="linkButton", checkable=True)
         self.issue_alternative_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.issue_alternative_button, 0, Qt.AlignmentFlag.AlignLeft)
 
@@ -701,8 +624,7 @@ class SemanticTrackWidget(QWidget):
         self.semantic_promote_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.semantic_promote_button, 0, Qt.AlignmentFlag.AlignLeft)
 
-        self.adjust_area = QWidget(self)
-        self.adjust_area.setObjectName("inspectorBody")
+        self.adjust_area = QWidget(self, objectName="inspectorBody")
         adjust = QVBoxLayout(self.adjust_area)
         adjust.setContentsMargins(0, 0, 0, 0)
         adjust_label = QLabel(strings.MANUSCRIPT_ADJUST_LABEL, self.adjust_area)
@@ -719,34 +641,16 @@ class SemanticTrackWidget(QWidget):
 
         self.semantic_list = ModelListView(self)
         # A two-line index. The detail view keeps both complete excerpts.
-        self.semantic_list.setUniformItemSizes(True)
-        self.semantic_list.setWordWrap(False)
-        self.semantic_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.semantic_list.set_uniform_rows(elide=Qt.TextElideMode.ElideMiddle)
         self.semantic_list.setMinimumHeight(76)
         self.semantic_list.setMaximumHeight(180)
         self.semantic_list.setAccessibleName(strings.MANUSCRIPT_TRACK_SEMANTIC.format(count="").strip())
         layout.addWidget(self.semantic_list)
 
-        self.low_toggle = _ElidingButton(parent=self)
-        self.low_toggle.setObjectName("commandButton")
-        self.low_toggle.setCheckable(True)
-        self.low_toggle.setIconSize(QSize(16, 16))
-        self.low_toggle.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.low_toggle.hide()
-        layout.addWidget(self.low_toggle, 0, Qt.AlignmentFlag.AlignLeft)
+        self.low_toggle = _review_toggle(self, layout)
+        self.handled_toggle = _review_toggle(self, layout)
 
-        self.handled_toggle = _ElidingButton(parent=self)
-        self.handled_toggle.setObjectName("commandButton")
-        self.handled_toggle.setCheckable(True)
-        self.handled_toggle.setChecked(False)
-        self.handled_toggle.setIconSize(QSize(16, 16))
-        self.handled_toggle.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.handled_toggle.hide()
-        layout.addWidget(self.handled_toggle, 0, Qt.AlignmentFlag.AlignLeft)
-
-        self.shortcuts_label = QLabel(strings.MANUSCRIPT_SHORTCUTS, self)
-        self.shortcuts_label.setObjectName("captionText")
-        self.shortcuts_label.setWordWrap(True)
+        self.shortcuts_label = QLabel(strings.MANUSCRIPT_SHORTCUTS, self, objectName="captionText", wordWrap=True)
         layout.addWidget(self.shortcuts_label)
         layout.addStretch(1)
 
@@ -766,54 +670,41 @@ class SemanticTrackWidget(QWidget):
 
     def render_rows(self, summary, revision) -> None:
         self.rendered_revision = revision
-        listed, covered, handled = summary.listed, summary.covered, summary.handled
-        self.has_rendered_summary = bool(listed or covered)
-        open_low = self.low_toggle.isChecked()
-        hide_handled = not self.handled_toggle.isChecked()
-        low = 0
-        rows = []
-        for issue, state in listed:
-            confidence = issue.issue.get("confidence")
-            done = state not in sessions.UNHANDLED
-            if done and hide_handled:
-                continue
-            if confidence == "low":
-                low += 1
-                if not open_low:
-                    continue
-            folded, segment, start = self.issue_position(issue)
-            rows.append(((folded, done, segment, start), issue, state))
-        rows.sort(key=lambda item: item[0])
-        self.l2_covered.setText(strings.MANUSCRIPT_L2_COVERED.format(count=covered))
-        self.l2_covered.setVisible(bool(covered))
-        self.low_toggle.setText((strings.MANUSCRIPT_L2_LOW_HIDE if open_low else strings.MANUSCRIPT_L2_LOW_SHOW)
-                                .format(count=low))
-        self.low_toggle.setIcon(icon("chevron-down" if open_low else "chevron-right"))
-        self.low_toggle.setVisible(bool(low))
-        self.l2_note.setVisible(bool(low) and not open_low)
-        show_handled = not hide_handled
-        self.handled_toggle.setText(
-            (strings.MANUSCRIPT_L2_HANDLED_HIDE if show_handled else strings.MANUSCRIPT_L2_HANDLED_SHOW)
-            .format(count=handled)
-        )
-        self.handled_toggle.setIcon(icon("chevron-down" if show_handled else "chevron-right"))
-        self.handled_toggle.setVisible(bool(handled))
-        # LiveIssue has identity semantics. The text on the model row names
-        # the original excerpts, only the displayed decision can change.
+        self.has_rendered_summary = bool(summary.listed or summary.covered)
+        self.l2_covered.setText(strings.MANUSCRIPT_L2_COVERED.format(count=summary.covered))
+        self.l2_covered.setVisible(bool(summary.covered))
         listing = self.semantic_list
-        model_rows = []
-        changed = len(rows) != listing.count()
-        for position, (_, issue, state) in enumerate(rows):
+        rows = []
+        low = 0
+        show_low, show_handled = self.low_toggle.isChecked(), self.handled_toggle.isChecked()
+        for issue, state in summary.listed:
+            done = state not in sessions.UNHANDLED
+            if done and not show_handled:
+                continue
+            folded, segment, start = self.issue_position(issue)
+            if folded:
+                low += 1
+                if not show_low:
+                    continue
+            # Identity survives changes of order, filtering and decisions.
             label = strings.MANUSCRIPT_ISSUE_STATE[state]
-            row = listing.source_model.row_at(position)
-            if row is None or row.row_id is not issue or row.state_label != label:
-                row = ReviewRow(text=self._issue_row_text(issue, label), row_id=issue,
+            row = listing.row_for_id(issue)
+            if row is None or row.user_data != state:
+                row = ReviewRow(text=self._issue_row_text(issue, label), row_id=issue, user_data=state,
                                 state=review_states.for_issue(state), state_label=label)
-                changed = True
-            model_rows.append(row)
-        if changed:
+            rows.append(((folded, done, segment, start), row))
+        for toggle, count, show, hide in (
+            (self.low_toggle, low, strings.MANUSCRIPT_L2_LOW_SHOW, strings.MANUSCRIPT_L2_LOW_HIDE),
+            (self.handled_toggle, summary.handled, strings.MANUSCRIPT_L2_HANDLED_SHOW, strings.MANUSCRIPT_L2_HANDLED_HIDE),
+        ):
+            toggle.setText((hide if toggle.isChecked() else show).format(count=count))
+            toggle.setIcon(icon("chevron-down" if toggle.isChecked() else "chevron-right"))
+            toggle.setVisible(bool(count))
+        self.l2_note.setVisible(bool(low) and not show_low)
+        rows.sort(key=lambda item: item[0])
+        if len(rows) != listing.count() or any(row is not old for (_, row), old in zip(rows, listing.source_model)):
             with QSignalBlocker(listing):
-                listing.apply_rows(model_rows)
+                listing.apply_rows([row for _, row in rows])
         listing.setVisible(bool(rows))
 
     def render_issue(self, issue: sessions.LiveIssue | None, review) -> None:
@@ -929,9 +820,7 @@ class SegmentsTrackWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
-        self.segments_note = QLabel(strings.MANUSCRIPT_SEGMENTS_NOTE, self)
-        self.segments_note.setObjectName("secondaryText")
-        self.segments_note.setWordWrap(True)
+        self.segments_note = QLabel(strings.MANUSCRIPT_SEGMENTS_NOTE, self, objectName="secondaryText", wordWrap=True)
         layout.addWidget(self.segments_note)
 
         self._changed_windows: set[int] | None = None
@@ -942,21 +831,22 @@ class SegmentsTrackWidget(QWidget):
         self.segment_list.setAccessibleName(strings.MANUSCRIPT_TRACK_SEGMENTS.format(count="").strip())
         layout.addWidget(self.segment_list)
 
-        self.segment_hint = QLabel(self)
-        self.segment_hint.setTextFormat(Qt.TextFormat.PlainText)
-        self.segment_hint.setWordWrap(True)
+        self.segment_hint = QLabel(self, textFormat=Qt.TextFormat.PlainText, wordWrap=True)
         layout.addWidget(self.segment_hint)
 
-        segment_actions = QHBoxLayout()
-        segment_actions.setSpacing(6)
+        def actions(*buttons):
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            for button in buttons:
+                button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+                button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+                row.addWidget(button)
+            row.addStretch(1)
+            layout.addLayout(row)
+
         self.finish_button = _ElidingButton(strings.MANUSCRIPT_SEGMENT_FINISH, self)
         self.next_pending_button = _ElidingButton(strings.MANUSCRIPT_NEXT_PENDING, self)
-        for button in (self.finish_button, self.next_pending_button):
-            button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-            button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-            segment_actions.addWidget(button)
-        segment_actions.addStretch(1)
-        layout.addLayout(segment_actions)
+        actions(self.finish_button, self.next_pending_button)
 
         self.segment_choices = ModelListView(self)
         self.segment_choices.set_uniform_rows()
@@ -964,16 +854,9 @@ class SegmentsTrackWidget(QWidget):
         self.segment_choices.setAccessibleName(strings.MANUSCRIPT_SEGMENT_CHOICES)
         layout.addWidget(self.segment_choices)
 
-        choice_actions = QHBoxLayout()
-        choice_actions.setSpacing(6)
         self.segment_choice_action = _ElidingButton(strings.MANUSCRIPT_TERM_CHOICE_RECONFIRM, self)
         self.segment_choice_remove = _ElidingButton(strings.MANUSCRIPT_TERM_CHOICE_REMOVE, self)
-        for button in (self.segment_choice_action, self.segment_choice_remove):
-            button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-            button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-            choice_actions.addWidget(button)
-        choice_actions.addStretch(1)
-        layout.addLayout(choice_actions)
+        actions(self.segment_choice_action, self.segment_choice_remove)
 
         self.translate_segment_button = _ElidingButton(strings.MANUSCRIPT_TRANSLATE_SEGMENT, self)
         self.translate_segment_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
@@ -987,8 +870,7 @@ class SegmentsTrackWidget(QWidget):
         status = records[pair.index]["status"] if records and pair and pair.index < len(records) else "pending"
         self.finish_button.setEnabled(free and status in ("done", "stale"))
         self.next_pending_button.setEnabled(not composing)
-        row = self.segment_choices.current_row_data()
-        selected = row.user_data if row else None
+        selected = self.segment_choices.currentIndex().data(Qt.ItemDataRole.UserRole)
         history = selected is not None and selected[0] == "history"
         self.segment_choice_action.setText(strings.MANUSCRIPT_SEGMENT_CHOICE_RESTORE if history
                                            else strings.MANUSCRIPT_TERM_CHOICE_RECONFIRM)
@@ -1004,30 +886,25 @@ class SegmentsTrackWidget(QWidget):
 
     def refresh_rows(self, pairs, statuses, make_row, changed_index=None):
         model = self.segment_list.source_model
-        same = self.rendered_revision is pairs.revision
-        # A document review covers every ready window. Only two consecutive
-        # segmented revisions can share the unchanged rows of a native delta.
         segmented = pairs.doc.info["segmented"]
+        # Combine a late answer with every window changed during the debounce.
         changed = None
         if segmented and model.rowCount() == len(pairs):
-            if same and changed_index is not None:
-                changed = {changed_index}
-            elif not same and self._changed_windows is not None:
+            if self.rendered_revision is not pairs.revision:
                 changed = self._changed_windows
-                if changed_index is not None:
-                    changed = changed | {changed_index}
+            elif changed_index is not None:
+                changed = set()
+        if changed is not None and changed_index is not None:
+            changed.add(changed_index)
+        selected = pairs if changed is None else [pairs[i] for i in sorted(changed)]
+        rows = [make_row(pair, state) for pair, state in zip(selected, statuses(selected), strict=True)]
         if changed is None:
-            states = statuses(pairs)
-            rows = [make_row(pair, state) for pair, state in zip(pairs, states, strict=True)]
             model.apply_rows(rows)
         else:
-            states = None
-            updated = [pairs[i] for i in sorted(changed)]
-            for pair, state in zip(updated, statuses(updated), strict=True):
-                model.update_row(pair.index, make_row(pair, state))
+            for row in rows:
+                model.update_row(row.row_id, row)
         self.rendered_revision = pairs.revision
         self._changed_windows = set() if segmented else None
-        return states
 
 
 _CONSISTENCY_SEGMENTS_SHOWN = 6
@@ -1042,8 +919,8 @@ class _PreviewModel(QAbstractListModel):
         self.unchecked: set[int] = set()
         self.interactive = False
 
-    def rowCount(self, parent=QModelIndex()) -> int:  # noqa: N802
-        return len(self.preview.patches) if self.preview and not parent.isValid() else 0
+    def rowCount(self, parent=None) -> int:
+        return len(self.preview.patches) if self.preview and (parent is None or not parent.isValid()) else 0
 
     def flags(self, index):
         flags = super().flags(index)
@@ -1066,7 +943,7 @@ class _PreviewModel(QAbstractListModel):
             )
         return None
 
-    def setData(self, index, value, role=Qt.ItemDataRole.EditRole) -> bool:  # noqa: N802
+    def setData(self, index, value, role=Qt.ItemDataRole.EditRole) -> bool:
         if (role != Qt.ItemDataRole.CheckStateRole or not self.interactive or not self.preview
                 or not index.isValid() or index.row() >= len(self.preview.patches)):
             return False
