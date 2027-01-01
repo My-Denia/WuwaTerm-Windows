@@ -810,6 +810,11 @@ class TranslationMemory:
                 limit: int | None = None) -> tuple[str, dict]:
         """One ordered query for full entries and the manager's compact ID list."""
         needle = query.strip().casefold()
+        # A compound SELECT must project its sort keys. Project just the ID
+        # in the outer, ordered SELECT that supplies the temporary table.
+        ids_only = columns == "e.id"
+        if ids_only:
+            columns = "e.id, e.updated_at"
         base = f"SELECT {columns} FROM tm_entries e"
         where = "e.direction = :direction AND " if direction else ""
         params = {"direction": direction, "q": needle}
@@ -841,6 +846,8 @@ class TranslationMemory:
                 sql = f"{base}{scan} WHERE {where}{literal if caseless else like}"
             if not caseless:
                 sql += f" UNION {extra}"
+        if ids_only:
+            sql = f"SELECT id FROM ({sql})"
         sql += " ORDER BY updated_at DESC, id DESC"
         if limit is not None:
             sql += " LIMIT :limit"
@@ -1471,15 +1478,22 @@ class ManagerRows:
         # the same casefold scan as other reads of a locked or read-only file.
         if not self.memory.usable or not self.memory.path.exists():
             return 0, 0, None
+        try:
+            return self._load(query.strip(), direction, select_id, cancelled, preview)
+        except BaseException:
+            self.close()
+            raise
+
+    def _load(self, query, direction, select_id, cancelled, preview):
         db = self.db = self.memory._connect()
         db.set_progress_handler(cancelled, 2000)
         db.execute("PRAGMA temp_store = MEMORY")
         db.execute("BEGIN")
         # Show matches from a bounded newest prefix while SQLite scans short
         # substrings. The prefix and final order share this read snapshot.
-        if len(query.casefold()) < 3 and select_id is None and not self.memory._fts_pending:
+        needle = query.casefold()
+        if len(needle) < 3 and select_id is None and not self.memory._fts_pending:
             sql, params = self.memory._search(self._DISPLAY, "", direction, self.PAGE)
-            needle = query.casefold()
             head = [r for r in db.execute(sql, params)
                     if needle in r["source_text"].casefold() or needle in r["target_text"].casefold()]
             if head:
@@ -1487,8 +1501,8 @@ class ManagerRows:
 
         # CTAS assigns consecutive rowids in SELECT order. No full ID vector
         # crosses into Python, and random seeks never re-run the concordance.
-        sql, params = self.memory._search("e.id, e.updated_at" if query else "e.id", query, direction)
-        db.execute(f"CREATE TEMP TABLE hits AS SELECT id FROM ({sql})", params)
+        sql, params = self.memory._search("e.id", query, direction)
+        db.execute(f"CREATE TEMP TABLE hits AS {sql}", params)
         count = db.execute("SELECT count(*) FROM hits").fetchone()[0]
         total = db.execute("SELECT count(*) FROM tm_entries").fetchone()[0] if query or direction else count
         selected = None
@@ -1510,6 +1524,8 @@ class ManagerRows:
         ).fetchall()
 
     def detail(self, index: int) -> TmEntry | None:
+        if self.db is None:
+            return None
         row = self.db.execute(
             "SELECT e.* FROM hits h JOIN tm_entries e ON e.id = h.id WHERE h.rowid = ?", (index + 1,),
         ).fetchone()

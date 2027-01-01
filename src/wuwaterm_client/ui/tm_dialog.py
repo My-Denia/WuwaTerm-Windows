@@ -30,6 +30,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QDialog,
     QFileDialog,
     QHBoxLayout,
@@ -106,6 +107,7 @@ class _Reader(QObject):
     def __init__(self, memory):
         super().__init__()
         self.memory = memory
+        self.stopped = False
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tm-reader")
         self.rows = None
         self.cancel = Event()
@@ -120,10 +122,15 @@ class _Reader(QObject):
 
     @Slot()
     def stop(self):
+        if self.stopped:
+            return
+        self.stopped = True
         self.reset()
         self.pool.shutdown(wait=False)
 
     def search(self, *filters):
+        if self.stopped:
+            return
         self.reset()
         self.rows = tm.ManagerRows(self.memory)
         self.cancel = Event()
@@ -210,7 +217,9 @@ class _MemoryTable(QAbstractTableModel):
         self.endResetModel()
 
     def receive(self, start, page, count):
-        growing = count is not None and count > self.count
+        previous = self.count
+        old_page = self.pages.get(start)
+        growing = count is not None and count > previous
         if growing:
             self.beginInsertRows(QModelIndex(), self.count, count - 1)
             self.count = count
@@ -221,8 +230,10 @@ class _MemoryTable(QAbstractTableModel):
                 self.pages.popitem(last=False)
         if growing:
             self.endInsertRows()
-        elif page:
-            self.dataChanged.emit(self.index(start, 0), self.index(start + len(page) - 1, len(self.headers) - 1))
+        # Existing preview rows can change between snapshot and page fetch.
+        end = min(previous, start + len(page))
+        if start < end and old_page != page[:end - start]:
+            self.dataChanged.emit(self.index(start, 0), self.index(end - 1, len(self.headers) - 1))
 
 
 class TranslationMemoryDialog(QDialog):
@@ -399,6 +410,7 @@ class TranslationMemoryDialog(QDialog):
         self._reader.entry_ready.connect(self._receive_entry)
         self._reader.failed.connect(self._read_failed)
         self.finished.connect(self._reader.stop)
+        QApplication.instance().aboutToQuit.connect(self._reader.stop)
         self._selected = None
         self._edit_pending = False
         self._reload_rows()
@@ -410,6 +422,11 @@ class TranslationMemoryDialog(QDialog):
         for button in self.findChildren(QPushButton):
             button.setAutoDefault(False)
             button.setDefault(False)
+
+    def closeEvent(self, event):
+        # A never-shown QDialog accepts close without emitting finished.
+        self._reader.stop()
+        super().closeEvent(event)
 
     def _labelled(self, text: str, field: QWidget) -> QWidget:
         host = QWidget(self)
@@ -446,6 +463,8 @@ class TranslationMemoryDialog(QDialog):
         self._update_row_actions()
 
     def _reload_rows(self, select_id: int | None = None) -> None:
+        if self._reader.stopped:
+            return
         direction = self.direction_filter.currentData()
         search = self.search_edit.text().strip()
         self._model.clear()
@@ -586,7 +605,7 @@ class TranslationMemoryDialog(QDialog):
         self.form_error.clear()
 
     def _submit(self) -> None:
-        if not self.submit_button.isEnabled():
+        if self._reader.stopped or not self.submit_button.isEnabled():
             return
         values = self._read_form()
         if values is None:
@@ -642,6 +661,8 @@ class TranslationMemoryDialog(QDialog):
         self._set_mode(None)
 
     def _remove_selected(self) -> None:
+        if self._reader.stopped:
+            return
         entry = self._selected
         if entry is None or not self._memory.usable:
             return
@@ -718,6 +739,8 @@ class TranslationMemoryDialog(QDialog):
         return bool(result.count)
 
     def import_file(self, _checked: bool = False) -> bool:
+        if self._reader.stopped:
+            return False
         name, _ = QFileDialog.getOpenFileName(self, strings.TM_IMPORT_TITLE, "", strings.TM_FILE_FILTER)
         if not name:
             return False
@@ -725,6 +748,8 @@ class TranslationMemoryDialog(QDialog):
 
     def import_path(self, path: Path) -> bool:
         """Merges the file's confirmed pairs into the memory, or changes nothing."""
+        if self._reader.stopped:
+            return False
         self.notice_label.clear()
         try:
             data = tm.read_tm_file_bytes(path)
@@ -744,6 +769,8 @@ class TranslationMemoryDialog(QDialog):
         return True
 
     def export_file(self, _checked: bool = False) -> bool:
+        if self._reader.stopped:
+            return False
         name, _ = QFileDialog.getSaveFileName(
             self, strings.TM_EXPORT_TITLE, strings.TM_EXPORT_DEFAULT_NAME, strings.TM_FILE_FILTER)
         if not name:
@@ -751,6 +778,8 @@ class TranslationMemoryDialog(QDialog):
         return self.export_path(Path(name))
 
     def export_path(self, path: Path) -> bool:
+        if self._reader.stopped:
+            return False
         self.notice_label.clear()
         try:
             result = tm.export_tm_file(self._memory, path)
@@ -763,13 +792,15 @@ class TranslationMemoryDialog(QDialog):
         return self._report_transfer(result, exporting=True)
 
     def _clear(self) -> None:
-        if not self._memory.usable:
+        if self._reader.stopped or not self._memory.usable:
             return
         count = len(self._memory)
         if not count:
             return
         if not self._ask(strings.TM_CLEAR_PROMPT.format(n=count),
                          strings.TM_CLEAR_CONFIRM, strings.TM_CLEAR_KEEP):
+            return
+        if self._reader.stopped:
             return
         try:
             self._memory.clear()

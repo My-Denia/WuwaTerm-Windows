@@ -23,7 +23,7 @@ import hashlib
 import json
 import sqlite3
 from contextlib import asynccontextmanager, closing, contextmanager
-from threading import Event, get_ident
+from threading import Event, current_thread, get_ident
 from time import monotonic, sleep
 
 import document_stream as ds
@@ -960,10 +960,78 @@ def test_manager_reads_a_page_only_once_after_external_deletions(qapp, memory, m
         dialog.close()
 
 
+def test_manager_refreshes_changed_preview_when_count_grows(qapp, memory, monkeypatch):
+    memory.add("甲", "First", "en")
+    latest = memory.add("乙", "Second", "en")
+    monkeypatch.setattr(tm.ManagerRows, "PAGE", 1)
+    page = tm.ManagerRows.page
+
+    def delete_before_first_fetch(rows, start):
+        if start == 0:
+            with closing(sqlite3.connect(memory.path)) as db, db:
+                db.execute("DELETE FROM tm_entries WHERE id = ?", (latest.id,))
+        return page(rows, start)
+
+    monkeypatch.setattr(tm.ManagerRows, "page", delete_before_first_fetch)
+    dialog = TranslationMemoryDialog(memory)
+    try:
+        model = dialog.table.model()
+        changed = QSignalSpy(model.dataChanged)
+        _loaded(dialog)
+        assert model.rowCount() == 2 and model.index(0, 0).data() is None
+        assert changed.count() and [index.row() for index in changed.at(0)[:2]] == [0, 0]
+    finally:
+        dialog.close()
+
+
+@pytest.mark.parametrize("shown", [False, True])
+def test_manager_close_releases_reader_before_deletion(qapp, memory, shown):
+    memory.add("甲", "First", "en")
+    dialog = TranslationMemoryDialog(memory)
+    if shown:
+        dialog.show()
+    _loaded(dialog)
+    reader = dialog._reader
+    rows = reader.rows
+    worker = reader.pool.submit(current_thread).result(timeout=1)
+    assert rows.db is not None
+    dialog.close()
+    assert reader.cancel.is_set() and reader.rows is None
+    dialog.search_edit.setText("late input")
+    dialog.direction_filter.setCurrentIndex(1)
+    assert reader.rows is None
+    _until(lambda: not worker.is_alive())
+    assert rows.db is None
+    dialog.deleteLater()
+    QTest.qWait(5)
+
+
+def test_manager_close_during_nested_dialog_prevents_clear_and_import(qapp, memory, monkeypatch, tmp_path):
+    entry = memory.add("甲", "First", "en")
+    dialog = TranslationMemoryDialog(memory)
+    monkeypatch.setattr(dialog, "_ask", lambda *args: dialog.close())
+    dialog._clear()
+    assert memory.entry(entry.id) == entry
+
+    path = tmp_path / "memory.json"
+    path.write_bytes(memory.export_tm_json().data)
+    memory.remove(entry.id)
+    dialog = TranslationMemoryDialog(memory)
+
+    def choose(*args):
+        dialog.close()
+        return str(path), ""
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", choose)
+    assert not dialog.import_file()
+    assert len(memory) == 0
+
+
 def test_manager_supersedes_pending_reads_and_closes_without_joining(qapp, memory, monkeypatch):
     memory.add("甲", "First", "en")
     memory.add("乙", "Second", "en")
     dialog = TranslationMemoryDialog(memory)
+    dialog.show()
     entered, release, exited = Event(), Event(), Event()
     original = tm.ManagerRows.load
 
@@ -997,7 +1065,7 @@ def test_manager_supersedes_pending_reads_and_closes_without_joining(qapp, memor
         dialog.search_edit.clear()
         assert entered.wait(1)
         dialog.close()
-        assert not exited.is_set()
+        assert dialog._reader.cancel.is_set() and not exited.is_set()
         dialog.deleteLater()
         QTest.qWait(5)
     finally:

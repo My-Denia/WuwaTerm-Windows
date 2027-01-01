@@ -1455,6 +1455,22 @@ def _manager_ids(store, query, direction=None):
         return ids
 
 
+def test_manager_preview_matches_trimmed_query_and_releases_failed_snapshot(store):
+    first = store.add("k one", "甲", "en")
+    second = store.add("K2", "乙", "en")
+    for query in ("k ", " "):
+        assert _manager_ids(store, query) == [second.id, first.id]
+
+    def fail_preview(page):
+        raise ValueError("preview failed")
+
+    rows = tm.ManagerRows(store)
+    with pytest.raises(ValueError, match="preview failed"):
+        rows.load("", None, None, lambda: False, fail_preview)
+    assert rows.db is None
+    assert rows.page(0) == [] and rows.detail(0) is None
+
+
 def test_concordance_keeps_uncased_typography_out_of_unicode_fallback(store):
     text = "“共鸣解放：”……——‘’·×÷～かなカナ\n下一行"
     entry = store.add(text, "“Black Shores” — it’s open…", "en")
