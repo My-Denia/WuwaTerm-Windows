@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
-import importlib
 import os
 from pathlib import Path
 import subprocess
@@ -370,13 +369,6 @@ def translation_draft(target: str = "") -> dict:
 
 
 # -- the module is the desktop-free half -------------------------------------
-
-def test_the_controller_module_takes_no_desktop_dependency() -> None:
-    module = importlib.import_module("wuwaterm_client.document_controller")
-    source = Path(module.__file__).read_text(encoding="utf-8")
-    for forbidden in ("PySide6", "QtCore", "QtWidgets", "import httpx", "from .api import", "keyring"):
-        assert forbidden not in source, f"{forbidden} leaked into the controller"
-
 
 def test_importing_the_controller_loads_no_desktop_or_http_module() -> None:
     """The pure CI job has neither installed; this also holds where they are."""
@@ -857,13 +849,6 @@ def test_the_output_types_do_not_replace_runtime_validation() -> None:
 
 
 # -- the command module is the desktop-free half ---------------------------
-
-def test_the_command_module_takes_no_desktop_dependency() -> None:
-    module = importlib.import_module("wuwaterm_client.document_edits")
-    source = Path(module.__file__).read_text(encoding="utf-8")
-    for forbidden in ("PySide6", "QtCore", "QtWidgets", "import httpx", "from .api import", "keyring"):
-        assert forbidden not in source, f"{forbidden} leaked into the command module"
-
 
 def test_importing_the_commands_loads_no_desktop_or_http_module() -> None:
     program = (

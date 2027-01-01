@@ -145,12 +145,20 @@ def test_missing_patch_on_the_kernel_module_fails_wide():
     assert route.plan([("src/wuwaterm_client/segmentation.py", None)])["lane"] == "full"
 
 
-def test_shards_partition_every_test_file_exactly_once():
+def test_shards_partition_every_test_file_once_and_balance_total_and_qt_weight():
     buckets = shards.shard_files(ROOT / "tests", 2)
     flat = [path for bucket in buckets for path, _, _ in bucket]
     assert len(flat) == len(set(flat))
     assert set(flat) == set((ROOT / "tests").rglob("test_*.py"))
     assert all(buckets)
+
+    totals, qt_totals = [], []
+    for bucket in buckets:
+        totals.append(sum(weight for _, weight, _ in bucket))
+        qt_totals.append(sum(weight for _, weight, is_qt in bucket if is_qt))
+    for pair in (totals, qt_totals):
+        lighter, heavier = min(pair), max(pair)
+        assert heavier <= lighter * 1.25, pair
 
 
 def test_qt_detection_uses_real_imports_not_docstring_mentions(tmp_path):
@@ -178,17 +186,6 @@ def test_qt_detection_uses_real_imports_not_docstring_mentions(tmp_path):
         encoding="utf-8",
     )
     assert shards.file_weight(local) == (3, True)
-
-
-def test_shards_balance_total_and_qt_weight():
-    buckets = shards.shard_files(ROOT / "tests", 2)
-    totals, qt_totals = [], []
-    for bucket in buckets:
-        totals.append(sum(weight for _, weight, _ in bucket))
-        qt_totals.append(sum(weight for _, weight, is_qt in bucket if is_qt))
-    for pair in (totals, qt_totals):
-        lighter, heavier = min(pair), max(pair)
-        assert heavier <= lighter * 1.25, pair
 
 
 def test_workflows_wire_the_plan_without_breaking_release_gates():

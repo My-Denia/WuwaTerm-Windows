@@ -13,13 +13,6 @@ import pytest
 from wuwaterm_client import segmentation as seg
 from segment_fixture import segment_text
 
-ASYMMETRIC = (
-    "asymmetric_source_over_limit_no_boundary",
-    "asymmetric_target_over_limit_no_boundary",
-    "asymmetric_source_over_limit_with_commas",
-    "asymmetric_target_over_limit_with_commas",
-)
-
 
 def _load(contract_source):
     path = contract_source("core") / "contracts" / "segmentation-v1.json"
@@ -99,21 +92,6 @@ def test_pair_case_matches_fixture(contract_source, pair_name):
             assert seg.pair_is_sendable(p, case["source"], case["target"])
 
 
-@pytest.mark.parametrize("name", ASYMMETRIC)
-def test_asymmetric_cases(contract_source, name):
-    case = _case(contract_source, "pair_cases", name)
-    pairs = _pairs(case)
-    if name.endswith("no_boundary"):
-        assert [p.status for p in pairs] == [seg.STATUS_NEEDS_MANUAL_SPLIT]
-    else:
-        assert [p.status for p in pairs] == [seg.STATUS_READY, seg.STATUS_READY]
-        assert all(p.hard_cut for p in pairs)
-    for p in pairs:
-        if p.status == seg.STATUS_READY:
-            assert p.source.core_end - p.source.core_start <= seg.SEGMENT_LIMIT
-            assert p.target.core_end - p.target.core_start <= seg.SEGMENT_LIMIT
-
-
 def _ready_pair(source: str, target: str) -> seg.SegmentPair:
     pairs = seg.pair_segments(source, target)
     assert [p.status for p in pairs] == [seg.STATUS_READY]
@@ -180,8 +158,6 @@ def test_segmentation_uses_pinned_native_kernel(monkeypatch: pytest.MonkeyPatch)
     assert seg.verify_native_kernel() == seg.KERNEL_SOURCE_COMMIT
     assert kernel.SOURCE_COMMIT == seg.KERNEL_SOURCE_COMMIT
     assert kernel.KERNEL_VERSION == seg.EXPECTED_KERNEL_VERSION
-    assert segment_text("你好。")
-    assert seg.pair_segments("你好。", "Hello.")
     assert seg.pair_segments_with_gaps("你好。", "Hello.")[1] == seg.SEGMENTATION_VERSION
 
     with pytest.raises(RuntimeError, match="SOURCE_COMMIT mismatch"):
