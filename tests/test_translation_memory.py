@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import socket
 import sqlite3
 from pathlib import Path
@@ -1303,3 +1304,726 @@ def test_single_line_writes_preserve_empty_legacy_cache_and_push_down_limit(stor
     limited = store.entries(limit=3)
     assert len(limited) == 3
     assert "LIMIT ?" in seen_sql[-1][0] and seen_sql[-1][1][-1] == 3
+
+
+# -- SQLite FTS5 trigram index & guardrails -----------------------------------
+
+
+def test_legacy_db_without_fts5_migrates_in_one_transaction_and_reopens_idempotently(tmp_path, monkeypatch):
+    """Opening a pre-FTS5 v1 database creates tm_fts/tm_fts_v/triggers, rebuilds
+    in one transaction, switches to WAL, and reopens with zero extra writes."""
+    path = tmp_path / "legacy_tm.sqlite3"
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("PRAGMA journal_mode = DELETE")
+        conn.execute(tm._SCHEMA_TABLE)
+        conn.execute(tm._ENTRIES_TABLE)
+        conn.executemany(
+            "INSERT INTO tm_schema (key, value) VALUES (?, ?)",
+            [("format", tm.TM_FORMAT), ("schema_version", str(tm.TM_SCHEMA_VERSION))],
+        )
+        conn.execute(tm._CANDIDATE_INDEX)
+        conn.execute(tm._NORM_INDEX)
+        conn.execute(tm._MASK_INDEX)
+        seed_rows = [
+            ("打开宝箱获得奖励", "Open the chest to claim the reward", "en"),
+            ("Café Résumé：黑海岸加密档案", "Café Résumé: Black Shores archive", "en"),
+            ("今汐与守岸人", "Jinhsi and Shorekeeper", "en"),
+        ]
+        for idx, (src, tgt, direction) in enumerate(seed_rows):
+            row = _entry(idx, source_text=src, target_text=tgt, direction=direction, terms_db_revision="r14")
+            conn.execute(tm._INSERT, row | tm._keys(src))
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Opening migrates automatically without altering tm_schema or tm_entries columns.
+    store = tm.TranslationMemory(path, clock=lambda: STAMP)
+    assert store.usable and len(store) == 3
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert dict(db.execute("SELECT key, value FROM tm_schema")) == {
+            "format": "wuwaterm-tm-v1",
+            "schema_version": "1",
+        }
+        cols = [row[1] for row in db.execute("PRAGMA table_info(tm_entries)")]
+        assert cols == [
+            "id", "direction", "source_text", "source_norm", "source_masked", "source_hash",
+            "target_text", "prev_source_hash", "next_source_hash", "origin",
+            "terms_db_revision", "game_version", "note", "use_count", "created_at", "updated_at",
+        ]
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        triggers = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")}
+        assert {"tm_fts", "tm_fts_v"} <= tables
+        assert {"tm_entries_ai", "tm_entries_ad", "tm_entries_au"} <= triggers
+        db.execute("INSERT INTO tm_fts(tm_fts, rank) VALUES('integrity-check', 1)")
+
+    assert [e.source_text for e in store.entries(query="CAFÉ RÉSUMÉ")] == ["Café Résumé：黑海岸加密档案"]
+    assert [e.source_text for e in store.entries(query="今汐")] == ["今汐与守岸人"]
+    refs = store.select_tm_few_shot_references("请打开宝箱获得奖励", "en", current_terms_db_revision="r14")
+    assert refs and refs[0]["source"] == "打开宝箱获得奖励"
+
+    # Reopening a migrated DB is idempotent: no write transaction or rebuild runs.
+    writes = 0
+    orig_tx = tm.TranslationMemory._write_transaction
+
+    def spy_tx(self, *args, **kwargs):
+        nonlocal writes
+        writes += 1
+        return orig_tx(self, *args, **kwargs)
+
+    monkeypatch.setattr(tm.TranslationMemory, "_write_transaction", spy_tx)
+    reopened = tm.TranslationMemory(path, clock=lambda: STAMP)
+    assert reopened.usable and writes == 0
+
+    # If a trigger is dropped and data drifts, rank=1 integrity-check catches the
+    # external-content mismatch, and reopening repairs the trigger + rebuilds.
+    monkeypatch.setattr(tm.TranslationMemory, "_write_transaction", orig_tx)
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TRIGGER tm_entries_au")
+        db.execute("UPDATE tm_entries SET source_text = '修复后的文本段落' WHERE id = 1")
+        db.commit()
+        with pytest.raises(sqlite3.DatabaseError):
+            db.execute("INSERT INTO tm_fts(tm_fts, rank) VALUES('integrity-check', 1)")
+    repaired = tm.TranslationMemory(path, clock=lambda: STAMP)
+    assert repaired.usable
+    assert [e.source_text for e in repaired.entries(query="修复后的文本")] == ["修复后的文本段落"]
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO tm_fts(tm_fts, rank) VALUES('integrity-check', 1)")
+
+
+def test_concordance_fts5_cross_join_unicode_short_queries_and_false_positive_filtering(store):
+    store.add("今汐在黑海岸整理档案", "Jinhsi organizes archives at Black Shores", "en")
+    store.add("声骸强化成功", "Echo tuning succeeded", "en")
+    store.add("Café Résumé：黑海岸加密报告", "Café Résumé: Black Shores report", "en")
+    store.add("Über-Resonance 能量协议", "Über-Resonance energy protocol", "en")
+    store.add("abc---def", "non-adjacent trigrams", "en")
+    store.add("abc", "def", "en")
+    store.add("abcdef", "true contiguous match", "en")
+    store.add("Éclair", "pastry", "en")
+    store.add('foo:bar*baz "quoted" NOT OR AND', "special syntax target", "en")
+
+    # < 3 char Chinese, ASCII, and cased non-ASCII short queries.
+    assert [e.source_text for e in store.entries(query="今汐")] == ["今汐在黑海岸整理档案"]
+    assert [e.source_text for e in store.entries(query="声骸")] == ["声骸强化成功"]
+    assert [e.source_text for e in store.entries(query="汐")] == ["今汐在黑海岸整理档案"]
+    assert [e.source_text for e in store.entries(query="éc")] == ["Éclair"]
+
+    # 3+ char Unicode case-insensitive queries (both source and target).
+    assert [e.source_text for e in store.entries(query="CAFÉ RÉSUMÉ")] == ["Café Résumé：黑海岸加密报告"]
+    assert [e.source_text for e in store.entries(query="über-resonance")] == ["Über-Resonance 能量协议"]
+    assert [e.source_text for e in store.entries(query="JINHSI")] == ["今汐在黑海岸整理档案"]
+
+    # Capture the actual production SQL executed by entries(query=...) and assert
+    # its EXPLAIN QUERY PLAN drives from tm_fts (CROSS JOIN guardrail 2) — BOTH
+    # for CJK ("黑海岸") AND for plain English ("Black Shores") even while the
+    # store contains a few special-casefold rows like "Café Résumé".
+    traced_fts_sql: list[str] = []
+    orig_connect = store._connect
+
+    def tracing_connect():
+        conn = orig_connect()
+        conn.set_trace_callback(lambda sql: traced_fts_sql.append(sql) if "tm_fts MATCH" in sql else None)
+        return conn
+
+    store._connect = tracing_connect
+    try:
+        hits = store.entries(query="黑海岸", direction="en")
+        en_hits = store.entries(query="Black Shores", direction="en")
+    finally:
+        store._connect = orig_connect
+    assert {e.source_text for e in hits} == {
+        "今汐在黑海岸整理档案",
+        "Café Résumé：黑海岸加密报告",
+    }
+    assert {e.source_text for e in en_hits} == {
+        "今汐在黑海岸整理档案",
+        "Café Résumé：黑海岸加密报告",
+    }
+    assert len(traced_fts_sql) >= 2, f"expected both CJK and plain-ASCII queries to use tm_fts: {traced_fts_sql}"
+    with store._read_connection() as conn:
+        for captured_sql in traced_fts_sql:
+            plan = conn.execute("EXPLAIN QUERY PLAN " + captured_sql).fetchall()
+            assert plan and "VIRTUAL TABLE" in str(plan[0][-1]), plan
+
+    # detail='column' false-positive filtering: neither non-adjacent trigrams in one
+    # column nor trigrams split across source/target may match "abcdef".
+    assert [e.source_text for e in store.entries(query="abcdef")] == ["abcdef"]
+
+    # FTS5 operator characters and quotes are safely escaped.
+    for query in ("foo:bar*baz", '"quoted"', "NOT OR AND"):
+        assert [e.target_text for e in store.entries(query=query)] == ["special syntax target"]
+
+
+def test_concordance_special_unicode_casefold_expansions_and_limit_ordering(tmp_path):
+    """Unicode full casefold expansions (ß->ss, ﬁ->fi, K->k) and non-ASCII cased
+    scripts (e.g. Georgian Ა/ა) must match in both long and short queries, and
+    LIMIT 1 must return the newest matching row."""
+    moments = [STAMP, STAMP, STAMP, STAMP, STAMP, LATER, THIRD]
+    store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: moments.pop(0))
+    strasse = store.add("Straße", "street", "en")
+    upper_strasse = store.add("STRASSE", "upper ascii strasse", "en")
+    store.add("ﬁle", "ligature file", "en")
+    store.add("Kelvin", "kelvin unit", "en")
+    store.add("Აbc", "georgian capital", "en")
+    older_ss = store.add("pass", "older ascii ss", "en")
+    newer_ss = store.add("weiß", "newer eszett ss", "en")
+
+    assert {e.source_text for e in store.entries(query="STRASSE")} == {"Straße", "STRASSE"}
+    assert {e.source_text for e in store.entries(query="Straße")} == {"Straße", "STRASSE"}
+    assert [e.source_text for e in store.entries(query="fi")] == ["ﬁle"]
+    assert [e.source_text for e in store.entries(query="k")] == ["Kelvin"]
+    assert [e.source_text for e in store.entries(query="აbc")] == ["Აbc"]
+    assert [e.source_text for e in store.entries(query="Აbc")] == ["Აbc"]
+    assert {e.id for e in store.entries(query="ss")} == {
+        strasse.id,
+        upper_strasse.id,
+        older_ss.id,
+        newer_ss.id,
+    }
+    # LIMIT 1 must be applied after casefold filtering, never returning the older ASCII row.
+    assert [e.id for e in store.entries(query="ss", limit=1)] == [newer_ss.id]
+
+
+def test_few_shot_isolation_source_column_df_bigrams_and_special_casefold(store):
+    # 1. Single-query vs batched call isolation + 2-char bigram recall ("好好" vs "好好好").
+    store.add("好好", "Good good", "en", terms_db_revision="r1")
+    single = store.few_shot_batch(["好好好"], "en", "r1", None)
+    batched_res = store.few_shot_batch(["好好", "好好好"], "en", "r1", None)
+    assert single[0] == [{"source": "好好", "target": "Good good", "match_kind": "similar"}]
+    assert batched_res[1] == single[0]
+
+    # 2. target_text-only rare trigrams (never appearing in source_text) must be
+    # excluded by fts5vocab(tm_fts, col) WHERE col = 'source_text' so they never
+    # enter the FTS5 MATCH expression (reverting to row-mode vocab fails immediately).
+    store.clear()
+    base_blocks = [
+        "星声共鸣协议甲乙丙丁",
+        "黑海岸终端核验频谱一",
+        "今州城哨塔巡逻记录二",
+        "残象潮汐监测报告三四",
+        "鸣式能量衰减曲线五六",
+        "声骸调谐稳定参数七八",
+        "共鸣解放倍率统计九零",
+        "变奏延奏循环测试甲乙",
+    ]
+    base_text = "".join(base_blocks)
+    for suffix in ("。", "！", "？"):
+        store.add(base_text + suffix, f"Matched target {suffix}", "en", terms_db_revision="r1")
+    edits = ("倀倁", "倂倃", "倄倅", "倆倇", "倈倉", "倊個", "倌倍", "倎倏")
+    query_blocks = [blk[:4] + ed + blk[6:] for blk, ed in zip(base_blocks, edits, strict=True)]
+    query_text = "".join(query_blocks)
+    source_trigrams = set(tm._trigrams_unique(base_text + "。！?"))
+    target_only_trigrams = [t for t in tm._trigrams_unique(query_text) if t not in source_trigrams]
+    assert len(target_only_trigrams) >= 32
+    for idx, tok in enumerate(target_only_trigrams):
+        store.add(f"无关干扰原句编号{idx:03d}", f"target-only {tok} noise", "en", terms_db_revision="r1")
+
+    traced_fts_sql: list[str] = []
+    orig_connect = store._connect
+
+    def tracing_connect():
+        conn = orig_connect()
+        conn.set_trace_callback(lambda sql: traced_fts_sql.append(sql) if "tm_fts MATCH" in sql else None)
+        return conn
+
+    store._connect = tracing_connect
+    try:
+        refs = store.select_tm_few_shot_references(query_text, "en", current_terms_db_revision="r1")
+    finally:
+        store._connect = orig_connect
+
+    assert len(traced_fts_sql) == 1, f"expected single FTS5 pass, got {len(traced_fts_sql)}"
+    assert not any(tok in traced_fts_sql[0] for tok in target_only_trigrams), traced_fts_sql[0]
+    assert len(refs) == 3
+    assert {ref["source"] for ref in refs} == {base_text + "。", base_text + "！", base_text + "？"}
+
+    # 3. Special Unicode casefold & non-ASCII scripts in few_shot: ß <-> SS,
+    # Straße <-> STRASSE, and Georgian Აbc <-> აbc.
+    store.clear()
+    store.add("SS", "upper ss", "en", terms_db_revision="r1")
+    refs_eszett = store.select_tm_few_shot_references("ß", "en", current_terms_db_revision="r1")
+    assert refs_eszett and refs_eszett[0]["source"] == "SS"
+
+    store.clear()
+    store.add("ß", "eszett entry", "en", terms_db_revision="r1")
+    refs_ss = store.select_tm_few_shot_references("SS", "en", current_terms_db_revision="r1")
+    assert refs_ss and refs_ss[0]["source"] == "ß"
+
+    store.add("Straße", "german street", "en", terms_db_revision="r1")
+    refs_strasse = store.select_tm_few_shot_references("STRASSE", "en", current_terms_db_revision="r1")
+    assert refs_strasse and refs_strasse[0]["source"] == "Straße"
+
+    store.add("Აbc", "georgian capital", "en", terms_db_revision="r1")
+    refs_geo = store.select_tm_few_shot_references("აbc", "en", current_terms_db_revision="r1")
+    assert refs_geo and refs_geo[0]["source"] == "Აbc"
+
+
+def test_few_shot_stratified_trigrams_prevent_rare_clause_starvation(tmp_path):
+    """A rare tail clause (doc=1) or a stale r0 exact entry must not consume the
+    trigram budget and starve valid r1 references in a long query."""
+    query = "请立即开启黑海岸地下终端并核验频谱之后请迅速返回今州城"
+    for tail_revision in ("r0", "r1"):
+        store = tm.TranslationMemory(tmp_path / f"tm_{tail_revision}.sqlite3", clock=lambda: STAMP)
+        store.add("请立即开启黑海岸地下终端并核验频谱。", "Open terminal A.", "en", terms_db_revision="r1")
+        store.add("请立即开启黑海岸地下终端并核验频谱！", "Open terminal B.", "en", terms_db_revision="r1")
+        store.add("之后请迅速返回今州城", "Then return to Jinzhou quickly.", "en", terms_db_revision=tail_revision)
+        refs = store.select_tm_few_shot_references(query, "en", current_terms_db_revision="r1")
+        assert [ref["source"] for ref in refs] == [
+            "请立即开启黑海岸地下终端并核验频谱。",
+            "请立即开启黑海岸地下终端并核验频谱！",
+        ]
+
+    # A stale r0 exact row whose source_text equals a long query with 32+ unique
+    # trigrams must not crowd out valid r1 references.
+    base_blocks = [
+        "星声共鸣协议甲乙丙丁",
+        "黑海岸终端核验频谱一",
+        "今州城哨塔巡逻记录二",
+        "残象潮汐监测报告三四",
+        "鸣式能量衰减曲线五六",
+        "声骸调谐稳定参数七八",
+        "共鸣解放倍率统计九零",
+        "变奏延奏循环测试甲乙",
+    ]
+    base_text = "".join(base_blocks)
+    edits = ("倀倁", "倂倃", "倄倅", "倆倇", "倈倉", "倊個", "倌倍", "倎倏")
+    long_query = "".join(blk[:4] + ed + blk[6:] for blk, ed in zip(base_blocks, edits, strict=True))
+    stale_store = tm.TranslationMemory(tmp_path / "tm_stale_exact.sqlite3", clock=lambda: STAMP)
+    stale_store.add(base_text + "。", "Fresh ref A", "en", terms_db_revision="r1", game_version="4.0")
+    stale_store.add(base_text + "！", "Fresh ref B", "en", terms_db_revision="r1", game_version="4.0")
+    stale_store.add(long_query, "Stale exact r0", "en", terms_db_revision="r0", game_version="3.0")
+    refs = stale_store.select_tm_few_shot_references(
+        long_query, "en", current_terms_db_revision="r1", current_game_version="4.0",
+    )
+    assert {ref["source"] for ref in refs} == {base_text + "。", base_text + "！"}
+
+    # Adding a short fresh entry that matches FTS5 trigrams but falls below Rust's
+    # 0.35 Jaccard threshold — PLUS 2,000 unrelated use_count=2 distractors —
+    # must still recall both r1 references via FTS5 remaining-trigram batches.
+    stale_store.add(long_query[:8], "Short ref", "en", terms_db_revision="r1", game_version="4.0")
+    with stale_store._write_transaction() as conn:
+        conn.execute("DROP TRIGGER tm_entries_ai")
+        for idx in range(2_000):
+            src = f"无关高频干扰条目编号{idx:04d}，用于测试回退不被挤出。"
+            conn.execute(
+                tm._INSERT,
+                {
+                    "direction": "en",
+                    "source_text": src,
+                    "target_text": f"Unrelated distractor {idx}",
+                    "prev_source_hash": None,
+                    "next_source_hash": None,
+                    "origin": "human_confirmed",
+                    "terms_db_revision": "r1",
+                    "game_version": "4.0",
+                    "note": "",
+                    "use_count": 2,
+                    "created_at": STAMP,
+                    "updated_at": STAMP,
+                    "source_hash": f"d{idx:063x}",
+                    "source_norm": src,
+                    "source_masked": "无关高频干扰条目编号\0，用于测试回退不被挤出。",
+                },
+            )
+        conn.execute(tm._FTS_TRIGGER_AI)
+        conn.execute("INSERT INTO tm_fts(tm_fts) VALUES('rebuild')")
+    refs_with_short_and_2k = stale_store.select_tm_few_shot_references(
+        long_query, "en", current_terms_db_revision="r1", current_game_version="4.0",
+    )
+    assert {ref["source"] for ref in refs_with_short_and_2k} == {base_text + "。", base_text + "！"}
+
+    # Even when pass 1 hits a valid but lower-similarity fresh short entry
+    # (query[:32], Jaccard ~0.394) alongside a stale r0 exact entry, one extra
+    # higher-df stratified pass still recovers both higher-scoring long entries
+    # (~0.584) ahead of the short hit for both limit=3 and limit=1.
+    one_char_edits = ("倀", "倂", "倄", "倆", "倈", "倊", "倌", "倎")
+    one_char_query = "".join(blk[:4] + ed + blk[5:] for blk, ed in zip(base_blocks, one_char_edits, strict=True))
+    short_prefix = one_char_query[:32]
+    low_score_store = tm.TranslationMemory(tmp_path / "tm_low_score_short.sqlite3", clock=lambda: STAMP)
+    low_score_store.add(base_text + "。", "Long A", "en", terms_db_revision="r1", game_version="4.0")
+    low_score_store.add(base_text + "！", "Long B", "en", terms_db_revision="r1", game_version="4.0")
+    low_score_store.add(short_prefix, "Short prefix ref", "en", terms_db_revision="r1", game_version="4.0")
+    low_score_store.add(one_char_query, "Stale exact r0", "en", terms_db_revision="r0", game_version="3.0")
+
+    refs_limit3 = low_score_store.select_tm_few_shot_references(
+        one_char_query, "en", current_terms_db_revision="r1", current_game_version="4.0", limit=3,
+    )
+    assert [ref["source"] for ref in refs_limit3] == [
+        base_text + "。",
+        base_text + "！",
+        short_prefix,
+    ]
+    refs_limit1 = low_score_store.select_tm_few_shot_references(
+        one_char_query, "en", current_terms_db_revision="r1", current_game_version="4.0", limit=1,
+    )
+    assert [ref["source"] for ref in refs_limit1] == [base_text + "。"]
+
+
+def test_few_shot_chunked_dispatch_preserves_stronger_provenance_across_10k_boundary():
+    """Chunking past MAX_TM_ENTRIES (10,000 -> 10,001) must keep a verified,
+    higher-use row from a later chunk and never drop a short budget-fitting entry
+    behind longer entries in an earlier chunk."""
+    query = {
+        "source": "好",
+        "direction": "en",
+        "current_terms_db_revision": "r1",
+        "current_game_version": "4.0",
+        "limit": 3,
+    }
+    row_a_unknown = _entry(
+        0,
+        source_text="好",
+        target_text="A",
+        prev_source_hash=tm.source_hash("ctx-unknown"),
+        terms_db_revision=None,
+        game_version=None,
+        use_count=1,
+    )
+    row_b_verified = _entry(
+        1,
+        source_text="好",
+        target_text="B",
+        terms_db_revision="r1",
+        game_version="4.0",
+        use_count=2,
+    )
+    row_x3 = _entry(
+        2,
+        source_text="好",
+        target_text="x3",
+        terms_db_revision="r1",
+        game_version="4.0",
+        use_count=1,
+    )
+    row_a_verified = _entry(
+        3,
+        source_text="好",
+        target_text="A",
+        prev_source_hash=tm.source_hash("ctx-verified"),
+        terms_db_revision="r1",
+        game_version="4.0",
+        use_count=10,
+    )
+    # Build 9,996 filler rows so total is 10,000 (single dispatch) vs 10,001 (2 chunks,
+    # with row_a_verified pushed into chunk 2 while row_a_unknown sits in chunk 1).
+    fillers = [
+        _entry(i, source_text=f"填充无关句{i}", target_text=f"filler {i}", terms_db_revision="r1", game_version="4.0")
+        for i in range(9_996)
+    ]
+    entries_10k = [row_a_unknown, row_b_verified, row_x3, *fillers, row_a_verified]
+    assert len(entries_10k) == tm.MAX_TM_ENTRIES
+    extra = _entry(9_999, source_text="填充无关句extra", target_text="filler extra", terms_db_revision="r1", game_version="4.0")
+    entries_10k_plus_1 = [row_a_unknown, row_b_verified, row_x3, *fillers, extra, row_a_verified]
+    assert len(entries_10k_plus_1) == tm.MAX_TM_ENTRIES + 1
+
+    res_10k = tm.TranslationMemory._dispatch_few_shot_single(entries_10k, query)
+    res_10k_plus_1 = tm.TranslationMemory._dispatch_few_shot_single(entries_10k_plus_1, query)
+    assert [hit["target"] for hit in res_10k] == ["A", "B", "x3"]
+    assert res_10k_plus_1 == res_10k
+
+    # 1,200-scalar budget preservation across 10,000 -> 10,001:
+    # 300-char source with A(400 chars, use=10) at the end, B(300, use=9),
+    # C(300, use=8), D(1, use=7) at the start. Global budget selects A(700) + D(301);
+    # pre-pruning chunk 1 with the 1,200-scalar budget would wrongly drop D behind B+C.
+    src_300 = "甲" * 300
+    budget_query = {
+        "source": src_300,
+        "direction": "en",
+        "current_terms_db_revision": "r1",
+        "current_game_version": "4.0",
+        "limit": 3,
+    }
+    row_b_300 = _entry(10, source_text=src_300, target_text="B" * 300, terms_db_revision="r1", game_version="4.0", use_count=9)
+    row_c_300 = _entry(11, source_text=src_300, target_text="C" * 300, terms_db_revision="r1", game_version="4.0", use_count=8)
+    row_d_1 = _entry(12, source_text=src_300, target_text="D", terms_db_revision="r1", game_version="4.0", use_count=7)
+    row_a_400 = _entry(13, source_text=src_300, target_text="A" * 400, terms_db_revision="r1", game_version="4.0", use_count=10)
+    four_only = [row_b_300, row_c_300, row_d_1, row_a_400]
+    budget_10k = [row_b_300, row_c_300, row_d_1, *fillers, row_a_400]
+    budget_10k_plus_1 = [row_b_300, row_c_300, row_d_1, *fillers, extra, row_a_400]
+    expected_budget = tm.TranslationMemory._dispatch_few_shot_single(four_only, budget_query)
+    assert [hit["target"] for hit in expected_budget] == ["A" * 400, "D"]
+    assert tm.TranslationMemory._dispatch_few_shot_single(budget_10k, budget_query) == expected_budget
+    assert tm.TranslationMemory._dispatch_few_shot_single(budget_10k_plus_1, budget_query) == expected_budget
+
+    # Adversarial middle-rank + middle-cost budget test:
+    # A(400, use=10) + 4,999 x 300-char(use=9) + D(180, use=7) + 5,000 x short(use=1) = 10,001.
+    # D is neither in the top-5,000 by priority nor in the shortest-5,000 by cost, yet
+    # exact 3-round Rust max_total_scalars greedy selection returns [A, D] for both 10,000 and 10,001.
+    mid_b = [
+        _entry(i, source_text=src_300, target_text=f"B{i:04d}" + "b" * 295, terms_db_revision="r1", game_version="4.0", use_count=9)
+        for i in range(4_999)
+    ]
+    row_d_180 = _entry(20_000, source_text=src_300, target_text="D" * 180, terms_db_revision="r1", game_version="4.0", use_count=7)
+    shorts = [
+        _entry(30_000 + i, source_text=src_300, target_text=f"s{i}", terms_db_revision="r1", game_version="4.0", use_count=1)
+        for i in range(5_000)
+    ]
+    adv_10k = [*mid_b, row_d_180, *shorts[:-1], row_a_400]
+    adv_10k_plus_1 = [*mid_b, row_d_180, *shorts, row_a_400]
+    assert len(adv_10k) == tm.MAX_TM_ENTRIES and len(adv_10k_plus_1) == tm.MAX_TM_ENTRIES + 1
+    adv_res_10k = tm.TranslationMemory._dispatch_few_shot_single(adv_10k, budget_query)
+    adv_res_10k_plus_1 = tm.TranslationMemory._dispatch_few_shot_single(adv_10k_plus_1, budget_query)
+    assert [hit["target"] for hit in adv_res_10k] == ["A" * 400, "D" * 180]
+    assert adv_res_10k_plus_1 == adv_res_10k
+
+
+def test_few_shot_exact_matches_never_truncate_verified_entry_behind_ten_unknowns(tmp_path):
+    """Exact source_norm matches must not be truncated by a SQL LIMIT before Rust
+    ranks verified_fresh ahead of provenance_unknown."""
+    store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: STAMP)
+    store.add("好", "Verified target", "en", terms_db_revision="r1", game_version="4.0")
+    for idx in range(12):
+        for _ in range(3):  # higher use_count than the verified row
+            store.add("好", f"Unknown target {idx}", "en")
+    refs = store.select_tm_few_shot_references(
+        "好", "en", current_terms_db_revision="r1", current_game_version="4.0",
+    )
+    assert refs and refs[0] == {
+        "source": "好",
+        "target": "Verified target",
+        "match_kind": "normalized",
+    }
+
+
+def test_legacy_db_under_write_lock_or_readonly_stays_readable_and_migrates_when_unlocked(tmp_path):
+    """A valid pre-FTS5 v1 DB that cannot acquire a write lock (or is read-only)
+    stays usable via read-only fallback and migrates once writable."""
+    def make_legacy_db(db_path: Path) -> None:
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("PRAGMA journal_mode = DELETE")
+            conn.execute(tm._SCHEMA_TABLE)
+            conn.execute(tm._ENTRIES_TABLE)
+            conn.executemany(
+                "INSERT INTO tm_schema (key, value) VALUES (?, ?)",
+                [("format", tm.TM_FORMAT), ("schema_version", str(tm.TM_SCHEMA_VERSION))],
+            )
+            conn.execute(tm._CANDIDATE_INDEX)
+            conn.execute(tm._NORM_INDEX)
+            conn.execute(tm._MASK_INDEX)
+            row = _entry(
+                0,
+                source_text="打开宝箱获得奖励",
+                target_text="Open the chest to claim the reward",
+                terms_db_revision="r14",
+            )
+            conn.execute(tm._INSERT, row | tm._keys("打开宝箱获得奖励"))
+            conn.commit()
+        finally:
+            conn.close()
+
+    # (a) Concurrent write lock during open: remains usable, then migrates after unlock.
+    locked_path = tmp_path / "locked_legacy.sqlite3"
+    make_legacy_db(locked_path)
+    blocker = sqlite3.connect(locked_path)
+    try:
+        blocker.execute("BEGIN IMMEDIATE")
+        store = tm.TranslationMemory(locked_path, clock=lambda: STAMP)
+        assert store.usable and store.error is None
+        assert len(store) == 1
+        assert [e.source_text for e in store.entries(query="宝箱")] == ["打开宝箱获得奖励"]
+        refs = store.select_tm_few_shot_references("请打开宝箱获得奖励", "en", current_terms_db_revision="r14")
+        assert refs and refs[0]["source"] == "打开宝箱获得奖励"
+        blocker.rollback()
+    finally:
+        blocker.close()
+
+    # Once unlocked, the next read opportunistically completes FTS5 migration + rebuild.
+    assert [e.source_text for e in store.entries(query="宝箱")] == ["打开宝箱获得奖励"]
+    with sqlite3.connect(locked_path) as db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert {"tm_fts", "tm_fts_v"} <= tables
+        db.execute("INSERT INTO tm_fts(tm_fts, rank) VALUES('integrity-check', 1)")
+
+    # (b) Read-only file: stays readable, then migrates once write permission returns.
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        ro_path = tmp_path / "readonly_legacy.sqlite3"
+        make_legacy_db(ro_path)
+        ro_path.chmod(0o444)
+        try:
+            ro_store = tm.TranslationMemory(ro_path, clock=lambda: STAMP)
+            assert ro_store.usable and ro_store.error is None
+            assert [e.source_text for e in ro_store.entries(query="宝箱")] == ["打开宝箱获得奖励"]
+            refs = ro_store.select_tm_few_shot_references("请打开宝箱获得奖励", "en", current_terms_db_revision="r14")
+            assert refs and refs[0]["source"] == "打开宝箱获得奖励"
+        finally:
+            ro_path.chmod(0o644)
+        assert [e.source_text for e in ro_store.entries(query="宝箱")] == ["打开宝箱获得奖励"]
+        with sqlite3.connect(ro_path) as db:
+            db.execute("INSERT INTO tm_fts(tm_fts, rank) VALUES('integrity-check', 1)")
+
+
+def test_fts5_triggers_sync_mutations_and_skip_use_count_updates(tmp_path):
+    moments = [STAMP, LATER, THIRD, THIRD]
+    store = tm.TranslationMemory(tmp_path / "tm.sqlite3", clock=lambda: moments.pop(0))
+    added = store.add("初始文本段落", "Initial paragraph", "en", terms_db_revision="r1")
+    assert [e.id for e in store.entries(query="初始文本")] == [added.id]
+
+    # Repeat confirmation increments use_count without touching source/target in SQL or FTS5.
+    traced_updates: list[str] = []
+    orig_connect = store._connect
+
+    def traced_connect():
+        conn = orig_connect()
+        conn.set_trace_callback(lambda sql: traced_updates.append(sql) if sql.startswith("UPDATE tm_entries") else None)
+        return conn
+
+    store._connect = traced_connect
+    repeated = store.add("初始文本段落", "Initial paragraph", "en", terms_db_revision="r1")
+    store._connect = orig_connect
+    assert repeated.use_count == 2
+    assert traced_updates and "source_text" not in traced_updates[-1] and "target_text" not in traced_updates[-1]
+
+    # Raw SQL updating only use_count must not fire tm_entries_au (total_changes == 1).
+    with sqlite3.connect(store.path) as db:
+        before_changes = db.total_changes
+        db.execute("UPDATE tm_entries SET use_count = use_count + 1 WHERE id = ?", (added.id,))
+        db.commit()
+        assert db.total_changes - before_changes == 1
+        db.execute("INSERT INTO tm_fts(tm_fts, rank) VALUES('integrity-check', 1)")
+
+    # Text update synchronizes FTS5 immediately: old text gone, new text searchable.
+    store.update(added.id, "更新后的段落", "Updated paragraph", "en", terms_db_revision="r1")
+    assert store.entries(query="初始文本") == []
+    assert [e.id for e in store.entries(query="更新后的")] == [added.id]
+    refs = store.select_tm_few_shot_references("请看更新后的段落", "en", current_terms_db_revision="r1")
+    assert refs and refs[0]["target"] == "Updated paragraph"
+
+    # Delete removes FTS5 postings cleanly and passes integrity-check.
+    store.remove(added.id)
+    assert store.entries(query="更新后的") == []
+    assert store.select_tm_few_shot_references("更新后的段落", "en", current_terms_db_revision="r1") == ()
+    with sqlite3.connect(store.path) as db:
+        db.execute("INSERT INTO tm_fts(tm_fts, rank) VALUES('integrity-check', 1)")
+
+
+def test_large_memory_over_10k_serves_concordance_and_few_shot_without_refusal(tmp_path):
+    """Stores with >10,000 rows serve Concordance and few-shot retrieval via FTS5
+    without hitting tm_too_many_entries, while keeping strict auto-reuse safety."""
+    path = tmp_path / "tm_12k.sqlite3"
+    store = tm.TranslationMemory(path, clock=lambda: STAMP)
+    # Seed 12,000 rows directly in one transaction to simulate a large local store.
+    total_rows = 12_000
+    row_10000_src = ""
+    with store._write_transaction() as conn:
+        # Disable triggers during bulk synthetic seeding, then rebuild once.
+        conn.execute("DROP TRIGGER tm_entries_ai")
+        names = ("今汐", "长离", "散华", "漂泊者", "忌炎", "维里奈", "白芷", "安可", "椿", "菲比")
+        skills = ("共鸣解放", "共鸣技能", "重击", "普攻", "延奏技能", "变奏技能")
+        elems = ("衍射", "热熔", "气动", "冷凝", "导电", "湮灭")
+        base_rows = [
+            ("今汐", "Jinhsi", "r-new", "4.0"),
+            ("好好好", "Very good", "r-new", "4.0"),
+            ("Café Résumé：黑海岸加密档案。", "Café Résumé: Black Shores encrypted archive.", "r-new", "4.0"),
+            ("请立即开启黑海岸地下终端并核验频谱。", "Immediately open the Black Shores underground terminal and verify frequencies.", "r-new", "4.0"),
+            ("切勿开启黑海岸地下终端，请等待指令。", "Do not open the Black Shores underground terminal; await orders.", "r-new", "4.0"),
+            ("获得100点共鸣能量", "Gain 100 Resonance Energy", "r-old", "3.0"),
+            ("获得200点共鸣能量", "Gain 200 Resonance Energy", "r-new", "4.0"),
+        ]
+        for idx, (src, tgt, rev, game) in enumerate(base_rows):
+            row = _entry(idx, source_text=src, target_text=tgt, terms_db_revision=rev, game_version=game)
+            conn.execute(tm._INSERT, row | tm._keys(src))
+        # Fast deterministic synthetic rows for the remaining entries (no per-row FFI needed).
+        for idx in range(len(base_rows), total_rows):
+            n = names[idx % len(names)]
+            sk = skills[(idx // 10) % len(skills)]
+            el = elems[(idx // 60) % len(elems)]
+            pct = 1 + (idx % 99)
+            sec = 1 + (idx // 99) % 120
+            src = f"{n}施放{sk}后，{el}伤害提升{pct}%，持续{sec}秒（编号{idx}）。"
+            tgt = f"After {n} casts {sk}, {el} DMG +{pct}% for {sec}s (#{idx})."
+            if idx == 10_000:
+                row_10000_src = src
+            conn.execute(
+                tm._INSERT,
+                {
+                    "direction": "en",
+                    "source_text": src,
+                    "target_text": tgt,
+                    "prev_source_hash": None,
+                    "next_source_hash": None,
+                    "origin": "human_confirmed",
+                    "terms_db_revision": "r-new",
+                    "game_version": "4.0",
+                    "note": "",
+                    "use_count": 1 + (idx % 5),
+                    "created_at": STAMP,
+                    "updated_at": STAMP,
+                    "source_hash": f"{idx:064x}",
+                    "source_norm": src,
+                    "source_masked": f"{n}施放{sk}后，{el}伤害提升\0%，持续\0秒（编号\0）。",
+                },
+            )
+        conn.execute(tm._FTS_TRIGGER_AI)
+        conn.execute("INSERT INTO tm_fts(tm_fts) VALUES('rebuild')")
+
+    assert len(store) == total_rows and row_10000_src
+
+    # 1. Concordance search (>10k): 3+ char, Unicode folding, and 2-char CJK short query.
+    assert [e.source_text for e in store.entries(query="CAFÉ RÉSUMÉ", direction="en", limit=10)] == [
+        "Café Résumé：黑海岸加密档案。"
+    ]
+    assert len(store.entries(query="共鸣解放", direction="en", limit=20)) == 20
+    assert len(store.entries(query="今汐", direction="en", limit=20)) == 20
+
+    # 2. few_shot_batch & single-sentence lookup (>10k): never raises tm_too_many_entries.
+    # Capture actual production FTS5 SQL to verify EXPLAIN QUERY PLAN uses tm_fts first.
+    traced_few_shot_sql: list[str] = []
+    orig_connect = store._connect
+
+    def tracing_connect():
+        conn = orig_connect()
+        conn.set_trace_callback(lambda sql: traced_few_shot_sql.append(sql) if "bm25(tm_fts)" in sql else None)
+        return conn
+
+    batch_queries = [
+        "请立即开启黑海岸地下终端并核验频谱！",
+        "获得350点共鸣能量",
+        "好好",
+        row_10000_src.replace("。", "！"),
+        "完全不存在于翻译记忆中的随机无关句XYZ987。",
+    ]
+    store._connect = tracing_connect
+    try:
+        batch = store.few_shot_batch(batch_queries, "en", "r-new", "4.0")
+    finally:
+        store._connect = orig_connect
+    assert len(batch) == len(batch_queries)
+    # Near-paraphrase recalls the right terminal sentence as Top-1.
+    assert batch[0] and batch[0][0]["source"] == "请立即开启黑海岸地下终端并核验频谱。"
+    # Masked numeric match skips known-stale r-old and returns fresh r-new.
+    assert batch[1] == [
+        {"source": "获得200点共鸣能量", "target": "Gain 200 Resonance Energy", "match_kind": "masked"}
+    ]
+    # Short 2-char query falls back cleanly and recalls "好好好".
+    assert batch[2] and batch[2][0]["source"] == "好好好"
+    # 4th long query (synthetic row #10000 with modified punctuation) recalls row #10000 as Top-1.
+    assert batch[3] and batch[3][0]["source"] == row_10000_src
+    # Unrelated sentence returns empty.
+    assert batch[4] == []
+
+    # Single-sentence helper works identically over >10k entries.
+    single = store.select_tm_few_shot_references(
+        "请立即开启黑海岸地下终端并核验频谱！",
+        "en",
+        current_terms_db_revision="r-new",
+        current_game_version="4.0",
+    )
+    assert single and single[0]["source"] == "请立即开启黑海岸地下终端并核验频谱。"
+
+    # 3. Auto-reuse safety gate remains strict: a similar sentence never auto-reuses.
+    classified = store.classify_segments_for_tm(
+        ["请立即开启黑海岸地下终端并核验频谱！"],
+        "en",
+        current_terms_db_revision="r-new",
+        current_game_version="4.0",
+    )
+    assert classified[0].status == tm.TM_STATUS_UNMATCHED and classified[0].match is None
+
+    # 4. Verify actual production FTS5 few-shot SQL plan drives from tm_fts and integrity holds.
+    assert traced_few_shot_sql, "expected few_shot_batch() to query tm_fts with bm25(tm_fts)"
+    with store._read_connection() as conn:
+        plan = conn.execute("EXPLAIN QUERY PLAN " + traced_few_shot_sql[0]).fetchall()
+        assert plan and "VIRTUAL TABLE" in str(plan[0][-1]), plan
+        conn.execute("INSERT INTO tm_fts(tm_fts, rank) VALUES('integrity-check', 1)")
