@@ -12,8 +12,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any
 
-from .. import knowledge
-from .. import strings
+from .. import knowledge, strings
 from ..document.ownership import Document
 from ..document_controller import WorkbenchHost
 from ..errors import ClientError
@@ -24,7 +23,7 @@ if TYPE_CHECKING:  # the view imports this module, so only the annotation needs 
 
 
 class _WorkbenchHostAdapter(WorkbenchHost):
-    def __init__(self, view: "ManuscriptView") -> None:
+    def __init__(self, view: ManuscriptView) -> None:
         self._view = view
 
     async def wait_for_composition(self) -> None:
@@ -50,8 +49,13 @@ class _WorkbenchHostAdapter(WorkbenchHost):
             view._update_controls()
 
     def refresh_segments_if_shown(self, changed_index: int | None = None) -> None:
-        if self._view._showing_segments():
-            self._view._refresh_segments(changed_index)
+        view = self._view
+        if not view._showing_segments():
+            view.segments_page.invalidate_rows(changed_index)
+            return
+        if changed_index is None:
+            view.segments_page.invalidate_rows()
+        view._refresh_segments(changed_index)
 
     def update_controls(self) -> None:
         self._view._update_controls()
