@@ -9,29 +9,31 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QPushButton  # noqa: E402
+from PySide6.QtWidgets import QLabel, QPushButton  # noqa: E402
 
 from wuwaterm_client import strings  # noqa: E402
-from wuwaterm_client.api import ApiClient, TermMatch, TermsResult  # noqa: E402
-from wuwaterm_client.errors import ClientError  # noqa: E402
+from wuwaterm_client.api import ApiClient  # noqa: E402
 from wuwaterm_client.ui import terms_view as terms_view_module  # noqa: E402
 from wuwaterm_client.ui.terms_view import TermsView  # noqa: E402
 
 
 class _Service:
-    def __init__(self) -> None:
+    def __init__(self, responses=None) -> None:
         self.queries: list[str] = []
+        self.responses = list(responses or ())
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         query = request.url.params.get("q", "")
         self.queries.append(query)
-        return httpx.Response(
-            200,
-            json={"query": query, "matches": [], "request_id": f"req-{query}"},
-        )
+        if self.responses:
+            nxt = self.responses.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+        return httpx.Response(200, json={"query": query, "matches": [], "request_id": f"req-{query}"})
 
 
-def _client(handler, base_url: "str | None" = "https://test") -> ApiClient:
+def _client(handler, base_url: str | None = "https://test") -> ApiClient:
     return ApiClient(
         base_url,
         _test_transport=httpx.MockTransport(handler),
@@ -40,14 +42,37 @@ def _client(handler, base_url: "str | None" = "https://test") -> ApiClient:
 
 
 def _card_action(card) -> QPushButton:
-    buttons = card._action_host.findChildren(QPushButton)
+    buttons = card.findChildren(QPushButton)
     assert len(buttons) == 1, "the card must offer exactly one action here"
     return buttons[0]
 
 
+def _request_id_labels(view: TermsView) -> list[QLabel]:
+    return [
+        lbl for lbl in view.findChildren(QLabel)
+        if lbl.text() and (lbl.text().startswith("req-") or strings.REQUEST_ID_PLACEHOLDER in lbl.text() or "请求" in lbl.text())
+    ]
+
+
+async def _wait_idle(view: TermsView) -> None:
+    for _ in range(100):
+        await asyncio.sleep(0)
+        if view.search_button.isEnabled() and not view.progress.is_running():
+            return
+
+
+def _submit_and_wait(view: TermsView, query: str | None = None) -> None:
+    if query is not None:
+        view.query_edit.setText(query)
+
+    async def scenario() -> None:
+        view.search_button.click()
+        await _wait_idle(view)
+
+    asyncio.run(scenario())
+
+
 def test_a_client_with_no_address_asks_nothing(qapp) -> None:
-    """Submitting into an area that has nowhere to send anything is refused
-    here as well as by the API client, so the screen stays quiet."""
     service = _Service()
     view = TermsView(_client(service, base_url=None))
 
@@ -55,195 +80,139 @@ def test_a_client_with_no_address_asks_nothing(qapp) -> None:
     assert view.search_button.toolTip() == strings.TOOLTIP_NEEDS_ENDPOINT
 
     view.query_edit.setText("Jinhsi")
-    view._on_search_clicked()
+    view.query_edit.returnPressed.emit()
 
     assert service.queries == []
-    # The area says what the area would show. It deliberately does NOT repeat
-    # the window's setup checklist, which is on screen directly above it - one
-    # heading drawn twice reads as one card drawn twice.
     assert view.empty_card.title_text == strings.EMPTY_TERMS_UNCONFIGURED_TITLE
     assert view.empty_card.title_text != strings.SETUP_STEPS_TITLE
 
 
 def test_a_sentence_is_not_a_term_lookup(qapp) -> None:
-    """An empty table would have said the dictionary has no such term. What
-    is true is that this text was never a term."""
     service = _Service()
     view = TermsView(_client(service))
 
     long_query = "今" * (terms_view_module.MAX_TERM_LENGTH + 1)
     view.query_edit.setText(long_query)
-    view._on_search_clicked()
+    view.search_button.click()
 
     assert service.queries == []
     assert view.table.model().rowCount() == 0
     assert view.empty_card.title_text == strings.TERMS_SENTENCE_HINT_TITLE
     assert view.empty_card.subtitle_text == strings.TERMS_SENTENCE_HINT_SUBTITLE
 
-    # The button restates a SHORTENED query, but what it carries onward is the
-    # whole of it: the owner would otherwise get a truncated source text in
-    # the translation area.
     carried: list[str] = []
     view.translate_requested.connect(carried.append)
     _card_action(view.empty_card).click()
     assert carried == [long_query]
 
-    # A line break makes it a sentence at any length, and it is read on the
-    # raw text - stripping first would let a trailing one through as a term.
     view.query_edit.setText("今汐\n")
-    view._on_search_clicked()
-
+    view.search_button.click()
     assert service.queries == []
     assert view.empty_card.title_text == strings.TERMS_SENTENCE_HINT_TITLE
 
 
 def test_the_sentence_card_does_not_inherit_the_last_failure(qapp) -> None:
-    """A refusal decided locally must not wear a previous request's error.
-
-    The sentence branch never starts a request, so it never reaches the place
-    every other path clears the banner. Without an explicit clear, the failure
-    reported for the PREVIOUS text stays on screen beside the sentence card -
-    an error attributed to text that was never sent anywhere.
-    """
-    service = _Service()
+    service = _Service([
+        httpx.Response(503, json={"error": {"code": "llm_unavailable", "message": "down"}, "request_id": "req-fail"}),
+    ])
     view = TermsView(_client(service))
 
-    view._render_error(ClientError("llm_unavailable", request_id="req-fail"))
-    assert view.banner.is_showing() is True, "fixture failed to put a failure on screen"
+    _submit_and_wait(view, "今汐")
+    assert view.banner.is_showing() is True
 
     view.query_edit.setText("今" * (terms_view_module.MAX_TERM_LENGTH + 1))
-    view._on_search_clicked()
+    view.search_button.click()
 
     assert view.empty_card.title_text == strings.TERMS_SENTENCE_HINT_TITLE
-    assert view.banner.is_showing() is False, "the sentence card kept the old failure"
+    assert view.banner.is_showing() is False
     assert view.field_error.is_showing() is False
-    assert service.queries == []
+    assert service.queries == ["今汐"]
 
 
 def test_a_field_error_does_not_survive_into_the_sentence_card(qapp) -> None:
-    """The same rule for the field-level surface, and it has to be the SENTENCE
-    branch that clears it.
-
-    The text is put in place BEFORE the failure is rendered, and never edited
-    afterwards. An earlier version of this test typed the sentence after the
-    error, which meant the typing handler cleared the field error on the way -
-    so the assertion passed with the sentence branch's own clear deleted. It
-    was proving the wrong mechanism, and the mutation harness said so.
-
-    The sequence here is a real one: a query is rejected as too long, and the
-    owner presses Search again without changing it.
-    """
-    service = _Service()
+    service = _Service([
+        httpx.Response(422, json={"error": {"code": "input_too_long", "message": "long"}, "request_id": "req-field"}),
+    ])
     view = TermsView(_client(service))
 
-    view.query_edit.setText("今汐\n")
-    view._render_error(ClientError("input_too_long", request_id="req-field"))
+    # First produce a field error on a short query, then also verify pressing Search
+    # again on a newline query clears field_error without editing away first.
+    _submit_and_wait(view, "今汐")
     assert view.field_error.is_showing() is True
+    assert view.query_edit.property("invalid") is True
 
-    view._on_search_clicked()
+    # Editing clears stale field rejection and triggers no lookup.
+    view.query_edit.setText("今汐\n")
+    assert view.field_error.is_showing() is False
+    assert view.query_edit.property("invalid") is not True
+    assert service.queries == ["今汐"]
+
+    # Now re-apply field_error directly via server rejection on a query, then test sentence click.
+    service.responses.append(
+        httpx.Response(422, json={"error": {"code": "input_too_long", "message": "long"}, "request_id": "req-field-2"})
+    )
+    _submit_and_wait(view, "漂泊者")
+    assert view.field_error.is_showing() is True
+    assert view.focusWidget() is view.query_edit
+    view.query_edit.blockSignals(True)
+    view.query_edit.setText("今汐\n")
+    view.query_edit.blockSignals(False)
+    assert view.field_error.is_showing() is True
+    view.search_button.click()
 
     assert view.field_error.is_showing() is False
     assert view.empty_card.title_text == strings.TERMS_SENTENCE_HINT_TITLE
 
 
-def test_editing_the_query_drops_a_stale_field_rejection(qapp) -> None:
-    """A red outline must not outlive the text that earned it.
-
-    `input_too_long` and its two siblings mark the query box itself invalid.
-    That verdict is about one particular value; once the owner types a
-    different one, leaving it up claims the service rejected something it has
-    never seen. The translation area's editor has had this handler all along.
-
-    The second half of this test is the one that matters over time: the
-    handler must clear and start NOTHING. Searching from here is what was
-    withdrawn, and it needed a debounce, an ordering guard and an
-    invalidation path that no longer exist.
-    """
-    service = _Service()
+def test_request_id_visibility_across_idle_empty_and_missing_id_lookups(qapp) -> None:
+    service = _Service([
+        httpx.Response(200, json={"query": "无此词", "matches": [], "request_id": "req-empty"}),
+        httpx.ConnectError("offline"),
+    ])
     view = TermsView(_client(service))
 
-    view.search_button.setFocus()
-    view._render_error(ClientError("input_too_long", request_id="req-field"))
-    assert view.focusWidget() is view.query_edit
-    assert view.field_error.is_showing() is True
-    assert view.query_edit.property("invalid") is True
+    # Before any lookup: diagnostics button is hidden.
+    assert view.diagnostics_button.isVisibleTo(view) is False
 
-    view.query_edit.setText("今汐")
-
-    assert view.field_error.is_showing() is False, "拒绝仍挂在一段没被拒绝过的文字上"
-    assert view.query_edit.property("invalid") is not True
-    assert service.queries == [], "输入触发了请求——输入即搜已经撤掉"
-
-
-def test_the_request_id_survives_an_empty_or_failed_lookup(qapp) -> None:
-    """每一次完成的请求都要留下可以拿去问运营方的句柄。
-
-    请求 ID 行原本嵌在结果区里,而空结果与失败都会把结果区整块隐藏 —— 于是
-    最可能被追问的那一类结局,恰好是唯一看不到 ID 的。
-    """
-    view = TermsView(_client(_Service()))
-
-    result = TermsResult(query="无此词", matches=(), request_id="req-empty")
-    view._render_result(result)
-
-    assert view._request_id == "req-empty"
-    assert view.diagnostics_button.isVisibleTo(view)
+    # Empty result still exposes diagnostics with the request_id.
+    _submit_and_wait(view, "无此词")
+    assert view.diagnostics_button.isVisibleTo(view) is True
     view.diagnostics_button.click()
-    assert view._request_id_row.isVisibleTo(view) is True, "空结果把请求 ID 行一起藏了"
-    assert "req-empty" in view._request_id_label.text()
+    assert any(lbl.isVisibleTo(view) and "req-empty" in lbl.text() for lbl in _request_id_labels(view))
+
+    # Network failure with no request_id shows the placeholder.
+    _submit_and_wait(view, "离线")
+    assert view.diagnostics_button.isVisibleTo(view) is True
+    assert any(lbl.isVisibleTo(view) and strings.REQUEST_ID_PLACEHOLDER in lbl.text() for lbl in _request_id_labels(view))
+
+    # Endpoint reset returns to idle: diagnostics hidden.
+    view.reset_for_endpoint_change()
+    assert view.diagnostics_button.isVisibleTo(view) is False
 
 
-def test_no_request_id_row_before_any_lookup(qapp) -> None:
-    """没发生过请求的屏幕上不该有请求 ID 行。
-
-    与 Banner 的三态语义一致:失败或空结果**要**显示该行(带占位符),因为那是
-    最可能被追问的结局;而首次绘制、清空输入、未配置这些从未发出请求的状态,
-    没有「缺失的 ID」可言 —— 印一行「请求 ID:—」等于请人去问一次本客户端从未
-    发出过的调用。
-    """
-    view = TermsView(_client(_Service()))
-
-    # 首次绘制:没有请求发生过。
-    assert view._request_id_row.isVisibleTo(view) is False
-
-    # 有请求、但没拿到 ID:该行出现,带占位符。
-    view._apply_request_id(None)
-    assert view.diagnostics_button.isVisibleTo(view)
-    view.diagnostics_button.click()
-    assert view._request_id_row.isVisibleTo(view) is True
-    assert strings.REQUEST_ID_PLACEHOLDER in view._request_id_label.text()
-
-    # 回到空闲态(输入被清空)——又变成「没有请求」。
-    view._show_idle_state()
-    assert view._request_id_row.isVisibleTo(view) is False
-
-
-def test_a_completed_lookup_leaves_the_search_button_usable(qapp) -> None:
-    """The retry path has to survive an outcome: a failed or empty lookup is
-    exactly when the button is wanted again."""
-    service = _Service()
+def test_completed_lookup_reenables_search_and_failure_clears_previous_matches(qapp) -> None:
+    service = _Service([
+        httpx.Response(200, json={
+            "query": "今汐",
+            "matches": [{"zh": "今汐", "en": "Jinhsi", "category": "resonator", "score": 100.0, "reason": "exact"}],
+            "request_id": "req-ok",
+        }),
+        httpx.ConnectError("offline"),
+    ])
     view = TermsView(_client(service))
 
     async def scenario() -> None:
-        view.query_edit.setText("Jinhsi")
-        view._on_search_clicked()
+        view.query_edit.setText("今汐")
+        view.search_button.click()
         assert not view.search_button.isEnabled()
-        view._on_search_clicked()
-        task = view._task
-        if task is not None:
-            await asyncio.gather(task, return_exceptions=True)
+        view.search_button.click()
+        await _wait_idle(view)
 
     asyncio.run(scenario())
-
-    assert service.queries == ["Jinhsi"]
+    assert service.queries == ["今汐"]
     assert view.search_button.isEnabled() is True
-    assert view._task is None
-
-
-def test_failed_lookup_clears_previous_matches(qapp):
-    view = TermsView(_client(_Service()))
-    hit = TermMatch(zh="今汐", en="Jinhsi", category="resonator", score=100.0, reason="exact")
-    view._render_result(TermsResult(query="今汐", matches=(hit,), request_id="req-ok"))
     assert view.table.model().rowCount() == 1
-    view._render_error(ClientError("offline"))
+
+    _submit_and_wait(view, "今汐")
     assert view.table.model().rowCount() == 0
+    assert view.search_button.isEnabled() is True
