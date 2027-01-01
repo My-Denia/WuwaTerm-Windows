@@ -137,7 +137,7 @@ class DocumentEditStore:
         self._group = None
         self.document_revision = 0
         self._review_results_version = 0
-        self._typing: tuple[str, float, int] | None = None
+        self._typing: tuple[str, float, int, bool] | None = None
         # Side, initial document and net splice for one composition.
         self._composition: tuple[str, Document, tuple[int, int, int]] | None = None
         self.decision_cache: sessions.DecisionIndex | None = None
@@ -586,25 +586,28 @@ class DocumentEditStore:
         is_forward_char = typing_edit and start == old_end and new_length == 1
         is_delete_char = typing_edit and start < old_end and new_length == 0
         in_typing_group = self._group is not None and self._group[0] is held.session and self._group[1] is self.history
-        # Ordinary forward typing on non-empty text uses native coalesce
+        # Ordinary pure forward insertions on non-empty text use native coalesce
         # (UndoEntry::Local + single Splice + O(1) ReviewTable::update).
-        # Consecutive deletes, mixed insert+delete bursts, and the structural
-        # first character into an empty side use one native group so the whole
-        # burst occupies one undo step and one native journal slot.
+        # Any non-pure-insertion typing edit (selection replacement, consecutive
+        # deletes, mixed insert+delete bursts, or the structural first character
+        # into an empty side) uses one native group so the whole burst occupies
+        # one undo step and one native journal slot.
         promote_to_group = (
             is_delete_char
             and can_join
+            and typing is not None
+            and typing[3]
             and not in_typing_group
             and bool(self.history.undo)
             and self.history.undo[-1].point.step_id != held.step_id
         )
         if promote_to_group:
-            # Undo the coalesced Local typing step (O(1)) and reopen it as one
-            # native group using the exact edit coordinates (never guessing
-            # offsets with compute_minimal_splice over duplicate text).
+            # Undo the coalesced pure-insertion Local step (O(1)) and reopen it
+            # as one native group using its exact insertion coordinates (never
+            # guessing offsets with compute_minimal_splice over duplicate text).
             undone = held.native.undo()
-            (u_side, ua, ub, _), = undone["splices"]
-            assert u_side == side
+            (u_side, ua, ub, u_text), = undone["splices"]
+            assert u_side == side and u_text == ""
             held.session.begin_group()
             self._group = held.session, self.history
             try:
@@ -618,7 +621,7 @@ class DocumentEditStore:
                 self.end_group(self.history)
                 raise
             landing = held.advanced(step, texts=texts)
-            self._typing = (side, now, start + new_length)
+            self._typing = (side, now, start + new_length, False)
             self.payload[side] = text
             if landing is not self.ownership:
                 self._advance(landing, {side: [splice]}, exempt)
@@ -628,7 +631,7 @@ class DocumentEditStore:
         use_group = typing_edit and (
             (in_typing_group and can_join)
             or not current
-            or is_delete_char
+            or not is_forward_char
         )
         if use_group:
             group_owner = self.history
@@ -681,7 +684,7 @@ class DocumentEditStore:
             if checkpoint is not None:
                 self.history.record(checkpoint)
             if typing_edit:
-                self._typing = (side, now, start + new_length)
+                self._typing = (side, now, start + new_length, is_forward_char and not use_group)
             else:
                 self._typing = None
             # Native edit and editor text are already authoritative. Only the

@@ -408,3 +408,64 @@ def test_mixed_insert_then_backspace_preserves_exact_unit_ownership_and_unconfir
     restored = store.ownership.query("memory")
     assert store.payload["target"] == "AAAA"
     assert restored[0]["target"] == [0, 2] and restored[0]["confirmed"] is not None
+
+
+@pytest.mark.parametrize("side", ["source", "target"])
+@pytest.mark.parametrize(
+    ("delete_edit", "expected"),
+    [
+        ((1, 2, 0), "ac"),  # Backspace deletes replaced 'X'
+        ((2, 3, 0), "aX"),  # Delete removes following 'c'
+    ],
+)
+def test_single_char_selection_replace_then_delete_keeps_native_in_sync(
+    side: str, delete_edit: tuple[int, int, int], expected: str,
+):
+    """Replacing a selected character with one char then immediately pressing
+    Backspace or Delete must keep editor text, native lengths, undo/redo, and
+    save-state encode/decode round-trip in exact sync on both sides."""
+    from wuwaterm_client.document import state as doc_state
+
+    draft = {
+        "source": "abc",
+        "target": "abc",
+        "direction": "en",
+        "alignments": [
+            {"source": {"start": 0, "end": 3, "text": "abc"}, "target": {"start": 0, "end": 3, "text": "abc"}},
+        ],
+    }
+    controller, clock = _loaded(draft)
+    store = controller.edits
+
+    # Replace selected 'b' with 'X', then immediately Backspace or Delete.
+    clock.at(100)
+    store.edit_text(side, "aXc", edit=(1, 2, 1))
+    clock.at(150)
+    store.edit_text(side, expected, edit=delete_edit)
+
+    assert store.payload[side] == expected
+    assert getattr(store.ownership, side) == expected
+    assert store.ownership.query("memory")[0][side] == [0, len(expected)]
+    saved = doc_state.encode(store.ownership)
+    decoded = doc_state.decode(saved, store.payload["source"], store.payload["target"])
+    assert decoded is not None
+    assert getattr(decoded, side) == expected
+
+    # One undo restores original 'abc'; redo restores expected; save-state stays valid.
+    assert len(store.history.undo) == 1
+    assert controller.undo() is not None
+    assert store.payload[side] == "abc"
+    assert getattr(store.ownership, side) == "abc"
+    assert store.ownership.query("memory")[0][side] == [0, 3]
+    assert doc_state.decode(
+        doc_state.encode(store.ownership), store.payload["source"], store.payload["target"]
+    ) is not None
+
+    assert controller.redo() is not None
+    assert store.payload[side] == expected
+    assert getattr(store.ownership, side) == expected
+    assert store.ownership.query("memory")[0][side] == [0, len(expected)]
+    redone_saved = doc_state.encode(store.ownership)
+    assert doc_state.decode(
+        redone_saved, store.payload["source"], store.payload["target"]
+    ) is not None
