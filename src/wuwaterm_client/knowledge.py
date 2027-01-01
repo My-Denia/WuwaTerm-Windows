@@ -2,19 +2,11 @@
 
 Standard library only so the manuscript controller, translation runner, API
 client and pure contract tests can import this module without Qt or HTTP.
-
-Design invariants (ADR 0025):
-* Knowledge lookup hits are strictly read-only soft background context:
-  ``lock_eligible`` is always ``False`` and any response claiming otherwise is
-  refused.
-* ``POST /v1/knowledge/query`` always pins ``mode="lexical"`` from this client.
-* Translation ``retrieval_mode`` accepts only ``auto``, ``lexical``,
-  and ``off``; ``hybrid`` is rejected.
-* Every response identifies the source and carries evidence for each hit.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import re
@@ -25,9 +17,6 @@ from typing import Any, Literal
 CAPABILITY_KNOWLEDGE_RETRIEVAL = "knowledge-retrieval-v1"
 CAPABILITY_PROMPT_REFERENCES = "prompt-references-v1"
 CAPABILITY_USER_MEMORY_CONTEXT = "user-memory-context-v1"
-# The wider document anchor (Core v0.25.0, ADR 0026): a heading
-# breadcrumb, graded renderings and character profiles. Advertised only by a
-# backend that understands the fields; the runner selects the projection.
 CAPABILITY_LONG_DOC_LEDGER = "long-doc-ledger-v1"
 
 KNOWLEDGE_QUERY_MODE: Literal["lexical"] = "lexical"
@@ -52,9 +41,7 @@ KNOWLEDGE_DECISION_REASONS: tuple[str, ...] = (
     "below_evidence_threshold",
     "homograph_suppressed",
 )
-
 TRANSLATION_RETRIEVAL_MODES: tuple[str, ...] = ("auto", "lexical", "off")
-
 PROMPT_REFERENCE_KINDS: tuple[str, ...] = (
     "locked_term",
     "dictionary_reference",
@@ -82,27 +69,25 @@ MAX_CONTEXT_EN_SCALARS = 320
 MAX_RELATIONS_PER_HIT = 3
 MAX_PROMPT_REFERENCE_CALLS = 64
 MAX_PROMPT_REFERENCE_ITEMS = 128
-# user-memory-context-v1 bounds, aligned with Core's schemas.py:
 MAX_GLOSSARY_ID_SCALARS = 64
 MAX_GLOSSARY_NOTE_SCALARS = 160
 USER_GLOSSARY_KINDS = ("community_term", "preferred_term", "do_not_translate")
 MEMORY_REFERENCE_MATCH_KINDS = ("similar", "normalized", "masked")
+
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _TEXT_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 _BASE_RESPONSE_KEYS = frozenset({"request_id", "knowledge_revision", "mode_used", "hits", "source_provenance"})
 _OPTIONAL_RESPONSE_KEYS = frozenset({"abstained", "decision_reason"})
-_PROVENANCE_KEYS = frozenset(
-    {
-        "source_profile",
-        "source_commit",
-        "source_game_version",
-        "source_resource_version",
-        "source_changelist",
-        "terms_db_revision",
-    }
+_PROVENANCE_NULLABLE_FIELDS = (
+    "source_profile",
+    "source_commit",
+    "source_game_version",
+    "source_resource_version",
+    "source_changelist",
 )
+_PROVENANCE_KEYS = frozenset({*_PROVENANCE_NULLABLE_FIELDS, "terms_db_revision"})
 _HIT_KEYS = frozenset(
     {
         "entity_id",
@@ -162,15 +147,14 @@ _PROMPT_ITEM_KEYS = frozenset(
         "call_indexes",
     }
 )
+_KNOWLEDGE_META_FIELDS = ("entity_id", "entity_type", "trust_tier", "retrieval_channel", "gloss")
+
+
 # -- Primitive wire guards -------------------------------------------------
 
 
 def _is_int(value: Any) -> bool:
     return type(value) is int
-
-
-def _has_surrogate(text: str) -> bool:
-    return any("\ud800" <= ch <= "\udfff" for ch in text)
 
 
 def _require_mapping(value: Any, name: str) -> Mapping[str, Any]:
@@ -186,24 +170,31 @@ def _require_exact_keys(value: Any, keys: frozenset[str], name: str) -> Mapping[
     return obj
 
 
-def _require_safe_text(value: Any, field: str, maximum: int) -> str:
+def _require_list(
+    value: Any, name: str, *, min_len: int = 0, max_len: int | None = None
+) -> list[Any]:
+    if not isinstance(value, list) or len(value) < min_len or (max_len is not None and len(value) > max_len):
+        raise ValueError(f"{name} is invalid")
+    return value
+
+
+def _require_text(value: Any, field: str, maximum: int, *, allow_newlines: bool) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{field} is not a string")
-    if _has_surrogate(value) or _TEXT_CONTROL.search(value) is not None:
+    pattern = _TEXT_CONTROL if allow_newlines else _CONTROL
+    if any("\ud800" <= ch <= "\udfff" for ch in value) or pattern.search(value) is not None:
         raise ValueError(f"{field} contains forbidden characters")
     if len(value) > maximum:
         raise ValueError(f"{field} exceeds {maximum} scalars")
     return value
 
 
+def _require_safe_text(value: Any, field: str, maximum: int) -> str:
+    return _require_text(value, field, maximum, allow_newlines=True)
+
+
 def _require_no_control(value: Any, field: str, maximum: int) -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"{field} is not a string")
-    if _has_surrogate(value) or _CONTROL.search(value) is not None:
-        raise ValueError(f"{field} contains control or surrogate characters")
-    if len(value) > maximum:
-        raise ValueError(f"{field} exceeds {maximum} scalars")
-    return value
+    return _require_text(value, field, maximum, allow_newlines=False)
 
 
 def _require_non_blank(value: Any, field: str, maximum: int) -> str:
@@ -214,9 +205,7 @@ def _require_non_blank(value: Any, field: str, maximum: int) -> str:
 
 
 def _require_nullable_non_blank(value: Any, field: str, maximum: int = 256) -> str | None:
-    if value is None:
-        return None
-    return _require_non_blank(value, field, maximum)
+    return None if value is None else _require_non_blank(value, field, maximum)
 
 
 def _require_hex64(value: Any, field: str) -> str:
@@ -237,15 +226,16 @@ def _require_enum(value: Any, allowed: tuple[str, ...], field: str) -> str:
     return value
 
 
+def _require_all_null(obj: Mapping[str, Any], fields: Sequence[str], message: str) -> None:
+    if any(obj[field] is not None for field in fields):
+        raise ValueError(message)
+
+
 # -- Translation context & retrieval mode validation -----------------------
 
 
 def validate_retrieval_mode(mode: Any) -> str:
-    """Validate a translation ``context.retrieval_mode`` value.
-
-    Only ``auto``, ``lexical``, and ``off`` are permitted; ``hybrid`` is
-    explicitly rejected.
-    """
+    """Validate ``context.retrieval_mode`` (``auto``, ``lexical``, or ``off``)."""
     return _require_enum(mode, TRANSLATION_RETRIEVAL_MODES, "retrieval_mode")
 
 
@@ -254,10 +244,7 @@ def validate_retrieval_mode(mode: Any) -> str:
 
 @dataclass(frozen=True)
 class KnowledgeQueryRequest:
-    """Validated request body for ``POST /v1/knowledge/query``.
-
-    ``mode`` is pinned to ``"lexical"`` on this client.
-    """
+    """Validated request body for ``POST /v1/knowledge/query`` (pinned to ``mode="lexical"``)."""
 
     query: str
     top_k: int = DEFAULT_TOP_K
@@ -292,16 +279,12 @@ class KnowledgeQueryRequest:
         categories: Sequence[str] | None = None,
         mode: str = KNOWLEDGE_QUERY_MODE,
     ) -> "KnowledgeQueryRequest":
-        normalized_categories: tuple[str, ...] | None
-        if categories is None:
-            normalized_categories = None
-        else:
-            if isinstance(categories, (str, bytes)):
-                raise ValueError("categories must be a sequence of strings")
-            normalized_categories = tuple(categories)
+        if categories is not None and isinstance(categories, (str, bytes)):
+            raise ValueError("categories must be a sequence of strings")
         if mode != KNOWLEDGE_QUERY_MODE:
             raise ValueError("mode must be 'lexical'")
-        return cls(query=query, top_k=top_k, categories=normalized_categories, mode=KNOWLEDGE_QUERY_MODE)
+        normalized = None if categories is None else tuple(categories)
+        return cls(query=query, top_k=top_k, categories=normalized, mode=KNOWLEDGE_QUERY_MODE)
 
     def to_json_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -327,13 +310,7 @@ class KnowledgeSourceProvenance:
     def from_json(cls, data: Any) -> "KnowledgeSourceProvenance":
         obj = _require_exact_keys(data, _PROVENANCE_KEYS, "source_provenance")
         return cls(
-            source_profile=_require_nullable_non_blank(obj["source_profile"], "source_profile"),
-            source_commit=_require_nullable_non_blank(obj["source_commit"], "source_commit"),
-            source_game_version=_require_nullable_non_blank(obj["source_game_version"], "source_game_version"),
-            source_resource_version=_require_nullable_non_blank(
-                obj["source_resource_version"], "source_resource_version"
-            ),
-            source_changelist=_require_nullable_non_blank(obj["source_changelist"], "source_changelist"),
+            **{name: _require_nullable_non_blank(obj[name], name) for name in _PROVENANCE_NULLABLE_FIELDS},
             terms_db_revision=_require_hex64(obj["terms_db_revision"], "terms_db_revision"),
         )
 
@@ -375,32 +352,28 @@ class KnowledgeMatchReason:
         primary = _require_enum(obj["primary_channel"], KNOWLEDGE_RETRIEVAL_CHANNELS, "primary_channel")
         if primary != retrieval_channel:
             raise ValueError("match_reason.primary_channel must match retrieval_channel")
-        raw_channels = obj["channels"]
-        if not isinstance(raw_channels, list) or not (1 <= len(raw_channels) <= len(KNOWLEDGE_RETRIEVAL_CHANNELS)):
-            raise ValueError("match_reason.channels is invalid")
+        raw_channels = _require_list(
+            obj["channels"], "match_reason.channels", min_len=1, max_len=len(KNOWLEDGE_RETRIEVAL_CHANNELS)
+        )
         channels = tuple(
             _require_enum(ch, KNOWLEDGE_RETRIEVAL_CHANNELS, "match_reason.channels[]") for ch in raw_channels
         )
         if len(set(channels)) != len(channels) or channels[0] != primary:
             raise ValueError("match_reason.channels must be unique and begin with primary_channel")
         evidence_kind = _require_enum(obj["evidence_kind"], KNOWLEDGE_EVIDENCE_KINDS, "evidence_kind")
-        raw_spans = obj["matched_spans"]
-        if not isinstance(raw_spans, list):
-            raise ValueError("matched_spans must be a list")
         matched_spans = tuple(
-            KnowledgeMatchedSpan.from_json(span, query_scalars=query_scalars) for span in raw_spans
+            KnowledgeMatchedSpan.from_json(span, query_scalars=query_scalars)
+            for span in _require_list(obj["matched_spans"], "matched_spans")
         )
         graph_boosted = _require_bool(obj["graph_boosted"], "graph_boosted")
-        raw_anchors = obj["anchor_entity_ids"]
-        if not isinstance(raw_anchors, list):
-            raise ValueError("anchor_entity_ids must be a list")
-        anchors = tuple(_require_non_blank(item, "anchor_entity_ids[]", 512) for item in raw_anchors)
+        anchors = tuple(
+            _require_non_blank(item, "anchor_entity_ids[]", 512)
+            for item in _require_list(obj["anchor_entity_ids"], "anchor_entity_ids")
+        )
         if len(set(anchors)) != len(anchors):
             raise ValueError("anchor_entity_ids must be unique")
-        if graph_boosted and not anchors:
-            raise ValueError("graph_boosted hit must provide anchor_entity_ids")
-        if not graph_boosted and anchors:
-            raise ValueError("non-graph-boosted hit must have empty anchor_entity_ids")
+        if graph_boosted != bool(anchors):
+            raise ValueError("graph_boosted must match presence of anchor_entity_ids")
         return cls(
             primary_channel=primary,
             channels=channels,
@@ -480,12 +453,7 @@ class KnowledgeHit:
             raise ValueError("knowledge hit lock_eligible must always be False")
 
     @classmethod
-    def from_json(
-        cls,
-        data: Any,
-        *,
-        query_scalars: int | None = None,
-    ) -> "KnowledgeHit":
+    def from_json(cls, data: Any, *, query_scalars: int | None = None) -> "KnowledgeHit":
         obj = _require_exact_keys(data, _HIT_KEYS, "hit")
         if obj["lock_eligible"] is not False:
             raise ValueError("knowledge hit lock_eligible must be false")
@@ -496,32 +464,23 @@ class KnowledgeHit:
         if not math.isfinite(score) or score < 0:
             raise ValueError("score must be a finite non-negative number")
         channel = _require_enum(obj["retrieval_channel"], KNOWLEDGE_RETRIEVAL_CHANNELS, "retrieval_channel")
-        base_kwargs = {
-            "entity_id": _require_non_blank(obj["entity_id"], "entity_id", 512),
-            "source_surface": _require_safe_text(obj["source_surface"], "source_surface", 2000),
-            "zh": _require_safe_text(obj["zh"], "zh", 2000),
-            "en": _require_safe_text(obj["en"], "en", 2000),
-            "entity_type": _require_non_blank(obj["entity_type"], "entity_type", 256),
-            "trust_tier": _require_enum(obj["trust_tier"], KNOWLEDGE_TRUST_TIERS, "trust_tier"),
-            "retrieval_channel": channel,
-            "score": score,
-            "context_gloss": _require_safe_text(obj["context_gloss"], "context_gloss", 4000),
-            "lock_eligible": False,
-        }
-        raw_contexts = obj["contexts"]
-        if not isinstance(raw_contexts, list) or len(raw_contexts) > MAX_CONTEXTS_PER_HIT:
-            raise ValueError("contexts must be a list of at most 2 entries")
-        raw_relations = obj["relations"]
-        if not isinstance(raw_relations, list) or len(raw_relations) > MAX_RELATIONS_PER_HIT:
-            raise ValueError("relations must be a list of at most 3 entries")
+        raw_contexts = _require_list(obj["contexts"], "contexts", max_len=MAX_CONTEXTS_PER_HIT)
+        raw_relations = _require_list(obj["relations"], "relations", max_len=MAX_RELATIONS_PER_HIT)
         return cls(
-            **base_kwargs,
+            entity_id=_require_non_blank(obj["entity_id"], "entity_id", 512),
+            source_surface=_require_safe_text(obj["source_surface"], "source_surface", 2000),
+            zh=_require_safe_text(obj["zh"], "zh", 2000),
+            en=_require_safe_text(obj["en"], "en", 2000),
+            entity_type=_require_non_blank(obj["entity_type"], "entity_type", 256),
+            trust_tier=_require_enum(obj["trust_tier"], KNOWLEDGE_TRUST_TIERS, "trust_tier"),
+            retrieval_channel=channel,
+            score=score,
+            context_gloss=_require_safe_text(obj["context_gloss"], "context_gloss", 4000),
+            lock_eligible=False,
             source_file=_require_no_control(obj["source_file"], "source_file", 1024),
             source_id=_require_no_control(obj["source_id"], "source_id", 512),
             match_reason=KnowledgeMatchReason.from_json(
-                obj["match_reason"],
-                retrieval_channel=channel,
-                query_scalars=query_scalars,
+                obj["match_reason"], retrieval_channel=channel, query_scalars=query_scalars
             ),
             contexts=tuple(KnowledgeContext.from_json(ctx) for ctx in raw_contexts),
             relations=tuple(KnowledgeRelation.from_json(rel) for rel in raw_relations),
@@ -555,44 +514,29 @@ class KnowledgeQueryResponse:
             raise ValueError(f"knowledge query response has unexpected keys: {sorted(extra - _OPTIONAL_RESPONSE_KEYS)}")
         request_id = _require_non_blank(obj["request_id"], "request_id", 256)
         knowledge_revision = _require_hex64(obj["knowledge_revision"], "knowledge_revision")
-        mode_used = obj["mode_used"]
-        if mode_used != KNOWLEDGE_QUERY_MODE:
+        if obj["mode_used"] != KNOWLEDGE_QUERY_MODE:
             raise ValueError("mode_used must be 'lexical'")
         provenance = KnowledgeSourceProvenance.from_json(obj["source_provenance"])
         has_abstained = "abstained" in obj
-        has_decision_reason = "decision_reason" in obj
-        if has_abstained != has_decision_reason:
+        if has_abstained != ("decision_reason" in obj):
             raise ValueError("abstained and decision_reason must appear together")
-        raw_hits = obj["hits"]
-        max_hits = top_k if top_k is not None else TOP_K_MAX
-        if not isinstance(raw_hits, list) or len(raw_hits) > max_hits:
-            raise ValueError("hits must be a list within top_k limit")
+        raw_hits = _require_list(obj["hits"], "hits", max_len=top_k if top_k is not None else TOP_K_MAX)
         query_scalars = len(query) if isinstance(query, str) else None
-        hits = tuple(
-            KnowledgeHit.from_json(hit, query_scalars=query_scalars) for hit in raw_hits
-        )
+        hits = tuple(KnowledgeHit.from_json(hit, query_scalars=query_scalars) for hit in raw_hits)
         if has_abstained:
             abstained = _require_bool(obj["abstained"], "abstained")
-            decision_reason = _require_enum(
-                obj["decision_reason"], KNOWLEDGE_DECISION_REASONS, "decision_reason"
-            )
-            if abstained:
-                if hits:
-                    raise ValueError("abstained response must have empty hits")
-                if decision_reason == "matched":
-                    raise ValueError("abstained response cannot use decision_reason 'matched'")
-            else:
-                if decision_reason != "matched":
-                    raise ValueError("non-abstained response must use decision_reason 'matched'")
-                if not hits:
-                    raise ValueError("non-abstained response must contain at least one hit")
+            decision_reason = _require_enum(obj["decision_reason"], KNOWLEDGE_DECISION_REASONS, "decision_reason")
+            if abstained and (hits or decision_reason == "matched"):
+                raise ValueError("abstained response must have empty hits and non-matched reason")
+            if not abstained and (not hits or decision_reason != "matched"):
+                raise ValueError("non-abstained response must contain at least one hit and decision_reason 'matched'")
         else:
             abstained = False
             decision_reason = "matched" if hits else "no_candidates"
         return cls(
             request_id=request_id,
             knowledge_revision=knowledge_revision,
-            mode_used=mode_used,
+            mode_used=KNOWLEDGE_QUERY_MODE,
             hits=hits,
             abstained=abstained,
             decision_reason=decision_reason,
@@ -615,16 +559,12 @@ class PromptReferenceCall:
         obj = _require_exact_keys(data, _PROMPT_CALL_KEYS, "prompt_references.calls[]")
         if not _is_int(obj["index"]) or obj["index"] != expected_index:
             raise ValueError("prompt reference call index must be sequential from 0")
-        attempt_kind = _require_enum(obj["attempt_kind"], PROMPT_CALL_ATTEMPT_KINDS, "attempt_kind")
-        outcome = _require_enum(obj["outcome"], PROMPT_CALL_OUTCOMES, "outcome")
         rev = obj["knowledge_revision"]
-        if rev is not None:
-            rev = _require_hex64(rev, "knowledge_revision")
         return cls(
             index=expected_index,
-            attempt_kind=attempt_kind,
-            outcome=outcome,
-            knowledge_revision=rev,
+            attempt_kind=_require_enum(obj["attempt_kind"], PROMPT_CALL_ATTEMPT_KINDS, "attempt_kind"),
+            outcome=_require_enum(obj["outcome"], PROMPT_CALL_OUTCOMES, "outcome"),
+            knowledge_revision=None if rev is None else _require_hex64(rev, "knowledge_revision"),
         )
 
 
@@ -646,65 +586,46 @@ class PromptReferenceItem:
     def from_json(cls, data: Any, *, call_count: int) -> "PromptReferenceItem":
         obj = _require_exact_keys(data, _PROMPT_ITEM_KEYS, "prompt_references.items[]")
         kind = _require_enum(obj["kind"], PROMPT_REFERENCE_KINDS, "kind")
-        source = _require_safe_text(obj["source"], "source", 2000)
-        zh = _require_safe_text(obj["zh"], "zh", 2000)
-        en = _require_safe_text(obj["en"], "en", 2000)
-        raw_indexes = obj["call_indexes"]
-        if not isinstance(raw_indexes, list) or not (1 <= len(raw_indexes) <= call_count):
-            raise ValueError("call_indexes must be a non-empty list within call count")
+        raw_indexes = _require_list(obj["call_indexes"], "call_indexes", min_len=1, max_len=call_count)
         indexes: list[int] = []
-        for pos, idx in enumerate(raw_indexes):
+        for idx in raw_indexes:
             if not _is_int(idx) or not (0 <= idx < call_count):
                 raise ValueError("call_indexes contains out-of-range index")
-            if pos > 0 and idx <= indexes[-1]:
+            if indexes and idx <= indexes[-1]:
                 raise ValueError("call_indexes must be strictly increasing")
             indexes.append(idx)
 
-        category = obj["category"]
-        entity_id = obj["entity_id"]
-        entity_type = obj["entity_type"]
-        trust_tier = obj["trust_tier"]
-        retrieval_channel = obj["retrieval_channel"]
-        gloss = obj["gloss"]
+        category, entity_id, entity_type = obj["category"], obj["entity_id"], obj["entity_type"]
+        trust_tier, retrieval_channel, gloss = obj["trust_tier"], obj["retrieval_channel"], obj["gloss"]
 
         if kind == "locked_term":
-            if any(v is not None for v in (category, entity_id, entity_type, trust_tier, retrieval_channel, gloss)):
-                raise ValueError("locked_term item must leave optional metadata null")
+            _require_all_null(obj, ("category", *_KNOWLEDGE_META_FIELDS), "locked_term item must leave optional metadata null")
         elif kind == "dictionary_reference":
             category = _require_nullable_non_blank(category, "category", 256)
-            if any(v is not None for v in (entity_id, entity_type, trust_tier, retrieval_channel, gloss)):
-                raise ValueError("dictionary_reference item must leave knowledge metadata null")
+            _require_all_null(obj, _KNOWLEDGE_META_FIELDS, "dictionary_reference item must leave knowledge metadata null")
         elif kind == "user_glossary":
             category = _require_enum(category, USER_GLOSSARY_KINDS, "category")
             entity_id = _require_non_blank(entity_id, "entity_id", MAX_GLOSSARY_ID_SCALARS)
-            if any(v is not None for v in (entity_type, trust_tier, retrieval_channel)):
-                raise ValueError("user_glossary item must leave knowledge metadata null")
+            _require_all_null(obj, ("entity_type", "trust_tier", "retrieval_channel"), "user_glossary item must leave knowledge metadata null")
             if gloss is not None:
                 gloss = _require_safe_text(gloss, "gloss", MAX_GLOSSARY_NOTE_SCALARS)
         elif kind == "memory_reference":
             category = _require_enum(category, MEMORY_REFERENCE_MATCH_KINDS, "category")
-            if any(
-                v is not None
-                for v in (entity_id, entity_type, trust_tier, retrieval_channel, gloss)
-            ):
-                raise ValueError("memory_reference item must leave knowledge metadata null")
+            _require_all_null(obj, _KNOWLEDGE_META_FIELDS, "memory_reference item must leave knowledge metadata null")
         else:
-            if category is not None:
-                raise ValueError("domain_knowledge item must leave category null")
+            _require_all_null(obj, ("category",), "domain_knowledge item must leave category null")
             entity_id = _require_non_blank(entity_id, "entity_id", 512)
             entity_type = _require_non_blank(entity_type, "entity_type", 256)
             trust_tier = _require_enum(trust_tier, KNOWLEDGE_TRUST_TIERS, "trust_tier")
-            retrieval_channel = _require_enum(
-                retrieval_channel, KNOWLEDGE_RETRIEVAL_CHANNELS, "retrieval_channel"
-            )
+            retrieval_channel = _require_enum(retrieval_channel, KNOWLEDGE_RETRIEVAL_CHANNELS, "retrieval_channel")
             if gloss is not None:
                 gloss = _require_safe_text(gloss, "gloss", 4000)
 
         return cls(
             kind=kind,
-            source=source,
-            zh=zh,
-            en=en,
+            source=_require_safe_text(obj["source"], "source", 2000),
+            zh=_require_safe_text(obj["zh"], "zh", 2000),
+            en=_require_safe_text(obj["en"], "en", 2000),
             category=category,
             entity_id=entity_id,
             entity_type=entity_type,
@@ -733,28 +654,22 @@ class PromptReferences:
     def from_json(cls, data: Any) -> "PromptReferences":
         obj = _require_exact_keys(data, _PROMPT_REFERENCES_KEYS, "prompt_references")
         truncated = _require_bool(obj["truncated"], "truncated")
-        raw_calls = obj["calls"]
-        raw_items = obj["items"]
-        raw_revisions = obj["knowledge_revisions"]
-        if not isinstance(raw_calls, list) or len(raw_calls) > MAX_PROMPT_REFERENCE_CALLS:
-            raise ValueError("prompt_references.calls is invalid")
-        if not isinstance(raw_items, list) or len(raw_items) > MAX_PROMPT_REFERENCE_ITEMS:
-            raise ValueError("prompt_references.items is invalid")
-        if not isinstance(raw_revisions, list) or len(raw_revisions) > len(raw_calls):
-            raise ValueError("prompt_references.knowledge_revisions is invalid")
+        raw_calls = _require_list(obj["calls"], "prompt_references.calls", max_len=MAX_PROMPT_REFERENCE_CALLS)
+        raw_items = _require_list(obj["items"], "prompt_references.items", max_len=MAX_PROMPT_REFERENCE_ITEMS)
+        raw_revisions = _require_list(obj["knowledge_revisions"], "prompt_references.knowledge_revisions", max_len=len(raw_calls))
 
-        calls: list[PromptReferenceCall] = []
-        expected_revisions: list[str] = []
-        for idx, raw_call in enumerate(raw_calls):
-            call = PromptReferenceCall.from_json(raw_call, expected_index=idx)
-            calls.append(call)
-            if call.knowledge_revision is not None and call.knowledge_revision not in expected_revisions:
-                expected_revisions.append(call.knowledge_revision)
+        calls = tuple(
+            PromptReferenceCall.from_json(raw_call, expected_index=idx)
+            for idx, raw_call in enumerate(raw_calls)
+        )
+        expected_revisions = list(
+            dict.fromkeys(call.knowledge_revision for call in calls if call.knowledge_revision is not None)
+        )
         if raw_revisions != expected_revisions:
             raise ValueError("prompt_references.knowledge_revisions does not match calls")
         items = tuple(PromptReferenceItem.from_json(raw_item, call_count=len(calls)) for raw_item in raw_items)
         return cls(
-            calls=tuple(calls),
+            calls=calls,
             items=items,
             knowledge_revisions=tuple(expected_revisions),
             truncated=truncated,
@@ -770,8 +685,7 @@ def merge_prompt_references(parts: Sequence[PromptReferences]) -> PromptReferenc
     truncated = False
 
     for part in parts:
-        if part.truncated:
-            truncated = True
+        truncated |= part.truncated
         offset = len(merged_calls)
         index_map: dict[int, int] = {}
         for call in part.calls:
@@ -780,14 +694,7 @@ def merge_prompt_references(parts: Sequence[PromptReferences]) -> PromptReferenc
                 break
             new_index = offset + call.index
             index_map[call.index] = new_index
-            merged_calls.append(
-                PromptReferenceCall(
-                    index=new_index,
-                    attempt_kind=call.attempt_kind,
-                    outcome=call.outcome,
-                    knowledge_revision=call.knowledge_revision,
-                )
-            )
+            merged_calls.append(dataclasses.replace(call, index=new_index))
             if call.knowledge_revision is not None and call.knowledge_revision not in merged_revisions:
                 merged_revisions.append(call.knowledge_revision)
         for item in part.items:
@@ -795,26 +702,12 @@ def merge_prompt_references(parts: Sequence[PromptReferences]) -> PromptReferenc
             if not remapped:
                 truncated = True
                 continue
-            dedup_key = (
-                item.kind,
-                item.source,
-                item.zh,
-                item.en,
-                item.category,
-                item.entity_id,
-            )
+            dedup_key = (item.kind, item.source, item.zh, item.en, item.category, item.entity_id)
             existing_pos = item_index_by_key.get(dedup_key)
             if existing_pos is not None:
                 existing = merged_items[existing_pos]
-                merged_call_indexes = tuple(dict.fromkeys((*existing.call_indexes, *remapped)))
-                merged_gloss = existing.gloss if existing.gloss else item.gloss
-                merged_items[existing_pos] = PromptReferenceItem(
-                    kind=existing.kind,
-                    source=existing.source,
-                    zh=existing.zh,
-                    en=existing.en,
-                    category=existing.category,
-                    entity_id=existing.entity_id,
+                merged_items[existing_pos] = dataclasses.replace(
+                    existing,
                     entity_type=existing.entity_type if existing.entity_type is not None else item.entity_type,
                     trust_tier=existing.trust_tier if existing.trust_tier is not None else item.trust_tier,
                     retrieval_channel=(
@@ -822,29 +715,15 @@ def merge_prompt_references(parts: Sequence[PromptReferences]) -> PromptReferenc
                         if existing.retrieval_channel is not None
                         else item.retrieval_channel
                     ),
-                    gloss=merged_gloss,
-                    call_indexes=merged_call_indexes,
+                    gloss=existing.gloss if existing.gloss else item.gloss,
+                    call_indexes=tuple(dict.fromkeys((*existing.call_indexes, *remapped))),
                 )
                 continue
             if len(merged_items) >= MAX_PROMPT_REFERENCE_ITEMS:
                 truncated = True
                 break
             item_index_by_key[dedup_key] = len(merged_items)
-            merged_items.append(
-                PromptReferenceItem(
-                    kind=item.kind,
-                    source=item.source,
-                    zh=item.zh,
-                    en=item.en,
-                    category=item.category,
-                    entity_id=item.entity_id,
-                    entity_type=item.entity_type,
-                    trust_tier=item.trust_tier,
-                    retrieval_channel=item.retrieval_channel,
-                    gloss=item.gloss,
-                    call_indexes=remapped,
-                )
-            )
+            merged_items.append(dataclasses.replace(item, call_indexes=remapped))
 
     return PromptReferences(
         calls=tuple(merged_calls),
@@ -856,10 +735,7 @@ def merge_prompt_references(parts: Sequence[PromptReferences]) -> PromptReferenc
 
 @dataclass(frozen=True)
 class PromptReferenceRecord:
-    """Ephemeral in-memory record of prompt references for one translation run.
-
-    Never persisted to manuscript files, translation memory, or local user glossaries.
-    """
+    """Ephemeral in-memory record of prompt references for one translation run."""
 
     scope: Literal["document", "segment"]
     segment_index: int | None
@@ -879,9 +755,12 @@ class PromptReferenceRecord:
         target_text: str,
         document_revision: int | None = None,
     ) -> bool:
-        if source_text != self.source_text or target_text != self.target_text:
-            return True
-        if self.document_revision is not None and document_revision is not None:
-            if document_revision != self.document_revision:
-                return True
-        return False
+        return (
+            source_text != self.source_text
+            or target_text != self.target_text
+            or (
+                self.document_revision is not None
+                and document_revision is not None
+                and document_revision != self.document_revision
+            )
+        )
