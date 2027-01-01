@@ -75,6 +75,18 @@ def test_save_load_and_clear_round_trip(tmp_path: Path) -> None:
     assert recovery.load_recovery(path).status == "missing"
 
 
+@pytest.mark.parametrize("side", ["source", "target"])
+@pytest.mark.parametrize("insertions", [("b",), ("d",), ("b", "d")])
+def test_recovery_after_editing_at_empty_windows(tmp_path, side, insertions):
+    from test_document_controller import edited_empty_windows
+
+    payload = edited_empty_windows(side, insertions).reviews.file_payload()
+    saved = manuscript.parse_workfile(manuscript.serialize_workfile(payload))
+    path = tmp_path / "draft.json"
+    recovery.save_recovery(path, payload)
+    assert recovery.load_recovery(path).payload == saved
+
+
 def test_load_recovery_handles_corrupt_and_truncated_files(tmp_path: Path) -> None:
     path = tmp_path / "recovery" / "draft.json"
     path.parent.mkdir(parents=True)

@@ -2835,11 +2835,7 @@ def test_stream_outlives_native_undo_window_and_keeps_earlier_commands(count):
     assert controller.undo() and not edits.ownership.target
 
 
-@pytest.mark.parametrize("side", ["source", "target"])
-@pytest.mark.parametrize("insertions", [("b",), ("d",), ("b", "d")])
-def test_edit_after_empty_windows_preserves_review_order_and_recovery(side, insertions, tmp_path):
-    from wuwaterm_client import manuscript, recovery
-
+def edited_empty_windows(side, insertions):
     # Both gaps before b and d share the next core's start. The trailing
     # empty window must move with the preceding text.
     def pane(keys):
@@ -2864,13 +2860,20 @@ def test_edit_after_empty_windows_preserves_review_order_and_recovery(side, inse
     else:
         store.apply_edit({side: text}, edits=edits)
     assert not store.ownership.step["review"]["window_structural_change"]
+    return controller
+
+
+@pytest.mark.parametrize("side", ["source", "target"])
+@pytest.mark.parametrize("insertions", [("b",), ("d",), ("b", "d")])
+def test_edit_after_empty_windows_preserves_review_order(side, insertions):
+    from wuwaterm_client import manuscript
+
+    controller = edited_empty_windows(side, insertions)
     payload = controller.reviews.file_payload()
-    native = store.ownership.native.review_slice(0, 6)["pairs"]
+    native = controller.edits.ownership.native.review_slice(0, 6)["pairs"]
     assert [sr._cores(row) for row in payload["segments"]] == [(s[2:], t[2:]) for _, _, _, s, t in native]
     saved = manuscript.parse_workfile(manuscript.serialize_workfile(payload))
-    path = tmp_path / "draft.json"
-    recovery.save_recovery(path, payload)
-    assert recovery.load_recovery(path).payload == saved
+    assert saved["segments"] == payload["segments"]
 
 
 def test_long_manuscript_end_of_unit_edit_refreshes_only_its_merged_window(monkeypatch):
