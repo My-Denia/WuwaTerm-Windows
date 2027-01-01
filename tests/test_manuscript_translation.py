@@ -21,7 +21,7 @@ from wuwaterm_client.document.ownership import plan
 from wuwaterm_client.manuscript import empty_workfile
 from wuwaterm_client.recovery import load_recovery
 from wuwaterm_client.segmentation import SEGMENT_LIMIT
-from segment_fixture import segment_text
+from segment_fixture import alignment_rows, segment_text
 from wuwaterm_client.ui.pairing import PairingDialog
 from wuwaterm_client.ui.editor_widget import scroll_to_position
 from wuwaterm_client.ui.manuscript_view import TRACK_SEGMENTS, ManuscriptView
@@ -183,6 +183,8 @@ def test_whole_retranslation_is_atomic_even_on_late_failure_and_retry(qapp):
         assert len(store.history.undo) == 1
         view._undo_replace()
         assert store.ownership is before and view.target_edit.raw_text() == old
+        view._redo_edit()
+        assert store.ownership.target == view.target_edit.raw_text() == written(4)
         view.close()
     asyncio.run(scenario())
 
@@ -298,7 +300,10 @@ def test_pausing_during_piece_three_keeps_pieces_one_and_two_and_continue_resume
         assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATING.format(index=3, total=4)
         assert view.cancel_button.text() == strings.MANUSCRIPT_REVIEW_PAUSE and not view.cancel_button.isHidden()
         view.cancel_button.click()
-        # Written at once, not when the cancelled request unwinds.
+        # The cancelled task has not unwound yet. Its group must already be closed.
+        session = view._controller.edits.ownership.native
+        session.begin_group()
+        session.end_group()
         assert view._payload["target"] == written(2)
         assert view._translate_state == "paused"
         assert view.status_label.text() == strings.MANUSCRIPT_TRANSLATE_PAUSED.format(done=2, total=4)
@@ -691,9 +696,9 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
             t2 = f"[{p2}]"
             t3 = f"[{p3}]"
             assert view._payload["target"] == f"{target}\n\n{t2}\n\n{t3}"
-            assert len(view._controller.edits.ownership.query("legacy")) == 3
-            assert view._controller.edits.ownership.query("legacy")[1]["target"]["text"] == t2
-            assert view._controller.edits.ownership.query("legacy")[2]["target"]["text"] == t3
+            assert len(alignment_rows(view._controller.edits.ownership)) == 3
+            assert alignment_rows(view._controller.edits.ownership)[1]["target"]["text"] == t2
+            assert alignment_rows(view._controller.edits.ownership)[2]["target"]["text"] == t3
             # Immediate recovery snapshot written on dirty translation.
             view._drafts.wait()
             assert load_recovery(rec_path).status == "valid"
@@ -712,12 +717,12 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
             assert len(consent) == 1
             t1 = f"[{p1}]"
             assert view._payload["target"] == f"{t1}\n\n{t2}\n\n{t3}"
-            assert view._controller.edits.ownership.query("legacy")[0]["target"]["text"] == t1
-            assert view._controller.edits.ownership.query("legacy")[1]["target"]["text"] == t2
+            assert alignment_rows(view._controller.edits.ownership)[0]["target"]["text"] == t1
+            assert alignment_rows(view._controller.edits.ownership)[1]["target"]["text"] == t2
             view._undo_replace()
             assert view._payload["target"] == f"{target}\n\n{t2}\n\n{t3}"
-            assert view._controller.edits.ownership.query("legacy")[0]["target"]["text"] == target
-            assert view._controller.edits.ownership.query("legacy")[1]["target"]["text"] == t2
+            assert alignment_rows(view._controller.edits.ownership)[0]["target"]["text"] == target
+            assert alignment_rows(view._controller.edits.ownership)[1]["target"]["text"] == t2
         finally:
             view.close()
 
@@ -810,10 +815,10 @@ def test_reopened_continuity_retranslate_and_recovery_banner(qapp, tmp_path) -> 
             rep_view._replace_one()
             t_a_new = "Jinhsi." + "x" * 980
             assert rep_view._payload["target"] == f"{t_a_new}\n\n{t_b}"
-            assert rep_view._controller.edits.ownership.query("legacy")[0]["target"]["text"] == t_a_new
-            assert rep_view._controller.edits.ownership.query("legacy")[1]["target"]["text"] == t_b
+            assert alignment_rows(rep_view._controller.edits.ownership)[0]["target"]["text"] == t_a_new
+            assert alignment_rows(rep_view._controller.edits.ownership)[1]["target"]["text"] == t_b
             rep_view._undo_replace()
-            assert rep_view._controller.edits.ownership.query("legacy")[0]["target"]["text"] == t_a
+            assert alignment_rows(rep_view._controller.edits.ownership)[0]["target"]["text"] == t_a
 
             # _save_recovery_snapshot never raises WorkfileError (even with invalid choices).
             rep_view._payload["choices"] = [{"source": "bad"}]  # type: ignore[list-item]

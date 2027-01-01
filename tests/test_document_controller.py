@@ -34,7 +34,7 @@ from wuwaterm_client import targeted_review as tr
 from wuwaterm_client import translation_memory as tm
 from wuwaterm_client.manuscript import ReviewReport, empty_workfile
 from wuwaterm_client.segmentation import SEGMENT_LIMIT
-from segment_fixture import segment_text
+from segment_fixture import alignment_rows, segment_text
 from wuwaterm_client.errors import ERROR_CANCELLED, ClientError
 
 TERM = "椿"
@@ -311,14 +311,14 @@ class StubHost:
     def can_display_target(self, text):
         return not self.refuse_write
 
-    def apply_target_edits(self, document, edits, *, join=None) -> bool:
+    def apply_target_edits(self, document, edits) -> bool:
         if self.refuse_write:
             return False
         changed = document.target
         self.writes.extend((changed, edit) for edit in edits)
         value = self.controller.edits.draft_snapshot()
         value["target"] = changed
-        self.controller.edits.apply_edit(value, edits=edits, landing=document, join=join)
+        self.controller.edits.apply_edit(value, edits=edits, landing=document)
         return True
 
 
@@ -1230,15 +1230,15 @@ def test_localized_decision_splice_preserves_and_shifts_explicit_alignments() ->
         assert outcome.committed and outcome.changed
         expected_t2 = t2.replace("遇见", GREETS)
         assert controller.edits.payload["target"] == f"{p1_t}\n\n{expected_t2}"
-        assert controller.edits.ownership.query("legacy")[0]["target"] == {"start": 0, "end": len(p1_t), "text": p1_t}
-        assert controller.edits.ownership.query("legacy")[1]["target"] == {
+        assert alignment_rows(controller.edits.ownership)[0]["target"] == {"start": 0, "end": len(p1_t), "text": p1_t}
+        assert alignment_rows(controller.edits.ownership)[1]["target"] == {
             "start": p2_t_start,
             "end": p2_t_start + len(expected_t2),
             "text": expected_t2,
         }
         controller.undo()
         assert controller.edits.payload["target"] == target
-        assert controller.edits.ownership.query("legacy")[1]["target"]["text"] == t2
+        assert alignment_rows(controller.edits.ownership)[1]["target"]["text"] == t2
 
     asyncio.run(scenario())
 
@@ -1283,7 +1283,7 @@ def test_batch_resume_reopened_untranslated_partial_prefix_and_retranslate_undo(
         t2_end = t2_start + len(t2)
         t3_start = t2_end + 2
         t3_end = t3_start + len(t3)
-        assert controller.edits.ownership.query("legacy") == [
+        assert alignment_rows(controller.edits.ownership) == [
             {"source": {"start": 0, "end": s1_end, "text": p1}, "target": {"start": 0, "end": len(target), "text": target}},
             {"source": {"start": s2_start, "end": s2_end, "text": p2}, "target": {"start": t2_start, "end": t2_end, "text": t2}},
             {"source": {"start": s3_start, "end": s3_end, "text": p3}, "target": {"start": t3_start, "end": t3_end, "text": t3}},
@@ -1347,7 +1347,7 @@ def test_batch_resume_reopened_untranslated_partial_prefix_and_retranslate_undo(
         c_sb, _cl_sb, _ = make(FakeClient(), stale_blank)
         c_sb.translator.start_translation()
         await settle(c_sb)
-        assert all(row["target"] for row in c_sb.edits.ownership.query("legacy"))
+        assert all(row["target"] for row in alignment_rows(c_sb.edits.ownership))
 
         # 3. Single-segment retranslate of a ready pair updates target & preserves shifted alignments.
         pairs = controller.edits.current_pairs()
@@ -1361,9 +1361,9 @@ def test_batch_resume_reopened_untranslated_partial_prefix_and_retranslate_undo(
         assert len(client.translation_calls) == prior_calls + 1
         t1 = f"[{p1}]"
         assert controller.edits.payload["target"] == f"{t1}\n\n{t2}\n\n{t3}"
-        assert controller.edits.ownership.query("legacy")[0]["target"]["text"] == t1
-        assert controller.edits.ownership.query("legacy")[1]["target"]["text"] == t2
-        assert controller.edits.ownership.query("legacy")[2]["target"]["text"] == t3
+        assert alignment_rows(controller.edits.ownership)[0]["target"]["text"] == t1
+        assert alignment_rows(controller.edits.ownership)[1]["target"]["text"] == t2
+        assert alignment_rows(controller.edits.ownership)[2]["target"]["text"] == t3
     asyncio.run(scenario())
 
 
@@ -2821,7 +2821,6 @@ def test_stream_outlives_native_undo_window_and_keeps_earlier_commands(count):
     for i in range(count):
         run.target, *_ = controller.translator._write_segment(run, 2 * i, 2 * i + 1, "A", [])
         run.revision = edits.document_revision
-        run.undo_serial = edits.history.top_serial()
     assert len(edits.history.undo) == 2
     assert run.target == "\n".join(["A"] * count)
     for command, expected in [(controller.undo, (source, "")), (controller.undo, ("A", "")),
@@ -3010,3 +3009,78 @@ def test_append_to_reviewed_core_invalidates_that_result_and_undo_restores_it():
     edits.edit_text("target", "AB", edit=(end, end, 1))
     assert result.invalid
     assert controller.undo() and not result.invalid
+
+
+def test_full_history_stream_restores_each_review_decision_and_cursor():
+    from wuwaterm_client.document.ownership import mark
+
+    reviewed, _, _ = asyncio.run(decision_scene())
+    assert reviewed.reviews.ignore_issue(only_issue(reviewed)).committed
+    source = "\n".join(["甲" * 42] * 55)
+    controller, _, host = make(payload=document_draft(source, ""))
+    edits = controller.edits
+    assert edits.records(None)
+    result = sessions.SegmentResult(source[:42], "", (0, 42), (0, 0), None)
+    controller.session.add(result)
+
+    def snapshot():
+        doc = edits.ownership
+        assert doc.query("text", side="source") == edits.payload["source"] == doc.source
+        assert doc.query("text", side="target") == edits.payload["target"] == doc.target
+        return edits.draft_snapshot(), doc.native.save_state_json(True), controller.session.snapshot(), host.view
+
+    states = []
+    for i in range(49):
+        host.view = {"side": "source", "cursor": i}
+        states.append(snapshot())
+        at = i * 43
+        source = source[:at] + "乙" + source[at + 1:]
+        if i == 0:
+            edits.apply_edit({"source": source, "semantic_decisions": reviewed.edits.decisions()})
+        else:
+            edits.edit_text("source", source, edit=(at, at + 1, 1), pasted=True)
+    host.view = {"side": "target", "cursor": 0}
+    edits.ownership = mark(edits.ownership, 7)
+    states.append(snapshot())
+    run = translation_runner.Translation(1, source, "en", "", mark=7, revision=edits.document_revision)
+    for a in range(0, len(source), 43):
+        run.target, *_ = controller.translator._write_segment(run, a, a + 42, "A", [])
+        run.revision = edits.document_revision
+        assert edits.ownership.step_id == 50
+    assert run.target == "\n".join(["A"] * 55)
+    host.view = {"side": "target", "cursor": len(run.target)}
+    states.append(snapshot())
+    for command, expected in ((controller.undo, reversed(states[:-1])), (controller.redo, states[1:])):
+        for state in expected:
+            host.view = command().entry.view
+            assert snapshot() == state
+        assert command() is None
+    host.view = controller.undo().entry.view
+    edits.edit_text("target", "手写")
+    assert controller.redo() is None
+    host.view = controller.undo().entry.view
+    assert snapshot() == states[-2]
+
+
+def test_full_history_typing_never_replays_or_rereads_native_steps(monkeypatch):
+    from wuwaterm_client.document.ownership import ManuscriptSession
+
+    controller, _, _ = make(payload=document_draft("甲", "A"))
+    edits = controller.edits
+    for i in range(50):
+        edits.edit_text("target", "A" * (i + 2), pasted=True, edit=(i + 1, i + 1, 1))
+
+    def unexpected(*args):
+        pytest.fail("editing sought through history or fetched metadata already in the step")
+
+    with monkeypatch.context() as guard:
+        for name in ("undo_to", "undo", "redo", "redo_to", "info", "unit_stats"):
+            guard.setattr(ManuscriptSession, name, unexpected)
+        for i in range(51, 81):
+            edits.edit_text("target", "A" * (i + 1), edit=(i, i, 1))
+            assert edits.ownership.info["count"] == 1
+            assert edits.ownership.stats["target_chars"] == i + 1
+            assert edits.ownership.step_id == 51
+    for i in range(51, 1, -1):
+        assert controller.undo() and edits.ownership.target == "A" * i
+    assert controller.undo() is None

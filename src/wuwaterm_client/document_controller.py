@@ -101,8 +101,6 @@ class WorkbenchHost(Protocol):
         self,
         document: Document,
         edits: list[tuple[Any, ...]],
-        *,
-        join: int | None = None,
     ) -> bool: ...
 
 
@@ -261,8 +259,7 @@ class DocumentRunController:
         if not patches:
             return stale_res
 
-        self.edits.prepare_step()
-        applied = clqa.apply_consistency_patches_to_draft(self.edits.ownership.fork(), patches)
+        applied = clqa.apply_consistency_patches_to_draft(self.edits.fork(), patches)
         if not applied.applied_count:
             return stale_res
         if (

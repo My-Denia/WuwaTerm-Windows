@@ -165,12 +165,11 @@ def test_52_keystrokes_share_one_undo_group(initial):
         clock.at(10 * i)
         store.edit_text("target", initial + "月" * (i + 1), edit=(len(initial) + i, len(initial) + i, 1))
     assert len(store.history.undo) == 1
-    # Creating the first target is a structural native step. Further typing coalesces.
-    assert store.ownership.native.step_id == (1 if initial else 2)
+    # Even the structural first target belongs to this one native step.
+    assert store.ownership.native.step_id == 1
     undone = controller.undo()
     assert store.ownership.native.step_id == 0 and store.payload["target"] == initial
-    if initial:
-        assert undone.edit.splices == (("target", 1, 53, ""),)
+    assert undone.edit.splices == (("target", len(initial), len(initial) + 52, ""),)
     controller.redo()
     assert store.payload["target"] == initial + "月" * 52
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from weakref import ref
 
@@ -97,64 +97,43 @@ class CommandOutcome:
 
 
 class Checkpoint:
-    """A native history position. Flat texts are only retained for overflow."""
+    """Keep the native position, retaining full documents only across replacements."""
 
-    def __init__(self, doc: Document):
+    def __init__(self, doc: Document, *, replacement=False):
         self.held = ref(doc)
-        self.session, self.step_id, self.depth = doc.session, doc.step_id, doc.depth
-        self.revision, self.request = doc.revision, doc.request
-        self.protection = doc.restored_protection
-        self.retained = doc.retained
-        self.backup = None
+        self.replacement = doc if replacement else None
+        self.step_id, self.revision = doc.step_id, doc.revision
+        self.request, self.protection = doc.request, doc.restored_protection
 
-    def preserve(self, current):
-        """Save a visible history step before a grouped translation evicts it."""
-        from .document.ownership import splice_texts
-        if self.backup is not None:
-            return
-        session = current.native
-        step = session.undo_to(self.step_id)
-        try:
-            texts = splice_texts(current.source, current.target, step["splices"])
-            self.backup = (*texts, session.save_state_json(True))
-        finally:
-            while session.step_id != current.step_id:
-                session.redo()
-
-    def restore(self, current, reverse):
-        from .document.ownership import Document, ManuscriptSession, splice_texts
-        native = self.session
-        splices = []
-        if native is current.session and self.retained.get(self.depth) == (self.step_id, self.revision):
-            if self.depth < current.depth:
-                splices = native.undo_to(self.step_id)["splices"]
-            else:
-                while native.step_id != self.step_id:
-                    splices.extend(native.redo()["splices"])
-            if (doc := self.held()) is None:
-                doc = Document(*splice_texts(current.source, current.target, splices), native,
-                               {"step_id": self.step_id}, self.request, self.revision, self.protection, self.depth, self.retained)
-            return doc, tuple(splices)
-        reverse.preserve(current)
-        source, target, state = self.backup
-        if native.step_id == self.step_id:
-            doc = self.held() or Document(source, target, native, {"step_id": self.step_id}, self.request,
-                                          self.revision, self.protection, self.depth, self.retained)
-            return doc, ()
-        session = ManuscriptSession.from_v8_state(current.info["id"], source, target, state)
-        return Document(source, target, session, {"step_id": session.step_id},
-                        revision=self.revision, restored_protection=self.protection), ()
+    def restore(self, current, *, undo):
+        from .document.ownership import Document, splice_texts
+        if self.replacement is not None:
+            return self.replacement, ()
+        native = current.native
+        # Decision-only commands leave the text journal at the same position.
+        step = current.step if current.step_id == self.step_id else (native.undo() if undo else native.redo())
+        splices = () if step is current.step else tuple(step["splices"])
+        # Undo consecutive insertions with a single cut in both Python and Qt.
+        if len(splices) > 1:
+            side, _, end, _ = splices[0]
+            if all(row == (side, end - i - 1, end - i, "") for i, row in enumerate(splices)):
+                splices = ((side, end - len(splices), end, ""),)
+        doc = self.held()
+        if doc is None or doc.session is not native:
+            doc = Document(*splice_texts(current.source, current.target, splices), native, step,
+                           self.request, self.revision, self.protection, current.journal)
+        return doc, splices
 
 
 @dataclass(frozen=True)
 class HistoryEntry:
-    """Only the latest serial may accept more typing or stream deliveries."""
+    """A snapshot and a token identifying its originating command."""
 
     value: dict[str, Any]
     session: dict[str, Any]
     view: dict[str, Any] | None
     point: Checkpoint
-    serial: int = 0
+    token: object = field(default_factory=object)
 
 
 @dataclass(frozen=True)
@@ -172,23 +151,11 @@ class EditHistory:
         self.limit = limit
         self.undo: list[HistoryEntry] = []
         self.redo: list[HistoryEntry] = []
-        self._serial = 0
 
-    def record(self, entry: HistoryEntry) -> int:
-        """Push ``entry`` as a new step; a new step clears the redo steps.
-        Returns the step's serial."""
-        self._serial += 1
-        self.undo = (self.undo + [replace(entry, serial=self._serial)])[-self.limit:]
-        self.redo = []
-        return self._serial
-
-    def drop_redo(self) -> None:
-        """An edit joined the newest step: what was undone cannot come back."""
-        self.redo = []
-
-    def top_serial(self) -> int | None:
-        """The serial of the newest undo step, if there is one."""
-        return self.undo[-1].serial if self.undo else None
+    def record(self, entry: HistoryEntry) -> None:
+        self.undo.append(entry)
+        del self.undo[:-self.limit]
+        self.redo.clear()
 
     def step(self, *, undo: bool, current: HistoryEntry) -> HistoryEntry | None:
         source = self.undo if undo else self.redo
@@ -196,18 +163,11 @@ class EditHistory:
             return None
         entry = source.pop()
         target = self.redo if undo else self.undo
-        self._serial += 1
-        target[:] = (target + [replace(current, serial=self._serial)])[-self.limit:]
+        target.append(current)
         return entry
 
     def clear(self) -> None:
         self.undo, self.redo = [], []
-
-    def can_undo(self) -> bool:
-        return bool(self.undo)
-
-    def can_redo(self) -> bool:
-        return bool(self.redo)
 
 
 def move_span(span, edits):

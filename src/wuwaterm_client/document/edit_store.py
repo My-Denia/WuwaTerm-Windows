@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import time
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,7 +14,6 @@ from .. import semantic
 from .. import semantic_session as sessions
 from ..document_edits import (
     Checkpoint,
-    HISTORY_LIMIT,
     REASON_FAILED,
     REASON_FULL,
     REASON_NOT_APPLICABLE,
@@ -134,9 +134,9 @@ class DocumentEditStore:
         self.on_changed: Callable[[dict | None], None] | None = None
         self.mark_saved()
         self.history = EditHistory()
-        self._stream_start = None
+        self._group = None
         self.document_revision = 0
-        self._typing: tuple[str, float, int, int] | None = None
+        self._typing: tuple[str, float, int] | None = None
         # Side, initial document and net splice for one composition.
         self._composition: tuple[str, Document, tuple[int, int, int]] | None = None
         self.decision_cache: sessions.DecisionIndex | None = None
@@ -205,16 +205,13 @@ class DocumentEditStore:
         """File and clipboard replacements use the same transaction as typing, never join it."""
         if text == self.payload[side]:
             return EditOutcome()
-        self._typing = None
-        outcome = self.edit_text(side, text, edit=(0, len(self.payload[side]), len(text)), pasted=True)
-        self._typing = None
-        return outcome
+        return self.edit_text(side, text, edit=(0, len(self.payload[side]), len(text)), pasted=True)
 
     def record_alignment(self, shown: Document, action="align", source=None, target=None):
         """Commit the decision against the exact snapshot the author inspected."""
         if shown is not self.ownership:
             return None
-        self.prepare_step()
+        self.end_group()
         ranges = [(r.source_core, r.target_core) for r in self._session.results if not r.invalid]
         before = set(shown.native.review_keys_for_ranges(ranges)) - {None} if ranges else set()
         try:
@@ -344,34 +341,43 @@ class DocumentEditStore:
 
     # -- text edits & undo/redo transactions --------------------------------
 
-    def _checkpoint(self) -> HistoryEntry:
+    def _checkpoint(self, *, replacement=False) -> HistoryEntry:
         fields = self.draft_snapshot()
         del fields["source"], fields["target"]
         return HistoryEntry(
             fields, self._session.snapshot(),
             self._editor_state_provider(),
-            Checkpoint(self.ownership),
+            Checkpoint(self.ownership, replacement=replacement),
         )
 
-    def prepare_step(self, *, joining=False, stream=False):
-        """Grouped landings can displace a native step before its UI entry expires."""
-        doc = self.ownership
-        self._preserve_expiring(joining)
-        if stream and not joining:
-            self._stream_start = Checkpoint(doc)
-            self._stream_start.preserve(doc)
+    def end_group(self, owner=None):
+        if self._group and (owner is None or self._group[1] is owner):
+            session, _ = self._group
+            self._group = self._typing = None
+            session.end_group()
 
-    def _preserve_expiring(self, joining):
-        doc = self.ownership
-        if doc.depth < HISTORY_LIMIT:
-            return
-        undo = self.history.undo
-        # A new UI command also discards the oldest entry at capacity.
-        keep = undo[1:] if not joining and len(undo) == HISTORY_LIMIT else undo
-        for entry in keep:
-            point = entry.point
-            if point.session is doc.session and doc.depth - point.depth >= HISTORY_LIMIT:
-                point.preserve(doc)
+    @contextmanager
+    def group(self, doc, owner, *, joining):
+        """Keep a typing sequence or stream open only while it owns the journal."""
+        joined = joining and self._group is not None and self._group[0] is doc.session and self._group[1] is owner
+        if not joined:
+            self.end_group()
+            if owner is not None:
+                doc.native.begin_group()
+                self._group = doc.session, owner
+        try:
+            yield joined
+            # An empty group would turn the next request mark into an edit.
+            if not joined and owner is not None and doc.session.step_id == doc.step_id:
+                self.end_group(owner)
+        except BaseException:
+            self.end_group(owner)
+            raise
+
+    def fork(self):
+        # The native fork inherits the journal, including an open group.
+        self.end_group()
+        return self.ownership.fork()
 
     def memory_units(self) -> list[dict]:
         """The complete unit table is needed only for batch operations."""
@@ -417,14 +423,14 @@ class DocumentEditStore:
 
     def protect(self, identity: str, direction: str) -> bool:
         """A local approval does not by itself write an entry into translation memory."""
-        self.prepare_step()
+        self.end_group()
         checkpoint = self._checkpoint()
         updated = self.ownership.change("approve", ids=[identity], direction=language_direction_of(direction))
         self.history.record(checkpoint)
         if self.cached_pairs() is not None:
             self._review.doc = updated
         self._memory = None
-        self.ownership, self._typing, self._composition = updated, None, None
+        self.ownership, self._composition = updated, None
         # Protection changes dirty state, not the text revision of a pending retry.
         self.changed(revise=False)
         return True
@@ -436,12 +442,9 @@ class DocumentEditStore:
         edits: list[tuple[Any, ...]] | None = None,
         exempt: sessions.LiveIssue | None = None,
         landing: Document | None = None,
-        join: int | None = None,
     ) -> EditOutcome:
         # Commands describe the change, never a second copy of the workfile.
         # An in-flight translation needs one undo checkpoint for the whole run.
-        if landing is None:
-            self.prepare_step()
         before = self.payload
         if isinstance(value, sr.Parts):
             merged = sr.with_parts(before, value)
@@ -452,27 +455,18 @@ class DocumentEditStore:
         same_text = merged == before
         if same_text and (landing is None or landing is self.ownership):
             return EditOutcome()
-        self._typing = None
+        if landing is None or (self._group and self._group[0] is not landing.session):
+            self.end_group()
         self._composition = None
-        # Consecutive checked segments form one undo step until a person edits.
-        if join is None or join != self.history.top_serial():
-            checkpoint = self._checkpoint()
-            start = self._stream_start
-            if start and start.revision is self.ownership.revision:
-                checkpoint.point.backup = start.backup
-            self._stream_start = None
-            if landing is not None and landing.session is not self.ownership.session:
-                checkpoint.point.preserve(self.ownership)
-            self.history.record(checkpoint)
-        if same_text and landing is not None:
-            self._advance(landing, {}, exempt)
-            self.changed()
-            return EditOutcome(committed=True, review_inputs_changed=True)
+        replacement = landing is not None and landing.journal is not self.ownership.journal
+        checkpoint = None
+        if landing is None or replacement or landing.step_id != self.ownership.step_id:
+            checkpoint = self._checkpoint(replacement=replacement)
         # Check editor ranges once, before committing. A native landing already
         # contains its edits. Never replay those on a second document.
         batches = {}
         rows = []
-        for side in ("source", "target"):
+        for side in (() if same_text else ("source", "target")):
             if landing is not None:
                 changes = [(a, b, n) for field, a, b, n in reversed(edits or ()) if field == side]
                 if not changes and before[side] == merged[side]:
@@ -486,6 +480,8 @@ class DocumentEditStore:
             batches[side] = changes or [(0, len(before[side]), len(merged[side]))]
 
         updated = landing or edit_ownership(self.ownership, rows, texts=(merged["source"], merged["target"]))
+        if checkpoint is not None:
+            self.history.record(checkpoint)
         self.payload = merged
         cleared = False
         if before["direction"] != merged["direction"]:
@@ -504,7 +500,9 @@ class DocumentEditStore:
         old, self._review = self._review, None
         self.ownership = updated
         review = updated.step.get("review")
-        structural = not review or review["window_structural_change"]
+        # For batches the kernel conservatively reports every window. Remap
+        # by occurrence to keep untouched reviews and completed positions.
+        structural = not review or review["window_structural_change"] or sum(map(len, batches.values())) > 1
         if self.payload["segments"]:
             windows = self._review = sr.Windows(updated, old)
             parts = sr.parts_of(self.payload)
@@ -527,9 +525,6 @@ class DocumentEditStore:
                 self.current_pairs().identities = keep
                 self._session.remap({i: i for i in keep})
         self._session.update(review, batches, exempt)
-        if updated.request is not None and updated.step.get("splices"):
-            # A landing may be followed immediately by another one in this group.
-            self._preserve_expiring(joining=True)
 
     def edit_text(
         self,
@@ -550,7 +545,6 @@ class DocumentEditStore:
         current = self.payload[side]
         if open_ is not None and not composing and text == current:
             self._composition = None
-            self._typing = None
             return EditOutcome()
         # Ignore repeated notifications, but an actual paste over a selected
         # occurrence revokes outstanding requests even when the text is equal.
@@ -570,73 +564,60 @@ class DocumentEditStore:
         line_break = "\n" in current[start:old_end] or "\n" in text[start:start + new_length]
         now = self.clock()
         typing = self._typing
+        typing_edit = not (open_ or composing or line_break or transfer or pasted) and delta <= 1
         can_join = (
-            open_ is None
-            and not composing
-            and not line_break
-            and typing is not None
-            and not (transfer or pasted)
-            and typing[0] == side
-            and typing[3] in (start, old_end)
+            typing_edit and typing is not None and typing[0] == side
+            and typing[2] in (start, old_end)
             and now - typing[1] <= TYPING_COALESCE_MS
-            and delta <= 1
-            and self.history.top_serial() == typing[2]
         )
-        if open_ is None:
-            self.prepare_step(joining=can_join)
-        if open_ is None and not can_join:
-            serial = self.history.record(self._checkpoint())
-        else:
-            serial = typing[2] if typing is not None else 0
-            self.history.drop_redo()
-        self._typing = (
-            (side, now, serial, start + new_length)
-            if not (transfer or pasted) and not composing and open_ is None and not line_break and delta <= 1
-            else None
-        )
-        if open_ is not None or composing:
-            # A whole composition is one replacement of its net change.
-            _, owned, span = open_ if open_ is not None else (side, held, None)
-            if open_ is not None:
-                owned.session.undo_to(owned.step_id)
-                original = self.history.undo[-1]
-                restore_draft_into(self.payload, original.value)
-                self._session.restore(original.session)
-                self.ownership = owned
-                self._review = None
-            span = _compose(span, *(edit if edit is not None else (start, old_end, new_length)))
-            final = narrow_splice(getattr(owned, side), text, *span)
-            if final is None:
-                landing = owned
+        with self.group(held, self.history if typing_edit else None, joining=can_join) as joined:
+            checkpoint = self._checkpoint() if open_ is None and not joined else None
+            if open_ is not None or composing:
+                # A whole composition is one replacement of its net change.
+                _, owned, span = open_ if open_ is not None else (side, held, None)
+                if open_ is not None:
+                    if owned.session.step_id != owned.step_id:
+                        owned.session.undo()
+                    original = self.history.undo[-1]
+                    restore_draft_into(self.payload, original.value)
+                    self._session.restore(original.session)
+                    self.ownership = owned
+                    self._review = None
+                span = _compose(span, *(edit if edit is not None else (start, old_end, new_length)))
+                final = narrow_splice(getattr(owned, side), text, *span)
+                if final is None:
+                    landing = owned
+                else:
+                    first, base_end, length = final
+                    landing = edit_ownership(owned, side, first, base_end, text[first:first + length],
+                                             texts=texts)
+                self._composition = (side, owned, span) if composing else None
             else:
-                first, base_end, length = final
-                landing = edit_ownership(owned, side, first, base_end, text[first:first + length],
-                                         texts=texts)
-            self._composition = (side, owned, span) if composing else None
-        else:
-            # With a real selection the range, not the longest common prefix,
-            # identifies a cut. Unlocated edits cannot choose among duplicates.
-            a, b, n = splice
-            if transfer or pasted or (edit is None and not can_join and delta > 1):
-                update = dict(side=side, start=a, end=b, text=text[a:a + n],
-                              transfer=transfer, pasted=pasted, inferred=edit is None)
-                landing = edit_ownership(held, [update], texts=texts)
-            else:
-                landing = edit_ownership(held, side, a, b, text[a:a + n], texts=texts, coalesce=can_join)
-        # Native edit and editor text are already authoritative. Only the
-        # start of an undo group needs a draft. Restoring every other field
-        # here also threw away the decision index on every keystroke.
-        self.payload[side] = text
-        if landing is not self.ownership:
-            self._advance(landing, {side: [final if open_ is not None else splice]}, exempt)
-        self.changed(landing.step.get("review") if landing is not held and open_ is None else None)
-        return EditOutcome(committed=True, review_inputs_changed=True)
+                # With a real selection the range, not the longest common prefix,
+                # identifies a cut. Unlocated edits cannot choose among duplicates.
+                a, b, n = splice
+                if transfer or pasted or (edit is None and delta > 1):
+                    update = dict(side=side, start=a, end=b, text=text[a:a + n],
+                                  transfer=transfer, pasted=pasted, inferred=edit is None)
+                    landing = edit_ownership(held, [update], texts=texts)
+                else:
+                    landing = edit_ownership(held, side, a, b, text[a:a + n], texts=texts)
+            if checkpoint is not None:
+                self.history.record(checkpoint)
+            if typing_edit:
+                self._typing = (side, now, start + new_length)
+            # Native edit and editor text are already authoritative. Only the
+            # start of an undo group needs a draft. Restoring every other field
+            # here also threw away the decision index on every keystroke.
+            self.payload[side] = text
+            if landing is not self.ownership:
+                self._advance(landing, {side: [final if open_ is not None else splice]}, exempt)
+            self.changed(landing.step.get("review") if landing is not held and open_ is None else None)
+            return EditOutcome(committed=True, review_inputs_changed=True)
 
     def end_composition(self) -> None:
-        """The input method closed; what comes next is a new step."""
-        if self._composition is not None:
-            self._composition = None
-            self._typing = None
+        """The next input starts a new step."""
+        self._composition = None
 
     def set_direction(self, direction: str) -> EditOutcome:
         return self.apply_edit({"direction": direction})
@@ -645,24 +626,25 @@ class DocumentEditStore:
         return CommandOutcome(True, edit=self.apply_edit(parts))
 
     def can_undo(self) -> bool:
-        return self.history.can_undo()
+        return bool(self.history.undo)
 
     def can_redo(self) -> bool:
-        return self.history.can_redo()
+        return bool(self.history.redo)
 
     def clear_history(self) -> None:
         self.history.clear()
-        self._stream_start = None
-        self._typing = None
+        self.end_group()
         self._composition = None
 
     def step_history(self, *, undo: bool) -> HistoryOutcome | None:
+        self.end_group()
         current = self._checkpoint()
-        before = current.value
         entry = self.history.step(undo=undo, current=current)
         if entry is None:
             return None
-        self._typing = None
+        if entry.point.replacement is not None:
+            current.point.replacement = self.ownership
+        before = current.value
         self._composition = None
         previous = self.ownership
         switched = before["direction"] != entry.value["direction"]
@@ -670,7 +652,7 @@ class DocumentEditStore:
         if not switched and any(r["status"] == "done" for r in before["segments"]):
             latest = {key: before["segments"][i] for i, key in self.current_pairs().keys().items()
                       if key is not None and i < len(before["segments"]) and before["segments"][i]["status"] == "done"}
-        self.ownership, splices = entry.point.restore(previous, current.point)
+        self.ownership, splices = entry.point.restore(previous, undo=undo)
         restore_draft_into(self.payload, entry.value)
         self.payload.update(source=self.ownership.source, target=self.ownership.target)
         if latest and self.long_now():

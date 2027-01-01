@@ -892,21 +892,43 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         segment in the same editor; the other editor follows by scroll sync."""
         if not self._input_ready():
             return
-        pairs = self._controller.edits.current_pairs()
-        if not pairs:
-            self.status_label.setText(strings.MANUSCRIPT_NO_SEGMENTS)
-            return
         side = self._last_side
         offset = self._caret_offset(side)
-        index = self._pair_index_at(pairs, side, offset)
-        here = getattr(pairs[index], side)
-        # Alt+Up inside a segment goes to its own start first, as a text editor does.
-        target = index if step < 0 and offset > here.core_start else index + step
-        if not 0 <= target < len(pairs):
+        edits = self._controller.edits
+        doc = edits.ownership
+        editor = self._editor(side)
+        key = side + "_start"
+        if self._showing_segments() and (pairs := edits.cached_pairs()):
+            # A visible review list may merge multiple paragraphs into one row.
+            index = self._pair_index_at(pairs, side, offset)
+            if step > 0 or offset <= getattr(pairs[index], side).core_start:
+                index += step
+            start = getattr(pairs[index], side).core_start if 0 <= index < len(pairs) else None
+        elif (here := doc.native.step_unit(side, offset, 0)) and here[key] is not None:
+            # Go to this start first when inside a paragraph moving up,
+            # or before the first linked translation moving down.
+            target = here if (here[key] - offset) * step > 0 else doc.native.step_unit(side, offset, step)
+            start = target and target[key]
+        elif side == "target" and doc.stats["target_non_ws_chars"]:
+            # A loose translation has no target unit index. Walk only the
+            # neighbouring Qt blocks, skipping blank lines and indentation.
+            block = editor.textCursor().block()
+            start = None
+            while block.isValid():
+                text = block.text()
+                if text.strip():
+                    at = editor.raw_offset_at_position(block.position()) + len(text) - len(text.lstrip())
+                    if (at - offset) * step > 0:
+                        start = at
+                        break
+                block = block.previous() if step < 0 else block.next()
+        else:
+            self.status_label.setText(strings.MANUSCRIPT_NO_SEGMENTS)
+            return
+        if start is None:
             self.status_label.setText(strings.MANUSCRIPT_SEGMENT_FIRST if step < 0 else strings.MANUSCRIPT_SEGMENT_LAST)
             return
-        editor = self._editor(side)
-        editor.set_raw_cursor_offset(getattr(pairs[target], side).core_start)
+        editor.set_raw_cursor_offset(start)
         editor.ensureCursorVisible()
         self._caret_side = side
         self._caret_timer.stop()
@@ -981,7 +1003,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         active = self.tm_panel.active
         unit = active.occurrence if active else None
         current = unit.index + 1 if isinstance(unit, MemoryPair) and unit.revision is document.revision else None
-        stats = document.native.unit_stats()
+        stats = document.stats
         basis = self._term_basis
         live_dictionary = self.provenance.live_review_dictionary
         dictionary = (
@@ -2239,11 +2261,8 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             self.prompt_references_panel.set_stale(True)
 
     def _apply_edit(self, value: dict, *, editors_already_updated: bool = False, edits: list | None = None,
-                    landing: Document | None = None, join: int | None = None) -> None:
-        outcome = self._controller.edits.apply_edit(
-            value, edits=edits,
-            landing=landing, join=join,
-        )
+                    landing: Document | None = None) -> None:
+        outcome = self._controller.edits.apply_edit(value, edits=edits, landing=landing)
         self._finish(outcome, editors=not editors_already_updated)
 
     def _apply_endpoint_state(self) -> None:
@@ -2283,8 +2302,13 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
             return False
         return True
 
+    def closeEvent(self, event) -> None:
+        self.cancel_background_work()
+        super().closeEvent(event)
+
     def cancel_background_work(self, *, clear_recovery_draft: bool = False) -> None:
         """Stop every request this view started (window close)."""
+        self._controller.edits.end_group()
         self._clear_transient_views()
 
         self._recovery_timer.stop()
@@ -2654,7 +2678,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
         doc = self._controller.edits.ownership
         if doc.info["pending"] or doc.info["count"] != 1 or not doc.target:
             return False
-        stats = doc.native.unit_stats()
+        stats = doc.stats
         return stats["machine"] == 1 and not stats["protected"] and not stats["orphans"]
 
     def _render_translate_offer(self) -> None:
@@ -3987,8 +4011,7 @@ class ManuscriptView(TermReportMixin, InspectorPanelMixin, QWidget):
 
     def _use_memory(self, matches) -> bool:
         try:
-            self._controller.edits.prepare_step()
-            document, edits = self._controller.edits.ownership.fork().reuse(matches)
+            document, edits = self._controller.edits.fork().reuse(matches)
         except ValueError:
             self._refresh_tm_panel()
             self.status_label.setText(strings.TM_PANEL_APPLY_MOVED)

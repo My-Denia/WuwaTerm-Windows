@@ -30,6 +30,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QFrame, QLabel, QPlainTextEdit, QPushButton
 
+from segment_fixture import alignment_rows
 from wuwaterm_client import strings
 from wuwaterm_client import translation_memory as tm
 from wuwaterm_client.api import ApiClient, DictionaryIdentityResult, MetaResult
@@ -553,7 +554,7 @@ def test_consecutive_untranslated_segments_are_filled_in_document_order(qapp, me
             # source order, not the translations' alphabetical order.
             assert view._payload["target"] == "甲句。 zulu. alpha."
             view._refresh_derived()
-            filled = view._controller.edits.ownership.query("legacy")
+            filled = alignment_rows(view._controller.edits.ownership)
             assert [entry["target"]["text"] for entry in filled] == ["甲句。", "zulu.", "alpha."]
             assert all(entry["target"] is not None for entry in filled)
             assert "needs_manual_split" not in [pair.status for pair in view._controller.edits.current_pairs()]
@@ -608,8 +609,8 @@ def test_filling_keeps_every_reviewed_segment_span_on_its_own_text(qapp, memory)
                 start, end = result.target_core
                 assert view._payload["target"][start:end] == text
                 assert result.invalid is False
-            assert view._controller.edits.ownership.query("legacy")[1]["target"]["text"] == "zulu."
-            assert view._controller.edits.ownership.query("legacy")[3]["target"]["text"] == "alpha."
+            assert alignment_rows(view._controller.edits.ownership)[1]["target"]["text"] == "zulu."
+            assert alignment_rows(view._controller.edits.ownership)[3]["target"]["text"] == "alpha."
         finally:
             view.close()
             await asyncio.sleep(0)
@@ -632,8 +633,8 @@ def test_adopting_a_candidate_fills_an_untranslated_segment_into_its_alignment(q
         apply_first_hit(view.tm_panel)
         # The pair is a fill, so its own alignment entry receives the text and
         # the segment does not fall back to needing a manual split.
-        assert view._controller.edits.ownership.query("legacy")[1]["target"] is not None
-        assert view._controller.edits.ownership.query("legacy")[1]["target"]["text"] == "乙句。"
+        assert alignment_rows(view._controller.edits.ownership)[1]["target"] is not None
+        assert alignment_rows(view._controller.edits.ownership)[1]["target"]["text"] == "乙句。"
         filled = view._payload["target"]
         assert filled.endswith("乙句。") and filled.startswith("甲句。")
         view._refresh_derived()

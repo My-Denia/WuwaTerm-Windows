@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import pytest
+from segment_fixture import alignment_rows
 
 from wuwaterm_client.document_controller import DocumentRunController
 from wuwaterm_client.manuscript import empty_workfile
@@ -157,7 +158,7 @@ def test_single_replace_and_scoped_replace_preserve_edit_history_and_alignments(
     assert controller.edits.payload["target"].count("Camelia") == 2
     assert controller.undo() is not None
     assert controller.edits.payload["target"] == target
-    assert controller.edits.ownership.query('legacy') == alignments
+    assert alignment_rows(controller.edits.ownership) == alignments
 
     # Redo reapplies cleanly.
     assert controller.redo() is not None

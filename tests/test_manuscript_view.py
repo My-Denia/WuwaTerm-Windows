@@ -15,6 +15,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, QMimeData, QPoint, QPointF,
 from PySide6.QtGui import QInputMethodEvent, QTextCursor, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QScrollArea
+from segment_fixture import alignment_rows
 
 from wuwaterm_client.api import ApiClient
 from wuwaterm_client.manuscript import empty_workfile, load_workfile, save_workfile
@@ -301,7 +302,7 @@ def test_editing_an_imported_pair_marks_it_stale_and_undo_restores_the_link(qapp
     assert edits.ownership.planned.unresolved
     view._undo_replace()
     assert view._payload == _opened_draft(value)
-    assert edits.ownership.query("legacy") == value["alignments"]
+    assert alignment_rows(edits.ownership) == value["alignments"]
     cursor = view.source_edit.textCursor()
     cursor.select(QTextCursor.SelectionType.Document)
     cursor.removeSelectedText()
@@ -310,7 +311,7 @@ def test_editing_an_imported_pair_marks_it_stale_and_undo_restores_the_link(qapp
     assert view._payload != view._controller.edits.saved_payload
     view._undo_replace()
     assert view._payload == _opened_draft(value)
-    assert edits.ownership.query("legacy") == value["alignments"]
+    assert alignment_rows(edits.ownership) == value["alignments"]
 
 
 def test_review_locates_second_occurrence_and_replaces_once_then_undoes(qapp) -> None:
@@ -1133,7 +1134,7 @@ def test_replacement_then_edit_undo_preserves_later_report_history(qapp) -> None
         assert view._payload["history"] == history and view._report is None
         QTest.keyClick(view.target_edit, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
         assert view._payload["target"] == target
-        assert view._controller.edits.ownership.query("legacy") == initial["alignments"]
+        assert alignment_rows(view._controller.edits.ownership) == initial["alignments"]
         assert view._payload["history"] == history and view._payload != view._controller.edits.saved_payload
         assert view._report is None and "过期" in view.report_label.text()
         await client.aclose()
