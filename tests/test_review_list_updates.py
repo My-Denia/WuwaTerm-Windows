@@ -48,23 +48,26 @@ def test_delegate_rewraps_after_icon_text_and_width_changes(qapp) -> None:
     view.setIconSize(QSize(64, 16))
     view.resize(220, 480)
     view.show()
-    qapp.processEvents()
-    delegate = review_models.CachedRowDelegate(view)
-    model = review_models.ReviewListModel(view)
-    text = "Rover " * 40
-    model.set_rows([ReviewRow(text=text)])
-    index = model.index(0)
-    plain = delegate.size_for_index(index)
-    model.update_row(0, ReviewRow(text=text, state=review_states.VERIFIED))
-    decorated = delegate.size_for_index(index)
-    assert decorated.height() > plain.height()
-    model.update_row(0, ReviewRow(text=text * 2, state=review_states.VERIFIED))
-    longer = delegate.size_for_index(index)
-    assert longer.height() > decorated.height()
-    view.resize(440, 480)
-    qapp.processEvents()
-    wider = delegate.size_for_index(index)
-    assert wider.width() == view.viewport().width() and wider.height() < longer.height()
+    try:
+        qapp.processEvents()
+        delegate = review_models.CachedRowDelegate(view)
+        model = review_models.ReviewListModel(view)
+        text = "Rover " * 40
+        model.set_rows([ReviewRow(text=text)])
+        index = model.index(0)
+        plain = delegate.size_for_index(index)
+        model.update_row(0, ReviewRow(text=text, state=review_states.VERIFIED))
+        decorated = delegate.size_for_index(index)
+        assert decorated.height() > plain.height()
+        model.update_row(0, ReviewRow(text=text * 2, state=review_states.VERIFIED))
+        longer = delegate.size_for_index(index)
+        assert longer.height() > decorated.height()
+        view.resize(440, 480)
+        qapp.processEvents()
+        wider = delegate.size_for_index(index)
+        assert wider.width() == view.viewport().width() and wider.height() < longer.height()
+    finally:
+        view.close()
 
 
 SEGMENTS = 60
@@ -604,7 +607,9 @@ def test_deferred_consistency_lqa_runs_off_thread_and_guards_stale_revisions(
             if view._consistency_scan_task is not None:
                 await view._consistency_scan_task
             view.target_edit.textCursor().insertText("b")
-            assert view.undo_button.isEnabled()
+            assert view.target_edit.raw_text() == "ab"
+            view.undo_button.click()
+            assert view.target_edit.raw_text() == "" and not view.undo_button.isEnabled()
         finally:
             view.cancel_background_work(clear_recovery_draft=True)
             view.close()
